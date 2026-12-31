@@ -39,6 +39,7 @@ pub enum Subject {
 }
 
 /// The request, as it would be sent.
+#[derive(Clone, Copy)]
 pub struct GateRequest<'a> {
     pub method: &'a str,
     /// The path with its query (`/v1/projects/prj_x?days=7`).
@@ -142,6 +143,17 @@ impl Decision {
     }
 }
 
+/// A grant, and the approval of each of its temporary rules.
+type Named = Option<(crate::store::Grant, Vec<Option<String>>)>;
+
+/// What a product's own questions are decided by: a request's [`roll_auth::Grant`], and the
+/// [`roll_auth::SessionGrant`] beside it.
+#[derive(Clone, Debug)]
+pub struct Rules {
+    pub scope: Arc<Scope>,
+    pub within: Option<Arc<Scope>>,
+}
+
 /// A subject resolved: the rules that decide for it (windows not yet decided: [`judge`] decides
 /// them for its `at`), and whose they are.
 #[derive(Clone)]
@@ -151,7 +163,7 @@ pub(crate) struct Held {
     pub user: Option<String>,
     /// The grant the rules are (or would be) and its temporary rules' approvals, to name the rule
     /// that decides ([`crate::store::Grant::decided`]).
-    pub named: Option<(crate::store::Grant, Vec<Option<String>>)>,
+    pub named: Named,
     /// A person's token or session: what it reaches is resolved as a person's is.
     pub person: bool,
     /// A token of an admin's (the guardrails pass it under `exempt_admins`).
@@ -200,13 +212,54 @@ impl Access {
     /// Decide `req` for `subject` as the gate would at `at` (Unix ms): its end, its temporary rules
     /// and the rules' time windows for then; everything else as now. Read-only.
     pub async fn decide_as_gate(self: &Arc<Self>, subject: Subject, req: GateRequest<'_>, at: i64) -> Result<Decision> {
+        Ok(self.decide_and_hold(subject, req, at).await?.0)
+    }
+
+    /// [`Access::decide_as_gate`], and who it was decided for (`None`: nobody whose rules decided).
+    pub(crate) async fn decide_and_hold(self: &Arc<Self>, subject: Subject, req: GateRequest<'_>, at: i64) -> Result<(Decision, Option<Held>)> {
         let policy = self.policy_now()?;
         let with = With { policy: &policy, quotas: true, unusual: true, rules_of: None };
         let held = match self.held(subject, at, &with).await? {
             Ok(h) => h,
-            Err(d) => return Ok(d),
+            Err(d) => return Ok((d, None)),
         };
-        self.decide_held(&held, req, at, &with).await
+        Ok((self.decide_held(&held, req, at, &with).await?, Some(held)))
+    }
+
+    /// The rules the gate would give a product on a request to `path` for its own questions, for
+    /// who it was decided for: theirs, and the session a person's token is held within. An admin's
+    /// session has none.
+    pub(crate) async fn rules_of(self: &Arc<Self>, held: &Held, method: &str, path: &str, at: i64) -> Result<Option<Rules>> {
+        let path = path.split_once('?').map_or(path, |(p, _)| p);
+        let Some(found) = catalog::by_path(method, path) else { return Ok(None) };
+        let row = found.row;
+        let policy = self.policy_now()?;
+        let (scope, named) = self.scope_on(held, row, at, &policy).await?;
+        if named.is_none() {
+            return Ok(None);
+        }
+        let within = match &held.user {
+            Some(user) if held.person && held.session.is_none() => Some(Arc::new(self.within_session(&named, user.clone(), row.product, at).await?)),
+            _ => None,
+        };
+        Ok(Some(Rules { scope: Arc::new(scope.at(at)), within }))
+    }
+
+    /// The rules that decide for `held` on `row` at `at`, and whose they are. For a person's
+    /// session: its standing rules, its elevations unless the route is decided by standing rules
+    /// alone (D16), and what they own of the product.
+    async fn scope_on(self: &Arc<Self>, held: &Held, row: &'static Row, at: i64, policy: &crate::Policy) -> Result<(Scope, Named)> {
+        let Some(s) = &held.session else { return Ok((held.scope.clone(), held.named.clone())) };
+        let temporary = if row.standing { Vec::new() } else { s.elevations.clone() };
+        let mut g = crate::store::Grant { id: s.grant.id.to_string(), name: s.grant.name.to_string(), kind: "session", rules: (*s.standing).clone(), user: held.user.clone(), temporary, ..Default::default() };
+        if self.has_own(row.product)
+            && let Some(u) = held.user.clone()
+            && let Some(own) = blocking(self, move |a| Ok(a.own_rule(row.product, &u))).await?
+        {
+            g.rules.0.push(own);
+        }
+        let (scope, temps) = g.effective(at, |r| policy.asks_again(r));
+        Ok((scope, Some((g, temps))))
     }
 
     /// A stored grant by id as the gate would hand it to a product on a request now: its standing,
@@ -331,7 +384,7 @@ impl Access {
                     Err(e) => return Err(Error::Internal(format!("looking up the person: {e}"))),
                 }
                 let u = user.clone();
-                let s = blocking(self, move |a| a.session(&u, None)).await?;
+                let s = blocking(self, move |a| a.session_at(&u, None, now)).await?;
                 (Scope::default(), false, Some(user), None, Some(s))
             }
         };
@@ -433,25 +486,7 @@ impl Access {
         if (session || held.person) && !held.admin && self.tried_out(row.product) {
             return Ok(Decision::deny(format!("roll {} is off on this node (ROLL_PRODUCTS)", row.product)));
         }
-        // A person's session: its standing rules, its elevations unless the route is decided by
-        // standing rules alone (D16), and what they own of the product.
-        let mut named = held.named.clone();
-        let base = match &held.session {
-            Some(s) => {
-                let temporary = if row.standing { Vec::new() } else { s.elevations.clone() };
-                let mut g = crate::store::Grant { id: s.grant.id.to_string(), name: s.grant.name.to_string(), kind: "session", rules: (*s.standing).clone(), user: held.user.clone(), temporary, ..Default::default() };
-                if self.has_own(row.product)
-                    && let Some(u) = held.user.clone()
-                    && let Some(own) = blocking(self, move |a| Ok(a.own_rule(row.product, &u))).await?
-                {
-                    g.rules.0.push(own);
-                }
-                let (scope, temps) = g.effective(code_sql::now_ms(), |r| policy.asks_again(r));
-                named = Some((g, temps));
-                scope
-            }
-            None => held.scope.clone(),
-        };
+        let (base, named) = self.scope_on(held, row, at, policy).await?;
         // Every rule's window decided for the time asked about.
         let scope = base.at(at);
         let target = &loc.target;
@@ -536,7 +571,7 @@ impl Access {
             && let Some(u) = held.user.clone()
             && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
         {
-            let within = self.within_session(&named, u, row.product).await?;
+            let within = self.within_session(&named, u, row.product, at).await?;
             let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == loc.method && *r == row.route);
             let reaches = matches!(row.target, Tgt::AnyGrant | Tgt::List { .. } | Tgt::Product) || own_create || within.outcome(target, asked) == Outcome::Allow;
             let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, held.user.as_deref(), None, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
@@ -681,7 +716,7 @@ impl Access {
         // token reaches. A link that decided is reported as itself: the linked resource's product
         // and id.
         let resource = if outcome == Outcome::Deny { None } else { about.1.or_else(|| crate::evaluate::describe(target)) };
-        let also = if outcome == Outcome::Deny { Vec::new() } else { self.writes_too(row, target, &scope, held, &named).await? };
+        let also = if outcome == Outcome::Deny { Vec::new() } else { self.writes_too(row, target, &scope, held, &named, at).await? };
         if !unmet.is_empty() && outcome != Outcome::Allow && why.is_none() {
             why = Some(format!("within the token's rules but for the call's arguments: {}", unmet.iter().map(roll_auth::scope::Unmet::words).collect::<Vec<_>>().join("; ")));
         }
@@ -707,10 +742,10 @@ impl Access {
 
     /// The rules a person's token is held within, for `product`: their session's (with their
     /// elevations only for `roll login`'s connection, D19) and what they own of it.
-    async fn within_session(self: &Arc<Self>, named: &Option<(crate::store::Grant, Vec<Option<String>>)>, user: String, product: &'static str) -> Result<Scope> {
+    async fn within_session(self: &Arc<Self>, named: &Named, user: String, product: &'static str, at: i64) -> Result<Scope> {
         let reach = named.as_ref().is_some_and(|(g, _)| crate::elevation::reaches(g));
         blocking(self, move |a| {
-            let s = a.session(&user, None)?;
+            let s = a.session_at(&user, None, at)?;
             let mut scope = (*if reach { s.grant } else { s.standing_grant() }.scope).clone();
             scope.0.extend(a.own_rule(product, &user));
             Ok(scope)
@@ -721,7 +756,7 @@ impl Access {
     /// [`catalog::Row::writes_too`] decided as the product decides it inside the request: the
     /// rules (and a person's token held within their session, as roll secrets holds it) must allow
     /// it outright.
-    async fn writes_too(self: &Arc<Self>, row: &Row, target: &Target, scope: &Scope, held: &Held, named: &Option<(crate::store::Grant, Vec<Option<String>>)>) -> Result<Vec<Also>> {
+    async fn writes_too(self: &Arc<Self>, row: &Row, target: &Target, scope: &Scope, held: &Held, named: &Named, at: i64) -> Result<Vec<Also>> {
         let Some(catalog::WritesToo::ServiceFolder) = row.writes_too else { return Ok(Vec::new()) };
         // A service in no project has no folder: roll apps keeps its variables, writing nothing.
         let Target::One(svc) = target else { return Ok(Vec::new()) };
@@ -747,7 +782,7 @@ impl Access {
         let t = Target::One(res);
         let rules = scope.outcome(&t, Action::Write);
         let within = match (&held.user, held.person && held.session.is_none()) {
-            (Some(u), true) => self.within_session(named, u.clone(), "secrets").await?.outcome(&t, Action::Write),
+            (Some(u), true) => self.within_session(named, u.clone(), "secrets", at).await?.outcome(&t, Action::Write),
             _ => Outcome::Allow,
         };
         let otherwise = "roll apps keeps the variables, untouched, and the deploy goes on";

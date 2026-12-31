@@ -229,7 +229,7 @@ impl Engine {
 
     /// `PUT …/{id}/files?service=&path=` (`roll preview cp ./seed.sql <preview> :/tmp/`): a tar's
     /// files written under `dir` in the service by `who` (said in the activity). Its name.
-    pub async fn write_files(&self, id: &str, service: Option<&str>, dir: &str, sent: roll_uploads::Sent, who: &str) -> Result<String> {
+    pub async fn write_files(&self, id: &str, service: Option<&str>, dir: &str, sent: roll_uploads::Sent, who: &str, ext: &mut axum::http::Extensions) -> Result<String> {
         let dir = container_path(dir)?;
         let svc = self.files_service(id, service)?;
         // Through a file: a service gets all of it or nothing.
@@ -239,6 +239,8 @@ impl Engine {
         let mut name = [0u8; 16];
         roll_crypto::random(&mut name);
         let tar = sent.into_file(&self.cfg.files.join(hex::encode(name)), FILES_MAX as u64).await?;
+        // That may have taken minutes: whether they still may is asked anew.
+        roll_auth::stay::still(ext).await?;
         match self.apps.write_files(id, &svc, dir, &tar).await {
             Ok(true) => {}
             Ok(false) => return Err(Error::Conflict(format!("{svc} has no files here: a service on roll apps has roll apps' own, on its pv- environment"))),

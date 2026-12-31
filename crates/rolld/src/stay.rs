@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
-use roll_auth::stay::{LetIn, OwnToken, Question, Said, StillIn, Who};
+use roll_auth::stay::{LetIn, LongRequest, OwnToken, Question, Rules, Said, Still, StillIn, Who};
 use roll_auth::{Access as Route, ActAsPerson, BoxFuture, ClientIp, Gate, Sessions};
 use std::sync::{Arc, OnceLock};
 use tower::ServiceExt;
@@ -86,6 +86,50 @@ impl Door {
         })
     }
 
+    /// Whether whoever made `r` would be let in with it now ([`roll_auth::stay::still`]).
+    async fn ask_afterwards(&self, r: &LongRequest, at: i64) -> Result<Still, String> {
+        // Roll code decides its own callers, and could be asked only by making the request again.
+        if r.q.route.starts_with("/v1/code/") {
+            tracing::error!(route = %r.q.route, "roll code can't be asked about a request that took a while");
+            return Ok(Still::CantSay);
+        }
+        let req = roll_access::decide::GateRequest { method: r.method.as_str(), path: &r.path, headers: &r.headers, body: None, raw: None, agent: r.agent };
+        let ask = async |acting: &str, secret| {
+            Ok::<_, String>(match self.access.still_lets_in(acting, secret, r.q.on_a_yes, r.q.ip, req, at).await.map_err(|e| e.to_string())? {
+                roll_access::Still::Yes(rules) => Still::Yes(rules.map(|r| Rules { scope: r.scope, within: r.within })),
+                roll_access::Still::No => Still::NotThis,
+                roll_access::Still::Gone => Still::Gone,
+            })
+        };
+        let admin = async |user: &str| Ok::<_, String>(self.people.person(user).await?.is_some_and(|p| p.admin));
+        match &r.q.who {
+            Who::Token { id, person, secret } => {
+                let said = ask(id, secret.as_ref()).await?;
+                match person {
+                    Some(user) if r.q.as_admin && matches!(said, Still::Yes(_)) && !admin(user).await? => Ok(Still::NotThis),
+                    _ => Ok(said),
+                }
+            }
+            Who::Person { user, session } => {
+                if !self.signed_in(user, session).await? {
+                    return Ok(Still::Gone);
+                }
+                let route = self.gate.access(&r.q.route);
+                let admins = matches!(route, Route::Operator | Route::Credential(_));
+                if !self.people.network_ok(user, r.q.ip).await? || ((r.q.as_admin || (admins && self.gate.enforcing())) && !admin(user).await?) {
+                    return Ok(Still::NotThis);
+                }
+                match route {
+                    Route::Public(_) | Route::Product(_) | Route::Operator | Route::Credential(_) => Ok(Still::Yes(None)),
+                    _ => ask(user, None).await,
+                }
+            }
+            // An open daemon takes anybody, whatever they send.
+            Who::Own(_) if !self.gate.enforcing() => Ok(Still::Yes(None)),
+            Who::Own(_) => Ok(Still::CantSay),
+        }
+    }
+
     /// Whether `user` still is somebody here, and `session` a sign-in of theirs that's enough.
     async fn signed_in(&self, user: &str, session: &str) -> Result<bool, String> {
         if session.is_empty() {
@@ -160,7 +204,13 @@ impl StillIn for Door {
         Box::pin(self.ask(q))
     }
 
+    fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
+        Box::pin(self.ask_afterwards(r, at))
+    }
+
     fn asks_about(&self, req: &Request, q: &mut Question) -> bool {
+        // Another node may have asked for the yes, and sent the request on with it.
+        q.on_a_yes |= roll_access::evaluate::on_a_yes(req.extensions());
         if ASKS_ITSELF.iter().any(|p| q.route.starts_with(p)) {
             return false;
         }
@@ -168,8 +218,6 @@ impl StillIn for Door {
         if matches!(q.who, Who::Own(_)) && !q.route.starts_with("/v1/code/") {
             return false;
         }
-        // Another node may have asked for the yes, and sent the request on with it.
-        q.on_a_yes |= roll_access::evaluate::on_a_yes(req.extensions());
         // Sent on by another node: an event stream goes back through that one, which asks. A
         // WebSocket's handler is here, and so is its question.
         req.extensions().get::<roll_cluster::Forwarded>().is_none() || roll_auth::is_upgrade(req.headers())

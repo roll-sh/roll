@@ -1440,8 +1440,40 @@ impl Access {
     /// one the token came with ([`roll_auth::TokenSecret`]), which a rotation ends at once or after
     /// a while.
     pub async fn would_let_in(self: &Arc<Self>, acting: &str, secret: Option<&roll_auth::TokenSecret>, on_a_yes: bool, ip: Option<std::net::IpAddr>, path: &str) -> Result<LetIn> {
+        let req = decide::GateRequest { method: "GET", path, headers: &axum::http::HeaderMap::new(), body: None, raw: None, agent: false };
+        Ok(self.lets_in(acting, secret, on_a_yes, ip, req, code_sql::now_ms()).await?.0)
+    }
+
+    /// Whether `acting` (as in [`Access::would_let_in`]) would still be let in with `req`, whose
+    /// body took a while (roll apps' and previews' uploads), and their rules as they are now for
+    /// what the product asks itself. What's limited in time counts as at `at`: the token's end, a
+    /// rule's hours, a temporary rule, an elevation. What was taken away since counts at once.
+    pub async fn still_lets_in(self: &Arc<Self>, acting: &str, secret: Option<&roll_auth::TokenSecret>, on_a_yes: bool, ip: Option<std::net::IpAddr>, req: decide::GateRequest<'_>, at: i64) -> Result<Still> {
+        let (answer, held) = self.lets_in(acting, secret, on_a_yes, ip, req, at).await?;
+        if let LetIn::Yes(_) = answer {
+            return Ok(Still::Yes(match &held {
+                Some(h) => self.rules_of(h, req.method, req.path, at).await?,
+                None => None,
+            }));
+        }
+        if acting.starts_with("usr_") {
+            return Ok(Still::No);
+        }
+        let (a, id, secret) = (self.clone(), acting.to_string(), secret.cloned());
+        let gone = move || match a.store.opened_with(&id, secret.as_ref()) {
+            Ok(Some((g, ends))) => Ok(ends.is_some_and(|end| end <= at) || !matches!(a.standing(&g, at)?, Standing::Honoured | Standing::ClientChanged)),
+            Ok(None) | Err(Error::NotFound(_)) => Ok(true),
+            Err(e) => Err(e),
+        };
+        Ok(match tokio::task::spawn_blocking(gone).await.map_err(|e| Error::Internal(e.to_string()))?? {
+            true => Still::Gone,
+            false => Still::No,
+        })
+    }
+
+    /// [`Access::would_let_in`] for `req` as at `now`, and who `acting` was found to be.
+    async fn lets_in(self: &Arc<Self>, acting: &str, secret: Option<&roll_auth::TokenSecret>, on_a_yes: bool, ip: Option<std::net::IpAddr>, req: decide::GateRequest<'_>, now: i64) -> Result<(LetIn, Option<decide::Held>)> {
         // One moment for all of it: a token that runs out while it's asked about is as it was.
-        let now = code_sql::now_ms();
         let mut ends = None;
         let mut subjects = Vec::new();
         if acting.starts_with("usr_") {
@@ -1455,25 +1487,25 @@ impl Access {
             };
             let (g, its_end, asked) = match tokio::task::spawn_blocking(found).await.map_err(|e| Error::Internal(e.to_string()))? {
                 Ok(Some(found)) => found,
-                Ok(None) | Err(Error::NotFound(_)) => return Ok(LetIn::No),
+                Ok(None) | Err(Error::NotFound(_)) => return Ok((LetIn::No, None)),
                 Err(e) => return Err(e),
             };
             ends = its_end;
             // As the gate reads the list: one that doesn't parse matches no address.
             let nets = g.ip_allow;
             if !nets.is_empty() && !ip.is_some_and(|ip| store::parse_ip_allow(&nets).unwrap_or_default().iter().any(|n| n.contains(&ip))) {
-                return Ok(LetIn::No);
+                return Ok((LetIn::No, None));
             }
             subjects.push(if g.expires_at.is_some_and(|at| at <= now) { decide::Subject::PastEnd(g.id) } else { decide::Subject::Grant(g.id) });
             // A bot's turn's is never wider than the token that asked for the turn, as at the gate.
             match asked {
-                Some(asked) if asked.revoked_at.is_some() => return Ok(LetIn::No),
+                Some(asked) if asked.revoked_at.is_some() => return Ok((LetIn::No, None)),
                 asked => subjects.extend(asked.map(|asked| decide::Subject::Grant(asked.id))),
             }
         }
-        let headers = axum::http::HeaderMap::new();
+        let mut whose = None;
         for subject in subjects {
-            let d = self.decide_as_gate(subject, decide::GateRequest { method: "GET", path, headers: &headers, body: None, raw: None, agent: false }, now).await?;
+            let (d, held) = self.decide_and_hold(subject, req, now).await?;
             let stays = match d.outcome {
                 roll_auth::scope::Outcome::Allow => true,
                 roll_auth::scope::Outcome::Deny => false,
@@ -1482,10 +1514,12 @@ impl Access {
                 roll_auth::scope::Outcome::Ask => d.quota.is_some() || d.unusual.is_some() || (on_a_yes && d.route.is_some()),
             };
             if !stays {
-                return Ok(LetIn::No);
+                return Ok((LetIn::No, None));
             }
+            // The first: a bot's turn's own, not the one that asked for it.
+            whose = whose.or(held);
         }
-        Ok(ends.filter(|at| *at <= now).map_or(LetIn::Yes(ends), LetIn::RanOut))
+        Ok((ends.filter(|at| *at <= now).map_or(LetIn::Yes(ends), LetIn::RanOut), whose))
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -2642,6 +2676,18 @@ pub enum LetIn {
     /// The token reached its own end, then (unix ms), and that's all: but for that it would be let
     /// in.
     RanOut(i64),
+}
+
+/// Whether somebody would still be let in with a request that took a while
+/// ([`Access::still_lets_in`]).
+#[derive(Clone, Debug)]
+pub enum Still {
+    /// And their rules now. `None`: no rules decide for them (an admin's session).
+    Yes(Option<decide::Rules>),
+    /// They're still somebody, but not for this any more.
+    No,
+    /// Their token is gone: revoked, rotated away, or past its end at the moment asked about.
+    Gone,
 }
 
 /// A grant's standing now ([`Access::standing`]).
