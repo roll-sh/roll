@@ -546,7 +546,7 @@ impl Talk {
         }
     }
 
-    /// Returns when nobody waits for an answer, the client has all that was sent to it (one that reads slowly is in the middle of
+    /// Returns when nobody waits for an answer, no command of the client's is here unread, the client has all that was sent to it (one that reads slowly is in the middle of
     /// its answer), and nothing was said for `silent` (it may be in a transaction), and then some time of `spread`, so that not
     /// all come back at once. An owner that pauses for longer than that in the middle of an answer can't be told from one that
     /// is done: what passes isn't read.
@@ -554,13 +554,13 @@ impl Talk {
     async fn rests(&self, silent: Duration, spread: Duration, look: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
-            let waits = waits || client.heard() == Heard::Waiting;
+            let waits = waits || client.heard() == Heard::Waiting || client.has_unread();
             if waits || since.elapsed() < silent {
                 tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
-            if self.last.lock().1 == since && client.heard() != Heard::Waiting {
+            if self.last.lock().1 == since && client.heard() != Heard::Waiting && !client.has_unread() {
                 return;
             }
         }
@@ -660,6 +660,21 @@ mod tests {
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "the answer is on its way");
         *has.lock() = Heard::All;
         tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.expect("it has all of it");
+    }
+
+    /// A node that stops looks for a moment when nobody waits. A command that has arrived is waited for, though nobody read it yet.
+    #[tokio::test]
+    async fn who_has_just_asked_doesnt_rest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut socket, link) = Socket::new(listener.accept().await.unwrap().0);
+        let (talk, soon) = (Talk::new(), Duration::from_millis(1));
+        talk.says(false);
+        client.write_all(b"a command").await.unwrap();
+        assert!(tokio::time::timeout(200 * soon, talk.rests(Duration::ZERO, Duration::ZERO, soon, &link)).await.is_err(), "it has asked");
+        // (Whoever reads it says so: `carry`.)
+        socket.read_exact(&mut [0; 9]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), talk.rests(Duration::ZERO, Duration::ZERO, soon, &link)).await.expect("nobody waits");
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an

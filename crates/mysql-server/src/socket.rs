@@ -37,6 +37,9 @@ pub enum Heard {
 trait Look: Send + Sync {
     fn look(&self) -> Heard;
     fn has_closed(&self) -> bool;
+    fn has_unread(&self) -> bool {
+        false
+    }
 }
 
 /// What a [`Link`] is told by somebody else.
@@ -78,6 +81,12 @@ impl Link {
     pub fn has_closed(&self) -> bool {
         self.0.as_ref().is_some_and(|l| l.has_closed())
     }
+
+    /// Something it sent is here, and nobody has read it yet: on a busy machine that takes a while, and who closes the
+    /// connection meanwhile leaves a command without an answer. `false` if nothing is known.
+    pub fn has_unread(&self) -> bool {
+        self.0.as_ref().is_some_and(|l| l.has_unread())
+    }
 }
 
 /// A client's TCP connection that a [`Link`] can look at while it is somewhere under TLS, in two halves.
@@ -97,6 +106,14 @@ impl Look for Open {
     fn has_closed(&self) -> bool {
         // SAFETY: it is open while its number is locked.
         self.0.lock().is_none_or(|fd| has_closed(unsafe { BorrowedFd::borrow_raw(fd) }))
+    }
+
+    fn has_unread(&self) -> bool {
+        self.0.lock().is_some_and(|fd| {
+            let mut unread: libc::c_int = 0;
+            // SAFETY: it is open while its number is locked; this writes one number.
+            unsafe { libc::ioctl(fd, libc::FIONREAD, &mut unread) == 0 && unread > 0 }
+        })
     }
 }
 
