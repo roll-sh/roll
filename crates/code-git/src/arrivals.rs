@@ -28,7 +28,8 @@ pub enum NotWhole {
     Busy,
     Late,
     Broken,
-    TooLarge,
+    /// More than this.
+    TooLarge(u64),
 }
 
 impl IntoResponse for NotWhole {
@@ -37,7 +38,7 @@ impl IntoResponse for NotWhole {
             NotWhole::Busy => busy_response(),
             NotWhole::Late => (StatusCode::BAD_REQUEST, "the request took too long to arrive\n").into_response(),
             NotWhole::Broken => (StatusCode::BAD_REQUEST, "error reading the request body\n").into_response(),
-            NotWhole::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, format!("request larger than {REQUEST_BYTES} bytes\n")).into_response(),
+            NotWhole::TooLarge(most) => (StatusCode::PAYLOAD_TOO_LARGE, format!("request larger than {most} bytes\n")).into_response(),
         }
     }
 }
@@ -67,7 +68,7 @@ impl Arrivals {
 
     fn lease(&self, who: &Who) -> Arc<Lease> {
         let mut each = self.each.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lease) = each.get(who).and_then(Weak::upgrade) {
+        if let Some(lease) = each.get(who).and_then(Weak::upgrade).filter(|l| !l.is_cancelled()) {
             return lease;
         }
         each.retain(|_, l| l.strong_count() > 0);
@@ -87,21 +88,31 @@ impl Arrivals {
         Ok((Body::new(whole), len))
     }
 
+    /// There's no memory for more of a request of which `len` came.
+    fn no_room(&self, len: u64) -> NotWhole {
+        let most = self.memory.per_request();
+        if len > most { NotWhole::TooLarge(most) } else { NotWhole::Busy }
+    }
+
     async fn read(&self, who: &Who, body: Body) -> Result<Whole, NotWhole> {
         let (lease, mut body) = (self.lease(who), body.into_data_stream());
         let mut whole = Whole { pieces: VecDeque::new(), left: 0 };
-        let mut filling: Option<(BytesMut, Charge)> = None;
+        let mut filling: Option<Piece<BytesMut>> = None;
         while let Some(b) = body.next().await {
             let mut b = b.map_err(|_| NotWhole::Broken)?;
             whole.left += b.len() as u64;
             if whole.left > REQUEST_BYTES {
-                return Err(NotWhole::TooLarge);
+                return Err(NotWhole::TooLarge(REQUEST_BYTES));
             }
             while !b.is_empty() {
                 let (mut piece, charge) = match filling.take() {
                     Some(f) => f,
                     None => {
-                        let charge = Charge::new(&lease, PIECE as u64).await.map_err(|_| NotWhole::Busy)?;
+                        // (The first one comes with its place.)
+                        let charge = match whole.pieces.is_empty() {
+                            true => None,
+                            false => Some(Charge::new(&lease, PIECE as u64).await.map_err(|_| self.no_room(whole.left))?),
+                        };
                         (BytesMut::with_capacity(PIECE), charge)
                     }
                 };
@@ -117,9 +128,11 @@ impl Arrivals {
     }
 }
 
+type Piece<B> = (B, Option<Charge>);
+
 /// A body that's all here. Each piece counts until it's taken.
 struct Whole {
-    pieces: VecDeque<(Bytes, Charge)>,
+    pieces: VecDeque<Piece<Bytes>>,
     left: u64,
 }
 
@@ -160,11 +173,12 @@ mod tests {
             })
         };
         let (sent, body) = read(1, 2 * PIECE + 5, 7).await.unwrap();
-        assert_eq!(a.memory.used(), 3 * PIECE as u64);
-        assert_eq!(read(1, 2 * PIECE, PIECE).await.err(), Some(NotWhole::Busy));
+        assert_eq!(a.memory.used(), 2 * PIECE as u64);
+        assert_eq!(read(1, 4 * PIECE, PIECE).await.err(), Some(NotWhole::Busy));
         let other = read(2, 10, 3).await.unwrap();
         assert!(axum::body::to_bytes(body, usize::MAX).await.unwrap() == sent);
-        assert!(read(1, 2 * PIECE, PIECE).await.is_ok());
+        assert!(read(1, 4 * PIECE, PIECE).await.is_ok());
+        assert_eq!(read(1, 6 * PIECE, PIECE).await.err(), Some(NotWhole::TooLarge(4 * PIECE as u64)));
         drop(other);
         assert_eq!((a.memory.used(), a.count()), (0, 0));
         // (Not whole in time.)

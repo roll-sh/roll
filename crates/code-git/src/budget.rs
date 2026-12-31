@@ -295,6 +295,10 @@ impl Lease {
         self.inner.lock().leases.get(&self.id).map_or(0, |s| s.held)
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.inner.lock().leases.get(&self.id).is_none_or(|s| s.cancelled)
+    }
+
     /// Fails this lease's pending and future charges (its request is gone).
     pub fn cancel(&self) {
         if let Some(s) = self.inner.lock().leases.get_mut(&self.id) {

@@ -48,7 +48,23 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
     let mut commit_wants = Vec::new();
     let mut tree_wants = Vec::new();
 
+    let kinds = b.kinds(repo, &req.wants).await?;
     for &want in &req.wants {
+        // A file or a folder is asked for as it is: there's nothing to read in it here.
+        match kinds.get(&want) {
+            None => return Err(GitError::Invalid(format!("not our ref {want}"))),
+            Some(Kind::Blob) => {
+                if sent.insert(want) {
+                    objects.push(want);
+                }
+                continue;
+            }
+            Some(Kind::Tree) => {
+                tree_wants.push(want);
+                continue;
+            }
+            Some(Kind::Commit | Kind::Tag) => {}
+        }
         let mut id = want;
         for _ in 0..32 {
             let o = b.read_object(repo, &id).await?.ok_or_else(|| GitError::Invalid(format!("not our ref {id}")))?;
@@ -78,13 +94,13 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
 
     // Haves the server knows, as commits.
     let mut haves = Vec::new();
-    let mut known = b.known(repo, &req.haves).await?;
+    let mut known = b.kinds(repo, &req.haves).await?;
     for &h in &req.haves {
-        if known.remove(&h) && w.commit(h).await?.is_some() {
+        if known.remove(&h) == Some(Kind::Commit) && w.commit(h).await?.is_some() {
             haves.push(h);
         }
     }
-    let client_shallow = b.known(repo, &req.client_shallow).await?;
+    let client_shallow: HashSet<ObjectId> = b.kinds(repo, &req.client_shallow).await?.into_keys().collect();
 
     let mut flags: HashMap<ObjectId, u8> = HashMap::new();
     let mut plan = FetchPlan::default();
@@ -288,6 +304,11 @@ async fn add_tree<B: GitBackend + ?Sized>(
                 }
             }
         }
+        let mut sizes = HashMap::new();
+        if let Some(Filter::BlobLimit(_)) = filter {
+            let files: Vec<ObjectId> = tree_entries(&data).filter_map(Result::ok).filter(|e| !e.is_tree() && !e.is_gitlink()).map(|e| e.oid).filter(|id| !sent.contains(id)).collect();
+            sizes = b.blob_sizes(repo, &files).await?;
+        }
         for e in tree_entries(&data) {
             let e = e.map_err(|e| GitError::Internal(anyhow::anyhow!("{tree}: {e}")))?;
             if e.is_gitlink() {
@@ -304,12 +325,7 @@ async fn add_tree<B: GitBackend + ?Sized>(
             }
             match filter {
                 Some(Filter::BlobNone) => continue,
-                Some(Filter::BlobLimit(n)) => {
-                    let size = b.read_object(repo, &e.oid).await?.map(|o| o.data.len() as u64);
-                    if size.is_none_or(|s| s > n) {
-                        continue;
-                    }
-                }
+                Some(Filter::BlobLimit(n)) if sizes.get(&e.oid).is_none_or(|s| *s > n) => continue,
                 _ => {}
             }
             if sent.insert(e.oid) {

@@ -43,15 +43,18 @@ impl Store {
         Ok(self.git_rows::<i64>(repo, ids, "blobs", "size")?.into_iter().map(|(o, n)| (o, n as u64)).collect())
     }
 
-    /// Those of `ids` that the repo has, a page of them a round trip.
-    pub fn known_objects(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashSet<Oid>> {
-        let mut known: HashSet<Oid> = ids.iter().copied().filter(|id| *id == EMPTY_TREE).collect();
+    /// What those of `ids` are that the repo has, a page of them a round trip.
+    pub fn object_kinds(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashMap<Oid, Kind>> {
+        let mut kinds: HashMap<Oid, Kind> = ids.iter().filter(|id| **id == EMPTY_TREE).map(|id| (*id, Kind::Tree)).collect();
+        let missing = |kinds: &HashMap<Oid, Kind>| ids.iter().copied().filter(|id| !kinds.contains_key(id)).collect::<Vec<_>>();
         // (Commits first: they're what a client says it has.)
-        for table in ["git_commits", "trees", "blobs", "git_raw"] {
-            let missing: Vec<Oid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
-            known.extend(self.git_rows::<Vec<u8>>(repo, &missing, table, "oid")?.into_keys());
+        for (table, kind) in [("git_commits", Kind::Commit), ("trees", Kind::Tree), ("blobs", Kind::Blob)] {
+            kinds.extend(self.git_rows::<Vec<u8>>(repo, &missing(&kinds), table, "oid")?.into_keys().map(|id| (id, kind)));
         }
-        Ok(known)
+        for (id, kind) in self.git_rows::<i64>(repo, &missing(&kinds), "git_raw", "kind")? {
+            kinds.insert(id, Kind::from_code(kind).ok_or_else(|| anyhow::anyhow!("invalid git kind"))?);
+        }
+        Ok(kinds)
     }
 
     /// The changesets of those of `commits` that the repo has.

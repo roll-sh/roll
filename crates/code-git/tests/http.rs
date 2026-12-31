@@ -453,6 +453,26 @@ async fn a_client_that_stops_reading_is_given_up() {
     assert!(r.bytes().await.is_err(), "it hears that this wasn't all");
 }
 
+/// A long list of refs is counted until the client took it all; one that takes nothing is given up, and hears that this wasn't all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_of_refs_is_counted_until_it_is_taken() {
+    let mem = Mem::with_repo("r");
+    let blob = code_git::Object::new(code_git::Kind::Blob, b"x".to_vec());
+    // (More than the system keeps on the way to a client.)
+    mem.update("r", |r| r.refs.extend((0..300_000).map(|i| (format!("refs/heads/{i:0100}"), blob.id))));
+    let budget = ServerConfig::default().budget();
+    let config = ServerConfig { memory_budget: Some(budget.clone()), takes_within: std::time::Duration::from_secs(2), ..ServerConfig::default() };
+    let url = serve_with(mem, config).await;
+    let refs = format!("{url}/r.git/info/refs?service=git-upload-pack");
+    let whole = get(&refs, false).await.bytes().await.unwrap();
+    assert!(whole.len() > 40 << 20 && whole.ends_with(b"0000"));
+    until("given back", || budget.used() == 0).await;
+    let stopped = get(&refs, false).await;
+    until("counted", || budget.used() > 40 << 20).await;
+    until("given up", || budget.used() == 0).await;
+    assert!(stopped.bytes().await.is_err());
+}
+
 /// Whoever finds no place waits for one, for as long as the line lasts. A client that goes away in line, while its pack is prepared, or
 /// while it's sent leaves nothing behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
