@@ -1538,6 +1538,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A press on one of roll apps' cards in chat is a request through the gate as that person.
     if let Some(a) = &apps {
         a.apps.set_gated(gated.clone());
+        door.set_apps(a.apps.clone());
         // A rollback with its data asks roll-access whether its caller may rewind each database.
         let _ = a.access.set(access.clone());
         // What it loaded before it had roll-access and roll previews is read again now.

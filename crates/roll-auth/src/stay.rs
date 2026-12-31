@@ -20,6 +20,10 @@
 //! **No answer isn't a no**: it's asked again sooner. But nothing stays open on an old yes: after
 //! three times [`EVERY`] without a new one it ends, whatever is slow or away.
 //!
+//! **What people work in** ([`StillIn::lasts`]: roll apps' shells, commands, tunnels and followed
+//! logs) is cut only for what was taken away. A token that ran out ends it [`GOES_ON`] after it was
+//! opened, as it does a call, and an old yes holds for ten times [`EVERY`].
+//!
 //! **One question, however often it's open.** The same person or token with the same thing open in
 //! three tabs is asked about once. [`HERE`] questions run at once on a node, and [`THERE`] to each
 //! other node that has to be asked: one that hangs holds up what's asked of itself only. Waiting for
@@ -49,7 +53,7 @@ use futures::StreamExt;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, watch as latest};
 use tokio::task::JoinHandle;
@@ -80,9 +84,9 @@ const TRY_AGAIN: Duration = Duration::from_secs(2);
 const NEEDS_MORE: [&str; 1] = ["x-roll-override"];
 
 /// Why something ended, for whoever is looking.
-const NOT_ANY_MORE: &str = "You can't do this here any more.";
+pub const NOT_ANY_MORE: &str = "You can't do this here any more.";
 const RAN_OUT: &str = "Closed: the token this was opened with has run out. Start it again with one that lasts longer.";
-const UNSURE: &str = "Closed: roll couldn't check whether you may still be here. Try again in a moment.";
+pub const UNSURE: &str = "Closed: roll couldn't check whether you may still be here. Try again in a moment.";
 
 /// Who opened something.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +196,20 @@ pub trait StillIn: Send + Sync + 'static {
         let _ = (req, q);
         true
     }
+    /// Whether what `q` is about is something people work in, not only look at.
+    fn lasts(&self, q: &Question) -> bool {
+        let _ = q;
+        false
+    }
+    /// What an event stream about `q` says last when it's ended, and `why`: whole events.
+    fn last_words(&self, q: &Question, why: &str) -> Option<String> {
+        let _ = (q, why);
+        None
+    }
+    /// Whoever opened `q` isn't let in any more, and it ends now.
+    fn cut(&self, q: &Question) {
+        let _ = q;
+    }
     /// Whether whoever made `r` would be let in with it now, what's limited in time counted as at
     /// `at` (unix ms). An error is no answer, never a no.
     fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
@@ -218,7 +236,8 @@ pub struct Stays {
 #[derive(Clone, Copy, PartialEq)]
 enum Stands {
     LetIn,
-    /// The token a call came with got old: it may go on for [`GOES_ON`].
+    /// The token it was opened with got old: a call, and what [`StillIn::lasts`], may go on for
+    /// [`GOES_ON`].
     RanOut,
     Over(&'static str),
 }
@@ -279,6 +298,8 @@ impl Stays {
 
     /// Asks `q` as long as the answer is yes: then, why not any more.
     async fn until_no(&self, q: &Question, mut now: broadcast::Receiver<Arc<str>>, stands: &latest::Sender<Stands>) -> &'static str {
+        let lasts = self.who_knows.lasts(q);
+        let no_answer = if lasts { NO_PLACE } else { NO_ANSWER };
         // Opening it was the first yes.
         let mut sure = Instant::now();
         let mut waited = Duration::ZERO;
@@ -307,9 +328,10 @@ impl Stays {
             match answer {
                 Some(LetIn::No) => {
                     tracing::info!(route = %q.route, "what's open ended: whoever opened it isn't let in any more");
+                    self.who_knows.cut(q);
                     return NOT_ANY_MORE;
                 }
-                Some(LetIn::RanOut) if q.path.is_some() => {
+                Some(LetIn::RanOut) if q.path.is_some() && !lasts => {
                     tracing::info!(route = %q.route, "what's open ended: the token it was opened with has run out");
                     return RAN_OUT;
                 }
@@ -318,7 +340,7 @@ impl Stays {
                     (sure, waited, next) = (asked, Duration::ZERO, asked + self.every);
                 }
                 None => {
-                    let late = sure + (self.every * NO_ANSWER + waited).min(self.every * NO_PLACE);
+                    let late = sure + (self.every * no_answer + waited).min(self.every * NO_PLACE);
                     if Instant::now() >= late {
                         tracing::warn!(route = %q.route, "what's open ended: nothing said lately that whoever opened it may stay");
                         return UNSURE;
@@ -547,7 +569,16 @@ pub async fn watch(State(stays): State<Arc<Stays>>, mut req: Request, next: Next
         return res;
     }
     let stay = stays.open(q);
-    res.map(|body| Body::from_stream(body.into_data_stream().take_until(Box::pin(async move { stay.ended().await }))))
+    // Said at its end where the product has words for it; one that ended by itself has its own.
+    let why = Arc::new(OnceLock::new());
+    let over = why.clone();
+    let ended = Box::pin(async move {
+        let q = stay.asking.q.clone();
+        let _ = over.set((q, stay.ended().await));
+    });
+    let last = futures::stream::once(async move { why.get().and_then(|(q, why)| stays.who_knows.last_words(q, why)) });
+    let last = last.filter_map(|words| std::future::ready(words.map(|w| Ok(w.into()))));
+    res.map(|body| Body::from_stream(body.into_data_stream().take_until(ended).chain(last)))
 }
 
 /// What's asked while `req`'s answer goes on. None: nobody whose rights the gate could take away.

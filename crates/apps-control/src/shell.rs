@@ -143,8 +143,15 @@ impl Apps {
     }
 
     /// Copy between the WebSocket and the shell until either closes, nothing crosses it for
-    /// [`IDLE`], or the service goes to another owner (`gone`: its [`Apps::open_stream`]).
-    pub async fn bridge_shell(self: Arc<Self>, socket: WebSocket, target: Target, slot: Slot, (cols, rows): (u16, u16), gone: tokio_util::sync::CancellationToken) {
+    /// [`IDLE`], the service goes to another owner, or whoever opened it may not any more (`over`).
+    pub async fn bridge_shell(self: Arc<Self>, socket: WebSocket, target: Target, slot: Slot, (cols, rows): (u16, u16), over: crate::open::End) {
+        // Over before it began: nothing starts.
+        if over.at.is_cancelled() {
+            if let Some(why) = over.why() {
+                crate::open::say(&mut socket.split().0, Some(format!("\r\n{why}\r\n")), why).await;
+            }
+            return;
+        }
         let shell = match self.deps.runtime.shell(&target.instance, target.command.as_deref(), cols, rows).await {
             Ok(s) => s,
             Err(e) => {
@@ -210,9 +217,12 @@ impl Apps {
             _ = keys => {}
             _ = resizer => {}
             _ = idle => {}
-            _ = gone.cancelled() => {}
+            _ = over.at.cancelled() => {}
         }
         self.hang_up(shell.id.clone());
+        if let Some(why) = over.why() {
+            crate::open::say(&mut ws_tx, Some(format!("\r\n{why}\r\n")), why).await;
+        }
         drop((target, slot));
     }
 
@@ -320,15 +330,27 @@ impl Apps {
     /// first byte is the stream (1 stdout, 2 stderr; a terminal's is all 1), and it ends with
     /// `{"exit":<code or null>}` (or `{"error":…}` when it didn't start). It ends when the client
     /// goes, after [`IDLE`] without a byte either way, after [`EXEC_MAX`], or when the service goes
-    /// to another owner (`gone`); a command still running then is hung up ([`Apps::hang_up`]).
-    pub async fn bridge_exec(self: Arc<Self>, socket: WebSocket, target: Target, gone: tokio_util::sync::CancellationToken) -> ExecEnd {
+    /// to another owner or whoever opened it may not any more (`over`; `{"error":…}` says why then,
+    /// never an exit code); a command still running then is hung up ([`Apps::hang_up`]).
+    pub async fn bridge_exec(self: Arc<Self>, socket: WebSocket, target: Target, over: crate::open::End) -> ExecEnd {
         let (mut ws_tx, mut ws_rx) = socket.split();
         let mut end = ExecEnd::default();
-        let start = match tokio::time::timeout(std::time::Duration::from_secs(30), ws_rx.next()).await {
+        let refuse = |why: String| serde_json::json!({ "error": why }).to_string();
+        let first = tokio::select! {
+            first = tokio::time::timeout(std::time::Duration::from_secs(30), ws_rx.next()) => first,
+            _ = over.at.cancelled() => Ok(None),
+        };
+        // Over before it began: nothing starts.
+        if over.at.is_cancelled() {
+            if let Some(why) = over.why() {
+                crate::open::say(&mut ws_tx, Some(refuse(why.into())), why).await;
+            }
+            return end;
+        }
+        let start = match first {
             Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<ExecStart>(&t).ok(),
             _ => None,
         };
-        let refuse = |why: String| serde_json::json!({ "error": why }).to_string();
         let Some(start) = start.filter(|s| s.command.as_deref().is_none_or(|c| !c.trim().is_empty() && c.len() <= COMMAND_MAX && !c.contains('\0'))) else {
             let _ = ws_tx.send(Message::Text(refuse(format!("the first message is {{\"command\":…,\"tty\":…}}, a command of at most {COMMAND_MAX} bytes")).into())).await;
             return end;
@@ -370,7 +392,12 @@ impl Apps {
         let (bytes_in, bytes_out) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
         // What it writes, to its end: then its exit code.
         let screen = async {
-            while let Some((stream, b)) = output.recv().await {
+            loop {
+                let wrote = tokio::select! {
+                    wrote = output.recv() => wrote,
+                    _ = over.at.cancelled() => return (ws_tx, false),
+                };
+                let Some((stream, b)) = wrote else { return (ws_tx, true) };
                 *used.lock() = std::time::Instant::now();
                 bytes_out.fetch_add(b.len() as u64, Ordering::Relaxed);
                 let mut m = Vec::with_capacity(b.len() + 1);
@@ -380,7 +407,6 @@ impl Apps {
                     return (ws_tx, false);
                 }
             }
-            (ws_tx, true)
         };
         let resize_id = id.clone();
         let resizes = Resizes::new();
@@ -437,18 +463,20 @@ impl Apps {
                 }
             }
         };
-        let outcome = tokio::select! {
+        let mut outcome = tokio::select! {
             r = screen => Some(r),
             _ = keys => None,
             _ = signaller => None,
             _ = resizer => None,
             _ = idle => None,
             _ = tokio::time::sleep(EXEC_MAX) => None,
-            _ = gone.cancelled() => None,
+            // (`screen` ends with it too, and gives back what says why. Not when its client has
+            // stopped reading.)
+            _ = async { over.at.cancelled().await; tokio::time::sleep(crate::open::SAID_WITHIN).await } => None,
         };
         end.bytes_in = bytes_in.load(Ordering::Relaxed);
         end.bytes_out = bytes_out.load(Ordering::Relaxed);
-        if let Some((mut ws_tx, true)) = outcome {
+        if let Some((ws_tx, true)) = &mut outcome {
             // The streams end a moment before the runtime says it exited.
             for _ in 0..20 {
                 end.exit = runtime.exec_exit(&id).await;
@@ -462,6 +490,9 @@ impl Apps {
         }
         if end.exit.is_none() {
             self.hang_up(id);
+        }
+        if let (Some((ws_tx, false)), Some(why)) = (&mut outcome, over.why()) {
+            crate::open::say(ws_tx, Some(refuse(why.into())), why).await;
         }
         drop(target);
         end

@@ -343,8 +343,8 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
   secret shown once, keeping its id and rules. The old credential stops at once, and so do the
   tokens it got, unless `keep_old_for_s` (at most a week) keeps it working while the automation
   moves over. What those tokens hold open (live events, a followed CI log; "What's open asks
-  again") ends with them, within about a minute, or when that while is over; what they hold open in
-  roll apps isn't asked about yet. A leaked old secret still revokes the client while it works.
+  again") ends with them, within about a minute, or when that while is over (in roll apps, an hour
+  after it was opened). A leaked old secret still revokes the client while it works.
 - **From the CLI:** `roll token client create <name> [rules] [--public-key ci.pub.pem]` (rules
   as `roll token create` takes them; the key an openssl PEM, Ed25519 or P-256, or a JWK; without
   one, roll makes a secret and shows it once), `roll token client list` and
@@ -3736,9 +3736,8 @@ a laptop) ends at once on the node that cut them off and within about a minute o
 ("What's open asks again", below), or within that minute everywhere when their sessions were kept.
 
 Revoking one of a person's sessions, or their signing out, isn't this. It ends what was opened from
-that session, normally within about a minute ("What's open asks again"), but not a shell, a command,
-a tunnel, a dashboard terminal or a followed log in roll apps, nor what they opened from another session, with a token or over SSH. To
-end open shells too, cut the person off. Neither takes back what they copied: after removing
+that session, normally within about a minute ("What's open asks again"), but not what they opened from
+another session, with a token or over SSH. To end that too, cut the person off. Neither takes back what they copied: after removing
 somebody you don't trust, restart the services they had shells in and change their secrets.
 
 It answers `{user, ended: {tokens, connections, machine_clients, approvals, sessions?,
@@ -3780,6 +3779,22 @@ ends them, whichever product's they are.
   node that owns what's asked about. So a node that hangs ends what only it can say, not what others
   have open. While there's no place to ask, the last yes holds for ten minutes at most.
 
+**What people work in** in roll apps (a shell, a command, a tunnel, a dashboard terminal, a followed
+log) is held to the same, and cut less readily:
+
+- what was taken away ends it within the minute: a token revoked, rotated away or narrowed so that no
+  rule reaches the service, a session signed out, a role lost, a person cut off. So do rights that were
+  for a while when that's over: a rule's hours, a temporary rule, an elevation; and a bot's turn when
+  the token that asked for it runs out;
+- a token that only ran out ends it an hour after it was opened, not at once;
+- while there's no answer, the last yes holds for ten minutes.
+
+Whoever has it open is told why in a sentence: a shell's last line, a command's error (never an exit
+code of its own), a tunnel's last message, a followed log's last line. For all but a followed log the service's
+activity says once that it was ended (`access.ended`): whose it was, what it was and where, never what
+ran in it. A
+dashboard terminal's shell itself goes on without a viewer until it has been idle for ten minutes.
+
 An event stream just ends: a client that asks for it again, as the dashboard does, is told by the
 gate why not. A WebSocket says it in its last message, which `roll preview forward` and `swap`
 print. On several nodes the one the client is connected to asks about an event stream, and the one
@@ -3789,8 +3804,6 @@ What isn't asked about here:
 
 - the workspace's live feed and the link of roll secrets' gateway, which ask by themselves
   (docs/workspace.md, "The live feed"; docs/secrets.md);
-- roll apps' streams (a shell, a command, a tunnel, a dashboard terminal, a followed log), which end
-  by themselves or with their person's cut-off;
 - what a product's own credential opened: a queue's or Redis' over HTTP, a stream's API key, a
   machine's link;
 - what a visitor of a preview or an app has open there, a WebSocket too: it never passes this gate;
