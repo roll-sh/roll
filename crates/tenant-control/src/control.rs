@@ -254,7 +254,7 @@ impl Control {
         let Some(Allowance { account, plan, limits: Some(l), .. }) = self.allowance(of)? else { return Ok(None) };
         let held = self.catalog.held(&account)?;
         Ok(Some(Standing {
-            plan, databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes,
+            plan: (!l.is_for_all()).then_some(plan), databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes,
             all_bytes: held.all_bytes, max_all_bytes: l.all_bytes(), stops_at_bytes: l.hard_bytes(),
             stops_from_ms: self.catalog.stops(&account, l.hard_bytes())?.passed(held.all_bytes).filter(|ms| *ms < i64::MAX),
         }))
@@ -283,7 +283,12 @@ impl Control {
             let account = payer.await;
             match me.said(&account, true) {
                 Some(room) => room,
-                None => me.asks.ask(&account).await.or_else(|| me.said(&account, false)).unwrap_or_default(),
+                None => {
+                    let began = Instant::now();
+                    let room = me.asks.ask(&account).await.or_else(|| me.said(&account, false)).unwrap_or_default();
+                    tracing::info!(product = me.product().name, account, ms = began.elapsed().as_millis() as u64, "a database that is opened asked what its account may do");
+                    room
+                }
             }
         });
         match tokio::time::timeout(WAITS, &mut asked).await {

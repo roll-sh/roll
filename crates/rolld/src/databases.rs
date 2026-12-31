@@ -93,6 +93,12 @@ fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A plan whose limits both products have (`ROLL_DATABASES_PLAN`): one that has none isn't one. (Empty is as if it weren't set.)
+pub fn a_plan(s: &str) -> Result<String, String> {
+    let has = |product| tenant_control::Limits::of(product, s).is_some();
+    if s.is_empty() || has(sqlite_control::PRODUCT) && has(mysql_control::PRODUCT) { Ok(s.into()) } else { Err("free, pro, team or scale; leave it out for no limits".into()) }
+}
+
 /// What a worker of a small database holds that no other shares.
 const WORKER_MB: usize = 8;
 
@@ -297,13 +303,37 @@ impl Databases {
         }
     }
 
-    /// What an account may have is its plan's, of each product by itself. Without billing nothing is limited, nor are
-    /// roll's own accounts.
-    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+    /// What an account may have is its plan's, of each product by itself. Without billing it's what `plan` has, for every account
+    /// (`ROLL_DATABASES_PLAN`), or nothing is limited. roll's own accounts never are: `orgs` knows them with billing and without.
+    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>, orgs: &Arc<crate::billing::Orgs>, plan: Option<&str>) {
+        use roll_billing::Directory;
         use tenant_control::{Allowance, For, Limits, PRICES};
-        let Some(billing) = billing else { return };
+        /// An account's plan, what it may have, and whether it's at its spend cap.
+        type Terms = Arc<dyn Fn(tenant_control::Product, &str) -> Result<(String, Option<Limits>, bool), String> + Send + Sync>;
+        let terms: Terms = match (billing, plan) {
+            (Some(billing), _) => Arc::new(move |product, account| {
+                let terms = billing.terms_of(account).map_err(|e| e.to_string())?;
+                let limits = if billing.is_unlimited(account, &terms) { None } else { Limits::of(product, &terms.plan.id) };
+                // (What isn't charged for is under no cap.)
+                let capped = PRICES.is_some() && match billing.check_spend(account) {
+                    Ok(()) => false,
+                    Err(roll_billing::Error::SpendCap(_)) => true,
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok((terms.plan.id, limits, capped))
+            }),
+            (None, Some(plan)) => {
+                let (orgs, plan) = (orgs.clone(), plan.to_string());
+                Arc::new(move |product, account| {
+                    // (Neither a person nor an org: a database that nobody pays for, which only the operator makes.)
+                    let own = roll_billing::kind_of(account) == "other" || orgs.internal(account)?.is_some();
+                    Ok((plan.clone(), if own { None } else { Limits::of(product, &plan).map(Limits::for_all) }, false))
+                })
+            }
+            (None, None) => return,
+        };
         for (kind, control) in self.controls() {
-            let (ws, billing) = (workspace.clone(), billing.clone());
+            let (ws, terms) = (workspace.clone(), terms.clone());
             let product = control.product();
             control.allowances(Box::new(move |of| {
                 let project = match of {
@@ -319,15 +349,7 @@ impl Databases {
                         Some(a) => a,
                     },
                 };
-                let terms = billing.terms_of(&account).map_err(|e| e.to_string())?;
-                let limits = if billing.is_unlimited(&account, &terms) { None } else { Limits::of(product, &terms.plan.id) };
-                let plan = terms.plan.id;
-                // (What isn't charged for is under no cap.)
-                let capped = PRICES.is_some() && match billing.check_spend(&account) {
-                    Ok(()) => false,
-                    Err(roll_billing::Error::SpendCap(_)) => true,
-                    Err(e) => return Err(e.to_string()),
-                };
+                let (plan, limits, capped) = terms(product, &account)?;
                 Ok(Some(Allowance { account, plan, limits, capped }))
             }));
         }

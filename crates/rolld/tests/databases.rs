@@ -266,6 +266,158 @@ async fn an_accounts_plan_says_how_many_databases_it_has() {
     assert_eq!(status, StatusCode::CREATED, "{d}");
 }
 
+/// People who signed in, each with a project of theirs.
+struct Person<'a> {
+    rolld: &'a Rolld,
+    http: Client,
+    session: (String, String),
+    project: String,
+}
+
+impl Person<'_> {
+    async fn new<'a>(rolld: &'a Rolld, outbox: &Path, name: &str, admin: bool) -> Person<'a> {
+        let http = Client::new();
+        let cookie = common::sign_in(&http, &rolld.api, ADMIN, outbox, json!({ "email": format!("{name}@example.com"), "admin": admin })).await;
+        let s: Value = http.get(format!("{}/v1/accounts/session", rolld.api)).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let mut p = Person { rolld, http, session: (cookie, s["csrf"].as_str().unwrap().to_string()), project: String::new() };
+        let (status, v) = p.ask(Method::POST, "/v1/workspace/projects", json!({ "name": name })).await;
+        assert!(status.is_success(), "{status} {v}");
+        p.project = v["id"].as_str().unwrap().into();
+        p
+    }
+
+    async fn ask(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = self.http.request(method, format!("{}{path}", self.rolld.api)).header("cookie", &self.session.0).header("x-roll-csrf", &self.session.1);
+        if !self.project.is_empty() {
+            req = req.header("x-roll-project", &self.project);
+        }
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        (r.status(), r.json().await.unwrap_or_default())
+    }
+
+    /// A new database of theirs: its id.
+    async fn makes(&self, kind: &str) -> String {
+        let (status, d) = self.ask(Method::POST, &format!("/v1/{kind}/databases"), json!({ "name": "d" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{kind}: {d}\n{}", self.rolld.started.tail());
+        d["id"].as_str().unwrap().into()
+    }
+
+    /// What the refusal of another one says.
+    async fn makes_no_more(&self, kind: &str) -> String {
+        let (status, no) = self.ask(Method::POST, &format!("/v1/{kind}/databases"), json!({ "name": "d" })).await;
+        assert!(status == StatusCode::CONFLICT && no["code"] == "limit_reached", "{kind}: {status} {no}");
+        no["error"].as_str().unwrap().into()
+    }
+
+    /// Whether 2 MB more fit in one of theirs; else what is said.
+    async fn grows(&self, kind: &str, id: &str) -> Result<(), String> {
+        let sql = match kind {
+            "sqlite" => "CREATE TABLE large AS SELECT randomblob(2000000) AS a",
+            _ => "CREATE TABLE large AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) SELECT RANDOM_BYTES(1000) AS a, RANDOM_BYTES(1000) AS b FROM n",
+        };
+        let (status, v) = self.ask(Method::POST, &format!("/v1/{kind}/databases/{id}/query"), json!({ "sql": sql })).await;
+        if status.is_success() { Ok(()) } else { Err(v.to_string()) }
+    }
+
+    async fn may_have(&self, kind: &str, id: &str) -> Value {
+        let (status, v) = self.ask(Method::GET, &format!("/v1/{kind}/databases/{id}/usage"), Value::Null).await;
+        assert!(status.is_success(), "{status} {v}");
+        v["account"].clone()
+    }
+}
+
+/// Without billing a setting says which plan's limits every account has, in each product by itself: how many databases, and how much they
+/// store. Nobody is told of a plan to change to. roll's own accounts have no limit, and without the setting nobody has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_billing_every_account_has_one_plans_limits() {
+    let home = tempfile::tempdir().unwrap();
+    let outbox = home.path().join("outbox");
+    // (Orgs are roll code's.)
+    let rolld = start_with(home.path(), &[("ROLL_PRODUCTS", "sqlite,mysql,code"), ("ROLL_DATABASES_PLAN", "free"), ("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap())]).await;
+    let (ada, bob, root) = (Person::new(&rolld, &outbox, "ada", false).await, Person::new(&rolld, &outbox, "bob", false).await, Person::new(&rolld, &outbox, "root", true).await);
+    for (kind, most) in [("mysql", 10i64), ("sqlite", 100)] {
+        let catalog = code_sql::Db::open_sqlite(&home.path().join(format!("{kind}.db")), code_sql::SqliteOptions::default()).unwrap();
+        // Ada has as many as she may. (All but two of them are only in the catalog.)
+        let first = ada.makes(kind).await;
+        let more = "INSERT INTO databases (id, name, region, tenant, history_days, protected, size_bytes, created_ms, account) SELECT ?1, ?1, region, ?1, 0, 0, 0, created_ms, account FROM databases WHERE id = ?2";
+        for i in 0..most - 2 {
+            catalog.execute(more, code_sql::params![format!("x-{i}"), &first]).unwrap();
+        }
+        ada.makes(kind).await;
+        let no = ada.makes_no_more(kind).await;
+        assert_eq!(no, format!("an account may have {most} roll {kind} databases, and this account has {most}: delete one"));
+        let has = ada.may_have(kind, &first).await;
+        assert_eq!((&has["plan"], &has["databases"], &has["max_databases"]), (&Value::Null, &json!(most), &json!(most)), "{has}");
+        ada.grows(kind, &first).await.unwrap();
+
+        // Bob stores as much as he may, and so does an admin, whose account is roll's own.
+        for (who, is_limited) in [(&bob, true), (&root, false)] {
+            let id = who.makes(kind).await;
+            catalog.execute("UPDATE databases SET size_bytes = 500 * 1048576 WHERE id = ?1", [&id]).unwrap();
+            let stored = "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes) VALUES (?1, ?2, 0, 0, 0, 0, 0, 500 * 1048576) ON CONFLICT (id, day) DO UPDATE SET stored_bytes = excluded.stored_bytes";
+            catalog.execute(stored, code_sql::params![&id, code_sql::now_ms() / 86_400_000]).unwrap();
+            if is_limited {
+                let no = who.makes_no_more(kind).await;
+                assert_eq!(no, format!("an account may store 500 MB in roll {kind}, and this account's databases there store 500 MB: delete what isn't needed"));
+                let no = who.grows(kind, &id).await.unwrap_err();
+                assert!(no.contains(if kind == "sqlite" { "SQLITE_FULL" } else { "1114" }) && !no.contains("plan"), "{no}");
+            } else {
+                assert_eq!(who.may_have(kind, &id).await, Value::Null);
+                who.grows(kind, &id).await.unwrap();
+                who.makes(kind).await;
+            }
+        }
+    }
+
+    // What she makes with a token of hers is hers, and not the operator's: a project, and an org with one.
+    let rules = json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "allow", "admin": "allow" } }]);
+    let (status, t) = ada.ask(Method::POST, "/v1/access/tokens", json!({ "name": "hers", "rules": rules })).await;
+    assert!(status.is_success(), "{status} {t}");
+    let token = t["token"].as_str().or(t["secret"].as_str()).unwrap_or_else(|| panic!("{t}")).to_string();
+    let with_token = async |method: Method, path: &str, project: Option<&str>, body: Value| {
+        let mut req = Client::new().request(method, format!("{}{path}", rolld.api)).bearer_auth(&token);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        let (status, v) = (r.status(), r.json::<Value>().await.unwrap_or_default());
+        assert!(status.is_success(), "{path}: {status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    with_token(Method::POST, "/v1/orgs", None, json!({ "name": "adas" })).await;
+    for at in [json!({ "name": "by-token" }), json!({ "name": "in-her-org", "org": "adas" })] {
+        let project = with_token(Method::POST, "/v1/workspace/projects", None, at.clone()).await["id"].as_str().unwrap().to_string();
+        // (She has as many as she may already. The org has none yet.)
+        let free = at["org"].is_string();
+        let made = Client::new().post(format!("{}/v1/mysql/databases", rolld.api)).bearer_auth(&token).header("x-roll-project", &project).json(&json!({ "name": "d" })).send().await.unwrap();
+        let (status, v) = (made.status(), made.json::<Value>().await.unwrap());
+        if !free {
+            assert!(status == StatusCode::CONFLICT && v["code"] == "limit_reached", "{at}: {status} {v}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::CREATED, "{at}: {v}");
+        let usage = with_token(Method::GET, &format!("/v1/mysql/databases/{}/usage", v["id"].as_str().unwrap()), None, Value::Null).await;
+        assert_eq!((&usage["account"]["databases"], &usage["account"]["max_databases"]), (&json!(1), &json!(10)), "{at}: {usage}");
+    }
+
+    // (Set to nothing it's as if it weren't set.)
+    let home = tempfile::tempdir().unwrap();
+    let outbox = home.path().join("outbox");
+    let rolld = start_with(home.path(), &[("ROLL_DATABASES_PLAN", ""), ("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap())]).await;
+    let ada = Person::new(&rolld, &outbox, "ada", false).await;
+    let mut id = String::new();
+    for _ in 0..11 {
+        id = ada.makes("mysql").await;
+    }
+    assert_eq!(ada.may_have("mysql", &id).await, Value::Null);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_tried_out_is_there_for_admins_alone() {
     is_there_for_admins_alone("sqlite", "mysql").await;

@@ -504,7 +504,8 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
                 let a = &u["account"];
                 if a.is_object() {
                     let of = |k: &str| a[k].as_f64().unwrap_or(0.0);
-                    println!("the {} plan has {} roll {} databases and {}; this account has {}, with {}", s(&a["plan"]), of("max_databases"), p.name(), bytes(of("max_stored_bytes")), of("databases"), bytes(of("stored_bytes")));
+                    let has = a["plan"].as_str().map_or("an account may have".into(), |plan| format!("the {plan} plan has"));
+                    println!("{has} {} roll {} databases and {}; this account has {}, with {}", of("max_databases"), p.name(), bytes(of("max_stored_bytes")), of("databases"), bytes(of("stored_bytes")));
                 }
             })
         }

@@ -220,7 +220,7 @@ pub struct Counts {
 
 pub(crate) const FULL: &str = "the database may not grow any further: what is there can be read, deleted and dropped";
 
-pub(crate) const NO_WRITES: &str = "this account's databases store too much with their history, so nothing can be written for now: keep a shorter history, delete a database for good, or change the plan";
+pub(crate) const NO_WRITES: &str = "this account's databases store too much with their history, so nothing can be written for now: keep a shorter history, or delete a database for good";
 
 /// How a request left its connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

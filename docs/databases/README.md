@@ -774,7 +774,15 @@ Its plan's, for each product by itself: a full roll mysql is in nobody's way in 
 **Decided** by the user on 2026-12-27, for both. roll mysql has fewer databases, as nobody makes one there for each of
 their agents or users, and the same storage, as it costs the same.
 
-roll's own accounts have no limit, and neither has a rolld without billing.
+**Without billing** every account has the limits of the plan that `ROLL_DATABASES_PLAN` names (`--databases-plan`), in both products; without
+that setting nothing is limited, as on a rolld of one's own. The fleet sets `free` until billing is on, and then each account's own plan
+decides. Nothing else of a plan holds then: there are no prices and no cap, and nobody is told to change a plan they don't have
+(`usage` has `plan: null`). Nor has an account a smaller part of a node: each may use the whole of one account's share, of which
+billing leaves a free one a quarter. On roll.sh whoever needs more than that writes to team@roll.sh. (The refusals
+don't say so: a rolld of one's own gives the same ones.)
+
+roll's own accounts have no limit, with billing and without: an admin's, the org that has roll's own names, an org that the operator made
+(`Orgs::internal` in `crates/rolld/src/billing.rs`), and the operator's projects. A person can't make a database without a project.
 
 - **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
   three times as many (proposed).
