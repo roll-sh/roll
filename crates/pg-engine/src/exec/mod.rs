@@ -827,7 +827,7 @@ pub struct ExecCtx<'a> {
     /// of each, for the estimates a run makes (`explain::cte_estimate`).
     pub cte_plans: RefCell<HashMap<usize, Rc<crate::sql::explain::CtePlan>>>,
     /// The orders readers count on, by plan node (`widths::expect`): checked builds.
-    pub expected: RefCell<HashMap<usize, widths::Order>>,
+    pub expected: RefCell<HashMap<usize, (Arc<Plan>, widths::Order)>>,
     /// Checked builds: the plans whose values of the row outside were checked (by address).
     pub named: RefCell<HashMap<usize, ()>>,
     pub work: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
