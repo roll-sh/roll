@@ -83,18 +83,6 @@ impl Unknown {
     }
 }
 
-/// An address, or an IPv6 one's /64 within its /48: those are one customer's, as a rule.
-fn from(ip: Option<IpAddr>) -> Who {
-    match ip.map(|ip| ip.to_canonical()) {
-        Some(IpAddr::V6(a)) => {
-            let net = |bits: u32| IpAddr::V6((u128::from(a) >> (128 - bits) << (128 - bits)).into()).to_string();
-            Who::new(&net(48), &net(64))
-        }
-        Some(v4) => Who::new(&v4.to_string(), &v4.to_string()),
-        None => Who::new("", ""),
-    }
-}
-
 /// Why a body isn't read on.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 enum Refused {
@@ -152,7 +140,7 @@ pub async fn count(State(u): State<Arc<Unknown>>, req: Request, next: Next) -> R
     if !u.counts(&req) {
         return next.run(req).await;
     }
-    let (who, oauth) = (from((u.ip)(&req)), req.uri().path().starts_with("/v1/access/oauth/"));
+    let (who, oauth) = (Who::address((u.ip)(&req)), req.uri().path().starts_with("/v1/access/oauth/"));
     let shared = Arc::new(Shared::default());
     let req = req.map(|body| {
         let left = body.size_hint().exact();

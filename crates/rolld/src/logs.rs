@@ -891,28 +891,44 @@ pub fn watch_bodies(access: &Arc<roll_access::Access>) {
     });
 }
 
-/// Publishes how often each product's requests had to wait for room in the last minute, and were refused for want of it, or as too
-/// large (docs/cloud/README.md, "What requests take of a node"). A product without any writes no line.
-pub fn watch_room(room: &Arc<budget::room::Room>) {
-    if !json_on() {
-        return;
-    }
-    let room = Arc::downgrade(room);
-    tokio::spawn(async move {
-        let mut last = std::collections::HashMap::new();
-        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
-        loop {
-            tick.tick().await;
-            let Some(room) = room.upgrade() else { return };
-            for p in room.products() {
-                let now = p.crowded();
-                let was = last.insert(p.name, now).unwrap_or_default();
-                if now != was {
-                    write_line(line("INFO", "metrics", "room", room_fields(p.name, now, was)));
+/// How often each product's requests had to wait for room in the last minute, and were refused for want of it, or as too large
+/// (docs/cloud/README.md, "What requests take of a node"). A product without any writes no line.
+pub struct RoomMetrics {
+    room: Arc<budget::room::Room>,
+    last: std::sync::Mutex<std::collections::HashMap<&'static str, budget::room::Crowded>>,
+}
+
+impl RoomMetrics {
+    /// Every minute from now on; `flush` once more when the node stops.
+    pub fn start(room: &Arc<budget::room::Room>) -> Arc<RoomMetrics> {
+        let m = Arc::new(RoomMetrics { room: room.clone(), last: Default::default() });
+        if json_on() {
+            let weak = Arc::downgrade(&m);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+                loop {
+                    tick.tick().await;
+                    let Some(m) = weak.upgrade() else { return };
+                    m.flush();
                 }
+            });
+        }
+        m
+    }
+
+    pub fn flush(&self) {
+        if !json_on() {
+            return;
+        }
+        let mut last = self.last.lock().unwrap();
+        for p in self.room.products() {
+            let now = p.crowded();
+            let was = last.insert(p.name, now).unwrap_or_default();
+            if now != was {
+                write_line(line("INFO", "metrics", "room", room_fields(p.name, now, was)));
             }
         }
-    });
+    }
 }
 
 fn room_fields(product: &str, now: budget::room::Crowded, was: budget::room::Crowded) -> Map<String, Value> {

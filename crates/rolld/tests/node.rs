@@ -129,6 +129,45 @@ async fn json_access_lines_have_the_route_and_no_secrets() {
     assert!(["RuntimeLate", "late_over_50_ms", "stop_ms"].iter().all(|n| stopped[0][*n].is_u64()) && stopped[0]["_aws"].is_object(), "{}", stopped[0]);
 }
 
+/// What a real node's requests take is of its one room: those to roll code's MCP server and what git hosts deliver show in its count,
+/// which a node writes once more as it stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roll_codes_requests_take_from_the_nodes_room() {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let home = tempfile::tempdir().unwrap();
+    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap().to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
+    let env = [
+        ("ROLL_PRODUCTS", "code"),
+        ("ROLL_LOG_FORMAT", "json"),
+        ("ROLL_GITHUB_APP_ID", "1"),
+        ("ROLL_GITHUB_PRIVATE_KEY", key.as_str()),
+        ("ROLL_GITHUB_WEBHOOK_SECRET", "webhook-secret"),
+        ("ROLL_GITHUB_APP_SLUG", "roll-test"),
+        ("ROLL_GITHUB_API_URL", "http://127.0.0.1:9/api"),
+        ("ROLL_GITHUB_WEB_URL", "http://127.0.0.1:9/git"),
+    ];
+    let (mut rolld, _) = start(home.path(), &env).await;
+    let http = reqwest::Client::new();
+    rolld.info(&http).await;
+    let signature = format!("sha256={}", "ab".repeat(32));
+    for (path, mib) in [("/v1/code/mcp", 17), ("/v1/code/github/webhook", 26)] {
+        let r = http.post(format!("{}{path}", rolld.api)).header("x-hub-signature-256", &signature).body(vec![b' '; mib << 20]).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 413, "{path}");
+    }
+    unsafe { libc::kill(rolld.child.id() as i32, libc::SIGTERM) };
+    let exited = Instant::now();
+    while rolld.child.try_wait().unwrap().is_none() {
+        assert!(exited.elapsed() < Duration::from_secs(30), "rolld didn't stop");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let lines: Vec<Value> = rolld.stdout.lock().unwrap().iter().map(|l| serde_json::from_str(l).unwrap()).filter(|l: &Value| l["msg"] == "room").collect();
+    for product in ["code-mcp", "webhooks"] {
+        let counted: u64 = lines.iter().filter(|l| l["product"] == product).filter_map(|l| l["RequestsTooLarge"].as_u64()).sum();
+        assert_eq!(counted, 1, "{product}: {lines:#?}");
+    }
+}
+
 /// A mock OpenAI embeddings server on a free loopback port: every request's `Authorization`.
 async fn mock_openai() -> (String, Arc<Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

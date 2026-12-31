@@ -867,7 +867,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
 | `GateBodiesTooLarge`, `GateBodiesBusy` | Count | `service` | requests whose body the gate didn't read (docs/permissions.md, "What the gate reads of a body"): too long, or while as much was being read already. A minute without one has no line |
-| `RequestsWaited`, `RequestsRefused`, `RequestsTooLarge` | Count | `service`, `product` | how often requests to a product waited for room for their body, found none, or were larger than one may be ("What requests take of a node"). A minute without any has no line |
+| `RequestsWaited`, `RequestsRefused`, `RequestsTooLarge` | Count | `service`, `product` | how often requests to a product waited for room for their body, found none, or were larger than one may be ("What requests take of a node"). A minute without any has no line; a node that stops writes what is left |
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 
@@ -896,6 +896,8 @@ is in the table below. It is a quarter of what the process has: the container's 
 | Who takes from the room | The most for one account |
 | --- | --- |
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
+| what git hosts deliver to roll code | 256 MiB for one address |
+| `/v1/code/mcp`'s messages | 128 MiB; without a valid token as in the next row, counted apart |
 | whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet

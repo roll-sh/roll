@@ -670,6 +670,14 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Until it's ready (`announce`, below). (Unsealing it may take people hours, before this.)
     code_sql::starting(true);
+    // What requests' bodies take (docs/cloud/README.md, "What requests take of a node"): one room for every product. Beside
+    // another process of this node it has half.
+    let room = match args.request_room_mb {
+        Some(mb) => budget::room::Room::new(mb << 20),
+        None => budget::room::Room::of_memory((supervise::total_memory_mb().unwrap_or(16 << 10) as usize) << 20),
+    };
+    room.halve(listen::held());
+    let room_metrics = logs::RoomMetrics::start(&room);
     // Each product on starts here (ROLL_PRODUCTS); one that's off binds nothing and runs nothing.
     let postgres = match on.on(Product::Postgres) {
         true => Some(start_postgres(&args, &home, &storage).await?),
@@ -689,7 +697,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             // They copy only what's at home in a project of the repository's, as the workspace says
             // once it's open (below).
             let data = code_preview::RollData::new(postgres.as_ref().map(|p| p.control.clone()), redis.as_ref().map(|r| r.control.clone()), std::sync::Arc::new(code_secrets.clone()));
-            Some(start_code(&args, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone(), check_keys.clone()).await?)
+            Some(start_code(&args, &room, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone(), check_keys.clone()).await?)
         }
         false => None,
     };
@@ -949,14 +957,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Scoped tokens, approvals, audit and OAuth (access.rs): the evaluator joins the gate.
     let secrets_envs = access::SecretsEnvs::default();
     let packages_slot = access::PackagesSlot::default();
-    // What requests' bodies take (docs/cloud/README.md, "What requests take of a node"): one room for every product. Beside
-    // another process of this node it has half.
-    let room = match args.request_room_mb {
-        Some(mb) => budget::room::Room::new(mb << 20),
-        None => budget::room::Room::of_memory((supervise::total_memory_mb().unwrap_or(16 << 10) as usize) << 20),
-    };
-    room.halve(listen::held());
-    logs::watch_room(&room);
     auth.count_unknown(&room);
     let access = access::open(
         &args,
@@ -1925,6 +1925,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         tracing::error!("some roll code MCP calls' audit rows weren't written before shutdown");
         unstored.get_or_insert_with(|| anyhow::anyhow!("some roll code MCP calls' audit rows weren't written"));
     }
+    room_metrics.flush();
     logs::stop_ends();
     info!("shut down");
     ended?;
@@ -2151,8 +2152,10 @@ where
 
 /// Open roll code on `storage` with its flags, and start its reviewer, webhooks, GitHub App,
 /// checks and previews (`data`: what previews branch).
+#[allow(clippy::too_many_arguments)]
 async fn start_code(
     args: &Args,
+    room: &std::sync::Arc<budget::room::Room>,
     auth: &auth::Auth,
     home: &std::path::Path,
     storage: &StorageConfig,
@@ -2167,6 +2170,7 @@ async fn start_code(
         bots_full_access: args.bots_full_access,
         admin_token: args.code_token.clone().filter(|t| !t.is_empty()),
         operator_token: auth.token(),
+        room: Some(room.clone()),
         git_url: args.code_git_url.clone().unwrap_or_else(|| default_git_url(&args.web_url, std::env::var_os("ROLL_WEB_URL").is_some_and(|v| !v.is_empty()), &code_public)),
         api_url: code_public,
         web_url: args.web_url.clone(),

@@ -3354,7 +3354,10 @@ caller's behalf. Responses are plain JSON, or server-sent events when the reques
 POST   /v1/code/mcp     JSON-RPC: initialize (→ Mcp-Session-Id header), ping, tools/list, tools/call;
                         400 without a session (or a bad MCP-Protocol-Version), 404 unknown/ended session or
                         another token's session, 401 a revoked or invalid token (the session ends),
-                        403 a browser Origin other than the web app's or the API's.
+                        403 a browser Origin other than the web app's or the API's,
+                        413 a request over 16 MiB (without a valid token: 401 over 64 KiB), 408 one that took too
+                        long to arrive, 503 with Retry-After while the node has no room for it. A batch has at
+                        most 100 messages (400).
                         Accept: text/event-stream only → 200 text/event-stream: one `message` event per
                         response, `:` keep-alive comments every 15 s while a call runs (initialize still
                         answers JSON; notifications alone still 202); 429 when the caller already holds
