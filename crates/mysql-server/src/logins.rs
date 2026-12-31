@@ -4,10 +4,8 @@
 //! opens hundreds of connections gets them all, a few at a time. When all places are taken the
 //! oldest login goes: an honest one is over in milliseconds, so it is somebody's who says nothing.
 //!
-//! **Whose turn it is to have a user looked up** ([`Logins::strangers_turn`], [`Logins::customers_turn`]). That is asked of the catalog, which has
-//! few connections for it, and each question keeps a thread. Those whose password nobody has checked yet have a line of their own, so
-//! that a session which wakes never stands behind them; in it each network has one place, so that who asks from many connections isn't
-//! asked for sooner. In the customers' line each database has one.
+//! **Whose user is looked up** ([`Logins::stranger`]): each network has one place among those whose password nobody has checked
+//! yet, so that who asks from many connections isn't asked for sooner.
 
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -30,9 +28,6 @@ pub(crate) struct Logins {
     each: usize,
     state: Mutex<State>,
     long: Semaphore,
-    /// Whose turn it is among strangers, and among those who are logged in.
-    strangers: Semaphore,
-    customers: Semaphore,
 }
 
 #[derive(Default)]
@@ -48,15 +43,15 @@ struct Network {
     share: Arc<Semaphore>,
     /// Its clients, at work or waiting.
     here: usize,
-    /// One of them at a time stands in line for a look at the users.
+    /// One of them at a time has a user looked up.
     asks: Arc<Semaphore>,
 }
 
-/// Somebody's turn to have users looked up, until it is dropped.
-pub(crate) struct Turn<'l> {
-    _all: SemaphorePermit<'l>,
-    _mine: OwnedSemaphorePermit,
-    _here: Option<Here<'l>>,
+/// The one of a network whose user is looked up, until it is dropped: that may be later than its client leaves.
+pub(crate) struct Stranger {
+    of: Arc<Logins>,
+    network: IpAddr,
+    _one: OwnedSemaphorePermit,
 }
 
 /// A login's place, until it is dropped.
@@ -85,13 +80,7 @@ fn network(from: IpAddr) -> IpAddr {
 
 impl Logins {
     pub fn new(most: usize, each: usize) -> Logins {
-        Logins { most: most.max(1), each: each.max(1), state: Mutex::default(), long: Semaphore::new(LONG_KB), strangers: Semaphore::new(1), customers: Semaphore::new(1) }
-    }
-
-    /// `n` lookups at a time for customers, instead of one.
-    pub fn with_lookups(mut self, n: usize) -> Logins {
-        self.customers = Semaphore::new(n.max(1));
-        self
+        Logins { most: most.max(1), each: each.max(1), state: Mutex::default(), long: Semaphore::new(LONG_KB) }
     }
 
     fn here(&self, from: IpAddr) -> (Here<'_>, Arc<Semaphore>, Arc<Semaphore>, usize) {
@@ -106,16 +95,26 @@ impl Logins {
     }
 
     /// For somebody at `from` whose password isn't checked yet.
-    pub async fn strangers_turn(&self, from: IpAddr) -> Turn<'_> {
+    pub async fn stranger(self: &Arc<Self>, from: IpAddr) -> Stranger {
         let (here, _, asks, _) = self.here(from);
-        let mine = asks.acquire_owned().await.expect("nobody closes it");
-        Turn { _all: self.strangers.acquire().await.expect("nobody closes it"), _mine: mine, _here: Some(here) }
+        let one = asks.acquire_owned().await.expect("nobody closes it");
+        // (`here` counts until this does.)
+        if let Some(n) = self.state.lock().networks.get_mut(&here.network) {
+            n.here += 1;
+        }
+        Stranger { of: self.clone(), network: here.network, _one: one }
     }
 
-    /// For a session of a database that somebody logged in to; `its` is that database's.
-    pub async fn customers_turn(&self, its: Arc<Semaphore>) -> Turn<'_> {
-        let mine = its.acquire_owned().await.expect("nobody closes it");
-        Turn { _all: self.customers.acquire().await.expect("nobody closes it"), _mine: mine, _here: None }
+    /// One less of this network.
+    fn leaves(&self, network: IpAddr, waits: bool) {
+        let mut s = self.state.lock();
+        s.waiting -= waits as usize;
+        if let Some(n) = s.networks.get_mut(&network) {
+            n.here -= 1;
+            if n.here == 0 {
+                s.networks.remove(&network);
+            }
+        }
     }
 
     /// A place, once the network has one in its share. `None`: too many wait already.
@@ -170,14 +169,13 @@ impl Drop for Login<'_> {
 
 impl Drop for Here<'_> {
     fn drop(&mut self) {
-        let mut s = self.of.state.lock();
-        s.waiting -= self.waits as usize;
-        if let Some(n) = s.networks.get_mut(&self.network) {
-            n.here -= 1;
-            if n.here == 0 {
-                s.networks.remove(&self.network);
-            }
-        }
+        self.of.leaves(self.network, self.waits);
+    }
+}
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        self.of.leaves(self.network, false);
     }
 }
 
@@ -209,34 +207,16 @@ mod tests {
         assert!(s.active.is_empty() && s.networks.is_empty() && s.waiting == 0);
     }
 
-    /// Who asks from many connections has one place in the line, and customers don't stand in it.
+    /// Who asks from many connections has one place among strangers.
     #[tokio::test]
-    async fn a_stranger_waits_for_as_many_as_there_are_networks() {
+    async fn a_network_has_one_user_looked_up_at_a_time() {
         let l = Arc::new(Logins::new(64, 64));
         let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
-        let first = l.strangers_turn(ip(1)).await;
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut all = Vec::new();
-        for from in [1, 1, 1, 1, 2, 1, 3] {
-            let (l, order) = (l.clone(), order.clone());
-            all.push(tokio::spawn(async move {
-                let _turn = l.strangers_turn(ip(from)).await;
-                order.lock().push(from);
-                tokio::task::yield_now().await;
-            }));
-            tokio::task::yield_now().await;
-        }
-        // Nobody's turn yet; a customer's it is at once, though each of a database's waits for the one before.
-        let its = Arc::new(Semaphore::new(1));
-        drop(tokio::time::timeout(Duration::from_secs(1), l.customers_turn(its)).await.expect("nobody is before it"));
-        assert!(order.lock().is_empty());
+        let soon = |n| tokio::time::timeout(Duration::from_millis(50), l.stranger(ip(n)));
+        let first = l.stranger(ip(1)).await;
+        assert!(soon(1).await.is_err() && soon(2).await.is_ok());
         drop(first);
-        for t in all {
-            t.await.unwrap();
-        }
-        let order = order.lock();
-        let at = |n: u8| order.iter().position(|o| *o == n).unwrap();
-        assert!(at(2) <= 2 && at(3) <= 3, "{order:?}");
+        assert!(soon(1).await.is_ok());
         assert!(l.state.lock().networks.is_empty());
     }
 

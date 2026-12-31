@@ -257,6 +257,7 @@ impl Engine {
         };
         let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
         if let Some(o) = place.as_ref().filter(|o| o.lease == lease && o.tenant == d.tenant) {
+            o.db.store().keeps(d.keeps());
             return Ok((o.ask()?, lease, d.tenant));
         }
         if let Some(old) = place.take() {
@@ -269,8 +270,9 @@ impl Engine {
             if let Some(g) = &guard {
                 g.settle();
             }
+            store.keeps(d.keeps());
             let was = size_of(&store).unwrap_or_default();
-            let db = self.over(id, &payer, store)?;
+            let db = self.over(id, &payer, store, was - d.size_bytes)?;
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
@@ -292,8 +294,9 @@ impl Engine {
         Ok((asked?, lease, tenant))
     }
 
-    /// SQL for database `id` over its open `store`. Its process starts with the first request.
-    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
+    /// SQL for database `id` over its open `store`, which has `grown` since the catalog counted it. Its process starts with the first
+    /// request.
+    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db, grown: i64) -> Result<Arc<Db>> {
         let who = who(id, payer);
         let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
@@ -301,7 +304,7 @@ impl Engine {
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
         if let Some(c) = self.control.get().and_then(Weak::upgrade) {
-            tell(&db, c.room(&payer.account));
+            tell(&db, c.room(&payer.account).after(grown));
         }
         Ok(db)
     }
@@ -326,7 +329,8 @@ impl Engine {
                 // It is used again.
                 continue;
             }
-            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone()).ok() };
+            let grown = || Some(size_of(db.store())? - self.control.get()?.upgrade()?.catalog.live(&id).ok()?.size_bytes);
+            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone(), grown().unwrap_or(0)).ok() };
             if let Some(next) = next {
                 (o.db, o.asked) = (next.clone(), Arc::default());
                 let asked = o.asked.clone();
@@ -365,9 +369,6 @@ impl Engine {
         o.db.close();
         let size_bytes = size_of(o.db.store());
         let store = o.db.store();
-        if let Ok(Some(d)) = self.tokens.catalog().find(id) {
-            store.keeps(d.keeps());
-        }
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
             // (Its last write may still be on its way.)
@@ -383,7 +384,7 @@ impl Engine {
 
 /// What a database may do from now on.
 fn tell(db: &Db, room: Room) {
-    db.may_grow(room.grows);
+    db.may_grow(room.left);
     db.may_write(room.writes);
 }
 
@@ -454,6 +455,10 @@ impl tenant_control::Engine for Engine {
             tell(&o.db, room);
             Some(())
         });
+    }
+
+    fn keeps(&self, id: &str, tenant: &str, keeps: Duration) {
+        self.look(id, |o| (o.tenant == tenant).then(|| o.db.store().keeps(keeps)));
     }
 
     fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {

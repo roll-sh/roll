@@ -10222,3 +10222,67 @@ async fn an_oauth_request_with_a_nul_is_malformed() {
     let (s, v) = register("https://a.example/cb").await;
     assert!(s == StatusCode::CREATED && v.get("client_uri").is_none(), "{v}");
 }
+
+/// `POST /v1/access/check` says what the gate does, for every route that names something in its path: with a rule for the environment
+/// it's about, for another one, and where the policy refuses that environment to everybody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_answers_as_the_gate_for_every_route() {
+    let d = Arc::new(Daemon::new(0));
+    let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
+    gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(d.access.clone())));
+    // (Not a call of an upstream's tool: the gate says of one nobody pinned that it isn't there.)
+    let own = |r: &&roll_access::catalog::Row| !r.route.ends_with('/') && !matches!(r.act, roll_access::catalog::Act::Pinned(_));
+    let rows = roll_access::catalog::rows().iter().filter(own).map(|r| (r.method, r.route));
+    let routes: std::collections::BTreeSet<(&'static str, &'static str)> = rows.chain(roll_access::catalog::prefix_reviewed_routes()).filter(|(_, r)| r.contains('{') && !r.contains("{*")).collect();
+    let all = json!({ "read": "allow", "write": "allow", "delete": "allow", "deploy": "allow", "admin": "allow", "reveal": "allow" });
+    let of = |env: &str| json!([{ "product": "*", "resources": "*", "environments": [env], "actions": all }]);
+    let (here, _) = d.token(of("staging"), json!({})).await;
+    let (elsewhere, _) = d.token(of("other"), json!({})).await;
+    let (everywhere, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": all }]), json!({})).await;
+    let routes: Vec<_> = routes.into_iter().collect();
+    let tokens = [("its environment's", here), ("another's", elsewhere), ("any", everywhere)];
+    let (mut wrong, mut allowed, mut refused) = (Vec::new(), 0, 0);
+    for never in [json!([]), json!([
+        { "product": "apps", "environments": ["staging"], "actions": ["read", "write", "delete", "deploy", "admin", "reveal"] },
+        { "product": "secrets", "environments": ["staging"], "actions": ["read", "write", "delete", "admin", "reveal"] },
+        { "product": "previews", "environments": ["preview"], "actions": ["read", "write", "delete", "admin", "reveal"] },
+    ])] {
+        let (s, v) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // (Side by side: there are thousands.)
+        let guardrails = never.as_array().unwrap().len();
+        let parts = routes.chunks(routes.len().div_ceil(8)).map(|part| {
+            let (d, gate, tokens, part) = (d.clone(), gate.clone(), tokens.clone(), part.to_vec());
+            tokio::spawn(async move {
+                let (mut wrong, mut allowed, mut refused) = (Vec::new(), 0, 0);
+                for (method, route) in part {
+                    let method = if method == "*" { "GET" } else { method };
+                    let path = route.split('/').map(|p| if p == "{env}" || p == "{environment}" { "staging" } else if p.starts_with('{') { "x1" } else { p }).collect::<Vec<_>>().join("/");
+                    let router = axum::Router::new().route(route, axum::routing::any(|| async { "" })).layer(axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check));
+                    for (whose, token) in &tokens {
+                        let req = Request::builder().method(method).uri(&path).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+                        let r = router.clone().oneshot(req.body(Body::from("{}")).unwrap()).await.unwrap();
+                        let status = r.status();
+                        let why = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).chars().take(110).collect::<String>();
+                        // (A list that is kept to what a token reaches was let in: this one answers with nothing to keep.)
+                        let let_in = status == StatusCode::OK || why.contains("unfilterable");
+                        let (s, c) = d.call(token, Method::POST, "/v1/access/check", Some(json!({ "method": method, "path": path, "body": {} }))).await;
+                        assert_eq!(s, StatusCode::OK, "{method} {path}: {c}");
+                        *if let_in { &mut allowed } else { &mut refused } += 1;
+                        if let_in != (c["decision"] == "allow") {
+                            wrong.push(format!("{method} {route} ({whose} rule, {guardrails} guardrails): check says {}, the gate {}", c["decision"], if let_in { "lets it in" } else { &why }));
+                        }
+                    }
+                }
+                (wrong, allowed, refused)
+            })
+        });
+        for part in parts.collect::<Vec<_>>() {
+            let (w, a, r) = part.await.unwrap();
+            wrong.extend(w);
+            (allowed, refused) = (allowed + a, refused + r);
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), allowed + refused, wrong.join("\n"));
+    assert!(allowed > 100 && refused > 1000, "{allowed} {refused}");
+}

@@ -111,6 +111,10 @@ pub fn replconf_cmd(_cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 /// REPLICAOF host port | NO ONE.
 pub fn replicaof(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    // It's answered once it's stored, which a transaction that's half done can't wait for.
+    if matches!(cx.mode, crate::engine::Mode::Exec) {
+        return Err(Error::new("ERR REPLICAOF isn't possible inside a transaction"));
+    }
     let repl = cx.eng.host.as_ref().map(|h| h.replication()).unwrap_or_default();
     if !repl.failover_state.is_empty() && repl.failover_state != "no-failover" {
         return Err(Error::new("ERR REPLICAOF not allowed while failing over."));
@@ -127,8 +131,8 @@ pub fn replicaof(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let Some(port) = parse_i64(&args[2]).filter(|p| (0..=65535).contains(p)) else { return Err(Error::new("ERR Invalid master port")) };
     let host = lossy(&args[1]);
-    // (Not one whose data was refused: that link waits, up to an hour, and is asked for again now.)
-    if master.as_ref().is_some_and(|m| m.host.eq_ignore_ascii_case(&host) && m.port as i64 == port && m.refused.is_none()) {
+    // (A link that isn't up starts over: with a password that was changed, or without waiting any longer.)
+    if master.as_ref().is_some_and(|m| m.host.eq_ignore_ascii_case(&host) && m.port as i64 == port && (m.link_up || m.sync_in_progress)) {
         return Ok(R::status("OK Already connected to specified master"));
     }
     // A name is only looked up when the link connects, which checks what it resolves to.

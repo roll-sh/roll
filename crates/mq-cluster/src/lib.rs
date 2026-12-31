@@ -404,7 +404,8 @@ impl Cluster {
                 return;
             }
             // Deleted queues only: a queue's log refuses lease epochs older than its last owner's,
-            // and a deleted lease starts over at 1 (a new queue of that name has a new log).
+            // and that of a deleted lease goes by the time alone, which two nodes may see a second apart
+            // (a new queue of that name has a new log).
             if let Ok(None) = c.meta.get(kind, &mq_core::meta::key(&[&vhost, &name])).await {
                 debug!(queue = %key, "giving up the lease of a deleted queue");
                 c.nodes.retire(&key);

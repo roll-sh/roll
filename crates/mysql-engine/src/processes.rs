@@ -8,7 +8,7 @@ use crate::access::account::{ROLL, Who};
 use crate::api::{Access, Killer, Login};
 use mysql_types::{Error, Result};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,6 +34,12 @@ pub struct Process {
 }
 
 impl Process {
+    /// What it takes in memory.
+    pub fn size(&self) -> usize {
+        let attributes: usize = self.attributes.iter().map(|(n, v)| 2 * size_of::<String>() + n.len() + v.len()).sum();
+        size_of::<Process>() + self.user.len() + self.host.len() + self.database.as_ref().map_or(0, String::len) + self.info.as_ref().map_or(0, String::len) + attributes
+    }
+
     /// A connection whose session has been asleep for `seconds`.
     pub fn asleep(login: &Login, database: Option<String>, seconds: u64) -> Process {
         Process { seconds, ..Process::of(login, database) }
@@ -63,6 +69,8 @@ pub trait Sleepers: Send + Sync {
 pub struct Processes {
     awake: Mutex<BTreeMap<u32, Arc<Running>>>,
     sleepers: Option<Arc<dyn Sleepers>>,
+    /// How many lists are made or sent now that weren't asked whether there is room ([`Processes::list`]).
+    lists: Arc<AtomicUsize>,
     /// Connections there have been, and the most at once.
     pub started: AtomicU64,
     pub most: AtomicUsize,
@@ -70,7 +78,7 @@ pub struct Processes {
 
 impl Processes {
     pub fn new(sleepers: Option<Arc<dyn Sleepers>>) -> Processes {
-        Processes { awake: Mutex::default(), sleepers, started: AtomicU64::new(0), most: AtomicUsize::new(0) }
+        Processes { awake: Mutex::default(), sleepers, lists: Arc::default(), started: AtomicU64::new(0), most: AtomicUsize::new(0) }
     }
 
     pub fn enter(&self, login: &Login, killer: Killer) -> Arc<Running> {
@@ -101,6 +109,36 @@ impl Processes {
         let mut all: BTreeMap<u32, Process> = self.sleepers.iter().flat_map(|s| s.list()).map(|p| (p.id, p)).collect();
         all.extend(self.awake.lock().unwrap().values().map(|r| (r.id, r.seen())));
         all.into_values().collect()
+    }
+
+    /// A place among the SHOW PROCESSLIST that aren't asked whether there is room, until it's dropped. With all of them taken by clients
+    /// that don't read, the next one is asked like any statement.
+    pub fn list(&self) -> Option<List> {
+        self.lists.try_update(Relaxed, Relaxed, |n| (n < LISTS).then_some(n + 1)).ok().map(|_| List(self.lists.clone()))
+    }
+
+    /// Those a user may see ([`Processes::seen_by`]), by id, without what is long: what one that is awake does is read when its turn comes
+    /// ([`Processes::now`]).
+    pub fn brief(&self, by: &Login, others: bool) -> Vec<Process> {
+        let mut all: BTreeMap<u32, Process> = self.sleepers.iter().flat_map(|s| s.list()).filter(|p| reaches(by, others, p.id, &p.user)).map(|p| (p.id, Process { attributes: Vec::new(), ..p })).collect();
+        for r in self.awake.lock().unwrap().values() {
+            let now = r.now.lock().unwrap();
+            let p = &now.process;
+            if reaches(by, others, r.id, &p.user) {
+                all.insert(r.id, Process { id: p.id, user: p.user.clone(), host: p.host.clone(), database: p.database.clone(), command: "Sleep", seconds: 0, state: "", info: None, attributes: Vec::new() });
+            }
+        }
+        all.into_values().collect()
+    }
+
+    /// What a connection of [`Processes::brief`] does now: as it is there if it has fallen asleep, and `None` if it has gone. So it is if it's
+    /// another user's now (COM_CHANGE_USER keeps the id): who asked may see only what this one did.
+    pub fn now(&self, was: &Process) -> Option<Process> {
+        let awake = self.awake.lock().unwrap().get(&was.id).cloned();
+        match awake {
+            Some(r) => Some(r.seen()).filter(|p| p.user == was.user),
+            None => self.sleepers.as_ref().and_then(|s| s.user(was.id)).filter(|user| *user == was.user).map(|_| was.clone()),
+        }
     }
 
     /// How many there are. (One that wakes this moment may count twice: it is asleep until it has.)
@@ -225,6 +263,18 @@ fn shown(text: &[u8]) -> Option<String> {
 /// A command at work.
 pub struct Busy(Arc<Running>);
 
+/// So many of a database there may be.
+const LISTS: usize = 16;
+
+/// [`Processes::list`]
+pub struct List(Arc<AtomicUsize>);
+
+impl Drop for List {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.change(|p| (p.command, p.state, p.info) = ("Sleep", "", None), true);
@@ -267,6 +317,19 @@ mod tests {
         let all = Processes::new(Some(others.clone()));
         let (a, r) = (all.enter(&app, Killer::default()), all.enter(&reader, Killer::default()));
         let busy = a.command("Query", b"SELECT 1");
+        // In parts: what is long is read when its turn comes, and one that has fallen asleep since is there still.
+        let brief = all.brief(&app, true);
+        assert!(brief.len() == 3 && brief.iter().all(|p| p.info.is_none() && p.attributes.is_empty()));
+        assert_eq!(all.now(&brief[0]).unwrap().info.as_deref(), Some("SELECT 1"));
+        let other = Processes::new(None);
+        let theirs = other.enter(&reader, Killer::default());
+        let was = other.brief(&reader, false).remove(0);
+        assert!(other.now(&was).is_some());
+        other.leave(&theirs);
+        let _admins = other.enter(&login(2, "admin", Access::Full), Killer::default());
+        assert!(other.now(&was).is_none(), "the same connection, and another user's");
+        assert_eq!(all.now(&brief[2]).unwrap().database.as_deref(), Some("shop"));
+        assert!(all.now(&Process { id: 9, ..brief[2].clone() }).is_none());
         let seen: Vec<_> = all.seen_by(&app, true).into_iter().map(|p| (p.id, p.host, p.command, p.info)).collect();
         assert_eq!(seen, [
             (1, "10.0.0.1:5001".into(), "Query", Some("SELECT 1".into())),

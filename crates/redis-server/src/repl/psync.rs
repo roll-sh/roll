@@ -8,6 +8,7 @@
 
 use super::{Backlog, Follower};
 use crate::database::{Database, Upstream, new_replid};
+use crate::follows::{Entry, Whom};
 use crate::persist::SnapshotCodec;
 use crate::snapshot::RdbCodec;
 use bytes::{Bytes, BytesMut};
@@ -17,11 +18,15 @@ use redis_proto::Reply;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub use redis_engine::commands::replication::{ReplicaConf, replconf};
+
+/// The port a primary lists for a database that follows it from something other than a connection, which
+/// would say on which one this server listens.
+pub(crate) const DEFAULT_PORT: u16 = 6379;
 
 /// The most a database keeps as backlog for replicas attached with Redis' protocol, whatever its
 /// `repl-backlog-size` (that's its default): databases share the node's memory.
@@ -96,25 +101,41 @@ pub fn backlog_ttl_cron(db: &Database, ttl_s: i64, now: i64) {
     }
 }
 
+fn managed(primary: &str) -> Reply {
+    Reply::error(format!("ERR this is a read replica of the database {primary}: follow that one"))
+}
+
+/// PSYNC ... FAILOVER: the primary this database follows hands over to it. It's a primary itself before the
+/// PSYNC is answered ([`start`]).
+pub async fn accept_failover(db: &Arc<Database>, args: &[Bytes]) -> Result<(), Reply> {
+    if !(eq(&args[0], "psync") && args.len() > 3 && eq(&args[3], "failover")) {
+        return Ok(());
+    }
+    match db.upstream.lock().as_ref() {
+        None => return Err(Reply::error("ERR PSYNC FAILOVER can't be sent to a master.")),
+        Some(u) if !u.user => return Err(managed(&u.host)),
+        Some(_) => {}
+    }
+    if !lossy(&args[1]).eq_ignore_ascii_case(&db.replid.lock()) {
+        return Err(Reply::error("ERR PSYNC FAILOVER replid must match my replid."));
+    }
+    tracing::info!("MASTER MODE enabled (failover request)");
+    switch(db, None, 0).await
+}
+
 /// SYNC / PSYNC replid offset: a partial resynchronization from the backlog when it holds the
 /// replica's offset under our replication id (or the previous one, up to where it is valid),
 /// else a full one from a snapshot taken at a stream offset.
 pub fn start(db: &Arc<Database>, args: &[Bytes], conf: &ReplicaConf) -> Result<Start, Reply> {
     let psync = eq(&args[0], "psync");
-    if psync && args.len() > 3 && eq(&args[3], "failover") {
-        if db.upstream.lock().is_none() {
-            return Err(Reply::error("ERR PSYNC FAILOVER can't be sent to a master."));
-        }
-        if !lossy(&args[1]).eq_ignore_ascii_case(&db.replid.lock()) {
-            return Err(Reply::error("ERR PSYNC FAILOVER replid must match my replid."));
-        }
-        tracing::info!("MASTER MODE enabled (failover request)");
-        unset_master(db);
-    }
     if db.failover.lock().is_some() {
         return Err(Reply::error("NOMASTERLINK Can't SYNC while failing over"));
     }
     let upstream = db.upstream.lock().clone();
+    // It reads its primary's log, and hands nothing on.
+    if let Some(u) = upstream.as_ref().filter(|u| !u.user && u.port == 0) {
+        return Err(managed(&u.host));
+    }
     if let Some(u) = upstream
         && u.follower.upgrade().is_some_and(|f| !f.connected.load(Ordering::SeqCst))
     {
@@ -231,6 +252,18 @@ impl std::fmt::Display for NotPublic {
 impl std::error::Error for NotPublic {}
 
 impl MasterConf {
+    /// With the login that's configured now.
+    fn of(db: &Database, host: String, port: u16, listening_port: u16) -> MasterConf {
+        let eng = db.engine(0);
+        let c = &eng.cfg;
+        let given = |s: &String| Some(s.clone()).filter(|s| !s.is_empty());
+        MasterConf { host, port, user: given(&c.masteruser), pass: given(&c.masterauth), listening_port, refused_addr: c.refused_addr }
+    }
+
+    fn whom(&self, history: Option<String>) -> Whom {
+        Whom { host: self.host.clone(), port: self.port, user: self.user.clone(), pass: self.pass.clone(), history }
+    }
+
     /// Connect to the primary, on every connect and reconnect: its name is looked up once, and
     /// only the addresses that were checked are tried.
     async fn connect(&self) -> anyhow::Result<TcpStream> {
@@ -248,23 +281,105 @@ impl MasterConf {
 /// Follow a Redis primary (REPLICAOF host port, or FAILOVER handing over to `host`): the
 /// database becomes a read-only replica whose link reconnects until promoted or stopped.
 pub fn follow(db: &Arc<Database>, host: String, port: u16, listening_port: u16) -> Arc<Follower> {
-    let (user, pass, refused_addr) = {
-        let eng = db.engine(0);
-        let c = &eng.cfg;
-        (Some(c.masteruser.clone()).filter(|s| !s.is_empty()), Some(c.masterauth.clone()).filter(|s| !s.is_empty()), c.refused_addr)
-    };
+    follow_conf(db, MasterConf::of(db, host, port, listening_port))
+}
+
+fn follow_conf(db: &Arc<Database>, conf: MasterConf) -> Arc<Follower> {
     let f = Follower::new(db.clone());
-    *db.upstream.lock() = Some(Upstream { host: host.clone(), port, follower: Arc::downgrade(&f), user: true });
-    tokio::spawn(f.clone().follow_redis(MasterConf { host, port, user, pass, listening_port, refused_addr }));
+    f.clone().begin(conf);
     f
+}
+
+/// How soon after another change of whom the same database follows the next one is stored.
+const BETWEEN_CHANGES: Duration = Duration::from_secs(1);
+
+/// Follow `to`, or nobody: REPLICAOF. When it returns that's stored with the database
+/// ([`crate::persist::Shipper::follow`]). Somebody who's no longer followed is taken out before the first
+/// write is let in here: following them again after a crash would replace it. An error, for the client:
+/// it isn't done.
+pub async fn switch(db: &Arc<Database>, to: Option<(String, u16)>, listening_port: u16) -> Result<(), Reply> {
+    let me = db.clone();
+    // (Not left halfway by a client that hangs up.)
+    let done = crate::persist::to_its_end("a change of whom a redis database follows", async move {
+        let mut last = me.following.lock().await;
+        let shipper = me.durability.lock().as_ref().map(|d| d.shipper.clone());
+        // (Being unloaded, it may have let go of who stores it already.)
+        anyhow::ensure!(!me.closed.load(Ordering::SeqCst), "the database is leaving this server");
+        // (A script may hold the engine for long: nothing that waits for it is on a thread others need.)
+        let db = me.clone();
+        let conf = match to {
+            Some((host, port)) => Some(tokio::task::spawn_blocking(move || MasterConf::of(&db, host, port, listening_port)).await?),
+            None => None,
+        };
+        if let Some(s) = &shipper {
+            // (Nobody else's writes on this server are stored while this is.)
+            if let Some(last) = *last {
+                tokio::time::sleep_until(last + BETWEEN_CHANGES).await;
+            }
+            *last = Some(tokio::time::Instant::now());
+            let s = s.upgrade().ok_or_else(|| anyhow::anyhow!("this server is stopping"))?;
+            s.follow(&me, conf.as_ref().map(|c| c.whom(None)).as_ref()).await?;
+        }
+        let me = me.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(conf) = conf else { return unset_master(&me) };
+            stop_following(&me);
+            follow_conf(&me, conf);
+            // (Unloaded meanwhile, it isn't stopped by that any more. Whom it follows is stored.)
+            if shipper.is_some_and(|s| s.upgrade().is_none_or(|s| !s.ships(&me))) {
+                stop_following(&me);
+            }
+            me.replicas_reset.notify_waiters();
+        })
+        .await?;
+        Ok(())
+    });
+    done.await.map_err(|e| {
+        tracing::warn!(db = db.id, error = %e, "whom a redis database follows couldn't be changed");
+        Reply::error("ERR this can't be stored just now, so it isn't done: try again")
+    })
+}
+
+/// After a load: go on following whom the database followed, whose stream it has up to `last_ms`.
+pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, last_ms: i64) {
+    match entry {
+        Entry::Nobody => {}
+        Entry::Primary(w) => {
+            {
+                let mut eng = db.engine(0);
+                eng.cfg.masteruser = w.user.unwrap_or_default();
+                eng.cfg.masterauth = w.pass.unwrap_or_default();
+            }
+            let conf = MasterConf::of(db, w.host, w.port, DEFAULT_PORT);
+            let f = Follower::new(db.clone());
+            if w.history.is_some() {
+                // (The day it stays awake without a primary goes on, too.)
+                f.last_contact.store(last_ms.max(0) as u64, Ordering::Relaxed);
+                f.link_changed.store(last_ms.max(0) as u64, Ordering::Relaxed);
+            }
+            *f.history.lock() = w.history;
+            f.begin(conf);
+        }
+        Entry::Unreadable => {
+            // It isn't a primary by itself, whoever it was.
+            tracing::error!(db = db.id, "whom a redis database follows can't be read with this server's keys");
+            let f = Follower::new(db.clone());
+            *f.refused.lock() = Some("whom this database follows can't be read here: say it again with REPLICAOF, or REPLICAOF NO ONE".into());
+            f.set_state("connect");
+            *db.upstream.lock() = Some(Upstream { host: "unknown".into(), port: 0, follower: Arc::downgrade(&f), user: true });
+            // (Until somebody does, or the database leaves.)
+            tokio::spawn(async move { f.stop.notified().await });
+        }
+    }
 }
 
 /// Stop following and become a primary again (`replicationUnsetMaster`): the old history stays
 /// valid up to here.
 pub fn unset_master(db: &Database) {
     let upstream = db.upstream.lock().take();
-    if let Some(f) = upstream.and_then(|u| u.follower.upgrade()) {
-        f.promote();
+    match upstream.and_then(|u| u.follower.upgrade()) {
+        Some(f) => f.promote(),
+        None => db.as_primary(),
     }
     shift_replid(db);
     db.replicas_reset.notify_waiters();
@@ -343,6 +458,11 @@ fn hand_over(db: &Arc<Database>, host: String, port: u16, listening_port: u16) {
 }
 
 impl Follower {
+    fn begin(self: Arc<Self>, conf: MasterConf) {
+        *self.db.upstream.lock() = Some(Upstream { host: conf.host.clone(), port: conf.port, follower: Arc::downgrade(&self), user: true });
+        tokio::spawn(self.follow_redis(conf));
+    }
+
     /// Follow a Redis primary until [`Follower::promote`] / [`Follower::stop`], reconnecting
     /// every second like Redis' replication cron, with partial resynchronization when the
     /// primary's backlog still has our offset.
@@ -361,8 +481,11 @@ impl Follower {
                 _ = stopped => return,
                 r = self.redis_link(&conf) => {
                     if self.connected.swap(false, Ordering::SeqCst) {
-                        self.link_changed.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
-                        refusals = 0;
+                        let now = redis_engine::util::now_ms() as u64;
+                        // (A primary that hovers around what fits is up again after each copy, for a while.)
+                        if now.saturating_sub(self.link_changed.swap(now, Ordering::Relaxed)) >= STEADY_MS {
+                            refusals = 0;
+                        }
                     }
                     self.syncing.store(false, Ordering::Relaxed);
                     self.set_state("connect");
@@ -431,8 +554,11 @@ impl Follower {
             let replid = self.db.replid.lock();
             (replid.clone(), self.applied() + 1)
         };
-        let off = offset.to_string();
         let failing_over = self.db.failover.lock().as_ref().is_some_and(|f| f.in_progress);
+        // What's here is too much already: going on from it can only be refused again. All of the primary's
+        // data, as it is by now, may fit.
+        let whole = !failing_over && self.room().await?.is_full();
+        let (replid, off) = if whole { ("?".to_string(), "-1".to_string()) } else { (replid, offset.to_string()) };
         if failing_over {
             send(&mut wr, &[b"PSYNC", replid.as_bytes(), off.as_bytes(), b"FAILOVER"]).await?;
         } else {
@@ -452,6 +578,12 @@ impl Follower {
             if off > i64::MAX as u64 / 2 {
                 return Err(Refused("the primary's replication offset is out of range".into()).into());
             }
+            // The same history: the same server, with whatever it has now.
+            let another = self.history.lock().as_ref().is_some_and(|h| !h.eq_ignore_ascii_case(id));
+            let without = (redis_engine::util::now_ms() as u64).saturating_sub(self.last_contact.load(Ordering::Relaxed));
+            if another && without > WAITS_FOR_PRIMARY_MS {
+                return Err(unasked("the primary was out of reach for over a day"));
+            }
             self.set_state("sync");
             self.syncing.store(true, Ordering::Relaxed);
             // (Asked for again: a `REPLICAOF` in between leaves this one to it.)
@@ -465,7 +597,7 @@ impl Follower {
             // (The primary takes a replica that says nothing for `repl-timeout` for a dead one.)
             let taken = {
                 let fresh = Database::new(self.db.id.clone(), cfg, 1);
-                let taking = self.clone().take_over(id.to_string(), off, fresh, payload, limit);
+                let taking = self.clone().take_over(id.to_string(), off, fresh, payload, limit, another);
                 tokio::pin!(taking);
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
@@ -495,12 +627,26 @@ impl Follower {
         // (A copy whose link broke before all of it was stored.)
         if let Some(shipper) = self.shipper() {
             anyhow::ensure!(shipper.settled(&self.db).await?, "the database left this server");
+            // After a FAILOVER, it's only from here on that the target is followed.
+            let _turn = self.db.following.lock().await;
+            anyhow::ensure!(self.is_followed(), "this server follows somebody else, or nobody, by now");
+            let whom = conf.whom(Some(self.db.replid.lock().clone()));
+            if shipper.keeps_follows()
+                && shipper.follows(&self.db) != Entry::Primary(whom.clone())
+                && let Err(e) = shipper.follow(&self.db, Some(&whom)).await
+            {
+                // (The target is a primary by now, and wouldn't accept it again.)
+                anyhow::ensure!(failing_over, e);
+                tracing::warn!(db = self.db.id, error = %e, "whom a redis database follows since a failover isn't stored yet");
+            }
         }
         if failing_over {
             // The target took over: the failover is complete.
             self.db.clear_failover();
         }
         *self.refused.lock() = None;
+        *self.history.lock() = Some(self.db.replid.lock().clone());
+        self.up.store(true, Ordering::SeqCst);
         self.connected.store(true, Ordering::SeqCst);
         self.set_state("connected");
         let now = redis_engine::util::now_ms() as u64;
@@ -514,9 +660,12 @@ impl Follower {
         };
         wr.write_all(&ack(self.applied())).await?;
         let mut dbsel = self.selected.load(Ordering::SeqCst);
-        for o in self.apply_redis(&mut buf, &mut dbsel)? {
+        // (With the copy, if there was one.)
+        let mut room = self.room().await?;
+        for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
             wr.write_all(&ack(o)).await?;
         }
+        room.check(buf.len())?;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -527,11 +676,16 @@ impl Follower {
                     }
                     self.db.io.repl_in.fetch_add(n as u64, Ordering::Relaxed);
                     self.last_contact.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
-                    for o in self.apply_redis(&mut buf, &mut dbsel)? {
+                    for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
                         wr.write_all(&ack(o)).await?;
                     }
+                    room.check(buf.len())?;
                 }
                 _ = tick.tick() => {
+                    if let Some(eng) = self.db.try_engine(0) {
+                        room.look(&eng);
+                    }
+                    room.check(buf.len())?;
                     wr.write_all(&ack(self.applied())).await?;
                     let idle = redis_engine::util::now_ms() as u64 - self.last_contact.load(Ordering::Relaxed);
                     if idle > 60_000 {
@@ -542,6 +696,17 @@ impl Follower {
         }
     }
 
+    /// Whether it's still this link that the database follows somebody with.
+    fn is_followed(&self) -> bool {
+        self.db.upstream.lock().as_ref().is_some_and(|u| std::ptr::eq(u.follower.as_ptr(), self))
+    }
+
+    /// (A script may hold the engine.)
+    async fn room(&self) -> anyhow::Result<Room> {
+        let db = self.db.clone();
+        Ok(tokio::task::spawn_blocking(move || Room::of(&db.engine(0))).await?)
+    }
+
     /// Who stores this database, if anybody does.
     fn shipper(&self) -> Option<Arc<crate::persist::Shipper>> {
         self.db.durability.lock().as_ref()?.shipper.upgrade()
@@ -550,19 +715,24 @@ impl Follower {
     /// The database becomes what `payload` holds, a full copy of the primary's at its offset `off` of
     /// history `replid`, read into `fresh`: stored first, where it's stored at all
     /// ([`crate::persist::Shipper::replace`]). False: it stays as it is, following somebody else or
-    /// nobody by now, or being unloaded.
-    async fn take_over(self: Arc<Self>, replid: String, off: u64, fresh: Arc<Database>, payload: Bytes, limit: Option<u64>) -> anyhow::Result<bool> {
+    /// nobody by now, or being unloaded. `another`: it's of another history than what's here.
+    async fn take_over(self: Arc<Self>, replid: String, off: u64, fresh: Arc<Database>, payload: Bytes, limit: Option<u64>, another: bool) -> anyhow::Result<bool> {
         let link = self.links.load(Ordering::SeqCst);
         let (into, me) = (fresh.clone(), self.clone());
         let backlog = tokio::task::spawn_blocking(move || {
             load_full(&into, &payload, limit)?;
+            if another
+                && let Some(why) = crate::follows::strange(&me.db.engine(0), &into.engine(0))
+            {
+                return Err(unasked(why));
+            }
             // Like Redis replicas, keep a backlog: our replicas, and a failover, continue from it.
             anyhow::Ok(ensure_backlog(&me.db))
         })
         .await??;
         let me = self.clone();
         let wanted = move |engine: &redis_engine::Engine| {
-            let followed = me.db.upstream.lock().as_ref().is_some_and(|u| u.follower.ptr_eq(&Arc::downgrade(&me)));
+            let followed = me.is_followed();
             // (What runs on a blocking thread goes on when the link that began it has ended.)
             engine.replica && followed && me.links.load(Ordering::SeqCst) == link
         };
@@ -601,8 +771,9 @@ impl Follower {
     }
 
     /// Apply the complete commands in `buf`. Every byte counts in the offset, PINGs and
-    /// `REPLCONF GETACK` included; returns the offsets GETACKs asked to acknowledge.
-    fn apply_redis(&self, buf: &mut BytesMut, dbsel: &mut u16) -> anyhow::Result<Vec<u64>> {
+    /// `REPLCONF GETACK` included; returns the offsets GETACKs asked to acknowledge. `room` learns what the
+    /// database takes with them.
+    fn apply_redis(&self, buf: &mut BytesMut, dbsel: &mut u16, room: &mut Room) -> anyhow::Result<Vec<u64>> {
         let mut effects = Vec::new();
         let mut acks = Vec::new();
         let mut offset = self.applied();
@@ -639,6 +810,7 @@ impl Follower {
             self.db.publish_bytes(raw.slice(..consumed), *dbsel);
             self.selected.store(*dbsel, Ordering::SeqCst);
             self.applied.store(offset, Ordering::SeqCst);
+            room.look(&eng);
         }
         Ok(acks)
     }
@@ -656,8 +828,13 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// How long until the primary is asked again, after its data was refused `refusals` times without a copy
-/// in between: a minute, then twice as long each time, up to an hour.
+/// A copy that would begin by itself, and shouldn't.
+fn unasked(why: &str) -> anyhow::Error {
+    Refused(format!("{why}: the same REPLICAOF once more takes its data all the same")).into()
+}
+
+/// How long until the primary is asked again, after its data was refused `refusals` times without
+/// [`STEADY_MS`] of a link in between: a minute, then twice as long each time, up to an hour.
 fn asks_again(refusals: u32) -> Duration {
     Duration::from_secs((60 << (refusals - 1).min(6)).min(3600))
 }
@@ -666,6 +843,62 @@ fn asks_again(refusals: u32) -> Duration {
 fn copy_limit(cfg: &redis_engine::Config) -> Option<u64> {
     Some(if cfg.maxmemory_cap > 0 { cfg.maxmemory_cap } else { cfg.maxmemory }).filter(|n| *n > 0)
 }
+
+/// What a copy may take of `max`: a primary whose own maximum is the same can count a little more here.
+fn with_room(max: u64) -> u64 {
+    max + max / 8
+}
+
+/// Whether what a primary goes on sending still fits. The link ends as refused when it hasn't for a while
+/// ([`Room::WHILE`]), or by far. What's here stays, and can be read.
+struct Room {
+    /// The memory the database takes, and may take (`None`: any).
+    used: u64,
+    max: Option<u64>,
+    over: Option<Instant>,
+}
+
+impl Room {
+    /// (Much can be written and removed again in one go.)
+    const WHILE: Duration = Duration::from_secs(5);
+
+    fn of(eng: &redis_engine::Engine) -> Room {
+        Room { used: eng.used_memory() as u64, max: copy_limit(&eng.cfg), over: None }
+    }
+
+    fn look(&mut self, eng: &redis_engine::Engine) {
+        (self.used, self.max) = (eng.used_memory() as u64, copy_limit(&eng.cfg));
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        self.max.is_none_or(|max| bytes <= with_room(max))
+    }
+
+    fn is_full(&self) -> bool {
+        !self.fits(self.used)
+    }
+
+    /// `waiting`: bytes of a command that isn't all there yet. None that fits is longer than the database
+    /// may be.
+    fn check(&mut self, waiting: usize) -> anyhow::Result<()> {
+        let Some(max) = self.max else { return Ok(()) };
+        if !self.fits(waiting as u64) {
+            return Err(too_large(max));
+        }
+        if !self.is_full() {
+            self.over = None;
+            return Ok(());
+        }
+        let since = *self.over.get_or_insert_with(Instant::now);
+        if self.used > max + max / 4 || since.elapsed() >= Self::WHILE {
+            return Err(too_large(max));
+        }
+        Ok(())
+    }
+}
+
+/// A link that was up for so long starts counting refusals anew.
+const STEADY_MS: u64 = 3_600_000;
 
 fn too_large(limit: u64) -> anyhow::Error {
     Refused(format!("the primary's data takes more than the {} MB of memory this database may have", limit >> 20)).into()
@@ -677,10 +910,23 @@ const WAITS_FOR_PRIMARY_MS: u64 = 86_400_000;
 /// Whether the database follows a primary outside: it's in use then, whether or not anybody is connected.
 /// Not one that has been without its primary for a day (since it began to follow, if it never reached it):
 /// nobody seems to be moving anything.
-pub(crate) fn follows(db: &Database) -> bool {
+pub fn follows(db: &Database) -> bool {
     let Some(f) = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade()) else { return false };
     let without = (redis_engine::util::now_ms() as u64).saturating_sub(f.link_changed.load(Ordering::Relaxed));
     f.connected.load(Ordering::SeqCst) || f.syncing.load(Ordering::Relaxed) || without < WAITS_FOR_PRIMARY_MS
+}
+
+/// When a primary outside that the database follows was last heard (Unix ms), if it ever was.
+pub fn heard_ms(db: &Database) -> Option<u64> {
+    let f = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade())?;
+    Some(f.last_contact.load(Ordering::Relaxed)).filter(|ms| *ms > 0)
+}
+
+/// Whether following somebody went well in this stay: the link was up, or what the primary has was refused.
+/// (What it takes to load all of it is behind us.)
+pub fn went_well(db: &Database) -> bool {
+    let f = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade());
+    f.is_some_and(|f| f.up.load(Ordering::SeqCst) || f.refused.lock().is_some())
 }
 
 /// The link to a primary outside ends with the database's stay on this server: it holds all of its data.
@@ -697,6 +943,9 @@ async fn send(wr: &mut (impl AsyncWrite + Unpin), args: &[&[u8]]) -> anyhow::Res
     Ok(())
 }
 
+/// No answer in the handshake comes near it.
+const MAX_LINE: usize = 64 << 10;
+
 /// One reply line without its CRLF (a bare `\n` keepalive reads as an empty line).
 async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> anyhow::Result<String> {
     loop {
@@ -706,6 +955,7 @@ async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> any
             let l = l.strip_suffix(b"\r").unwrap_or(l);
             return Ok(String::from_utf8_lossy(l).into_owned());
         }
+        anyhow::ensure!(buf.len() <= MAX_LINE, "bad protocol from MASTER, a line without an end");
         let r = tokio::time::timeout(Duration::from_secs(60), rd.read_buf(buf)).await??;
         if r == 0 {
             anyhow::bail!("master closed the link");
@@ -714,8 +964,8 @@ async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> any
 }
 
 /// The snapshot after FULLRESYNC: `$<len>\r\n<bytes>` (disk-based) or `$EOF:<mark>\r\n<bytes><mark>`
-/// (diskless), after any `\n` keepalives sent while the primary prepares it. One larger than `limit` is
-/// refused, as soon as that shows.
+/// (diskless), after any `\n` keepalives sent while the primary prepares it. One larger than `limit` (and
+/// some room) is refused, as soon as that shows.
 async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, limit: Option<u64>) -> anyhow::Result<Bytes> {
     let header = loop {
         let l = read_line(rd, buf).await?;
@@ -723,7 +973,7 @@ async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, lim
             break l;
         }
     };
-    let within = |n: u64| limit.filter(|max| n > *max).map_or(Ok(()), |max| Err(too_large(max)));
+    let within = |n: u64| limit.filter(|max| n > with_room(*max)).map_or(Ok(()), |max| Err(too_large(max)));
     let Some(spec) = header.strip_prefix('$') else { anyhow::bail!("bad protocol from MASTER, the first byte is not '$': {header}") };
     if let Some(mark) = spec.strip_prefix("EOF:") {
         let mark = mark.as_bytes().to_vec();
@@ -771,7 +1021,7 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
                 if !d.keys.contains_key(&key[..]) {
                     d.insert_new(&key, entry);
                 }
-                over = limit.is_some_and(|max| eng.used_memory() as u64 > max);
+                over = limit.is_some_and(|max| eng.used_memory() as u64 > with_room(max));
                 if over {
                     return Err(RdbError::Corrupt("more than fits"));
                 }
@@ -780,7 +1030,7 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
         }
         Ok::<(), RdbError>(())
     });
-    if let Some(max) = limit.filter(|max| over || eng.used_memory() as u64 > *max) {
+    if let Some(max) = limit.filter(|max| over || eng.used_memory() as u64 > with_room(*max)) {
         return Err(too_large(max));
     }
     if let Some(i) = beyond {

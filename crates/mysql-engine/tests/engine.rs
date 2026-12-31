@@ -1492,7 +1492,7 @@ async fn a_full_database_reads_and_makes_room() {
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE u LIKE t; CREATE TABLE r (id INT) PARTITION BY HASH (id) PARTITIONS 2; INSERT INTO r VALUES (1), (2)").await;
     assert_eq!(c.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
-    s.engine.may_grow(false);
+    s.engine.may_grow(Some(0));
     for (sql, table) in [
         ("INSERT INTO t VALUES (5, 5)", "t"), ("REPLACE INTO t VALUES (1, 5)", "t"), ("INSERT INTO u SELECT * FROM t", "u"), ("UPDATE t SET v = 0", "t"), ("INSERT INTO t VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 9", "t"),
     ] {
@@ -1508,8 +1508,42 @@ async fn a_full_database_reads_and_makes_room() {
         let said = c.run(sql).await;
         assert!(!said.starts_with("1114"), "{sql}: {said}");
     }
-    s.engine.may_grow(true);
+    s.engine.may_grow(None);
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
+}
+
+/// What is left of an account's storage is an end that a statement comes to in the middle: nothing of it stays, and its transaction goes on.
+#[tokio::test]
+async fn a_database_grows_by_what_is_left() {
+    let s = Server::start().await;
+    let (mut c, mut d) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    for c in [&mut c, &mut d] {
+        c.run("SET cte_max_recursion_depth = 5000").await;
+    }
+    // (Without the number that its first row got.)
+    let plain = |said: String| said.lines().map(|l| l.split(" id ").next().unwrap()).collect::<Vec<_>>().join("\n");
+    let rows = |n: u32| format!("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < {n}) SELECT RANDOM_BYTES(1000) FROM r");
+    c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, b BLOB); CREATE TABLE child (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id) ON DELETE SET NULL)").await;
+    assert_eq!(plain(c.run(&format!("INSERT INTO t (b) {}; INSERT INTO child VALUES (1, 1), (2, 2)", rows(200))).await), "ok 200\nok 2");
+    s.engine.may_grow(Some(1 << 20));
+    let full = "1114 The table 't' is full";
+    // Alone it's too large, and with what others have open.
+    assert_eq!(c.run(&format!("INSERT INTO t (b) {}", rows(2000))).await, full);
+    assert_eq!(plain(c.run(&format!("BEGIN; INSERT INTO t (b) {}", rows(600))).await), "ok 0\nok 600");
+    assert_eq!(d.run(&format!("INSERT INTO t (b) {}", rows(600))).await, full);
+    assert_eq!(c.run(&format!("INSERT INTO t (b) {}", rows(600))).await, full);
+    assert_eq!(c.run("SELECT COUNT(*) FROM t; ROLLBACK").await, "800\nok 0");
+    // What was undone is there again for others.
+    assert_eq!(plain(d.run(&format!("INSERT INTO t (b) {}", rows(600))).await), "ok 600");
+    for (sql, table) in [(format!("CREATE TABLE w {}", rows(600)), "w"), ("ALTER TABLE t ADD KEY (b(700))".into(), "t"), ("ALTER TABLE t MODIFY b LONGBLOB".into(), "t"), ("UPDATE t SET b = RANDOM_BYTES(1000)".into(), "t")] {
+        assert_eq!(c.run(&sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    assert_eq!(c.run("SHOW TABLES LIKE 'w'; SELECT COUNT(*) FROM t").await, "800");
+    // It makes room, whatever it changes on its way.
+    s.engine.may_grow(Some(1));
+    assert_eq!(c.run("DELETE FROM t WHERE id = 1; SELECT t FROM child WHERE id = 1; CREATE TABLE fresh (id INT)").await, "ok 1\nNULL\nok 0");
+    s.engine.may_grow(None);
+    assert_eq!(plain(c.run(&format!("INSERT INTO t (b) {}", rows(2000))).await), "ok 2000");
 }
 
 /// What a program's variable, a parameter or a function's answer is given is as strict as a column; what is only
@@ -1734,7 +1768,7 @@ async fn a_database_that_takes_no_writes() {
     c.run("CREATE TEMPORARY TABLE own (id INT)").await;
     let mut none = s.connect(Some("test")).await;
     assert_eq!(none.run("BEGIN; UPDATE t SET v = 9 WHERE id = 99").await, "ok 0\nok 0");
-    s.engine.may_grow(false);
+    s.engine.may_grow(Some(0));
     s.engine.may_write(false);
     assert!(none.run("UPDATE t SET v = 9 WHERE id = 1").await.starts_with("1290 "));
     assert_eq!(none.run("ROLLBACK").await, "ok 0");
@@ -1748,7 +1782,7 @@ async fn a_database_that_takes_no_writes() {
     assert!(read.run("INSERT INTO t VALUES (7, 7)").await.starts_with("1290 "));
     assert_eq!(c.run("SELECT COUNT(*) FROM w; SET @a = 1; BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE; COMMIT; USE test").await, "3\nok 0\nok 0\n1\nok 0\nok 0");
     assert!(!c.run("SHOW TABLES").await.starts_with("1290"));
-    s.engine.may_grow(true);
+    s.engine.may_grow(None);
     assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
     assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
     assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
@@ -2648,4 +2682,58 @@ async fn a_list_is_the_same_for_everybody_who_reads_it() {
     c.run(&format!("CREATE VIEW v AS SELECT id, n, n IN (id, id + 2, 6) AS x, n IN ({long}) AS y FROM l")).await;
     assert_eq!(c.run("SELECT GROUP_CONCAT(a.x, b.x, a.y, b.y ORDER BY a.id) FROM v a JOIN v b ON b.id = a.id + 1").await, "1101,1110,1001,0111");
     assert_eq!(c.run("SELECT GROUP_CONCAT(id ORDER BY id) FROM v WHERE x AND y").await, "2,5");
+}
+
+/// Where MySQL looks for a text in each branch by one collation, and here the set is made first by another: nothing is changed or stored.
+#[tokio::test]
+async fn a_change_refuses_a_set_of_texts_with_another_collation() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9), b VARCHAR(9) COLLATE utf8mb4_bin, i INT); INSERT INTO t VALUES (1, 'a', 'a', 1), (2, 'A', 'A', 2); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    let asks = |c: &str| [format!("DELETE FROM t WHERE {c}"), format!("UPDATE t SET i = 3 WHERE {c}"), format!("INSERT INTO r SELECT id + 5, s, b, i FROM t WHERE {c}"), format!("CREATE TABLE n AS SELECT id FROM t WHERE {c}")];
+    for refused in [
+        "b NOT IN (SELECT s FROM r INTERSECT SELECT s FROM r)", "b IN (SELECT s FROM r EXCEPT SELECT 'b')", "b = ANY (SELECT s FROM r EXCEPT ALL SELECT s FROM r)",
+        "s <> ALL (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT b FROM r UNION SELECT s FROM r)", "(i, b) IN (SELECT i, s FROM r INTERSECT SELECT i, s FROM r)",
+        "b IN ((SELECT s FROM r INTERSECT SELECT s FROM r) UNION SELECT 'x')",
+    ] {
+        for sql in asks(refused) {
+            let said = c.run(&sql).await;
+            assert!(said.starts_with("1235 ") && said.contains("COLLATE"), "{sql}: {said}");
+        }
+        assert!(!c.run(&format!("SELECT id FROM t WHERE {refused}")).await.starts_with("1235 "), "{refused}");
+    }
+    assert_eq!(c.run("SELECT GROUP_CONCAT(id, i) FROM t").await, "11,22");
+    for done in [
+        "b NOT IN (SELECT s COLLATE utf8mb4_bin FROM r INTERSECT SELECT s COLLATE utf8mb4_bin FROM r)", "b IN (SELECT s FROM r UNION SELECT 'none')", "b NOT IN (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT s FROM r EXCEPT SELECT s FROM r)",
+        "b IN (SELECT b FROM r INTERSECT SELECT b FROM r)", "i IN (SELECT i FROM r EXCEPT SELECT i FROM r)", "b IN (SELECT DISTINCT s FROM r)", "b IN (SELECT x.s FROM (SELECT s FROM r EXCEPT SELECT 'b') x)",
+    ] {
+        for sql in asks(done) {
+            let said = c.run(&format!("START TRANSACTION; {sql}; ROLLBACK; DROP TABLE IF EXISTS n")).await;
+            assert!(!said.contains("1235 "), "{sql}: {said}");
+        }
+    }
+}
+
+/// `(g, i / 3) NOT IN (…)`: a pair that is there isn't deleted because one side has more digits than the other shows. With IN in a condition the
+/// shown ones count, as on MySQL with fresh statistics.
+#[tokio::test]
+async fn all_digits_of_a_pair_count_where_false_isnt_unknown() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, i INT); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3), (4, 2, 4), (5, 3, 5), (6, 3, 6); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    for (none, sql) in [("ok 0", "DELETE FROM t WHERE {}"), ("ok 0", "UPDATE t SET g = 9 WHERE {}"), ("0", "SELECT COUNT(*) FROM t WHERE {}"), ("0", "SELECT SUM({}) FROM t")] {
+        for pair in ["(g, i / 3) NOT IN (SELECT g, i / 3 FROM r)", "NOT ((g, i / 3) IN (SELECT DISTINCT g, i / 3 FROM r))", "(g, i / 3) <> ALL (SELECT g, i / 3 FROM r WHERE r.g = t.g)", "(id, g, i / 3) NOT IN (SELECT id, g, i / 3 FROM r)", "((g, i / 3) NOT IN (SELECT g, i / 3 FROM r) OR g > 7)"] {
+            let sql = sql.replace("{}", pair);
+            assert!(c.run(&sql).await.starts_with(none), "{sql}");
+        }
+    }
+    for (found, sql) in [
+        ("6", "SELECT SUM({}) FROM t"), ("6", "SELECT COUNT(*) FROM t WHERE CASE WHEN {} THEN 1 ELSE 0 END = 1"), ("6", "SELECT COUNT(*) FROM t WHERE ({}) = 1"),
+        ("2", "SELECT COUNT(*) FROM t WHERE NOT ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) OR id < 0"), ("4", "SELECT COUNT(*) FROM t WHERE ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) IS NOT FALSE"),
+        ("2", "SELECT COUNT(*) FROM t WHERE {} OR id < 0"), ("2", "SELECT COUNT(*) FROM (SELECT id, g, i FROM t HAVING {}) x"), ("2", "SELECT COUNT(*) FROM t WHERE IF({}, 1, 0)"),
+        ("4", "SELECT COUNT(*) FROM t WHERE ({}) IS NOT TRUE"), ("4", "SELECT COUNT(*) FROM t WHERE (NOT ({})) IS NOT FALSE"), ("2", "SELECT COUNT(*) FROM t WHERE NOT (NOT ({})) OR id < 0"), ("ok 2", "DELETE FROM t WHERE {} OR id < 0"),
+    ] {
+        let sql = sql.replace("{}", "(g, i / 3) IN (SELECT g, i / 3 FROM r)");
+        assert!(c.run(&sql).await.starts_with(found), "{sql}");
+    }
 }

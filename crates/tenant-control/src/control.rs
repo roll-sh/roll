@@ -42,6 +42,9 @@ pub trait Engine: Send + Sync + 'static {
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
     /// What database `id` may do from now on, if it's open here. One that is opened asks [`Control::room`].
     fn room(&self, _id: &str, _room: Room) {}
+    /// The history of `tenant` is to be kept for `keeps`, if it's what database `id` has open here. Told whenever it's known anew: a
+    /// close weighs what it stores by it, and asks nobody, as its clients wait and the catalog may be slow.
+    fn keeps(&self, _id: &str, _tenant: &str, _keeps: Duration) {}
     /// How large `tenant` is now, with a history of `keeps`, if it's what database `id` has open here, and nobody else may have
     /// written to it since that was opened: without asking storage.
     fn size_now(&self, _id: &str, _tenant: &str, _keeps: Duration) -> Option<SizeNow> {
@@ -255,15 +258,12 @@ impl Control {
     }
 
     /// Somebody made room for the account of database `id`, or changed what counts: its databases that are open here hear of it
-    /// at once. (Those on other nodes within a minute.)
-    fn made_room(&self, account: Option<&str>) -> Result<()> {
+    /// at once. (Those on other nodes within a minute.) What they wrote until now is counted first, as every minute: or they would have
+    /// it given back.
+    async fn made_room(&self, account: Option<&str>) -> Result<()> {
         let Some(account) = account.filter(|_| self.allowances.get().is_some()) else { return Ok(()) };
-        self.rooms.lock().remove(account);
-        let room = self.room(account);
-        for id in self.catalog.used_lately(account)? {
-            self.engine.room(&id, room);
-        }
-        Ok(())
+        self.usage.flush().await;
+        self.used(&self.catalog.used_lately(account)?)
     }
 
     /// Accounts of which it's known what they may do (tests: none while idle).
@@ -275,6 +275,7 @@ impl Control {
     /// are limits, and they grow no more once their account has all it may.
     fn used(&self, ids: &[String]) -> Result<()> {
         let used = self.catalog.sizes(ids)?;
+        used.iter().for_each(|d| self.engine.keeps(&d.id, &d.tenant, d.keeps));
         let open: Vec<_> = used.iter().filter_map(|d| Some((d, self.engine.size_now(&d.id, &d.tenant, d.keeps)?))).collect();
         self.catalog.grow(&open)?;
         if self.allowances.get().is_none() {
@@ -496,12 +497,13 @@ impl Control {
         if (&now.tenant, now.history_days, now.history_ms) != (&d.tenant, d.history_days, d.history_ms) {
             self.log.set_retention(&now.tenant, now.keeps()).await?;
         }
+        self.engine.keeps(id, &now.tenant, now.keeps());
         // What it kept longer than that counts no more from here on, though its space is free only after a collection of garbage.
         if d.history_days < old.history_days
             && let Ok((_, own)) = self.log.weigh(&now.tenant, &[now.keeps()]).await
         {
             self.catalog.weighed(id, own.first().map_or(0, |b| crate::count(*b)))?;
-            self.made_room(self.catalog.account_of(id)?.as_deref())?;
+            self.made_room(self.catalog.account_of(id)?.as_deref()).await?;
         }
         Ok(d)
     }
@@ -525,7 +527,7 @@ impl Control {
         if !self.purge_now(&d, i64::MAX).await? {
             return Err(Error::Busy(format!("{} was undeleted or restored just now, and nothing was deleted: look at it, then try again", d.name)));
         }
-        self.made_room(account.as_deref())
+        self.made_room(account.as_deref()).await
     }
 
     pub fn undelete(&self, id: &str) -> Result<Database> {

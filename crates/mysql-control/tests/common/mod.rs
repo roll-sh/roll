@@ -32,6 +32,8 @@ pub struct Shared {
     pub log: tenant_log::LogConfig,
     /// The way to object storage of [`Shared::node`]s.
     pub storage: Arc<outage::Asked>,
+    /// How long a node keeps a database open that nobody uses. It looks at one that stays open every three times that.
+    pub unload_after: Duration,
 }
 
 pub struct Node {
@@ -45,12 +47,12 @@ impl Shared {
     pub fn new(name: &str) -> Shared {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("mysql.db")), name).unwrap();
-        Shared { dir, db, log: Default::default(), storage: Arc::default() }
+        Shared { dir, db, log: Default::default(), storage: Arc::default(), unload_after: Duration::from_millis(300) }
     }
 
     /// With its catalog in `db`.
     pub fn on(db: code_sql::Db) -> Shared {
-        Shared { dir: tempfile::tempdir().unwrap(), db, log: Default::default(), storage: Arc::default() }
+        Shared { dir: tempfile::tempdir().unwrap(), db, log: Default::default(), storage: Arc::default(), unload_after: Duration::from_millis(300) }
     }
 
     /// One whose databases write their memory out soon.
@@ -74,7 +76,7 @@ impl Shared {
         let address = Address::Shared { host: "127.0.0.1".into(), port, tls: false };
         let usage = Usage::new(catalog.clone());
         let soon = Duration::from_millis(300);
-        let cfg = Config { sleep_after: soon, unload_after: soon, look_again: 3 * soon, grace, scratch: self.dir.path().into(), ..Default::default() };
+        let cfg = Config { sleep_after: soon, unload_after: self.unload_after, look_again: 3 * self.unload_after, grace, scratch: self.dir.path().into(), ..Default::default() };
         let users = Users::open(catalog.clone(), address.clone()).unwrap();
         let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();

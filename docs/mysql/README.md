@@ -70,19 +70,32 @@ What `mysql-control` decides:
     - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
     - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
       (`idle_grace`).
+    - **Error 1053 then means: look before you send it again.** "The database moved to another server. A change that wasn't
+      acknowledged may be stored or not": the statement was ended while its change was on its way to storage, so it may be there.
+      It happens when a move doesn't get through at first, because somebody is in the middle of something, and a statement still
+      runs when the 10 seconds are over. New commands begin until 8 of them have passed, so one that begins late and takes more
+      than 2 seconds can be hit; small ones take milliseconds. The connection ends with this error, and a new one gets to the
+      database at its new place.
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
+  - That meets clients that came by a node that stays, too. After a move a connection follows its database only at its next command,
+    and by way of the old node. So when the old node stops, such a connection ends with it: an idle one between two commands, within
+    2 seconds of the last database's leaving, and one that is in use like those that pass through. Nothing that was stored is left
+    without its answer by that. The client connects again and is served by the next owner. (Drivers' pools do that by themselves,
+    if they look at a connection before they use it, or try once more.)
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
-    client has been silent for 3 seconds, or after half of the 10 seconds at the next pause between two commands (of 50 ms at first,
-    of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error.
+    client has been silent for 3 seconds, or after three tenths of the 10 seconds at the next pause between two commands (of 50 ms
+    at first, then of 10). After half of them nothing new is passed on: a client that never pauses loses its connection with a
+    command that wasn't run, and one that was passed on before has the other 5 seconds for its answer. A transaction that is still
+    open then is undone, and its client's next command gets an error.
     Behind the edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is
     left (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long.
-    So three kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
-    one that takes longer than the half that is left then, one of a client that never pauses, such as an import, and one with a long
-    answer that pauses for more than 50 ms on its way, such as a large `SELECT`.
+    So two kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
+    one that takes longer than the half that is left then, and one with a long answer that pauses for more than 50 ms on its way,
+    such as a large `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
@@ -109,7 +122,7 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. So a statement right before that may find itself not run at all, if it had to wait for its database. The end of one
   that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
   is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
@@ -495,6 +508,13 @@ rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, th
 for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
 counts for both, down to 32 MB, which any database has.
 
+- **A small statement has room beside large ones of the same owner.** Whoever holds much can fill half of the node; what takes at most half a
+  megabyte goes on up to seven eighths of it, 7.8 MB for all such of an owner together. The last eighth is for owners who hold next to nothing.
+- **`SHOW PROCESSLIST` and `KILL` get in always**, whoever's memory is full, on a connection that is there. Of lists that is so for 16 at a time of a
+  database; one more is asked whether there is room. While memory is short, `FULL` shows 4,096
+  characters of each statement. A list is read as it's sent. `information_schema.processlist` waits for room like any query, and so
+  may the login of a user made in SQL: the owner's own users, and the dashboard, have a little kept for them.
+
 **Before a password is checked** a client is a stranger, and has this (`mysql_server::Config`, `logins.rs`):
 
 | | |
@@ -849,14 +869,18 @@ in both.
   join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
-- **A quotient in a pair that isn't the same for every row**, `(g, i / 3) IN (SELECT g, i / 3 FROM r)`, also `(g, IF(id > 0, 1 / 3, 5.5))`: here the digits that both sides show are
-  compared, and MySQL's plan may count all of them. **A DELETE with NOT IN may take other rows:** over tables of 23 and 30 rows it took 12 where MySQL took 3. To avoid it,
-  `(g, ROUND(i / 3, 4)) IN (SELECT g, ROUND(i / 3, 4) …)`. With a constant, `(g, 1 / 3) IN (…)`, all digits count in both, but for these: inside an IF of the select list MySQL finds
+- **A quotient in a pair that isn't the same for every row**, `(g, i / 3) IN (SELECT g, i / 3 FROM r)`, also `(g, IF(id > 0, 1 / 3, 5.5))`: with IN and `= ANY` in a condition,
+  also beside OR, in HAVING, ON and before IS TRUE, MySQL's plan decides whether all digits count or the ones that show, and so do its statistics: after a DELETE that was
+  rolled back it finds 666 rows where it found 222 before. Here the shown ones count. A DELETE takes no more rows for it than MySQL's, except before IS NOT TRUE and
+  with a LEFT JOIN whose rows without a partner are deleted: there fewer that are found are more that are taken. To avoid it, `(g, ROUND(i / 3, 4)) IN (SELECT g, ROUND(i / 3, 4) …)`. With NOT IN, `NOT (… IN …)`, `<> ALL`, in CASE and in the select list all digits
+  count, in both and under every plan. (`NOT (… NOT IN …)` is IN again.) So they do with a constant, `(g, 1 / 3) IN (…)`, but for these: inside an IF of the select list MySQL finds
   none; in the ON of a LEFT JOIN it finds 0.3333; a text, `(g, '0.3333')`, is found here and not there; and over a derived table with DISTINCT 1 / 3 is found there and not here.
 - **A text looked for by its bytes in a UNION, EXCEPT or INTERSECT of a column without case**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')`: MySQL looks for `b` in each branch, here the
   set is made first, by the collation of its column, and of 'a' and 'A' one is left. With EXCEPT and INTERSECT one such column in both branches is enough; a UNION differs only if its branches
-  have two collations. **A DELETE with NOT IN takes other rows:** 20 for MySQL's 16 with EXCEPT, 11 for 4 with INTERSECT. To avoid it, give the column the other's collation,
-  `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference.
+  have two collations. A SELECT can show other rows for it. **INSERT, UPDATE, DELETE and CREATE TABLE … SELECT refuse it** (1235), as they would change or store other rows than MySQL's.
+  Give the column the other's collation, `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference. (With one collation, and with
+  numbers, MySQL can still answer otherwise: with EXCEPT ALL it doesn't count how often a value comes, and with NULLs it takes other rows under NOT IN over EXCEPT and INTERSECT.
+  There the answers here are the right ones.)
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`

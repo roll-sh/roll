@@ -11,6 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
+use mysql_types::compare::As;
 use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
@@ -110,12 +111,12 @@ impl Binder<'_> {
             }
 
             A::And(list) => logic(ExprKind::And, list.iter().map(|e| {
-                self.stands = if stands == Stands::Itself { stands } else { Stands::Within };
+                self.stands = if stands == Stands::Not { Stands::Turned } else { stands };
                 self.truth(e)
             }).collect::<Bound<_>>()?),
             // (`NOT (a OR b)` is `NOT a AND NOT b`.)
             A::Or(list) => logic(or, list.iter().map(|e| {
-                self.stands = if stands == Stands::Not { stands } else { Stands::Within };
+                self.stands = if stands == Stands::Itself { Stands::Part } else { stands };
                 self.truth(e)
             }).collect::<Bound<_>>()?),
             A::Not(a) => {
@@ -168,9 +169,13 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
-                if *value == Some(true) && !*not && stands == Stands::Itself {
-                    self.stands = stands;
-                }
+                self.stands = match value {
+                    Some(true) if stands == Stands::Itself && !*not => stands,
+                    Some(true) => Stands::Part,
+                    // (`a IS NOT FALSE` is `(NOT a) IS NOT TRUE`.)
+                    Some(false) if *not => Stands::Turned,
+                    _ => Stands::Within,
+                };
                 let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
@@ -264,7 +269,7 @@ impl Binder<'_> {
                 self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
-                self.exists = if self.asks_anew() { Stands::Within } else { stands };
+                self.exists = if self.asks_anew() || matches!(stands, Stands::Part | Stands::Turned) { Stands::Within } else { stands };
                 self.which = true;
                 let found = self.subquery(q);
                 self.exists = Stands::Within;
@@ -775,6 +780,7 @@ impl Binder<'_> {
     /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
     /// index, and always for `NOT IN`.
     fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool, stands: Stands) -> Bound<Expr> {
+        let takes_away = super::query::takes_away(&query.body);
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
@@ -856,15 +862,16 @@ impl Binder<'_> {
             true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
             false => left,
         };
-        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333).
+        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333). So they do
+        // for each pair where false and unknown aren't the same: in NOT IN, in the select list, in CASE.
         let is_constant = |e: &Expr| e.ty.kind == Kind::Decimal && e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
-        let by_constant = is_found && !is_union && left.len() > 1 && left.iter().any(is_constant);
-        if by_constant && calculated {
+        let by_all = is_found && !is_union && left.len() > 1 && (left.iter().any(is_constant) || matches!(stands, Stands::Within | Stands::Not | Stands::Turned));
+        if by_all && calculated {
             let its = &mut self.block().subqueries[query];
             its.shown = false;
             crate::digits::with_all(Arc::make_mut(&mut its.query), false);
         }
-        if (both || hashed) && !by_constant {
+        if (both || hashed) && !by_all {
             for (e, c) in left.iter_mut().zip(&columns) {
                 self.shows_of_derived(e);
                 crate::digits::as_shown_beside(e, &c.ty);
@@ -885,7 +892,18 @@ impl Binder<'_> {
             _ if is_member => plan::Words::Never,
             _ => plan::Words::Compared,
         };
-        Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
+        let found = self.types.quantified(op, all, left, &right, (query, indexed), words)?;
+        // MySQL looks for a text in each branch by a collation of its own there, and here the set is made first, by its columns'. Where those
+        // are two, rows would be changed or stored that MySQL leaves (docs/mysql/README.md, "A text looked for by its bytes"): a set that takes
+        // rows away by another than the comparison's, or branches of two of which the value has the other one.
+        if is_found && is_union && (self.changes.is_some() || self.makes_columns) && let ExprKind::Quantified { left, .. } = &found.kind {
+            let mixed = self.block().subqueries[query].query.mixed;
+            let is_other = |k, e: &Expr, c: &plan::Output| takes_away && k != c.ty.collation || mixed && e.ty.is_string() && k != e.ty.collation;
+            if left.iter().zip(&columns).any(|((e, by), c)| matches!(by.0.by, As::Str(k) if is_other(k, e, c))) {
+                return Err(Error::unsupported("a change of rows by texts that are looked for in a UNION, EXCEPT or INTERSECT by another collation: write the same COLLATE in each of its branches").into());
+            }
+        }
+        Ok(found)
     }
 
     /// A condition of WHERE that is bound now asks its subquery anew for each row of the change.

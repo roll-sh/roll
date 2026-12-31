@@ -22,7 +22,8 @@ env:
 # merge gate's (ci.yml).
 jobs:
   # What `scripts/test-stream.sh --force --unit` runs, in parts side by side, each on a machine of its
-  # own: in one job it doesn't end in time. A check added there goes here too.
+  # own: in one job it doesn't end in time. A check added there goes here too. Of rolld's and the CLI's
+  # tests only those that streams are in: all of rolld's in a row are more than a runner can take.
   # The tests go on after a red one (`--no-fail-fast`), so that it hides no other.
   unit:
     name: unit (${{ matrix.part }})
@@ -37,9 +38,9 @@ jobs:
           - part: crates
             run: cargo test --no-fail-fast -p stream-log -p stream-broker
           - part: rolld
-            run: cargo test --no-fail-fast -p rolld
+            run: cargo test --no-fail-fast -p rolld --bins --test auth --test edge --test node --test secrets --test system_database
           - part: cli
-            run: cargo test --no-fail-fast -p roll-cli
+            run: cargo test --no-fail-fast -p roll-cli --bins
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

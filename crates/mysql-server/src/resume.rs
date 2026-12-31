@@ -68,6 +68,11 @@ impl Resume {
         self.peer
     }
 
+    /// Whether its client has asked for something that hasn't run. (One that has only logged in hasn't, as a rule.)
+    pub fn asks(&self) -> bool {
+        !(self.command.is_empty() && self.plain.is_empty() && self.raw.is_empty())
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut o = vec![VERSION];
         o.extend_from_slice(&self.id.to_le_bytes());

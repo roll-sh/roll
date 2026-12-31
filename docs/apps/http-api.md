@@ -339,6 +339,16 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 - In `PATCH` bodies (`build`, `run`) a field set to `null` goes back to its default; fields left
   out stay.
 - `…/deploys/{dep}/logs?follow=1` ends when the deployment is done (at once for one that is).
+- **What's open ends when its opener may not be there any more** (docs/permissions.md, "What's open
+  asks again"), and says why in a sentence (`why` below):
+  - `…/shell` (WebSocket): `why` as text, then a close (1008) with it as its reason;
+  - `…/exec`: `{"error": why}`, also after the command began, never an `exit`; then the same close;
+  - `…/tunnel`: only the close with its reason;
+  - `…/shell/sessions/{sh}/screen`: `event: closed` with `why` as its data (empty when the shell itself
+    ended);
+  - a followed log: a last `LogLine` (`stream: "system"`, `why` as its text), then `event: end`. Where
+    roll only couldn't check for ten minutes, there's no `end` (nor a screen's `closed`): ask again, and
+    the answer says.
 - `…/usage` counts whole UTC days (`day` is days since 1970-01-01), today included, days without
   use as zeros.
 

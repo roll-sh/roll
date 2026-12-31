@@ -88,8 +88,8 @@ impl Apps {
 
     /// Copy between the WebSocket and the instance's port (or, with `port`, another port of the
     /// app: a debugger's, Fly's `fly proxy`) until either side closes.
-    /// `gone`: the service's [`Apps::open_stream`]: it closes when the service goes to another owner.
-    pub async fn bridge_tunnel(self: Arc<Self>, socket: WebSocket, lease: Lease, slot: TunnelSlot, port: Option<u16>, gone: tokio_util::sync::CancellationToken) {
+    /// `over`: when the service goes to another owner, or whoever opened it may not any more.
+    pub async fn bridge_tunnel(self: Arc<Self>, socket: WebSocket, lease: Lease, slot: TunnelSlot, port: Option<u16>, over: crate::open::End) {
         let _slot = slot;
         let (mut tx, mut rx) = socket.split();
         let conn: std::result::Result<Box<dyn crate::runtime::ShellStream>, String> = match port {
@@ -112,44 +112,53 @@ impl Apps {
         let (mut rd, mut wr) = tokio::io::split(conn);
         let mut buf = vec![0u8; 64 << 10];
         let (mut from_client, mut from_app) = (true, true);
-        while from_client || from_app {
-            tokio::select! {
-                _ = gone.cancelled() => break,
-                // Watched after its half-close too: a client that goes away ends the tunnel.
-                m = rx.next() => match m {
-                    // The client is done sending: the app sees its end, and may still answer.
-                    Some(Ok(Message::Binary(b))) if b.is_empty() => {
-                        if from_client {
-                            let _ = wr.shutdown().await;
-                            from_client = false;
+        let copy = async {
+            while from_client || from_app {
+                tokio::select! {
+                    // Watched after its half-close too: a client that goes away ends the tunnel.
+                    m = rx.next() => match m {
+                        // The client is done sending: the app sees its end, and may still answer.
+                        Some(Ok(Message::Binary(b))) if b.is_empty() => {
+                            if from_client {
+                                let _ = wr.shutdown().await;
+                                from_client = false;
+                            }
                         }
-                    }
-                    Some(Ok(Message::Binary(_))) if !from_client => {}
-                    Some(Ok(Message::Binary(b))) => {
-                        if wr.write_all(&b).await.is_err() {
-                            break;
+                        Some(Ok(Message::Binary(_))) if !from_client => {}
+                        Some(Ok(Message::Binary(b))) => {
+                            if wr.write_all(&b).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                },
-                n = rd.read(&mut buf), if from_app => match n {
-                    Ok(0) | Err(_) => {
-                        if tx.send(Message::Binary(bytes::Bytes::new())).await.is_err() {
-                            break;
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => {}
+                    },
+                    n = rd.read(&mut buf), if from_app => match n {
+                        Ok(0) | Err(_) => {
+                            if tx.send(Message::Binary(bytes::Bytes::new())).await.is_err() {
+                                break;
+                            }
+                            from_app = false;
                         }
-                        from_app = false;
-                    }
-                    Ok(n) => {
-                        if tx.send(Message::Binary(bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
-                            break;
+                        Ok(n) => {
+                            if tx.send(Message::Binary(bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                },
+                    },
+                }
             }
+        };
+        // Beside it, not in it: whoever has stopped reading holds the copying up, not its end.
+        tokio::select! {
+            _ = copy => {}
+            _ = over.at.cancelled() => {}
         }
         let _ = wr.shutdown().await;
-        let _ = tx.send(Message::Close(None)).await;
+        match over.why() {
+            Some(why) => crate::open::say(&mut tx, None, why).await,
+            None => drop(tx.send(Message::Close(None)).await),
+        }
         drop(lease);
     }
 }

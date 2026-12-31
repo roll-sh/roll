@@ -360,7 +360,7 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
   - Every result carries `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]`;
     lists carry `ttlMs` and `cacheScope: "private"` (tools follow the caller's rights).
   - `initialize`, `ping` and any other method the revision doesn't have answer 404 with `-32601`.
-    Every error carries the request's id.
+    Every error carries the request's id, but for a request that isn't read (a token that isn't valid, one that is too long).
 - **Sessions** (the handshake revisions): `initialize` returns `Mcp-Session-Id`. Every later request has to send it:
   - without a session id: 400
   - with an unknown or ended session: 404
@@ -372,7 +372,10 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
   sessions the least recently used go.
 - **Messages:**
   - Notifications and responses get `202 Accepted`.
-  - JSON-RPC batches of up to 100 messages are accepted, and the reply has one answer per request.
+  - JSON-RPC batches of up to 100 messages are accepted, and the reply has one answer per request. A batch runs in its order until
+    its answers take 64 MiB together (8 MiB without a valid token). Each request after that is answered with error `-32000`, its
+    `data` `{"code": "batch_full", "ran": false}`: it did nothing, so send it again in another batch. Everything before the first
+    of those ran.
   - A request has at most 16 MiB (413 past that): push longer files with `git push`, or send them to the
     [API](http-api.md) itself, which takes 64 MiB a request. Without a valid token it's 64 KiB (401 past that).
     While a node is reading as much as it has room for, a request waits for a moment, then it's a 503 with
@@ -386,7 +389,7 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
     gets `429` with `Retry-After`, and plain JSON answers still work.
   - There's no server-initiated stream, so `GET` answers 405.
 - **Revoked tokens:** a request with a token that no longer works (revoked, or never valid) gets
-  401 and ends its session, and `initialize` with one gets 401 too.
+  401 and ends its session, and `initialize` with one gets 401 too. Its body isn't read.
 - **Origin:** a request with an `Origin` header (from a browser) must come from the web app's origin
   or the API's own origin, otherwise it gets 403. This stops a web page from driving a local daemon
   through DNS rebinding.

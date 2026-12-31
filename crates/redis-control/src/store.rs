@@ -93,6 +93,9 @@ CREATE INDEX IF NOT EXISTS redis_usage_db ON redis_usage (db_id, at);
 CREATE TABLE IF NOT EXISTS redis_unlisted (
   id TEXT PRIMARY KEY, going INTEGER NOT NULL, at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS redis_following (
+  db_id TEXT PRIMARY KEY, heard INTEGER NOT NULL, tries INTEGER NOT NULL, waits INTEGER NOT NULL, next INTEGER NOT NULL
+);
 "#;
 
 /// How long making a branch may take. One that isn't listed by then never will be: what it stored
@@ -279,6 +282,7 @@ impl Store {
             c.execute("DELETE FROM redis_replicas WHERE db_id = ?1", [id])?;
             c.execute("DELETE FROM redis_databases WHERE id = ?1", [id])?;
             c.execute("DELETE FROM redis_usage WHERE db_id = ?1", [id])?;
+            c.execute("DELETE FROM redis_following WHERE db_id = ?1", [id])?;
             Ok::<_, code_sql::Error>(())
         })?;
         Ok(())
