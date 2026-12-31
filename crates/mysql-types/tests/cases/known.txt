@@ -717,7 +717,6 @@ warning	not c @ varchar(20) character set latin1 <- x'E961'	theirs  ours Warning
 warning	nullif(c, 5) @ date <- '2024-02-29'	theirs Warning 1292 Incorrect date value: '5' for column 'c' at row 1 ours 
 warning	nullif(c, 5) @ datetime <- '2024-02-29 13:14:15'	theirs Warning 1292 Incorrect datetime value: '5' for column 'c' at row 1 ours 
 warning	nullif(c, 5) @ datetime(2) <- '2024-02-29 13:14:15.25'	theirs Warning 1292 Incorrect datetime value: '5' for column 'c' at row 1 ours 
-length	nullif(c, 5) @ double <- 2.5	theirs 5 128 63 22 31 ours 5 128 63 23 31
 type	nullif(c, 5) @ json <- '{"a": [1, 2]}'	theirs 245 128 46 4294967295 31 ours 245 144 63 4294967295 31
 type	nullif(c, 5) @ set('x','y') <- 'x,y'	theirs 254 0 255 12 31 ours 253 0 255 12 31
 length	nullif(c, 5) @ text <- '12 apples'	theirs 252 0 255 262140 31 ours 252 16 255 65535 31
