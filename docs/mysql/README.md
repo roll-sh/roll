@@ -109,7 +109,7 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. So a statement right before that may find itself not run at all, if it had to wait for its database. The end of one
   that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
   is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here

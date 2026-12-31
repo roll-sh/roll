@@ -151,6 +151,13 @@ async fn a_user_is_let_in_by_its_password_until_it_changes() {
     };
     assert!(login("app").unwrap() == (Verifier::Is(verifier(password)), Access::Full));
     assert!(n.mysql.users.records("my-other", "app").unwrap().is_none());
+    // Several at a time, in their order. What can't be a name doesn't spoil the question for the others.
+    let long = "x".repeat(300);
+    let of = [(id, "app"), ("my-other", "app"), (id, "a\0b"), ("my\0", "app"), (id, long.as_str()), (id, "nobody"), (id, "\"'\\"), (id, "app")];
+    let all = n.mysql.users.records_of(&of.map(|(db, user)| (db.to_string(), user.to_string()))).unwrap();
+    let found: Vec<_> = all.iter().map(|r| r.as_ref().map(|r| r.len())).collect();
+    assert_eq!(found, [Some(1), None, None, None, None, Some(0), Some(0), Some(1)]);
+    assert!(n.mysql.users.records_of(&[]).unwrap().is_empty());
 
     let users = format!("/v1/mysql/databases/{id}/users");
     let r = n.ok("POST", &users, json!({ "name": "report", "access": "read_only" })).await;

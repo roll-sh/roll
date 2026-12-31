@@ -7,11 +7,14 @@
 //! only what checks one is stored.
 
 use crate::Address;
-use code_sql::{OptionalExtension, Row, now_ms, params};
+use code_sql::{Backend, OptionalExtension, Row, now_ms, params};
 use mysql_engine::{Directory, LoginRecord, Managed, ROLL, Verifier};
 use mysql_types::Error as SqlError;
 use serde::{Deserialize, Serialize};
 use tenant_control::{Catalog, Error, Result};
+
+/// No database's or user's name is longer, in bytes.
+const LONGEST: usize = 255;
 
 /// Of one database, made through the API.
 pub const MAX_USERS: i64 = 100;
@@ -250,18 +253,50 @@ impl Users {
     /// One question, which looks for both and has a row at least, whatever there is: the time of a refusal is to say little of whether there
     /// is such a database. (Some 10 µs less where there is none, of 340: mysql-control's `how_long_a_refusal_takes`.)
     pub fn records(&self, db: &str, user: &str) -> Result<Option<Vec<LoginRecord>>> {
-        let sql = "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access, d.id FROM (SELECT 1 AS one) one
-                   LEFT JOIN databases d ON d.id = ?1 AND d.deleted_ms IS NULL
-                   LEFT JOIN logins l ON l.db_id = ?1 AND l.name = ?2 AND l.inherited = 0";
+        Ok(self.records_of(&[(db.to_string(), user.to_string())])?.pop().flatten())
+    }
+
+    /// [`Users::records`] of several, each a database and a user, in their order: one question for all of them.
+    pub fn records_of(&self, of: &[(String, String)]) -> Result<Vec<Option<Vec<LoginRecord>>>> {
+        // (These come from clients. One that can't be a name isn't asked for: it would spoil the question for all the others.)
+        let can_be = |name: &str| name.len() <= LONGEST && !name.contains('\0');
+        let asked: Vec<_> = of.iter().enumerate().filter(|(_, (db, user))| can_be(db) && can_be(user)).map(|(n, (db, user))| (n, db, user)).collect();
+        let mut all = vec![None; of.len()];
+        if asked.is_empty() {
+            return Ok(all);
+        }
+        let asked = serde_json::to_string(&asked).unwrap_or_else(|e| unreachable!("numbers and text: {e}"));
+        // (As one value: the statement's text is the same for however many.) Each is looked up by the index. Postgres can't know how
+        // many there are, and joined in one step it reads both tables for a single one, until there are some 10,000.
+        let (row, from, database, login) = match self.catalog.sql().backend() {
+            Backend::Postgres => (
+                "r.v",
+                "json_array_elements(CAST(CAST(?1 AS TEXT) AS json)) AS r (v)",
+                "LATERAL (SELECT id FROM databases WHERE id = q.db AND deleted_ms IS NULL OFFSET 0) d ON TRUE",
+                "LATERAL (SELECT * FROM logins WHERE db_id = q.db AND name = q.name AND inherited = 0 OFFSET 0) l ON TRUE",
+            ),
+            Backend::Sqlite => ("value", "json_each(?1)", "databases d ON d.id = q.db AND d.deleted_ms IS NULL", "logins l ON l.db_id = q.db AND l.name = q.name AND l.inherited = 0"),
+        };
+        let sql = format!(
+            "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access, d.id, q.n
+             FROM (SELECT CAST({row} ->> 0 AS BIGINT) AS n, {row} ->> 1 AS db, {row} ->> 2 AS name FROM {from}) q
+             LEFT JOIN {database}
+             LEFT JOIN {login}"
+        );
         // Each row: whether the database is there, and a login. (One that was deleted still has its logins.)
-        let found = self.catalog.sql().query(sql, [db, user], |r| {
-            let there = r.get::<_, Option<String>>(8)?.is_some();
-            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok((there, None)) };
+        let found = self.catalog.sql().query(&sql, [asked], |r| {
+            let (there, n) = (r.get::<_, Option<String>>(8)?.is_some(), r.get::<_, i64>(9)? as usize);
+            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok((n, there, None)) };
             // (One that can't be read lets nobody in.)
             let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
-            Ok((there, Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })))
+            Ok((n, there, Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })))
         })?;
-        Ok(found.iter().any(|f| f.0).then(|| found.into_iter().filter_map(|f| f.1).collect()))
+        for (n, _, login) in found.into_iter().filter(|(_, there, _)| *there) {
+            if let Some(of) = all.get_mut(n) {
+                of.get_or_insert_with(Vec::new).extend(login);
+            }
+        }
+        Ok(all)
     }
 
     /// What access a user of the API has, by when it was made; `None` for any other.

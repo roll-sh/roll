@@ -205,7 +205,7 @@ impl Databases {
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
             // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { lookups: args.db_budget()?.databases.saturating_sub(1), domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);

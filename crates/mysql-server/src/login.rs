@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::SemaphorePermit;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
@@ -180,7 +180,7 @@ impl<E: Engine> Node<E> {
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, None, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, false, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -221,18 +221,20 @@ impl<E: Engine> Node<E> {
 
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
-    /// before the OK is left unsent in `wire`. `line` is its database's place among customers; without, it's a stranger.
+    /// before the OK is left unsent in `wire`. A `customer` had logged in here before.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, line: Option<Arc<Semaphore>>, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
-        let turn = match line {
-            Some(its) => self.logins.customers_turn(its).await,
-            None => self.logins.strangers_turn(peer.ip()).await,
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, customer: bool, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let q = (db.to_string(), user.to_string());
+        let known = if customer {
+            self.customers.ask(q, ()).await
+        } else {
+            let one = self.logins.stranger(peer.ip()).await;
+            self.strangers.ask(q, one).await
         };
-        let known = self.catalog.lookup(db, user).await.map_err(|e| {
+        let known = known.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(try_again("'s users couldn't be read", true))
         })?;
-        drop(turn);
         let account = known.account(peer.ip(), tls);
         // Nobody learns whether the database or the user exists: both look like a wrong password.
         let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);

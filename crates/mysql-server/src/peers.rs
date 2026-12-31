@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 use tokio::time::Instant as Until;
 use tokio_util::sync::CancellationToken;
 
@@ -24,8 +23,6 @@ pub struct Connections {
     budgets: Arc<Budgets>,
     /// A quarter of the database's memory, for the packets of its large commands: made for the first of them.
     packets: OnceLock<Arc<Budget>>,
-    /// One at a time stands in line for a look at the users.
-    pub(crate) asks: Arc<Semaphore>,
     /// Commands they sent.
     pub(crate) questions: AtomicU64,
     pub(crate) since: Instant,
@@ -65,7 +62,7 @@ impl ByDatabase {
             c.belongs_to(who);
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), budgets: self.budgets.clone(), packets: OnceLock::new(), asks: Arc::new(Semaphore::new(1)), questions: AtomicU64::new(0), since: Instant::now() });
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), budgets: self.budgets.clone(), packets: OnceLock::new(), questions: AtomicU64::new(0), since: Instant::now() });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
