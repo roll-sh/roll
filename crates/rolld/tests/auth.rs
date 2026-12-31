@@ -3031,27 +3031,24 @@ async fn a_followed_log_ends_and_says_why_when_its_reader_is_cut_off() {
         let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
         people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
     }
-    let does = async |who: usize, method: reqwest::Method, path: String, project: Option<&str>, body: serde_json::Value| {
+    let does = async |who: usize, method: reqwest::Method, path: String, body: serde_json::Value| {
         let (cookie, csrf) = &people[who];
-        let mut req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body);
-        if let Some(p) = project {
-            req = req.header("x-roll-project", p);
-        }
-        let r = req.send().await.unwrap();
+        let r = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body).send().await.unwrap();
         let (status, said) = (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default());
         assert!(status.is_success(), "{path}: {status} {said}");
         said
     };
     use reqwest::Method as M;
     let (ada, bob) = (0, 1);
-    let project = does(ada, M::POST, "/v1/workspace/projects".into(), None, serde_json::json!({ "name": "shop" })).await["id"].as_str().unwrap().to_string();
-    let invite = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), None, serde_json::json!({ "email": "bob@example.com", "role": "developer" })).await;
+    let project = does(ada, M::POST, "/v1/workspace/projects".into(), serde_json::json!({ "name": "shop" })).await["id"].as_str().unwrap().to_string();
+    let invite = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), serde_json::json!({ "email": "bob@example.com", "role": "developer" })).await;
     let invite = invite["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
-    does(bob, M::POST, format!("/v1/workspace/invites/{invite}/accept"), None, serde_json::json!({})).await;
-    let service = does(ada, M::POST, "/v1/apps/services".into(), Some(&project), serde_json::json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    does(bob, M::POST, format!("/v1/workspace/invites/{invite}/accept"), serde_json::json!({})).await;
+    let service = does(ada, M::POST, format!("/v1/apps/projects/{project}/services"), serde_json::json!({ "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    does(ada, M::PUT, format!("/v1/apps/services/{service}/environments/staging"), serde_json::json!({})).await;
     let mut logs = Vec::new();
     for (cookie, _) in &people {
-        let r = http.get(format!("{api}/v1/apps/services/{service}/environments/production/logs?follow=1")).header("cookie", cookie).send().await.unwrap();
+        let r = http.get(format!("{api}/v1/apps/services/{service}/environments/staging/logs?follow=1")).header("cookie", cookie).send().await.unwrap();
         assert_eq!(r.status(), 200);
         logs.push(r);
     }
