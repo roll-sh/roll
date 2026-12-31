@@ -18,7 +18,7 @@ use code_git::{
 };
 use code_store::{Asker, ChangesetId, Expect, Kind, Oid};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) async fn serve_read(
@@ -305,10 +305,16 @@ impl GitBackend for GitAdapter {
         Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
     }
 
-    async fn known(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashSet<ObjectId>> {
+    async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, code_git::Kind>> {
         let ids: Vec<Oid> = oids.iter().map(to_store).collect();
-        let known = code_sql::in_turn(&self.packs, async { self.code.store.known_objects(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
-        Ok(known.iter().map(to_git).collect())
+        let kinds = code_sql::in_turn(&self.packs, async { self.code.store.object_kinds(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
+        Ok(kinds.iter().map(|(id, k)| (to_git(id), kind_to_git(*k))).collect())
+    }
+
+    async fn blob_sizes(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, u64>> {
+        let ids: Vec<Oid> = oids.iter().map(to_store).collect();
+        let sizes = code_sql::in_turn(&self.packs, async { self.code.store.blob_sizes(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
+        Ok(sizes.iter().map(|(id, n)| (to_git(id), *n)).collect())
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
