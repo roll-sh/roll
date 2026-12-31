@@ -1090,7 +1090,7 @@ body {
   --w: max(100cqw, 200cqh);
   width: var(--w);
   aspect-ratio: 2;
-  left: clamp(100cqw - var(--w), 50cqw - var(--w) * var(--focus-x), 0px);
+  left: clamp(100cqw - var(--w), 50cqw - var(--w) * var(--focus-x), var(--camera-left, 0px));
   top: clamp(100cqh - var(--w) / 2, 50cqh - var(--w) / 2 * var(--focus-y), 0px);
 }
 @media (width < 1024px) {

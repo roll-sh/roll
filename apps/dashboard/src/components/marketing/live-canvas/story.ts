@@ -11,10 +11,10 @@ import type { ResourceKind } from "@/lib/workspace-api";
 /** The steps: at work on the first four, then online, then asleep. */
 export const [WRITE, CONNECT, TRY, DEPLOY, LIVE, ASLEEP] = [0, 1, 2, 3, 4, 5] as const;
 
-/** The dashboard's window as it's drawn: a page beside its bot's chat, the sidebar hidden. */
+/** The dashboard's window as it's drawn: the sidebar, a page and its bot's chat. */
 export const FRAME = { width: 1512, height: 756, chat: 340 };
 /** The page's canvas in it. */
-export const CANVAS = { x: 9, y: 54, w: 1146, h: 693 };
+export const CANVAS = { x: 241, y: 54, w: 914, h: 693 };
 
 export type Seat = 0 | 1 | 2;
 export type Piece = {
@@ -70,7 +70,7 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
       { ref: "sc_catalog", kind: "search", name: "lamps", at: [0, 0], by: 0, uses: [] },
       { ref: "photos", kind: "bucket", name: "photos", at: [0, 224], by: 0, uses: [] },
     ],
-    view: { x: -541, y: -286, k: 1.02 },
+    view: { x: -445, y: -215, k: 0.84 },
     tried: { ...NEW, keys: 1, stored: 7.5 * MB, connections: 1 },
     busy: { ...NEW, keys: 214, stored: 8.9 * MB, connections: 12 },
   },
@@ -86,7 +86,7 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
       web([0, 0], 0, ["rdb_cache"]),
       { ref: "rdb_cache", kind: "redis", name: "names", at: [360, 0], by: 2, uses: [] },
     ],
-    view: { x: -551, y: -250, k: 1.45 },
+    view: { x: -440, y: -200, k: 1.16 },
     tried: { ...NEW, keys: 1 },
     busy: { ...NEW, keys: 312 },
   },
@@ -103,7 +103,7 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
       { ref: "svc_api", kind: "service", name: "live", at: [0, 0], by: 1, uses: ["rdb_cache"] },
       { ref: "rdb_cache", kind: "redis", name: "scores", at: [0, 179.2], by: 0, uses: [] },
     ],
-    view: { x: -532, y: -280, k: 1.4 },
+    view: { x: -440, y: -225, k: 1.16 },
     tried: { ...NEW, keys: 6 },
     busy: { ...NEW, keys: 87 },
   },

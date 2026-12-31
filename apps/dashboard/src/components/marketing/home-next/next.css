@@ -796,3 +796,7 @@
     transition: translate 500ms var(--ease-out-soft) calc(var(--i) * 60ms);
   }
 }
+/* A window too narrow for the whole dashboard leaves its sidebar out: 8 px short of the canvas (live-canvas/story.ts). */
+@media (width < 1024px) {
+  .deploy-camera.hn-camera { --camera-left: calc(var(--w) * -233 / 1512); }
+}

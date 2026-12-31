@@ -143,6 +143,11 @@ export class Motion {
     this.wake();
   }
 
+  /** A window too narrow for all of it leaves the sidebar out, as the dashboard does. */
+  private get left() {
+    const { w, stage } = this.window;
+    return stage - w > CANVAS.x * this.scale ? (8 - CANVAS.x) * this.scale : 0;
+  }
   private get scale() {
     return this.window.stage / FRAME.width || 1;
   }
@@ -249,7 +254,7 @@ export class Motion {
     const { w, h, stage } = this.window;
     const f = this.scene!.focus;
     const s = this.scale;
-    return { x: clamp(w / 2 - f.x * s, w - stage, 0), y: clamp(h / 2 - f.y * s, h - stage / 2, 0) };
+    return { x: clamp(w / 2 - f.x * s, w - stage, this.left), y: clamp(h / 2 - f.y * s, h - stage / 2, 0) };
   }
 
   // ── somebody's hand ──
@@ -281,7 +286,7 @@ export class Motion {
           b.moved = this.kept(b, { x: from.x + dx / by, y: from.y + dy / by });
         } else if (through) {
           const { w, h, stage } = this.window;
-          this.looks = { x: clamp(through.x + dx, w - stage, 0), y: clamp(through.y + dy, h - stage / 2, 0) };
+          this.looks = { x: clamp(through.x + dx, w - stage, this.left), y: clamp(through.y + dy, h - stage / 2, 0) };
         } else this.pan.to = { x: soft(from.x + dx / s, 300), y: soft(from.y + dy / s, 170) };
         this.wake();
       },
@@ -295,7 +300,7 @@ export class Motion {
           b.moved = this.kept(b, { x: to.x - b.home.x, y: to.y - b.home.y });
         } else if (through && this.looks) {
           const { w, stage } = this.window;
-          this.looks = { x: clamp(this.looks.x + speed.x * 0.18, w - stage, 0), y: this.looks.y };
+          this.looks = { x: clamp(this.looks.x + speed.x * 0.18, w - stage, this.left), y: this.looks.y };
         } else if (!b) this.pan.to = { x: clamp(this.pan.to.x + speed.x * 0.12, -240, 240), y: clamp(this.pan.to.y + speed.y * 0.12, -130, 130) };
         this.wake();
       },

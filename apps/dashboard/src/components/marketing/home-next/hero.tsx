@@ -77,7 +77,7 @@ function Screen({ playing, seats, onLeans }: { playing: Playing; seats: RefObjec
   }, [onLeans]);
   return (
     <div ref={frames} className="deploy-window relative isolate overflow-hidden bg-canvas">
-      <div ref={camera} className="deploy-camera absolute" style={{ "--focus-x": fx / VIEW.width, "--focus-y": fy / VIEW.height } as CSSProperties}>
+      <div ref={camera} className="deploy-camera hn-camera absolute" style={{ "--focus-x": fx / VIEW.width, "--focus-y": fy / VIEW.height } as CSSProperties}>
         {ORDERS.flatMap((o, i) =>
           o.steps.map(({ label }, s) => {
             const key = `${o.id}-${s}`;

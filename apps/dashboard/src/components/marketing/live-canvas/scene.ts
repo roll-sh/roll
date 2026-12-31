@@ -243,7 +243,7 @@ export function sceneAt(id: StoryId, step: number, t: number, theirs: boolean, n
   if (step === WRITE && t < 1.15) pointer = BOX;
   else if (step === WRITE && t < 2.1) (pointer = SEND_BUTTON), (presses = Number(t > 1.55));
   else if (step === LIVE && t > opensAt(theirs) - 1.1) (pointer = { x: appAt.x + 40, y: appAt.y + 10 }), (presses = Number(t >= opensAt(theirs) - 0.1));
-  else if (step === LIVE || step === ASLEEP) pointer = { x: appAt.x + (appAt.x < CANVAS.w / 2 + 40 ? 260 : -300), y: Math.min(640, appAt.y + 330) };
+  else if (step === LIVE || step === ASLEEP) pointer = { x: appAt.x + (appAt.x < CANVAS.x + CANVAS.w / 2 + 40 ? 260 : -300), y: Math.min(640, appAt.y + 330) };
 
   // ── what a small window looks at ──
   const lately = letting.at(-1) ?? (step === CONNECT ? { key: keyOf(rest.at(-1)!) } : null);

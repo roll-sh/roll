@@ -95,9 +95,8 @@ function answerOrder(order, at, method, request, headers, body) {
 }
 
 const prepare = ({ bot, view, project, chat }) => {
-  // The page and the chat have the whole window, as with the desktop app's sidebar hidden.
   const style = document.createElement("style");
-  style.textContent = `[data-shell-sidebar] { display: none !important } [data-shell-sidebar] + div { padding-left: 8px } html { --teammate-width: ${chat}px !important } [aria-label="Resize the teammate panel"], [aria-label="Teammate"] [role="separator"] { visibility: hidden }`;
+  style.textContent = `html { --teammate-width: ${chat}px !important } [aria-label="Resize the teammate panel"], [aria-label="Teammate"] [role="separator"] { visibility: hidden }`;
   document.addEventListener("DOMContentLoaded", () => document.head.append(style));
   localStorage.setItem(`roll.canvas.${project}.view`, JSON.stringify(view));
   sessionStorage.setItem("roll.teammate", JSON.stringify({ open: true, view: { kind: "bot", owner: "acme", handle: bot } }));
