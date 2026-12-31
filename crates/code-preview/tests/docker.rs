@@ -65,9 +65,15 @@ impl App {
 }
 
 async fn app() -> App {
+    app_with(|_| {}).await
+}
+
+async fn app_with(f: impl FnOnce(&mut Config)) -> App {
     let dir = tempfile::tempdir().unwrap();
     let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
-    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let mut config = Config::local(dir.path().to_path_buf());
+    f(&mut config);
+    let code = Code::open(config, objects).unwrap();
     let previews = Previews::new(PreviewConfig::default(), None, Arc::new(docker::Docker));
     code_preview::start(&code, Arc::new(CheckRunner::new(Arc::new(docker::Docker), 2)), previews.clone());
     let router = code_control::api::router(code.clone()).layer(axum::middleware::from_fn_with_state(previews, route));
@@ -152,6 +158,74 @@ async fn runner_reports_success_failure_and_timeouts() {
 }
 
 // ── helpers ──
+
+/// An answer still on its way when the preview's node stops: the repository moves at once, the
+/// container, which cuts what it sends when it's stopped, runs on until the answer is sent, and
+/// the node leaves the cluster after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_that_moves_ends_the_answer_it_was_sending() {
+    use futures::StreamExt;
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let a = app_with(|c| {
+        let mut cluster = roll_cluster::ClusterConfig::for_tests("a", "http://127.0.0.1:9", "0123456789abcdef0123");
+        cluster.handoff_timeout = Duration::from_secs(30);
+        c.cluster = Some(cluster);
+        c.cluster_backend = code_control::ClusterBackend::Memory(roll_cluster::MemoryStore::new());
+        c.cluster_single_host = true;
+    })
+    .await;
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    a.ok("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" }))).await;
+    // Half of its answer, and the other half five seconds later.
+    let slow = r#"mkdir -p /tmp/w/cgi-bin; printf '#!/bin/sh\necho "Content-Length: 10"; echo; printf first; sleep 5; printf " last"\n' > /tmp/w/cgi-bin/slow; chmod +x /tmp/w/cgi-bin/slow; echo up > /tmp/w/up; httpd -f -p $PORT -h /tmp/w"#;
+    let toml = format!("[preview]\nimage = \"{IMAGE}\"\nrun = '''{slow}'''\nport = 8080\nmemory = 128\n");
+    let init = a.ok("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "init", "files": { "roll.toml": { "content": toml } } }))).await;
+    let c = a.ok("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "t", "base": init["changeset"], "message": "t", "files": { "a": { "content": "a" } } }))).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/code/changes/{id}");
+    let c = a.until("the preview", 30, async |a| Some(a.ok("GET", &path, None).await).filter(|c| !c["preview"].is_null())).await;
+    let host = c["preview"]["url"].as_str().unwrap().trim_start_matches("http://").to_string();
+    a.until("the preview to answer", 240, async |a| {
+        let (s, b) = a.send("GET", "/up", Some(&host), None).await;
+        (s == StatusCode::OK && b == b"up\n").then_some(Value::Null)
+    })
+    .await;
+
+    let r = a.router.clone().oneshot(Request::get("/cgi-bin/slow").header("host", &host).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut pieces = r.into_body().into_data_stream();
+    let mut got = pieces.next().await.unwrap().unwrap().to_vec();
+    assert_eq!(got, b"first");
+    let node = a.code.cluster().unwrap().clone();
+    let repo = c["repo_id"].as_str().map(str::to_string).unwrap_or_else(|| a.code.change_or_404(&id).unwrap().repo_id);
+    assert!(node.owns(&repo));
+    let began = Instant::now();
+    let drain = tokio::spawn({
+        let node = node.clone();
+        async move { node.drain(Duration::from_secs(30)).await }
+    });
+    while node.owns(&repo) {
+        assert!(began.elapsed() < Duration::from_secs(4), "the repository moves at once");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while let Some(piece) = pieces.next().await {
+        got.extend_from_slice(&piece.expect("the answer goes on"));
+    }
+    assert_eq!(String::from_utf8_lossy(&got), "first last");
+    let name = format!("roll-preview-{}", id.replace('_', "-"));
+    a.until("the container to stop once it's sent", 15, async |_| (!docker::running(&name).await).then_some(Value::Null)).await;
+    let network = format!("roll-previews-open-{id}");
+    a.until("its network to go", 15, async |_| {
+        let there = tokio::process::Command::new("docker").args(["network", "inspect", &network]).output().await.unwrap();
+        (!there.status.success()).then_some(Value::Null)
+    })
+    .await;
+    drain.await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(25), "well before a handoff's time is up: {:?}", began.elapsed());
+}
 
 /// roll code alone (no checks or previews following it), for driving a runner by hand.
 fn bare() -> (Arc<Code>, tempfile::TempDir) {

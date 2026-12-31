@@ -382,12 +382,18 @@ async fn execute(f: Fake, arn: String, req: Value) {
     drop(dir);
 }
 
-/// The preview's guard and app: serve the tree's files.
+/// How many of the answers at `/slow` may end.
+static SLOW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// The preview's guard and app: serve the tree's files, and at `/slow` half an answer and the other
+/// half once a test says so ([`SLOW`]). A task that's stopped takes its connections with it.
 async fn serve(l: Arc<tokio::net::TcpListener>, root: PathBuf) {
+    let mut conns = tokio::task::JoinSet::new();
     loop {
         let Ok((mut s, _)) = l.accept().await else { return };
         let root = root.clone();
-        tokio::spawn(async move {
+        while conns.try_join_next().is_some() {}
+        conns.spawn(async move {
             let mut buf = Vec::new();
             let mut b = [0u8; 1024];
             while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -398,6 +404,12 @@ async fn serve(l: Arc<tokio::net::TcpListener>, root: PathBuf) {
             }
             let head = String::from_utf8_lossy(&buf).to_string();
             let path = head.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+            if path == "slow" {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nfirst").await;
+                SLOW.acquire().await.unwrap().forget();
+                let _ = s.write_all(b" last").await;
+                return;
+            }
             let body = std::fs::read(root.join(if path.is_empty() { "index.html" } else { &path })).unwrap_or_default();
             let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
             if !head.starts_with("HEAD") {
@@ -633,6 +645,8 @@ async fn store() -> Store {
 struct Env {
     fake: Fake,
     fargate: Arc<Fargate>,
+    /// Another node's.
+    cfg: FargateConfig,
     store: Store,
     /// Where a node reaches a task (the fake's one listener).
     preview_port: u16,
@@ -734,8 +748,8 @@ async fn env_full(caches: bool, browser: (bool, bool), unread: bool, closed: Opt
         // Only with the check template's word, which a test gives.
         watch: true,
     };
-    let fargate = Fargate::new(cfg).await.unwrap();
-    Env { fake, fargate, store, preview_port, _scratch: scratch }
+    let fargate = Fargate::new(cfg.clone()).await.unwrap();
+    Env { fake, fargate, cfg, store, preview_port, _scratch: scratch }
 }
 
 async fn until<T>(what: &str, secs: u64, mut f: impl AsyncFnMut() -> Option<T>) -> T {
@@ -879,6 +893,101 @@ async fn a_preview_is_a_task_the_node_proxies_to_and_stops() {
     // Closing the change stops its task.
     code.close_change(&code.change_or_404(&c.id).unwrap(), None).unwrap();
     until("the preview's task to stop", 30, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
+}
+
+/// A preview that moves between two nodes while it sends an answer: the next node starts a task of
+/// its own at once, under the same name, and the old one's goes on until its answer is sent. One
+/// whose node died is stopped by the next, once a handoff's time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_that_moves_leaves_the_old_task_to_its_answers() {
+    use futures::StreamExt;
+    let e = env().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = |n: &str| code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join(format!("{n}.db"))), n).unwrap();
+    let (store, control) = (db("store"), db("control"));
+    let members = roll_cluster::MemoryStore::new();
+    let mut nodes = Vec::new();
+    for id in ["a", "b", "c"] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let mut config = Config::local(dir.path().join(id));
+        std::fs::create_dir_all(dir.path().join(id)).unwrap();
+        let mut cluster = roll_cluster::ClusterConfig::for_tests(id, url.clone(), "0123456789abcdef0123");
+        cluster.handoff_timeout = Duration::from_secs(12);
+        config.cluster = Some(cluster);
+        config.cluster_backend = code_control::ClusterBackend::Memory(members.clone());
+        config.cluster_single_host = true;
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let code = Code::open_on(config, objects, code_control::Databases { store: store.clone(), control: control.clone(), cluster: None }).unwrap();
+        let fargate = Fargate::new(e.cfg.clone()).await.unwrap();
+        let previews = Previews::new(PreviewConfig::default(), None, fargate.clone());
+        code_preview::start(&code, Arc::new(CheckRunner::new(fargate, 2)), previews.clone());
+        let router = code_control::api::router(code.clone())
+            .layer(axum::middleware::from_fn_with_state(previews, route))
+            .layer(axum::middleware::from_fn_with_state(code.cluster().unwrap().clone(), roll_cluster::accept_forwarded));
+        tokio::spawn(async move { axum::serve(l, router).await });
+        nodes.push((code, url));
+    }
+    until("the nodes to see each other", 20, async || nodes.iter().all(|(c, _)| c.cluster().unwrap().nodes().len() == 3).then_some(())).await;
+    let http = reqwest::Client::new();
+    let post = async |path: &str, body: Value| -> Value {
+        let r = http.post(format!("{}{path}", nodes[0].1)).json(&body).send().await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.status());
+        r.json().await.unwrap()
+    };
+    post("/v1/code/owners", json!({ "name": "acme", "kind": "org" })).await;
+    let repo = post("/v1/code/repos", json!({ "owner": "acme", "name": "web" })).await["id"].as_str().unwrap().to_string();
+    let toml = format!("[preview]\nimage = \"{IMAGE}\"\nrun = \"httpd -f -p $PORT -h /app\"\nport = 8080\n");
+    post("/v1/code/repos/acme/web/land", json!({ "message": "init", "files": { "roll.toml": { "content": toml }, "index.html": { "content": "up\n" } } })).await;
+    let c = post("/v1/code/repos/acme/web/changes", json!({ "title": "t", "message": "t", "files": { "b": { "content": "b" } } })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let host = until("the preview", 30, async || nodes[0].0.change_or_404(&id).unwrap().preview.and_then(|p| p.url)).await;
+    let host = host.trim_start_matches("http://").to_string();
+    let ask = |through: &str, path: &str| http.get(format!("{through}{path}")).header("host", &host).send();
+    let up = async |through: &str| {
+        until("the preview to answer", 60, async || {
+            let r = ask(through, "/index.html").await.ok()?;
+            (r.status() == 200 && r.text().await.is_ok_and(|t| t == "up\n")).then_some(())
+        })
+        .await
+    };
+    let owner = || nodes.iter().position(|(c, _)| c.cluster().unwrap().owns(&repo));
+    let running = || {
+        let ecs = e.fake.0.lock();
+        ecs.tasks.values().filter(|t| t["desiredStatus"] != "STOPPED" && t["group"] == "roll-preview").count()
+    };
+    up(&nodes[0].1).await;
+    let first = until("an owner", 10, async || owner()).await;
+    let through = &nodes[(first + 1) % 3].1;
+    assert_eq!(running(), 1);
+
+    // It moves in the middle of an answer that goes through another node.
+    let r = ask(through, "/slow").await.unwrap();
+    let mut pieces = r.bytes_stream();
+    let mut got = pieces.next().await.unwrap().unwrap().to_vec();
+    assert_eq!(got, b"first");
+    let drain = tokio::spawn({
+        let node = nodes[first].0.cluster().unwrap().clone();
+        async move { node.drain(Duration::from_secs(20)).await }
+    });
+    until("it to move", 5, async || owner().filter(|o| *o != first)).await;
+    up(through).await;
+    assert_eq!(running(), 2, "the new one runs beside the old one, which still sends");
+    SLOW.add_permits(1);
+    while let Some(piece) = pieces.next().await {
+        got.extend_from_slice(&piece.expect("the answer goes on"));
+    }
+    assert_eq!(String::from_utf8_lossy(&got), "first last");
+    until("the old task to stop", 8, async || (running() == 1).then_some(())).await;
+    drain.await.unwrap();
+
+    // Its next node dies: nobody stops that task but the one after, later.
+    let second = owner().unwrap();
+    nodes[second].0.cluster().unwrap().fault_kill();
+    let last = 3 - first - second;
+    up(&nodes[last].1).await;
+    assert_eq!(running(), 2, "left alone for as long as a handoff may take");
+    until("the dead node's task to stop", 30, async || (running() == 1).then_some(())).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
