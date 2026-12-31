@@ -1578,4 +1578,19 @@ async fn a_wrong_key_opens_no_stream() {
     assert!(!nodes.iter().any(|n| serving(n, &stream.id)));
     assert_eq!(ask(&nodes[0], &secret).await, 404, "no such topic");
     assert!(nodes.iter().any(|n| serving(n, &stream.id)));
+
+    // A node's own request gets there, from the stream's owner and from the other, and passed on by one that isn't its owner.
+    let r = reqwest::Client::new().post(format!("{}/v1/streams/{}/topics", nodes[0].http, stream.id)).json(&serde_json::json!({ "name": "events" })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    for n in &nodes {
+        n.broker.refresh_streams().unwrap();
+        let stream = n.broker.stream(&stream.id).unwrap();
+        let topic = stream.topic("events").unwrap();
+        stream_broker::http::produce_one(&n.broker, &stream, &topic, None, Bytes::from_static(b"x"), Vec::new(), T).await.unwrap();
+        let path = format!("/internal/streams/{}/topics/events/record", stream.id);
+        let signed = n.cluster.sign(&reqwest::Method::POST, &path);
+        let one = serde_json::json!({ "key": null, "value": "eA==", "headers": [], "timeout_ms": 10_000 });
+        let r = reqwest::Client::new().post(format!("{}{path}", n.http)).headers(signed).json(&one).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 204);
+    }
 }
