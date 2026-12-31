@@ -93,7 +93,8 @@ struct Turn {
     /// Its place in [`SPREAD`], and once the listeners stopped, the moment.
     place: Duration,
     begins: Option<Instant>,
-    /// When something last moved, and whether that was an answer, all of it.
+    /// When something last moved, once the listeners stopped (before, nobody asks, and it would cost every command two looks at the
+    /// clock); and whether what last moved was an answer, all of it.
     moved: Instant,
     answered: bool,
     ends: Ends,
@@ -165,6 +166,7 @@ impl Turn {
             }
             let drain = self.client.drain().clone();
             self.begins = Some(drain.refused_at().unwrap_or_else(Instant::now) + self.place);
+            self.moved = Instant::now();
             self.phase = Box::pin(async move { drain.closing().await });
         }
         // The edge closes what's left: at least it ends in order. (Once that has come, the phase isn't asked again.)
@@ -205,7 +207,10 @@ impl Turn {
             }
             self.several |= asks > 1;
         }
-        (self.moved, self.answered, self.ready) = (Instant::now(), false, false);
+        (self.answered, self.ready) = (false, false);
+        if self.begins.is_some() {
+            self.moved = Instant::now();
+        }
     }
 
     /// The first `n` bytes of `bufs` went to a Postgres client, and may end an answer that leaves no transaction open.
@@ -227,10 +232,11 @@ impl Turn {
 
     /// Something for the client was written.
     fn wrote(&mut self) {
+        if self.begins.is_none() {
+            return;
+        }
         self.moved = Instant::now();
-        if self.begins.is_some()
-            && let Some(reader) = &self.reader
-        {
+        if let Some(reader) = &self.reader {
             reader.wake_by_ref();
         }
     }
