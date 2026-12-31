@@ -7217,7 +7217,7 @@ impl Binder<'_, '_> {
                     }
                 }
                 let reads = self.level().reads;
-                let r = self.in_clause(Clause::JoinOn, |b| b.bind_expr(q));
+                let r = self.in_on(kind, nleft, |b| b.bind_expr(q));
                 self.unreachable.truncate(n0);
                 let lv = self.level();
                 lv.on_reads += lv.reads - reads;
