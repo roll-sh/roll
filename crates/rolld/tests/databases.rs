@@ -512,3 +512,44 @@ async fn a_node_without_them_has_nothing_of_them() {
         assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("is off here"), "{what}: {status} {v}");
     }
 }
+
+/// Through the gate, which reads a body too: while queries work, rolld holds what their database may have, and not many times
+/// what they sent.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_that_work_hold_what_their_database_may_have() {
+    let home = tempfile::tempdir().unwrap();
+    let rolld = start(home.path()).await;
+    let resident = || {
+        let of = std::fs::read_to_string(format!("/proc/{}/status", rolld.child.id())).unwrap();
+        let kb = of.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap().trim().trim_end_matches(" kB").parse::<i64>().unwrap();
+        kb >> 10
+    };
+    let rules = json!([{ "product": "mysql", "resources": "*", "actions": { "read": "allow" } }]);
+    let (_, t) = rolld.api(Method::POST, ADMIN, "/v1/access/tokens", json!({ "name": "agent", "rules": rules })).await;
+    let token = t["token"].as_str().unwrap_or_else(|| panic!("{t}"));
+    let (_, d) = rolld.api(Method::POST, ADMIN, "/v1/mysql/databases", json!({ "name": "shop" })).await;
+    let url = format!("{}/v1/mysql/databases/{}/query", rolld.api, d["id"].as_str().unwrap());
+    let ask = async |body: String| {
+        let r = Client::new().post(&url).bearer_auth(token).header("content-type", "application/json").body(body).send().await.unwrap();
+        (r.status(), r.text().await.unwrap())
+    };
+    let (status, said) = ask(json!({ "sql": "SELECT ?", "params": [1], "read_only": true }).to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+
+    // Close to the 4 MiB that the gate reads, in values of two bytes each.
+    let one = format!(r#"{{"sql":"SELECT 1","params":[{}]}}"#, vec!["1"; 50_000].join(","));
+    let body = format!(r#"{{"read_only":true,"statements":[{{"sql":"SELECT SLEEP(8)"}},{}]}}"#, vec![one; 40].join(","));
+    let before = resident();
+    let all = futures::future::join_all((0..16).map(|_| ask(body.clone())));
+    let (all, held) = tokio::join!(all, async {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        resident() - before
+    });
+    println!("16 of {} kB: {held} MB more while they work", body.len() >> 10);
+    // (1210: "SELECT 1" has no place for a value.)
+    assert!(all.iter().all(|(s, said)| *s == StatusCode::BAD_REQUEST && said.contains("1210") || *s == StatusCode::SERVICE_UNAVAILABLE && said.contains("busy")), "{:?}", all[0]);
+    assert!(all.iter().any(|(s, _)| *s == StatusCode::BAD_REQUEST));
+    // (One database may have 192 MB at most.)
+    assert!(held < 250, "{held} MB");
+}
