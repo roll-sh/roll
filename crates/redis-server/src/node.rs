@@ -18,10 +18,10 @@
 //!   written, and only then is the tenure let go. A database another node took over regardless
 //!   (storage fenced this node, see [`persist`]) is dropped at once.
 
-use crate::database::Database;
+use crate::database::{Database, Upstream};
 use crate::directory::{AuthError, AuthRequest, Directory, Session};
 use crate::persist::{self, Shipper};
-use crate::repl::Follower;
+use crate::repl::{Follower, psync};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use redis_engine::Config;
@@ -454,6 +454,7 @@ impl Node {
                 let f = Follower::with_codec(db.clone(), shipper.codec());
                 f.started_from(&m);
                 tokio::spawn(f.clone().tail_storage(shipper.objects.clone(), primary.clone(), self.replica_poll));
+                *db.upstream.lock() = Some(Upstream { host: primary.clone(), port: 0, follower: Arc::downgrade(&f), user: false });
                 self.followers.lock().insert(spec.id.clone(), f);
                 db.start_cron();
                 return Ok(db);
@@ -461,6 +462,7 @@ impl Node {
             if let Some(shipper) = &self.shipper {
                 let started = std::time::Instant::now();
                 let m = persist::restore(&shipper.objects, &db, shipper.codec().as_deref()).await?;
+                let (follows, last_ms) = (shipper.followed(&spec.id, &m), m.last_ms);
                 if let Err(e) = shipper.attach(&db, m).await {
                     if attempt < LOAD_ATTEMPTS {
                         tracing::info!(db = spec.id, error = %e, "loading again");
@@ -468,6 +470,8 @@ impl Node {
                     }
                     return Err(e);
                 }
+                // Before anybody else is let in.
+                psync::go_on_following(&db, follows, last_ms);
                 tracing::info!(db = spec.id, keys = db.total_keys(), ms = started.elapsed().as_millis() as u64, "database loaded");
             }
             db.start_cron();
@@ -697,7 +701,7 @@ impl Node {
         if let Some(log) = &current.node {
             persist::fence_log(&shipper.objects, log, current.after_seq).await?;
         }
-        let frozen = persist::Manifest { stream: Some(current.stream.clone().unwrap_or_else(|| id.to_string())), version: None, ..current.clone() };
+        let frozen = persist::Manifest { stream: Some(current.stream.clone().unwrap_or_else(|| id.to_string())), version: None, follows: None, ..current.clone() };
         if !persist::create_manifest(&shipper.objects, &archive, &frozen).await? && name.is_none() {
             anyhow::bail!("restore archive {archive} exists already; retry");
         }

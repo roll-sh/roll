@@ -11,10 +11,6 @@ use redis_engine::{Client, Outcome, Reply, Sink};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// The port a primary lists for a database that was told to follow it from here: there's no connection
-/// that says which one this server listens on.
-const DEFAULT_PORT: u16 = 6379;
-
 pub struct Detached {
     pub client: Client,
     pub db: Arc<Database>,
@@ -68,7 +64,11 @@ impl Detached {
             {
                 *r = Reply::error("ERR this needs a connection of its own");
             }
-            crate::conn::carry_out(&self.db, actions, DEFAULT_PORT);
+            if let Err(e) = crate::conn::carry_out(&self.db, actions, crate::repl::psync::DEFAULT_PORT).await
+                && let Some(r) = out.last_mut()
+            {
+                *r = e;
+            }
             self.db.touch(1);
             if let Some(deadline) = blocked {
                 out.push(self.wait_unblock(deadline).await);
