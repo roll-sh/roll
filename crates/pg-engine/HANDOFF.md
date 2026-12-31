@@ -69,7 +69,17 @@ Open items, each written up by its owner in this file (search the heading):
 
 ## Goal
 
-`pg-engine` is roll's in-process PostgreSQL engine. The goal is **1:1 behaviour with
+**The goal now is version 1** (since 2026-12-31). It is done when these four hold, and then the work stops:
+1. No known fault loses data, gives wrong results in normal queries, opens a security hole or crashes the engine.
+2. The usual applications, drivers and ORMs work, and so do backup and restore.
+3. One full day of random tests finds no new fault of those kinds.
+4. The engine is better than PostgreSQL 18.6 on every measurement of a fixed list (BENCH.md's scoreboard, each TPC-H query, COPY and
+   INSERT .. SELECT): time, CPU per operation, peak memory, bytes written, idle CPU, idle memory and disk size.
+
+Updates are small: at most a day of work, and a commit that breaks something is taken out so that the rest can go. A rare difference
+from PostgreSQL that was there before goes on a list for later. What follows is what to aim at within that.
+
+`pg-engine` is roll's in-process PostgreSQL engine. The target is **1:1 behaviour with
 PostgreSQL 18.6**: the same rows, row order, errors (SQLSTATE, message, DETAIL, HINT,
 CONTEXT, position), notices, catalog contents and `EXPLAIN` text, byte for byte.
 
