@@ -617,6 +617,10 @@ async fn a_name_nobody_has_is_refused_until_a_cluster_has_it() {
     let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "late"}))).await;
     assert_eq!(s, 200, "{c}");
     let pw = c["password"].as_str().unwrap();
+    // It sleeps, and is woken by the first request, on a node that hasn't heard of it.
+    let (s, v) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters/late/unload", a.api), None, Some(json!({}))).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(a.control.node.loaded().is_empty() && b.control.node.loaded().is_empty());
     for n in [&b, &a] {
         let (s, v) = count(n, "late", pw).await;
         assert_eq!(s, 200, "{v}");
