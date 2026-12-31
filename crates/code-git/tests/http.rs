@@ -256,6 +256,41 @@ async fn request_limits() {
     assert_eq!(s, 200);
 }
 
+/// What git sends at once is answered: 20,000 commits a client has, and 100,000 files that a partial clone lacks. Beyond what one request
+/// may name, git prints why; commits a client has are left out then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_names_so_many_objects_and_no_more() {
+    let mem = Mem::with_repo("r");
+    let blob = code_git::Object::new(code_git::Kind::Blob, b"small\n".to_vec());
+    let want = pkt(&format!("want {}\n", blob.id));
+    let known = blob.id;
+    mem.update("r", |r| { r.objects.insert(blob.id, blob); });
+    let url = serve(mem.clone()).await;
+    let up = format!("{url}/r.git/git-upload-pack");
+    let fetch = |lines: String| (pkt("command=fetch\n") + "0001" + &lines + "0000").into_bytes();
+    let many = |what: &str, n: usize| (0..n).map(|i| pkt(&format!("{what} {i:040x}\n"))).collect::<String>();
+
+    let (s, resp) = post(&up, fetch(want.clone() + &many("have", 20_000) + &pkt(&format!("have {known}\n"))), false).await;
+    let l = lines(&resp);
+    assert!(s == 200 && l[..3] == ["acknowledgments".to_string(), format!("ACK {known}"), "ready".into()], "{:?}", &l[..l.len().min(3)]);
+    let (s, resp) = post(&up, fetch(want.clone() + &many("have", 128 << 10) + &pkt(&format!("have {known}\n"))), false).await;
+    assert_eq!((s, lines(&resp)), (200, vec!["acknowledgments".to_string(), "NAK".into()]));
+
+    let files: Vec<_> = (0..100_000).map(|i| code_git::Object::new(code_git::Kind::Blob, format!("{i}\n").into_bytes())).collect();
+    let wants: String = files.iter().map(|f| pkt(&format!("want {}\n", f.id))).collect();
+    mem.update("r", |r| r.objects.extend(files.into_iter().map(|f| (f.id, f))));
+    // (Each asked for twice.)
+    let (s, resp) = post(&up, fetch(wants.repeat(2) + &pkt("done\n")), false).await;
+    assert!(s == 200 && resp.ends_with(b"0000") && lines(&resp)[0] == "packfile", "{:?}", String::from_utf8_lossy(&resp[..resp.len().min(200)]));
+    assert_eq!(mem.last_plan(), 100_000);
+
+    for (what, n, why) in [("want", 512 << 10, "objects it wants"), ("shallow", 128 << 10, "commits at which its history ends")] {
+        let (s, resp) = post(&up, fetch(many(what, n + 1)), false).await;
+        let l = lines(&resp);
+        assert!(s == 200 && l.len() == 1 && l[0].starts_with(&format!("ERR this fetch names more than {n} {why}")), "{what}: {l:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_options_and_pusher_reach_the_backend() {
     let mem = Mem::with_repo("r");

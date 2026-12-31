@@ -3,6 +3,7 @@
 
 use crate::object::{Object, ObjectId};
 use async_trait::async_trait;
+use std::collections::HashSet;
 
 /// Credentials from HTTP auth. `Authorization: Basic` gives a username and password;
 /// `Authorization: Bearer <token>` gives an empty username and the token as password.
@@ -223,8 +224,15 @@ pub trait GitBackend: Send + Sync {
         Ok(out)
     }
 
-    async fn has_object(&self, repo: &str, oid: &ObjectId) -> GitResult<bool> {
-        Ok(self.read_object(repo, oid).await?.is_some())
+    /// Those of `oids` that the repo has. A store answers many in one lookup.
+    async fn known(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashSet<ObjectId>> {
+        let mut known = HashSet::new();
+        for oid in oids {
+            if self.read_object(repo, oid).await?.is_some() {
+                known.insert(*oid);
+            }
+        }
+        Ok(known)
     }
 
     /// Which objects a fetch sends. The default walks commits and trees through `read_object`
