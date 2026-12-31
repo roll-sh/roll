@@ -1012,6 +1012,32 @@ fn copy_in_and_out() {
     s.engine.shutdown();
 }
 
+/// A NUL byte is no text to PostgreSQL. COPY names the byte and the line it is on, and what comes before it is read first.
+#[test]
+fn copy_refuses_a_nul_byte() {
+    let s = server(AuthMethod::ScramSha256);
+    runtime().block_on(async {
+        let c = s.connect("postgres").await;
+        c.batch_execute("CREATE TABLE cn (i int CHECK (i < 5), t text)").await.unwrap();
+        let utf8 = |b: &str| ("22021", format!("invalid byte sequence for encoding \"UTF8\": {b}"));
+        for (opts, data, (code, message), line) in [
+            ("", &b"1\ta\n2\tb\0c\n3\tc\n"[..], utf8("0x00"), "COPY cn, line 2"),
+            ("CSV", b"1,\"a\nb\"\n2,\"b\n\0\"\n", utf8("0x00"), "COPY cn, line 4"),
+            ("", b"1\ta\n2\tb\xffc\n", utf8("0xff"), "COPY cn, line 2"),
+            ("", b"1\ta\nx\tb\n2\t\0\n", ("22P02", "invalid input syntax for type integer: \"x\"".into()), "COPY cn, line 2, column i: \"x\""),
+        ] {
+            let sink = c.copy_in(&format!("COPY cn FROM STDIN {opts}")).await.unwrap();
+            futures::pin_mut!(sink);
+            sink.send(bytes::Bytes::from_static(data)).await.unwrap();
+            let err = sink.finish().await.unwrap_err();
+            let e = err.as_db_error().unwrap();
+            assert_eq!((e.code().code(), e.message(), e.where_()), (code, message.as_str(), Some(line)));
+        }
+        assert_eq!(c.query_one("SELECT count(*) FROM cn", &[]).await.unwrap().get::<_, i64>(0), 0);
+    });
+    s.engine.shutdown();
+}
+
 #[test]
 fn cancel_and_terminate() {
     let s = server(AuthMethod::ScramSha256);

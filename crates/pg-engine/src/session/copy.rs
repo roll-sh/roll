@@ -1811,31 +1811,56 @@ pub(crate) fn parse_copy_data(
         return Ok(0);
     }
     let data = &data[..take];
-    st.bytes += take;
-    // Data in another encoding is converted line by line, errors naming the line.
+    // Data in another encoding is converted line by line.
     let converted;
     let server = fmt.server_encoding;
-    let data = if (enc, server) != (crate::types::mbconv::UTF8, crate::types::mbconv::UTF8) {
-        let mut out = Vec::with_capacity(data.len());
-        for (i, line) in data.split_inclusive(|b| *b == b'\n').enumerate() {
-            let u = crate::types::mbconv::server::from_client(line, enc, server).map_err(|e| {
-                e.context(format!("COPY {}, line {}", c.table.name, st.phys_lines + i + 1))
-            })?;
-            out.extend_from_slice(u.as_bytes());
+    let (text, bad) = if (enc, server) != (crate::types::mbconv::UTF8, crate::types::mbconv::UTF8) {
+        let mut out = String::with_capacity(data.len());
+        let (mut at, mut bad) = (0, None);
+        for line in data.split_inclusive(|b| *b == b'\n') {
+            match crate::types::mbconv::server::from_client(line, enc, server) {
+                Ok(u) => out.push_str(&u),
+                Err(e) => {
+                    // (SQL_ASCII has one byte it refuses.)
+                    let nul = memchr::memchr(0, line).filter(|_| enc == crate::types::mbconv::SQL_ASCII);
+                    bad = Some((at, nul.map_or(e, |p| crate::types::mbconv::invalid_encoding(enc, &line[p..]))));
+                    break;
+                }
+            }
+            at += line.len();
         }
         converted = out;
-        &converted[..]
+        (&converted[..], bad)
     } else {
-        data
+        // (A NUL byte is valid UTF-8 to Rust, not to PostgreSQL: pg_utf8_verifystr.)
+        let (text, bad) = match std::str::from_utf8(data) {
+            Ok(t) => (t, None),
+            Err(e) => ("", Some(e.valid_up_to())),
+        };
+        let bad = memchr::memchr(0, &data[..bad.unwrap_or(data.len())]).or(bad);
+        (text, bad.map(|p| (p, crate::types::mbconv::invalid_encoding(enc, &data[p..]))))
     };
+    // CopyConvertBuf: what is good before a byte that isn't is read first. The error comes on the line that needs more.
+    if let Some((p, e)) = bad {
+        let whole = record_boundary(&data[..p], f);
+        parse_copy_data(c, st, &data[..whole], false, fmt, enc, notice)?;
+        if st.ended {
+            st.bytes += take - whole;
+            return Ok(take);
+        }
+        let embedded = if f.csv {
+            let nl = if st.eol == Some(Eol::Lf) { b'\n' } else { b'\r' };
+            memchr::memchr_iter(nl, &data[whole..p]).count()
+        } else {
+            0
+        };
+        let line = st.records + 1 + st.csv_quoted_lines + embedded;
+        return Err(e.context(format!("COPY {}, line {line}", c.table.name)));
+    }
+    st.bytes += take;
+    let data = text.as_bytes();
     let newlines = memchr::memchr_iter(b'\n', data).count();
     st.phys_lines += newlines;
-    let text = std::str::from_utf8(data).map_err(|_| {
-        Error::new(
-            code::CHARACTER_NOT_IN_REPERTOIRE,
-            "invalid byte sequence for encoding \"UTF8\"",
-        )
-    })?;
     let t = c.table.clone();
     // Without CR, text escapes or CSV quotes, every LF ends a record and
     // every delimiter ends a field. Borrow the lines directly from the chunk.
