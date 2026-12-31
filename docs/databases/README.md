@@ -372,7 +372,7 @@ products together may hold up to two fifths of it, whatever clients ask. Beside 
 
 **What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB), and
 40% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
-tenant log (64 MB on its way and 16 MB kept for closings), the kernel and its cache of files. Nothing reserves it: the bounds
+tenant log (one for both products: 64 MB on its way, and 64 MB kept for flushes and closings), the kernel and its cache of files. Nothing reserves it: the bounds
 are on what the two databases take, not on what others do. When it gets tight, in this order:
 
 1. **Work goes to disk**: a statement's sorts and groups and a transaction's changes, once a quarter of their database's part is

@@ -369,7 +369,7 @@ impl Node {
             .into_iter()
             .filter(|d| {
                 let idle = overrides.get(&d.id).copied().unwrap_or(default);
-                d.connections.load(Ordering::SeqCst) == 0 && !idle.is_zero() && d.idle_ms() >= idle.as_millis() as u64
+                d.connections.load(Ordering::SeqCst) == 0 && !idle.is_zero() && d.idle_ms() >= idle.as_millis() as u64 && !crate::repl::psync::follows(d)
             })
             .map(|d| d.id.clone())
             .collect()

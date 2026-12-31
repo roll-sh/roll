@@ -1190,22 +1190,40 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
 pub async fn restore_at(objects: &Objects, source: &str, db: &Arc<Database>, until: Until, codec: Option<&dyn SnapshotCodec>) -> anyhow::Result<Manifest> {
     let mut st = Replay::default();
     let mut source = source.to_string();
-    let mut from = read_manifest(objects, &source).await?;
+    let (mut from, mut upto) = read_with_log(objects, &source).await?;
     while let Some(archive) = until.time_ms.zip(from.as_ref()).and_then(|(t, m)| undone_at(m, t)).map(|b| b.db.clone()) {
-        from = read_manifest(objects, &archive).await?;
+        (from, upto) = read_with_log(objects, &archive).await?;
         if from.is_none() {
             anyhow::bail!("{source}: the requested point was undone by a restore, whose archive {archive} is gone");
         }
         source = archive;
     }
     let mut m = match from {
-        Some(m) => replay(objects, &source, m, db, until, codec, &mut st, None).await?,
+        Some(m) => replay(objects, &source, m, db, until, codec, &mut st, upto).await?,
         None => Manifest::default(),
     };
     db.set_offset(st.applied);
     m.end = st.applied;
     m.selected = st.dbsel;
     Ok(m)
+}
+
+/// A manifest, and the number up to which (without it) the log it names was written then. A database that
+/// becomes another state (a restore in place, a copy of a primary's) has a manifest that says so before
+/// anything of that state is in a log: what a reader finds in the log later may follow data that this
+/// manifest doesn't have.
+async fn read_with_log(objects: &Objects, id: &str) -> anyhow::Result<(Option<Manifest>, Option<u64>)> {
+    let mut from = read_manifest(objects, id).await?;
+    loop {
+        let Some(m) = &from else { return Ok((None, None)) };
+        let Some(log) = &m.node else { return Ok((from, None)) };
+        let upto = later_segments(objects, log, m.after_seq, None).await?.last().map_or(m.after_seq, |s| *s) + 1;
+        let Some(now) = read_manifest(objects, id).await? else { anyhow::bail!("{id} was deleted while it was read") };
+        if now.restored_at() == m.restored_at() {
+            return Ok((from, Some(upto)));
+        }
+        from = Some(now);
+    }
 }
 
 #[derive(Default)]

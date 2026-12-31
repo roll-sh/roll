@@ -1040,6 +1040,8 @@ pub struct Binder<'b, 'a> {
     /// Scalar subqueries (by id) whose column is a table column with a collation other
     /// than its type's default: the collation the subquery derives.
     pub(crate) sub_colls: HashMap<usize, Coll>,
+    /// The same of the columns of a subquery that a row is compared with (its id, the column): each is a field of the record it gives.
+    pub(crate) sub_field_colls: HashMap<(usize, usize), Coll>,
     /// While a simple CASE's comparisons are bound: the collation its operand derives, which `Expr::CaseTest` stands for.
     pub(crate) case_test_coll: Option<Coll>,
     /// Scalar and ARRAY() subqueries (by id) whose column is of a domain: the domain (or
@@ -1504,6 +1506,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             unmatched: None,
             const_colls: HashMap::new(),
             sub_colls: HashMap::new(),
+            sub_field_colls: HashMap::new(),
             case_test_coll: None,
             sub_domains: HashMap::new(),
             sublink_nodes: HashMap::new(),
@@ -3946,6 +3949,11 @@ impl<'b, 'a> Binder<'b, 'a> {
             // A composite's field: the collation it is declared with (FieldSelect's
             // resultcollid, the attcollation).
             Expr::Field(inner, k, ty) if ty.collatable() => {
+                if let Expr::Subquery(s) = &**inner
+                    && let Some(c) = self.sub_field_colls.get(&(s.id, *k))
+                {
+                    return Ok(c.clone());
+                }
                 if let DataType::Row(rt) = inner.ty() {
                     kid(inner)?;
                     let c = crate::types::collation::field_collation(&self.cat, &rt, *k);
