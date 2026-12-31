@@ -210,7 +210,8 @@ async fn write_frame(wr: &mut ConnWrite, b: &mut BytesMut, at: usize) -> std::io
 }
 
 /// Peer properties, SASL PLAIN, tune and open. `None`: the connection is to be closed.
-async fn handshake(server: &Server, fin: &mut FrameIn, wr: &mut ConnWrite, peer: SocketAddr, advertised: (&str, u16)) -> anyhow::Result<Option<Session>> {
+async fn handshake(server: &Server, fin: &mut FrameIn, wr: &mut ConnWrite, peer: SocketAddr, advertised: (&str, u16), signed_in: impl FnOnce()) -> anyhow::Result<Option<Session>> {
+    let mut signed_in = Some(signed_in);
     let broker = &server.broker;
     let mut b = BytesMut::with_capacity(512);
     let mut client_properties = Vec::new();
@@ -268,6 +269,9 @@ async fn handshake(server: &Server, fin: &mut FrameIn, wr: &mut ConnWrite, peer:
                             match broker.authenticate(&u, &p, Some(peer)) {
                                 Ok(found) => {
                                     user = Some(found);
+                                    if let Some(tell) = signed_in.take() {
+                                        tell();
+                                    }
                                     OK
                                 }
                                 Err(e) if e.text.contains("only connect via localhost") => AUTHENTICATION_FAILURE_LOOPBACK,
@@ -330,12 +334,14 @@ async fn handshake(server: &Server, fin: &mut FrameIn, wr: &mut ConnWrite, peer:
 /// Serve one accepted socket until it closes.
 pub(crate) async fn run(server: Arc<Server>, sock: TcpStream, peer: SocketAddr, local: SocketAddr) -> anyhow::Result<()> {
     let (rd, wr) = sock.into_split();
-    run_split(server, Box::new(rd), Box::new(wr), peer, local, false, None).await
+    run_split(server, Box::new(rd), Box::new(wr), peer, local, false, None, || {}).await
 }
 
 /// Serve one connection from its two halves; `tls` is reported to the management API. With
 /// `virtual_node`, the connection sees one node at that address, whatever node serves it.
-pub(crate) async fn run_split(server: Arc<Server>, rd: ConnRead, mut wr: ConnWrite, peer: SocketAddr, local: SocketAddr, tls: bool, virtual_node: Option<(String, u16)>) -> anyhow::Result<()> {
+/// `signed_in` is called once its user is known.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_split(server: Arc<Server>, rd: ConnRead, mut wr: ConnWrite, peer: SocketAddr, local: SocketAddr, tls: bool, virtual_node: Option<(String, u16)>, signed_in: impl FnOnce()) -> anyhow::Result<()> {
     let broker = server.broker.clone();
     if broker.draining.load(Ordering::Relaxed) {
         return Ok(());
@@ -345,7 +351,7 @@ pub(crate) async fn run_split(server: Arc<Server>, rd: ConnRead, mut wr: ConnWri
         Some((host, port)) => (host.as_str(), *port),
         None => (server.config.advertised_host.as_str(), server.config.advertised_port),
     };
-    let session = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&server, &mut fin, &mut wr, peer, advertised)).await;
+    let session = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&server, &mut fin, &mut wr, peer, advertised, signed_in)).await;
     let Ok(Ok(Some(s))) = session else {
         let _ = wr.shutdown().await;
         return match session {

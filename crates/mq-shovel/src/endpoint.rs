@@ -96,7 +96,7 @@ impl ConsumerSink for LocalSink {
 
     fn deliver(&self, d: Delivery) {
         self.inflight.fetch_add(1, Ordering::AcqRel);
-        self.has.lock().add(d.seq, Share::new(d.msg.body.len(), None));
+        self.has.lock().add(d.seq, Share::new(d.msg.body.len()));
         let _ = self.tx.send(Event::Delivery(d));
     }
 
@@ -135,8 +135,8 @@ impl Session {
             Target::Remote { uri, .. } => {
                 let props = ConnectionProperties::default().with_connection_name(label.into());
                 let address = address(uri).map_err(|e| anyhow!("{}: {e}", crate::uri::redact(uri)))?;
-                let large = broker.config.max_message_size;
-                let (conn, flow) = tokio::time::timeout(CONNECT_TIMEOUT, frames::connect(address, props, large, FRAME_MAX))
+                let largest = broker.config.max_message_size;
+                let (conn, flow) = tokio::time::timeout(CONNECT_TIMEOUT, frames::connect(address, props, largest, FRAME_MAX))
                     .await
                     .map_err(|_| anyhow!("timed out connecting to {}", crate::uri::redact(uri)))?
                     .with_context(|| format!("connecting to {}", crate::uri::redact(uri)))?;
@@ -567,11 +567,23 @@ impl Drop for Local {
 
 /// A link ends here until somebody starts it again: it would meet the same message each time.
 #[derive(Debug)]
-pub struct HeldMessage(String);
+pub struct HeldMessage {
+    pub reason: String,
+    pub queue: String,
+    /// Its size and the most a link takes, if it's that.
+    pub bytes: Option<(u64, u64)>,
+}
+
+impl HeldMessage {
+    /// One that was written down already.
+    pub fn again(reason: String) -> HeldMessage {
+        HeldMessage { reason, queue: String::new(), bytes: None }
+    }
+}
 
 impl std::fmt::Display for HeldMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 
@@ -595,16 +607,16 @@ impl Remote {
 
     fn held(&self, held: Held) -> HeldMessage {
         let (queue, no_ack) = self.spec.as_ref().map_or(("", false), |s| (&s.queue, s.no_ack));
-        let what = match held {
-            Held::TooLarge(n) => format!("a message of {n} bytes, and a link takes {} at most", self.flow.message()),
-            Held::Headers(how) => format!("a message whose headers are {how} for roll queues"),
+        let (what, bytes) = match held {
+            Held::TooLarge(n) => (format!("a message of {n} bytes, and roll queues takes {} at most", self.flow.message()), Some((n, self.flow.message()))),
+            Held::Headers(how) => (format!("a message whose headers are {how} for roll queues"), None),
         };
         let then = if no_ack {
             "with ack-mode no-ack the source has let go of it already, and of what it sent after it. Start this link again to go on"
         } else {
             "it stays there, with what is behind it. Take it out of that queue, then start this link again"
         };
-        HeldMessage(format!("queue '{queue}' has {what}: {then}"))
+        HeldMessage { reason: format!("queue '{queue}' has {what}: {then}"), queue: queue.to_string(), bytes }
     }
 
     async fn resume(&mut self) -> anyhow::Result<()> {

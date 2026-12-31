@@ -30,12 +30,12 @@ export SRC=http://rabbit.internal:15672       # source management API
   `rabbit_password_hashing_sha256` and `rabbit_password_hashing_sha512`. Users with other
   hashes, such as MD5 from very old RabbitMQ, can't log in; reset them with
   `roll queues users passwd <name>`.
-- **Look for messages over 128 MiB**, if the source's `max_message_size` was ever set to more. That's the
-  largest a link moves. (roll's own clients can send 16 MiB, as with RabbitMQ 4.) Only a queue with more
+- **Look for messages over 16 MiB.** That's the largest body roll queues takes, from clients and from
+  other brokers. RabbitMQ allowed 128 MiB by default before version 4. Only a queue with more
   `message_bytes` than that can hold one:
 
   ```sh
-  rabbitmqctl list_queues name messages message_bytes | awk '$3 > 134217728'
+  rabbitmqctl list_queues name messages message_bytes | awk '$3 > 16777216'
   # the sizes of its first 100 messages (they go back, marked as redelivered)
   curl -u admin:... -X POST http://rabbit.internal:15672/api/queues/%2F/orders/get \
     -H 'content-type: application/json' \
@@ -53,9 +53,9 @@ export SRC=http://rabbit.internal:15672       # source management API
   rabbitmqctl set_policy move '^orders$' '{"delivery-limit":-1}' --apply-to quorum_queues
   ```
 
-  Only one policy applies to a queue. If it has one already, import the definitions first, without
-  moving messages, and then add `"delivery-limit": -1` to that policy on the source: roll skips a policy
-  with -1. A queue declared with an `x-delivery-limit` of its own keeps that limit.
+  Only one policy applies to a queue: if it has one already, add `"delivery-limit": -1` to that. The
+  import brings such a policy along, and it means the same on roll, so take it out on both sides
+  afterwards. A queue declared with an `x-delivery-limit` of its own keeps that limit.
 - **Plugins and auth backends.** roll authenticates against its own user store only (SASL
   `PLAIN` and `AMQPLAIN`). LDAP, OAuth 2.0 and x.509 (`EXTERNAL`) users aren't in the
   definitions and have no roll equivalent. Create them as roll users.
@@ -248,18 +248,17 @@ above.
 
 ### Messages a link doesn't take
 
-A shovel or a federation link stops at a message of more than 128 MiB, and at one whose headers are
+A shovel or a federation link stops at a message of more than 16 MiB, and at one whose headers are
 nested more than 64 deep or have tens of thousands of values:
 
 - What came before it in the queue is moved. The message stays on the source, unacknowledged, with
   what is behind it. The link's `reason` (a federation link's `error`) names the queue, the message's
   size and the limit.
-- **The link stays stopped until you start it again**, as it would only meet the same message. Take the
-  message out on the source, then put the same shovel or `federation-upstream` once more: that starts it
-  on every roll node. `DELETE $ROLL_MGMT/api/shovels/vhost/%2F/move-orders/restart` starts a shovel on
-  the node that answers. A roll node that restarts tries again too, and each node's try is one more
-  delivery for a quorum queue's `delivery-limit`, for that message and those behind it that were sent:
-  lift that limit [before you move](#before-you-start).
+- **The link stays stopped until you start it again**, on every roll node and also when a node restarts:
+  each try would only meet the same message, and would be one more delivery for a quorum queue's
+  `delivery-limit`. Take the message out on the source, then put the same shovel or
+  `federation-upstream` once more, or restart a shovel with
+  `DELETE $ROLL_MGMT/api/shovels/vhost/%2F/move-orders/restart`. Both start it on every node.
 - With `"ack-mode": "no-ack"` the source forgets a message as it sends it, so such a message is lost,
   with what was on its way behind it. Move queues with the default, `on-confirm`.
 

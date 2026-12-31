@@ -77,19 +77,20 @@ impl Counters {
 
 /// Fixed one-minute windows per key, per node.
 #[derive(Default)]
-pub(crate) struct Limits(Mutex<HashMap<String, (i64, u32)>>);
+pub(crate) struct Limits(Mutex<HashMap<String, (i64, u32, u32)>>);
+
+/// Keys counted at once ([`budget::counts::room`]).
+const KEYS: usize = 100_000;
 
 impl Limits {
     /// Count one against `key`: `false` once `limit` were counted this minute.
     pub fn hit(&self, key: &str, limit: u32, now: i64) -> bool {
         let minute = now / 60_000;
         let mut m = self.0.lock();
-        if m.len() > 100_000 {
-            m.retain(|_, (w, _)| *w == minute);
-        }
-        let e = m.entry(key.to_string()).or_insert((minute, 0));
+        budget::counts::room(&mut m, key, KEYS, |(w, n, limit)| (*w == minute).then(|| u64::from(*n) * 1_000 / u64::from((*limit).max(1))));
+        let e = m.entry(key.to_string()).or_insert((minute, 0, limit));
         if e.0 != minute {
-            *e = (minute, 0);
+            *e = (minute, 0, limit);
         }
         if e.1 >= limit {
             return false;
@@ -101,6 +102,6 @@ impl Limits {
     /// How many were counted against `key` this minute.
     pub fn count(&self, key: &str, now: i64) -> u32 {
         let minute = now / 60_000;
-        self.0.lock().get(key).filter(|(w, _)| *w == minute).map_or(0, |(_, n)| *n)
+        self.0.lock().get(key).filter(|(w, ..)| *w == minute).map_or(0, |(_, n, _)| *n)
     }
 }
