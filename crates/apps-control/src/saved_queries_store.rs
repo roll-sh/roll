@@ -178,13 +178,14 @@ impl Store {
         })? > 0)
     }
 
-    /// A link to a saved query (its token's hash), until `expires_at`. Expired ones go in the same
+    /// A link to a saved query (its token's hash), for `lasts` milliseconds from now. Expired ones go in the same
     /// write; at most [`MAX_LINKS`] live a query.
     /// `maker` (`Acting::as_kept`) is asked again on every read; `max_age` is how long its last
     /// result answers (seconds, 0: never kept).
     #[allow(clippy::too_many_arguments)]
-    pub fn add_query_link(&self, service: &str, env: &str, saved: &str, hash: &str, expires_at: i64, max_age: i64, by: Option<&str>, maker: &str) -> Result<QueryLink> {
+    pub fn add_query_link(&self, service: &str, env: &str, saved: &str, hash: &str, lasts: i64, max_age: i64, by: Option<&str>, maker: &str) -> Result<QueryLink> {
         let (id, now) = (new_id("ql"), self.now()?);
+        let expires_at = now + lasts;
         self.write(|c| {
             let there: Option<i64> = c.query_row("SELECT 1 FROM saved_queries WHERE service = ? AND env = ? AND id = ?", [service, env, saved], |r| r.get(0)).optional()?;
             if there.is_none() {

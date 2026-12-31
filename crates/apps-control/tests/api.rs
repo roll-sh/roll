@@ -802,8 +802,12 @@ async fn sidecars_run_beside_each_instance_with_only_what_they_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn traces_sent_by_instances_read_back() {
     let w = world().await;
-    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    // (Slow enough to start that whoever wakes it waits: a wait of no millisecond has no span.)
+    let made = json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "variables": {"FAKE_BOOT_MS": "5"} });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     let env = format!("/v1/apps/services/{id}/environments/production");
     let (st, e) = call(&w.api, "PUT", &env, Some(json!({"traces": true}))).await;
     assert_eq!((st, &e["traces"]), (StatusCode::OK, &json!(true)), "{e}");
