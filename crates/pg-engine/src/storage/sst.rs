@@ -5945,6 +5945,32 @@ impl SstReader {
         (0..self.block_count()).filter(|&i| self.cache.contains(self.cache_id, i as u32)).count()
     }
 
+    /// Its blocks the cache has, out of it: each one's keys (from past the block before's last,
+    /// None: from the file's first, to its last), and whether it was read lately
+    /// (`BlockCache::take_out`). For a file about to go.
+    pub(super) fn uncache(&self) -> Vec<(Option<&[u8]>, &[u8], bool)> {
+        let mut out = Vec::new();
+        if self.legacy.is_empty() {
+            for i in 0..self.block_count() {
+                if let Some((_, referenced)) = self.cache.take_out(self.cache_id, i as u32) {
+                    out.push((i.checked_sub(1).map(|p| self.block_last_key(p)), self.block_last_key(i), referenced));
+                }
+            }
+        }
+        out
+    }
+
+    /// Block `i` read and put in the cache where it has room without evicting any. A file of no
+    /// dead entries.
+    pub(super) fn cache_block(&self, i: usize, referenced: bool) -> Result<bool> {
+        debug_assert!(self.dead.is_none() && self.legacy.is_empty());
+        let b = self.raw_block(i)?;
+        let Some(buf) = self.cache.free_buffer(self.cache_id, i as u32, b.data.len()) else { return Ok(false) };
+        let b = Arc::new(b.moved_to(buf));
+        let size = b.mem_bytes();
+        Ok(self.cache.put_back(self.cache_id, i as u32, b, size, referenced))
+    }
+
     /// Block `i` with its dead entries in their places (`raw_block`), the cached one where it is
     /// that: one with none dead.
     pub fn whole_block(&self, i: usize) -> Result<CachedBlock> {
@@ -5979,6 +6005,11 @@ impl SstReader {
     /// Delete the file once the last reader drops it.
     pub fn mark_obsolete(&self) {
         self.obsolete.store(true, Ordering::Release);
+    }
+
+    /// `mark_obsolete`d: no view has it any more.
+    pub fn is_obsolete(&self) -> bool {
+        self.obsolete.load(Ordering::Acquire)
     }
 
     /// Whether the file may hold a user key in [start, end) (an empty `end`: unbounded).

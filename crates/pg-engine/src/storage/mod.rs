@@ -3665,7 +3665,7 @@ impl Store {
 
     /// `compact`, unless the L1 files it would merge hold more than `max_l1` bytes.
     fn compact_within(&self, max_l1: Option<u64>) -> Result<()> {
-        let _g = self.bg.lock();
+        let g = self.bg.lock();
         // A closed store's files may belong to a store opened after it (`close` waits for a
         // compaction that already runs: it takes `bg` too).
         if self.closed.load(Ordering::Acquire) {
@@ -3814,6 +3814,7 @@ impl Store {
             .iter()
             .map(|m| SstReader::open(&self.dir, m.clone(), self.opts.cache.clone()).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
+        let written = readers.clone();
         // (In key order with the files left in place between them.)
         readers.extend(kept);
         readers.sort_by(|a, b| order::cmp(&a.meta.first_key, &b.meta.first_key));
@@ -3863,6 +3864,49 @@ impl Store {
             old.mark_dead_obsolete();
         }
         info!(dir = %self.dir.display(), files = outputs.len(), marked = marked.len(), copied, "compacted");
+        drop(g);
+        let gone: Vec<_> = inputs_l0.iter().chain(&inputs_l1).cloned().collect();
+        // (The merge stands: a block that can't be read fails who reads it.)
+        if let Err(e) = self.keep_cached(&gone, &written) {
+            warn!(dir = %self.dir.display(), error = %e.message, "a merge's blocks not cached");
+        }
+        Ok(())
+    }
+
+    /// Files `written` in the stead of `gone` (by first key, their ranges apart): the cache gets
+    /// the blocks holding what it had of those. Their readers read them again soon (a table
+    /// updated and then scanned: its blocks were read, decompressed, once more). In the old
+    /// blocks' room, none pushed out for them; what nobody had read isn't read here.
+    fn keep_cached(&self, gone: &[Arc<SstReader>], written: &[Arc<SstReader>]) -> Result<()> {
+        let mut want: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+        for f in gone {
+            for (before, last, referenced) in f.uncache() {
+                // (Every new block with keys in the old one's range.)
+                let first = before.unwrap_or(&f.meta.first_key);
+                let mut i = written.partition_point(|w| order::cmp(&w.meta.last_key, first).is_lt());
+                while let Some(w) = written.get(i).filter(|w| order::cmp(&w.meta.first_key, last).is_le()) {
+                    let mut b = w.find_block(first);
+                    if before.is_some() && b < w.block_count() && order::cmp(w.block_last_key(b), first).is_eq() {
+                        b += 1;
+                    }
+                    while b < w.block_count() {
+                        *want.entry((i, b)).or_default() |= referenced;
+                        if order::cmp(w.block_last_key(b), last).is_ge() {
+                            break;
+                        }
+                        b += 1;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        for ((i, b), referenced) in want {
+            // (Replaced meanwhile, or the store closing: for nobody.)
+            if self.closing.load(Ordering::Acquire) || written[i].is_obsolete() {
+                continue;
+            }
+            written[i].cache_block(b, referenced)?;
+        }
         Ok(())
     }
 
@@ -9157,6 +9201,38 @@ mod tests {
             let twice = if index == 0 { (0..n).filter(|i| i % 10 == 0 && gone(i)).count() as u64 } else { 0 };
             assert_eq!(fast.meta.dead, deleted + twice, "index {index}");
         }
+    }
+
+    /// A compaction's files begin with the blocks in the cache that hold what it had of the
+    /// files they replace, and no other; none is pushed out for them.
+    #[test]
+    fn a_compaction_keeps_what_was_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { sync: false, background: false, target_file_bytes: 1 << 20, ..Default::default() }).unwrap();
+        let key = |i: u32| format!("table001{i:07}").into_bytes();
+        let val = |i: u32, n: u32| Bytes::from(format!("{:x}{n}", (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        let n = 40_000u32;
+        s.commit((0..n).map(|i| (key(i), Some(val(i, 0)))).collect(), |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let rows = |from: u32, to: u32| s.scan(&key(from), &key(to), s.visible_ts()).map(|r| r.unwrap()).collect::<Vec<_>>();
+        // (The first half read.)
+        assert_eq!(rows(0, n / 2).len(), n as usize / 2);
+        let cached = || s.view().l1.iter().map(|f| (f.blocks_cached(), f.block_count())).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let (before, all) = cached();
+        assert!(before * 5 > all * 2 && before * 5 < all * 3, "half of it: {before} of {all}");
+        let (used, old) = (s.opts.cache.used_bytes(), s.view().l1.clone());
+        s.commit((0..n).step_by(2).map(|i| (key(i), Some(val(i, 1)))).collect(), |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert!(s.view().l1.iter().all(|f| old.iter().all(|o| !Arc::ptr_eq(o, f))), "written again");
+        let (after, all) = cached();
+        assert!(after * 5 > all * 2 && after * 5 < all * 3, "the same half: {after} of {all}");
+        assert!(old.iter().all(|f| f.blocks_cached() == 0));
+        // (The new files' blocks are cut elsewhere: some more meet the half that was read.)
+        assert!(s.opts.cache.used_bytes() <= used + used / 4, "{} for {used}", s.opts.cache.used_bytes());
+        let want: Vec<_> = (0..n).map(|i| (key(i), val(i, (i % 2 == 0) as u32))).collect();
+        assert_eq!(rows(0, n), want);
     }
 
     #[test]
