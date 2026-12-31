@@ -16,7 +16,7 @@ export function Grid() {
     <section id="products" className="relative scroll-mt-16 overflow-hidden border-t border-line">
       <Peek bot={BOTS.zed} side="right" className="top-6" />
       <div className={`${WRAP} grid items-end gap-5 pt-16 pb-9 sm:pt-20 lg:grid-cols-2 lg:gap-16`}>
-        <h2 className={H2}>Everything your app needs, in one place.</h2>
+        <h2 className={H2}>The full serverless stack.</h2>
         <div>
           <p className="max-w-xl text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
             Take one or take them all. An app nobody visits goes to sleep, and <strong className="font-medium text-fg">costs nothing</strong> until the next visit.
