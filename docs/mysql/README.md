@@ -1014,6 +1014,10 @@ a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_
 characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
 column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
 
+One that lies in the middle of its two shortest texts has the one with the even last digit, as there: 4208670871.23828125 is
+4208670871.2382812 (`types/doubles_between_two_texts.sql`). **A number in a JSON text** is the nearest DOUBLE here. MySQL can take the one beside it where a number has
+17 digits or more: `CAST('[4208670871.23828125]' AS JSON)` is [4208670871.2382817] there.
+
 How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
 
 | What becomes a text | In MySQL | Here |
