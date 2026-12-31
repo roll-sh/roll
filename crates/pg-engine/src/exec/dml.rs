@@ -7126,13 +7126,16 @@ fn member_row(
 }
 
 /// The columns an UPDATE assigns, with the generated columns computed from them
-/// (ExecGetAllUpdatedCols: UPDATE OF triggers on those fire too).
+/// (ExecGetAllUpdatedCols: UPDATE OF triggers on those fire too). All of those where the table has a BEFORE ROW trigger, even one that is
+/// disabled (ExecInitGenerated): it might change any column.
 pub(crate) fn updated_cols(rules: &TableRules, sets: &[(usize, crate::sql::expr::Expr)]) -> Vec<usize> {
     let mut cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
+    let before = tt::ROW | tt::BEFORE | tt::UPDATE;
+    let all = rules.triggers.iter().any(|b| b.trig.tgtype & (before | tt::INSTEAD) == before);
     for (i, g) in rules.generated.iter().enumerate() {
         if let Some(g) = g
             && !cols.contains(&i)
-            && g.columns().iter().any(|c| cols.contains(c))
+            && (all || g.columns().iter().any(|c| cols.contains(c)))
         {
             cols.push(i);
         }

@@ -51694,6 +51694,7 @@ ModifyTable without one gives no rows, so its conditions count as asked no times
 **What is asked before a row is locked (a373-29).** ExecUpdate computes and checks a row's new version, and knows by the columns that change how strong a lock it needs, before heap_update takes any. Ours locked first and made the lock stronger later: held in the wait for the stronger one, it was a deadlock with
 who changed the row meanwhile (40P01 where 18.6 waits). `dml::check_ahead` does all of it before the lock (not with a BEFORE ROW trigger, which 18.6 locks the row for first), and the result stands if the row is the same after the wait; else the row is checked again and all is computed anew. So do MERGE and a foreign
 key's action, which takes its lock by the columns it sets, or the one for a DELETE where the row leaves its partition.
+A MERGE whose recheck finds a DELETE where it had found an UPDATE locks the row once more, FOR UPDATE, as heap_delete does: else a child comes in beside it and stays without its parent. With a BEFORE UPDATE row trigger, even a disabled one, all generated columns count as updated (`dml::updated_cols`).
 OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in.
 
 **Partners in FOR UPDATE, and where an EXISTS is hashed (a373-36, -37).**

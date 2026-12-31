@@ -12,7 +12,7 @@ use super::{BoxNode, ExecCtx, Node, Row, eval_all};
 use crate::catalog::trigger_type as tt;
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
-use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, Wait};
+use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, RowMark, Wait};
 use crate::txn::locks::RowLockMode;
 use crate::types::Value;
 use std::collections::HashSet;
@@ -588,6 +588,8 @@ impl MergeNode {
                 MergeCmd::Delete { rls_existing } => {
                     if !asked {
                         check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
+                        // (The row was locked for the action that its version before had, perhaps an UPDATE: a DELETE waits for who has a key share.)
+                        super::scan::lock_row(&t, &dkey, RowMark::Update, Wait::Block, Xltw::Delete, ctx)?;
                     }
                     if trigger::any(&rules.triggers, true, true, tt::DELETE, ctx)
                         && !trigger::before_delete(&rules.triggers, &t, &old, ctx)?

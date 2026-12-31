@@ -9549,3 +9549,167 @@ s1: COMMIT
   s1 <- ok
   s2 <- 1,3,4,6,7
 F101
+== MERGE, its recheck finds a DELETE in place of the UPDATE: a child was there first
+s0: CREATE TABLE p(id int PRIMARY KEY, k int UNIQUE, n text); CREATE TABLE c(id int PRIMARY KEY, p int REFERENCES p(id)); CREATE TABLE s(id int); INSERT INTO p VALUES (1, 1, 'was'), (2, 2, 'was'); INSERT INTO s VALUES (1)
+  s0 <- ERR 42P07 relation "s" already exists
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: INSERT INTO c VALUES (1, 1)
+  s3 <- ERR 42P01 relation "c" does not exist
+s1: UPDATE p SET n = 'is' WHERE id = 1
+  s1 <- ERR 42P01 relation "p" does not exist
+s2: MERGE INTO p USING s ON s.id = p.id WHEN MATCHED AND n = 'was' THEN UPDATE SET n = 'm' WHEN MATCHED THEN DELETE
+  s2 <- ERR 42P01 relation "p" does not exist
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s3 <- ok
+s2: COMMIT
+  s2 <- ok
+s4: SELECT count(*) FROM c WHERE p NOT IN (SELECT id FROM p)
+  s4 <- ERR 42P01 relation "c" does not exist
+F101
+== MERGE, its recheck finds a DELETE in place of the UPDATE: a child comes during the wait
+s0: CREATE TABLE p(id int PRIMARY KEY, k int UNIQUE, n text); CREATE TABLE c(id int PRIMARY KEY, p int REFERENCES p(id)); CREATE TABLE s(id int); INSERT INTO p VALUES (1, 1, 'was'), (2, 2, 'was'); INSERT INTO s VALUES (1)
+  s0 <- ERR 42P07 relation "s" already exists
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s3: BEGIN
+  s3 <- ok
+s1: UPDATE p SET n = 'is' WHERE id = 1
+  s1 <- ERR 42P01 relation "p" does not exist
+s2: MERGE INTO p USING s ON s.id = p.id WHEN MATCHED AND n = 'was' THEN UPDATE SET n = 'm' WHEN MATCHED THEN DELETE
+  s2 <- ERR 42P01 relation "p" does not exist
+s3: INSERT INTO c VALUES (1, 1)
+  s3 <- ERR 42P01 relation "c" does not exist
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s3 <- ok
+s2: COMMIT
+  s2 <- ok
+s4: SELECT count(*) FROM c WHERE p NOT IN (SELECT id FROM p)
+  s4 <- ERR 42P01 relation "c" does not exist
+F101
+== MERGE, its recheck finds a DELETE in place of the UPDATE: a child comes after it
+s0: CREATE TABLE p(id int PRIMARY KEY, k int UNIQUE, n text); CREATE TABLE c(id int PRIMARY KEY, p int REFERENCES p(id)); CREATE TABLE s(id int); INSERT INTO p VALUES (1, 1, 'was'), (2, 2, 'was'); INSERT INTO s VALUES (1)
+  s0 <- ERR 42P07 relation "s" already exists
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s3: BEGIN
+  s3 <- ok
+s1: UPDATE p SET n = 'is' WHERE id = 1
+  s1 <- ERR 42P01 relation "p" does not exist
+s2: MERGE INTO p USING s ON s.id = p.id WHEN MATCHED AND n = 'was' THEN UPDATE SET n = 'm' WHEN MATCHED THEN DELETE
+  s2 <- ERR 42P01 relation "p" does not exist
+s1: COMMIT
+  s1 <- ok
+s3: INSERT INTO c VALUES (1, 1)
+  s3 <- ERR 42P01 relation "c" does not exist
+s2: COMMIT
+  s2 <- ok
+s3: COMMIT
+  s3 <- ok
+s4: SELECT count(*) FROM c WHERE p NOT IN (SELECT id FROM p)
+  s4 <- ERR 42P01 relation "c" does not exist
+F101
+== UPDATE beside a child, a BEFORE trigger and a generated key
+s0: CREATE TABLE p(id int PRIMARY KEY, x int, g int GENERATED ALWAYS AS (x * 10) STORED UNIQUE, n text); CREATE TABLE c(p int REFERENCES p(id)); CREATE TABLE y(id int PRIMARY KEY, v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER t BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f(); INSERT INTO p(id, x, n) VALUES (1, 1, 'was'); INSERT INTO y VALUES (1, 1)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1)
+  s1 <- ok
+s2: UPDATE p SET n = 'is' WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F101
+== MERGE beside a child, a BEFORE trigger and a generated key
+s0: CREATE TABLE p(id int PRIMARY KEY, x int, g int GENERATED ALWAYS AS (x * 10) STORED UNIQUE, n text); CREATE TABLE c(p int REFERENCES p(id)); CREATE TABLE y(id int PRIMARY KEY, v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER t BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f(); INSERT INTO p(id, x, n) VALUES (1, 1, 'was'); INSERT INTO y VALUES (1, 1)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1)
+  s1 <- ok
+s2: MERGE INTO p USING y ON y.id = p.id WHEN MATCHED THEN UPDATE SET n = 'is'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F101
+== ON CONFLICT beside a child, a BEFORE trigger and a generated key
+s0: CREATE TABLE p(id int PRIMARY KEY, x int, g int GENERATED ALWAYS AS (x * 10) STORED UNIQUE, n text); CREATE TABLE c(p int REFERENCES p(id)); CREATE TABLE y(id int PRIMARY KEY, v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER t BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f(); INSERT INTO p(id, x, n) VALUES (1, 1, 'was'); INSERT INTO y VALUES (1, 1)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1)
+  s1 <- ok
+s2: INSERT INTO p(id, x) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = 'is'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F101
+== UPDATE beside a child, a generated key and no trigger
+s0: CREATE TABLE p(id int PRIMARY KEY, x int, g int GENERATED ALWAYS AS (x * 10) STORED UNIQUE, n text); CREATE TABLE c(p int REFERENCES p(id)); CREATE TABLE y(id int PRIMARY KEY, v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; INSERT INTO p(id, x, n) VALUES (1, 1, 'was'); INSERT INTO y VALUES (1, 1)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1)
+  s1 <- ok
+s2: UPDATE p SET n = 'is' WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F101
+== UPDATE beside a child, a disabled BEFORE trigger and a generated key
+s0: CREATE TABLE p(id int PRIMARY KEY, x int, g int GENERATED ALWAYS AS (x * 10) STORED UNIQUE, n text); CREATE TABLE c(p int REFERENCES p(id)); CREATE TABLE y(id int PRIMARY KEY, v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER t BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f(); ALTER TABLE p DISABLE TRIGGER t; INSERT INTO p(id, x, n) VALUES (1, 1, 'was'); INSERT INTO y VALUES (1, 1)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1)
+  s1 <- ok
+s2: UPDATE p SET n = 'is' WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F101
+== two rows in turn, a BEFORE trigger and a generated key: no deadlock
+s0: CREATE TABLE p(id int PRIMARY KEY, x int, g int GENERATED ALWAYS AS (x * 10) STORED UNIQUE, n text); CREATE TABLE c(p int REFERENCES p(id)); CREATE TABLE y(id int PRIMARY KEY, v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER t BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f(); INSERT INTO p(id, x, n) VALUES (1, 1, 'was'); INSERT INTO y VALUES (1, 1)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s3: BEGIN
+  s3 <- ok
+s1: INSERT INTO c VALUES (1)
+  s1 <- ok
+s2: UPDATE y SET v = 2 WHERE id = 1
+  s2 <- ok
+s2: UPDATE p SET x = 9 WHERE id = 1
+  s2 waits
+s3: UPDATE p SET n = 'is' WHERE id = 1
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+  s3 <- ok
+s3: UPDATE y SET v = 3 WHERE id = 1
+  s3 <- ok
+s3: COMMIT
+  s3 <- ok
+F101
