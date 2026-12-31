@@ -11,7 +11,7 @@
 use crate::db::{Core, How};
 use crate::fetch::{at, blocking};
 use crate::layer::{Builder, Layer, Piece};
-use crate::stack::{Run, Stack};
+use crate::stack::{MemSize, Run, Stack};
 use crate::{Error, Pages, Result, Version};
 use base64::Engine;
 use bytes::Bytes;
@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
+use tenant_log::apart;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -85,11 +86,16 @@ pub(crate) fn pressed(core: &Core) -> bool {
     waiting > 4 * core.store.cfg.flush_bytes || stack.runs.len() > 4 * FAN_IN && core.merging.load(SeqCst)
 }
 
+/// Whether that's enough for a layer.
+fn gathered(core: &Core, size: MemSize) -> bool {
+    let cfg = &core.store.cfg;
+    size.bytes as u64 >= apart(&core.id, cfg.flush_bytes as u64) || size.commits >= apart(&core.id, cfg.flush_commits)
+}
+
 fn flush_due(core: &Core) -> bool {
     let i = core.inner.lock();
     let active = i.stack.runs[0].mem().expect("commits go to the first run").size();
-    let cfg = &core.store.cfg;
-    active.bytes >= cfg.flush_bytes || active.commits >= cfg.flush_commits || i.stack.runs[1..].iter().any(|r| r.mem().is_some()) || i.unstored()
+    gathered(core, active) || i.stack.runs[1..].iter().any(|r| r.mem().is_some()) || i.unstored()
 }
 
 /// A merge of the stored layers that is due: which, and whether into the parts.
@@ -126,7 +132,7 @@ pub(crate) async fn flush(core: &Arc<Core>, all: bool) -> Result<bool> {
     let stack = {
         let mut i = core.inner.lock();
         let size = i.stack.runs[0].mem().expect("commits go to the first run").size();
-        if size.commits > 0 && (all || size.bytes >= core.store.cfg.flush_bytes || size.commits >= core.store.cfg.flush_commits) {
+        if size.commits > 0 && (all || gathered(core, size)) {
             let mut stack = Stack::clone(&i.stack);
             stack.runs.insert(0, Run::Mem(Arc::default()));
             i.stack = Arc::new(stack);

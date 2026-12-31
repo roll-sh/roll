@@ -893,3 +893,13 @@ async fn a_manifest_is_written_anew_beside_commits() {
     let m = manifest().await;
     assert!(m["run"].is_null(), "{}", m["run"]);
 }
+
+/// Databases that write alike don't come to the same bound at the same moment, and none goes over it.
+#[test]
+fn bounds_are_apart() {
+    let of: Vec<u64> = (0..100).map(|i| apart(&format!("mysql/{i}"), 512)).collect();
+    assert!(of.iter().all(|n| (384..=512).contains(n)));
+    let most = of.iter().map(|n| of.iter().filter(|m| *m == n).count()).max().unwrap();
+    assert!(most <= 6, "{most} of 100 at the same");
+    assert_eq!((apart("mysql/1", 512), apart("mysql/1", 1), apart("mysql/1", u64::MAX) > u64::MAX / 2), (of[1], 1, true));
+}

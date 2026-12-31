@@ -84,7 +84,7 @@ pub struct StoreOptions {
     /// Pieces of objects on local disk, for all databases together. `None`: no disk cache. What was read is written there
     /// afterwards; when 16 MB wait for the disk, the next isn't.
     pub disk_cache: Option<(PathBuf, u64)>,
-    /// A database writes its memory out once it holds this much.
+    /// A database writes its memory out once it holds this much, or up to a quarter less: each has its own bound.
     pub memtable_bytes: usize,
     /// All databases' unflushed memory: over it, the largest is written out. There is never more than twice as much
     /// (`unflushed.rs`): a commit takes its room before it is made, and waits for it. One owner's databases have at most
