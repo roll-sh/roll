@@ -29,10 +29,10 @@ export const ART: Record<string, () => ReactNode> = {
 };
 
 /** A product's slug, with `*` in front for a card two columns wide: `["*apps", "redis", "storage"]`. */
-export type BentoItem = string;
+type BentoItem = string;
 
 /** Every product, as the home page lays them out: a wide card in each row, alternating sides. */
-export const ALL: BentoItem[] = [
+const ALL: BentoItem[] = [
   ...["*apps", "redis", "storage"],
   ...["search", "nosql", "*postgres"],
   ...["*streams", "queues", "tasks"],
@@ -41,16 +41,16 @@ export const ALL: BentoItem[] = [
 ];
 
 /**
- * Products as a bento grid: four columns on a wide screen (or three), two below. A card is the product's
+ * Products as a bento grid: four columns on a wide screen, two below. A card is the product's
  * icon and name, one sentence (what it is, bright; what it replaces, muted) and its drawing. A
  * wide card has the sentence on the left with what it speaks and three of its features, and the
  * drawing on the right. On a phone the narrow cards sit two to a row without their drawings.
  * Everything a card says comes from lib/marketing.ts.
  */
-export function Bento({ items = ALL, className, columns = 4 }: { items?: BentoItem[]; className?: string; /** Columns on a wide screen: three where the grid shares its row with something else. */ columns?: 3 | 4 }) {
+export function Bento() {
   return (
-    <div className={`grid grid-cols-2 gap-3 sm:gap-4 ${columns === 3 ? "xl:grid-cols-3" : "xl:grid-cols-4"} ${className ?? ""}`}>
-      {items.map((item) => {
+    <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+      {ALL.map((item) => {
         const wide = item.startsWith("*");
         const p = productBySlug(wide ? item.slice(1) : item);
         return p ? <Card key={p.slug} p={p} wide={wide} /> : null;

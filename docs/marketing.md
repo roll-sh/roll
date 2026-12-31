@@ -17,8 +17,8 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   the mono label over it. Don't set a width or a gutter of your own.
 - The home page has six sections. The deployment demo leads into the product grid, bots at
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
-- `/products`: the catalogue. A directory of every product, then a section per family with the
-  same cards (see "The product pages").
+- `/products`: every product as a thing on a shelf, then finding one by what you need (see "The All
+  products page").
 - Every product has a page made for it (see "The product pages").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
@@ -122,9 +122,8 @@ with its date.
 
 ## The bento grid
 
-`Bento` (`components/marketing/bento.tsx`) lays products out four columns wide (two below `xl`). An
-item is a product's slug; `*slug` makes its card two columns wide. `columns={3}` is for a grid that
-shares its row with something else (the catalogue's family rail).
+`Bento` (`components/marketing/bento.tsx`) lays products out four columns wide (two below `xl`).
+`ALL` is their order, by slug; `*slug` makes a card two columns wide.
 
 - A card is the icon and name, one sentence (`what` bright, `insteadOf` muted) and the product's
   drawing. A wide card adds `compat` and its first three features, with the drawing on the right.
@@ -161,18 +160,32 @@ Storage and Tasks are each a place of their own; the other nine are built from t
 - A product customers can't make on roll.sh yet says so on its page. The line is its `status` in
   `lib/marketing.ts`: Postgres, NoSQL, Storage, Streams, Queues and Tasks have one. Delete it when the product opens.
 
-`/products` (`routes/products/index.tsx`, `components/marketing/catalogue.tsx`):
-
-- The hero is centred over `HorizonScape` without its sun, the skyline under the install line.
-- `Directory` overlaps it: one frame, a column per family, every product with its icon, name and
-  `compat`. It's the whole catalogue on one screen, and each family's heading jumps to its section.
-- `Families` is a section per family: a rail that pins on the left (its number, name, `lede` and
-  the four families as a contents list) and the family's cards in a three-column `Bento` on the
-  right. Which cards are wide is `LAYOUT` there.
-- It closes on the install line.
-
-A product in `lib/marketing.ts` has what the cards and the catalogue use (its `features` have an `icon`
+A product in `lib/marketing.ts` has what the home page's cards use (its `features` have an `icon`
 each), `tagline` and `blurb` for its page's description, and `status`.
+
+## The All products page
+
+`/products` (`routes/products/index.tsx`, `components/marketing/all-products/`) shows each product as the
+one thing you remember from its page: the gelato shop, the building, the plug, the cat's photo and its bin.
+
+| Part | What you do | What it says |
+| --- | --- | --- |
+| the shelves (`shelves.tsx`, `things.tsx`) | point at a thing or tap it, or watch the ball | its name, what it's for, and whether it's open yet |
+| "I need" (`needs.tsx`, `need.ts`) | finish the sentence in your own words, or pick a phrase | which product that is |
+| the end (`last.tsx`) | | how to start |
+
+- The headline's full stop is a ball. It rolls down the leaning shelves (`run.ts`), and everything it
+  passes does its trick. At the end the bots head it into the last headline.
+- `things.tsx` has a drawing for each product, made for this page: it never imports a product page's
+  scene, or it would load that page's code. A trick is CSS only (`data-on`), and what it changes stays
+  as long as it's on, so under reduced motion the drawing shows how it ends. Then the ball stays a full stop.
+- Where a thing stands is its place in `ORDER`, worked out for a wide window, a tablet and a phone (three to a shelf).
+- "Not yet" and the count in the first screen come from `status` in `lib/marketing.ts`.
+- A finger's first tap is a look and the second goes to the page (`use-pick.ts`). A mouse and the keyboard go at once.
+- `productFor` finds a product by its words in `need.ts`, by what it replaces (`insteadOf`, `compat`), and with a
+  letter wrong. It answers nothing rather than guess.
+- A new product needs a drawing in `THINGS`, a place in `ORDER` (count the headline's "Fifteen"), its few words in `FOR`, its
+  `WORDS`, and a phrase in `SAID`. Every class starts with `al-`.
 
 ## The agents page
 
@@ -402,11 +415,9 @@ in it, a job in a queue goes to one worker and is gone when it's done.
 
 ## Backdrops
 
-The first two are in theme inks (`inksOf`), both reacting to the pointer like `DotField`, paused
+`DitherScape` is in theme inks (`inksOf`), reacting to the pointer like `DotField`, paused
 offscreen, drawn once under reduced motion, and following the shared mark state:
 
-- `HorizonScape` (`horizon-scape.tsx`): the dotted horizon behind the heroes: the skyline a fraction
-  of the height (`horizon`), and Horizon's three bands in dots as a sun in the middle (`sun`).
 - `DitherScape` (`dither-scape.tsx`) draws the hills behind the demo and the rising Horizon
   below the closing invitation. It compares the brightness of each 2px cell with a 4×4 Bayer
   matrix and draws the result as dots. Horizon uses the brand’s `horizonBands()` geometry.

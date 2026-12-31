@@ -1,0 +1,860 @@
+/* All products (docs/marketing.md, "The All products page"). `--u` is one unit of a thing's drawing. */
+.al-page {
+  --al-1: #ededed;
+  --al-2: #a3a3a3;
+  --al-3: #636363;
+  --al-4: #2b2b2b;
+  --al-5: #161616;
+  --al-edge: #3b3b3b;
+  --al-ink: #0a0a0a;
+  --al-face: #0f0f0f;
+  --al-top: #333333;
+  --al-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --al-back: cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+@media (prefers-color-scheme: light) {
+  .al-page {
+    --al-1: #ffffff;
+    --al-2: #cfcfcf;
+    --al-3: #9b9b9b;
+    --al-4: #dedede;
+    --al-5: #efefef;
+    --al-edge: #a9a9a9;
+    --al-face: #ffffff;
+    --al-top: #e2e2e2;
+  }
+}
+
+/* What a bot on the page needs (building/live-bot.tsx). */
+.al-page .ab-bot {
+  display: block;
+  position: relative;
+  aspect-ratio: 1;
+}
+.al-page .ab-bot canvas {
+  position: absolute;
+  left: -20%;
+  top: -20%;
+  width: 140%;
+  height: 140%;
+  max-width: none;
+  pointer-events: none;
+}
+
+/* ---- The first screen ---- */
+.al-stage {
+  position: relative;
+  overflow: hidden;
+  container-type: inline-size;
+}
+.al-shelves {
+  --t: 0.0262;
+  --pad: max(1.25rem, calc((100cqw - 90rem) / 2 + 1.25rem));
+  --col: calc(100cqw - 2 * var(--pad));
+  --lip: 10px;
+  --face: 2.5rem;
+  --u: calc(var(--col) / 700);
+  --rise: calc(204 * var(--u) + 3.25rem);
+  --y0: calc(206 * var(--u) + 0.5rem);
+  --rows: 5;
+  height: calc(var(--y0) + (var(--rows) - 1) * var(--rise) + var(--face) + 3rem);
+}
+.al-words {
+  position: relative;
+  padding-top: 1.75rem;
+}
+.al-words h1 {
+  font-size: clamp(2.75rem, 12.5vw, 4.5rem);
+  line-height: 0.98;
+  font-weight: 600;
+  letter-spacing: -0.055em;
+}
+.al-words h1 > span {
+  white-space: nowrap;
+}
+.al-words p {
+  margin-top: 1rem;
+  max-width: 27rem;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.al-shelves {
+  position: relative;
+}
+.al-plank {
+  --y: calc(var(--y0) + var(--r) * var(--rise));
+  /* A shelf that leans right is open on its right, and the last one lets the ball out of the window. */
+  --a: calc((1 - var(--d)) / 2 * (var(--pad) + 0.3rem) - (1 + var(--d)) / 2 * 3rem);
+  --b: calc(100cqw + (1 - var(--d)) / 2 * 3rem - (1 + var(--d)) / 2 * (var(--pad) + 0.3rem));
+  position: absolute;
+  left: var(--a);
+  width: calc(var(--b) - var(--a));
+  top: calc(var(--y) + var(--d) * var(--t) * ((var(--a) + var(--b)) / 2 - 50cqw));
+  height: calc(var(--lip) + var(--face));
+  rotate: calc(var(--d) * 1.5deg);
+  transform-origin: 50% 0;
+  background: linear-gradient(var(--al-top) var(--lip), var(--al-face) 0);
+  border: 1px solid var(--line-2);
+}
+.al-plank[data-row="4"] {
+  --b: calc(100cqw + 4rem);
+}
+.al-item {
+  --x: calc(var(--pad) + var(--fx) * var(--col));
+  position: absolute;
+  left: var(--x);
+  top: calc(var(--y0) + var(--r) * var(--rise) + var(--d) * var(--t) * (var(--x) - 50cqw) + var(--lip) + var(--face));
+  width: calc(var(--col) / 3);
+  translate: -50% -100%;
+  rotate: calc(var(--d) * 1.5deg);
+  transform-origin: 50% calc(100% - var(--lip) - var(--face));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  outline: none;
+}
+.al-item,
+.al-card {
+  --fx: var(--nx);
+  --r: var(--nr);
+  --d: var(--nd);
+}
+.al-item > .al-thing {
+  margin-bottom: calc(var(--lip) - 3px);
+}
+.al-name {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35em;
+  height: calc(var(--face) + 3px);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  color: var(--fg);
+}
+.al-name small {
+  font-size: 10.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.al-item:focus-visible .al-name {
+  border-radius: 0.375rem;
+  box-shadow: inset 0 0 0 2px var(--accent);
+  padding-inline: 0.75rem;
+}
+/* What it's for hangs under the shelf while somebody's at it, or the ball is. */
+.al-for {
+  position: absolute;
+  top: 100%;
+  margin-top: 0.5rem;
+  padding: 0.25rem 0.625rem;
+  border-radius: 0.375rem;
+  background: var(--popover);
+  box-shadow: var(--highlight), var(--pop-shadow);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  opacity: 0;
+  scale: 0.9;
+  translate: 0 -0.5rem;
+  transform-origin: 50% 0;
+  pointer-events: none;
+  transition: opacity 0.18s, scale 0.25s var(--al-out), translate 0.25s var(--al-out);
+}
+.al-item[data-on] {
+  z-index: 2;
+}
+.al-item[data-on] .al-for {
+  opacity: 1;
+  scale: 1;
+  translate: 0 0;
+}
+@media (max-width: 63.99rem) {
+  .al-for {
+    display: none;
+  }
+}
+/* On a finger's first tap. */
+.al-card {
+  position: absolute;
+  z-index: 4;
+  left: var(--pad);
+  right: var(--pad);
+  top: calc(var(--y0) + var(--r) * var(--rise) + var(--lip) + var(--face) + 0.5rem);
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.75rem 0.75rem 0.75rem 1rem;
+  border-radius: 0.875rem;
+  max-width: 30rem;
+  margin-inline: auto;
+  scroll-margin-block: 5rem 1.25rem;
+}
+.al-card > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.al-card b {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.al-card b + span {
+  display: block;
+  margin-top: 0.125rem;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.al-go {
+  flex: none;
+  padding: 0.625rem 0.875rem;
+  border-radius: 0.5rem;
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+@media (max-width: 22rem) {
+  .al-name {
+    font-size: 12px;
+  }
+  .al-name small {
+    font-size: 9.5px;
+  }
+}
+@media (min-width: 40rem) {
+  .al-shelves {
+    --pad: 2rem;
+    --u: calc(var(--col) / 1130);
+    --rise: calc(204 * var(--u) + 4rem);
+    --y0: calc(206 * var(--u) + 1.25rem);
+    --rows: 3;
+  }
+  .al-item,
+  .al-card {
+    --fx: var(--mx);
+    --r: var(--mr);
+    --d: var(--md);
+  }
+  .al-item {
+    width: calc(var(--col) / 5);
+  }
+  .al-plank:nth-of-type(n + 4) {
+    display: none;
+  }
+  .al-plank[data-row="2"] {
+    --b: calc(100cqw + 4rem);
+  }
+  .al-words {
+    padding-top: 2.5rem;
+  }
+  .al-words h1 {
+    font-size: 5rem;
+  }
+  .al-words p {
+    max-width: none;
+    font-size: 17px;
+  }
+}
+@media (min-width: 64rem) {
+  .al-shelves {
+    --t: 0.0227;
+    --pad: max(3rem, calc((100cqw - 90rem) / 2 + 3rem));
+    --u: calc(var(--col) / 1390);
+    --face: 2.625rem;
+    --rise: calc(204 * var(--u) + 3.5rem);
+    --y0: calc(206 * var(--u) + 1.25rem);
+  }
+  .al-item,
+  .al-card {
+    --fx: var(--wx);
+    --r: var(--wr);
+    --d: var(--wd);
+  }
+  .al-item {
+    width: calc(var(--col) / 6);
+    rotate: calc(var(--d) * 1.3deg);
+  }
+  .al-plank {
+    rotate: calc(var(--d) * 1.3deg);
+  }
+  /* The first shelf starts beside the headline. */
+  .al-plank[data-row="0"] {
+    --a: calc(var(--pad) + var(--col) * 0.468);
+  }
+  .al-name {
+    font-size: 17px;
+  }
+  .al-name small {
+    font-size: 12px;
+  }
+  .al-words {
+    position: absolute;
+    inset: 0 0 auto;
+    padding-top: 1.25rem;
+  }
+  .al-words h1 {
+    font-size: min(5.6vw, 5.1rem);
+  }
+  .al-words h1 > span {
+    display: block;
+  }
+  .al-words p {
+    margin-top: 1rem;
+    max-width: 24rem;
+  }
+}
+@media (min-width: 64rem) and (max-width: 79.99rem) {
+  .al-words h1 {
+    font-size: 5.3vw;
+  }
+  .al-words p {
+    margin-top: 0.75rem;
+    font-size: 14.5px;
+  }
+}
+
+/* The full stop, and the ball it turns into. */
+.al-dot {
+  display: inline-block;
+  width: 0.185em;
+  height: 0.185em;
+  margin-left: 0.045em;
+  border-radius: 50%;
+  background: currentColor;
+  transition: scale 0.45s var(--al-back);
+}
+[data-rolling] .al-dot {
+  scale: 0;
+  transition: none;
+}
+.al-ball {
+  position: absolute;
+  z-index: 3;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 34%, var(--bg) 0 3px, transparent 3.6px) var(--fg);
+  box-shadow: 0 0 0 2px var(--bg);
+  visibility: hidden;
+  pointer-events: none;
+}
+[data-rolling=""] > .al-ball {
+  visibility: visible;
+}
+@media (max-width: 39.99rem) {
+  .al-ball {
+    width: 17px;
+    height: 17px;
+  }
+}
+
+/* ---- The things ---- */
+.al-thing {
+  position: relative;
+  display: block;
+  flex: none;
+  width: calc(var(--w) * var(--u));
+  height: calc(var(--h) * var(--u));
+}
+.al-thing > svg:not(.al-logo) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.al-thing svg * {
+  transform-box: view-box;
+}
+.al-seat {
+  position: absolute;
+  display: block;
+}
+.al-thing :is(.al-1, .al-2, .al-3, .al-4, .al-5) {
+  stroke: var(--al-edge);
+  stroke-width: 1;
+}
+.al-1 { fill: var(--al-1); }
+.al-2 { fill: var(--al-2); }
+.al-3 { fill: var(--al-3); }
+.al-4 { fill: var(--al-4); }
+.al-5 { fill: var(--al-5); }
+.al-paper { fill: #f4f2ee; }
+.al-pink { fill: #ee8fb8; }
+.al-mint { fill: #a9d8b0; }
+.al-cream { fill: #f6e6bd; }
+.al-cone { fill: #dba765; }
+.al-yellow { fill: #f2c230; }
+.al-red { fill: var(--danger); }
+.al-text { fill: var(--fg); font-weight: 600; letter-spacing: -0.035em; }
+.al-ink { fill: var(--al-ink); font-weight: 600; letter-spacing: -0.035em; }
+.al-mid { text-anchor: middle; }
+.al-line { fill: none; stroke: var(--al-edge); stroke-width: 1.5; }
+.al-waffle { fill: none; stroke: #b98545; stroke-width: 1.5; }
+
+/* apps */
+.al-scoop { translate: 0 -70px; opacity: 0; transition: translate 0.4s cubic-bezier(0.5, 0, 0.9, 0.6), opacity 0.12s; }
+[data-on] .al-scoop { translate: 0 0; opacity: 1; transition-delay: calc(0.25s + var(--n) * 0.28s); }
+.al-room { fill: var(--al-ink); transition: fill 0.3s; }
+[data-on] .al-room { fill: #fff3c9; }
+.al-shutter { clip-path: inset(112px 28px 36px 28px); clip-path: none; transform-origin: 0 112px; transition: transform 0.4s var(--al-out); }
+[data-on] .al-shutter { transform: scaleY(0.06); }
+/* agents */
+.al-lit { fill: color-mix(in oklab, var(--bot) 34%, #0c0c0c); }
+.al-window { fill: #050505; transition: fill 0.25s; }
+@media (prefers-color-scheme: light) {
+  .al-window { fill: #c9c9c9; }
+}
+[data-on] .al-window { fill: #fff3c9; transition-delay: calc(var(--n) * 55ms); }
+.al-says { opacity: 0; scale: 0.6; transform-origin: 64% 38%; transition: opacity 0.12s, scale 0.3s var(--al-back); }
+[data-on] > .al-says { opacity: 1; scale: 1; transition-delay: 0.3s; }
+/* code */
+.al-lands { translate: 0 -90px; opacity: 0; transition: translate 0.35s cubic-bezier(0.5, 0, 0.9, 0.6), opacity 0.12s; }
+[data-on] .al-lands { translate: 0 0; opacity: 1; }
+[data-on] .al-hop { animation: al-hop 0.5s 0.32s var(--al-out); }
+@keyframes al-hop { 35% { translate: 0 -22%; } }
+/* postgres */
+.al-row { stroke: var(--al-3); stroke-width: 7; stroke-linecap: round; }
+.al-thing .al-thrown { stroke: none; transition: translate 0.55s cubic-bezier(0.4, 0, 0.9, 0.7), rotate 0.55s, opacity 0.25s 0.35s; transform-box: fill-box; transform-origin: center; }
+[data-on] .al-thrown { translate: calc(-46px - var(--n) * 12px) 34px; rotate: calc(-50deg - var(--n) * 25deg); opacity: 0; transition-delay: calc(var(--n) * 0.13s), calc(var(--n) * 0.13s), calc(var(--n) * 0.13s + 0.3s); }
+/* redis */
+.al-cable { fill: none; stroke: var(--al-4); stroke-width: 9; stroke-linecap: round; }
+.al-screen { fill: var(--al-ink); }
+.al-count { fill: #ededed; font-weight: 600; letter-spacing: -0.04em; }
+[data-on] .al-plug { animation: al-unplug 1.25s both; }
+[data-on] .al-count { animation: al-dark 1.25s both; }
+@keyframes al-unplug { 18%, 58% { translate: -30px 0; } 74% { translate: 3px 0; } 82%, 100% { translate: 0 0; } }
+@keyframes al-dark { 0%, 12% { opacity: 1; } 16%, 74% { opacity: 0.12; } 80%, 100% { opacity: 1; } }
+/* storage */
+.al-mesh { fill: none; stroke: var(--al-3); stroke-width: 1.2; opacity: 0.75; }
+.al-rim { fill: none; stroke: var(--al-2); stroke-width: 4; }
+.al-photo { translate: 0 26px; transition: translate 0.3s; }
+[data-on] .al-photo { animation: al-binned 1.3s both; }
+@keyframes al-binned { 0% { translate: 0 26px; } 28%, 52% { translate: 0 122px; } 82% { translate: 0 -10px; } 100% { translate: 0 0; } }
+/* search */
+.al-field { fill: var(--bg); stroke: var(--fg); stroke-width: 2.5; }
+.al-glass { fill: none; stroke: var(--fg); stroke-width: 2.5; stroke-linecap: round; }
+.al-pole { fill: none; stroke: #f2c230; stroke-width: 6; stroke-linecap: round; }
+.al-beam { fill: #fff3c9; opacity: 0; transition: opacity 0.2s; }
+[data-on] .al-beam { opacity: 0.32; transition-delay: 0.45s; }
+.al-neck { transform-origin: 172px 68px; rotate: -38deg; transition: rotate 0.5s var(--al-back); }
+[data-on] .al-neck { rotate: 0deg; }
+.al-right { opacity: 0; }
+[data-on] .al-right { opacity: 1; }
+[data-on] .al-wrong { opacity: 0; }
+/* nosql, and the planet's clock */
+.al-many { opacity: 0; }
+[data-on] .al-many { opacity: 1; transition: opacity 0s 0.5s; }
+[data-on] .al-few { opacity: 0; transition: opacity 0s 0.5s; }
+.al-far {
+  position: absolute;
+  inset: 22% -3% 14%;
+  overflow: hidden;
+  perspective: calc(90 * var(--u));
+  perspective-origin: 50% 0;
+  mask-image: linear-gradient(transparent, #000 55%);
+}
+.al-far > span {
+  position: absolute;
+  left: -60%;
+  right: -60%;
+  bottom: 0;
+  height: 420%;
+  transform-origin: 50% 100%;
+  transform: rotateX(68deg);
+  background:
+    repeating-linear-gradient(var(--al-3) 0 calc(1.5 * var(--u)), transparent 0 calc(22 * var(--u))),
+    repeating-linear-gradient(90deg, var(--al-3) 0 calc(1.2 * var(--u)), transparent 0 calc(74 * var(--u)));
+}
+[data-on] .al-far > span { animation: al-pour 1.2s var(--al-out); }
+@keyframes al-pour { from { background-position: 0 calc(-440 * var(--u)), 0 0; } }
+.al-inkline { stroke: #b4b4b4; stroke-width: 6; stroke-linecap: round; }
+/* secrets */
+.al-marker { fill: var(--al-ink); transform-origin: 97px 0; scale: 0 1; transition: scale 0.35s 0.1s var(--al-out); }
+@media (prefers-color-scheme: light) {
+  .al-marker { fill: #0a0a0a; }
+}
+[data-on] .al-marker { scale: 1 1; }
+.al-fold { fill: none; stroke: var(--al-ink); stroke-width: 1.5; }
+.al-file { transition: opacity 0.12s 0.3s; }
+[data-on] .al-file { opacity: 0; }
+.al-answer { opacity: 0; scale: 0.7; transform-origin: 180px 142px; transition: opacity 0.12s, scale 0.3s var(--al-back); }
+[data-on] .al-answer { opacity: 1; scale: 1; transition-delay: 0.45s; }
+/* tasks */
+.al-bed { fill: none; stroke: var(--al-3); stroke-width: 6; stroke-linecap: round; }
+.al-crater { fill: var(--al-2); }
+.al-ray { stroke: var(--al-1); stroke-width: 3; stroke-linecap: round; }
+@media (prefers-color-scheme: light) {
+  .al-ray { stroke: var(--al-3); }
+}
+.al-moon, .al-sun { transform-origin: 100px 190px; transition: rotate 0.9s var(--al-out), opacity 0.35s; }
+.al-moon { rotate: 24deg; }
+.al-sun { rotate: -60deg; opacity: 0; }
+[data-on] .al-moon { rotate: 78deg; opacity: 0; }
+[data-on] .al-sun { rotate: 24deg; opacity: 1; }
+.al-sleeper { rotate: -14deg; transition: rotate 0.4s var(--al-back), translate 0.4s var(--al-back); }
+[data-on] .al-sleeper { rotate: 0deg; translate: 0 -8%; }
+/* queues */
+/* The next parcel waits outside the picture. */
+.al-thing > .al-line-up { clip-path: inset(-40% -20% 0 0); }
+.al-belt { fill: none; stroke: var(--al-3); stroke-width: 2; }
+.al-wheel { fill: none; stroke: var(--al-3); stroke-width: 1.6; }
+.al-wheel path { transform-box: fill-box; transform-origin: center; }
+[data-on] .al-wheel path { animation: al-spin 1.1s ease-in-out; }
+[data-on] .al-parcel { animation: al-along 1.1s ease-in-out both; }
+[data-on] .al-taken { animation: al-taken 1.1s ease-in-out both; }
+@keyframes al-spin { to { rotate: 360deg; } }
+@keyframes al-along { to { translate: 52px 0; } }
+@keyframes al-taken { 45% { translate: 60px -56px; opacity: 1; } 75% { translate: 74px -48px; opacity: 1; } 100% { translate: 74px -86px; opacity: 0; } }
+/* streams */
+.al-shore { fill: none; stroke: var(--al-3); stroke-width: 2; }
+.al-drops { stroke: var(--al-3); stroke-width: 2; stroke-dasharray: 2 11; stroke-linecap: round; }
+[data-on] .al-drops { animation: al-drift 1.6s linear infinite; }
+@keyframes al-drift { to { stroke-dashoffset: -52; } }
+.al-ring, .al-ringback { fill: none; stroke: #f1f1f1; stroke-width: 13; }
+.al-ringback { fill: var(--al-5); stroke: #bdbdbd; }
+.al-float { position: absolute; inset: 0; }
+[data-on] .al-float { animation: al-bob 1.6s ease-in-out infinite; }
+[data-on] .al-later { animation-delay: -0.8s; }
+@keyframes al-bob { 50% { translate: 0 -5%; } }
+.al-news { opacity: 0; translate: -20px 0; }
+[data-on] .al-news { animation: al-news 1.6s linear infinite; }
+@keyframes al-news { 0% { opacity: 0; translate: -10px 0; } 15%, 85% { opacity: 1; } 100% { opacity: 0; translate: 172px 0; } }
+/* previews */
+.al-is-previews { --cut: 52%; }
+.al-is-previews[data-on] { --cut: 9%; }
+.al-after { clip-path: inset(0 0 0 var(--cut)); transition: clip-path 0.7s var(--al-out); }
+.al-slider { position: absolute; top: -5%; bottom: -1%; left: var(--cut); width: 3px; margin-left: -1.5px; background: var(--fg); box-shadow: 0 0 0 1.5px var(--bg); transition: left 0.7s var(--al-out); }
+.al-slider::after { content: ""; position: absolute; left: 50%; top: 52%; width: calc(20 * var(--u)); aspect-ratio: 1; translate: -50% -50%; border-radius: 50%; background: inherit; box-shadow: inherit; }
+/* access */
+.al-inside { fill: #ededed; stroke: var(--al-edge); }
+.al-panel { fill: none; stroke: var(--al-edge); stroke-width: 1.5; }
+.al-door { transform-origin: 71px 83px; transition: transform 0.55s var(--al-out); }
+[data-on] .al-door { transform: scaleX(0.17); }
+/* gateway */
+.al-cell { fill: var(--al-5); stroke: var(--al-3); stroke-width: 3; }
+.al-next { transition: stroke 0.2s 0.7s; }
+[data-on] .al-next { stroke: var(--fg); }
+.al-drain { fill: var(--fg); }
+.al-charge { fill: var(--al-3); }
+[data-on] .al-drain { animation: al-drain 0.2s calc(0.1s + var(--n) * 0.12s) forwards; }
+[data-on] .al-charge { fill: var(--fg); transition: fill 0.15s calc(1.1s - var(--n) * 0.07s); }
+@keyframes al-drain { to { fill: var(--al-4); } }
+.al-logo { position: absolute; left: 15.5%; top: 15%; width: 15.5%; height: auto; aspect-ratio: 1; }
+.al-second { left: 69.5%; }
+
+/* ---- Finding one by what you need ---- */
+.al-two {
+  padding-block: 4.5rem 3rem;
+}
+.al-ask {
+  display: block;
+  font-size: clamp(2.25rem, 10vw, 3.4rem);
+  line-height: 1.08;
+  font-weight: 600;
+  letter-spacing: -0.05em;
+}
+.al-ask input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0.05em 0 0.16em;
+  font: inherit;
+  font-size: max(1.375rem, 0.72em);
+  letter-spacing: -0.04em;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid var(--line-2);
+  border-radius: 0;
+  outline: none;
+  color: var(--fg);
+  caret-color: var(--accent);
+  transition: border-color 0.2s;
+}
+.al-ask input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.al-ask input:is(:hover, :focus) {
+  border-color: var(--fg);
+}
+.al-said {
+  margin-top: 2.25rem;
+  font-size: clamp(1.25rem, 5.4vw, 1.375rem);
+  line-height: 1.5;
+  letter-spacing: -0.025em;
+  color: var(--muted);
+}
+.al-said p + p {
+  margin-top: 0.8em;
+}
+.al-said a {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--al-3);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.24em;
+  border-radius: 0.2em;
+  outline: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.al-said a[data-lit] {
+  background: var(--fg);
+  color: var(--bg);
+  box-shadow: 0 0 0 0.08em var(--fg);
+  text-decoration-color: transparent;
+}
+.al-said a:focus-visible {
+  box-shadow: 0 0 0 0.08em var(--fg), 0 0 0 calc(0.08em + 3px) var(--accent);
+}
+.al-found {
+  display: flex;
+  align-items: center;
+  gap: 1.125rem;
+  outline: none;
+}
+.al-stand {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.al-about {
+  min-width: 0;
+  animation: al-arrive 0.3s var(--al-out);
+}
+.al-about b {
+  display: block;
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  line-height: 1.05;
+}
+.al-about > span:not(.al-open),
+.al-about small {
+  display: block;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.al-about small {
+  color: var(--muted);
+}
+.al-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--al-3);
+  text-underline-offset: 0.28em;
+}
+.al-open svg {
+  transition: translate 0.2s var(--al-out);
+}
+.al-found:hover .al-open svg {
+  translate: 0.2rem 0;
+}
+.al-found:focus-visible .al-open {
+  box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px var(--accent);
+  border-radius: 0.25rem;
+}
+.al-stand > .al-thing {
+  animation: al-arrive 0.35s var(--al-out);
+}
+@keyframes al-arrive { from { opacity: 0; translate: 0 0.75rem; } }
+.al-nothing {
+  color: var(--muted);
+  line-height: 1.5;
+}
+/* Under a thumb the answer stays at the bottom of the window while the words go by. */
+@media (max-width: 63.99rem) {
+  .al-two {
+    padding-bottom: 0;
+  }
+  .al-answer-side {
+    --u: 0.5px;
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    min-height: 8.5rem;
+    margin: 2rem calc(50% - 50vw) 0;
+    padding: 0.75rem max(1.25rem, calc(50vw - 50%));
+    border-top: 1px solid var(--line-2);
+    background: var(--bg);
+  }
+  .al-stand {
+    width: 6.75rem;
+    height: 6.5rem;
+  }
+  .al-about b {
+    font-size: 1.25rem;
+  }
+  .al-about > span:not(.al-open),
+  .al-about small,
+  .al-open {
+    margin-top: 0.2rem;
+    font-size: 13.5px;
+  }
+  .al-about small {
+    display: none;
+  }
+  .al-notyet {
+    font-size: 12px;
+    font-weight: 400;
+    letter-spacing: 0;
+    color: var(--muted);
+  }
+}
+@media (min-width: 64rem) {
+  .al-two {
+    display: grid;
+    grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+    gap: clamp(3rem, 7vw, 7rem);
+    padding-block: 7rem;
+  }
+  .al-ask {
+    display: flex;
+    align-items: baseline;
+    gap: 0.24em;
+    white-space: nowrap;
+    font-size: clamp(2rem, 2.95vw, 2.75rem);
+  }
+  .al-ask input {
+    font-size: 1em;
+    letter-spacing: inherit;
+  }
+  .al-said {
+    margin-top: 3rem;
+    font-size: clamp(1.375rem, 1.8vw, 1.625rem);
+    line-height: 1.52;
+  }
+  .al-answer-side {
+    --u: clamp(1.3px, 0.125vw, 1.85px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .al-found {
+    flex-direction: column;
+    gap: 0;
+    width: 100%;
+  }
+  .al-stand {
+    width: 100%;
+    height: calc(212 * var(--u));
+    border-bottom: 1px solid var(--line-2);
+  }
+  .al-about {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 12.5rem;
+    padding-top: 1.75rem;
+    text-align: center;
+  }
+  .al-about b {
+    font-size: 2.5rem;
+  }
+  .al-notyet {
+    display: none;
+  }
+  .al-about > span:not(.al-open) {
+    margin-top: 0.75rem;
+    font-size: 17px;
+  }
+  .al-about small {
+    margin-top: 0.5rem;
+    max-width: 24rem;
+    font-size: 14px;
+  }
+  .al-open {
+    margin-top: 1rem;
+    font-size: 15px;
+  }
+  .al-nothing {
+    max-width: 20rem;
+    font-size: 17px;
+    text-align: center;
+  }
+}
+
+/* ---- The end ---- */
+.al-last {
+  position: relative;
+  overflow: hidden;
+  padding-top: clamp(6rem, 11vw, 10rem);
+}
+.al-last h2 {
+  font-size: clamp(3.25rem, 14vw, 5rem);
+  line-height: 0.95;
+  font-weight: 600;
+  letter-spacing: -0.06em;
+}
+.al-last h2 + p {
+  margin-top: 1.5rem;
+  font-size: 17px;
+  color: var(--muted);
+}
+.al-team {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  margin-top: clamp(7rem, 13vw, 12rem);
+  padding-inline: 4vw;
+}
+.al-team > span {
+  flex: 0 0 auto;
+  width: clamp(5.5rem, 11.5vw, 13rem);
+  margin-bottom: clamp(-1.25rem, -1vw, -0.5rem);
+  outline: none;
+}
+.al-team > span:nth-child(3n + 1) {
+  margin-bottom: clamp(-3rem, -2.6vw, -1.25rem);
+}
+.al-team > span:nth-child(3n) {
+  margin-bottom: 0.25rem;
+}
+@media (min-width: 40rem) {
+  .al-last h2 {
+    font-size: min(11vw, 11rem);
+  }
+}
+@media (max-width: 39.99rem) {
+  .al-team {
+    padding-inline: 0;
+    justify-content: space-around;
+  }
+  .al-team > span {
+    width: 23vw;
+  }
+  .al-team > span:is(:first-child, :last-child) {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .al-page *,
+  .al-page *::after {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition: none !important;
+  }
+}

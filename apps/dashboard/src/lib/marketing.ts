@@ -79,11 +79,11 @@ export const AGENT_PROMPT = "Read https://roll.sh/SKILL.md and set me up on roll
 
 export type GroupId = "data" | "messaging" | "build" | "platform";
 
-export const GROUPS: { id: GroupId; name: string; lede: string }[] = [
-  { id: "data", name: "Data", lede: "Databases and storage that branch and sleep." },
-  { id: "messaging", name: "Messaging", lede: "Logs, queues and jobs, durable on object storage." },
-  { id: "build", name: "Build & run", lede: "Source control, previews, hosting and agents." },
-  { id: "platform", name: "Platform", lede: "Secrets, scoped access and models." },
+export const GROUPS: { id: GroupId; name: string }[] = [
+  { id: "data", name: "Data" },
+  { id: "messaging", name: "Messaging" },
+  { id: "build", name: "Build & run" },
+  { id: "platform", name: "Platform" },
 ];
 
 export interface Product {
