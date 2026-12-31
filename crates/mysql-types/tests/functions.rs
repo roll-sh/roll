@@ -100,6 +100,9 @@ fn asked_besides() -> Vec<(&'static str, As, Vec<Given>)> {
             out.extend(["x", "é", "%"].map(|w| ("json_search", As::Constants, vec![d.clone(), how.clone(), text(w)])));
             out.push(("json_contains_path", As::Constants, vec![d.clone(), how.clone(), text("$.a"), text("$.c")]));
         }
+        for name in ["json_set", "json_insert", "json_replace", "json_array_append"] {
+            out.extend(["$.a[0]", "$.c"].map(|at| (name, As::Constants, vec![d.clone(), text(at), int(5)])));
+        }
         out.extend(["$.a[0]", "$.a[9]", "$.b[0]"].map(|at| ("json_array_insert", As::Constants, vec![d.clone(), text(at), int(5)])));
     }
     let (yes, no, null) = (int(1), int(0), (Type::int(Kind::Int, false), Value::Null));
