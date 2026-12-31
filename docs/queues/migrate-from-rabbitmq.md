@@ -358,6 +358,8 @@ to 56613 (WebSocket: 55674 `/ws`), Stream protocol clients to 55552, and the man
 - **MQTT QoS 2** is downgraded to QoS 1 for subscriptions and for MQTT 3.1.1 publishes. An
   MQTT 5 client that publishes with QoS 2 is disconnected. Anonymous MQTT is off.
 - **AMQP 1.0 shovels** (`amqp10` endpoints) are rejected; use `amqp091`.
+- **Properties and annotations of an AMQP 1.0 message** may take 4 MiB in memory, which is more than
+  10,000 short ones. A message with more is rejected (`amqp:decode-error`). Its body doesn't count.
 - **TLS.** `rolld` serves plain TCP. Use your hosted endpoint, or terminate TLS in front of
   `rolld`, for `amqps`.
 - **Stream offsets** change. Messages copied into a roll stream get new offsets. Stream
