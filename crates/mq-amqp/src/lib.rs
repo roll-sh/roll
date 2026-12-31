@@ -11,7 +11,7 @@ mod conn;
 pub mod method;
 pub mod reply_to;
 
-pub use conn::{Handoff, ServerConfig, serve, serve_connection, serve_listener};
+pub use conn::{Handoff, ServerConfig, SignedIn, serve, serve_client, serve_connection, serve_listener};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
