@@ -19,7 +19,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
-- A product page: eight sections, each with its own composition (see "The product pages"). Agents
+- A product page: seven sections, each with its own composition (see "The product pages"). Agents
   has a page of its own (see "The agents page").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
@@ -175,8 +175,8 @@ each has one picture.
 | `ProductDemo` | a `bg-panel` band | the product's demo in a `Scene` |
 | `ProductFeatures` | the heading pins on the left, a 2×2 grid on the right | each feature's icon |
 | `ProductStart` | words beside a terminal | the product's terminal, typed |
-| `ProductRelated` | a row of cards | the family's other products |
 
+- No page ends with cards of other products (the owner's request): the header's menu and the footer have them all.
 - The hero's headline is the product's `tagline`; its name sits over it with its icon. On a phone
   the stage shows the card drawing instead, whose labels are still readable at that width.
 - `ProductFacts` counts each number up once. A fact with `against` draws both sides in one unit

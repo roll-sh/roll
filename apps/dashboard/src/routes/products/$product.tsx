@@ -1,6 +1,6 @@
 import { createFileRoute, notFound } from "@tanstack/react-router";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
-import { ProductConnect, ProductDashboard, ProductDemo, ProductFacts, ProductFeatures, ProductHero, ProductRelated, ProductStart } from "@/components/marketing/product-page";
+import { ProductConnect, ProductDashboard, ProductDemo, ProductFacts, ProductFeatures, ProductHero, ProductStart } from "@/components/marketing/product-page";
 import { pageHead } from "@/lib/head";
 import { productBySlug } from "@/lib/marketing";
 
@@ -29,7 +29,6 @@ function ProductPage() {
         <ProductDemo p={p} />
         <ProductFeatures p={p} />
         <ProductStart p={p} />
-        <ProductRelated p={p} />
       </main>
       <MarketingFooter />
     </>
