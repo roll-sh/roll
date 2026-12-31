@@ -2,7 +2,7 @@ import { useReducedMotion } from "@roll/brand";
 import { ArrowRight, Pause, Play, Search } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { APP_HOUR, APPS_FREE_USD, productBySlug, productHref } from "@/lib/marketing";
+import { APPS_FREE_USD, productBySlug, productHref } from "@/lib/marketing";
 import type { Bot } from "../../bots";
 import { fit, paint, play, still } from "../../building/ticker";
 import { H2, WRAP } from "../../layout";
@@ -124,7 +124,7 @@ function Site({ evening }: { evening: Evening }) {
       </div>
       <Names slugs={["apps"]}>
         <p>
-          Every bar is a copy that’s running, at ${APP_HOUR.toFixed(4)} an hour. You say how many there may be, here it’s {MOST}. Waking up takes about 25 seconds. There’s no bill for apps yet: every account has ${APPS_FREE_USD} of them a month for free.
+          Every bar is a copy that’s running. You say how many there may be, here it’s {MOST}. Waking up takes about 25 seconds. There’s no bill for apps yet: every account has ${APPS_FREE_USD} of them a month for free.
         </p>
       </Names>
     </article>
