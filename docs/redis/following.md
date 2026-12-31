@@ -29,11 +29,21 @@ roll without stopping it.
 - **What comes later has to fit, too.** If your server grows more than an eighth over the memory your database
   may have, the link ends in the same way, and what the database has by then can still be read. A replica
   removes no keys to make room, whatever its eviction policy: that begins with `REPLICAOF NO ONE`.
-- **Following ends when the database moves to another node**, as with each release of roll. It
-  keeps all it had by then, but it's a primary of its own and gets nothing more from your server. So look
-  at `ROLE` before you switch. If it says `master`, start again at step 1. That takes a new copy.
+- **Following doesn't end by itself.** It goes on when the database moves to another node, as with each
+  release of roll, or when its node fails: usually within a minute, also with nobody connected. So the
+  database can only be read (a write is answered with `READONLY`) until you say `REPLICAOF NO ONE`, also
+  after a release. After a move it takes a new copy of your server's data, and has what it had until
+  that's there. So each release of roll costs your server one full copy, as a new replica would.
+- **A copy you didn't ask for doesn't take your data away.** If your server lost its data and comes back
+  empty, or has none of the keys the database has, or was out of reach for over a day and has another
+  history since (`master_replid`), the database keeps what it has, and `INFO replication` says why. The
+  same `REPLICAOF` once more takes your server's data all the same. (Another server at the same address
+  that has some of the same keys, or few keys, can't always be told apart.)
+- If your server's password changes, set the new one (`CONFIG SET masterauth …`), then say the same
+  `REPLICAOF` once more. Whom the database follows is kept encrypted, the password with it.
+- `REPLICAOF` and `REPLICAOF NO ONE` are answered once that's stored. They aren't possible inside `MULTI`.
 - A database that follows stays awake, and is billed as awake, also with nobody connected to it. Once it has
-  been without its link to your server for a day, it sleeps like any other, and following ends with that too.
+  been without its link to your server for a day, it sleeps like any other, until somebody connects.
 - All logical databases (`SELECT`) and function libraries come along. A library whose code takes over half
   a second to load is refused, and the copy with it.
 - Read replicas of the database take the copy over by themselves, a few seconds later.
