@@ -48,17 +48,32 @@ test("asking the bot changes the preview once it has pushed, and it lands when y
   expect(screen.getByText("shop.acme.com")).toBeVisible();
 });
 
-test("a month of CI is priced for the changes picked", () => {
+test("a month of CI is priced here and elsewhere for the changes picked, and every price has its name", () => {
   render(<CiPrice />);
-  const github = () => screen.getByText("GitHub").closest("div");
-  expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Run CI on 100,000 changes for $2,052.");
-  expect(github()).toHaveTextContent("$57,780");
-  expect(screen.getByText(/start fees/)).toHaveTextContent("$417,604 with its start fees, and over its daily limit");
-  fireEvent.click(screen.getByRole("button", { name: "10K a month" }));
-  expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Run CI on 10,000 changes for $205.");
-  expect(github()).toHaveTextContent("$5,778");
-  // 670,000 starts past the plan's at 5¢, and the machines' time.
-  expect(screen.getByText(/start fees/)).toHaveTextContent(/^\$33,660 with its start fees$/);
+  const section = within(document.getElementById("ci")!);
+  const github = () => section.getByRole("link", { name: "GitHub" }).closest("li");
+  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 1,000 changes costs $21 on roll.");
+  expect(github()).toHaveTextContent("GitHub: $578");
+  fireEvent.click(section.getByRole("button", { name: "10,000" }));
+  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 10,000 changes costs $205 on roll.");
+  expect(github()).toHaveTextContent("GitHub: $5,778");
+});
+
+test("a change picked runs only the checks it could break, until somebody runs them all", () => {
+  vi.stubGlobal("IntersectionObserver", undefined);
+  vi.useFakeTimers();
+  render(<CiPrice />);
+  const wait = (ticks: number) => { for (let i = 0; i < ticks; i++) act(() => void vi.advanceTimersByTime(1100)); };
+  const ran = () => screen.getByText(/checks ran$/, { selector: ".ck-count p" }).textContent;
+  fireEvent.click(screen.getByRole("button", { name: "The checkout" }));
+  // It waits for them from then on.
+  wait(60);
+  expect(ran()).toBe("24 of 114 checks ran");
+  expect(screen.getByRole("status")).toHaveTextContent("The checkout: 24 of 114 checks ran.");
+  fireEvent.click(screen.getByRole("button", { name: "Run all 114 anyway" }));
+  wait(130);
+  expect(ran()).toBe("114 of 114 checks ran");
+  vi.unstubAllGlobals();
 });
 
 test("sandbox estimates charge the selected running hours, and nothing asleep", () => {

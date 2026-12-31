@@ -1,0 +1,617 @@
+/* The home page's CI section (ci-price.tsx): stacks of what a month costs, then a square for every
+   check of an example shop. */
+.ck-cost {
+  --block: 0.7rem;
+  --name: 2.9rem;
+  --figure: 4.25rem;
+  --room: 0.4rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ck-month {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1.5rem;
+}
+.ck-month span {
+  flex-basis: 100%;
+  order: -1;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+/* Two sides that can't be taken for each other: roll's, in the accent and large, and everybody else's, grey. */
+.ck-chart {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 4.6fr);
+  align-items: end;
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+.ck-ours {
+  position: relative;
+}
+.ck-figure {
+  position: absolute;
+  bottom: 9.25rem;
+  left: 0;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.ck-figure b {
+  display: block;
+  font-size: var(--figure);
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 1;
+}
+.ck-figure[data-long] {
+  --figure: min(3.2rem, 13vw);
+}
+.ck-figure span {
+  font-size: 16px;
+  font-weight: 500;
+}
+.ck-sitter {
+  width: 100%;
+  aspect-ratio: 1;
+  margin-bottom: -0.15rem;
+}
+.ck-stack {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+}
+.ck-stack i {
+  height: calc((var(--block) - 2px) * var(--part, 1));
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 42%, var(--bg));
+}
+.ck-ours .ck-stack {
+  min-height: calc(var(--block) - 2px);
+}
+.ck-ours .ck-stack i {
+  background: var(--accent);
+}
+.ck-others ul {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: end;
+  gap: var(--room);
+  /* As tall as the highest gets, so nothing moves while they're laid. */
+  min-height: calc(var(--block) * 28.2 + var(--name));
+}
+.ck-price {
+  display: grid;
+  align-content: end;
+  justify-items: center;
+  height: var(--name);
+  padding-bottom: 0.5rem;
+  color: var(--muted);
+  font-size: min(12.5px, 3.2vw);
+  line-height: 1.35;
+}
+.ck-price a {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  border-radius: 3px;
+}
+.ck-price a svg {
+  display: none;
+}
+.ck-price a:hover {
+  color: var(--fg);
+}
+.ck-price span:last-child {
+  font-size: 16px;
+  font-weight: 500;
+}
+.ck-side {
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--line-2);
+  color: var(--muted);
+  font-size: min(13px, 3.5vw);
+  white-space: nowrap;
+}
+.ck-ours .ck-side {
+  border-top: 2px solid var(--accent);
+  margin-top: calc(0.5rem - 1px);
+  color: var(--fg);
+  font-weight: 500;
+}
+.ck-month span::first-letter {
+  text-transform: uppercase;
+}
+@media (min-width: 40rem) {
+  .ck-month span::first-letter {
+    text-transform: none;
+  }
+  .ck-cost {
+    --block: 1rem;
+    --name: 3.9rem;
+    --figure: 6rem;
+    --room: 1.25rem;
+  }
+  .ck-month span {
+    flex-basis: auto;
+    order: 0;
+    margin-left: 0.25rem;
+  }
+  .ck-chart {
+    gap: 2.5rem;
+  }
+  .ck-figure {
+    bottom: 12rem;
+  }
+  .ck-figure[data-long] {
+    --figure: 4.5rem;
+  }
+  .ck-price {
+    font-size: 16px;
+  }
+  .ck-price a svg {
+    display: block;
+  }
+  .ck-price span:last-child {
+    font-size: 22px;
+  }
+  .ck-side {
+    font-size: 15px;
+  }
+}
+@media (min-width: 64rem) {
+  .ck-cost {
+    --block: 1.2rem;
+    --name: 4.6rem;
+    --figure: clamp(5.5rem, 9.5vw, 8.5rem);
+    --room: 2rem;
+  }
+  .ck-say,
+  .ck-chart {
+    grid-area: 1 / 1;
+  }
+  .ck-say {
+    z-index: 1;
+    justify-self: start;
+    width: 64%;
+    padding-bottom: 24rem;
+  }
+  .ck-chart {
+    grid-template-columns: minmax(0, 32%) minmax(0, 1fr);
+    align-self: end;
+    gap: clamp(2rem, 5.5vw, 5rem);
+    margin-top: 0;
+  }
+  .ck-ours {
+    --wide: clamp(7.25rem, 10.8vw, 9.75rem);
+  }
+  .ck-ours .ck-stack,
+  .ck-sitter {
+    width: var(--wide);
+  }
+  .ck-sitter {
+    padding-inline: 0.6rem;
+    aspect-ratio: auto;
+    height: calc(var(--wide) - 1.2rem);
+  }
+  .ck-figure {
+    bottom: 2.75rem;
+    left: calc(var(--wide) + 1.25rem);
+  }
+  .ck-figure[data-long] {
+    --figure: clamp(3.75rem, 7.2vw, 6.5rem);
+  }
+  .ck-figure span {
+    font-size: 18px;
+  }
+  .ck-price span:last-child {
+    font-size: 28px;
+    letter-spacing: -0.03em;
+  }
+  .ck-price a {
+    font-size: 18px;
+  }
+}
+/* ── why: the checks of an example shop ── */
+.ck-box {
+  margin-top: 5rem;
+  container-type: inline-size;
+}
+.ck-stage {
+  /* From one square to the next: twelve to a row beside the part's name. */
+  --pitch: calc((100cqw - 5.5rem) / 12);
+  --bot: 4rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ck-picks {
+  display: flex;
+  align-items: end;
+  gap: 0.5rem;
+  margin-top: 1.5rem;
+}
+.ck-picks > div {
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+.ck-pick {
+  height: 2.75rem;
+  padding-inline: 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color 150ms, background-color 150ms;
+}
+.ck-pick:hover {
+  color: var(--fg);
+}
+.ck-pick[aria-pressed="true"] {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+}
+.ck-hold {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 10px;
+  color: var(--muted);
+}
+.ck-hold:hover {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.ck-words h3 {
+  font-size: 1.75rem;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+.ck-count {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 1rem;
+  min-height: 2.75rem;
+  margin-top: 1rem;
+  font-size: 17px;
+}
+.ck-count b {
+  font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.ck-rest {
+  color: var(--muted);
+}
+.ck-all {
+  height: 2.75rem;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 15px;
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 0.3em;
+}
+.ck-all:hover {
+  color: var(--fg);
+}
+
+/* ── the bot who made the change ── */
+.ck-bot {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-block: 0.75rem 1rem;
+}
+.ck-hop {
+  position: relative;
+  flex: none;
+  width: var(--bot);
+  height: var(--bot);
+  transform-origin: 50% 100%;
+}
+.ck-bubble {
+  width: max-content;
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  background: var(--panel);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ck-z {
+  position: absolute;
+  top: calc(18% - var(--z) * 0.7rem);
+  left: calc(84% + var(--z) * 0.55rem);
+  color: var(--muted);
+  font-size: calc(0.9rem + var(--z) * 0.2rem);
+  font-weight: 500;
+}
+
+/* ── the shop: a square is a check ── */
+.ck-parts {
+  display: grid;
+  gap: 0.6rem;
+}
+.ck-parts li {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+}
+.ck-parts li > span {
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: var(--pitch);
+  transition: color 250ms;
+}
+.ck-parts li[data-on] > span {
+  color: var(--fg);
+}
+.ck-parts li > div {
+  display: flex;
+  flex-wrap: wrap;
+}
+.ck-parts i {
+  position: relative;
+  overflow: hidden;
+  width: calc(var(--pitch) - var(--pitch) * 0.12);
+  height: calc(var(--pitch) - var(--pitch) * 0.12);
+  margin: calc(var(--pitch) * 0.06);
+  border: 1px solid color-mix(in srgb, var(--fg) 30%, var(--bg));
+  border-radius: calc(var(--pitch) * 0.13);
+  background: color-mix(in srgb, var(--fg) 9%, var(--bg));
+  transition: border-color 200ms;
+}
+.ck-parts i[data-is="next"] {
+  border-color: var(--fg);
+}
+.ck-parts i[data-is="running"] {
+  border-color: var(--accent);
+}
+.ck-parts i[data-is="running"]::after {
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  content: "";
+  transform-origin: bottom;
+  animation: ck-fill 600ms linear both;
+}
+@keyframes ck-fill {
+  from {
+    transform: scaleY(0);
+  }
+}
+.ck-parts i[data-is="done"] {
+  border-color: var(--fg);
+  background: var(--fg);
+}
+/* It ran, and nobody needed it. */
+.ck-parts i[data-is="wasted"] {
+  border-color: transparent;
+  background: color-mix(in oklab, var(--fg) 45%, var(--bg));
+}
+
+@media (min-width: 40rem) {
+  .ck-stage {
+    --pitch: calc((100cqw - 7rem) / 21);
+    --bot: 5rem;
+  }
+  .ck-parts li {
+    grid-template-columns: 7rem minmax(0, 1fr);
+  }
+  .ck-parts li > span {
+    font-size: 17px;
+  }
+  .ck-picks > div {
+    display: flex;
+    flex: none;
+  }
+  .ck-words h3 {
+    font-size: 2.25rem;
+  }
+  .ck-count {
+    justify-content: start;
+  }
+  /* What's beside it stays put while it counts. */
+  .ck-count > p:first-child {
+    min-width: 12.25rem;
+  }
+}
+
+/* A wide screen has the parts as towers, and the words stand over the short ones. */
+@media (min-width: 64rem) {
+  .ck-stage {
+    --pitch: calc(100cqw / 48);
+    --gap: var(--pitch);
+    --name: 2.5rem;
+    --bot: clamp(4.5rem, 7cqw, 6rem);
+    position: relative;
+  }
+  .ck-words,
+  .ck-parts {
+    grid-area: 1 / 1;
+  }
+  .ck-words {
+    z-index: 1;
+    max-width: calc(var(--pitch) * 27);
+    /* The bot stands on the lowest tower too, under them. */
+    padding-bottom: calc(var(--pitch) + var(--name) + var(--bot) + 3.5rem);
+  }
+  .ck-parts {
+    display: flex;
+    align-items: end;
+    gap: var(--gap);
+    padding-top: calc(var(--bot) + 2.25rem);
+  }
+  .ck-parts li {
+    display: flex;
+    flex-direction: column-reverse;
+    width: calc(var(--pitch) * 6);
+  }
+  .ck-parts li > span {
+    height: var(--name);
+    padding-top: 0.6rem;
+    font-size: clamp(15px, 1.35cqw, 18px);
+    line-height: 1.4;
+    text-align: center;
+  }
+  .ck-parts li > div {
+    flex-wrap: wrap-reverse;
+  }
+  .ck-bot {
+    position: absolute;
+    z-index: 2;
+    bottom: 0;
+    left: 0;
+    display: block;
+    width: var(--bot);
+    margin: 0;
+    transform: translate(
+      calc(var(--at) * (var(--pitch) * 6 + var(--gap)) + var(--pitch) * 3 - var(--bot) / 2),
+      calc(-1 * (var(--rows) * var(--pitch) + var(--name) - 0.35rem))
+    );
+  }
+  .ck-bubble {
+    position: absolute;
+    bottom: calc(100% + 0.35rem);
+    left: 50%;
+    translate: -50%;
+    font-size: 16px;
+  }
+  .ck-bot[data-side="left"] .ck-bubble {
+    left: calc(var(--bot) / 2 - var(--pitch) * 3);
+    translate: none;
+  }
+  .ck-bot[data-side="right"] .ck-bubble {
+    right: calc(var(--bot) / 2 - var(--pitch) * 3);
+    left: auto;
+    translate: none;
+  }
+}
+
+.ck-note {
+  max-width: 68rem;
+  margin-top: 2.5rem;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+@media (prefers-reduced-motion: no-preference) and (min-width: 64rem) {
+  .ck-parts li[data-here] > div {
+    animation: ck-land 700ms;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ck-stack i {
+    animation: ck-lay 260ms cubic-bezier(0.3, 0, 0.7, 1);
+  }
+  .ck-bot {
+    transition: transform 650ms var(--ease-out-soft);
+  }
+  .ck-hop {
+    animation: ck-hop-a 700ms;
+  }
+  /* A check that passed settles into its place. */
+  .ck-parts i[data-is="done"] {
+    animation: ck-pass 320ms var(--ease-out-soft);
+  }
+  .ck-hop[data-odd] {
+    animation-name: ck-hop-b;
+  }
+  .ck-z {
+    animation: ck-z 2.7s ease-in-out calc(var(--z) * 0.45s) infinite both;
+  }
+}
+/* Twice the same, so going from one bot's place to the next starts it again. */
+@keyframes ck-hop-a {
+  0% {
+    animation-timing-function: ease-out;
+  }
+  35% {
+    translate: 0 -2.5rem;
+    animation-timing-function: ease-in;
+  }
+  70% {
+    translate: 0 0;
+    scale: 1;
+  }
+  80% {
+    translate: 0 0.35rem;
+    scale: 1.05 0.94;
+  }
+}
+@keyframes ck-hop-b {
+  0% {
+    animation-timing-function: ease-out;
+  }
+  35% {
+    translate: 0 -2.5rem;
+    animation-timing-function: ease-in;
+  }
+  70% {
+    translate: 0 0;
+    scale: 1;
+  }
+  80% {
+    translate: 0 0.35rem;
+    scale: 1.05 0.94;
+  }
+}
+/* A tower gives a little when the bot lands on it. */
+@keyframes ck-land {
+  70% {
+    translate: 0 0;
+  }
+  80% {
+    translate: 0 0.35rem;
+  }
+}
+@keyframes ck-lay {
+  from {
+    opacity: 0;
+    translate: 0 -2.5rem;
+  }
+}
+@keyframes ck-pass {
+  from {
+    scale: 1.14;
+  }
+}
+@keyframes ck-z {
+  0%,
+  100% {
+    opacity: 0;
+    translate: 0 0.4rem;
+  }
+  40%,
+  70% {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ck-cost *,
+  .ck-stage * {
+    animation: none;
+    transition: none;
+  }
+}

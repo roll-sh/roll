@@ -85,8 +85,8 @@ it names, `public/SKILL.md`, has the steps, sign-up included ([accounts.md](acco
 
 The calculator, at `#pricing`, uses `SANDBOX_RATE` for roll and the published
 compute rates for E2B, Daytona and Modal (`other-sandboxes.ts`). Verify those prices before changing
-their date. Another company's price is never shown in dollars, since it reads as roll's own: say how
-many times as much it is (`timesOurs`). Only roll's prices are in dollars.
+their date. Another company's price isn't shown in dollars there, since it reads as roll's own: say how
+many times as much it is (`timesOurs`). The CI section is the one place that has them (below).
 Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
 (`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
 the claim, and change both together.
@@ -439,6 +439,13 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
 - Each section sets its heading its own way: beside the text (`#products`), in the middle of the
   bots (`#how`), stacked over the windows (`#previews`), beside the panel (`#pricing`).
 - The edges of the screen are the bots': `Peek` leans one in beside a section on a wide screen.
+- `#ci` (`ci-price.tsx`, on `/next` too) is what a month of CI costs here and elsewhere, as stacks. A block
+  is what the month costs on roll, so the stacks are at true scale for any number of changes. Nobody may take
+  another company's price for roll's: theirs is grey and always beside its name, on a side of its own, and
+  roll's is the only one in the accent, and large. Read the list prices again before changing their date.
+  Under it is why: a square for every check of an example shop. Pick what changed, and only what that could
+  break runs. It goes from change to change by itself until somebody picks. The 17 and 57 minutes are
+  measured (`docs/code/ci-next.md`); the shop is made up. Every class starts with `ck-`.
 - `#previews` (`preview-chat.tsx`) is a pull request's preview open in a browser, with the bot that's
   changing it beside it. The visitor picks what to ask (`ASKS`), Juno works on the branch, and the
   page changes when it pushes. It asks by itself until someone clicks, then waits for them. The page
