@@ -69,8 +69,9 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       ROLL_NOSQL_IMAGE_RUNTIME: ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
-    # Includes building the roll/nosql image and its image, tool and driver suites.
-    timeout-minutes: 45
+    # Includes building the roll/nosql image and its image, tool and driver suites. Without a cache
+    # that is up to an hour, most of it building.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -78,6 +79,8 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Swap
+        run: scripts/ci-swap.sh
       - run: sudo sysctl -w fs.aio-max-nr=1048576
       - run: docker pull -q "$ROLL_SCYLLA_IMAGE" && docker pull -q "$ROLL_CASSANDRA_IMAGE"
       - name: Differential, driver and cqlsh tests against ScyllaDB and Cassandra
