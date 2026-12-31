@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempPath;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::io::StreamReader;
 
@@ -31,6 +31,9 @@ const QUIET: Duration = Duration::from_secs(20);
 const UNDER_WAY: u64 = 48 << 20;
 /// What uploads leave of the disk they're written to.
 const DISK_LEFT: u64 = 2 << 30;
+const FULL_DISK: Error = Error::Full("this node's disk has no room for it now");
+/// So often it's looked at while one is written.
+const LOOKS_AGAIN: u64 = 64 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -130,12 +133,18 @@ impl Sent {
         tokio::fs::create_dir_all(dir).await?;
         let needs = self.size().upper().unwrap_or(most).min(most);
         if disk_free(dir).is_some_and(|free| free < needs.saturating_add(DISK_LEFT)) {
-            return Err(Error::Full("this node's disk has no room for it now"));
+            return Err(FULL_DISK);
         }
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
         let written = TempPath::from_path(path);
-        tokio::io::copy(&mut self.arriving(most), &mut file).await?;
-        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        let mut bytes = self.arriving(most);
+        // Others write to the same disk meanwhile.
+        while tokio::io::copy(&mut (&mut bytes).take(LOOKS_AGAIN), &mut file).await? == LOOKS_AGAIN {
+            if disk_free(dir).is_some_and(|free| free < DISK_LEFT) {
+                return Err(FULL_DISK);
+            }
+        }
+        file.flush().await?;
         Ok(written)
     }
 }
@@ -166,7 +175,6 @@ fn disk_free(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
 
     /// `n` bytes every `pause`, `times` over.
     fn line(n: usize, pause: Duration, times: usize) -> Sent {

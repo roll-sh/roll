@@ -47,7 +47,7 @@ impl Apps {
             return Err(Error::NotFound("this deployment has no kept source: a folder upload's is kept until it's pruned (a repo's is its commit, an image's has none)".into()));
         };
         let _turn = READS.acquire().await.map_err(|e| Error::Internal(e.to_string()))?;
-        let (bytes, _) = self.read_upload(&key).await.map_err(|e| Error::Internal(e.to_string()))?.ok_or_else(|| Error::NotFound("the source is gone".into()))?;
+        let (bytes, _) = self.fetch_upload(&key).await.map_err(|e| Error::Internal(e.to_string()))?.ok_or_else(|| Error::NotFound("the source is gone".into()))?;
         let path = path.map(str::to_string);
         tokio::task::spawn_blocking(move || -> Result<Value> {
             let dir = tempfile::Builder::new().prefix("roll-apps-source-").tempdir().map_err(|e| Error::Internal(e.to_string()))?;

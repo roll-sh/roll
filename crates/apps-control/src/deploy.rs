@@ -245,9 +245,18 @@ impl Apps {
         if no_traffic && (svc.run.kind != RunType::Web || svc.run.one_writer()) {
             return Err(Error::BadRequest("no_traffic is for a web service without a volume (its deployment runs next to the live one)".into()));
         }
-        d.upload = upload.map(Stored::take);
-        let ours = d.upload.clone().filter(|_| key.is_some());
-        let (dep, made) = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await?;
+        // The deployment's before it's written: the write goes on though whoever asked for it is gone.
+        let stored = upload.map(Stored::take);
+        d.upload = stored.clone();
+        let ours = stored.clone().filter(|_| key.is_some());
+        let queued = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await;
+        // Refused, it has none. (Where the database failed, the deployment may be there all the same.)
+        if let (Some(key), Err(e)) = (&stored, &queued)
+            && !matches!(e, Error::Db(_) | Error::Internal(_))
+        {
+            self.delete_upload(key).await;
+        }
+        let (dep, made) = queued?;
         if !made && follows {
             let sha = dep.revision.as_deref().map_or("", |r| &r[..r.len().min(12)]);
             self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{sha} not deployed again: {} has it", dep.id));
@@ -2367,7 +2376,7 @@ impl Apps {
         if d.trigger == Trigger::Upload {
             let id = d.id.clone();
             if let Some(key) = self.db(move |s| s.deployment_upload(&id)).await?.filter(|k| k.ends_with(".image.tar")) {
-                let (bytes, size) = self.read_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
+                let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
                 log.line(format!("loading the uploaded image ({} MiB)", size >> 20));
                 let archive = dir.join("image.tar");
                 let a = archive.clone();
@@ -2393,7 +2402,7 @@ impl Apps {
             (_, Trigger::Upload) => {
                 let id = d.id.clone();
                 let key = self.db(move |s| s.deployment_upload(&id)).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
-                let (bytes, size) = self.read_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
+                let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
                 log.line(format!("unpacking the upload ({} KiB)", size / 1024));
                 let (t, env_out) = (tree.clone(), dir.join("env"));
                 tokio::task::spawn_blocking(move || roll_fetch::unpack(bytes, &t, &env_out, roll_fetch::Limits::default())).await??;

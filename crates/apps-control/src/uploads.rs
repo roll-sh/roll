@@ -8,7 +8,8 @@ use crate::{Apps, Error, Result};
 use budget::Hold;
 use futures::StreamExt;
 use roll_uploads::Sent;
-use std::io::Read;
+use std::io::{Read, Seek};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -70,9 +71,9 @@ impl Apps {
                 o.upload(stored.key(), sent.arriving(most)).await.map_err(roll_uploads::Error::from)?;
             }
             None => {
-                // The deployment's from now on: [`Stored`] deletes it if there is none.
-                let file = sent.into_file(&self.cfg.home.join(stored.key()), most).await?;
-                file.keep().map_err(|e| Error::Internal(e.to_string()))?;
+                let file = sent.into_file(&self.arriving_file(), most).await?;
+                tokio::fs::create_dir_all(self.cfg.home.join("apps/uploads")).await.map_err(anyhow::Error::from)?;
+                file.persist(self.cfg.home.join(stored.key())).map_err(|e| Error::Internal(e.to_string()))?;
             }
         }
         Ok(stored)
@@ -81,24 +82,47 @@ impl Apps {
     /// The files somebody sends to an instance of `service`, in a file that goes with what is returned.
     pub(crate) async fn upload_file(self: &Arc<Self>, service: &str, sent: Sent, most: usize) -> Result<tempfile::TempPath> {
         let _place = self.upload_place(service, sent.size(), most as u64).await?;
-        Ok(sent.into_file(&self.cfg.home.join("apps/files").join(crate::model::random(16)), most as u64).await?)
+        Ok(sent.into_file(&self.arriving_file(), most as u64).await?)
     }
 
-    /// A stored archive to read (where blocking is fine) and its size. `None` if it's gone.
+    /// Where a file is until all of it is there. What a process left goes when the next starts ([`Apps::start`]).
+    fn arriving_file(&self) -> PathBuf {
+        self.cfg.home.join("apps/files").join(crate::model::random(16))
+    }
+
+    /// A stored archive in a file of its own, which goes with it, and its size. `None` if it's gone. For whoever takes their time
+    /// to read it (a build that unpacks it): storage doesn't wait for them.
+    pub(crate) async fn fetch_upload(&self, key: &str) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+        let Some(o) = &self.deps.objects else { return self.stored_file(key) };
+        let Some(size) = o.size(key).await? else { return Ok(None) };
+        let dir = self.cfg.home.join("apps/files");
+        tokio::fs::create_dir_all(&dir).await?;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(&dir)?);
+        o.download(key, &mut file).await?;
+        let mut file = file.into_std().await;
+        file.rewind()?;
+        Ok(Some((file, size)))
+    }
+
+    fn stored_file(&self, key: &str) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+        match std::fs::File::open(self.cfg.home.join(key)) {
+            Ok(f) => {
+                let size = f.metadata()?.len();
+                Ok(Some((f, size)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A small one, read as it comes from storage (where blocking is fine), and its size, which is known before anything is read.
     pub(crate) async fn read_upload(&self, key: &str) -> anyhow::Result<Option<(Box<dyn Read + Send>, u64)>> {
         Ok(match &self.deps.objects {
             Some(o) => o.get_stream(key, None).await?.map(|(bytes, size)| {
                 let bytes = StreamReader::new(bytes.map(|r| r.map_err(std::io::Error::other)));
                 (Box::new(SyncIoBridge::new(bytes)) as Box<dyn Read + Send>, size)
             }),
-            None => match std::fs::File::open(self.cfg.home.join(key)) {
-                Ok(f) => {
-                    let size = f.metadata()?.len();
-                    Some((Box::new(f), size))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            },
+            None => self.stored_file(key)?.map(|(f, size)| (Box::new(f) as Box<dyn Read + Send>, size)),
         })
     }
 }
