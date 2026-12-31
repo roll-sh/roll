@@ -40,12 +40,13 @@ pub(crate) mod unread;
 pub mod views;
 
 pub use dml::{bound_indexes, partition_routing, table_rules};
-pub(crate) use dml::{ChecksNow, checks_now, column_key_colls, domain_now, equality_keys};
+pub(crate) use dml::{ChecksNow, checks_as_planned, checks_now, column_key_colls, domain_now, equality_keys};
 pub use optimize::width as plan_width;
 pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
 };
 
+pub(crate) use expr::out_col_name;
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;

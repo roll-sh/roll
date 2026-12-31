@@ -46,6 +46,11 @@ impl ChecksNow {
     }
 }
 
+/// Whether the CHECKs a plan has are those of now, but for the values of their constant calls.
+pub(crate) fn checks_as_planned(rules: &TableRules, ctx: &ExecCtx) -> bool {
+    ctx.with_catalog(|c| c.plan_epoch == rules.checks_epoch && c.view.is_none())
+}
+
 /// The CHECKs of a row's table for this execution, prepared when it checks its first row.
 pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::Rc<ChecksNow>> {
     let t = &rules.table;
@@ -53,7 +58,7 @@ pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::R
         return Ok(known.clone());
     }
     let mut own: Vec<Option<Expr>> = rules.checks.iter().map(|_| None).collect();
-    let as_planned = ctx.with_catalog(|c| c.plan_epoch == rules.checks_epoch && c.view.is_none());
+    let as_planned = ctx.checks_planned.borrow().contains(&t.oid) || checks_as_planned(rules, ctx);
     if as_planned && !rules.checks_anew.contains(&Anew::Bind) {
         for (i, (_, e)) in rules.checks.iter().enumerate().filter(|x| rules.checks_anew[x.0] == Anew::Calls) {
             own[i] = Some(match with_calls(e.clone(), &rules.left_calls, ctx) {

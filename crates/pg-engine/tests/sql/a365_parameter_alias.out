@@ -1,0 +1,172 @@
+> CREATE SCHEMA a365_pa
+-- CREATE SCHEMA
+
+> SET search_path = a365_pa
+-- SET
+
+> CREATE FUNCTION f1(OUT a int, b int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $2; BEGIN a := x + 1; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM f1(5)
+a:int4
+6
+-- SELECT 1
+
+> CREATE FUNCTION f2(OUT a int, b int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $1; BEGIN x := b + 1; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM f2(5)
+a:int4
+6
+-- SELECT 1
+
+> CREATE FUNCTION f3(a int, OUT b int, c int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $3; y ALIAS FOR $2; BEGIN y := x * 10 + a; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM f3(1, 2)
+b:int4
+21
+-- SELECT 1
+
+> CREATE FUNCTION f4(int, OUT int, int, OUT int) LANGUAGE plpgsql AS $$DECLARE p ALIAS FOR $1; q ALIAS FOR $2; r ALIAS FOR $3; s ALIAS FOR $4; BEGIN q := p + r; s := p - r; END$$
+-- CREATE FUNCTION
+
+> SELECT f4(7, 2)
+f4:record
+(9,5)
+-- SELECT 1
+
+> CREATE FUNCTION f5(INOUT int, int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $1; BEGIN x := x + $2; END$$
+-- CREATE FUNCTION
+
+> SELECT f5(3, 4)
+f5:int4
+7
+-- SELECT 1
+
+> CREATE FUNCTION f6(int) RETURNS TABLE(r int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $2; BEGIN x := $1; RETURN NEXT; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM f6(3)
+r:int4
+3
+-- SELECT 1
+
+> CREATE FUNCTION f7(a int, b int) RETURNS int LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $2; y ALIAS FOR x; BEGIN y := y + a; RETURN b; END$$
+-- CREATE FUNCTION
+
+> SELECT f7(1, 2)
+f7:int4
+3
+-- SELECT 1
+
+> CREATE FUNCTION f8(int) RETURNS int LANGUAGE plpgsql AS $$DECLARE "$1" int := 70; x ALIAS FOR $1; BEGIN RETURN x; END$$
+-- CREATE FUNCTION
+
+> SELECT f8(5)
+f8:int4
+70
+-- SELECT 1
+
+> CREATE FUNCTION f9(int) RETURNS int LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $2; BEGIN RETURN x; END$$
+ERROR 42704: variable "$2" does not exist (at 79)
+
+> SELECT f9(5)
+ERROR 42883: function f9(integer) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE FUNCTION f10(a int, b int) RETURNS text LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR f10.b; BEGIN RETURN a || ' ' || x; END$$
+-- CREATE FUNCTION
+
+> SELECT f10(5, 6)
+f10:text
+5 6
+-- SELECT 1
+
+> DO $$DECLARE x ALIAS FOR $1; BEGIN NULL; END$$
+ERROR 42704: variable "$1" does not exist (at 26)
+
+> CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$DECLARE n ALIAS FOR new; o ALIAS FOR old; BEGIN n.v := n.v + 1; RETURN n; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE t(v int)
+-- CREATE TABLE
+
+> CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tr()
+-- CREATE TRIGGER
+
+> INSERT INTO t VALUES (1)
+-- INSERT 0 1
+
+> SELECT * FROM t
+v:int4
+2
+-- SELECT 1
+
+> DO $$DECLARE m text[] := ARRAY['', 'OUT', 'INOUT']; i int; j int; k int; named bool; f text; r text; o text := ''; n int; l text[]; BEGIN FOREACH named IN ARRAY ARRAY[true, false] LOOP FOR i IN 1..3 LOOP FOR j IN 1..3 LOOP FOR k IN 1..3 LOOP l := ARRAY[m[i], m[j], m[k]]; f := ''; n := 0; FOR q IN 1..3 LOOP f := f || CASE WHEN q > 1 THEN ', ' ELSE '' END || l[q] || CASE WHEN named THEN ' p' || q ELSE '' END || ' int'; IF l[q] <> 'OUT' THEN n := n + 1; END IF; END LOOP; EXECUTE 'CREATE FUNCTION perm(' || f || ')' || CASE WHEN i = 1 AND j = 1 AND k = 1 THEN ' RETURNS int' ELSE '' END || ' LANGUAGE plpgsql AS $f$DECLARE a ALIAS FOR $1; b ALIAS FOR $2; c ALIAS FOR $3; d ALIAS FOR b; BEGIN a := coalesce(a, 0) * 10 + 1; b := coalesce($2, 0) * 10 + 2; c := coalesce(c, 0) * 10 + a; d := d + 100;' || CASE WHEN i = 1 AND j = 1 AND k = 1 THEN ' RETURN $1 + $2 + $3;' ELSE '' END || ' END$f$'; EXECUTE 'SELECT perm(' || left('4, 5, 6', greatest(n * 3 - 2, 0)) || ')::text' INTO r; o := o || coalesce(r, 'null') || ' '; EXECUTE 'DROP FUNCTION perm'; END LOOP; END LOOP; END LOOP; END LOOP; RAISE NOTICE '%', o; END$$
+NOTICE 00000: 294 41 101 102 (102,41) (102,91) 152 (152,41) (152,101) 1 (1,1) (1,51) (1,102) (1,102,1) (1,102,41) (1,142) (1,142,1) (1,142,51) 41 (41,41) (41,101) (41,102) (41,102,41) (41,102,91) (41,152) (41,152,41) (41,152,101) 294 41 101 102 (102,41) (102,91) 152 (152,41) (152,101) 1 (1,1) (1,51) (1,102) (1,102,1) (1,102,41) (1,142) (1,142,1) (1,142,51) 41 (41,41) (41,101) (41,102) (41,102,41) (41,102,91) (41,152) (41,152,41) (41,152,101) 
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE FUNCTION v1(OUT a int, VARIADIC b int[]) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $2; y ALIAS FOR $1; BEGIN y := x[1] + x[2]; x[1] := 9; a := a * 10 + $2[1]; END$$
+-- CREATE FUNCTION
+
+> SELECT v1(3, 4)
+v1:int4
+79
+-- SELECT 1
+
+> CREATE FUNCTION v2(int, OUT int, VARIADIC text[]) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $3; BEGIN $2 := $1 + array_length(x, 1); END$$
+-- CREATE FUNCTION
+
+> SELECT v2(3, 'a', 'b')
+v2:int4
+5
+-- SELECT 1
+
+> CREATE PROCEDURE q1(OUT a int, b int, INOUT c int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $2; y ALIAS FOR $3; z ALIAS FOR y; BEGIN a := x + 1; z := z + x; END$$
+-- CREATE PROCEDURE
+
+> CALL q1(NULL, 5, 6)
+a:int4 | c:int4
+6 | 11
+-- CALL
+
+> DO $$DECLARE i int; j int := 6; BEGIN CALL q1(i, 5, j); RAISE NOTICE '% %', i, j; END$$
+NOTICE 00000: 6 11
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE FUNCTION q2(int, OUT int, int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $3; BEGIN DECLARE y ALIAS FOR x; x ALIAS FOR $1; BEGIN $2 := x * 10 + y; END; $2 := $2 * 10 + x; END$$
+-- CREATE FUNCTION
+
+> SELECT q2(1, 3), q2(2, 4)
+q2:int4 | q2:int4
+133 | 244
+-- SELECT 1
+
+> CREATE FUNCTION q3(OUT c refcursor, n int) LANGUAGE plpgsql AS $$DECLARE x ALIAS FOR $1; m ALIAS FOR $2; BEGIN x := 'q3c'; OPEN x FOR SELECT m + 1; END$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT q3(5)
+q3:refcursor
+q3c
+-- SELECT 1
+
+> FETCH ALL FROM q3c
+?column?:int4
+6
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_pa CASCADE
+-- DROP SCHEMA
+

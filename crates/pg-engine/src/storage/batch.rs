@@ -751,6 +751,30 @@ impl RowBatch {
         self.push_ent(key, self.bufs.len() as u32 - 1, off, len);
     }
 
+    /// Row `i` of `src`, its value by reference (a copied one copied). `same`: the caller's, for
+    /// the rows pushed one after another: which batch (`id`, the caller's name for `src`) and
+    /// buffer of it the last one's value lay in, and that buffer's index here.
+    #[inline]
+    pub fn push_from(&mut self, src: &RowBatch, id: usize, i: usize, same: &mut Option<(usize, u32, u32)>) {
+        let e = src.ents[i];
+        let key = &src.keys[src.key_start(i)..e.key_end as usize];
+        let (off, len) = (e.off as usize, e.len as usize);
+        if e.buf == OWN {
+            let at = self.own.len();
+            self.own.extend_from_slice(&src.own[off..off + len]);
+            return self.push_ent(key, OWN, at, len);
+        }
+        let buf = match *same {
+            Some((b, x, here)) if (b, x) == (id, e.buf) => here,
+            _ => {
+                let here = self.buf_index(&src.bufs[e.buf as usize]);
+                *same = Some((id, e.buf, here));
+                here
+            }
+        };
+        self.push_ent(key, buf, off, len);
+    }
+
     /// The index rows pushed next refer to `buf` by (`push_shared`): the last row's when it
     /// is the same buffer.
     pub fn buf_index(&mut self, buf: &Bytes) -> u32 {

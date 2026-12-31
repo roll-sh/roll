@@ -7,7 +7,7 @@
 //! those literals as parameters (the generic binding), and its later queries run that plan
 //! with their values, skipping binding and planning.
 //!
-//! The literals made parameters are only (`candidates`): in WHERE or a join's ON, a value
+//! The literals made parameters are only (`candidates`; a string only as a value of a column of type text, `text_literals`): in WHERE or a join's ON, a value
 //! compared by `=` with a column whose estimate is the same for every value
 //! (`value_free_column`), and so for each column the conditions make equal to it, every
 //! conjunct being such a comparison, `column = column` or `column IS [NOT] NULL` (which read
@@ -123,10 +123,16 @@ impl LitStmt {
         &self.text[l.start..l.end]
     }
 
-    /// A hash of the texts of its literals `fixed`, those a plan kept for its template has as constants (a string, a LIMIT).
-    fn constants(&self, fixed: &[(u32, Box<str>)]) -> u64 {
+    /// A hash of what a plan kept for it is kept for, `fixed` the literals such a plan has as constants: their texts, the others'
+    /// kinds, and the settings and the role.
+    fn kept_for(&self, fixed: &[(u32, Box<str>)], env: &Env) -> u64 {
         use std::hash::BuildHasher;
-        fixed.iter().fold(0, |h, (k, _)| crate::exec::fasthash::FastState::default().hash_one((h, self.lit_text(*k))))
+        let f = crate::exec::fasthash::FastState::default();
+        let lit = |h, (i, l): (usize, &crate::sql::literals::Lit)| match fixed.iter().any(|x| x.0 as usize == i) {
+            true => f.hash_one((h, &self.text[l.start..l.end])),
+            false => f.hash_one((h, l.kind as u8)),
+        };
+        self.scan.lits.iter().enumerate().fold(f.hash_one((env.version, env.settings, env.who)), lit)
     }
 
     /// The value (and type) of literal `k`, negated or not, as its A_Const binds.
@@ -145,6 +151,14 @@ impl LitStmt {
                 }
             }
             LitKind::Str => None,
+        }
+    }
+
+    /// `value`, a string's as the text a column of type text takes it for (`text_literals`).
+    fn param_value(&self, k: u32, neg: bool) -> Option<(Value, DataType)> {
+        match crate::sql::literals::lit_val(&self.text, &self.scan.lits[k as usize], neg) {
+            pb::a_const::Val::Sval(s) => Some((Value::Text(s.sval.into()), DataType::Text)),
+            _ => self.value(k, neg),
         }
     }
 }
@@ -167,12 +181,12 @@ pub(crate) struct LitPlans {
 struct KeyPlans {
     /// Times a plan couldn't be kept for the template: it stops trying after a few.
     failures: u32,
-    /// Plans thrown out one after the other that no query had run, and the queries still to go by before another is made: a
+    /// Plans thrown out one after the other that hadn't paid (`WORTH`), and the queries still to go by before another is made: a
     /// text that differs each time (a string is no parameter) made a plan of its own each time, at several times the cost of
     /// planning the query.
     unused: u32,
     wait: u32,
-    /// While it waits: what the plans' constants are in its last query (`LitStmt::constants`), and how many in a row had those.
+    /// While it waits: what a plan for its last query would be kept for (`LitStmt::kept_for`), and how many in a row had that.
     last: (u64, u32),
     plans: Vec<Kept>,
     /// When no plan fits every value: the template's analysis its queries are planned from.
@@ -197,10 +211,12 @@ struct Values {
 const MAX_KEYS: usize = 256;
 const MAX_PER_KEY: usize = 4;
 const MAX_FAILURES: u32 = 2;
-/// The most queries that go by before a template whose plans went unused gets another (2 to this power).
+/// The most queries that go by before a template whose plans didn't pay gets another (2 to this power).
 const MAX_WAIT: u32 = 8;
-/// So many queries with the same constants one after the other end the wait.
+/// So many queries one after the other that one plan would do for end the wait.
 const AGAIN: u32 = 8;
+/// The runs after which a plan was worth making.
+const WORTH: u32 = 8;
 
 struct Kept {
     /// The literals it has as constants, with their texts.
@@ -214,8 +230,8 @@ struct Kept {
     unplanned: Option<Arc<Analyzed>>,
     env: Env,
     reads: Watched,
-    /// A query ran it.
-    used: std::cell::Cell<bool>,
+    /// Queries that ran it.
+    runs: std::cell::Cell<u32>,
 }
 
 /// What a plan read (`SizeRead`), with a watch on each read's relation taken before the
@@ -370,15 +386,15 @@ impl Session {
             (k.env, k.unplanned) = (was, u);
         }
         let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
-        k.used.set(true);
         let mut vals = Vec::with_capacity(k.params.len());
         for (i, neg, ty) in &k.params {
-            let (v, t) = l.value(*i, *neg)?;
+            let (v, t) = l.param_value(*i, *neg)?;
             if t != *ty {
                 return None;
             }
             vals.push(v);
         }
+        k.runs.set(k.runs.get().saturating_add(1));
         // (The ends' reads are counted once, as the query's planning counts them: here, else
         // by planning it again below.)
         let mut counted = false;
@@ -509,6 +525,8 @@ impl Session {
         // (Not the first time the session sees the template: a query sent once isn't bound
         // twice.)
         let full = self.lit_plans.map.len() >= MAX_KEYS;
+        let waits = self.lit_plans.map.get(&l.scan.shape).is_some_and(|kp| kp.wait > 0);
+        let env = if waits { self.lit_env() } else { None };
         match self.lit_plans.map.get_mut(&l.scan.shape) {
             None if !full => {
                 self.lit_plans.map.insert(l.scan.shape.clone(), KeyPlans::default());
@@ -516,7 +534,7 @@ impl Session {
             }
             Some(kp) if kp.failures >= MAX_FAILURES => return,
             Some(kp) if kp.wait > 0 => {
-                let s = kp.plans.last().map_or(0, |k| l.constants(&k.fixed));
+                let s = kp.plans.last().zip(env).map_or(0, |(k, e)| l.kept_for(&k.fixed, &e));
                 kp.last = (s, if kp.last.0 == s { kp.last.1 + 1 } else { 1 });
                 kp.wait = if kp.last.1 < AGAIN { kp.wait - 1 } else { 0 };
                 return;
@@ -531,12 +549,13 @@ impl Session {
         let kp = self.lit_plans.map.entry(l.scan.shape.clone()).or_default();
         match kept {
             Some(k) => {
-                kp.plans.retain(|o| o.fixed != k.fixed);
-                if kp.plans.len() >= MAX_PER_KEY {
-                    // (One that no query ran goes before one that some did.)
-                    let idle = kp.plans.iter().position(|k| !k.used.get());
-                    kp.plans.remove(idle.unwrap_or(0));
-                    kp.unused = idle.map_or(0, |_| (kp.unused + 1).min(MAX_WAIT));
+                // (The plan it takes the place of: the same but for the settings or the numbers' types, else one that hasn't
+                // paid, else the oldest.)
+                let paid = |o: &Kept| o.runs.get() >= WORTH;
+                let out = kp.plans.iter().position(|o| o.fixed == k.fixed);
+                let out = out.or_else(|| (kp.plans.len() >= MAX_PER_KEY).then(|| kp.plans.iter().position(|o| !paid(o)).unwrap_or(0)));
+                if let Some(i) = out {
+                    kp.unused = if paid(&kp.plans.remove(i)) { 0 } else { (kp.unused + 1).min(MAX_WAIT) };
                     // (Even: of queries that take turns each has its try.)
                     kp.wait = (1 << kp.unused) & !1;
                 }
@@ -557,6 +576,14 @@ impl Session {
     fn lit_make(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery) -> Option<Kept> {
         let (cat, tables) = planned_tables(self, planned)?;
         let cands = candidates(stmt, &cat, &tables)?;
+        let texts = text_literals(stmt, &tables);
+        // (Without them where a string matters to the plan after all.)
+        let with = if texts.is_empty() { None } else { self.lit_make_with(l, stmt, planned, &cands, &texts) };
+        with.or_else(|| self.lit_make_with(l, stmt, planned, &cands, &[]))
+    }
+
+    /// `lit_make` with the literals `cands` as parameters, a string only where `texts` has it too.
+    fn lit_make_with(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery, cands: &[Slot], texts: &[i32]) -> Option<Kept> {
         // The statement with the candidate literals' A_Consts made parameters.
         let mut generic = stmt.clone();
         let (mut j, mut ok) = (0, true);
@@ -570,7 +597,7 @@ impl Session {
                 let slot = l.tpl.consts.get(j).copied().flatten();
                 j += 1;
                 let Some((k, neg)) = slot else { return };
-                let value = cands.contains(&Slot::Const(c.location)).then(|| l.value(k, neg)).flatten();
+                let value = cands.contains(&Slot::Const(c.location)).then(|| if texts.contains(&c.location) { l.param_value(k, neg) } else { l.value(k, neg) }).flatten();
                 let Some((v, ty)) = value else {
                     kept_const[k as usize] = true;
                     return;
@@ -600,7 +627,7 @@ impl Session {
         if let Some(r) = named.and_then(|n| self.txn.as_ref()?.borrow().with_catalog(|cat| (cat.version == env.version).then(|| super::plandeps::Reads::of(cat, &bq, n)).flatten())) {
             let _ = bq.reads.set(Arc::new(r));
         }
-        Some(Kept { fixed, params, generic, bq: Arc::new(bq), unplanned, env, reads: Watched::new(reads), used: false.into() })
+        Some(Kept { fixed, params, generic, bq: Arc::new(bq), unplanned, env, reads: Watched::new(reads), runs: 0.into() })
     }
 
     /// The analysis of a SELECT template whose plan depends on its values (`Values`).
@@ -1466,6 +1493,53 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, tables: &[Arc<Table>]) -> Optio
     Some(out)
 }
 
+/// The strings (their A_Consts' locations) a statement of one table stores in a column of type text or compares with one: the
+/// column takes them as they are, whatever they say.
+fn text_literals(stmt: &Node, tables: &[Arc<Table>]) -> Vec<i32> {
+    let [t] = tables else { return Vec::new() };
+    let string = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+        Some(NodeEnum::AConst(c)) if matches!(c.val, Some(pb::a_const::Val::Sval(_))) => Some(c.location),
+        _ => None,
+    };
+    let text = |name: &str| t.columns.iter().any(|c| !c.dropped && c.name == name && c.ty == DataType::Text);
+    let column = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+        Some(NodeEnum::ColumnRef(r)) => r.fields.last().and_then(crate::sql::binder::ast::sval).is_some_and(text),
+        _ => false,
+    };
+    let mut out = Vec::new();
+    match &stmt.node {
+        Some(NodeEnum::InsertStmt(i)) => {
+            let Some(NodeEnum::SelectStmt(s)) = i.select_stmt.as_deref().and_then(|n| n.node.as_ref()) else { return out };
+            let [Some(NodeEnum::List(row))] = &s.values_lists.iter().map(|r| r.node.as_ref()).collect::<Vec<_>>()[..] else { return out };
+            let all: Vec<&str> = match &i.cols[..] {
+                [] => t.columns.iter().filter(|c| !c.dropped).map(|c| c.name.as_str()).collect(),
+                cols => cols.iter().map(|c| if let Some(NodeEnum::ResTarget(r)) = &c.node { r.name.as_str() } else { "" }).collect(),
+            };
+            out.extend(row.items.iter().zip(all).filter(|(_, c)| text(c)).filter_map(|(v, _)| string(Some(v))));
+        }
+        Some(NodeEnum::UpdateStmt(u)) => {
+            for r in &u.target_list {
+                if let Some(NodeEnum::ResTarget(r)) = &r.node
+                    && text(&r.name)
+                {
+                    out.extend(string(r.val.as_deref()));
+                }
+            }
+        }
+        _ => {}
+    }
+    crate::sql::nodewalk::any(stmt, &mut |n| {
+        if let Some(NodeEnum::AExpr(e)) = &n.node
+            && op_name(e) == Some("=")
+        {
+            let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
+            out.extend(string(r).filter(|_| column(l)).or_else(|| string(l).filter(|_| column(r))));
+        }
+        false
+    });
+    out
+}
+
 /// The FROM of a statement `candidates` reads: its relations, each one of `tables`, and what
 /// its conditions compare.
 struct Joined<'a> {
@@ -1673,6 +1747,8 @@ fn op_name(e: &pb::AExpr) -> Option<&str> {
 /// (var_eq_const's estimate is then the same for every value: the fraction not null over the
 /// distinct values); and no partial index's predicate reads it, which some values would imply
 /// (predicate_implied_by) and others not, except its being not null, which every value does.
+/// (A trigram index's cost depends on the string in PostgreSQL, which has more trigrams the longer it is; the planner here doesn't
+/// cost it so. If it ever does, a column with one isn't free of the value.)
 fn value_free_column(cat: &Cat, table: &Table, col: usize) -> bool {
     let name = &table.columns[col].name;
     let implied = |ix: &Arc<crate::catalog::Index>| {
