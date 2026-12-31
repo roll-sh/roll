@@ -4362,7 +4362,7 @@ pub fn update_row_rls(
     ctx: &ExecCtx,
 ) -> Result<Row> {
     check_new_version(rules, rls, old, &mut new, ctx)?;
-    update_checked(rules, dkey, old, new, ctx)
+    update_checked(rules, dkey, old, new, None, ctx)
 }
 
 /// A row's new version made whole (its generated columns) and checked, as ExecUpdateAct does before table_tuple_update.
@@ -4417,8 +4417,8 @@ pub(super) fn check_ahead(
     Ok((true, by(ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| old.get(i) != new.get(i))))))
 }
 
-/// `update_row_rls` of a new version `check_new_version` has passed.
-pub(super) fn update_checked(rules: &TableRules, dkey: &[u8], old: &[Value], new: Row, ctx: &ExecCtx) -> Result<Row> {
+/// `update_row_rls` of a new version `check_new_version` has passed. `locked`: the lock `check_ahead` chose for this very version, which the row has.
+pub(super) fn update_checked(rules: &TableRules, dkey: &[u8], old: &[Value], new: Row, locked: Option<RowLockMode>, ctx: &ExecCtx) -> Result<Row> {
     let t = &rules.table;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
@@ -4426,10 +4426,13 @@ pub(super) fn update_checked(rules: &TableRules, dkey: &[u8], old: &[Value], new
     // heap_update: changing a key column takes the row FOR UPDATE (what FOR KEY SHARE lockers,
     // foreign key checks among them, conflict with), whatever statement changes it: a MERGE, an
     // ON CONFLICT, a BEFORE trigger, a generated column computed anew.
-    let keys = ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| old.get(i) != new.get(i)));
+    let keys = match locked {
+        Some(mode) => matches!(mode, RowLockMode::Update),
+        None => ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| old.get(i) != new.get(i))),
+    };
     // (What the heap model's xmax for it says: HEAP_KEYS_UPDATED.)
     super::sizing::note_update_keys(keys);
-    if keys {
+    if keys && locked.is_none() {
         super::scan::lock_row_key(t, dkey, ctx)?;
     }
     ssi_change(t, &rules.indexes, dkey, old, Some(&new), ctx)?;
@@ -7821,7 +7824,7 @@ impl Node for UpdateNode {
                 check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 stored
             } else if checked {
-                update_checked(rules, &dkey, &old, new, ctx)?
+                update_checked(rules, &dkey, &old, new, Some(mode), ctx)?
             } else {
                 update_row(rules, &dkey, &old, new, ctx)?
             };

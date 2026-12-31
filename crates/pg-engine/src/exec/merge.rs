@@ -188,7 +188,7 @@ impl MergeNode {
         let mut child_old: Option<Row> = None;
         // (What was asked before a wait for the row: its policies, `asked`; its new version, and whether that was checked. All of it
         // stands if the row is still the same after the wait.)
-        let (mut asked, mut ahead) = (false, None::<(Row, bool)>);
+        let (mut asked, mut ahead) = (false, None::<(Row, Option<RowLockMode>)>);
         // (Its system columns too, after its own, where a policy reads them.)
         let with_sys = |r: &Row, row: &Row| -> Row {
             match p.sys {
@@ -340,7 +340,7 @@ impl MergeNode {
                         let cols = super::dml::updated_cols(rules, sets);
                         let (checked, by) = super::dml::check_ahead(rules, rls_new, p.route.is_some() && member.is_some(), &cols, &read, &mut new, ctx)?;
                         mode = by;
-                        ahead = Some((new, checked));
+                        ahead = Some((new, checked.then_some(by)));
                     }
                     MergeCmd::Delete { rls_existing } => check_target_rls(rls_existing, with_sys(&read, &row), ctx)?,
                     _ => {}
@@ -488,7 +488,7 @@ impl MergeNode {
                     if !asked {
                         check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
                     }
-                    let checked = ahead.as_ref().is_some_and(|(_, checked)| *checked);
+                    let checked = ahead.as_ref().and_then(|(_, checked)| *checked);
                     let mut new = match ahead.take() {
                         Some((new, _)) => new,
                         None => {
@@ -515,7 +515,7 @@ impl MergeNode {
                     // Changed while the new values were computed, or by a BEFORE trigger.
                     self_modified_check(&dkey, ctx)?;
                     // A row leaving its partition moves through the partitioned target.
-                    if let (Some(routing), Some(m), false) = (&p.route, member, checked) {
+                    if let (Some(routing), Some(m), None) = (&p.route, member, checked) {
                         for (i, g) in rules.generated.iter().enumerate() {
                             if let Some(e) = g {
                                 new[i] = eval(e, &new, ctx)?;
@@ -550,8 +550,8 @@ impl MergeNode {
                         }
                     }
                     let stored = match checked {
-                        true => super::dml::update_checked(rules, &dkey, &old, new, ctx)?,
-                        false => update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?,
+                        Some(_) => super::dml::update_checked(rules, &dkey, &old, new, checked, ctx)?,
+                        None => update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?,
                     };
                     self.touched.insert(dkey.clone());
                     if self.trans {
@@ -588,8 +588,9 @@ impl MergeNode {
                 MergeCmd::Delete { rls_existing } => {
                     if !asked {
                         check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
-                        // (The row was locked for the action that its version before had, perhaps an UPDATE: a DELETE waits for who has a key share.)
-                        super::scan::lock_row(&t, &dkey, RowMark::Update, Wait::Block, Xltw::Delete, ctx)?;
+                        // (The row was locked for the action that its version before had, perhaps an UPDATE: a DELETE waits for who has a key share. Nobody can
+                        // have changed it since that lock: the version is the one just checked.)
+                        super::scan::lock_row(&t, &dkey, RowMark::Update, Wait::Block, Xltw::Delete, ctx).map(|_| ())?;
                     }
                     if trigger::any(&rules.triggers, true, true, tt::DELETE, ctx)
                         && !trigger::before_delete(&rules.triggers, &t, &old, ctx)?
