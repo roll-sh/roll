@@ -526,6 +526,15 @@ async fn concurrent_landings_through_every_node_land_exactly_once() {
     assert_exactly_once(&log, &acked);
     let paths = net.ok(2, "GET", "/v1/code/repos/acme/api/paths/main", None).await;
     assert_eq!(paths["paths"].as_array().unwrap().len(), 65);
+
+    // The same one, by its name, through every node at once.
+    let same = futures::future::join_all((0..9).map(|i| {
+        let sent = net.http.post(format!("{}/v1/code/repos/acme/api/land", net.nodes[i % 3].url)).header("idempotency-key", "one").json(&land_body("named", "named.txt")).send();
+        async move { sent.await.unwrap().json::<Value>().await.unwrap() }
+    }))
+    .await;
+    assert!(same.iter().all(|v| v["status"] == "landed" && v["git_commit"] == same[0]["git_commit"]), "{same:?}");
+    assert_eq!(net.log(1, "api").await.len(), 66);
 }
 
 /// A fetch that another node passes on counts for the client it came from, not for that node.

@@ -5,6 +5,7 @@ import { Link } from "@/components/link";
 import { FileDiffView } from "@/components/code/diff";
 import { Markdown } from "@/components/code/markdown";
 import { codeApi, type FileWrite, type Repo, type TreeEntry } from "@/lib/code-api";
+import { newKey } from "@/lib/bots-api";
 import { diffLines, toPatch } from "@/lib/diff";
 import { useLeaveGuard } from "@/lib/drafts";
 import { commitTitle, editable, indentUnit, newFilePath, saved, tabEdit, toBase64, uploadProblem, type Ending } from "@/lib/file-edit";
@@ -104,6 +105,8 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   unsaved.current = typed;
   // While a write goes out, its own navigation (to the file, the change) doesn't ask.
   const saving = useRef(false);
+  // A landing that got no answer, by its name: the same one pressed again is the same landing.
+  const asked = useRef<{ what: string; key: string } | null>(null);
   useBlocker({
     shouldBlockFn: async () => unsaved.current && !saving.current && !(await confirmAction("Leave this page? Your changes aren't saved.", { action: "Leave", keep: "Stay" })),
     enableBeforeUnload: false,
@@ -199,7 +202,11 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
         const c = await codeApi.createChange(repo.full_name, { title: subject, body: body.trim() || undefined, base: ready.base, message, files });
         return void navigate({ href: changeHref(repo.full_name, c.number ?? "") });
       }
-      const r = await codeApi.land(repo.full_name, { base: ready.base, message, files, ref: rev });
+      const landing = { base: ready.base, message, files, ref: rev };
+      const what = JSON.stringify(landing);
+      if (asked.current?.what !== what) asked.current = { what, key: newKey() };
+      const r = await codeApi.land(repo.full_name, landing, asked.current.key);
+      asked.current = null;
       if (r.status === "landed") return void navigate({ href: mode === "edit" || mode === "new" ? blobHref(repo.full_name, rev, written) : treeHref(repo.full_name, rev, dir) });
       if (r.status === "queued") return void navigate({ href: changeHref(repo.full_name, r.change.number ?? "") });
       setError(

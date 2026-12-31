@@ -42,11 +42,13 @@ export function codeCall(base: string, token?: string | (() => string | undefine
     const t = typeof token === "function" ? token() : token;
     return t ? { authorization: `Bearer ${t}` } : {};
   };
-  const request = async (method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> => {
+  /** `key`: the request's `Idempotency-Key`. */
+  const request = async (method: string, path: string, body?: unknown, signal?: AbortSignal, key?: string): Promise<Response> => {
     await before?.();
     await readyToWrite(method);
     const headers: Record<string, string> = auth();
     if (body !== undefined) headers["content-type"] = "application/json";
+    if (key) headers["idempotency-key"] = key;
     return reaching(fetchRoll(
       `${base}${apiPath(path)}`,
       withSession({
@@ -62,9 +64,9 @@ export function codeCall(base: string, token?: string | (() => string | undefine
   };
 
   // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.
-  const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
-  const sendOnce = async <T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> => {
-    const res = await request(method, path, body, signal);
+  const send = <T>(method: string, path: string, body?: unknown, quiet = false, key?: string): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal, key));
+  const sendOnce = async <T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal, key?: string): Promise<T> => {
+    const res = await request(method, path, body, signal, key);
     const text = await res.text();
     let data: unknown = null;
     try {
@@ -81,7 +83,7 @@ export function codeCall(base: string, token?: string | (() => string | undefine
   };
 
   /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
-  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body));
+  const call = <T>(method: string, path: string, body?: unknown, key?: string): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body, false, key));
 
   /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
   const prefetch = (...paths: string[]) => {
