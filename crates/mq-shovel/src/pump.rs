@@ -5,6 +5,7 @@
 
 use crate::endpoint::{HeldMessage, InMsg, Session};
 use crate::status::LinkStatus;
+use crate::stopped::Stops;
 use anyhow::bail;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -51,6 +52,7 @@ pub struct Pump<'a> {
     pub src: &'a mut Session,
     pub dst: &'a mut Session,
     pub status: &'a LinkStatus,
+    pub stops: &'a Stops,
     pub ack: AckMode,
     /// Stop once this many messages (in total, across reconnects) have been transferred.
     pub limit: Option<u64>,
@@ -65,7 +67,12 @@ type Pending = FuturesUnordered<BoxFuture<'static, (u64, anyhow::Result<bool>)>>
 impl Pump<'_> {
     /// Transfer until the limit is reached (`Ok`) or an endpoint fails (`Err`). `route` maps a
     /// source message to its destination, or `None` to drop (and acknowledge) it.
-    pub async fn run(mut self, mut route: impl FnMut(InMsg) -> Option<Out>) -> anyhow::Result<()> {
+    pub async fn run(mut self, route: impl FnMut(InMsg) -> Option<Out>) -> anyhow::Result<()> {
+        let r = self.moves(route).await;
+        self.stops.ends(self.src, r).await
+    }
+
+    async fn moves(&mut self, mut route: impl FnMut(InMsg) -> Option<Out>) -> anyhow::Result<()> {
         let mut pending: Pending = FuturesUnordered::new();
         let mut published = self.status.forwarded();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -117,6 +124,11 @@ impl Pump<'_> {
                         published -= 1;
                     }
                 }
+                // Another node met a message that no link takes.
+                s = self.stops.wait() => {
+                    self.settle(&mut pending).await;
+                    return Err(HeldMessage::again(s.reason).into());
+                }
                 reason = self.dst.closed() => bail!("destination: {reason}"),
                 _ = tick.tick() => {
                     ticks += 1;
@@ -140,7 +152,7 @@ impl Pump<'_> {
         }
     }
 
-    /// Settle what is on its way to the destination, then end the source's session: so that it arrives there once.
+    /// Settle what is on its way to the destination, so that it arrives there once.
     async fn settle(&mut self, pending: &mut Pending) {
         let settled = async {
             while let Some((tag, r)) = pending.next().await {
@@ -155,6 +167,5 @@ impl Pump<'_> {
             }
         };
         let _ = tokio::time::timeout(Duration::from_secs(30), settled).await;
-        self.src.finish().await;
     }
 }
