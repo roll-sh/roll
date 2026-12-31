@@ -211,21 +211,35 @@ impl<R: tokio::io::AsyncRead + Unpin> FrameReader<R> {
     }
 
     async fn next(&mut self, frame_max: u32) -> Result<Frame, FrameError> {
-        self.fill(7).await.map_err(FrameError::Io)?;
+        loop {
+            match self.take(frame_max) {
+                Ok(f) => return f,
+                Err(n) => self.fill(n).await.map_err(FrameError::Io)?,
+            }
+        }
+    }
+
+    /// The next frame, if all of it is in the buffer, or how much has to be there first. Nothing is read for it.
+    fn take(&mut self, frame_max: u32) -> Result<Result<Frame, FrameError>, usize> {
+        if self.buf.len() < 7 {
+            return Err(7);
+        }
         let kind = self.buf[0];
         let channel = u16::from_be_bytes([self.buf[1], self.buf[2]]);
         let size = u32::from_be_bytes([self.buf[3], self.buf[4], self.buf[5], self.buf[6]]) as usize;
         if size as u64 + 8 > frame_max as u64 && frame_max > 0 {
-            return Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, format!("frame size {size} exceeds frame_max {frame_max}"))));
+            return Ok(Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, format!("frame size {size} exceeds frame_max {frame_max}")))));
         }
-        self.fill(7 + size + 1).await.map_err(FrameError::Io)?;
+        if self.buf.len() < 7 + size + 1 {
+            return Err(7 + size + 1);
+        }
         let mut f = self.buf.split_to(7 + size + 1);
         if f[7 + size] != FRAME_END {
-            return Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, "frame end marker missing")));
+            return Ok(Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, "frame end marker missing"))));
         }
         f.advance(7);
         f.truncate(size);
-        Ok(Frame { kind, channel, payload: f.freeze() })
+        Ok(Ok(Frame { kind, channel, payload: f.freeze() }))
     }
 }
 
@@ -612,65 +626,72 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                     conn.block();
                 }
             }
-            let frame = tokio::select! {
-                biased;
-                c = ctl.recv() => {
-                    match c {
-                        Some(Ctl::Error(e, class, method)) => {
-                            close_connection(&conn, &e, class, method);
-                            closing = Some(tokio::time::Instant::now());
+            // A frame that is here already goes the short way, if nothing else is due. What comes up meanwhile (a close, giving way, the
+            // heartbeat's tick) is seen once the buffer has no whole frame any more. It's only filled below, so that's after what one
+            // read brought in, a few of the largest frames at most, whatever the client sends.
+            let short = !held && closing.is_none() && ctl.is_empty();
+            let frame = match if short { reader.take(frame_max).ok() } else { None } {
+                Some(f) => f,
+                None => tokio::select! {
+                    biased;
+                    c = ctl.recv() => {
+                        match c {
+                            Some(Ctl::Error(e, class, method)) => {
+                                close_connection(&conn, &e, class, method);
+                                closing = Some(tokio::time::Instant::now());
+                            }
+                            Some(Ctl::Hangup) => return Ok(()),
+                            Some(Ctl::ChannelClosing(n)) => {
+                                if let Some(ch) = channels.get_mut(&n) {
+                                    ch.closing = true;
+                                    ch.failing = false;
+                                    ch.pending = None;
+                                }
+                            }
+                            None => {}
                         }
-                        Some(Ctl::Hangup) => return Ok(()),
-                        Some(Ctl::ChannelClosing(n)) => {
-                            if let Some(ch) = channels.get_mut(&n) {
-                                ch.closing = true;
-                                ch.failing = false;
-                                ch.pending = None;
+                        continue;
+                    }
+                    _ = conn.info.close.notified() => {
+                        let reason = conn.info.close_reason.lock().clone().unwrap_or_else(|| "closed via management plugin".into());
+                        close_connection(&conn, &AmqpError::new(CONNECTION_FORCED, reason), 0, 0);
+                        closing = Some(tokio::time::Instant::now());
+                        continue;
+                    }
+                    _ = async { tokio::time::sleep_until(closing.unwrap_or_else(tokio::time::Instant::now) + Duration::from_secs(3)).await }, if closing.is_some() => {
+                        // The peer never answered close-ok.
+                        return Ok(());
+                    }
+                    _ = source.told(), if source.holds() => {
+                        warn!(conn = %conn.info.name, "gives up what is half sent: others wait for room");
+                        give_way(&mut channels);
+                        source.gave_way();
+                        continue;
+                    }
+                    place = async { stuck.as_ref().expect("it's asked first").tx.clone().reserve_owned().await }, if stuck.is_some() => {
+                        if let (Ok(place), Some(s)) = (place, stuck.take()) {
+                            place.send(s.cmd);
+                        }
+                        continue;
+                    }
+                    _ = source.room(|| publishes && conn.broker.alarm.load(Ordering::Acquire)), if lacks => continue,
+                    // (In a block, so that nothing is made for a branch that isn't asked.)
+                    _ = async { conn.broker.alarm_cleared.notified().await }, if publishes => continue,
+                    _ = async { tokio::time::sleep_until(held_since.unwrap_or_else(tokio::time::Instant::now) + TELL_AFTER).await }, if lacks && !told => continue,
+                    _ = hb_tick.tick(), if heartbeat > 0 => {
+                        if held || reader.total != hb_seen {
+                            (hb_seen, hb_missed) = (reader.total, 0);
+                        } else {
+                            hb_missed += 1;
+                            if hb_missed >= 2 {
+                                warn!(conn = %conn.info.name, "missed heartbeats from client, timeout: {heartbeat}s");
+                                return Ok(());
                             }
                         }
-                        None => {}
+                        continue;
                     }
-                    continue;
-                }
-                _ = conn.info.close.notified() => {
-                    let reason = conn.info.close_reason.lock().clone().unwrap_or_else(|| "closed via management plugin".into());
-                    close_connection(&conn, &AmqpError::new(CONNECTION_FORCED, reason), 0, 0);
-                    closing = Some(tokio::time::Instant::now());
-                    continue;
-                }
-                _ = async { tokio::time::sleep_until(closing.unwrap_or_else(tokio::time::Instant::now) + Duration::from_secs(3)).await }, if closing.is_some() => {
-                    // The peer never answered close-ok.
-                    return Ok(());
-                }
-                _ = source.told(), if source.holds() => {
-                    warn!(conn = %conn.info.name, "gives up what is half sent: others wait for room");
-                    give_way(&mut channels);
-                    source.gave_way();
-                    continue;
-                }
-                place = async { stuck.as_ref().expect("it's asked first").tx.clone().reserve_owned().await }, if stuck.is_some() => {
-                    if let (Ok(place), Some(s)) = (place, stuck.take()) {
-                        place.send(s.cmd);
-                    }
-                    continue;
-                }
-                _ = source.room(|| publishes && conn.broker.alarm.load(Ordering::Acquire)), if lacks => continue,
-                // (In a block, so that nothing is made for a branch that isn't asked.)
-                _ = async { conn.broker.alarm_cleared.notified().await }, if publishes => continue,
-                _ = async { tokio::time::sleep_until(held_since.unwrap_or_else(tokio::time::Instant::now) + TELL_AFTER).await }, if lacks && !told => continue,
-                _ = hb_tick.tick(), if heartbeat > 0 => {
-                    if held || reader.total != hb_seen {
-                        (hb_seen, hb_missed) = (reader.total, 0);
-                    } else {
-                        hb_missed += 1;
-                        if hb_missed >= 2 {
-                            warn!(conn = %conn.info.name, "missed heartbeats from client, timeout: {heartbeat}s");
-                            return Ok(());
-                        }
-                    }
-                    continue;
-                }
-                f = reader.next(frame_max), if !held => f,
+                    f = reader.next(frame_max), if !held => f,
+                },
             };
             let frame = match frame {
                 Err(FrameError::Io(e)) => return Err(e),
@@ -1039,3 +1060,86 @@ fn delivery_props(d: &Delivery) -> Bytes {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is read, however the bytes were cut on their way: each frame, and then why it ended.
+    async fn frames(bytes: &[u8], cut: usize) -> (Vec<(u8, u16, Bytes)>, String) {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let sent = async {
+            for piece in bytes.chunks(cut) {
+                if client.write_all(piece).await.is_err() {
+                    break; // it reads no further
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(client);
+        };
+        let read = async {
+            let (mut reader, mut all) = (FrameReader::new(server), Vec::new());
+            loop {
+                match reader.next(FRAME_MIN_SIZE).await {
+                    Ok(f) => all.push((f.kind, f.channel, f.payload)),
+                    Err(FrameError::Io(e)) => return (all, e.to_string()),
+                    Err(FrameError::Protocol(e)) => return (all, e.to_string()),
+                }
+            }
+        };
+        tokio::join!(sent, read).1
+    }
+
+    /// Messages count as a sign of life like heartbeats: whoever only sends those stays, and whoever stops altogether is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn who_sends_without_heartbeats_stays_until_it_stops() {
+        let broker = Broker::start(mq_core::BrokerConfig::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let at: SocketAddr = "127.0.0.1:5672".parse().unwrap();
+        tokio::spawn(serve_connection(broker.clone(), server, at, at, false, None));
+        // (Nothing has to be read before the next is said.)
+        let mut out = BytesMut::from(&PROTOCOL_HEADER[..]);
+        Method::ConnectionStartOk { client_properties: FieldTable::new(), mechanism: "PLAIN".into(), response: Bytes::from_static(b"\0guest\0guest"), locale: "en_US".into() }.frame(0, &mut out);
+        Method::ConnectionTuneOk { channel_max: 0, frame_max: 0, heartbeat: 10 }.frame(0, &mut out);
+        Method::ConnectionOpen { virtual_host: "/".into(), capabilities: String::new(), insist: false }.frame(0, &mut out);
+        Method::ChannelOpen { out_of_band: String::new() }.frame(1, &mut out);
+        client.write_all(&out).await.unwrap();
+        let mut message = BytesMut::new();
+        Method::BasicPublish { ticket: 0, exchange: String::new(), routing_key: "nowhere".into(), mandatory: false, immediate: false }.frame(1, &mut message);
+        // An empty one: its header is all there is.
+        message.extend_from_slice(&[FRAME_HEADER, 0, 1, 0, 0, 0, 14, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, FRAME_END]);
+        let many = message.repeat(100);
+        for _ in 0..90 {
+            client.write_all(&many).await.unwrap();
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(broker.connections().len(), 1);
+        let (stopped, mut answers) = (tokio::time::Instant::now(), Vec::new());
+        tokio::time::timeout(Duration::from_secs(120), client.read_to_end(&mut answers)).await.expect("it's dropped").unwrap();
+        assert!((10..=35).contains(&stopped.elapsed().as_secs()), "{:?}", stopped.elapsed());
+    }
+
+    #[tokio::test]
+    async fn frames_are_the_same_however_they_were_cut() {
+        let frame = |channel: u16, payload: &[u8]| {
+            let mut f = vec![FRAME_BODY];
+            f.extend(channel.to_be_bytes());
+            f.extend((payload.len() as u32).to_be_bytes());
+            f.extend(payload);
+            f.push(FRAME_END);
+            f
+        };
+        let good: Vec<(u16, Vec<u8>)> = [0, 1, 300, FRAME_MIN_SIZE as usize - 8].iter().enumerate().map(|(n, len)| (n as u16, vec![n as u8; *len])).collect();
+        let whole: Vec<u8> = good.iter().flat_map(|(n, p)| frame(*n, p)).collect();
+        let mut unmarked = frame(9, b"x");
+        *unmarked.last_mut().unwrap() = 0;
+        for (last, why) in [(Vec::new(), "closed by peer"), (frame(9, &[0; FRAME_MIN_SIZE as usize]), "exceeds frame_max"), (unmarked, "marker missing")] {
+            let bytes = [whole.clone(), last].concat();
+            for cut in [1, 6, 7, 8, 9, 311, 4096, bytes.len()] {
+                let (all, end) = frames(&bytes, cut).await;
+                assert_eq!(all.len(), good.len(), "{why}, cut at {cut}: {end}");
+                assert!(all.iter().zip(&good).all(|(a, g)| (a.0, a.1, &a.2[..]) == (FRAME_BODY, g.0, &g.1[..])), "{why}, cut at {cut}");
+                assert!(end.contains(why), "cut at {cut}: {end}");
+            }
+        }
+    }
+}
