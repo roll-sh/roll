@@ -352,3 +352,35 @@ async fn who_asks_after_a_user_is_deleted_hears_so() {
     assert_eq!(error(&after.recv().await.unwrap()).0, 1045);
     assert_eq!(s.counts.rows.load(SeqCst), 0);
 }
+
+/// Many of one database's clients log in at once, as when a node has stopped: who pays for it is one question for all of them.
+#[tokio::test]
+async fn who_pays_is_asked_together_for_all_who_log_in() {
+    let s = server(quick(), None).await;
+    s.users.owner.lock().replace("payer".into());
+    s.users.says_nothing.store(true, SeqCst);
+    let addr = s.addr;
+    let all: Vec<_> = (0..20).map(|_| tokio::spawn(async move { Client::connect(addr, "app.my-1").await })).collect();
+    until("the first asks", || s.users.payers.load(SeqCst) > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.users.says_nothing.store(false, SeqCst);
+    let mut kept = Vec::new();
+    for c in all {
+        kept.push(c.await.unwrap());
+    }
+    assert!((1..=3).contains(&s.users.payers.load(SeqCst)), "{}", s.users.payers.load(SeqCst));
+    kept.last_mut().unwrap().query("get").await.unwrap();
+}
+
+/// All clients of one address connect again at once, as those behind a customer's NAT do when a node has stopped, and a look at the
+/// users takes long: they are in one question with each other, not one after the other.
+#[tokio::test]
+async fn many_clients_of_one_address_log_in_together() {
+    let s = server(quick(), None).await;
+    s.users.takes.store(200, SeqCst);
+    let (addr, began) = (s.addr, Instant::now());
+    let all = futures::future::join_all((0..60).map(|_| tokio::spawn(async move { Client::connect(addr, "app.my-1").await }))).await;
+    // (One by one it would be 12 s.)
+    println!("60 clients of one address were in after {:.1?}", began.elapsed());
+    assert!(all.into_iter().all(|c| c.is_ok()) && began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+}

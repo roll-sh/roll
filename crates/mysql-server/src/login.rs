@@ -3,7 +3,7 @@
 
 use crate::engine::{Engine, SqlError};
 use crate::io::{Broken, Io, Wire};
-use crate::logins::Login;
+use crate::logins::{Login, network};
 use crate::node::{Account, Node};
 use crate::resume::{Resume, Rest};
 use crate::told::tell;
@@ -21,6 +21,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
 
+/// A login doesn't wait longer than this to hear who pays for the database.
+const PAYER_WITHIN: Duration = Duration::from_secs(1);
 /// The most a login may say: names, a password, the client's attributes (64 KB of them, of which few are kept).
 const MAX_LOGIN: usize = 80 << 10;
 /// And its second answer, which is to a nonce: it has 32 bytes.
@@ -225,11 +227,9 @@ impl<E: Engine> Node<E> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, customer: bool, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
         let q = (db.to_string(), user.to_string());
-        let known = if customer {
-            self.customers.ask(q, ()).await
-        } else {
-            let one = self.logins.stranger(peer.ip()).await;
-            self.strangers.ask(q, one).await
+        let known = match customer {
+            true => self.customers.ask(q, None).await,
+            false => self.strangers.ask(q, Some(network(peer.ip()))).await,
         };
         let known = known.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
@@ -255,7 +255,11 @@ impl<E: Engine> Node<E> {
             return Err(no(true));
         }
         let mut account = account.ok_or_else(|| no(true))?;
-        account.who = self.catalog.payer(db).await;
+        // (Many log in again at once when a node stops. Without an answer they come in all the same, and their first wake asks.)
+        account.who = match tokio::time::timeout(PAYER_WITHIN, self.payers.ask(db.to_string(), None)).await {
+            Ok(Ok(who)) => (*who).clone(),
+            _ => None,
+        };
         wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
         Ok(account)
     }

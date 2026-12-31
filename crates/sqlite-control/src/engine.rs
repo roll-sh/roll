@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_control::{Catalog, Closed, Control, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count};
+use tenant_control::{Catalog, Closed, Control, Database, Entry, Error, Fut, Payer, Result, Room, RoomNow, SizeNow, Usage, Used, count};
 use tenant_log::At;
 use tokio::sync::Notify;
 
@@ -247,8 +247,8 @@ impl Engine {
                 }
             },
         };
-        let d = match self.tokens.catalog().live(id) {
-            Ok(d) => d,
+        let Entry { database: d, .. } = match self.tokens.catalog().entry(id).await {
+            Ok(e) => e,
             Err(e) => {
                 drop(place);
                 self.tidy(id, slot);
@@ -266,13 +266,33 @@ impl Engine {
         let opening = async {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
-            let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(|e| unopened(id, e))?;
-            if let Some(g) = &guard {
-                g.settle();
-            }
+            let room = async {
+                match self.control.get().and_then(Weak::upgrade) {
+                    Some(c) => c.room_soon(&payer.account, std::future::ready(payer.account.clone())).await,
+                    None => RoomNow { room: Room::default(), later: None },
+                }
+            };
+            let store = async {
+                let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(|e| unopened(id, e))?;
+                if let Some(g) = &guard {
+                    g.settle();
+                }
+                Ok::<_, Error>(store)
+            };
+            // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
+            let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
             store.keeps(d.keeps());
             let was = size_of(&store).unwrap_or_default();
-            let db = self.over(id, &payer, store, was - d.size_bytes)?;
+            let db = self.over(id, &payer, store, now.room.after(was - d.size_bytes))?;
+            if let Some(later) = now.later {
+                // (Once its process has gone and come back it has asked again.)
+                let (db, counted) = (Arc::downgrade(&db), d.size_bytes);
+                tokio::spawn(async move {
+                    if let Ok(room) = later.await && let Some(db) = db.upgrade() {
+                        tell(&db, room.after(size_of(db.store()).unwrap_or(counted) - counted));
+                    }
+                });
+            }
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
@@ -294,18 +314,15 @@ impl Engine {
         Ok((asked?, lease, tenant))
     }
 
-    /// SQL for database `id` over its open `store`, which has `grown` since the catalog counted it. Its process starts with the first
-    /// request.
-    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db, grown: i64) -> Result<Arc<Db>> {
+    /// SQL for database `id` over its open `store`, which may do what `room` says. Its process starts with the first request.
+    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db, room: Room) -> Result<Arc<Db>> {
         let who = who(id, payer);
         let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
             usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), work_us: count(u.work_us), ..Default::default() });
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
-        if let Some(c) = self.control.get().and_then(Weak::upgrade) {
-            tell(&db, c.room(&payer.account).after(grown));
-        }
+        tell(&db, room);
         Ok(db)
     }
 
@@ -329,8 +346,12 @@ impl Engine {
                 // It is used again.
                 continue;
             }
-            let grown = || Some(size_of(db.store())? - self.control.get()?.upgrade()?.catalog.live(&id).ok()?.size_bytes);
-            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone(), grown().unwrap_or(0)).ok() };
+            let room = || {
+                let control = self.control.get().and_then(Weak::upgrade)?;
+                let grown = || Some(size_of(db.store())? - control.catalog.live(&id).ok()?.size_bytes);
+                Some(control.room(&o.payer.account).after(grown().unwrap_or(0)))
+            };
+            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone(), room().unwrap_or_default()).ok() };
             if let Some(next) = next {
                 (o.db, o.asked) = (next.clone(), Arc::default());
                 let asked = o.asked.clone();

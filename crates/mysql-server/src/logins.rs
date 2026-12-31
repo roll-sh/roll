@@ -3,9 +3,6 @@
 //! One network has a share, and waits for its own when it uses that up: a pool behind one address that
 //! opens hundreds of connections gets them all, a few at a time. When all places are taken the
 //! oldest login goes: an honest one is over in milliseconds, so it is somebody's who says nothing.
-//!
-//! **Whose user is looked up** ([`Logins::stranger`]): each network has one place among those whose password nobody has checked
-//! yet, so that who asks from many connections isn't asked for sooner.
 
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -43,15 +40,6 @@ struct Network {
     share: Arc<Semaphore>,
     /// Its clients, at work or waiting.
     here: usize,
-    /// One of them at a time has a user looked up.
-    asks: Arc<Semaphore>,
-}
-
-/// The one of a network whose user is looked up, until it is dropped: that may be later than its client leaves.
-pub(crate) struct Stranger {
-    of: Arc<Logins>,
-    network: IpAddr,
-    _one: OwnedSemaphorePermit,
 }
 
 /// A login's place, until it is dropped.
@@ -71,7 +59,7 @@ struct Here<'l> {
 }
 
 /// Who has one IPv6 address has the 2^64 around it.
-fn network(from: IpAddr) -> IpAddr {
+pub(crate) fn network(from: IpAddr) -> IpAddr {
     match from.to_canonical() {
         IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
         v4 => v4,
@@ -83,26 +71,14 @@ impl Logins {
         Logins { most: most.max(1), each: each.max(1), state: Mutex::default(), long: Semaphore::new(LONG_KB) }
     }
 
-    fn here(&self, from: IpAddr) -> (Here<'_>, Arc<Semaphore>, Arc<Semaphore>, usize) {
+    fn here(&self, from: IpAddr) -> (Here<'_>, Arc<Semaphore>, usize) {
         let network = network(from);
         let mut s = self.state.lock();
-        let one = || Arc::new(Semaphore::new(1));
-        let n = s.networks.entry(network).or_insert_with(|| Network { share: Arc::new(Semaphore::new(self.each)), here: 0, asks: one() });
+        let n = s.networks.entry(network).or_insert_with(|| Network { share: Arc::new(Semaphore::new(self.each)), here: 0 });
         n.here += 1;
-        let (share, asks, others) = (n.share.clone(), n.asks.clone(), n.here - 1);
+        let (share, others) = (n.share.clone(), n.here - 1);
         drop(s);
-        (Here { of: self, network, waits: false }, share, asks, others)
-    }
-
-    /// For somebody at `from` whose password isn't checked yet.
-    pub async fn stranger(self: &Arc<Self>, from: IpAddr) -> Stranger {
-        let (here, _, asks, _) = self.here(from);
-        let one = asks.acquire_owned().await.expect("nobody closes it");
-        // (`here` counts until this does.)
-        if let Some(n) = self.state.lock().networks.get_mut(&here.network) {
-            n.here += 1;
-        }
-        Stranger { of: self.clone(), network: here.network, _one: one }
+        (Here { of: self, network, waits: false }, share, others)
     }
 
     /// One less of this network.
@@ -119,7 +95,7 @@ impl Logins {
 
     /// A place, once the network has one in its share. `None`: too many wait already.
     pub async fn enter(&self, from: IpAddr) -> Option<Login<'_>> {
-        let (mut here, share, _, others) = self.here(from);
+        let (mut here, share, others) = self.here(from);
         let turn = match share.clone().try_acquire_owned() {
             Ok(turn) => turn,
             Err(_) => {
@@ -173,12 +149,6 @@ impl Drop for Here<'_> {
     }
 }
 
-impl Drop for Stranger {
-    fn drop(&mut self) {
-        self.of.leaves(self.network, false);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,19 +175,6 @@ mod tests {
         drop((c, d, e));
         let s = l.state.lock();
         assert!(s.active.is_empty() && s.networks.is_empty() && s.waiting == 0);
-    }
-
-    /// Who asks from many connections has one place among strangers.
-    #[tokio::test]
-    async fn a_network_has_one_user_looked_up_at_a_time() {
-        let l = Arc::new(Logins::new(64, 64));
-        let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
-        let soon = |n| tokio::time::timeout(Duration::from_millis(50), l.stranger(ip(n)));
-        let first = l.stranger(ip(1)).await;
-        assert!(soon(1).await.is_err() && soon(2).await.is_ok());
-        drop(first);
-        assert!(soon(1).await.is_ok());
-        assert!(l.state.lock().networks.is_empty());
     }
 
     #[tokio::test]

@@ -586,3 +586,135 @@ async fn databases_close_without_asking_the_catalog() {
         assert!((stored(id) - now).abs() < 1000 && now * 3 / 2 < had, "{} of {now}, and it had {had}", stored(id));
     }
 }
+
+/// A node that takes over many databases opens them at once: each asks for its row at most, together for what their accounts may do, and
+/// who pays isn't asked again, as each client's waking has just heard it. If that isn't who the catalog knows, it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn loads_that_begin_together_ask_together() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tenant_control::{Allowance, For, Limits, Payer};
+    let mut shared = Shared::new("mysql_loads");
+    shared.unload_after = std::time::Duration::from_secs(3);
+    let n = shared.node("test", None).await;
+    let c = &n.mysql.control;
+    let accounts = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let asked = accounts.clone();
+    c.allowances(Box::new(move |of| {
+        let account = match of {
+            For::Account(a) => a.to_string(),
+            _ => "usr_a".into(),
+        };
+        if let For::Account(a) = of {
+            asked.lock().push(a.into());
+        }
+        Ok(Some(Allowance { account, plan: "free".into(), limits: Some(Limits::new(100, 8_000_000, 2)), capped: false }))
+    }));
+    let (pays, moved) = (Arc::new(AtomicUsize::new(0)), Arc::new(parking_lot::Mutex::new(String::new())));
+    let (counts, elsewhere) = (pays.clone(), moved.clone());
+    n.engine.paid_by(move |id| {
+        counts.fetch_add(1, SeqCst);
+        Payer { account: if *elsewhere.lock() == id { "usr_b" } else { "usr_a" }.into(), percent: 100 }
+    });
+    let mut clients = Vec::new();
+    for i in 0..12 {
+        let (id, url) = n.create(&format!("d{i}")).await;
+        let mut client = n.connect(&url).await.unwrap();
+        client.query_drop("CREATE TABLE t (id INT)").await.unwrap();
+        clients.push((id, client));
+    }
+    let ((gone, _), one) = (n.create("gone").await, clients[0].0.clone());
+    let mut all = async || {
+        // (The clients sleep, and their databases are let go under them.)
+        n.closed().await;
+        accounts.lock().clear();
+        let before = (c.catalog.entries_asked(), pays.load(SeqCst));
+        let mut wake = tokio::task::JoinSet::new();
+        for (id, mut client) in clients.drain(..) {
+            wake.spawn(async move {
+                client.query_drop("SELECT * FROM t").await.unwrap();
+                (id, client)
+            });
+        }
+        clients = wake.join_all().await;
+        assert_eq!(n.engine.node.loaded(), 12);
+        (c.catalog.entries_asked() - before.0, pays.load(SeqCst) - before.1, std::mem::take(&mut *accounts.lock()))
+    };
+    // (Another one that is deleted: what accounts may do is asked anew.)
+    n.ok("DELETE", &format!("/v1/mysql/databases/{gone}"), Value::Null).await;
+    let (rows, payers, rooms) = all().await;
+    // (Those that wait for the catalog are in one question: `tenant_control::together`. This one answers at once.)
+    assert!((1..=12).contains(&rows) && payers == 12 && (1..=2).contains(&rooms.len()), "12 loads asked {rows} times for rows, {payers} for who pays, and for {rooms:?}");
+
+    // The project of one went to another account while it slept.
+    moved.lock().push_str(&one);
+    let (_, payers, rooms) = all().await;
+    assert!(payers == 13 && rooms.contains(&"usr_b".to_string()), "{payers} {rooms:?}");
+}
+
+/// What an account may do takes long to find out: its database opens after two seconds with what was said last, and the answer holds as
+/// soon as it's there. Once it's known to be full it stays so, also when nobody can tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_waits_two_seconds_for_what_its_account_may_do() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tenant_control::{Allowance, For, Limits, Payer};
+    #[derive(Clone, Copy)]
+    enum Says {
+        Anything,
+        FullAfter(Duration),
+        Nothing,
+    }
+    let mut shared = Shared::new("mysql_slow_answer");
+    shared.unload_after = Duration::from_secs(1);
+    let n = shared.node("test", None).await;
+    let c = &n.mysql.control;
+    let says = Arc::new(parking_lot::Mutex::new(Says::Anything));
+    let now = says.clone();
+    c.allowances(Box::new(move |of| {
+        let says = *now.lock();
+        let limits = match (says, of) {
+            (Says::Anything, _) => None,
+            (Says::FullAfter(long), For::Account(_)) => {
+                std::thread::sleep(long);
+                Some(Limits::new(100, 1000, 100_000))
+            }
+            (Says::FullAfter(_), _) => None,
+            (Says::Nothing, _) => return Err("nobody can tell".into()),
+        };
+        Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))
+    }));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let (_, url) = n.create("a").await;
+    let (other, another) = (n.create("b").await.0, n.create("c").await.0);
+    let mut client = n.connect(&url).await.unwrap();
+    client.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARBINARY(1000))").await.unwrap();
+    const WRITES: &str = "INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT RANDOM_BYTES(1000) FROM n";
+    client.query_drop(WRITES).await.unwrap();
+    n.closed().await;
+    c.usage.flush().await;
+    *says.lock() = Says::FullAfter(Duration::from_secs(5));
+    // (Deleting asks for nothing, and what accounts may do is asked anew after it.)
+    n.ok("DELETE", &format!("/v1/mysql/databases/{other}"), Value::Null).await;
+
+    let began = Instant::now();
+    client.query_drop("SELECT 1 FROM t LIMIT 1").await.unwrap();
+    let opened = began.elapsed();
+    assert!(opened >= Duration::from_millis(1900) && opened < Duration::from_millis(4500), "it opened after {opened:?}");
+    client.query_drop(WRITES).await.unwrap();
+    let refused = async {
+        loop {
+            if let Err(e) = client.query_drop(WRITES).await {
+                return code(e);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(20), refused).await.expect("the answer holds once it's there");
+    assert!(refused == 1114 && began.elapsed() >= Duration::from_millis(4900), "{refused} after {:?}", began.elapsed());
+
+    *says.lock() = Says::Nothing;
+    n.closed().await;
+    n.ok("DELETE", &format!("/v1/mysql/databases/{another}"), Value::Null).await;
+    assert_eq!(code(client.query_drop(WRITES).await.unwrap_err()), 1114);
+}

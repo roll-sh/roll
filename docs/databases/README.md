@@ -195,6 +195,10 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **A database that closes asks the catalog nothing**: its clients wait meanwhile. It weighs what it stores by the history it is to
   keep (`Tenant::keeps`), which it's told when it opens, by every look at the catalog's row, and at once by whoever changes it on
   its node. A change on another node it hears within a minute; one that closes before that is weighed again at its next close.
+- **Databases that are opened at the same time share their questions to the catalog** (`tenant-control/src/together.rs`), as all do that a
+  node takes over: one for their rows, and one for what their accounts may do, while storage is read. Who pays was asked for by the
+  client's login or waking. An opening waits two seconds at most for what its account may do (`Control::room_soon`): then it goes by what
+  was said last of it, and the answer holds as soon as it's there.
 - **A node that takes a database over claims it** (`Log::open_claiming`): one write of the manifest, after
   which it's the node before that is refused, not this one. It does so unless nobody had the database, so an
   ordinary wake still writes nothing.
@@ -832,6 +836,9 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   it up until they are told again, so several together can go past it, each by as much as was left. A large statement
   that was refused counts until its transaction is over, or idle for ten minutes: until then others may be refused too early. (Not
   bound by this, but by what an account may have with its history: a branch that writes over what it shares with its parent. Its size stays.)
+- An account's limits hold for a database from its first statement. If its project went to another account while a MySQL database slept,
+  and nobody has heard of that when it's opened, the old account's hold for up to about a minute and a half more, never none
+  (`Stored::room` in `mysql-control/src/engine.rs`).
 
 ## Bills and the spend cap
 

@@ -81,8 +81,7 @@ impl Shared {
         let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
-        let control = Arc::downgrade(&mysql.control);
-        engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
+        engine.limited_by(&mysql.control);
         if let Some(c) = cluster {
             mysql.control.join(c);
         }

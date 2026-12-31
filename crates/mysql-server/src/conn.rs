@@ -337,7 +337,9 @@ impl<E: Engine> Conn<E> {
                 let (io, unread) = me.wire.into_io();
                 let resume = Resume {
                     id: me.entry.handle.id,
-                    who: Some(me.entry.of.who()),
+                    // (What nobody has said for longer than between two looks at an open database, the next owner asks itself: it
+                    // would take this for all of the database's connections.)
+                    who: me.entry.of.payer(me.node.cfg.look_again * 2),
                     db: me.db,
                     user: me.user,
                     peer: me.peer,
@@ -507,22 +509,41 @@ impl<E: Engine> Conn<E> {
             return Err(Stop::Close(Some(shutdown())));
         }
         let login = matches!(self.life, Life::New { .. });
+        let closed = self.entry.handle.close.clone();
+        // Where the database is comes first if it's on its way to another node, or gone there: that one asks all of this again before
+        // anything runs, so here it would be asked for nothing, and each question may take a while. (Otherwise it comes last: for
+        // somebody who isn't a user any more no database is loaded.)
+        let (mut lease, mut here) = (None, false);
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
-        let closed = self.entry.handle.close.clone();
-        // (The question before may wait for the catalog in vain, and then this one.)
-        let asked = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.customers.ask((self.db.clone(), self.user.clone()), ()));
-        let known = tokio::select! {
-            biased;
-            _ = closed.cancelled() => return Err(Stop::Close(None)),
-            _ = self.node.stopping.cancelled(), if !self.entry.of.elsewhere() => return Err(Stop::Close(Some(shutdown()))),
-            // (Whoever left while they stood in line isn't looked up.)
-            () = left(&self.wire.output.link) => return Err(Stop::Close(None)),
-            known = asked => known.map_err(|_| {
-                tracing::warn!(db = self.db, "mysql: no turn to read the users, others wait for the catalog");
-                try_again("'s users couldn't be read", login)
-            })?,
+        let known = loop {
+            if lease.is_none() && !here && self.node.leaves(&self.db) {
+                lease = tokio::select! {
+                    biased;
+                    l = self.node.follow(&self.db) => l.map_err(|e| not_open(&self.node, &self.db, e, login))?,
+                    _ = closed.cancelled() => return Err(Stop::Close(None)),
+                };
+                // (Not open, and this node's after all: the look comes first, as always.)
+                here = lease.is_none();
+            }
+            // (The question before may wait for the catalog in vain, and then this one.)
+            let asked = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.customers.ask((self.db.clone(), self.user.clone()), None));
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => return Err(Stop::Close(None)),
+                _ = self.node.stopping.cancelled(), if !self.entry.of.elsewhere() => return Err(Stop::Close(Some(shutdown()))),
+                // (Whoever left while they stood in line isn't looked up.)
+                () = left(&self.wire.output.link) => {
+                    tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a statement that waited isn't run: its client has left");
+                    return Err(Stop::Close(None));
+                }
+                known = asked => break known.map_err(|_| {
+                    tracing::warn!(db = self.db, "mysql: no turn to read the users, others wait for the catalog");
+                    try_again("'s users couldn't be read", login)
+                })?,
+                () = leaving(&self.node, &self.db, &lease), if !here => lease = None,
+            }
         };
         let known = known.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
@@ -536,29 +557,28 @@ impl<E: Engine> Conn<E> {
         (self.most, self.max_connections) = (account.most, account.max_connections);
         let owners = account.owners;
         if !payer_known {
-            let payer = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.payers.ask(self.db.clone(), ()));
+            let payer = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.payers.ask(self.db.clone(), None));
             let payer = tokio::select! {
                 biased;
                 _ = closed.cancelled() => return Err(Stop::Close(None)),
-                payer = payer => payer,
+                payer = payer => Some(payer),
+                // (The next owner gets the one that was known so far.)
+                () = leaving(&self.node, &self.db, &lease), if !here => None,
             };
-            if let Ok(Ok(payer)) = payer {
-                self.entry.of.belongs_to((*payer).clone());
+            match payer {
+                Some(Ok(Ok(payer))) => self.entry.of.belongs_to((*payer).clone()),
+                Some(_) => {}
+                None => lease = None,
             }
         }
-        let opened = tokio::select! {
-            biased;
-            o = self.node.open(&self.db) => o,
-            _ = closed.cancelled() => return Err(Stop::Close(None)),
+        let lease = match lease {
+            Some(lease) => lease,
+            None => tokio::select! {
+                biased;
+                l = self.node.open(&self.db) => l.map_err(|e| not_open(&self.node, &self.db, e, login))?,
+                _ = closed.cancelled() => return Err(Stop::Close(None)),
+            },
         };
-        let lease = opened.map_err(|e| match e {
-            OpenError::Elsewhere(node) => Stop::Elsewhere(node),
-            OpenError::Moving if self.node.stopping.is_cancelled() => Stop::Close(Some(shutdown())),
-            e => {
-                tracing::warn!(db = self.db, error = %e, "mysql: the database couldn't be opened");
-                Stop::Sql(try_again(" couldn't be opened", login))
-            }
-        })?;
         // From here on it is the database that answers, also that there is no such schema.
         self.wire.output.tenure = lease.tenure();
         let runs = self.runs();
@@ -578,7 +598,14 @@ impl<E: Engine> Conn<E> {
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin. The same if its client left: nobody
         // would hear that the statement was run. (Once one runs, `listen` hears that.)
-        if closed.is_cancelled() || self.wire.output.link.has_closed() { Err(Stop::Close(None)) } else { Ok(()) }
+        if closed.is_cancelled() {
+            return Err(Stop::Close(None));
+        }
+        if self.wire.output.link.has_closed() {
+            tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a statement that waited isn't run: its client has left");
+            return Err(Stop::Close(None));
+        }
+        Ok(())
     }
 
     fn obey(&mut self, settings: Settings) {
@@ -993,6 +1020,26 @@ fn types_size(all: &HashMap<u32, Statement>) -> usize {
 fn is_select_1(sql: &[u8]) -> bool {
     let sql = sql.trim_ascii();
     sql.strip_suffix(b";").unwrap_or(sql).trim_ascii_end().eq_ignore_ascii_case(b"select 1")
+}
+
+/// Resolves when the database is to leave this node, or has: whoever holds it lets go, and whoever doesn't goes after it.
+async fn leaving<E: Engine>(node: &Node<E>, db: &str, lease: &Option<Lease<E>>) {
+    match lease {
+        Some(lease) => lease.leaving().await,
+        None => node.left(db).await,
+    }
+}
+
+/// What becomes of a session whose database isn't open here.
+fn not_open<E: Engine>(node: &Node<E>, db: &str, e: OpenError, login: bool) -> Stop {
+    match e {
+        OpenError::Elsewhere(node) => Stop::Elsewhere(node),
+        OpenError::Moving if node.stopping.is_cancelled() => Stop::Close(Some(shutdown())),
+        e => {
+            tracing::warn!(db, error = %e, "mysql: the database couldn't be opened");
+            Stop::Sql(try_again(" couldn't be opened", login))
+        }
+    }
 }
 
 /// The client's pool connects again, and gets to the node that has the database now.
