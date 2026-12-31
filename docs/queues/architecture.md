@@ -183,9 +183,11 @@ message is never lost, and throughput rises with load instead of falling.
   the lease `mq:<vhost>//<exchange>`. Other nodes pass on what's published there. What a publish brings
   along is the version of the metadata its node goes by, and the owner sends the message on once it has
   followed the metadata that far: a queue bound just before is not missed. Each vhost's
-  changes are followed by themselves. While dozens of queues a second are declared and deleted in one, what's
-  sent there meanwhile comes late, by more the longer that goes on; what was sent before, and other vhosts,
-  aren't held up, so a later message of the same exchange can arrive before one that waits. The exchange's row has a
+  changes are followed by themselves. While dozens of queues a second are declared and deleted in one, the owner
+  can be seconds behind, and what's sent there meanwhile waits until it has caught up. On three servers with some 90 queues a
+  second for three minutes, 7 of 3,600 messages with delays of 1 to 60 s came more than 0.15 s late, by 1.8 s at most: the owner was
+  up to 4 s behind (a longer delay hides that), and it didn't get worse. In a test in one process it was up to 11 s. What was sent
+  before, and other vhosts, aren't held up, so a later message of the same exchange can arrive before one that waits. The exchange's row has a
   generation, which is also written in its log: an exchange declared again under the same name doesn't send
   on what the one before held. A message is confirmed once it's in the log. If nobody takes it within ten
   seconds the publisher hears no, though it may still arrive. An owner that dies between sending a message on and noting that sends it

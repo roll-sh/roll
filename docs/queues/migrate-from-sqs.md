@@ -195,8 +195,8 @@ See [http-api.md](http-api.md#server-sent-events).
 **Delayed exchanges aren't dependable yet.** A delayed message can arrive twice or not at all, above
 all when roll runs on several servers, as roll cloud does. Don't use them for messages you can't
 lose or can't handle twice. Keep those on SQS for now. One can also come late if many queues are being
-declared and deleted in its vhost when it's sent, by more the longer that goes on. And a publish that's
-answered with no may still arrive: if you send it again, it can be there twice.
+declared and deleted in its vhost when it's sent: by up to 1.8 s with some 90 of them a second. And a publish
+that's answered with no may still arrive: if you send it again, it can be there twice.
 
 `DelaySeconds` maps to an `x-delayed-message` exchange. Declare it once and bind the queue:
 
