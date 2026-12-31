@@ -10,6 +10,7 @@ use pg_storage::{Objects, StorageConfig};
 use roll_edge::acme::Issuer;
 use roll_edge::certs::{CertManager, LocalSingleton, Singleton};
 use roll_edge::http::{HttpsConfig, Target, Upstream};
+use roll_edge::leaving::Ends;
 use roll_edge::listener::ListenOptions;
 use roll_edge::seal::Sealer;
 use roll_edge::tls::{CertPem, CertStore};
@@ -454,6 +455,79 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
 }
 
+/// The clients of a protocol with several requests on one connection, on a node that leaves: whatever was read is answered, and then the
+/// connection ends in order, though the client goes on sending until it hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_connections_with_several_requests_after_the_last_answer() {
+    const ANSWER: usize = 20_000;
+    let cert = roll_edge::tls::self_signed(&["db.roll.test".to_string()]).unwrap();
+    let store = CertStore::new();
+    store.install(&cert.parse().unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (drain, taken) = (Drain::new(), Arc::new(AtomicUsize::new(0)));
+    let opts = ListenOptions { ends: Ends::Several, ..Default::default() };
+    let count = taken.clone();
+    tokio::spawn(roll_edge::listener::serve_tls(l, roll_edge::tls::server_config(store, &[]), opts, drain.clone(), move |s, _| {
+        let count = count.clone();
+        async move {
+            // Reads on while it answers, each request 20 ms after it came.
+            let (mut from, mut to) = tokio::io::split(s);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let answers = tokio::spawn(async move {
+                while let Some(at) = rx.recv().await {
+                    tokio::time::sleep_until(at).await;
+                    to.write_all(&[b'!'; ANSWER]).await.unwrap();
+                    to.flush().await.unwrap();
+                }
+                let _ = to.shutdown().await;
+            });
+            while from.read_exact(&mut [0; 10]).await.is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+                tx.send(tokio::time::Instant::now() + Duration::from_millis(20)).unwrap();
+            }
+            drop(tx);
+            answers.await.unwrap();
+        }
+    }));
+    let c = connector(&[leaf(&cert)], None);
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        // It reads slowly, so that the last answers are still on their way when the connection ends.
+        let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+        tcp.set_recv_buffer_size(8 << 10).unwrap();
+        let tcp = tcp.connect(addr).await.unwrap();
+        let (mut answers, mut asks) = tokio::io::split(c.connect(ServerName::try_from("db.roll.test").unwrap(), tcp).await.unwrap());
+        let sends = tokio::spawn(async move {
+            while asks.write_all(&[b'?'; 10]).await.is_ok() && asks.flush().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        clients.push(tokio::spawn(async move {
+            let (mut got, mut b) = (0, [0; 4096]);
+            let end = loop {
+                match answers.read(&mut b).await {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => got += n,
+                    Err(e) => break Err(e.to_string()),
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            sends.abort();
+            (got, end)
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drain.stop(Duration::ZERO, Duration::ZERO, async {}).await;
+    let mut got = 0;
+    for client in clients {
+        let (bytes, end) = client.await.unwrap();
+        assert_eq!(end, Ok(()));
+        got += bytes;
+    }
+    assert_eq!(got, taken.load(Ordering::SeqCst) * ANSWER);
+}
+
 /// The clients of a protocol that the edge only carries, on a node that leaves: each ends between two commands, in order (TLS's
 /// close_notify, no reset), and none that was passed on goes without its answer.
 #[tokio::test]
@@ -464,7 +538,7 @@ async fn a_stop_ends_carried_connections_between_two_commands() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (drain, unanswered) = (Drain::new(), Arc::new(AtomicUsize::new(0)));
-    let opts = ListenOptions { between_commands: true, ..Default::default() };
+    let opts = ListenOptions { ends: Ends::Quiet, ..Default::default() };
     let count = unanswered.clone();
     tokio::spawn(roll_edge::listener::serve_tls(l, roll_edge::tls::server_config(store, &[]), opts, drain.clone(), move |mut s, _| {
         let count = count.clone();
