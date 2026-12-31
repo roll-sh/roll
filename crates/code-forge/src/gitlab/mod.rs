@@ -16,4 +16,4 @@ mod model;
 mod webhook;
 
 pub use client::{Client, Token};
-pub use webhook::{delivery_id, parse, parse_all, repository_id, signing_token, verify, PARSE_HEADERS};
+pub use webhook::{delivery_id, parse, parse_all, repository_id, signing_token, verify, verify_token, PARSE_HEADERS};

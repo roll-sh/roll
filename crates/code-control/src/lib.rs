@@ -31,6 +31,7 @@ pub mod leaks;
 pub mod github;
 pub mod hosts;
 pub mod inbox;
+mod intake;
 pub mod mine;
 pub mod reactions;
 pub mod viewed;
@@ -117,6 +118,8 @@ pub struct Config {
     pub review_app_retry_ms: u64,
     /// roll's own reviewer: providers, keys, prices (`ai::AiConfig::from_env`).
     pub review: ai::AiConfig,
+    /// The node's room for what requests' bodies take; without one, hosts' deliveries have a room of their own (`intake`).
+    pub room: Option<Arc<budget::room::Room>>,
     /// Most server-sent event streams one caller may hold open (`/events`, MCP event streams):
     /// a token, or an anonymous client address.
     pub max_streams_per_caller: usize,
@@ -209,6 +212,7 @@ impl std::fmt::Debug for Config {
             allow_private_hosts,
             review_app_retry_ms,
             review,
+            room,
             max_streams_per_caller,
             max_streams,
             trust_forwarded_for,
@@ -250,6 +254,7 @@ impl std::fmt::Debug for Config {
             .field("allow_private_hosts", allow_private_hosts)
             .field("review_app_retry_ms", review_app_retry_ms)
             .field("review", review)
+            .field("room", room)
             .field("max_streams_per_caller", max_streams_per_caller)
             .field("max_streams", max_streams)
             .field("trust_forwarded_for", trust_forwarded_for)
@@ -360,6 +365,7 @@ impl Config {
             allow_private_hosts: None,
             review_app_retry_ms: 10_000,
             review: ai::AiConfig::default(),
+            room: None,
             max_streams_per_caller: 32,
             max_streams: 10_000,
             trust_forwarded_for: false,
@@ -679,6 +685,8 @@ pub struct Code {
     /// Another product's ear on the App's verified push and pull request events
     /// ([`Code::on_github_event`]).
     pub(crate) github_listener: std::sync::OnceLock<GitHubListener>,
+    /// Deliveries of git hosts as they arrive.
+    pub(crate) intake: intake::Intake,
     /// Repos connected to other hosts: their mirrors, imports and reconcilers here.
     pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
@@ -914,6 +922,7 @@ impl Code {
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),
             github_listener: std::sync::OnceLock::new(),
+            intake: intake::Intake::new(config.room.as_ref()),
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
