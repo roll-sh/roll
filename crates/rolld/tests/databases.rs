@@ -370,12 +370,19 @@ async fn is_there_for_admins_alone(tried: &str, open: &str) {
     assert!(offers(open) && !offers(tried), "{}", offered["products"]);
 }
 
+/// Whoever measures how much of a core somebody has, and whoever takes all cores for seconds, take turns. (Beside
+/// `queries_that_work_hold_what_their_database_may_have` bob had 6 to 13 statements a second alone, and 27 to 33 without it: what he
+/// had beside ada said nothing then, and was red now and then.)
+#[cfg(target_os = "linux")]
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The node's cores are shared by owner over both products together: beside one who is busy in both, another's statement in
 /// roll sqlite has half of the only core. (With cores of its own for each product it had a quarter of that, or less. gVisor holds
 /// no process to a core: there this says little.) And small statements are answered in both.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_busy_in_both_products_has_as_much_as_another() {
+    let _turn = TURN.lock().await;
     use std::os::unix::process::CommandExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -518,6 +525,7 @@ async fn a_node_without_them_has_nothing_of_them() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn queries_that_work_hold_what_their_database_may_have() {
+    let _turn = TURN.lock().await;
     let home = tempfile::tempdir().unwrap();
     let rolld = start(home.path()).await;
     let resident = || {
