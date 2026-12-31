@@ -4994,20 +4994,57 @@ impl Apps {
         // Only the service's owner has live state: a request that reached this node as the
         // service moved away mustn't take what the next owner kept (a runtime the nodes share),
         // nor start instances here that nothing will stop (one this node alone runs).
-        if !self.owns(service) {
+        let Some(stay) = self.stay(service) else {
             return Err(Error::Unavailable("the service is moving to another node; try again in a moment".into()));
-        }
+        };
         let live = self.live(service, env);
         // Paused before anything starts: an owner taking over keeps it paused.
         live.set_paused(row.paused);
-        let Some(active) = row.active.clone() else { return Ok(live) };
+        if row.active.is_none() {
+            return Ok(live);
+        }
+        // One load for everyone who comes meanwhile, on a task of its own: whoever leaves doesn't
+        // end it. (They wait right here, so nothing is left behind of one who leaves then.)
+        let one = live.loading.clone().lock_owned().await;
+        if live.template().is_some() {
+            return Ok(live);
+        }
+        let (this, l) = (self.clone(), live.clone());
+        let load = tokio::spawn(async move {
+            let _one = one;
+            this.load_from(&l, stay).await
+        });
+        load.await.map_err(|e| Error::Internal(e.to_string()))??;
+        Ok(live)
+    }
+
+    /// The environment's live deployment into `live`, for the service's `stay` here. A product that
+    /// doesn't answer counts as one that can't be read after `load_within`: what runs is kept with
+    /// the values it has, and nothing starts before they're read ([`live::Unread`]). Its caller
+    /// holds [`EnvLive::loading`], and may have waited for it: nothing from before that counts.
+    async fn load_from(self: &Arc<Self>, live: &Arc<EnvLive>, stay: u64) -> Result<()> {
+        let (service, env) = (live.service.as_str(), live.env.as_str());
+        // (One that left and came back has another live state.)
+        let here = || match self.still_here(service, Some(stay)) {
+            true => Ok(()),
+            false => Err(Error::Unavailable("the service is moving to another node; try again in a moment".into())),
+        };
+        here()?;
+        if live.template().is_some() {
+            return Ok(());
+        }
+        let (sid, e) = (service.to_string(), env.to_string());
+        let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        live.set_paused(row.paused);
+        let Some(active) = row.active.clone() else { return Ok(()) };
         let dep = self.db(move |s| s.deployment(&active)).await?;
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         // No CA kept for it here (a restart, a takeover): its interception CA's key lived only in
         // the node that made it, so the instances this adopts trust one no proxy can serve.
         let unknown_ca = row.egress.closed() && !self.intercept_cas.lock().contains_key(&closed_network_name(&svc.project, env));
-        let mut tpl = self.template_kept(&svc, &row, &dep).await?;
+        let mut tpl = self.template_kept(&svc, &row, &dep, Some(self.cfg.live.load_within)).await?;
+        here()?;
         if let Some(u) = &mut tpl.unread {
             u.once = true;
         }
@@ -5015,8 +5052,8 @@ impl Apps {
         // Only where there is one. (Which keys it has isn't known while they can't be read.)
         let unknown_ca = unknown_ca && (deploy::has_ca(&tpl) || unread.is_some());
         if !live.adopt(Arc::new(tpl)).await {
-            // Another call was first, or a deploy went live meanwhile.
-            return Ok(live);
+            // A deploy went live meanwhile.
+            return Ok(());
         }
         if let Some(u) = &unread {
             let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
@@ -5046,7 +5083,7 @@ impl Apps {
                 }
             });
         }
-        Ok(live)
+        Ok(())
     }
 
     /// [`Self::read_again`] before anything starts: right after roll restarted, a product is
@@ -5107,7 +5144,7 @@ impl Apps {
             live.read_twice();
             return;
         }
-        let Ok(Ok(tpl)) = tokio::time::timeout(within, self.template_kept(&svc, &row, &dep)).await else { return };
+        let Ok(Ok(tpl)) = tokio::time::timeout(within, self.template_kept(&svc, &row, &dep, None)).await else { return };
         let (now, held) = (tpl.unread.clone(), tpl.held);
         if !live.renew(Arc::new(tpl)).await || now.as_ref().is_some_and(|n| n.same(&was)) {
             return;
