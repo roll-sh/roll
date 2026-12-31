@@ -7642,7 +7642,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
             }
         }
     } else {
-        let dead: crate::exec::fasthash::HashSet<Tid> = res.dead.iter().copied().collect();
+        let dead = crate::catalog::btsim::DeadTids::new(&res.dead);
         for bix in &indexes {
             if let Some(bt) = btrees.get_mut(&bix.index.oid) {
                 let s = bt.vacuum_scan(Some(&dead), &removable, next_xid);
@@ -7675,7 +7675,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
             && toast_cleanup != Some(false)
         {
             if !r.dead.is_empty() {
-                let dead = r.dead.iter().copied().collect::<crate::exec::fasthash::HashSet<_>>();
+                let dead = crate::catalog::btsim::DeadTids::new(&r.dead);
                 report.indexes.push(line(t.toast + 1, bt.vacuum_scan(Some(&dead), &removable, next_xid)));
             } else if bt.needs_cleanup() {
                 report.indexes.push(line(t.toast + 1, bt.vacuum_scan(None, &removable, next_xid)));
