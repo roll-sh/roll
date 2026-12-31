@@ -1121,8 +1121,8 @@ struct Fate {
 /// at that moment. (Nobody dies in a planned move, so no lease runs out in one, however slow the machine is.)
 fn followed(dies: bool) -> Vec<Fate> {
     const ALL: usize = 1500;
-    let away = Away(Arc::new(object_store::memory::InMemory::new()));
-    let env = Env { objects: Arc::new(away), handoff: Some(Duration::from_secs(10)), lease: (!dies).then_some(Duration::from_secs(30)), ..Env::memory() };
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let env = Env { objects: Arc::new(Away(storage.clone())), handoff: Some(Duration::from_secs(10)), lease: (!dies).then_some(Duration::from_secs(30)), ..Env::memory() };
     let client = Runtime::new().unwrap();
     let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
     client.block_on(async {
@@ -1195,8 +1195,11 @@ fn followed(dies: bool) -> Vec<Fate> {
         println!("{} confirmed and not taken", kept.len());
         for _ in 0..5 {
             // (One look can miss what moves from one object to another just then.)
-            let (held, _) = in_storage(&*env.objects).await;
+            let (held, _) = in_storage(&*storage).await;
             kept.retain(|i| !held.contains(i));
+            if kept.is_empty() {
+                break;
+            }
         }
         assert_eq!(kept, Vec::<usize>::new(), "confirmed and not stored");
         // What's there now, until nothing comes any more and c has none that isn't acknowledged. (A machine that stands still is
@@ -1223,7 +1226,7 @@ fn followed(dies: bool) -> Vec<Fate> {
         let fates = book.into_inner();
         let lost = those(&fates, |m| m.confirmed && m.acked + m.left == 0);
         if !lost.is_empty() {
-            let (held, objects) = in_storage(&*env.objects).await;
+            let (held, objects) = in_storage(&*storage).await;
             let ready = c.broker.vhost("/").unwrap().queue(&q).unwrap().shared.ready.load(Ordering::SeqCst);
             println!("{} were never seen, {} of them are in the storage ({objects} objects), and {ready} ready on c", lost.len(), lost.iter().filter(|i| held.contains(i)).count());
         }
