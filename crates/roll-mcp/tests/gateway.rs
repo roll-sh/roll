@@ -213,15 +213,15 @@ fn for_mcp(s: apps_control::store::ServiceRow) -> roll_mcp::gateway::stdio::AppS
 fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> Arc<TestApps> {
     let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
     let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
-    let (apps, fake) = apps_node(&dir.join("apps"), db, workspace, cluster);
+    let (apps, fake) = apps_node(&dir.join("apps"), db, workspace, cluster, None);
     Arc::new(TestApps { api: apps_control::api::router(apps.clone()), apps, fake, access })
 }
 
-/// One node's roll apps on the store `db`, with a fake runtime of its own.
-fn apps_node(home: &std::path::Path, db: code_sql::Db, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) -> (Arc<apps_control::Apps>, Arc<apps_control::runtime::fake::Fake>) {
+/// One node's roll apps on the store `db`, with a fake runtime of its own, or on `shared`.
+fn apps_node(home: &std::path::Path, db: code_sql::Db, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>, shared: Option<Arc<apps_control::runtime::fake::Fake>>) -> (Arc<apps_control::Apps>, Arc<apps_control::runtime::fake::Fake>) {
     use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
     let store = apps_control::store::Store::new(db, apps_control::store::Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
-    let fake = apps_control::runtime::fake::Fake::new();
+    let fake = shared.unwrap_or_else(apps_control::runtime::fake::Fake::new);
     let mut cfg = apps_control::AppsConfig::new(home.to_path_buf());
     cfg.allow_private = true;
     let deps = apps_control::Deps { runtime: fake.clone(), builder: fake.clone(), sources: None, secrets: Arc::new(NoSecrets), resources: Arc::new(NoResources), resolver: Arc::new(StaticDns::default()), tls: Arc::new(NoTls), objects: None, cluster, workspace: Some(workspace) };
@@ -240,6 +240,8 @@ struct OwnerNode {
     /// Its internal API, as other nodes and clients reach it.
     internal: Router,
     server: tokio::task::AbortHandle,
+    /// Another process that can own the services, on the same runtime.
+    next: Box<dyn Fn() -> OwnerNode + Send + Sync>,
 }
 
 impl Drop for OwnerNode {
@@ -258,16 +260,15 @@ impl OwnerNode {
     }
 }
 
-/// [`TestApps`] on a node that owns nothing, and the [`OwnerNode`] that owns every service.
-fn apps_on_two_nodes(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> (Arc<TestApps>, OwnerNode) {
-    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
-    let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
-    let members = roll_cluster::MemoryStore::new();
+const FLEET_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+/// A node named `name` that may own services, its files in `dir`.
+fn owner_node(name: &str, dir: std::path::PathBuf, db: code_sql::Db, members: roll_cluster::MemoryStore, workspace: Arc<roll_workspace::Workspace>, shared: Option<Arc<apps_control::runtime::fake::Fake>>) -> OwnerNode {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members.clone())), roll_cluster::ClusterConfig::for_tests("owner", url, SECRET.to_vec())).unwrap();
-    let (apps, fake) = apps_node(&dir.join("owner"), db.clone(), workspace.clone(), cluster.clone());
+    let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members.clone())), roll_cluster::ClusterConfig::for_tests(name, url, FLEET_SECRET.to_vec())).unwrap();
+    let (apps, fake) = apps_node(&dir.join(name), db.clone(), workspace.clone(), cluster.clone(), shared);
     let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
     let api = apps_control::api::router(apps.clone()).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
     let internal = apps_control::public::with_forwarded(api, apps.clone())
@@ -279,12 +280,22 @@ fn apps_on_two_nodes(dir: &std::path::Path, workspace: Arc<roll_workspace::Works
         let _ = axum::serve(listener, serving.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     })
     .abort_handle();
-    let mut cfg = roll_cluster::ClusterConfig::for_tests("gateway", "http://127.0.0.1:1", SECRET.to_vec());
+    let (kept, on) = (fake.clone(), format!("{name}-next"));
+    let next = Box::new(move || owner_node(&on, dir.clone(), db.clone(), members.clone(), workspace.clone(), Some(kept.clone())));
+    OwnerNode { apps, fake, internal, server, next }
+}
+
+/// [`TestApps`] on a node that owns nothing, and the [`OwnerNode`] that owns every service.
+fn apps_on_two_nodes(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> (Arc<TestApps>, OwnerNode) {
+    let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let members = roll_cluster::MemoryStore::new();
+    let owner = owner_node("owner", dir.to_path_buf(), db.clone(), members.clone(), workspace.clone(), None);
+    let mut cfg = roll_cluster::ClusterConfig::for_tests("gateway", "http://127.0.0.1:1", FLEET_SECRET.to_vec());
     cfg.held = true;
     let here = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members)), cfg).unwrap();
-    let (gateway_apps, gateway_fake) = apps_node(&dir.join("apps"), db, workspace, here);
+    let (gateway_apps, gateway_fake) = apps_node(&dir.join("apps"), db, workspace, here, None);
     let test = Arc::new(TestApps { api: apps_control::api::router(gateway_apps.clone()), apps: gateway_apps, fake: gateway_fake, access });
-    (test, OwnerNode { apps, fake, internal, server })
+    (test, owner)
 }
 
 /// Where a daemon's roll apps runs, if it has it.
@@ -2603,6 +2614,43 @@ async fn a_stdio_server_another_node_owns_is_reached_through_the_gateway() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "no mark, no standing on the owner");
     let (_, vars) = owner.apps(Method::GET, &vars_path).await;
     assert!(vars.to_string().contains("TRACKER_TOKEN") && !vars.to_string().contains("STOLEN"), "nothing was written: {vars}");
+}
+
+/// Another process takes a stdio server's service over while its instance runs, as at every
+/// release: the gateway goes on calling it, and nobody has to do anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_server_goes_on_when_another_process_takes_its_service_over() {
+    let d = Daemon::full(true, None, AppsOn::AnotherNode, std::time::Duration::ZERO, Vec::new());
+    let owner = d.owner.as_ref().unwrap();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let server = json!({ "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN" });
+    let (s, up, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server, "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    let made = d.live_in(&service, None).await.expect("deployed on the owner");
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = format!("/v1/mcp/upstreams/{id}/tools/echo/call");
+    let echo = || d.person("usr_ada", Method::POST, &call, Some(json!({ "arguments": { "text": "hello" } })));
+    assert_eq!(echo().await.0, StatusCode::OK);
+    assert!(!owner.fake.instances(&service).is_empty(), "an instance runs");
+
+    let next = (owner.next)();
+    owner.apps.deps.cluster.drain(std::time::Duration::from_secs(30)).await;
+    let began = std::time::Instant::now();
+    while echo().await.0 != StatusCode::OK {
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "{:?}", echo().await);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(next.apps.deps.cluster.owns(&apps_control::lease_key(&service)), "the next process has it");
+    // And it stays so once the new owner has looked after what it took.
+    for _ in 0..100 {
+        let (s, out, _) = echo().await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (_, deps) = next.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
+    assert_eq!(deps.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), [made], "nothing was deployed for it");
 }
 
 /// A stdio server's service changes only through the gateway (docs/mcp.md, "stdio servers"):
