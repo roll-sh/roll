@@ -51670,7 +51670,7 @@ our own generators taught, each in `exec/epq.rs`:
 - **The order counts**, as one run serves all rechecks: a table's own conditions, its joined sub-selects, then the other joins (`in_turn`). A MERGE's own copy of ON is asked as written, beside the source row it had.
 - A joined sub-select's volatile conditions are asked again of the row it had found (`asked_again`); its functions' rows are kept (`partner_stands`); a UNION ALL in it is read again whole.
 - **A WITH that reads the row** has the rows it was last read with. Where a side is read to its end (hashed, sorted, no unique match) that is what ours has (`reads_alike`); where a nested loop stops at a unique match it is the row as it was before the change (`read_for`).
-- New values that can be seen being asked for are computed before the lock (`asked_ahead`).
+- New values are computed before the lock (`dml::check_ahead`, below).
 - **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
 A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
 
@@ -51690,4 +51690,9 @@ ModifyTable without one gives no rows, so its conditions count as asked no times
 - An IN / ANY / ALL sub-select of no row outside that PostgreSQL makes no hash table of (a test other than `=`, or `x = true`, which eval_const_expressions makes `x`) is read a row at a time as far as the test needs (`ExecCtx::rows_in_turn`; not one of equalities that is made a join, which reads it whole), where that shows: the rest is read by a later row, after a wait too. Its
   left side is evaluated for each row anew where it is volatile. A recheck keeps none of its rows, not even for the next one (EvalPlanQualStart asks for no rewind). An IN in the ON of a full join is never made a join, one in an outer join's only where it reads the nullable side alone (`Binder::in_on`). EXPLAIN shows it without `hashed`, and `x` for `true = x`.
 - A recursion that a recheck starts, of a WITH nothing had read before in the statement, gives the rows of its first term alone (`RecursiveNode::first_alone`, `CteState::asked`) where EvalPlanQualBegin had copied the statement's parameters over the recheck's own (`ExecCtx::begun_over`): every recheck of a DELETE without a BEFORE trigger, which begins it twice, and all but the first of any other statement, whose first reads it whole; one begun before goes on, and one read again for another row runs whole.
+- A recursion that a recheck starts, of a WITH nothing had read before in the statement, gives the rows of its first term alone (`RecursiveNode::first_alone`, `CteState::asked`); one begun before goes on, and one read again for another row runs whole.
+
+**What is asked before a row is locked (a373-29).** ExecUpdate computes and checks a row's new version, and knows by the columns that change how strong a lock it needs, before heap_update takes any. Ours locked first and made the lock stronger later: held in the wait for the stronger one, it was a deadlock with
+who changed the row meanwhile (40P01 where 18.6 waits). `dml::check_ahead` does all of it before the lock (not with a BEFORE ROW trigger, which 18.6 locks the row for first), and the result stands if the row is the same after the wait; else the row is checked again and all is computed anew. So do MERGE and a foreign
+key's action, which takes its lock by the columns it sets, or the one for a DELETE where the row leaves its partition.
 OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in.

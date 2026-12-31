@@ -3824,7 +3824,12 @@ fn fk_parent_action(
                 };
                 let mut queue = Vec::new();
                 let (oper, mark) = match ev {
-                    tt::UPDATE => (Xltw::Update, RowMark::NoKeyUpdate),
+                    // (An action sets the columns to other values than they had: how strong a lock it needs is known before it takes any, `check_ahead`.)
+                    tt::UPDATE => {
+                        let set = |i: usize| set_cols.contains(&i) || rules.generated.get(i).and_then(|g| g.as_ref()).is_some_and(|g| g.columns().iter().any(|c| set_cols.contains(c)));
+                        let keys = ctx.with_catalog(|cat| super::scan::any_key_column(&leaf, cat, set));
+                        (Xltw::Update, if keys { RowMark::Update } else { RowMark::NoKeyUpdate })
+                    }
                     _ => (Xltw::Delete, RowMark::Update),
                 };
                 let before = trigger::any(&rules.triggers, true, true, ev, ctx);
@@ -3837,6 +3842,28 @@ fn fk_parent_action(
                 for (dkey, read) in children {
                     if !untouched(&dkey, if ev == tt::UPDATE || before { "updated" } else { "deleted" })? {
                         continue;
+                    }
+                    let mut values: Vec<(usize, Value)> = Vec::new();
+                    for (p, c) in columns.iter().enumerate().filter(|(p, _)| ev == tt::UPDATE && set_pos.contains(p)) {
+                        let v = match (action, new) {
+                            (FkAction::Cascade, Some(_)) => assigned[p].clone(),
+                            (FkAction::SetDefault, _) => match &root_rules.defaults[root_cols[p]] {
+                                Some(e) => eval(e, &[], ctx)?,
+                                None => Value::Null,
+                            },
+                            _ => Value::Null,
+                        };
+                        values.push((*c, v));
+                    }
+                    // (A row that leaves its partition is deleted there, whatever columns are set: that lock from the start, as `check_ahead`
+                    // has it. One that stays is locked by the columns set, as is any with a BEFORE trigger, which 18.6 locks for that first.)
+                    let mut mark = mark;
+                    if routing.is_some() && !before && matches!(mark, RowMark::NoKeyUpdate) {
+                        let mut moved = read.clone();
+                        values.iter().for_each(|(c, v)| moved[*c] = v.clone());
+                        if !partition_ok(&rules, &moved, ctx)? {
+                            mark = RowMark::Update;
+                        }
                     }
                     let still = |row: &Row| has_key(&leaf, columns, &oldvals, &from, row, ctx);
                     let Some(crow) = lock_current(&leaf, &dkey, read, mark, oper, still, ctx)? else { continue };
@@ -3855,18 +3882,8 @@ fn fk_parent_action(
                         continue;
                     }
                     let mut nrow = crow.clone();
-                    for (p, c) in columns.iter().enumerate() {
-                        if !set_pos.contains(&p) {
-                            continue;
-                        }
-                        nrow[*c] = match (action, new) {
-                            (FkAction::Cascade, Some(_)) => assigned[p].clone(),
-                            (FkAction::SetDefault, _) => match &root_rules.defaults[root_cols[p]] {
-                                Some(e) => eval(e, &[], ctx)?,
-                                None => Value::Null,
-                            },
-                            _ => Value::Null,
-                        };
+                    for (c, v) in values {
+                        nrow[c] = v;
                     }
                     if before {
                         match trigger::before_row(
@@ -4344,19 +4361,65 @@ pub fn update_row_rls(
     mut new: Row,
     ctx: &ExecCtx,
 ) -> Result<Row> {
-    let t = &rules.table;
+    check_new_version(rules, rls, old, &mut new, ctx)?;
+    update_checked(rules, dkey, old, new, ctx)
+}
+
+/// A row's new version made whole (its generated columns) and checked, as ExecUpdateAct does before table_tuple_update.
+fn check_new_version(rules: &TableRules, rls: &[crate::sql::plan::RlsCheck], old: &[Value], new: &mut Row, ctx: &ExecCtx) -> Result<()> {
     for (i, g) in rules.generated.iter().enumerate() {
         if let Some(e) = g {
-            new[i] = generated_value(rules, i, e, &new, ctx)?;
+            new[i] = generated_value(rules, i, e, new, ctx)?;
         }
     }
     // (Not a foreign partition's row: the remote server has the say, ExecForeignUpdate.)
-    if t.foreign.is_none() {
-        check_partition(rules, &new, ctx)?;
+    if rules.table.foreign.is_none() {
+        check_partition(rules, new, ctx)?;
     }
     let kept: Vec<usize> = rules.untouched.iter().copied().filter(|&i| same_image(old.get(i), new.get(i))).collect();
-    check_row_except(rules, RowRls::of(rls), &new, &kept, ctx)?;
-    refuse_unbuilt(rules, Some(old), &new, ctx)?;
+    check_row_except(rules, RowRls::of(rls), new, &kept, ctx)?;
+    refuse_unbuilt(rules, Some(old), new, ctx)
+}
+
+/// What ExecUpdate does with the new version of a row before heap_update looks whether the row is taken or changed: whether it was
+/// checked, and how strong a lock the row is taken with. All before any lock: one taken first and made stronger later would be held in the
+/// wait for the stronger one, a deadlock with who changes the row meanwhile. With a BEFORE ROW trigger the row is locked for that first
+/// (ExecUpdateLockMode: by the columns `cols` it sets), and one that leaves its partition is deleted there before anything asks about it.
+pub(super) fn check_ahead(
+    rules: &TableRules,
+    rls: &[crate::sql::plan::RlsCheck],
+    routed: bool,
+    cols: &[usize],
+    old: &[Value],
+    new: &mut Row,
+    ctx: &ExecCtx,
+) -> Result<(bool, RowLockMode)> {
+    let t = &rules.table;
+    let by = |keys: bool| if keys { RowLockMode::Update } else { RowLockMode::NoKeyUpdate };
+    if t.foreign.is_some() {
+        return Ok((false, by(false)));
+    }
+    if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
+        return Ok((false, by(ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| cols.contains(&i))))));
+    }
+    if routed {
+        let mut whole = new.clone();
+        for (i, g) in rules.generated.iter().enumerate() {
+            if let Some(e) = g {
+                whole[i] = eval(e, &whole, ctx)?;
+            }
+        }
+        if !partition_ok(rules, &whole, ctx)? {
+            return Ok((false, by(true)));
+        }
+    }
+    check_new_version(rules, rls, old, new, ctx)?;
+    Ok((true, by(ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| old.get(i) != new.get(i))))))
+}
+
+/// `update_row_rls` of a new version `check_new_version` has passed.
+pub(super) fn update_checked(rules: &TableRules, dkey: &[u8], old: &[Value], new: Row, ctx: &ExecCtx) -> Result<Row> {
+    let t = &rules.table;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
     }
@@ -6509,10 +6572,11 @@ impl InsertNode {
                         .hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
                 }
                 let name = t.name.clone();
-                // ExecUpdateLockMode: FOR UPDATE when the SET names a key column.
+                // ExecUpdateLockMode: FOR UPDATE when the SET names a key column, or one is generated.
                 // (`sets` are the named table's columns.)
                 let keys = crate::exec::scan::key_columns(&self.plan.rules.table, &ctx.catalog());
-                let mode = if sets.iter().any(|(c, _)| keys.contains(c)) {
+                let set = updated_cols(&self.plan.rules, sets);
+                let mode = if set.iter().any(|c| keys.contains(c)) {
                     RowLockMode::Update
                 } else {
                     RowLockMode::NoKeyUpdate
@@ -7007,29 +7071,6 @@ fn member_at<T>(members: &[T], table: impl Fn(&T) -> u32, dkey: &[u8]) -> Option
     members.iter().position(|m| table(m) == oid)
 }
 
-/// An UPDATE's new row with the values asked for before its row, `at` key and named columns, is locked (`epq::asked_ahead`).
-/// (Not in `UpdateNode::next`: few statements have such values. None for a foreign table's row, which `member_row` takes once.)
-#[cold]
-#[inline(never)]
-fn new_values_ahead(
-    t: &Table,
-    map: Option<&[Option<usize>]>,
-    sets: &[(usize, Expr)],
-    src: &[Value],
-    at: (&[u8], usize),
-    ctx: &ExecCtx,
-) -> Result<Option<Row>> {
-    if t.foreign.is_some() {
-        return Ok(None);
-    }
-    let mut new = match map {
-        Some(map) => member_row(t, map, src, at.0, ctx)?,
-        None => src[..at.1].to_vec(),
-    };
-    assign(&mut new, sets, src, ctx)?;
-    Ok(Some(new))
-}
-
 /// An UPDATE's new row for one another session changed: its values come from the plan the row was checked again with.
 #[cold]
 #[inline(never)]
@@ -7076,7 +7117,8 @@ fn member_row(
         }
         return Ok(row);
     }
-    let bytes = ctx.txn.borrow().get_latest(dkey)?.and_then(|(_, b)| b);
+    // (As the statement sees it: it may not be locked yet.)
+    let bytes = ctx.txn.borrow().get(dkey)?;
     match bytes {
         Some(b) => decode_table_row(t, &b),
         None => Err(crate::error::internal("member row not found")),
@@ -7113,10 +7155,6 @@ pub struct UpdateNode {
     set_cols: Vec<usize>,
     /// Each member's columns assigned (as `set_cols`).
     member_cols: Vec<Vec<usize>>,
-    /// The new values are asked for before a row is locked (`epq::asked_ahead`).
-    asked_ahead: bool,
-    /// The row's new values, when they were asked for before it was locked or for one another session changed.
-    given: Option<Row>,
     after: Vec<AfterRow>,
     /// AFTER ROW events of rows moved to other partitions.
     routed_after: Vec<(usize, AfterRow)>,
@@ -7146,8 +7184,6 @@ pub struct UpdateNode {
 struct UpdateShape {
     set_cols: Vec<usize>,
     member_cols: Vec<Vec<usize>>,
-    /// The new values are asked for before a row is locked (`epq::asked_ahead`).
-    asked_ahead: bool,
     /// The source gives each row at most once (`rows_once`).
     once: bool,
     /// An assignment of the table or a member is volatile.
@@ -7159,7 +7195,6 @@ impl UpdateShape {
         UpdateShape {
             set_cols: updated_cols(&plan.rules, &plan.sets),
             member_cols: plan.members.iter().map(|m| updated_cols(&m.rules, &m.sets)).collect(),
-            asked_ahead: plan.sets.iter().chain(plan.members.iter().flat_map(|m| &m.sets)).any(|(_, e)| super::epq::asked_ahead(e)),
             once: rows_once(&plan.source),
             volatile_sets: std::iter::once(&plan.sets)
                 .chain(plan.members.iter().map(|m| &m.sets))
@@ -7213,7 +7248,7 @@ impl UpdateNode {
         }
         let deferred = ctx.defer_after.replace(false);
         let capture = ctx.capture.replace(false);
-        let UpdateShape { set_cols, member_cols, asked_ahead, once, volatile_sets } = shape.unwrap_or_else(|| UpdateShape::of(&plan));
+        let UpdateShape { set_cols, member_cols, once, volatile_sets } = shape.unwrap_or_else(|| UpdateShape::of(&plan));
         trigger::statement(
             &plan.rules.triggers,
             &plan.rules.table,
@@ -7239,8 +7274,6 @@ impl UpdateNode {
             seen,
             set_cols,
             member_cols,
-            asked_ahead,
-            given: None,
             after: Vec::new(),
             routed_after: Vec::new(),
             ordered: Vec::new(),
@@ -7508,7 +7541,6 @@ impl Node for UpdateNode {
         let shape = UpdateShape {
             set_cols: std::mem::take(&mut self.set_cols),
             member_cols: std::mem::take(&mut self.member_cols),
-            asked_ahead: self.asked_ahead,
             once: self.once,
             volatile_sets: self.volatile_sets,
         };
@@ -7633,19 +7665,22 @@ impl Node for UpdateNode {
                 SelfModified::ByThis => continue,
                 SelfModified::ByLater => return Err(triggered_change("updated")),
             }
-            // (PostgreSQL has the new values before it waits.)
-            if self.asked_ahead {
-                self.given = new_values_ahead(&t, map, msets, &src, (&dkey[..], n), ctx)?;
-            }
-            let mode = super::scan::lock_mode(RowMark::NoKeyUpdate);
+            let read: Row = match map {
+                Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
+                None => src[..n].to_vec(),
+            };
+            // (The new version, and whether it was checked: it stands if the row is still the same once it is locked.)
+            let mut new = read.clone();
+            assign(&mut new, msets, &src, ctx)?;
+            let (checked, mode) = check_ahead(rules, &rules.rls_checks, self.plan.route.is_some(), cols, &read, &mut new, ctx)?;
+            let mut ahead = Some((new, checked));
+            // (A later command's write is looked for below, once more after the triggers.)
             let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Update, false, ctx)? {
                 Locked::Gone | Locked::Skipped => continue,
                 Locked::Later => return Err(triggered_change("updated")),
-                Locked::Same => match map {
-                    Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
-                    None => src[..n].to_vec(),
-                },
+                Locked::Same => read,
                 Locked::Newer(bytes) => {
+                    ahead = None;
                     let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
                         if let Some(s) = &mut self.seen {
                             s.remove(&dkey);
@@ -7653,7 +7688,6 @@ impl Node for UpdateNode {
                         continue;
                     };
                     super::sizing::scanned_for_change(t.oid, &dkey, super::scan::stored_tid(&bytes), &ctx.sess.db);
-                    self.given = Some(new_values_again(&fresh, msets, &src, ctx)?);
                     fresh
                 }
             };
@@ -7662,13 +7696,10 @@ impl Node for UpdateNode {
                 Some(map) => crate::sql::plan::row_as_parent(map, r),
                 None => r.clone(),
             };
-            let mut new = match self.given.take() {
-                Some(new) => new,
-                None => {
-                    let mut new = old.clone();
-                    assign(&mut new, msets, &src, ctx)?;
-                    new
-                }
+            let checked = ahead.as_ref().is_some_and(|(_, checked)| *checked);
+            let mut new = match ahead {
+                Some((new, _)) => new,
+                None => new_values_again(&old, msets, &src, ctx)?,
             };
             if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                 match trigger::before_row(
@@ -7694,6 +7725,7 @@ impl Node for UpdateNode {
             // a foreign partition's: the remote server updates it in place, ExecForeignUpdate.)
             if let Some(routing) = &self.plan.route
                 && t.foreign.is_none()
+                && !checked
             {
                 for (i, g) in rules.generated.iter().enumerate() {
                     if let Some(e) = g {
@@ -7785,6 +7817,8 @@ impl Node for UpdateNode {
                 let stored = crate::ext::postgres_fdw::modify::with_set_cols(set_cols, || update_row(rules, &dkey, &old, new, ctx))?;
                 check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 stored
+            } else if checked {
+                update_checked(rules, &dkey, &old, new, ctx)?
             } else {
                 update_row(rules, &dkey, &old, new, ctx)?
             };

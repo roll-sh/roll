@@ -9027,3 +9027,300 @@ s1: COMMIT
 ||||||| parent of d21f710e0b (pg-engine: a row's new version is computed and checked before the row is locked, and it is locked once, as strongly as the change needs)
   ||||||| parent of d21f710e0b (pg-engine <- ERR 42601 syntax error at or near "a"
 F206= t|3|3|30|none ; t|5|5|50|none ; t|103|0|300|NULL
+== before the wait: a CHECK fails before the wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = 99 WHERE id = 1 AND k = 1
+  s2 <- ERR 23514 new row for relation "t" violates check constraint "t_amount_check"
+s1: COMMIT
+  s1 <- ok
+F207= t|1|7|10|was ; t|2|1|20|was
+== before the wait: a NOT NULL fails before the wait, the row deleted
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET k = NULL WHERE id = 1
+  s2 <- ERR 23502 null value in column "k" of relation "t" violates not-null constraint
+s1: COMMIT
+  s1 <- ok
+F208= t|2|1|20|was
+== before the wait: a new value fails before the wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = 1 / (k - 1) WHERE id = 1
+  s2 <- ERR 22012 division by zero
+s1: COMMIT
+  s1 <- ok
+F207
+== before the wait: a CHECK fails for the newest version alone
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = k * 8 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23514 new row for relation "t" violates check constraint "t_amount_check"
+F207
+== before the wait: a trigger has the row locked before the CHECK
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); CREATE FUNCTION tb() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER tb BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION tb()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = 99 WHERE id = 1 AND k = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F207
+== before the wait: a CHECK of MERGE fails before the wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING s2 ON t.id = s2.z AND t.id = 1 WHEN MATCHED AND t.k = 1 THEN UPDATE SET amount = 99
+  s2 <- ERR 23514 new row for relation "t" violates check constraint "t_amount_check"
+s1: COMMIT
+  s1 <- ok
+F207
+== before the wait: a new value of MERGE fails before the wait, the row deleted
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING s2 ON t.id = s2.z AND t.id = 1 WHEN MATCHED AND t.k = 1 THEN UPDATE SET amount = 1 / (t.k - 1)
+  s2 <- ERR 22012 division by zero
+s1: COMMIT
+  s1 <- ok
+F208
+== before the wait: a partition's CHECK fails before the wait
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY LIST (id); CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t DEFAULT; INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); ALTER TABLE t1 ADD CHECK (amount < 50); ALTER TABLE t2 ADD CHECK (amount < 50)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = 99 WHERE id = 1 AND k = 1
+  s2 <- ERR 23514 new row for relation "t1" violates check constraint "t1_amount_check"
+s1: COMMIT
+  s1 <- ok
+F209= t1|1|7|10|was ; t2|2|1|20|was
+== before the wait: a row that moves is deleted before the CHECK
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY LIST (id); CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t DEFAULT; INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); ALTER TABLE t1 ADD CHECK (amount < 50); ALTER TABLE t2 ADD CHECK (amount < 50)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = 99, id = 3 WHERE id = 1 AND k = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F209
+== before the wait: ON CONFLICT locks before the CHECK
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: INSERT INTO t VALUES (1,1,1,'new') ON CONFLICT (id) DO UPDATE SET amount = 99
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23514 new row for relation "t" violates check constraint "t_amount_check"
+F207
+== before the wait: the wait ends with the row as it was: new values made once
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); CREATE SEQUENCE sq
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = nextval('sq') WHERE id = 1 RETURNING *
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 1|1|1|was
+F210= t|1|1|1|was ; t|2|1|20|was
+== before the wait: the wait ends with another version: new values made twice
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); CREATE SEQUENCE sq
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 7 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = nextval('sq') WHERE id = 1 RETURNING *
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|7|2|was
+F211= t|1|7|2|was ; t|2|1|20|was
+== before the wait: a changed key waits holding nothing of the row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO ch VALUES (1, NULL)
+  s1 <- ok
+s2: UPDATE t SET k = 5 WHERE id = 1
+  s2 waits
+s1: UPDATE t SET id = id WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "t" violates foreign key constraint "ch_k_fkey" on table "ch"
+F212= t|1|1|10|20
+== before the wait: MERGE's changed key too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO ch VALUES (1, NULL)
+  s1 <- ok
+s2: MERGE INTO t USING s2 ON t.id = s2.z WHEN MATCHED THEN UPDATE SET k = 5
+  s2 waits
+s1: UPDATE t SET id = id WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "t" violates foreign key constraint "ch_k_fkey" on table "ch"
+F212
+== before the wait: a generated key's too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO ch VALUES (NULL, 20)
+  s1 <- ok
+s2: UPDATE t SET amount = 7 WHERE id = 1
+  s2 waits
+s1: UPDATE t SET k = k WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "t" violates foreign key constraint "ch_g_fkey" on table "ch"
+F212
+== before the wait: ON CONFLICT's generated key too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO ch VALUES (NULL, 20)
+  s1 <- ok
+s2: INSERT INTO t VALUES (1,1,7) ON CONFLICT (id) DO UPDATE SET amount = 7
+  s2 waits
+s1: UPDATE t SET k = k WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "t" violates foreign key constraint "ch_g_fkey" on table "ch"
+F212
+== before the wait: the parent deleted by who holds the child
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO ch VALUES (1, NULL)
+  s1 <- ok
+s2: UPDATE t SET k = 5 WHERE id = 1
+  s2 waits
+s1: DELETE FROM ch
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F213= t|1|5|10|20
+== before the wait: a cascade's changed key waits holding nothing of the row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int PRIMARY KEY, k int UNIQUE REFERENCES t (k) ON UPDATE CASCADE, x int); INSERT INTO mid VALUES (1,1,0); CREATE TABLE leaf(k int REFERENCES mid (k))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO leaf VALUES (1)
+  s1 <- ok
+s2: UPDATE t SET k = 5 WHERE id = 1
+  s2 waits
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "mid" violates foreign key constraint "leaf_k_fkey" on table "leaf"
+F214= t|1|1|10
+== before the wait: a cascade of MERGE too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int PRIMARY KEY, k int UNIQUE REFERENCES t (k) ON UPDATE CASCADE, x int); INSERT INTO mid VALUES (1,1,0); CREATE TABLE leaf(k int REFERENCES mid (k))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO leaf VALUES (1)
+  s1 <- ok
+s2: MERGE INTO t USING s2 ON t.id = s2.z WHEN MATCHED THEN UPDATE SET k = 5
+  s2 waits
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "mid" violates foreign key constraint "leaf_k_fkey" on table "leaf"
+F214
+== before the wait: SET NULL of a key too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int PRIMARY KEY, k int UNIQUE REFERENCES t (k) ON UPDATE SET NULL, x int); INSERT INTO mid VALUES (1,1,0); CREATE TABLE leaf(k int REFERENCES mid (k))
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO leaf VALUES (1)
+  s1 <- ok
+s2: UPDATE t SET k = 5 WHERE id = 1
+  s2 waits
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "mid" violates foreign key constraint "leaf_k_fkey" on table "leaf"
+F214
+== before the wait: a cascade that moves a row to another partition
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int, k int REFERENCES t (k) ON UPDATE CASCADE, x int) PARTITION BY RANGE (k); CREATE TABLE mid1 PARTITION OF mid FOR VALUES FROM (0) TO (10); CREATE TABLE mid2 PARTITION OF mid FOR VALUES FROM (10) TO (99); ALTER TABLE mid1 ADD UNIQUE (id); CREATE TABLE leaf(id int REFERENCES mid1 (id)); INSERT INTO mid VALUES (1,1,0)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO leaf VALUES (1)
+  s1 <- ok
+s2: UPDATE t SET k = 41 WHERE id = 1
+  s2 waits
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "mid1" violates foreign key constraint "leaf_id_fkey" on table "leaf"
+F214
+== a cascade that leaves a row in its partition doesn't wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int, k int REFERENCES t (k) ON UPDATE CASCADE, x int) PARTITION BY RANGE (k); CREATE TABLE mid1 PARTITION OF mid FOR VALUES FROM (0) TO (10); CREATE TABLE mid2 PARTITION OF mid FOR VALUES FROM (10) TO (99); ALTER TABLE mid1 ADD UNIQUE (id); CREATE TABLE leaf(id int REFERENCES mid1 (id)); INSERT INTO mid VALUES (1,1,0)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO leaf VALUES (1)
+  s1 <- ok
+s2: UPDATE t SET k = 5 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F215= t|1|5|10
