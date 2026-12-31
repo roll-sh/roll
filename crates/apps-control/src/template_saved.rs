@@ -441,10 +441,7 @@ impl Apps {
         let hash = crate::public::token_hash(&token);
         let (sid, e, q) = (service.to_string(), env.to_string(), saved.to_string());
         let link = self
-            .db(move |s| {
-                let expires = s.now()? + days * DAY_MS;
-                s.add_query_link(&sid, &e, &q, &hash, expires, max_age, actor.as_deref(), &maker.as_kept())
-            })
+            .db(move |s| s.add_query_link(&sid, &e, &q, &hash, days * DAY_MS, max_age, actor.as_deref(), &maker.as_kept()))
             .await?;
         let mut v = serde_json::to_value(&link).expect("a link serializes");
         v["path"] = json!(format!("/v1/apps/query-links/{service}/{token}"));

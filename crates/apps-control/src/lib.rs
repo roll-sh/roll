@@ -4999,6 +4999,8 @@ impl Apps {
             u.once = true;
         }
         let unread = tpl.unread.clone();
+        // Only where there is one. (Which keys it has isn't known while they can't be read.)
+        let unknown_ca = unknown_ca && (deploy::has_ca(&tpl) || unread.is_some());
         if !live.adopt(Arc::new(tpl)).await {
             // Another call was first, or a deploy went live meanwhile.
             return Ok(live);

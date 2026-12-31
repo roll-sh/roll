@@ -32,6 +32,10 @@ async fn start() -> T {
     T { api, store, http: Client::new(), _dir: dir }
 }
 
+/// Passwords are checked a few at a time in the whole process, so the tests that sign in take turns: beside a crowd, one may be told
+/// that it's busy.
+static SIGNS_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl T {
     async fn call(&self, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
         let mut req = self.http.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}{path}", self.api));
@@ -105,6 +109,7 @@ async fn iam_errors_and_documents() {
 
 #[tokio::test]
 async fn signed_in_users_act_as_themselves() {
+    let _turn = SIGNS_IN.lock().await;
     let t = start().await;
     let acct = t.store.default_account_id();
     t.call("POST", "/v1/storage/buckets", None, Some(json!({"name": "dash"}))).await;
@@ -195,6 +200,7 @@ async fn signed_in_users_act_as_themselves() {
 /// and one who isn't.
 #[tokio::test(flavor = "multi_thread")]
 async fn sign_ins_are_checked_a_few_at_a_time() {
+    let _turn = SIGNS_IN.lock().await;
     let t = start().await;
     t.iam_ok(None, json!({"Action": "CreateUser", "UserName": "alice"})).await;
     t.iam_ok(None, json!({"Action": "CreateLoginProfile", "UserName": "alice", "Password": "Correct-Horse-9"})).await;
@@ -233,6 +239,7 @@ async fn sign_ins_are_checked_a_few_at_a_time() {
 /// same, as often as it's tried.
 #[tokio::test]
 async fn a_sign_in_doesnt_say_who_is_there() {
+    let _turn = SIGNS_IN.lock().await;
     let t = start().await;
     t.iam_ok(None, json!({"Action": "CreateUser", "UserName": "bob"})).await;
     t.iam_ok(None, json!({"Action": "CreateLoginProfile", "UserName": "bob", "Password": "Correct-Horse-9"})).await;

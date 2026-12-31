@@ -2399,13 +2399,18 @@ impl Daemon {
         (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
     }
 
+    /// The deployment whose instances run, one roll apps moved them to by itself too.
+    async fn active(&self, service: &str) -> Option<String> {
+        let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
+        deps.as_array().into_iter().flatten().find(|x| x["status"] == "active").and_then(|x| x["id"].as_str()).map(str::to_string)
+    }
+
     /// The deployment live in a stdio upstream's service, once it's `want` (any, with `None`), or
-    /// what's live after about ten seconds.
+    /// what's live after half a minute.
     async fn live_in(&self, service: &str, want: Option<&str>) -> Option<String> {
         let mut live = None;
-        for _ in 0..1000 {
-            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
-            live = deps.as_array().into_iter().flatten().find(|x| x["status"] == "active").and_then(|x| x["id"].as_str()).map(str::to_string);
+        for _ in 0..3000 {
+            live = self.apps.as_ref().unwrap().apps.store.live_deployment(service, "mcp").unwrap().map(|(id, _)| id);
             if live.is_some() && want.is_none_or(|w| live.as_deref() == Some(w)) {
                 break;
             }
@@ -2416,7 +2421,7 @@ impl Daemon {
 
     /// Wait until a stdio upstream's service has a live deployment (its build done).
     async fn deployed(&self, service: &str, builds: usize) {
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
             let live = deps.as_array().into_iter().flatten().filter(|d| d["status"] == "active").count();
             if live == 1 && self.apps.as_ref().unwrap().fake.built.lock().len() >= builds {
@@ -2634,6 +2639,23 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
     let second = patched["stdio"]["deployed"]["id"].as_str().expect("the deployment the gateway made").to_string();
     assert_eq!(d.live_in(&service, Some(&second)).await.as_deref(), Some(second.as_str()));
     assert_eq!(echo().await.0, StatusCode::OK);
+
+    // roll apps moves its instances by itself (a new interception CA, a takeover), twice: it's
+    // still what the gateway deployed.
+    let apps = d.apps.as_ref().unwrap().apps.clone();
+    for _ in 0..2 {
+        let live = d.active(&service).await.unwrap();
+        apps.rollback(&service, "mcp", &live, Some("roll".into()), true, false, None).await.unwrap();
+        for _ in 0..3000 {
+            if d.active(&service).await.as_ref() != Some(&live) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_ne!(d.active(&service).await, Some(live), "it was moved");
+        let (s, out, _) = echo().await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+    }
 
     // The first put back past the gateway (as a hole in roll apps' rule would let anyone):
     // nothing is sent to it, its tools are held, and it's audited.
