@@ -9,7 +9,7 @@ use crate::{Error, Isolation, PgOptions, Result, ValueRef, translate};
 use bytes::{BufMut, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -218,6 +218,23 @@ struct PoolInner {
     /// Every session is `default_transaction_read_only` (a read region's replica: lib.rs,
     /// [`crate::Db::connect_read_only`]).
     read_only: bool,
+}
+
+/// The connections a pool has opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Opened {
+    pub connections: u64,
+    /// So many of them once an idle one had been closed for it, as the process had all it may have ([`limit_connections`]).
+    pub in_place: u64,
+    /// How long they took to log in, all together. (Not the wait for a place.)
+    pub took: Duration,
+}
+
+static OPENED: Mutex<BTreeMap<Arc<str>, Opened>> = Mutex::new(BTreeMap::new());
+
+/// Since this process began, by the pools' schemas. (Without the connections that LISTEN and those that ask whether a server is there.)
+pub fn opened_so_far() -> BTreeMap<Arc<str>, Opened> {
+    OPENED.lock().clone()
 }
 
 struct PoolState {
@@ -814,7 +831,7 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
             })
             .await
             {
-                Ok(Ok(slot)) => Some(slot),
+                Ok(Ok((slot, _))) => Some(slot),
                 Ok(Err(e)) => {
                     tracing::warn!(db = %url, error = %e, "no connection free to LISTEN on; retrying");
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -954,13 +971,14 @@ impl PoolInner {
     }
 
     fn open_conn(&self, pooled: bool, generation: u64) -> Result<PgConn> {
-        let slot = match &self.cap {
-            Some(cap) => Some(cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
+        let (slot, in_place) = match &self.cap {
+            Some(cap) => cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
                 Error::PoolTimeout(waited) => waited_out(&self.schema, waited),
                 e => e,
-            })?),
-            None => None,
+            }).map(|(slot, in_place)| (Some(slot), in_place))?,
+            None => (None, false),
         };
+        let began = Instant::now();
         let (config, tls) = (self.config.clone(), self.tls.clone());
         let timeout = self.opts.statement_timeout.as_millis();
         let setup = format!(
@@ -999,6 +1017,11 @@ impl PoolInner {
             Ok::<_, tokio_postgres::Error>(client)
         }));
         let client = self.server.wait(Some(OPENING), async { (&mut opening.0).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())) })?;
+        {
+            let mut all = OPENED.lock();
+            let o = all.entry(self.schema.clone()).or_default();
+            *o = Opened { connections: o.connections + 1, in_place: o.in_place + u64::from(in_place), took: o.took + began.elapsed() };
+        }
         Ok(PgConn::new(client, generation, &self.schema, self.server.clone(), self.opts.statement_timeout + self.opts.patience.beyond, was_cut))
     }
 
@@ -1170,8 +1193,8 @@ impl Cap {
         oldest.is_some_and(|(_, p)| p.close_idle())
     }
 
-    /// `server`: it isn't waited for while that is away.
-    fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>) -> Result<Slot> {
+    /// A place, and whether an idle connection was closed for it. `server`: it isn't waited for while that is away.
+    fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>) -> Result<(Slot, bool)> {
         let deadline = Instant::now() + timeout;
         let mut wonders: Option<Wonders> = server.map(|s| s.wonders());
         let mut closed: Option<Instant> = None;
@@ -1184,7 +1207,7 @@ impl Cap {
                 let mut state = self.state.lock();
                 if state.open < state.limit {
                     state.open += 1;
-                    return Ok(Slot(self.clone()));
+                    return Ok((Slot(self.clone()), closed.is_some()));
                 }
             }
             // Full: close another pool's idle connection. No lock held: closing one gives its
