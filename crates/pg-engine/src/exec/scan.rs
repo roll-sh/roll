@@ -3472,6 +3472,8 @@ enum Probe {
 enum StoreIter {
     Fwd(Box<TxnScan>),
     Rev(Box<crate::txn::TxnRevScan>),
+    /// A range's rows, read, in heap order (`ScanNode::place_rows`).
+    Placed(super::placed::PlacedFill),
 }
 
 impl Iterator for StoreIter {
@@ -3481,9 +3483,21 @@ impl Iterator for StoreIter {
         match self {
             StoreIter::Fwd(i) => i.next(),
             StoreIter::Rev(i) => i.next(),
+            StoreIter::Placed(i) => i.next().map(Ok),
         }
     }
 }
+
+/// Rows out of heap order a page, on average, that a parallel scan's chunks read by key at most
+/// (`parscan::DisplacedFill`): one costs about as much as thirty rows put in order (`placed`).
+const DISPLACED_A_PAGE: usize = 2;
+
+/// The pages of a table `ScanNode::place_rows` holds the rows of, at most (16 MB): of a bigger
+/// one only the rows out of place are held.
+const PLACED_PAGES: u32 = 2048;
+
+/// Scans whose rows `ScanNode::place_rows` put in heap order (tests).
+pub static HEAP_ORDER_PLACED: crate::counter::Counter = crate::counter::Counter::new();
 
 /// What a scan's rows count in the cumulative statistics (`pgstat`).
 enum StatTarget {
@@ -5957,6 +5971,13 @@ impl ScanNode {
                     }
                     self.rb_max = (self.rb_max * 2).min(RB_MAX as u32);
                 }
+                Some(StoreIter::Placed(p)) => {
+                    crate::storage::batch::FillRows::fill(p, &mut self.rb, RB_MAX)?;
+                    if self.rb.is_empty() {
+                        self.iter = None;
+                        continue;
+                    }
+                }
                 _ => {
                     if let Some(r) = self.iter_next(ctx) {
                         let (k, v) = r?;
@@ -6098,6 +6119,32 @@ impl ScanNode {
         self.rb_max = RB_MIN as u32;
     }
 
+    /// The scan's rows read from its start, then to come in heap order from where they were
+    /// read (`placed`), as those of a table stored in it do. False: one has no TID.
+    fn place_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        // (Its ranges as stored, one after another.)
+        let rows = super::placed::Rows::read(|b, max| {
+            ctx.check()?;
+            let had = b.len();
+            while b.len() == had && (self.iter.is_some() || self.open_range(ctx)?) {
+                if let Some(StoreIter::Fwd(it)) = &mut self.iter {
+                    it.fill_batch(b, max)?;
+                }
+                if b.len() == had {
+                    self.spare = self.iter.take();
+                }
+            }
+            Ok(())
+        })?;
+        let tids: Vec<_> = rows.iter().map(|(_, v)| stored_tid(v)).collect();
+        if tids.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+        HEAP_ORDER_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.iter = super::placed::PlacedFill::split(rows, super::placed::by_tid(&tids), 1).pop().map(StoreIter::Placed);
+        Ok(true)
+    }
+
     /// `next_raw_ref` for a sequential scan of a modelled heap whose rows aren't stored in
     /// heap order: rows streamed in heap order (`heaporder`), none of them held but the
     /// displaced ones. None when the scan can't (no statement snapshot to read the range
@@ -6192,6 +6239,17 @@ impl ScanNode {
                                     self.spare = None;
                                     self.hstream = Some(Box::new(Stream::Tids(Vec::new())));
                                     continue 'stream;
+                                } else if est.is_none() && self.nblocks.is_some_and(|n| n <= PLACED_PAGES) {
+                                    // (More rows than are held so, of a table not big: all of
+                                    // them held as the store gave them.)
+                                    self.hstream = None;
+                                    self.restart();
+                                    if !self.place_rows(ctx)? {
+                                        self.restart();
+                                        return Ok(None);
+                                    }
+                                    self.in_order = Some(true);
+                                    return self.next_raw_inner(ctx).map(Some);
                                 } else {
                                     hold = false;
                                     held = Vec::new();
@@ -7707,8 +7765,8 @@ impl ScanNode {
         // A modelled heap stored in heap order under 8 MB of pages (min_parallel_table_
         // scan_size's default, as for PostgreSQL's parallel scans) runs the workers' way of
         // reading rows on this thread (`ParScan::start_inline`): cheaper per row than the
-        // serial path's, and threads wouldn't pay; a reordered one too when its displaced rows
-        // are known (else it stays serial). So does any aggregating scan with workers off
+        // serial path's, and threads wouldn't pay; a reordered one too. So does any aggregating
+        // scan with workers off
         // (`serial`), modelled or not.
         // (A sparse bitmap's few rows by key: threads wouldn't pay.)
         let picked = if computed.any_order { self.sparse_keys(ctx) } else { None };
@@ -7725,8 +7783,8 @@ impl ScanNode {
         // (A heap whose rows only inserts put out of key order, as a COPY puts some in an
         // earlier page's free space: the model names them, and the chunks read keys with those
         // rows moved to their places in heap order (`DisplacedFill`). Else the rows are read
-        // here and sorted by TID: only for the work above it (joins' probes and lookups,
-        // aggregation), and not inline.)
+        // here and put in order by TID (`placed`): so too where the rows out of place are many,
+        // each being read by its key. Not under a bitmap's keys.)
         // With only a filter above, the chunks cost less than the serial path, which reads the
         // rows twice (their TIDs, then in heap order) and makes each the filter can't decide
         // over its stored values: not where it decides every row so (`StoredCmps`), its
@@ -7738,7 +7796,8 @@ impl ScanNode {
             return Ok(None);
         }
         let displaced = if reordered {
-            super::sizing::displaced_inserts(&p.table, ctx)
+            let many = self.nblocks.map_or(0, |n| n as usize * DISPLACED_A_PAGE);
+            super::sizing::displaced_inserts(&p.table, if self.keyset.is_some() { usize::MAX } else { many }, ctx)
         } else if est_ordered {
             // (The estimate's places: the rows outside their longest rising run listed as a
             // modelled heap's displaced inserts are, the chunks below reading the rest as
@@ -7766,7 +7825,7 @@ impl ScanNode {
             None
         };
         let listed = reordered && displaced.is_none();
-        if listed && (inline || filtering || self.keyset.is_some()) {
+        if listed && self.keyset.is_some() {
             return Ok(None);
         }
         let txn = ctx.txn.borrow();
@@ -7785,23 +7844,21 @@ impl ScanNode {
                 .map(|i| super::parscan::fill_source(super::parscan::IndexChunk::keyed(keys.clone(), i..(i + per).min(keys.len()), fetch.clone()), false))
                 .collect()
         } else if listed {
-            let mut rows = Vec::new();
-            for r in txn.scan_snap(&start, &end, &snap) {
-                rows.push(r?);
-            }
+            let mut scan = txn.scan_snap(&start, &end, &snap);
             drop(txn);
-            heap_order(&p.table, &mut rows, false, ctx);
-            let per = rows.len().div_ceil(ParScan::chunks(workers)).max(1);
-            let mut it = rows.into_iter();
-            let mut out = Vec::new();
-            loop {
-                let c: Vec<_> = it.by_ref().take(per).collect();
-                if c.is_empty() {
-                    break;
-                }
-                out.push(super::parscan::Source::Fill(Box::new(super::parscan::ListFill(c.into_iter()))));
-            }
-            out
+            let rows = super::placed::Rows::read(|b, max| {
+                ctx.check()?;
+                scan.fill_batch(b, max)
+            })?;
+            // (The heap's model gone meanwhile: as stored, as `heap_order` leaves them.)
+            let order = match super::sizing::row_tids_of(&p.table, rows.iter(), ctx) {
+                Some(tids) => super::placed::by_tid(&tids),
+                None => (0..rows.len() as u32).collect(),
+            };
+            super::placed::PlacedFill::split(rows, order, if inline { INLINE_CHUNKS } else { ParScan::chunks(workers) })
+                .into_iter()
+                .map(|f| super::parscan::Source::Fill(Box::new(f)))
+                .collect()
         } else {
             let lo = txn.scan_snap(&start, &end, &snap).raw().next().transpose()?.map(|(k, _)| k);
             let hi = txn.scan_rev(&start, &end, Some(&*snap)).next().transpose()?.map(|(k, _)| k);
@@ -7853,9 +7910,7 @@ impl ScanNode {
                         })
                         .collect();
                     let (lo, hi) = (bounds[0].clone(), bounds[bounds.len() - 1].clone());
-                    // (A row the snapshot doesn't see isn't listed at all: the source doesn't
-                    // read it either, so every key passed over is a row the chunk's source
-                    // counts, `DisplacedFill::fill_count`.)
+                    // (A row the snapshot doesn't see isn't listed at all: the source doesn't read it either.)
                     for (key, at, anchor) in d.iter().filter(|(k, ..)| *k >= lo && *k < hi).cloned() {
                         let s = txn.scan_snap(&key, &prefix_end(&key), &snap);
                         let row = if toast.is_some() { s.raw() } else { s }.next().transpose()?;

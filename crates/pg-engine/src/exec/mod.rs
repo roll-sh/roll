@@ -21,6 +21,7 @@ mod heaporder;
 mod kept;
 pub mod parscan;
 pub mod partial;
+mod placed;
 pub mod planref;
 pub(crate) mod others;
 pub mod nodes;

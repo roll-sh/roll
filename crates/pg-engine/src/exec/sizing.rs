@@ -8012,9 +8012,14 @@ pub fn end_probe(t: &Table, index: u32, lo: Option<&[u8]>, hi: Option<&[u8]>, re
 /// version was written at (what its ctid shows), else (a row stored before its heap was
 /// laid out afresh) where the model has it. None when the table's heap isn't modelled.
 pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> Option<Vec<Option<Tid>>> {
+    row_tids_of(t, rows.iter().map(|(k, b)| (&k[..], &b[..])), ctx)
+}
+
+/// `row_tids` of rows held otherwise.
+pub(super) fn row_tids_of<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, ctx: &ExecCtx) -> Option<Vec<Option<Tid>>> {
     heap_blocks(t, ctx).ok().flatten()?;
     let mut out: Vec<Option<Tid>> = rows
-        .iter()
+        .clone()
         .map(|(_, b)| super::scan::stored_tid(b))
         .collect();
     let rf = ctx.sess.db.relfiles.of(t.oid).read();
@@ -8035,18 +8040,18 @@ pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> O
 /// rows in an earlier page's free space; `Heap::inserted_in_heap_order`): those outside the
 /// longest run whose keys rise in heap order, each with its place in heap order and the key
 /// of the run row after it there (None: after them all). None: the model can't name them
-/// (rows updated or deleted, or not modelled).
-pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displaced>> {
-    use super::heaporder::{displaced, is_set};
+/// (rows updated or deleted, or not modelled), or they are more than `most`.
+pub fn displaced_inserts(t: &Table, most: usize, ctx: &ExecCtx) -> Option<Arc<heapsim::Displaced>> {
+    use super::heaporder::{displaced_within, is_set};
     heap_blocks(t, ctx).ok().flatten()?;
     let rf = ctx.sess.db.relfiles.of(t.oid).read();
     let h = rf.heaps.get(&t.oid)?;
     // (The answer for the heap as it is, from the scan before: `Heap::displaced_kept`.)
-    if let Some(kept) = h.displaced_kept() {
+    if let Some(kept) = h.displaced_kept(most) {
         return kept;
     }
-    fn collect<K: Ord + Copy>(keys: &[K], key: impl Fn(K) -> Vec<u8>) -> Arc<heapsim::Displaced> {
-        let (bits, _) = displaced(keys);
+    fn collect<K: Ord + Copy>(keys: &[K], most: usize, key: impl Fn(K) -> Vec<u8>) -> Option<Arc<heapsim::Displaced>> {
+        let (bits, _) = displaced_within(keys, most)?;
         let mut out = Vec::new();
         // (Walked backward: the run row after each.)
         let mut next = None;
@@ -8058,14 +8063,23 @@ pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displa
             }
         }
         out.reverse();
-        Arc::new(out)
+        Some(Arc::new(out))
     }
     let out = h.inserted_for_scan().map(|keys| match keys {
-        heapsim::Inserted::Ascending(rows, map) => collect(&rows, |r| map.copy_key(r).expect("checked row")),
-        heapsim::Inserted::Other(keys) => collect(&keys, <[u8]>::to_vec),
+        heapsim::Inserted::Ascending(rows, map) => collect(&rows, most, |r| map.copy_key(r).expect("checked row")),
+        heapsim::Inserted::Other(keys) => collect(&keys, most, <[u8]>::to_vec),
     });
-    h.keep_displaced(out.clone());
-    out
+    match out {
+        Some(None) => {
+            h.keep_displaced_over(most);
+            None
+        }
+        out => {
+            let out = out.flatten();
+            h.keep_displaced(out.clone());
+            out
+        }
+    }
 }
 
 /// The rows' locations as a bitmap heap scan reads them: their HOT chains' roots (what
