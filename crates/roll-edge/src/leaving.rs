@@ -27,6 +27,7 @@
 //! connection that ends.
 
 use crate::drain::{Client, Drain};
+use roll_sign_in::Place;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -83,6 +84,8 @@ pub struct Leaving<S> {
     io: S,
     /// `None`: [`Ends::Served`].
     turn: Option<Box<Turn>>,
+    /// Its place among those that haven't signed in ([`crate::listener`]).
+    place: Option<Place>,
 }
 
 struct Turn {
@@ -144,7 +147,17 @@ impl<S> Leaving<S> {
                 stage: Stage::Open,
             })
         });
-        Self { io, turn }
+        Self { io, turn, place: None }
+    }
+
+    pub(crate) fn with_place(self, place: Place) -> Self {
+        Self { place: Some(place), ..self }
+    }
+
+    /// Whoever signs the client in says so here ([`Place::signed_in`]); before that its connection ends when its time is over, or when
+    /// another needs the place more.
+    pub fn place(&self) -> Option<Place> {
+        self.place.clone()
     }
 
     pub fn get_ref(&self) -> &S {
@@ -268,7 +281,7 @@ fn over() -> io::Error {
 
 impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let Self { io, turn } = &mut *self;
+        let Self { io, turn, .. } = &mut *self;
         let Some(turn) = turn else { return Pin::new(io).poll_read(cx, out) };
         loop {
             match turn.stage {

@@ -26,8 +26,9 @@ use futures::future::BoxFuture;
 use nosql_server::conn::{Accepted, Io};
 use nosql_server::{Located, Node, Residence};
 use roll_cluster::{Attached, Cluster, Guard, Ownership, Route, while_client_is_there};
+use roll_sign_in::{Place, SignIns};
 use std::net::SocketAddr;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -150,10 +151,16 @@ async fn reach_owner(cluster: &Cluster, connect: &Connector, mut to: HopTo) -> O
     }
 }
 
+/// So long a client has to sign in, loading its database included.
+pub const SIGNS_IN: Duration = Duration::from_secs(60);
+/// The clients of connections that other nodes passed on, until they have signed in.
+static PASSED_ON: LazyLock<Arc<SignIns>> = LazyLock::new(|| SignIns::new("nosql, passed on", roll_sign_in::PLACES));
+
 /// The owner's side of a spliced CQL connection: served as if the client had connected here.
 pub fn serve_spliced(node: Arc<Node>, io: Box<dyn Io>, client: SocketAddr, sni: Option<String>) -> BoxFuture<'static, ()> {
     let accepted = Accepted { peer: client, sni, shard_aware: false, tls: None, certificate: None };
-    Box::pin(nosql_server::conn::serve(io, accepted, node))
+    let place = Place::from(PASSED_ON.enter(client.ip(), SIGNS_IN));
+    Box::pin(nosql_server::conn::serve_placed(io, accepted, node, place))
 }
 
 impl Control {
