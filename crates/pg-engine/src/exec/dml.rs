@@ -5305,6 +5305,11 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
     // Even some built-ins invoke user code (pg_input_is_valid runs
     // domain checks). Admit only operations that cannot call back.
     fn expression(e: &Expr) -> bool {
+        with_values(e, &[])
+    }
+
+    // `calls`: they have their values before the first row goes in.
+    fn with_values(e: &Expr, calls: &[crate::sql::plan::LeftCall]) -> bool {
         use DataType::*;
         let scalar = |t: &DataType| matches!(t,
             Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Text | Bpchar(_) | Varchar(_) | Unknown
@@ -5321,6 +5326,7 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
                 | Expr::MinMax(_, _, _, f) | Expr::ArrayOp { op: f, .. } => safe_call(f),
                 Expr::InList(_, list, _) => list.iter().all(|(_, f)| safe_call(f)),
                 Expr::Array(..) | Expr::Collate(..) | Expr::SqlSyntax(_) => true,
+                Expr::Subquery(s) => calls.iter().any(|c| c.id() == Some(s.id)),
                 _ => false,
             };
         });
@@ -5353,7 +5359,8 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         && !rules.table.columns.iter().any(|c| c.virtual_gen)
         && rules.domain_checks.iter().all(Option::is_none)
         && rules.defaults.iter().flatten().all(expression)
-        && !rules.asks_anew() && rules.checks.iter().all(|(_, e)| expression(e))
+        && (!rules.asks_anew() || plan.copy.is_none() && !rules.checks_anew.contains(&crate::sql::plan::Anew::Bind))
+        && rules.checks.iter().all(|(_, e)| with_values(e, &rules.left_calls))
         && rules.indexes.iter().all(|b| {
             b.index.method == "btree" && !index_has_exprs(b)
                 && b.index.columns.iter().all(|c| c.opclass < FIRST_USER_OID)
@@ -5473,13 +5480,17 @@ pub fn stored_copy_rows() -> u64 {
 /// given in order, in a transaction not tracked for serializability, no change stream
 /// logging its inserts. (`session::copy` asks it before a COPY's lines are read.)
 pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx: &ExecCtx) -> bool {
+    rules.checks.is_empty() && takes_stored(t, rules, target, ctx)
+}
+
+/// `copies_stored`, whatever the table's CHECKs.
+fn takes_stored(t: &Table, rules: &TableRules, target: &[usize], ctx: &ExecCtx) -> bool {
     let n = t.columns.len();
     t.has_rowid()
         && !t.temporary
         && rules.indexes.is_empty()
         && rules.unbuilt.is_empty()
         && rules.triggers.is_empty()
-        && rules.checks.is_empty()
         && rules.domain_checks.iter().all(Option::is_none)
         && t.columns.iter().all(|c| !c.dropped && !c.virtual_gen && c.generated.is_none())
         && target.len() == n
@@ -5490,8 +5501,8 @@ pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx
 
 /// A plain INSERT … SELECT whose source hands out a table's rows as stored
 /// (`Node::each_stored`: its columns as they are, which are the target's, of the same types)
-/// into a table keyed by row ids without indexes, CHECK constraints, domains, RLS or a
-/// change stream: each row's stored values go in as they are under a new header (with the
+/// into a table keyed by row ids without indexes, domains, RLS or a change stream, whose CHECK
+/// constraints are `pure` (`RowTest`): each row's stored values go in as they are under a new header (with the
 /// TID the target's model gives it, while modelled), without being decoded and encoded again
 /// (`insert`).
 struct StoredInsert {
@@ -5507,7 +5518,12 @@ struct StoredInsert {
 
 impl StoredInsert {
     fn of(plan: &InsertPlan, ctx: &ExecCtx) -> Option<StoredInsert> {
-        (plan.copy.is_none() && copies_stored(&plan.rules.table, &plan.rules, &plan.target, ctx)).then(|| Self::new(&plan.rules.table))
+        let rules = &plan.rules;
+        let checks = rules.checks.is_empty()
+            || !rules.checks_anew.contains(&crate::sql::plan::Anew::Bind)
+                && (!rules.asks_anew() || ctx.checks_planned.borrow().contains(&rules.table.oid))
+                && rules.checks.iter().all(|(_, e)| pure(e, &rules.left_calls));
+        (plan.copy.is_none() && checks && takes_stored(&rules.table, rules, &plan.target, ctx)).then(|| Self::new(&rules.table))
     }
 
     /// A plain multi-insert COPY's (`CopyRow::Stored`): its rows go in as INSERT … SELECT's
@@ -5886,35 +5902,117 @@ struct Staged {
 /// the previous row. Leave sequence operations and such reads in order.
 fn can_stage_generated(mut source: &crate::sql::plan::Plan) -> bool {
     use crate::sql::plan::Plan;
-    fn pure(e: &Expr) -> bool {
-        use DataType::*;
-        let scalar = |t: &DataType| matches!(t,
-            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Date | Text | Bpchar(_) | Varchar(_) | Unknown);
-        let mut safe = true;
-        e.walk(&mut |x| {
-            safe &= match x {
-                Expr::Const(..) | Expr::Col(..) | Expr::Param(..) | Expr::Relabel(..)
-                | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
-                | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
-                Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
-                // Even an immutable built-in can execute user SQL through
-                // a support function. Stick to pure operators and strings.
-                Expr::Call(f, ..) => f.volatility == 'i'
-                    && f.coll.as_deref().is_none_or(|c| crate::catalog::partition::comparator_fn(c).is_none())
-                    && (crate::sql::func::ops::pure(f.imp).is_some() || matches!(f.name, "md5" | "repeat")),
-                _ => false,
-            };
-        });
-        safe
-    }
+    // (The time a transaction or a statement began is the same for every row.)
+    let given = |e: &Expr| pure(e, &[])
+        || matches!(e, Expr::Call(f, args, _) if args.is_empty()
+            && matches!(f.name, "now" | "transaction_timestamp" | "statement_timestamp"));
     while let Plan::Project { input, exprs } = source {
-        if !exprs.iter().all(pure) {
+        if !exprs.iter().all(given) {
             return false;
         }
         source = input;
     }
     matches!(source, Plan::FunctionScan { calls, .. } if calls.iter().all(|c|
-        c.func.volatility == 'i' && c.args.iter().all(pure)))
+        c.func.volatility == 'i' && c.args.iter().all(|e| pure(e, &[]))))
+}
+
+/// Whether nothing but the row decides `e`, the values of `calls` given (an execution has them
+/// before its first row, `TableRules::left_calls`): it can be computed ahead of the rows before it.
+fn pure(e: &Expr, calls: &[crate::sql::plan::LeftCall]) -> bool {
+    use DataType::*;
+    let scalar = |t: &DataType| matches!(t,
+        Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Date | Text | Bpchar(_) | Varchar(_) | Unknown);
+    let mut safe = true;
+    e.walk(&mut |x| {
+        safe &= match x {
+            Expr::Const(..) | Expr::Col(..) | Expr::Param(..) | Expr::Relabel(..)
+            | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
+            | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
+            Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
+            // Even an immutable built-in can execute user SQL through
+            // a support function. Stick to pure operators and strings.
+            Expr::Call(f, ..) => pure_call(f) || matches!(f.name, "md5" | "repeat") && f.volatility == 'i',
+            Expr::InList(_, list, _) => list.iter().all(|(_, f)| pure_call(f)),
+            Expr::Subquery(s) => calls.iter().any(|c| c.id() == Some(s.id)),
+            _ => false,
+        };
+    });
+    safe
+}
+
+fn pure_call(f: &crate::sql::func::FuncDef) -> bool {
+    f.volatility == 'i'
+        && f.coll.as_deref().is_none_or(|c| crate::catalog::partition::comparator_fn(c).is_none())
+        && crate::sql::func::ops::pure(f.imp).is_some()
+}
+
+/// The CHECKs of the table of a `StoredInsert`, asked of each row before it is staged. A row that
+/// doesn't pass, for whatever reason, isn't staged: `plain_row` says what is wrong with it.
+#[derive(Default)]
+struct RowTest {
+    /// The columns the CHECKs read.
+    need: Vec<bool>,
+    /// They are prepared: with the first row that has no NULL in a NOT NULL column.
+    now: Option<Option<std::rc::Rc<crate::sql::binder::ChecksNow>>>,
+    /// Each as a kernel, if it is one; and all as comparisons of a stored row's values.
+    kernels: Vec<Option<super::kernel::K>>,
+    stored: Option<Vec<super::kernel::StoredCmps>>,
+}
+
+impl RowTest {
+    #[inline]
+    fn passes(&mut self, rules: &TableRules, row: &[Value], si: &StoredInsert, ctx: &ExecCtx) -> Result<bool> {
+        if rules.checks.is_empty() {
+            return Ok(true);
+        }
+        if self.now.is_none() {
+            if row.iter().zip(&si.not_null).any(|(v, n)| *n && v.is_null()) {
+                return Ok(false);
+            }
+            self.need = vec![false; rules.table.columns.len()];
+            for i in rules.checks.iter().flat_map(|(_, e)| e.columns()) {
+                if let Some(n) = self.need.get_mut(i) {
+                    *n = true;
+                }
+            }
+            let now = rules.asks_anew().then(|| crate::sql::binder::checks_now(rules, ctx)).transpose()?;
+            let own = |i| now.as_ref().and_then(|n| n.own(i));
+            self.kernels = (rules.checks.iter().enumerate()).map(|(i, (_, e))| super::kernel::compile(own(i).unwrap_or(e))).collect();
+            self.stored = self.kernels.iter().map(|k| super::kernel::StoredCmps::of(k.as_ref()?)).collect();
+            self.now = Some(now);
+        }
+        let now = self.now.as_ref().and_then(|n| n.as_ref());
+        if now.is_some_and(|n| n.raising().is_some()) {
+            return Ok(false);
+        }
+        Ok((rules.checks.iter().enumerate())
+            .all(|(i, (_, e))| match self.kernels[i].as_ref().and_then(|k| k.truth(row)) {
+                Some(is) => is != Some(false),
+                None => !matches!(eval(now.and_then(|n| n.own(i)).unwrap_or(e), row, ctx), Ok(Value::Bool(false)) | Err(_)),
+            }))
+    }
+
+    /// `passes` of a row's stored values `data` (after its header), none of them out of line.
+    fn passes_stored(&mut self, rules: &TableRules, data: &[u8], si: &StoredInsert, ctx: &ExecCtx) -> Result<bool> {
+        if rules.checks.is_empty() {
+            return Ok(true);
+        }
+        // (A NULL doesn't pass a comparison, though it passes a CHECK: decoded.)
+        if self.stored.as_ref().is_some_and(|all| all.iter().all(|c| c.passes(data) == Some(true))) {
+            return Ok(true);
+        }
+        // (The first row's NOT NULL columns are looked at too.)
+        let row = if self.now.is_none() {
+            crate::storage::row::decode_row(data)?
+        } else {
+            crate::storage::row::decode_row_need(data, &self.need)?
+        };
+        // (Stored before a column was added: decoded with its default.)
+        if row.len() < si.types.len() {
+            return Ok(false);
+        }
+        self.passes(rules, &row, si, ctx)
+    }
 }
 
 /// Rows an INSERT … SELECT stages before it puts them in (`Staged`).
@@ -5974,10 +6072,17 @@ impl InsertNode {
         // path without walking their expressions.
         let deferrable = simple
             && (multi || select || plan.copy.is_none() && !unique)
-            && *shape.get_or_insert_with(|| deferrable_shape(&plan));
+            && *shape.get_or_insert_with(|| deferrable_shape(&plan))
+            && (!rules.asks_anew() || crate::sql::binder::checks_as_planned(rules, ctx));
+        // What it asks of its rows' CHECKs is what the plan has, whatever
+        // another session makes of their functions before the first row.
+        if deferrable && rules.asks_anew() {
+            ctx.checks_planned.borrow_mut().insert(rules.table.oid);
+        }
         // Only the outer load's keys may enter an initially empty unique
         // index while FreshUnique answers checks in place of reading it.
-        let fresh = if deferrable && unique {
+        // (Nor what a CHECK's constant calls put in before the first row.)
+        let fresh = if deferrable && unique && !rules.asks_anew() {
             let fresh = FreshUnique::start(rules, ctx)?;
             if select {
                 SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -6379,20 +6484,28 @@ impl InsertNode {
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
         // source's end or error.)
         let mut staged = Staged::default();
+        let mut test = RowTest::default();
         let mut each = |s: super::Stored<'_>| -> Result<bool> {
-            if *sink == Some(false) && ctx.processed.get() >= *sink_after {
+            let passes = match &s {
+                super::Stored::Bytes(b) => !crate::storage::toast::has_external(b)
+                    && test.passes_stored(&plan.rules, super::scan::row_data(b)?, si, ctx)?,
+                super::Stored::Row(r) => test.passes(&plan.rules, r, si, ctx)?,
+                super::Stored::Cols(..) => false,
+            };
+            // Opening the sink assigns the XID, which no constraint of the
+            // first row has seen: StoredInsert accepts only complete rows
+            // without defaults to evaluate or domains.
+            if passes && *sink == Some(false) && ctx.processed.get() >= *sink_after {
                 si.flush(plan, &mut staged, plain_counts, ctx)?;
-                // StoredInsert accepts only complete rows without defaults
-                // to evaluate, CHECK constraints or domains.
                 Self::open_select_sink(sink, ctx);
             }
             match s {
                 super::Stored::Bytes(b) => {
-                    if !si.stage(&plan.rules.table, b, &mut staged, ctx)? {
+                    if !passes || !si.stage(&plan.rules.table, b, &mut staged, ctx)? {
                         return Ok(false);
                     }
                 }
-                super::Stored::Row(ref r) if generated && si.stage_values(&plan.rules.table, r, &mut staged, ctx)? => {}
+                super::Stored::Row(ref r) if passes && generated && si.stage_values(&plan.rules.table, r, &mut staged, ctx)? => {}
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;

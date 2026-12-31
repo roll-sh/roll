@@ -860,6 +860,8 @@ pub struct ExecCtx<'a> {
     /// The CHECKs of the tables written, by table, and the domains of their columns, that this execution bound itself
     /// (`binder::dml::checks_now`, `domain_now`).
     pub(crate) checks_now: RefCell<HashMap<u32, Rc<crate::sql::binder::ChecksNow>>>,
+    /// The tables whose CHECKs a bulk insert has found to be as its plan has them (`InsertNode::start`).
+    pub(crate) checks_planned: RefCell<std::collections::HashSet<u32>>,
     #[allow(clippy::type_complexity)]
     pub(crate) domains_now: RefCell<HashMap<(u32, usize), Option<Arc<crate::sql::expr::DomainCoerce>>>>,
     /// Set while an inheritance DML Append opens a member: its AFTER triggers wait for the
@@ -1566,6 +1568,7 @@ impl<'a> ExecCtx<'a> {
             explained: RefCell::new(None),
             moved: RefCell::default(),
             checks_now: RefCell::default(),
+            checks_planned: RefCell::default(),
             domains_now: RefCell::default(),
             defer_after: Cell::new(false),
             capture: Cell::new(false),
@@ -1928,6 +1931,7 @@ impl<'a> ExecCtx<'a> {
             explained: RefCell::new(None),
             moved: RefCell::default(),
             checks_now: RefCell::default(),
+            checks_planned: RefCell::default(),
             domains_now: RefCell::default(),
             defer_after: Cell::new(false),
             capture: Cell::new(false),
