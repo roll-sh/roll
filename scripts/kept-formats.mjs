@@ -10,7 +10,7 @@
 //   node scripts/kept-formats.mjs                    the files as they are here, against where the branch left origin/main
 //   node scripts/kept-formats.mjs <base> [<head>]    against that commit; what is in <head> instead of here
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 1 << 28 });
 const [base = git("merge-base", "origin/main", "HEAD").trim(), head] = process.argv.slice(2);
@@ -37,11 +37,17 @@ for (const [path, blob] of was) {
 const formats = (files) => Map.groupBy([...files.keys()].map((p) => p.match(FILE)), ([, crate, name]) => `${crate}/${name}`);
 const [before, now] = [formats(was), formats(is)];
 const source = (path) => (head ? git("show", `${head}:${path}`) : readFileSync(path, "utf8"));
-const tests = new Map();
-for (const crate of new Set([...now.keys()].map((f) => f.split("/")[0]))) {
-  const all = head ? lines(git("ls-tree", "-r", "--name-only", head, "--", `crates/${crate}`)) : lines(git("ls-files", "-co", "--exclude-standard", "--deduplicate", "--", `crates/${crate}`));
-  tests.set(crate, all.filter((p) => p.endsWith(".rs")).map(source).filter((s) => s.includes("kept_formats")).join("\n"));
-}
+/** The crate's tests of its files. (Asked first which those are: a `git show` for every source takes seconds.) */
+const sources = (crate) => {
+  if (!head) return lines(git("ls-files", "-co", "--exclude-standard", "--deduplicate", "--", `crates/${crate}/*.rs`)).filter((p) => existsSync(p));
+  try {
+    return lines(git("grep", "-l", "kept_formats", head, "--", `crates/${crate}/*.rs`)).map((p) => p.slice(head.length + 1));
+  } catch (e) {
+    if (e.status === 1) return []; // None has it.
+    throw e;
+  }
+};
+const tests = new Map([...new Set([...now.keys()].map((f) => f.split("/")[0]))].map((crate) => [crate, sources(crate).map(source).filter((s) => s.includes("kept_formats")).join("\n")]));
 for (const [format, files] of now) {
   const [crate, name] = format.split("/");
   const calls = [...tests.get(crate).matchAll(new RegExp(`"${RegExp.escape?.(name) ?? name}"(?:\\)\\s*\\.(same|once)\\(|\\)\\s*\\.(columns)\\(|, )(\\d*)`, "g"))];
