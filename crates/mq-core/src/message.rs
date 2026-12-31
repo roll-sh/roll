@@ -80,6 +80,15 @@ impl Properties {
     }
 
     pub fn decode(buf: &mut Bytes) -> DecodeResult<Self> {
+        Self::decode_with(buf, FieldTable::decode)
+    }
+
+    /// Those of a message that a node stored or passed on ([`FieldTable::decode_stored`]).
+    pub(crate) fn decode_stored(buf: &mut Bytes) -> DecodeResult<Self> {
+        Self::decode_with(buf, FieldTable::decode_stored)
+    }
+
+    fn decode_with(buf: &mut Bytes, table: impl Fn(&mut Bytes) -> DecodeResult<FieldTable>) -> DecodeResult<Self> {
         let flags = get_u16(buf)?;
         if flags & 1 != 0 {
             return Err(DecodeError("property flag continuation is not supported"));
@@ -92,7 +101,7 @@ impl Properties {
         p.content_type = s(15, buf)?;
         p.content_encoding = s(14, buf)?;
         if has(13) {
-            p.headers = Some(FieldTable::decode(buf)?);
+            p.headers = Some(table(buf)?);
         }
         if has(12) {
             p.delivery_mode = Some(get_u8(buf)?);
@@ -263,7 +272,7 @@ impl Message {
         let received_ms = get_u64(buf)?;
         let mut props_raw = get_longstr(buf)?;
         let body = get_longstr(buf)?;
-        let props = Properties::decode(&mut props_raw.clone())?;
+        let props = Properties::decode_stored(&mut props_raw.clone())?;
         let sent_deaths = props_raw[1] & SENT_DEATHS != 0;
         if sent_deaths {
             let mut raw = BytesMut::from(&props_raw[..]);

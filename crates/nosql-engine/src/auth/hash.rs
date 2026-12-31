@@ -14,12 +14,29 @@
 use nosql_types::Dialect;
 use rand::Rng;
 
+/// The longest password that crypt(3)'s formats are made of or compared with. (bcrypt takes the first 72 bytes, however many there are.)
+pub const LONGEST: usize = 1024;
+
+/// The highest cost a stored hash may have (`HASHED PASSWORD` brings its own).
+const MOST_BCRYPT: u32 = 14;
+const MOST_ROUNDS: u64 = 1_000_000;
+
+/// Whether `hash` has no higher cost than that.
+pub fn affordable(hash: &str) -> bool {
+    let cost = |at: &str| at.split_once('$').and_then(|(n, _)| n.parse::<u64>().ok());
+    if is_bcrypt(hash) || hash.starts_with("$2$") {
+        return hash.splitn(3, '$').nth(2).and_then(cost).is_none_or(|n| n <= u64::from(MOST_BCRYPT));
+    }
+    let rounds = ["$5$rounds=", "$6$rounds="].iter().find_map(|p| hash.strip_prefix(p));
+    rounds.and_then(cost).is_none_or(|n| n <= MOST_ROUNDS)
+}
+
 const B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// A new hash of `password` in the dialect's format.
 pub fn hash(password: &str, dialect: Dialect, bcrypt_cost: u32) -> String {
     match dialect {
-        Dialect::Cassandra => bcrypt::hash_with_result(password, bcrypt_cost.clamp(4, 31))
+        Dialect::Cassandra => bcrypt::hash_with_result(password, bcrypt_cost.clamp(4, MOST_BCRYPT))
             .map(|h| h.format_for_version(bcrypt::Version::TwoA))
             // Unreachable with a clamped cost; fall back to the reference's default.
             .unwrap_or_else(|_| hash(password, dialect, bcrypt::DEFAULT_COST)),
@@ -34,13 +51,16 @@ pub fn hash(password: &str, dialect: Dialect, bcrypt_cost: u32) -> String {
 /// Whether `password` matches `hash` (any malformed hash fails, as the references log and
 /// reject).
 pub fn verify(password: &str, hash: &str, dialect: Dialect) -> bool {
+    if !affordable(hash) {
+        return false;
+    }
     if is_bcrypt(hash) {
         if dialect == Dialect::Cassandra && !jbcrypt_salt_ok(hash) {
             return false;
         }
         return bcrypt::verify(password, hash).unwrap_or(false);
     }
-    if dialect == Dialect::Cassandra {
+    if dialect == Dialect::Cassandra || password.len() > LONGEST {
         return false;
     }
     let computed = if let Some(rest) = hash.strip_prefix("$6$") {
@@ -55,6 +75,11 @@ pub fn verify(password: &str, hash: &str, dialect: Dialect) -> bool {
         None
     };
     computed.is_some_and(|c| constant_eq(c.as_bytes(), hash.as_bytes()))
+}
+
+/// How many bytes of `password` are compared with `hash`: bcrypt takes 72.
+pub fn taken(password: &str, hash: &str) -> usize {
+    if is_bcrypt(hash) { password.ceil_char_boundary(72) } else { password.len() }
 }
 
 fn is_bcrypt(h: &str) -> bool {
@@ -114,6 +139,19 @@ impl Sha {
             Sha::S512 => roll_crypto::sha2::Sha512::digest(data).to_vec(),
         }
     }
+
+    /// Of `data`, `times` one after the other.
+    fn digest_often(self, data: &[u8], times: usize) -> Vec<u8> {
+        fn of<D: roll_crypto::sha2::Digest>(data: &[u8], times: usize) -> Vec<u8> {
+            let mut d = D::new();
+            (0..times).for_each(|_| d.update(data));
+            d.finalize().to_vec()
+        }
+        match self {
+            Sha::S256 => of::<roll_crypto::sha2::Sha256>(data, times),
+            Sha::S512 => of::<roll_crypto::sha2::Sha512>(data, times),
+        }
+    }
 }
 
 /// SHA-crypt (`$5$` / `$6$`).
@@ -141,7 +179,7 @@ fn sha_crypt(pw: &[u8], salt: &str, rounds: Option<u64>, sha: Sha) -> String {
         bits >>= 1;
     }
     let a = sha.digest(&a_in);
-    let dp = sha.digest(&pw.repeat(pw.len()));
+    let dp = sha.digest_often(pw, pw.len());
     let p: Vec<u8> = dp.iter().cycle().take(pw.len()).copied().collect();
     let ds = sha.digest(&salt.repeat(16 + a[0] as usize));
     let s: Vec<u8> = ds.iter().cycle().take(salt.len()).copied().collect();
@@ -340,6 +378,41 @@ mod tests {
             "$5$$QdpObVOY40UOyo.BuWdpRq0Cr/DPkw7ckBEs2NqWVn5",
             Dialect::Scylla
         ));
+    }
+
+    /// What `openssl passwd -6 -salt saltstring` says to one of 200 bytes, and the longest there may be.
+    #[test]
+    fn long_passwords() {
+        let long = "0123456789".repeat(20);
+        assert_eq!(sha_crypt(long.as_bytes(), "saltstring", None, Sha::S512), "$6$saltstring$n896cD8SjXqvqWr3TMwXPGDcLNPI/zPDSzIG8O958I6LjLlOb61hEgBV/.7ve3l9lTUnVKxDvoHpfxGztq13N.");
+        let longest = "a".repeat(LONGEST);
+        let made = hash(&longest, Dialect::Scylla, 4);
+        assert!(verify(&longest, &made, Dialect::Scylla));
+        // One over the limit isn't looked at.
+        assert!(!verify(&"a".repeat(1 << 20), &made, Dialect::Scylla));
+        // bcrypt's cost doesn't depend on it.
+        let made = hash(&longest, Dialect::Cassandra, 4);
+        assert!(verify(&"a".repeat(1 << 20), &made, Dialect::Cassandra));
+    }
+
+    #[test]
+    fn a_hash_has_a_highest_cost() {
+        let salt = "9tOsOB7hv7yuTpOaO0rnZ.8PkletfBblQxxL38KQdry4bTgbUyaiS";
+        for (hash, fine) in [
+            (format!("$2a$14${salt}"), true),
+            (format!("$2a$15${salt}"), false),
+            (format!("$2b$31${salt}"), false),
+            (format!("$2$30${salt}"), false),
+            ("$6$rounds=1000000$salt$x".into(), true),
+            ("$6$rounds=1000001$salt$x".into(), false),
+            ("$5$rounds=999999999$salt$x".into(), false),
+            ("$6$salt$x".into(), true),
+            ("$1$salt$x".into(), true),
+            ("x".into(), true),
+        ] {
+            assert_eq!(affordable(&hash), fine, "{hash}");
+            assert!(fine || !verify("cassandra", &hash, Dialect::Scylla) && !verify("cassandra", &hash, Dialect::Cassandra));
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod audit_chain;
 mod bootstrap;
 mod iam_actions;
 pub mod can;
+pub mod body;
 pub mod carries;
 pub mod catalog;
 pub mod checkup;
@@ -1046,6 +1047,8 @@ pub struct Access {
     pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
+    /// What the gate reads of bodies now.
+    pub bodies: body::Bodies,
     /// Delivers audit sinks, when rolld can (it needs `ROLL_SECRET_KEY`).
     pub sinks: std::sync::OnceLock<Arc<dyn sinks::SinkTransport>>,
     /// MCP Events' webhook callbacks: their own transport (an agent chooses these URLs, an admin
@@ -1115,6 +1118,11 @@ const DATABASES: &[&str] = &["postgres", "redis", "sqlite", "mysql"];
 pub const USER_REACH: [&str; 12] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp", "postgres", "redis", "apps", "sqlite", "mysql"];
 
 impl Access {
+    /// How many requests' bodies the gate didn't read since this node began.
+    pub fn bodies_refused(&self) -> body::Refusals {
+        self.bodies.refusals()
+    }
+
     pub fn open(target: &code_sql::Target, pg: code_sql::PgOptions, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
         let db = match target {
             code_sql::Target::Sqlite(path) => code_sql::Db::open_sqlite(path, code_sql::SqliteOptions { readers: 4, cache_kib: 4 << 10 })?,
@@ -1133,7 +1141,7 @@ impl Access {
         let store = Store::with_audit_key(db, config.audit_key.clone())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), bodies: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
     }
 
     /// Learn storage's default account before one of its requests is decided, so that naming it is

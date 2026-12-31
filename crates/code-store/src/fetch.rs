@@ -2,7 +2,7 @@
 //! then walk only the requested roots, one breadth of unique trees at a time. On Postgres
 //! this avoids a round trip for every parent, directory and object in the pack.
 
-use crate::{EMPTY_TREE, Kind, Mode, Oid, Store, git};
+use crate::{ChangesetId, EMPTY_TREE, Kind, Mode, Oid, Store, git};
 use bytes::Bytes;
 use code_sql::{
     ValueRef::{Blob, Text},
@@ -41,6 +41,23 @@ impl Store {
     /// The sizes of those of `ids` that are the repo's blobs, a page of them a round trip.
     pub fn blob_sizes(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashMap<Oid, u64>> {
         Ok(self.git_rows::<i64>(repo, ids, "blobs", "size")?.into_iter().map(|(o, n)| (o, n as u64)).collect())
+    }
+
+    /// Those of `ids` that the repo has, a page of them a round trip.
+    pub fn known_objects(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashSet<Oid>> {
+        let mut known: HashSet<Oid> = ids.iter().copied().filter(|id| *id == EMPTY_TREE).collect();
+        // (Commits first: they're what a client says it has.)
+        for table in ["git_commits", "trees", "blobs", "git_raw"] {
+            let missing: Vec<Oid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
+            known.extend(self.git_rows::<Vec<u8>>(repo, &missing, table, "oid")?.into_keys());
+        }
+        Ok(known)
+    }
+
+    /// The changesets of those of `commits` that the repo has.
+    pub(crate) fn changesets_of_git(&self, repo: &str, commits: &[Oid]) -> anyhow::Result<HashMap<Oid, ChangesetId>> {
+        let rows = self.git_rows::<Vec<u8>>(repo, commits, "git_commits", "cs")?;
+        Ok(rows.into_iter().filter_map(|(id, cs)| Some((id, ChangesetId::from_bytes(&cs)?))).collect())
     }
 
     /// Fetch membership, inline data and blob sizes in one round trip per page.

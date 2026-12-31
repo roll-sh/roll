@@ -1490,6 +1490,10 @@ async fn scim_provisions_and_deactivates_people() {
     };
     assert_eq!(scim(Method::GET, "/ServiceProviderConfig".into(), None, token.clone()).await.status, StatusCode::OK);
     assert_eq!(scim(Method::GET, "/Users".into(), None, "rlp_wrong".into()).await.status, StatusCode::UNAUTHORIZED);
+    // Who it is comes before what they send.
+    let long = json!({ "pad": "x".repeat(roll_accounts::scim_groups::BODY_MAX) });
+    assert_eq!(scim(Method::POST, "/Users".into(), Some(long.clone()), "rlp_wrong".into()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(scim(Method::POST, "/Users".into(), Some(long), token.clone()).await.status, StatusCode::PAYLOAD_TOO_LARGE);
 
     // Carol, made by the provider: not an admin, active, found by her userName.
     let carol = scim(Method::POST, "/Users".into(), Some(json!({ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "carol@acme.test", "name": { "givenName": "Carol", "familyName": "Shaw" }, "externalId": "00u-carol", "active": true })), token.clone()).await;
@@ -1682,7 +1686,7 @@ async fn scim_groups_give_and_take_a_projects_role() {
     assert_eq!(scim(Method::PUT, format!("/Groups/{group}"), Some(put)).await.status, StatusCode::OK);
     assert!(ws.reaches(&project, &carol).unwrap() && !ws.reaches(&project, &dave).unwrap());
 
-    // Bounds: a body past 1 MiB isn't read; too many members or operations change nothing.
+    // Bounds: a body that is too long isn't read; too many members or operations change nothing.
     let huge = format!("{{\"pad\": \"{}\"}}", "x".repeat(roll_accounts::scim_groups::BODY_MAX));
     assert_eq!(scim(Method::PATCH, format!("/Groups/{group}"), Some(huge)).await.status, StatusCode::PAYLOAD_TOO_LARGE);
     let many: Vec<Value> = (0..=roll_accounts::scim_groups::MEMBERS_PER_REQUEST).map(|i| json!({ "value": format!("usr_{i}") })).collect();

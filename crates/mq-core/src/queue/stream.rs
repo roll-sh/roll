@@ -175,7 +175,7 @@ impl Native {
             }
             _ => get_longstr(&mut b)?,
         };
-        let props = Properties::decode(&mut props_raw.clone())?;
+        let props = Properties::decode_stored(&mut props_raw.clone())?;
         Ok(Message { exchange, routing_key, props, props_raw, body, received_ms: self.received_ms, sent_deaths: false })
     }
 }

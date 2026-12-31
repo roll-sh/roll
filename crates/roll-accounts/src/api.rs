@@ -8,7 +8,7 @@
 
 use crate::oauth::{Finished, Provider};
 use crate::{Accounts, Error, Issued, Result, SECOND_FACTOR_TTL_MS, SESSION_TTL_MS};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -29,6 +29,9 @@ type Op = Option<Extension<Operator>>;
 type Ip = Option<Extension<roll_auth::ClientIp>>;
 use crate::audit::Who;
 
+/// The most bytes of a browser's answer with a passkey: some KB, and more with an attestation.
+const PASSKEY_BODY: usize = 64 << 10;
+
 pub fn router(accounts: Arc<Accounts>) -> Router {
     Router::new()
         .route("/v1/accounts", get(info))
@@ -45,7 +48,7 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/signin/totp", post(signin_totp))
         .route("/v1/accounts/signin/recovery", post(signin_recovery))
         .route("/v1/accounts/signin/passkey/options", post(signin_passkey_options))
-        .route("/v1/accounts/signin/passkey", post(signin_passkey))
+        .route("/v1/accounts/signin/passkey", post(signin_passkey).layer(DefaultBodyLimit::max(PASSKEY_BODY)))
         .route("/v1/accounts/signin/reset-request", post(request_reset))
         .route("/v1/accounts/reset-requests", get(list_resets))
         .route("/v1/accounts/passkey-policy", get(passkey_policy).put(set_passkey_policy))
@@ -68,8 +71,8 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/me/totp", post(totp_enrol).delete(totp_disable))
         .route("/v1/accounts/me/totp/confirm", post(totp_confirm))
         .route("/v1/accounts/me/recovery-codes", post(recovery_codes))
-        .route("/v1/accounts/me/passkeys", get(my_passkeys).post(add_passkey))
-        .route("/v1/accounts/me/reauth", get(reauth_info).post(reauth))
+        .route("/v1/accounts/me/passkeys", get(my_passkeys).post(add_passkey).layer(DefaultBodyLimit::max(PASSKEY_BODY)))
+        .route("/v1/accounts/me/reauth", get(reauth_info).post(reauth).layer(DefaultBodyLimit::max(PASSKEY_BODY)))
         .route("/v1/accounts/me/export", post(export_me))
         .route("/v1/accounts/me/reauth/email", post(reauth_email))
         .route("/v1/accounts/me/reauth/passkey/options", post(reauth_passkey_options))
@@ -499,8 +502,9 @@ async fn confirm(a: &Arc<Accounts>, me: &Me, done: Result<Finished>, method: &st
     .await
 }
 
-async fn oauth_start(State(a): S, me: Me, Path(p): Path<String>, b: Bytes) -> Result<Response> {
+async fn oauth_start(State(a): S, me: Me, ip: Ip, Path(p): Path<String>, b: Bytes) -> Result<Response> {
     let p = provider(&p)?;
+    a.may_start(ip.map(|Extension(roll_auth::ClientIp(ip))| ip))?;
     let OAuthStart { intent, invite, return_to } = body(&b)?;
     let person = person_for(me, intent.as_deref())?;
     let started = blocking(&a, move |a| a.oauth_start(p, person.as_ref().map(|(u, what)| (u.as_str(), *what)), invite.as_deref(), return_to.as_deref())).await?;
@@ -517,8 +521,9 @@ struct VisitStart {
 
 /// A visitor's sign-in (roll apps' `access.sso`): straight on to the provider, with the browser
 /// bound as a sign-in's is. No session of roll's comes of it.
-async fn oauth_visit(State(a): S, Path(p): Path<String>, Query(q): Query<VisitStart>) -> Result<Response> {
+async fn oauth_visit(State(a): S, ip: Ip, Path(p): Path<String>, Query(q): Query<VisitStart>) -> Result<Response> {
     let p = provider(&p)?;
+    a.may_start(ip.map(|Extension(roll_auth::ClientIp(ip))| ip))?;
     let orgs = q.orgs.as_deref() == Some("1");
     let started = blocking(&a, move |a| a.oauth_visit_start(p, &q.r, orgs)).await?;
     let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, HeaderValue::from_str(&started.url).map_err(|e| Error::Internal(e.to_string()))?)]).into_response();

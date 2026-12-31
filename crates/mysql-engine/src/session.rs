@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The most prepared statements a session has, as `max_prepared_stmt_count` bounds a server's.
 const MAX_PREPARED: usize = 16_382;
+/// Characters a parameter that is a text has room for.
+const TEXT: u32 = 16_383;
 
 pub struct Session {
     pub(crate) engine: Arc<Engine>,
@@ -437,7 +439,7 @@ impl Session {
         self.counts_now = self.counts();
         // A driver may send what it is told here: mysql2 for Node sends whole numbers as integers where one is asked for,
         // and as doubles where it is told of texts.
-        let text = Type::varchar(16_383, self.vars.collation("collation_connection"));
+        let text = Type::varchar(TEXT, self.vars.collation("collation_connection"));
         let described = std::mem::take(&mut self.described);
         let param = |n: u32| {
             let ty = described.get(&n).filter(|t| !t.is_string()).unwrap_or(&text).clone();
@@ -558,7 +560,8 @@ impl Session {
                 length = connection.charset().chars(&made) as u32;
                 *v = Value::Bytes(made);
             }
-            *ty = Type::varchar(length, connection);
+            // (A column that is made of it has room for any, as MySQL's has.)
+            *ty = Type::varchar(length.max(TEXT), connection);
         }
         Ok(())
     }

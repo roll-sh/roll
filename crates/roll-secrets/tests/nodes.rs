@@ -100,6 +100,60 @@ fn set(key: &str, value: &str) -> Op {
     Op::Set { key: key.into(), value: Some(value.into()), comment: None, tags: None, kind: None, link: None, path: None, expires_at: None, if_version: None }
 }
 
+/// A node of this version starts beside those of the one before, while they write leases: it waits until it may add its columns, who
+/// writes meanwhile hardly waits behind it, and what the others write is as before. (Only Postgres locks so.)
+#[test]
+fn leases_get_their_columns_while_nodes_of_the_version_before_write_them() {
+    if std::env::var("ROLL_CODE_TEST_DATABASE").is_err() {
+        return;
+    }
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    drop(node(dir.path(), ws.clone()));
+    let db = secrets_db(dir.path());
+    let new = ["claimed_until", "revoke_failures"];
+    for column in new {
+        db.write(|c| c.execute(&format!("ALTER TABLE leases DROP COLUMN {column}"), ())).unwrap();
+        assert!(!db.has_column("leases", column).unwrap());
+    }
+    // As the version before says it.
+    let lease = |c: &code_sql::Conn<'_>, id: &str| {
+        c.execute(
+            "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by, homed) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?, ?)",
+            code_sql::params![id, "prj", "env", "KEY", "/", "{}", "{}", "app", 1, i64::MAX, "operator", 0],
+        )
+    };
+    let (long, starts) = (std::time::Duration::from_secs(3), std::time::Instant::now());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            db.write(|c| {
+                lease(c, "long")?;
+                std::thread::sleep(long);
+                Ok::<_, code_sql::Error>(())
+            })
+            .unwrap()
+        });
+        std::thread::sleep(long / 10);
+        let started = s.spawn(|| drop(node(dir.path(), ws.clone())));
+        let (mut slowest, mut n) = (std::time::Duration::ZERO, 0);
+        while !started.is_finished() {
+            let began = std::time::Instant::now();
+            db.write(|c| lease(c, &format!("short-{n}"))).unwrap();
+            (slowest, n) = (slowest.max(began.elapsed()), n + 1);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        started.join().unwrap();
+        println!("COLUMNS after {:.1?}; {n} writes meanwhile, the slowest took {slowest:.1?}", starts.elapsed());
+        assert!(starts.elapsed() >= long, "it can't have had its lock before");
+        assert!(slowest < long / 2, "a write waited {slowest:?} behind it");
+        assert!(new.iter().all(|c| db.has_column("leases", c).unwrap()));
+        db.write(|c| lease(c, "after")).unwrap();
+        let there: i64 = db.query_row("SELECT COUNT(*) FROM leases WHERE claimed_until IS NULL AND revoke_failures IS NULL", (), |r| r.get(0)).unwrap();
+        assert_eq!(there, n + 2);
+    });
+}
+
 #[test]
 fn two_nodes_racing_on_one_environment_lose_no_change_and_share_no_number() {
     let dir = scratch();

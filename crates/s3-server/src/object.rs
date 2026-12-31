@@ -176,7 +176,7 @@ async fn put(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
     let result = incoming.result();
     let guard = InflightBlob::new(&store);
     let blob = guard.id.clone();
-    let uploaded = store.put_blob_sse(&blob, &bucket.id, &key, incoming.into_stream(), len, headers.content_type.as_deref(), target.sse.as_ref()).await;
+    let uploaded = crate::uploads::body(store.put_blob_sse(&blob, &bucket.id, &key, incoming.into_stream(), len, headers.content_type.as_deref(), target.sse.as_ref())).await;
     let (up, finished) = match (uploaded, result.get()) {
         (Ok(u), Ok(f)) => (u, f),
         (Err(e), body) => return Err(body.err().unwrap_or_else(|| store_error(e))),
@@ -185,11 +185,10 @@ async fn put(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
             return Err(e);
         }
     };
-    store.meter.bytes_in(&bucket.id, len);
     let checksum = finished.checksum.map(|(a, v)| Checksum { algorithm: a.as_str().into(), kind: "FULL_OBJECT".into(), value: v });
     let enc = target.encryption();
     let obj = NewObject { blob_id: blob, size: up.size, crc32c: up.crc32c, etag: sse::etag(enc.as_ref(), finished.digest.etag()), headers, checksum };
-    let meta = store.commit_put_full(&bucket.name, &key, obj, &cond, &lock, enc.as_ref()).await.s3()?;
+    let meta = crate::uploads::commit_put(&store, bucket, &key, obj, &cond, &lock, enc.as_ref(), len).await.s3()?;
     drop(guard);
     let mut r = response::empty(StatusCode::OK);
     set(&mut r, "etag", &quote_etag(&meta.etag));

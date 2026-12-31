@@ -202,7 +202,19 @@ pub(crate) fn b64url(b: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
+/// Sign-ins with a provider that one network (an IPv4 /24, an IPv6 /48) starts in a minute: each is a row, and one more question to
+/// the provider when it comes back.
+const STARTS_PER_NETWORK: u32 = 300;
+
 impl Accounts {
+    /// Whether somebody from `ip` may start one more.
+    pub(crate) fn may_start(&self, ip: Option<std::net::IpAddr>) -> Result<()> {
+        match ip.is_none_or(|ip| self.starts.allow(&crate::places::network_of(ip), STARTS_PER_NETWORK)) {
+            true => Ok(()),
+            false => Err(Error::Unavailable("too many sign-ins from this network: try again in a minute".into(), "too_many_requests")),
+        }
+    }
+
     /// Start a sign-in (`person: None`), or what the signed-in person does with the provider.
     pub(crate) fn oauth_start(&self, p: Provider, person: Option<(&str, For)>, invite: Option<&str>, return_to: Option<&str>) -> Result<Started> {
         let cfg = self.config.provider(p).ok_or_else(|| Error::NotFound(format!("sign-in with {} isn't configured", p.as_str())))?;

@@ -139,7 +139,7 @@ pub struct Uploaded {
     pub crc32c: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UploadedPart {
     /// The backend's ETag for the part, as `complete_multipart` needs it back.
     pub etag: String,

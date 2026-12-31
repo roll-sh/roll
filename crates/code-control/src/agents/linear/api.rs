@@ -38,8 +38,8 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/linear/webhook/secret", put(put_hook_secret))
         .route("/v1/code/agents/{owner}/linear/teams", get(teams))
         .route("/v1/code/linear/oauth/callback", get(callback))
-        .route("/v1/code/linear/webhook", post(app_webhook))
-        .route("/v1/code/linear/webhook/{hook}", post(hook_webhook))
+        .route("/v1/code/linear/webhook", post(app_webhook).layer(axum::extract::DefaultBodyLimit::max(webhook::MAX_BODY)))
+        .route("/v1/code/linear/webhook/{hook}", post(hook_webhook).layer(axum::extract::DefaultBodyLimit::max(webhook::MAX_BODY)))
 }
 
 fn manage(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {

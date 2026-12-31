@@ -113,6 +113,8 @@ pub struct HttpApi {
     pub(crate) tokens: tokens::TokenCache,
     pub(crate) idem: idempotency::IdemStore,
     pub(crate) dedup: publish::DedupWindow,
+    /// What published requests take while they're at work ([`publish`]).
+    pub(crate) room: Arc<budget::Budget>,
     pub(crate) sessions: RwLock<HashMap<ChannelId, Arc<push::Session>>>,
     pub(crate) webhooks: Mutex<HashMap<String, Arc<webhooks::Runner>>>,
     pub(crate) http: reqwest::Client,
@@ -126,6 +128,12 @@ impl std::fmt::Debug for HttpApi {
 }
 
 impl HttpApi {
+    /// The most bytes of a request, and of what a WebSocket's client sends at a time: the largest message in base64, with what is
+    /// around it. ([`publish::ROOM`] has to have twice as much for one user.)
+    pub(crate) fn body_limit(&self) -> usize {
+        (self.broker.config.max_message_size as usize).saturating_mul(2).max(32 << 20)
+    }
+
     /// Load (or create) the receipt key, start the persisted webhooks and the cleanup and
     /// drain watchers.
     pub async fn start(broker: Arc<Broker>, config: Config) -> anyhow::Result<Arc<HttpApi>> {
@@ -145,6 +153,7 @@ impl HttpApi {
             tokens: tokens::TokenCache::default(),
             idem: idempotency::IdemStore::new(broker.meta.clone(), config.idempotency_ttl_ms, config.idempotency_max_entries),
             dedup: publish::DedupWindow::default(),
+            room: budget::Budget::new(publish::ROOM),
             sessions: RwLock::default(),
             webhooks: Mutex::default(),
             http,
@@ -228,7 +237,10 @@ async fn watch_drain(api: Weak<HttpApi>) {
 
 /// The `/v1` routes with state applied (CORS included).
 pub fn router(api: Arc<HttpApi>) -> Router {
-    let body_limit = (api.broker.config.max_message_size as usize).saturating_mul(2).max(32 << 20);
+    let body_limit = api.body_limit();
+    let publishes = || DefaultBodyLimit::max(body_limit);
+    // What a queue, an exchange or a binding is declared with: some names and arguments.
+    let declared = || DefaultBodyLimit::max(64 << 10);
     // Open to every origin on purpose, unlike the control plane (roll-auth's dashboard allow-list):
     // this is a data plane for tenants' own browser apps, on their own origins, holding a scoped
     // token (docs/queues/http-api.md). Credentials are only ever explicit (an Authorization
@@ -240,13 +252,13 @@ pub fn router(api: Arc<HttpApi>) -> Router {
         .route("/v1/health", get(queues::health))
         .route("/v1/tokens", post(tokens::create).get(tokens::list))
         .route("/v1/tokens/{id}", get(tokens::get_one).delete(tokens::delete))
-        .route("/v1/vhosts/{vhost}/exchanges/{exchange}/publish", post(publish::to_exchange))
-        .route("/v1/vhosts/{vhost}/exchanges/{exchange}", put(topology::declare).delete(topology::delete))
-        .route("/v1/vhosts/{vhost}/bindings", post(topology::bind).delete(topology::unbind))
+        .route("/v1/vhosts/{vhost}/exchanges/{exchange}/publish", post(publish::to_exchange).layer(publishes()))
+        .route("/v1/vhosts/{vhost}/exchanges/{exchange}", put(topology::declare).delete(topology::delete).layer(declared()))
+        .route("/v1/vhosts/{vhost}/bindings", post(topology::bind).delete(topology::unbind).layer(declared()))
         .route("/v1/vhosts/{vhost}/queues", get(queues::list))
-        .route(vq, put(queues::declare).get(queues::get_queue).delete(queues::delete))
+        .route(vq, put(queues::declare).get(queues::get_queue).delete(queues::delete).layer(declared()))
         .route(&format!("{vq}/purge"), post(queues::purge))
-        .route(&format!("{vq}/messages"), post(publish::to_queue))
+        .route(&format!("{vq}/messages"), post(publish::to_queue).layer(publishes()))
         .route(&format!("{vq}/receive"), post(pull::receive))
         .route(&format!("{vq}/ack"), post(pull::ack))
         .route(&format!("{vq}/nack"), post(pull::nack))
@@ -256,7 +268,7 @@ pub fn router(api: Arc<HttpApi>) -> Router {
         .route("/v1/vhosts/{vhost}/webhooks", get(webhooks::list))
         .route("/v1/vhosts/{vhost}/webhooks/{name}", put(webhooks::put).get(webhooks::get_one).delete(webhooks::delete))
         .fallback(|| async { ApiError::not_found("no such endpoint") })
-        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(DefaultBodyLimit::max(1 << 20))
         .layer(axum::middleware::from_fn_with_state(api.clone(), awake))
         .layer(cors)
         .with_state(api)

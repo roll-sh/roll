@@ -12,7 +12,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, ReadMemo, ResourceAsks, SourceFailed};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, ReadMemo, ResourceAsks, SourceFailed, named};
 use roll_secrets::{Error, KeySource, Keyring, Secrets, Value};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -1177,12 +1177,13 @@ impl Postgres {
 
     /// A lease's handle, checked before any SQL runs on its word as the superuser: its role is
     /// one `issue` makes ([`issued_role`]) and its endpoint is a branch's of the linked project.
-    /// [`Held::Nothing`]: it names neither, so nothing was issued. [`Held::Gone`]: the project
+    /// One that names neither is an error. [`Held::Gone`]: the project
     /// (roll Postgres's own 404, [`product_gone`]) or the branch is gone, and its endpoint with
     /// every role on it, so there's nothing left to end. A role name roll didn't make is refused
     /// whatever else is gone.
     fn handle<'a>(&self, project: &str, h: &'a Json) -> roll_secrets::Result<Held<'a>> {
-        let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(Held::Nothing) };
+        let of = format!("postgres {project}");
+        let (role, endpoint) = (named(h, "role", &of)?, named(h, "endpoint", &of)?);
         if !issued_role(role) {
             return Err(Error::Internal("a lease names a role roll didn't make".into()));
         }
@@ -1230,8 +1231,6 @@ impl Postgres {
 
 /// What a Postgres lease's handle names now ([`Postgres::handle`]).
 enum Held<'a> {
-    /// No role: nothing was issued.
-    Nothing,
     /// Its project or branch is gone, and the role with its endpoint.
     Gone,
     /// The role, on this endpoint of the linked project.
@@ -1570,7 +1569,6 @@ impl LinkProvider for Postgres {
     /// A renewed lease: the role's `VALID UNTIL` follows (with the same 5 minutes of slack).
     fn renew(&self, r#ref: &str, h: &Json, until: i64) -> roll_secrets::Result<()> {
         let (role, endpoint) = match self.handle(r#ref, h)? {
-            Held::Nothing => return Ok(()),
             Held::Gone => return Err(Error::Link(format!("postgres {ref}: the lease's branch is gone, and its role with it"))),
             Held::Role(role, endpoint) => (role, endpoint),
         };
@@ -1590,7 +1588,6 @@ impl LinkProvider for Postgres {
     /// A lease whose project or branch is gone ended with it: its role was on that endpoint.
     fn revoke_or_gone(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<bool> {
         let (role, endpoint) = match self.handle(r#ref, h)? {
-            Held::Nothing => return Ok(false),
             Held::Gone => return Ok(true),
             Held::Role(role, endpoint) => (role, endpoint),
         };
@@ -1781,7 +1778,7 @@ impl LinkProvider for Stream {
         Ok(Issued { expires_at: None, parts, handle: json!({ "username": username.expose() }) })
     }
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some(u) = h["username"].as_str() else { return Ok(()) };
+        let u = named(h, "username", &format!("stream {ref}"))?;
         self.0.delete_gone(&format!("/v1/streams/{}/keys/{}", enc(r#ref), enc(u)))
     }
 }
@@ -1829,7 +1826,7 @@ impl LinkProvider for Bucket {
     /// (the root's, another bucket's), so a handle's word alone never does. One that's gone
     /// already is done.
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some(id) = h["id"].as_str() else { return Ok(()) };
+        let id = named(h, "id", &format!("bucket {ref}"))?;
         let keys = self.0.call(Method::GET, "/v1/storage/keys", None)?;
         let Some(k) = keys.as_array().into_iter().flatten().find(|k| k["id"] == id) else { return Ok(()) };
         if k["buckets"] != json!([r#ref]) || !k["user"].is_null() {
@@ -1950,10 +1947,10 @@ impl LinkProvider for Sqlite {
     fn issue(&self, r#ref: &str, _: &str, link: &Link, label: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
         let body = json!({ "name": label.chars().take(63).collect::<String>(), "access": database_access("sqlite", link)? });
         let t = self.0.call(Method::POST, &format!("/v1/sqlite/databases/{}/tokens", enc(r#ref)), Some(body))?;
-        Ok(Issued { expires_at: None, parts: BTreeMap::from([("token".to_string(), text(&t, "/token")?)]), handle: json!({ "id": t["id"] }) })
+        Ok(Issued { expires_at: None, parts: BTreeMap::from([("token".to_string(), text(&t, "/token")?)]), handle: json!({ "id": text(&t, "/id")?.expose() }) })
     }
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some(id) = h["id"].as_str() else { return Ok(()) };
+        let id = named(h, "id", &format!("sqlite {ref}"))?;
         self.0.delete_gone(&format!("/v1/sqlite/databases/{}/tokens/{}", enc(r#ref), enc(id)))
     }
 }
@@ -2003,10 +2000,10 @@ impl LinkProvider for Mysql {
         let body = json!({ "name": format!("link_{}", random(10)), "access": database_access("mysql", link)? });
         let u = self.0.call(Method::POST, &format!("/v1/mysql/databases/{}/users", enc(r#ref)), Some(body))?;
         let parts = BTreeMap::from([("url".to_string(), text(&u, "/url")?), ("user".to_string(), text(&u, "/login")?), ("password".to_string(), text(&u, "/password")?)]);
-        Ok(Issued { expires_at: None, parts, handle: json!({ "name": u["name"] }) })
+        Ok(Issued { expires_at: None, parts, handle: json!({ "name": text(&u, "/name")?.expose() }) })
     }
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some(name) = h["name"].as_str() else { return Ok(()) };
+        let name = named(h, "name", &format!("mysql {ref}"))?;
         self.0.delete_gone(&format!("/v1/mysql/databases/{}/users/{}", enc(r#ref), enc(name)))
     }
 }
@@ -2119,8 +2116,8 @@ impl LinkProvider for Queue {
         Ok(Issued { expires_at: None, parts, handle: json!({ "user": user }) })
     }
     /// Deletes the user, which closes its connections and drops its permissions.
-    fn revoke(&self, _: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some(user) = h["user"].as_str() else { return Ok(()) };
+    fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
+        let user = named(h, "user", &format!("queue {ref}"))?;
         if !Self::ours(user) {
             return Err(Error::Internal("a lease names a queue user roll didn't make".into()));
         }
@@ -2359,7 +2356,7 @@ impl LinkProvider for Search {
         Err(Error::BadRequest("search keys can't be renewed: resolve again for a new key".into()))
     }
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some(id) = h["id"].as_str() else { return Ok(()) };
+        let id = named(h, "id", &format!("search {ref}"))?;
         self.0.delete_gone(&format!("/v1/search/clusters/{}/keys/{}", enc(r#ref), enc(id)))
     }
 }
@@ -6040,5 +6037,20 @@ mod tests {
         assert!(roll_secrets::Keyring::new(&key, None).is_ok());
         let wrong = kms.unwrap(&b64(b"other"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap_err();
         assert_eq!(wrong, "KMS couldn't decrypt the deployment key: InvalidCiphertextException");
+    }
+
+    /// What names no credential isn't ended, whatever the kind: it may still work. No product is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handle_that_names_nothing_ends_nothing() {
+        use super::{Api, LinkProvider, Postgres, link_provider};
+        let api = Api::default();
+        let postgres: Arc<dyn LinkProvider> = Arc::new(Postgres(api.clone(), None, None));
+        let kinds = ["bucket", "stream", "sqlite", "mysql", "queue", "search"].map(|k| link_provider(&api, k, None).unwrap());
+        for p in kinds.iter().chain([&postgres]) {
+            for handle in [Json::Null, json!({}), json!({ "id": "", "username": "", "user": "", "name": "", "role": "", "endpoint": "" }), json!({ "of_a_later_release": "k-1" })] {
+                let why = p.revoke("r-1", &handle).unwrap_err().to_string();
+                assert!(why.contains("doesn't say which it is") && why.contains("r-1"), "{} {handle}: {why}", p.kind());
+            }
+        }
     }
 }

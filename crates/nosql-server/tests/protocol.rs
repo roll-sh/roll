@@ -1110,3 +1110,31 @@ async fn the_engine_authenticates_the_platform_superuser() {
         assert!(users.iter().any(|u| u[0].as_deref() == Some("bob")), "{d:?}: {users:?}");
     }
 }
+
+/// Once a connection has its database, with a login or without one, a request may be as large as ever.
+#[tokio::test]
+async fn a_large_request_after_the_login() {
+    let cql = format!("SELECT key FROM system.local /* {} */", "x".repeat(1 << 20));
+    for d in ALL {
+        let open = single(d).await;
+        let kept = single_with(d, |c| {
+            c.settings.authenticator = "org.apache.cassandra.auth.PasswordAuthenticator".into();
+            c.superuser = Some(nosql_engine::config::Superuser { name: "admin".into(), password: "pw".into() });
+        }, |_| {}, |_| {})
+        .await;
+        for v in versions(d) {
+            for compression in [None, Some(Compression::Lz4), Some(Compression::Snappy)] {
+                // (v5 has no Snappy.)
+                if *v == Version::V5 && compression == Some(Compression::Snappy) {
+                    continue;
+                }
+                let c = connect(open.addr, *v, compression).await;
+                assert_eq!(rows(c.query(&cql, q()).await.unwrap()).to_vec().len(), 1, "{d:?} {v:?} {compression:?}");
+                let mut cfg = cfg(kept.addr, *v).compression(compression);
+                cfg.credentials = Some(("admin".into(), "pw".into()));
+                let c = Client::connect(cfg).await.unwrap();
+                assert_eq!(rows(c.query(&cql, q()).await.unwrap()).to_vec().len(), 1, "{d:?} {v:?} {compression:?}");
+            }
+        }
+    }
+}

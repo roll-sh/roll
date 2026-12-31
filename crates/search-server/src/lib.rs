@@ -18,6 +18,7 @@
 //! - [`lease`]: cluster ownership for several nodes on one bucket (epochs fence deposed nodes).
 //! - [`audit`]: each cluster's security audit log, kept next to its data.
 //! - [`limits`]: per-tenant rate and byte budgets and the node-wide fair scheduler.
+//! - [`passwords`]: what checking an unknown caller's password may cost.
 //! - [`meta_guard`]: cluster states are saved only if they load again (no unwakeable clusters).
 //! - [`process`]: allocator and kernel tuning so idle nodes stay small (`tune_memory`).
 //! - `search-dev` (`src/bin`) serves one cluster without authentication for local use and the
@@ -41,6 +42,7 @@ pub mod meta_guard;
 pub mod metrics;
 pub mod net;
 pub mod node;
+pub mod passwords;
 pub mod persist;
 pub mod process;
 pub mod store;

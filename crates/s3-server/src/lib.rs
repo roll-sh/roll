@@ -57,6 +57,7 @@ mod sts;
 mod temporary;
 mod torrent;
 mod upload;
+mod uploads;
 mod versioning;
 mod website;
 
@@ -69,6 +70,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use auth::CONTROL_KEY_ID;
 pub use error::store_error;
 pub use notify::{AwsCredentials, Delivery, EventSink, EventStats, Notifier, NotifyConfig, NotifyError, RollDestination};
 pub use replicate_ext::{RuleMetrics, TargetCredentials};
@@ -332,7 +334,7 @@ pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> st
 
 async fn handle(State(server): State<Arc<Server>>, req: Request) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    ctx::dispatch(server, peer, req).await
+    s3_store::named::one_bucket_a_name(ctx::dispatch(server, peer, req)).await
 }
 
 #[cfg(test)]

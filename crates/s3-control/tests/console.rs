@@ -190,3 +190,41 @@ async fn signed_in_users_act_as_themselves() {
     let (s, v) = t.call("GET", "/v1/storage/buckets", tok, None).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("InvalidToken")));
 }
+
+/// Many sign-ins at once: a few are checked at a time, and who finds no room is told so at once, the same for a user who is there
+/// and one who isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_ins_are_checked_a_few_at_a_time() {
+    let t = start().await;
+    t.iam_ok(None, json!({"Action": "CreateUser", "UserName": "alice"})).await;
+    t.iam_ok(None, json!({"Action": "CreateLoginProfile", "UserName": "alice", "Password": "Correct-Horse-9"})).await;
+    let acct = t.store.default_account_id();
+    let url = format!("{}/v1/storage/console/signin", t.api);
+    let sign_in = |user: &str, password: &str| {
+        let req = t.http.post(&url).json(&json!({"account": acct, "user": user, "password": password}));
+        async move {
+            let r = req.send().await.unwrap();
+            let (status, wait) = (r.status().as_u16(), r.headers().get("retry-after").map(|v| v.to_str().unwrap().to_string()));
+            (status, wait, r.json::<Value>().await.unwrap())
+        }
+    };
+    let users = ["alice", "nobody"].into_iter().cycle().take(200);
+    let answers = futures::future::join_all(users.map(|u| async move { (u, sign_in(u, "wrong-Horse-9").await) })).await;
+    let mut refused = [None, None];
+    for (user, (status, wait, body)) in answers {
+        match body["code"].as_str().unwrap() {
+            "InvalidCredentials" => assert_eq!((status, wait), (401, None)),
+            // (Of a user who is there: after so many wrong ones.)
+            "Throttled" => assert_eq!((status, user), (429, "alice")),
+            "Busy" => {
+                assert_eq!((status, wait.as_deref()), (429, Some("5")));
+                refused[usize::from(user == "alice")] = Some(body);
+            }
+            _ => panic!("{user}: {status} {body}"),
+        }
+    }
+    assert!(refused[0].is_some(), "nobody was refused");
+    assert!(refused[1].is_none() || refused[0] == refused[1], "{refused:?}");
+    // There is room again.
+    assert_eq!(sign_in("nobody", "wrong-Horse-9").await.0, 401);
+}

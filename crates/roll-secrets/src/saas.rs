@@ -26,7 +26,7 @@ use crate::access::{Action, Caller, Scope};
 use crate::aws::Aws;
 use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
-use crate::links::{Field, Issued, Link, LinkProvider, Mode};
+use crate::links::{Field, Issued, Link, LinkProvider, Mode, named};
 use crate::sinks::Deliver;
 use crate::{Error, Result, Secrets, Value, audit, cognito, names};
 use code_sql::{Db, OptionalExtension, params};
@@ -934,7 +934,7 @@ impl LinkProvider for Provider {
         if let Some(v) = self.vendor(r#ref)
             && let Some(client) = v.cognito()
         {
-            let Some(secret) = handle["secret_id"].as_str() else { return Ok(()) };
+            let secret = named(handle, "secret_id", &format!("Cognito client {ref}"))?;
             let s = self.cognito_session(r#ref, &client)?;
             return client.delete(self.deliver.as_ref(), &s, secret);
         }

@@ -5,10 +5,11 @@ use crate::engine::{Engine, SqlError};
 use crate::io::{Broken, Io, Wire};
 use crate::node::{Account, Node};
 use crate::resume::{Resume, Rest};
+use crate::told::tell;
 use bytes::{Bytes, BytesMut};
 use mysql_proto::auth::{self, Nonce};
 use mysql_proto::handshake::{Answer, Greeting, Login};
-use mysql_proto::{Error, Writer, cap, response};
+use mysql_proto::{Error, Writer, cap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -89,8 +90,7 @@ impl<E: Engine> Node<E> {
         };
         if let (Some(e), Some(io)) = (refusal, io) {
             let mut w = Writer { out: Vec::new(), seq: greeted.unwrap_or(0) };
-            let state = greeted.is_some().then_some(&*e.state);
-            w.packet(|o| response::error(o, e.code, state, &e.message));
+            tell(&mut w, &e, greeted.is_some());
             let mut wire = Wire::new(io, CancellationToken::new());
             wire.output.packets = w;
             Box::pin(wire.farewell()).await;

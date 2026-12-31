@@ -123,12 +123,26 @@ pub(crate) fn authenticate(ctx: &Ctx) -> Result<Option<Auth>, S3Error> {
             } else {
                 // Checked with the signature; a SigV2 URL has none.
                 let at = ctx.q("X-Amz-Date").and_then(s3_proto::time::parse_amz_date).unwrap_or_default();
+                if [crate::cdn::CDN_KEY_ID, CONTROL_KEY_ID].contains(&key.id.as_str()) {
+                    own_link(ctx, at)?;
+                }
                 Signature::new("REST-QUERY-STRING", scheme, Some(at), ctx.now_s())
             };
             Some(Auth { identity: identity_of(ctx, &key)?, key, verified, signature })
         }
         _ => None,
     })
+}
+
+/// The control plane's key, which signs its presigned URLs.
+pub const CONTROL_KEY_ID: &str = "RKROLLCONTROLPLANE00";
+
+/// A URL that roll presigned at `at` (Unix seconds) is for the bucket that was there then.
+fn own_link(ctx: &Ctx, at: i64) -> Result<(), S3Error> {
+    match ctx.store().bucket(ctx.bucket_name()) {
+        Ok(b) if b.created_at.div_euclid(1000) > at => Err(S3Error::msg(Code::AccessDenied, "The bucket that this URL was signed for is gone.")),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -134,7 +134,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/transfers", get(service_transfers))
         .route("/v1/apps/projects/{project}/transfers", get(project_transfers))
         .route(env, get(get_env).put(put_env).delete(delete_env))
-        .route(&format!("{env}/deploys"), get(deploys).post(create_deploy).layer(DefaultBodyLimit::max(apps.cfg.upload_max)))
+        .route(&format!("{env}/deploys"), get(deploys).post(create_deploy))
         .route(&format!("{env}/registry-login"), post(registry_login))
         .route(&format!("{env}/deploys/{{dep}}"), get(get_deploy))
         .route(&format!("{env}/deploys/{{dep}}/logs"), get(deploy_logs))
@@ -283,7 +283,7 @@ async fn on_owner(State(apps): S, req: Request, next: Next) -> Response {
         }
     }
     let cluster = apps.deps.cluster.clone();
-    cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+    cluster.dispatch_waiting_with(&lease_key(&id), req, |req, guard| crate::public::answered(guard, next.run(req))).await
 }
 
 /// Run a transfer's route on its service's owner (accepting moves the service there). A transfer
@@ -294,7 +294,7 @@ async fn on_transfer_owner(State(apps): S, req: Request, next: Next) -> Response
     };
     let Ok(t) = apps.db(move |s| s.transfer(&tid)).await else { return next.run(req).await };
     let cluster = apps.deps.cluster.clone();
-    cluster.dispatch(&lease_key(&t.service), req, |req, _guard| next.run(req)).await
+    cluster.dispatch_waiting_with(&lease_key(&t.service), req, |req, guard| crate::public::answered(guard, next.run(req))).await
 }
 
 async fn offer_transfer(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
@@ -1546,14 +1546,19 @@ fn with_override(mut b: Value, headers: &HeaderMap) -> crate::Result<Value> {
     Ok(b)
 }
 
+/// The most bytes of a deploy that brings no archive: a revision or an image by name, a message and some switches.
+const DEPLOY_JSON: usize = 64 << 10;
+
 /// JSON (`NewDeploy`), or a gzipped tar of the tree (`roll up`).
-async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
+async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, req: Request) -> R {
     let actor = actor(&ext);
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Code from outside the service's own source (a tree or an image uploaded, an image the caller
     // names) runs with the environment's values, as an exec's command does: asked the same. The
     // service's own image, and the head of the branch the environment follows, are a plain deploy.
     let archive = ct.starts_with("application/gzip") || ct.starts_with("application/x-gzip") || ct.starts_with("application/x-docker-image");
+    let most = if archive { apps.cfg.upload_max } else { DEPLOY_JSON };
+    let b = axum::body::to_bytes(req.into_body(), most).await.map_err(|_| Error::TooLarge(format!("a deploy's body is at most {} KiB, and it has to arrive whole", most >> 10)))?;
     let json = if archive { None } else { serde_json::from_slice::<Value>(&b).ok() };
     let outside = archive
         || match json.as_ref().and_then(|v| v.get("image")).and_then(Value::as_str) {
@@ -2429,7 +2434,7 @@ async fn hook_on_owner(State(apps): S, req: Request, next: Next) -> Response {
         return Error::NotFound(what.into()).into_response();
     }
     let cluster = apps.deps.cluster.clone();
-    cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+    cluster.dispatch_waiting_with(&lease_key(&id), req, |req, guard| crate::public::answered(guard, next.run(req))).await
 }
 
 /// A link's only parameter: what the rows come as (JSON by default). Anything else is a 400 (a

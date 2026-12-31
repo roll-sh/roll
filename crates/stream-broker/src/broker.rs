@@ -629,8 +629,8 @@ impl Broker {
     /// The key `username` names, and with it the stream it belongs to. An error isn't "no such key":
     /// the catalog can't be asked, and whoever signs in is to try again.
     pub fn credential(&self, username: &str) -> anyhow::Result<Option<Credential>> {
-        // Postgres takes no NUL in a text and would answer an error: no key has one.
-        if username.contains('\0') {
+        // Postgres takes no NUL in a text and would answer an error: no key has one, nor so long a name.
+        if username.contains('\0') || username.len() > auth::MAX_LEN {
             return Ok(None);
         }
         self.store.credential(username)

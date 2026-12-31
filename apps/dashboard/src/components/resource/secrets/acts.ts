@@ -58,6 +58,7 @@ const says: Record<string, Act | string> = {
   "lease.issue": "got a login of its own from",
   "lease.renew": "kept its login from",
   "lease.revoke": "ended a login from",
+  "lease.revoke_failed": "couldn't end a login from",
   "project.backup": { does: "took a sealed backup of everything", bare: true },
   "notification.create": { does: "turned on a notification", bare: true },
   "notification.delete": { does: "turned off a notification", bare: true },

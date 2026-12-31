@@ -160,7 +160,8 @@ pub enum Reply {
     Table(crate::api::cat::Table),
     /// Pre-rendered bytes with a content type.
     Raw(u16, String, Bytes),
-    /// A body sent as it is made, with a content type (`_inference/…/_stream`).
+    /// A body sent as it is made, with a content type (`_inference/…/_stream`). Its cluster may move to another node before it ends, so
+    /// it reads nothing of the cluster's and writes nothing to it: only counts (tokens, limits, memory).
     Stream(u16, String, ByteStream),
 }
 

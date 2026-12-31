@@ -10,6 +10,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use budget::{Hold, Share, Who};
 use bytes::Bytes;
 use mq_core::VHost;
 use mq_core::auth::Access;
@@ -259,12 +260,28 @@ fn shape(results: Vec<Value>, batch: bool) -> Value {
     if batch { json!({ "results": results }) } else { results.into_iter().next().unwrap_or(Value::Null) }
 }
 
+/// What requests that publish take of a node, all of them and one user's: their bytes, and the messages they become.
+pub(crate) const ROOM: Share = Share { node: 512 << 20, owner: 192 << 20, database: 192 << 20 };
+/// So long one waits for that.
+const WAITS: Duration = Duration::from_secs(5);
+
+/// Room for `body` and what it's decoded to, for whoever publishes it.
+pub(crate) async fn room(api: &HttpApi, auth: &Auth, body: &[u8]) -> ApiResult<Hold> {
+    let takes = body.len() + budget::json::takes(body);
+    if takes > ROOM.database {
+        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request has too many messages at once: send them in several requests"));
+    }
+    let who = Who::new(&auth.user.name, &auth.user.name);
+    api.room.wait(&who, takes, tokio::time::Instant::now() + WAITS).await.map_err(|_| ApiError::unavailable("too much is being published at once: try again in a moment"))
+}
+
 /// `POST /v1/vhosts/{vhost}/exchanges/{exchange}/publish`
 pub async fn to_exchange(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, exchange)): P<(String, String)>, headers: HeaderMap, body: Bytes) -> Response {
     let path = format!("/v1/vhosts/{vhost}/exchanges/{exchange}/publish");
     let exchange = if exchange == DEFAULT_EXCHANGE { String::new() } else { exchange };
     idempotent(&api, &auth, &path, &headers, &body, async {
         let vh = api.vhost(&auth, &vhost).await?;
+        let _room = room(&api, &auth, &body).await?;
         let (msgs, batch) = message::parse_publish(&body)?;
         Ok(shape(publish_messages(&api, &auth, &vh, &exchange, None, msgs).await?, batch))
     })
@@ -276,6 +293,7 @@ pub async fn to_queue(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, que
     let path = format!("/v1/vhosts/{vhost}/queues/{queue}/messages");
     idempotent(&api, &auth, &path, &headers, &body, async {
         let vh = api.vhost(&auth, &vhost).await?;
+        let _room = room(&api, &auth, &body).await?;
         let (msgs, batch) = message::parse_publish(&body)?;
         Ok(shape(publish_messages(&api, &auth, &vh, "", Some(&queue), msgs).await?, batch))
     })

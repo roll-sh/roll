@@ -136,4 +136,10 @@ INSERT INTO z2 SELECT * FROM z WHERE id = 2;
 INSERT IGNORE INTO z2 SELECT * FROM z;
 SELECT * FROM z2 ORDER BY id;
 CREATE TABLE z3 SELECT zd FROM z;
+-- A text that is no number is shown, and goes into a variable as the DECIMAL.
+-- with: 'n/a'
+SELECT id, IF(n IS NULL, ?, n) x FROM k ORDER BY id;
+-- with: 'n/a'
+SELECT IF(n IS NULL, ?, n) INTO @o FROM k WHERE id = 3;
+SELECT @o + 0;
 DROP TABLE k, w, z, z2;

@@ -3,6 +3,7 @@
 
 use super::fleet::{Fleet, Kind, OPEN_WAIT};
 use bytes::Bytes;
+use futures::StreamExt;
 use s3_store::{Backend, BlobAttrs, BlobSse, ByteStream, CopySource, Listed, Uploaded, UploadedPart};
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ pub const HANDOFF: &[u8] = br#""kind":"handoff""#;
 /// And a new owner's.
 const TAKEOVER: &[u8] = br#""kind":"takeover""#;
 
-/// Object storage that holds what a test asks it to: the next blobs stored, and a handoff's or
+/// Object storage that holds what a test asks it to: the next blobs stored, the second half of what is read of them, and a handoff's or
 /// a new owner's entry in the metadata log.
 pub struct Held {
     inner: Arc<dyn Backend>,
@@ -23,6 +24,10 @@ pub struct Held {
     pub blobs: AtomicUsize,
     pub blobs_waiting: AtomicUsize,
     pub blobs_go: watch::Sender<bool>,
+    /// A read of more than 1 MiB waits half way, until `reads_go`.
+    pub reads: AtomicBool,
+    pub reads_waiting: Arc<AtomicUsize>,
+    pub reads_go: watch::Sender<bool>,
     /// The next handoff's entry waits, until `handoff_go`.
     pub handoff: AtomicBool,
     pub handoff_waiting: AtomicBool,
@@ -48,6 +53,9 @@ impl Held {
                 blobs: AtomicUsize::new(0),
                 blobs_waiting: AtomicUsize::new(0),
                 blobs_go: watch::channel(false).0,
+                reads: AtomicBool::new(false),
+                reads_waiting: Arc::default(),
+                reads_go: watch::channel(false).0,
                 handoff: AtomicBool::new(false),
                 handoff_waiting: AtomicBool::new(false),
                 handoff_go: watch::channel(false).0,
@@ -98,7 +106,26 @@ impl Backend for Held {
     }
 
     async fn get_blob(&self, key: &str, range: Option<Range<u64>>, sse: Option<&BlobSse>) -> anyhow::Result<Option<(u64, ByteStream)>> {
-        self.inner.get_blob(key, range, sse).await
+        let got = self.inner.get_blob(key, range, sse).await?;
+        if !self.reads.load(Ordering::SeqCst) {
+            return Ok(got);
+        }
+        Ok(got.map(|(len, body)| {
+            let (waiting, go) = (self.reads_waiting.clone(), self.reads_go.subscribe());
+            let held = body.scan(0, move |sent, b| {
+                let half = len > 1 << 20 && *sent < len / 2;
+                *sent += b.as_ref().map_or(0, |b| b.len() as u64);
+                let (waits, waiting, mut go) = (half && *sent >= len / 2, waiting.clone(), go.clone());
+                async move {
+                    if waits {
+                        waiting.fetch_add(1, Ordering::SeqCst);
+                        go.wait_for(|go| *go).await.unwrap();
+                    }
+                    Some(b)
+                }
+            });
+            (len, held.boxed())
+        }))
     }
 
     async fn head(&self, key: &str) -> anyhow::Result<Option<Listed>> {
