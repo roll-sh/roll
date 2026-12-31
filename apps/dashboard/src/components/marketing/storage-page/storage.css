@@ -1,0 +1,609 @@
+/* The storage page (page.tsx): a desk with files on it, in the page's own colours. The files and the
+   bots are the only ones with colours of their own. Every class starts with `st-`. */
+.st-page {
+  --st-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  /* The site's header. */
+  --st-bar: 65px;
+  --st-gutter: 48px;
+  overflow-x: clip;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.st-page canvas {
+  display: block;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.st-page button {
+  cursor: pointer;
+}
+.st-page :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.st-go, .st-line {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 8px;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  transition: transform 0.15s var(--st-ease), background-color 0.15s, border-color 0.15s;
+}
+.st-go {
+  background: var(--fg);
+  color: var(--bg);
+}
+.st-go:hover {
+  background: color-mix(in oklab, var(--fg) 85%, transparent);
+}
+.st-line {
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+}
+.st-line:hover {
+  border-color: var(--subtle);
+}
+.st-go:active, .st-line:active {
+  transform: scale(0.97);
+}
+.st-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.st-cmd {
+  font: 400 13px/1.5 var(--font-mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.st-cmd b {
+  font-weight: 500;
+  color: var(--fg);
+}
+
+/* the desk */
+.st-desk {
+  position: relative;
+  height: calc(100svh - var(--st-bar));
+  min-height: 600px;
+  overflow: clip;
+}
+.st-desk canvas {
+  width: 100%;
+  height: 100%;
+  touch-action: pan-y;
+}
+/* The headline until its letters lie on the desk, where they'll lie. */
+.st-title {
+  position: absolute;
+  left: 6.4vw;
+  top: 3.5%;
+  font-size: min(15vw, calc((100svh - var(--st-bar)) * 0.235));
+  font-weight: 700;
+  line-height: 0.9;
+  letter-spacing: -0.042em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.st-title span {
+  display: block;
+}
+.st-title .st-br-tall {
+  display: none;
+}
+.st-desk[data-drawn] .st-title {
+  opacity: 0;
+}
+.st-files button {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.st-slip {
+  position: absolute;
+  left: max(var(--st-gutter), calc((100% - 90rem) / 2 + var(--st-gutter)));
+  bottom: 32px;
+  width: 650px;
+  padding: 20px 22px 14px 24px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 28px;
+  align-items: center;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.st-slip p {
+  font-size: 17px;
+  line-height: 1.42;
+  letter-spacing: -0.015em;
+  text-wrap: pretty;
+}
+.st-slip .st-note {
+  margin-top: 8px;
+  font-size: 13px;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.st-slip .st-say {
+  grid-column: 1 / -1;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-2);
+  font: 400 12.5px/1.45 var(--font-mono);
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.st-coarse {
+  display: none;
+}
+@media (pointer: coarse) {
+  .st-coarse {
+    display: inline;
+  }
+  .st-fine {
+    display: none;
+  }
+}
+.st-all {
+  position: absolute;
+  right: calc(12vw + 172px);
+  bottom: 32px;
+  height: 44px;
+  padding: 0 20px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  transition: transform 0.2s var(--st-ease), border-color 0.15s;
+}
+.st-all:hover {
+  border-color: var(--subtle);
+}
+.st-all:active {
+  transform: scale(0.96);
+}
+
+/* saved over it */
+.st-over {
+  position: relative;
+  height: 860px;
+  max-width: 90rem;
+  margin: 0 auto;
+}
+.st-over canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.st-over-text {
+  position: relative;
+  width: min(40vw, 560px);
+  padding: 84px 0 0 var(--st-gutter);
+  pointer-events: none;
+}
+.st-over-text button {
+  pointer-events: auto;
+}
+.st-over h2 {
+  font-size: clamp(38px, 4.1vw, 62px);
+  line-height: 1;
+  letter-spacing: -0.05em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+.st-over-text p:not(.st-cmd) {
+  margin-top: 20px;
+  max-width: 27em;
+  font-size: 17px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.st-over .st-row {
+  margin-top: 24px;
+}
+.st-over .st-cmd {
+  margin-top: 20px;
+  max-width: 440px;
+  min-height: 40px;
+}
+
+/* the week, and the branch */
+.st-week, .st-branch {
+  position: relative;
+  border-top: 1px solid var(--line);
+}
+.st-week canvas, .st-branch canvas {
+  width: 100%;
+  height: max(600px, calc(100svh - var(--st-bar)));
+  max-height: 1100px;
+  touch-action: pan-y;
+}
+.st-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  min-height: 76px;
+  padding: 16px max(var(--st-gutter), calc((100% - 90rem) / 2 + var(--st-gutter)));
+  border-top: 1px solid var(--line);
+}
+.st-strip :is(.st-go, .st-line) {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.st-tabs {
+  position: absolute;
+  right: 0;
+  top: 40px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+.st-tabs button {
+  height: 40px;
+  padding: 0 16px 0 14px;
+  border: 1px solid var(--line-2);
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  transition: padding 0.25s var(--st-ease), background-color 0.2s;
+}
+.st-tabs span + span {
+  display: none;
+}
+.st-tabs button:hover {
+  padding-right: 26px;
+}
+.st-tabs button[aria-current] {
+  background: var(--fg);
+  color: var(--bg);
+  padding-right: 34px;
+}
+.st-tabs button:focus-visible {
+  outline-offset: -4px;
+  outline-color: currentColor;
+}
+
+/* your own tool */
+.st-tools {
+  border-top: 1px solid var(--line);
+  overflow: clip;
+}
+.st-tools-in {
+  max-width: 90rem;
+  margin: 0 auto;
+  padding: 0 var(--st-gutter);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  gap: 40px;
+  min-height: 760px;
+}
+.st-tools-l {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 92px 0 72px;
+}
+.st-tools h2 {
+  max-width: 19em;
+  font-size: 27px;
+  line-height: 1.2;
+  font-weight: 550;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+.st-names {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin: 26px 0 auto -4px;
+}
+.st-names button {
+  font-size: clamp(56px, 7vw, 100px);
+  line-height: 0.98;
+  font-weight: 680;
+  letter-spacing: -0.06em;
+  color: var(--subtle);
+  transition: color 0.2s, transform 0.3s var(--st-ease);
+  transform-origin: left;
+}
+.st-names button:hover {
+  color: var(--muted);
+}
+.st-names button[aria-pressed="true"] {
+  color: var(--fg);
+  transform: translateX(14px);
+}
+.st-tools .st-go {
+  margin-top: 44px;
+}
+.st-tools-r {
+  position: relative;
+}
+/* A LiveBot's box, which building.css sets on its own page. */
+.st-juno {
+  position: absolute;
+  left: 50%;
+  bottom: 208px;
+  width: min(80%, 460px);
+  aspect-ratio: 1;
+  transform: translateX(-50%);
+}
+.st-juno canvas {
+  position: absolute;
+  left: -20%;
+  top: -20%;
+  width: 140%;
+  height: 140%;
+  max-width: none;
+  pointer-events: none;
+}
+.st-paper {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -24px;
+  height: 300px;
+  padding: 44px 34px 40px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px 12px 0 0;
+  background: var(--panel);
+  transform: rotate(-1.4deg);
+}
+.st-paper i {
+  position: absolute;
+  top: -20px;
+  width: 74px;
+  height: 50px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--bot-pink) 84%, #000);
+}
+.st-paper i:nth-child(1) {
+  left: 12%;
+  transform: rotate(-8deg);
+}
+.st-paper i:nth-child(2) {
+  right: 12%;
+  transform: rotate(8deg);
+}
+.st-paper pre {
+  font: 400 clamp(13px, 1.12vw, 16px) / 1.7 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.st-paper mark {
+  background: none;
+  color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .st-paper pre {
+    animation: st-put 0.26s var(--st-ease);
+  }
+}
+@keyframes st-put {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-page * {
+    transition: none !important;
+  }
+}
+
+@media (min-width: 720px) and (max-width: 1100px) {
+  .st-page {
+    --st-gutter: 32px;
+  }
+  .st-slip {
+    width: auto;
+    right: calc(12vw + 356px);
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .st-slip .st-go {
+    justify-self: start;
+  }
+  .st-slip .st-say {
+    margin-top: 0;
+  }
+  .st-strip .st-row {
+    flex: none;
+    flex-wrap: nowrap;
+  }
+  .st-paper {
+    padding: 44px 24px 40px;
+  }
+  .st-paper pre {
+    font-size: 12px;
+  }
+}
+/* A tall tablet: the desk ends under its files, with no empty table between them and the headline. */
+@media (min-width: 720px) and (max-width: 1100px) and (orientation: portrait) {
+  .st-desk {
+    height: min(calc(100svh - var(--st-bar)), 104vw);
+  }
+  .st-title {
+    font-size: 15vw;
+  }
+}
+/* Side by side again, so the slip is low enough for the headline over it. */
+@media (min-width: 900px) and (max-width: 1100px) {
+  .st-slip {
+    grid-template-columns: 1fr auto;
+    gap: 0 20px;
+    bottom: 22px;
+  }
+  .st-slip p {
+    font-size: 15px;
+  }
+  .st-slip .st-say {
+    margin-top: 12px;
+  }
+}
+
+/* Below this the portrait is under its words (portrait.ts has the same number). */
+@media (max-width: 899px) {
+  .st-over {
+    height: auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .st-over-text {
+    order: -1;
+    width: auto;
+    padding: 64px var(--st-gutter) 24px;
+  }
+  .st-over canvas {
+    position: static;
+    height: min(calc(108vw + 150px), 860px);
+  }
+  .st-tools-in {
+    display: block;
+  }
+  .st-tools-l {
+    padding: 56px 0 0;
+  }
+  .st-names {
+    margin-bottom: 0;
+  }
+  .st-tools .st-go {
+    margin-top: 28px;
+  }
+  .st-tools-r {
+    height: 520px;
+    margin-top: 20px;
+  }
+  .st-names button {
+    font-size: clamp(56px, 10vw, 84px);
+  }
+  .st-paper {
+    padding: 44px 34px 40px;
+  }
+  .st-paper pre {
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 719px) {
+  .st-page {
+    --st-gutter: 20px;
+    /* What the slip under the desk takes. */
+    --st-below: 260px;
+    --st-tall: max(430px, calc(100svh - var(--st-bar) - var(--st-below)));
+  }
+  .st-desk {
+    height: auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .st-desk canvas {
+    flex: none;
+    height: var(--st-tall);
+  }
+  .st-title {
+    left: 5.5vw;
+    top: calc(var(--st-tall) * 0.05);
+    font-size: min(20vw, calc(var(--st-tall) * 0.115));
+  }
+  .st-title .st-br-tall {
+    display: inline;
+  }
+  .st-title .st-br-wide {
+    display: none;
+  }
+  .st-slip {
+    position: static;
+    width: auto;
+    display: block;
+    padding: 20px 20px 22px;
+    border-width: 1px 0 0;
+    border-radius: 0;
+  }
+  .st-slip p {
+    font-size: 16px;
+  }
+  .st-slip .st-go {
+    margin-top: 16px;
+  }
+  .st-all {
+    right: auto;
+    left: 16px;
+    bottom: auto;
+    top: calc(var(--st-tall) - 58px);
+  }
+  .st-over-text {
+    padding-top: 52px;
+  }
+  .st-strip {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+    padding-bottom: 20px;
+  }
+  .st-strip .st-cmd {
+    min-height: 39px;
+  }
+  .st-strip > .st-line, .st-strip .st-row {
+    width: 100%;
+  }
+  .st-strip :is(.st-go, .st-line) {
+    flex: 1;
+    height: 44px;
+    min-height: 44px;
+  }
+  .st-strip > .st-line {
+    flex: none;
+  }
+  .st-week canvas, .st-branch canvas {
+    height: max(560px, calc(100svh - var(--st-bar) - 110px));
+  }
+  .st-tabs {
+    left: 0;
+    top: 0;
+    flex-direction: row;
+    gap: 0;
+  }
+  .st-tabs button, .st-tabs button:hover, .st-tabs button[aria-current] {
+    flex: 1;
+    height: 44px;
+    padding: 0;
+    border-radius: 0;
+    font-size: 12px;
+    border-width: 0 0 1px;
+  }
+  .st-tabs span:first-child {
+    display: none;
+  }
+  .st-tabs span + span {
+    display: inline;
+  }
+  .st-paper {
+    left: -6px;
+    right: -6px;
+    padding: 42px 18px 40px;
+  }
+  .st-paper pre {
+    font-size: min(13px, 2.8vw);
+  }
+}

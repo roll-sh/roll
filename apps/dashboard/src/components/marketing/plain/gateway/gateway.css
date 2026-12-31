@@ -1,0 +1,511 @@
+/* The Gateway page: plans as batteries, two reels, a pass, and the batteries again at the end. */
+.pl-gw-battery {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  padding: clamp(0.4rem, 0.9vw, 0.75rem);
+  border: 2px solid var(--subtle);
+  border-radius: clamp(0.75rem, 1.6vw, 1.5rem);
+  background: var(--panel);
+  color: var(--fg);
+  transition: border-color 0.3s, opacity 0.3s;
+}
+.pl-gw-battery > span:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  padding: 0.5rem 0.25rem 0.875rem;
+  font-size: clamp(1rem, 1.6vw, 1.5rem);
+  letter-spacing: -0.035em;
+}
+.pl-gw-battery b {
+  font-weight: 600;
+}
+.pl-gw-battery svg {
+  flex: none;
+  width: clamp(1.4rem, 2.2vw, 2.1rem);
+  height: clamp(1.4rem, 2.2vw, 2.1rem);
+}
+.pl-gw-battery > span:last-child {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pl-gw-battery i {
+  flex: 1;
+  min-height: 0;
+  background: var(--panel-2);
+  transition: background 0.35s;
+}
+.pl-gw-battery i:last-child {
+  border-radius: 0 0 clamp(0.4rem, 0.9vw, 0.85rem) clamp(0.4rem, 0.9vw, 0.85rem);
+}
+.pl-gw-battery i[data-on] {
+  background: var(--subtle);
+}
+.pl-gw-battery[data-state="used"] {
+  border-color: var(--fg);
+}
+.pl-gw-battery[data-state="used"] i[data-on] {
+  background: var(--fg);
+}
+.pl-gw-battery[data-low] i[data-on] {
+  background: var(--danger);
+}
+.pl-gw-battery[data-state="paused"] {
+  border-style: dashed;
+}
+.pl-gw-battery[data-state="paused"] i {
+  opacity: 0.35;
+}
+
+/* The first screen: the bots stand on the one they work off. */
+.pl-gw-scene {
+  margin-top: 1.5rem;
+  padding-bottom: 2.5rem;
+}
+.pl-gw-plans {
+  --g: clamp(0.625rem, 1.8vw, 1.75rem);
+  --bot: clamp(4rem, 6vw, 5.75rem);
+  position: relative;
+  padding-top: calc(var(--bot) * 0.86);
+}
+.pl-gw-crew {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+}
+.pl-gw-crew > span {
+  position: absolute;
+  top: 0;
+  left: calc(var(--at) * (100% + var(--g)) / 4 + (100% - 3 * var(--g)) / 8 + (var(--i) - 1.5) * var(--bot) * 0.98);
+  width: var(--bot);
+  transition: left 0.56s cubic-bezier(0.4, 0.1, 0.4, 1) calc(var(--d) * 90ms);
+}
+.pl-gw-crew > span > span {
+  display: block;
+}
+.pl-gw-plans ul {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--g);
+}
+.pl-gw-plans li > button {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: clamp(13rem, calc(100svh - 41rem), 22rem);
+  padding-top: 0.75rem;
+  border-radius: clamp(0.75rem, 1.6vw, 1.5rem);
+}
+.pl-gw-plans li > button::before,
+.pl-gw-yours li::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 27%;
+  right: 27%;
+  height: 0.75rem;
+  border-radius: 0.35rem 0.35rem 0 0;
+  background: var(--subtle);
+  transition: background 0.3s;
+}
+.pl-gw-plans li[data-state="used"] > button::before,
+.pl-gw-yours li::before {
+  background: var(--fg);
+}
+@media (hover: hover) {
+  .pl-gw-plans li:not([data-state="used"]) > button:hover .pl-gw-battery {
+    border-color: var(--muted);
+  }
+}
+.pl-gw-plans li p {
+  margin-top: 0.75rem;
+  font-size: 14px;
+  line-height: 1.35;
+  text-align: center;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.pl-gw-plans li[data-state="used"] p {
+  color: var(--fg);
+}
+.pl-gw-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem 1.25rem;
+  margin-top: 1.5rem;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+/* Two reels. */
+.pl-gw-reels {
+  --row: clamp(3.25rem, 8.2vw, 8rem);
+  position: relative;
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: clamp(1rem, 4vw, 4rem);
+}
+.pl-gw-reel {
+  position: relative;
+  height: calc(var(--row) * 3);
+  overflow: hidden;
+  font-size: clamp(1.65rem, 5.6vw, 5.5rem);
+  letter-spacing: -0.055em;
+  font-weight: 600;
+}
+.pl-gw-reels::before {
+  content: "";
+  position: absolute;
+  inset: var(--row) 0;
+  border-block: 1px solid var(--line-2);
+}
+.pl-gw-reel > div {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  transform: translateY(calc((1 - var(--at)) * var(--row)));
+  transition: transform 0.7s var(--pl-out);
+}
+.pl-gw-reel button {
+  display: flex;
+  align-items: center;
+  gap: 0.32em;
+  height: var(--row);
+  padding-inline: 0.12em;
+  border-radius: 0.75rem;
+  white-space: nowrap;
+  color: var(--muted);
+  transition: color 0.3s, opacity 0.4s;
+}
+.pl-gw-reel button:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.pl-gw-reel:first-child button {
+  justify-content: flex-end;
+}
+.pl-gw-reel button[aria-checked="true"] {
+  color: var(--fg);
+}
+.pl-gw-reel button[data-far="1"] > svg {
+  opacity: 0.5;
+}
+.pl-gw-reel button[data-far="2"] {
+  opacity: 0;
+}
+.pl-gw-reel svg {
+  flex: none;
+  width: 0.82em;
+  height: 0.82em;
+}
+.pl-gw-mixed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem 1.75rem;
+  margin-top: 2.5rem;
+  font-size: clamp(1.15rem, 1.7vw, 1.5rem);
+  letter-spacing: -0.03em;
+}
+.pl-gw-mixed b {
+  font-weight: 600;
+}
+.pl-gw-connect {
+  display: grid;
+  gap: 1rem clamp(2rem, 5vw, 5rem);
+  margin-top: 2.5rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--line);
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.pl-gw-connect code {
+  font-size: 0.9em;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.pl-gw-connect p:first-child > code:first-child {
+  display: block;
+  font-size: 1.05rem;
+}
+@media (min-width: 48rem) {
+  .pl-gw-connect {
+    grid-template-columns: 1fr 1fr;
+    align-items: end;
+  }
+}
+
+/* A pass, and the stub that's torn off it. */
+.pl-gw-pass {
+  --cut: 0.9rem;
+  --faint: color-mix(in oklab, var(--bg) 68%, var(--fg));
+  display: flex;
+  color: var(--bg);
+}
+.pl-gw-ticket,
+.pl-gw-stub {
+  background: var(--fg);
+  padding: clamp(1.25rem, 2.8vw, 2.75rem);
+}
+.pl-gw-ticket {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2rem;
+  border-radius: 1.25rem 0 0 1.25rem;
+  mask: radial-gradient(circle var(--cut) at 100% 0, #0000 98%, #000) top / 100% 51% no-repeat, radial-gradient(circle var(--cut) at 100% 100%, #0000 98%, #000) bottom / 100% 51% no-repeat;
+}
+.pl-gw-stub {
+  position: relative;
+  flex: 0 0 clamp(16rem, 27%, 23rem);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  border-radius: 0 1.25rem 1.25rem 0;
+  transform-origin: 0 100%;
+  transition: transform 0.6s var(--pl-out);
+  mask: radial-gradient(circle var(--cut) at 0 0, #0000 98%, #000) top / 100% 51% no-repeat, radial-gradient(circle var(--cut) at 0 100%, #0000 98%, #000) bottom / 100% 51% no-repeat;
+}
+.pl-gw-stub::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 1.75rem;
+  bottom: 1.75rem;
+  border-left: 2px dashed var(--faint);
+}
+.pl-gw-pass[data-phase="torn"] .pl-gw-stub {
+  transform: translate(0.5rem, 0.75rem) rotate(4deg);
+}
+.pl-gw-ticket label span,
+.pl-gw-ticket [role="group"] > span {
+  display: block;
+  font-size: 14px;
+  color: var(--faint);
+}
+.pl-gw-ticket input {
+  width: 100%;
+  background: none;
+  font-size: clamp(3.75rem, 10vw, 10rem);
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.065em;
+  color: inherit;
+  outline: none;
+  border-bottom: 2px solid transparent;
+}
+.pl-gw-ticket input:focus-visible {
+  border-color: var(--bg);
+}
+.pl-gw-pass[data-phase="torn"] input {
+  text-decoration: line-through;
+  text-decoration-thickness: 0.05em;
+}
+.pl-gw-ticket > div {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+.pl-gw-ticket [role="group"] button {
+  display: block;
+  min-height: 2.25rem;
+  font-size: clamp(1rem, 1.45vw, 1.3rem);
+  letter-spacing: -0.03em;
+  text-align: left;
+  color: var(--faint);
+  border-radius: 0.25rem;
+}
+.pl-gw-ticket [role="group"] button[aria-pressed="true"] {
+  font-weight: 600;
+  color: var(--bg);
+}
+@media (hover: hover) {
+  .pl-gw-ticket [role="group"] button:not(:disabled):hover {
+    color: var(--bg);
+  }
+}
+.pl-gw-stub .ab-bot {
+  width: clamp(6rem, 11vw, 10rem);
+}
+.pl-gw-stub p {
+  margin-top: 0.75rem;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+.pl-gw-stub strong {
+  margin: 1rem 0 1.25rem;
+  font-size: clamp(1.9rem, 2.9vw, 2.75rem);
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.05em;
+  font-variant-numeric: tabular-nums;
+}
+.pl-gw-stub small {
+  display: block;
+  margin-top: 0.4rem;
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--faint);
+}
+.pl-gw-stub button {
+  width: 100%;
+  height: 3rem;
+  margin-top: auto;
+  border-radius: 0.5rem;
+  font-size: 15px;
+  font-weight: 500;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* The plans somebody has, along the bottom. */
+.pl-gw-have {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+  max-width: 54rem;
+  margin: 2.25rem auto 0;
+}
+.pl-gw-have svg {
+  width: 1.4rem;
+  height: 1.4rem;
+  color: var(--fg);
+}
+.pl-gw-where {
+  max-width: 38rem;
+  margin: 1.5rem auto 0;
+  font-size: 14px;
+  line-height: 1.6;
+  text-wrap: balance;
+  color: var(--muted);
+}
+.pl-gw-yours {
+  display: flex;
+  justify-content: center;
+  gap: clamp(0.375rem, 1.6vw, 1.75rem);
+  height: clamp(17rem, 27vw, 25rem);
+  margin-top: clamp(2.5rem, 5vw, 4.5rem);
+  padding-inline: clamp(1.25rem, 3vw, 3rem);
+}
+.pl-gw-yours li {
+  position: relative;
+  flex: 0 1 19rem;
+  min-width: 0;
+  margin-top: clamp(4rem, 9vw, 8.5rem);
+}
+.pl-gw-yours li::before {
+  top: -0.75rem;
+}
+.pl-gw-yours .ab-bot {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 0.3rem);
+  width: min(clamp(4rem, 9vw, 8.5rem), 100%);
+  translate: -50% 0;
+}
+.pl-gw-yours .pl-gw-battery {
+  height: 120%;
+}
+.pl-gw-yours[data-many] b {
+  display: none;
+}
+
+@media (max-width: 47.99rem) {
+  .pl-gw-plans {
+    --bot: 2.5rem;
+    --g: 0.5rem;
+  }
+  .pl-gw-crew > span:nth-child(3) {
+    display: none;
+  }
+  .pl-gw-crew > span {
+    left: calc(var(--at) * (100% + var(--g)) / 4 + (100% - 3 * var(--g)) / 8 + (var(--i) - 1) * var(--bot) * 0.98);
+  }
+  .pl-gw-plans li > button {
+    height: 15rem;
+  }
+  .pl-gw-battery > span:first-child {
+    flex-direction: column;
+    gap: 0.375rem;
+    font-size: 13.5px;
+    letter-spacing: -0.02em;
+  }
+  .pl-gw-battery svg {
+    width: 1.75rem;
+    height: 1.75rem;
+  }
+  .pl-gw-plans li p {
+    min-height: 4.1em;
+    font-size: 12.5px;
+  }
+  .pl-gw-tools {
+    margin-top: 0.75rem;
+    text-align: center;
+  }
+  .pl-gw-reels {
+    gap: 1rem;
+  }
+  .pl-gw-pass {
+    flex-direction: column;
+  }
+  .pl-gw-ticket {
+    border-radius: 1.25rem 1.25rem 0 0;
+    padding-bottom: 2rem;
+    mask: radial-gradient(circle var(--cut) at 0 100%, #0000 98%, #000) left / 51% 100% no-repeat, radial-gradient(circle var(--cut) at 100% 100%, #0000 98%, #000) right / 51% 100% no-repeat;
+  }
+  .pl-gw-ticket > div {
+    gap: 1.25rem 0.75rem;
+    grid-template-columns: 1fr 1fr;
+  }
+  .pl-gw-stub {
+    flex: none;
+    border-radius: 0 0 1.25rem 1.25rem;
+    padding-top: 2rem;
+    mask: radial-gradient(circle var(--cut) at 0 0, #0000 98%, #000) left / 51% 100% no-repeat, radial-gradient(circle var(--cut) at 100% 0, #0000 98%, #000) right / 51% 100% no-repeat;
+  }
+  .pl-gw-stub::before {
+    inset: 0 1.75rem auto;
+    border-left: 0;
+    border-top: 2px dashed var(--faint);
+  }
+  .pl-gw-pass[data-phase="torn"] .pl-gw-stub {
+    transform: translate(0.25rem, 1rem) rotate(2.5deg);
+  }
+  .pl-gw-have .pl-logo {
+    height: 2.75rem;
+  }
+  .pl-gw-yours li {
+    flex-basis: 8rem;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-gw-yours li {
+    animation: pl-gw-rise 0.6s var(--pl-out);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pl-gw-crew > span,
+  .pl-gw-reel > div,
+  .pl-gw-stub {
+    transition: none;
+  }
+}
+@keyframes pl-gw-rise {
+  from {
+    transform: translateY(60%);
+  }
+}

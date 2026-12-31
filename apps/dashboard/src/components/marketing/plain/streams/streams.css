@@ -1,0 +1,463 @@
+/* The Streams page. The river first: the canvas, and the bots' places on its bank. */
+.pl-st-river {
+  --high: clamp(31rem, 37vw, 44rem);
+  position: relative;
+  margin-top: 0.5rem;
+  padding-bottom: 3.5rem;
+}
+.pl-st-water {
+  position: relative;
+  height: var(--high);
+}
+.pl-st-water canvas,
+.pl-st-sea canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.pl-st-bank {
+  position: absolute;
+  z-index: 1;
+  top: calc(var(--high) * 0.5);
+  left: 14%;
+  right: 5%;
+  translate: 0 -50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(1rem, 2.6vw, 3rem);
+  pointer-events: none;
+}
+.pl-st-bank button {
+  pointer-events: auto;
+}
+.pl-st-bank ul {
+  display: flex;
+  gap: clamp(1rem, 2.6vw, 3rem);
+}
+.pl-st-bank li {
+  display: grid;
+  justify-items: start;
+  align-content: start;
+  width: clamp(9.5rem, 15vw, 15rem);
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.pl-st-bank li p:first-child {
+  min-height: 2.8em;
+  text-wrap: balance;
+}
+.pl-st-bank b {
+  font-weight: 500;
+  color: var(--fg);
+}
+.pl-st-bank i {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.45rem;
+  border-radius: 50%;
+}
+.pl-st-bank li p:nth-child(2) {
+  margin-top: 0.25rem;
+  font-size: clamp(1.25rem, 1.9vw, 1.75rem);
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.pl-st-bank li p[data-behind] {
+  color: var(--fg);
+}
+.pl-st-bank li button,
+.pl-st-sell {
+  height: 2.25rem;
+  margin-top: 0.625rem;
+  padding-inline: 0.875rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.5rem;
+  background: var(--panel);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--fg);
+  transition: border-color 0.2s, scale 0.15s;
+}
+.pl-st-bank button:hover {
+  border-color: var(--subtle);
+}
+.pl-st-bank .pl-st-sell {
+  flex: none;
+  height: 2.75rem;
+  margin: 0;
+  border-color: var(--fg);
+}
+.pl-st-river figcaption {
+  padding-inline: 1.25rem;
+  text-align: center;
+  font-size: 15px;
+  text-wrap: balance;
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-st-bank button:active {
+    scale: 0.97;
+  }
+}
+@media (min-width: 40rem) and (max-width: 63.99rem) {
+  .pl-st-river {
+    --high: 36rem;
+  }
+  .pl-st-bank {
+    flex-direction: column;
+    left: 16%;
+    right: 3%;
+  }
+  .pl-st-bank li {
+    width: 9rem;
+  }
+  .pl-st-bank li p:first-child {
+    font-size: 13px;
+  }
+}
+@media (max-width: 39.99rem) {
+  .pl-st-river {
+    padding-bottom: 2.5rem;
+  }
+  .pl-st-water {
+    height: 27rem;
+  }
+  .pl-st-bank {
+    position: static;
+    translate: none;
+    flex-direction: column-reverse;
+    align-items: stretch;
+    padding: 0.5rem 1.25rem 1.5rem;
+  }
+  .pl-st-bank ul {
+    display: grid;
+    gap: 0;
+  }
+  .pl-st-bank li {
+    width: auto;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 1rem;
+    align-items: center;
+    padding-block: 0.75rem;
+    border-top: 1px solid var(--line);
+  }
+  .pl-st-bank li p:first-child {
+    min-height: 0;
+  }
+  .pl-st-bank li p:nth-child(2) {
+    grid-row: 2;
+    margin: 0;
+  }
+  .pl-st-bank li button {
+    grid-area: 1 / 2 / span 2;
+    height: 2.75rem;
+    margin: 0;
+  }
+}
+
+/* A game kept as its moves. */
+.pl-st-game {
+  display: grid;
+  gap: 2.5rem;
+}
+.pl-st-game > * {
+  min-width: 0;
+}
+.pl-st-board {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  width: 100%;
+  max-width: 34rem;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: 0.875rem;
+  --square: color-mix(in oklab, var(--fg) 17%, var(--bg));
+  --square-dark: color-mix(in oklab, var(--fg) 8%, var(--bg));
+}
+.pl-st-board > i {
+  background: var(--square);
+}
+.pl-st-board > i[data-dark] {
+  background: var(--square-dark);
+}
+.pl-st-board > i[data-moved] {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.pl-st-board > svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 12.5%;
+  height: 12.5%;
+  translate: calc(var(--x) * 100%) calc(var(--y) * 100%);
+  fill: #1d1d1d;
+  stroke: #b4b4b4;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+.pl-st-board > svg[data-white] {
+  fill: #f6f6f6;
+  stroke: #101010;
+}
+.pl-st-board > svg[data-taken] {
+  opacity: 0;
+  visibility: hidden;
+}
+.pl-st-eye {
+  fill: #8d8d8d;
+  stroke: none;
+}
+[data-white] .pl-st-eye {
+  fill: #101010;
+}
+.pl-st-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+.pl-st-reader {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+}
+.pl-st-reader .ab-bot {
+  flex: none;
+  width: clamp(5.5rem, 9vw, 8rem);
+}
+.pl-st-reader p {
+  display: grid;
+  gap: 0.25rem;
+}
+.pl-st-reader b {
+  font-size: clamp(1.35rem, 2.2vw, 2rem);
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+.pl-st-reader span {
+  font-size: 15px;
+  color: var(--muted);
+}
+.pl-st-moves {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr));
+  gap: 0.375rem;
+}
+.pl-st-moves li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  height: 2.125rem;
+  padding: 0 0.625rem;
+  line-height: 2.125rem;
+  border-radius: 0.5rem;
+  font-size: 14px;
+  white-space: nowrap;
+  color: var(--muted);
+  cursor: pointer;
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line);
+  transition: background 0.2s, color 0.2s;
+}
+.pl-st-moves span {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.pl-st-moves li[data-read] {
+  color: var(--fg);
+  background: color-mix(in oklab, var(--fg) 12%, var(--bg));
+}
+.pl-st-moves li[data-at] {
+  color: var(--bg);
+  background: var(--fg);
+}
+.pl-st-moves li[data-at] span {
+  color: inherit;
+}
+.pl-st-range {
+  display: block;
+  width: 100%;
+  height: 1.75rem;
+  appearance: none;
+  background: none;
+  cursor: grab;
+  border-radius: 99px;
+  touch-action: pan-y;
+}
+.pl-st-range::-webkit-slider-runnable-track {
+  height: 0.5rem;
+  border-radius: 99px;
+  background: linear-gradient(to right, var(--fg) calc(var(--at) * 100%), var(--line-2) calc(var(--at) * 100%));
+}
+.pl-st-range::-moz-range-track {
+  height: 0.5rem;
+  border-radius: 99px;
+  background: linear-gradient(to right, var(--fg) calc(var(--at) * 100%), var(--line-2) calc(var(--at) * 100%));
+}
+.pl-st-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 1.75rem;
+  height: 1.75rem;
+  margin-top: -0.625rem;
+  border-radius: 50%;
+  background: var(--fg);
+  border: 5px solid var(--bg);
+  outline: 1.5px solid var(--fg);
+  outline-offset: -1px;
+}
+.pl-st-range::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+  background: var(--fg);
+  border: 5px solid var(--bg);
+  outline: 1.5px solid var(--fg);
+}
+.pl-st-ran {
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-size: 12.5px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+@media (min-width: 64rem) {
+  .pl-st-game {
+    grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
+    gap: clamp(2.5rem, 5vw, 5rem);
+    align-items: center;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-st-board > svg {
+    transition: translate 0.34s var(--pl-out), opacity 0.2s, visibility 0.2s;
+  }
+}
+
+/* Something to write, and three programs reading it. */
+.pl-st-say {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  max-width: 56rem;
+  margin-inline: auto;
+  padding-bottom: 0.75rem;
+  border-bottom: 2px solid var(--subtle);
+  transition: border-color 0.2s;
+}
+.pl-st-say:focus-within {
+  border-color: var(--accent);
+}
+.pl-st-say input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  font-size: clamp(1.5rem, 4.4vw, 3.5rem);
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  color: var(--fg);
+  outline: none;
+}
+.pl-st-say input::placeholder {
+  color: var(--subtle);
+}
+.pl-st-ways {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 2.5rem;
+}
+.pl-st-ways > li {
+  min-width: 0;
+  overflow: hidden;
+  padding: 1.125rem 1.25rem 1.25rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+}
+.pl-st-ways h3 {
+  font-size: 15px;
+  font-weight: 500;
+}
+.pl-st-ways > li > p {
+  margin-top: 0.75rem;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.pl-st-ways i {
+  font-style: normal;
+}
+.pl-st-ways ol {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: 9.5rem;
+  margin-top: auto;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, transparent, black 2rem);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.pl-st-ways ol li {
+  flex: none;
+  padding-top: 0.35rem;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.pl-st-ways ol li[data-new] {
+  color: var(--fg);
+}
+@media (min-width: 64rem) {
+  .pl-st-ways {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.25rem;
+  }
+  .pl-st-ways ol {
+    height: 12rem;
+  }
+}
+@media (max-width: 63.99rem) {
+  .pl-st-ways ol {
+    height: 8.5rem;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-st-ways ol li[data-new] {
+    animation: pl-st-print 0.5s var(--pl-out);
+  }
+}
+@keyframes pl-st-print {
+  from {
+    transform: translateY(0.75rem);
+    opacity: 0;
+  }
+}
+
+/* The end: the bots in the water. */
+.pl-st-sea {
+  position: relative;
+  height: clamp(20rem, 36vw, 38rem);
+  margin-top: clamp(-6rem, -5vw, -1rem);
+  z-index: -1;
+}
+.pl-st-sea canvas {
+  color: var(--fg);
+}
