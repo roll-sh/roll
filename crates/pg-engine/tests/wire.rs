@@ -1022,7 +1022,8 @@ fn copy_refuses_a_nul_byte() {
         let utf8 = |b: &str| ("22021", format!("invalid byte sequence for encoding \"UTF8\": {b}"));
         for (opts, data, (code, message), line) in [
             ("", &b"1\ta\n2\tb\0c\n3\tc\n"[..], utf8("0x00"), "COPY cn, line 2"),
-            ("CSV", b"1,\"a\nb\"\n2,\"b\n\0\"\n", utf8("0x00"), "COPY cn, line 4"),
+            // (As 18.6 counts: a line's end inside quotes counts from the second row on.)
+            ("CSV", b"1,\"a\nb\"\n2,\"b\n\0\"\n", utf8("0x00"), "COPY cn, line 3"),
             ("", b"1\ta\n2\tb\xffc\n", utf8("0xff"), "COPY cn, line 2"),
             ("", b"1\ta\nx\tb\n2\t\0\n", ("22P02", "invalid input syntax for type integer: \"x\"".into()), "COPY cn, line 2, column i: \"x\""),
         ] {
