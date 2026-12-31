@@ -20,6 +20,7 @@ pub struct ByteSort {
     limit: usize,
     file: BlockFile,
     runs: Vec<(u64, u64)>,
+    n: usize,
 }
 
 /// The least a run has: with less memory there would be hundreds of them, each read through a buffer of its own.
@@ -27,7 +28,7 @@ const LEAST: usize = 4 << 20;
 
 impl ByteSort {
     pub fn new(limit: usize, ctx: &ExecCtx) -> Result<ByteSort> {
-        Ok(ByteSort { data: Vec::new(), held: Vec::new(), limit: limit.max(LEAST), file: BlockFile::create(ctx)?, runs: Vec::new() })
+        Ok(ByteSort { data: Vec::new(), held: Vec::new(), limit: limit.max(LEAST), file: BlockFile::create(ctx)?, runs: Vec::new(), n: 0 })
     }
 
     /// `row` (its parts one after the other) under `key`, which no other row has.
@@ -38,10 +39,15 @@ impl ByteSort {
         row.iter().for_each(|part| self.data.extend_from_slice(part));
         let p = key_prefix(key);
         self.held.push(Held { prefix: [(p >> 64) as u64, p as u64], key: at, row: from, end: self.data.len() });
+        self.n += 1;
         if self.data.len() + self.held.len() * size_of::<Held>() > self.limit {
             self.spill()?;
         }
         Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
     }
 
     fn sort(&mut self) {

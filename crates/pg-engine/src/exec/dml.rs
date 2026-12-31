@@ -5080,6 +5080,9 @@ fn index_entries_checked(
 #[doc(hidden)]
 pub static CTAS_STORED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Tables CLUSTER sorted in runs (`Ddl::write_cluster_sorted`; tests).
+pub static CLUSTERS_SORTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Tables an ALTER rewrote row by row (`Ddl::rewrite_streamed`; tests), and those of them it had begun to rewrite in memory.
 pub static REWRITES_STREAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static REWRITES_SWITCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -6919,11 +6919,15 @@ pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecC
     let mut tids = Vec::with_capacity(rows.len());
     for (k, r) in rows {
         ctx.check()?;
-        let raw = write_len(t, r, Some(k), ctx);
-        let len = unpinned_layout(t, r, ctx, raw).0;
-        tids.push(layout.place(k, len)?);
+        tids.push(layout.place(k, clustered_len(t, k, r, ctx))?);
     }
     Ok(Some((tids, layout.finish(t, ctx))))
+}
+
+/// The tuple length CLUSTER's copy `r` takes under key `k`.
+pub(crate) fn clustered_len(t: &Table, k: &[u8], r: &[Value], ctx: &ExecCtx) -> usize {
+    let raw = write_len(t, r, Some(k), ctx);
+    unpinned_layout(t, r, ctx, raw).0
 }
 
 /// The physical heap respects fillfactor. The live-page count for

@@ -51759,6 +51759,8 @@ Counted from above, decoded and with what the allocator adds (`row_memory`), nev
 - **CREATE TABLE AS, CREATE MATERIALIZED VIEW, REFRESH** write each row where the load places it (`stream_rows`), which is where the model puts it; a heap to be modelled is, at the end, from the rows' lengths. REFRESH's query may read the
   view's old rows, and new ones have the same storage: they wait for its end, past the limit in a file (`exec::heldrows`, `exec::blockfile`, LZ4). These files are none of PostgreSQL's: temp_file_limit and the statistics don't know them,
   and they have no name, so a kill leaves none.
+- **CLUSTER** by a plain btree's order puts its rows into sorted runs in a file (`exec::bytesort`) and writes them out of their merge (`Ddl::write_cluster_sorted`); a heap to be modelled is from the rows' lengths, and `sizing::rewritten` looks
+  at it as before. Test: `tests/cluster_rows.rs`. **Open:** by an index on an expression or with a predicate, with enable_indexscan off, and with rows only the snapshot sees, it holds them.
 
 Tests: `tests/rewrite_rows.rs`, `tests/matview_rows.rs` (held, streamed, gone over in the middle; heaps modelled and not). **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their
 rows; REFRESH .. CONCURRENTLY compares in memory; a CREATE TABLE AS whose inserts a change stream logs collects its rows.
