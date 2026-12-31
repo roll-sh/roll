@@ -3550,16 +3550,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                 self.vars[slot].domain = domain;
             }
             DeclKind::Alias(target) => {
-                let slot = match target.strip_prefix('$') {
-                    Some(n) => n
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| *n >= 1 && *n <= self.vars.len())
-                        .map(|n| n - 1),
-                    None => match target.split_once('.') {
-                        Some((label, name)) => self.label_lookup(label, name),
-                        None => self.lookup(target),
-                    },
+                let slot = match target.split_once('.') {
+                    Some((label, name)) => self.label_lookup(label, name),
+                    None => self.lookup(target),
                 };
                 let Some(slot) = slot else {
                     return Err(Error::new(
