@@ -9,6 +9,7 @@
 use crate::model::{Build, Builder, Source};
 use crate::{Apps, Error, Result};
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,15 +36,15 @@ pub(crate) fn check_settings(source: &Source, build: &Build) -> Result<()> {
 /// A function's files from an uploaded bundle: `(path, text)`, sorted, or why it isn't one (more
 /// than [`MAX_FILES`] files, one over [`MAX_FILE_BYTES`], a link, a file that isn't UTF-8 text or
 /// is named as a secret's, no `index.ts` or `index.js` at its root).
-pub(crate) fn files(bundle: &[u8]) -> Result<Vec<(String, String)>> {
+pub(crate) fn files(bundle: impl Read, size: u64) -> Result<Vec<(String, String)>> {
     let bad = |why: String| Error::BadRequest(format!("a function is at most {MAX_FILES} text files of {} KiB each, with index.ts or index.js at its root: {why}", MAX_FILE_BYTES >> 10));
-    if bundle.len() as u64 > MAX_BUNDLE_BYTES {
+    if size > MAX_BUNDLE_BYTES {
         return Err(bad(format!("its bundle is over {} MiB", MAX_BUNDLE_BYTES >> 20)));
     }
     let dir = tempfile::Builder::new().prefix("roll-apps-function-").tempdir().map_err(|e| Error::Internal(e.to_string()))?;
     let tree = dir.path().join("tree");
     std::fs::create_dir(&tree).map_err(|e| Error::Internal(e.to_string()))?;
-    roll_fetch::unpack(std::io::Cursor::new(bundle), &tree, &dir.path().join("env"), LIMITS).map_err(|e| bad(format!("{e:#}")))?;
+    roll_fetch::unpack(bundle, &tree, &dir.path().join("env"), LIMITS).map_err(|e| bad(format!("{e:#}")))?;
     let mut out = Vec::new();
     walk(&tree, "", &mut out).map_err(bad)?;
     if out.len() > MAX_FILES {
@@ -84,14 +85,14 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> std::resul
 }
 
 impl Apps {
-    /// An upload to a function: refused unless it's one ([`files`]), before anything is stored.
-    pub(crate) async fn check_function_upload(&self, source: &Source, upload: Option<&bytes::Bytes>, image: bool) -> Result<()> {
-        let (Source::Upload { function: true }, Some(b)) = (source, upload) else { return Ok(()) };
+    /// An upload to a function: refused unless it's one ([`files`]).
+    pub(crate) async fn check_function_upload(&self, source: &Source, upload: Option<&crate::uploads::Stored>, image: bool) -> Result<()> {
+        let (Source::Upload { function: true }, Some(stored)) = (source, upload) else { return Ok(()) };
         if image {
             return Err(Error::BadRequest(NOT_AN_IMAGE.into()));
         }
-        let b = b.clone();
-        tokio::task::spawn_blocking(move || files(&b)).await.map_err(|e| Error::Internal(e.to_string()))?.map(|_| ())
+        let Some((bundle, size)) = self.read_upload(stored.key()).await? else { return Err(Error::Internal("the upload is gone".into())) };
+        tokio::task::spawn_blocking(move || files(bundle, size)).await.map_err(|e| Error::Internal(e.to_string()))?.map(|_| ())
     }
 
     /// `GET …/environments/{env}/function`: the function's files as its newest upload in the
@@ -113,20 +114,11 @@ impl Apps {
                 return Ok(json!({ "files": [], "deployment": null }));
             };
             let none = || Ok(json!({ "files": [], "deployment": null }));
-            let size = match &self.deps.objects {
-                Some(o) => o.size(&key).await.map_err(|e| Error::Internal(e.to_string()))?,
-                None => tokio::fs::metadata(self.cfg.home.join(&key)).await.ok().map(|m| m.len()),
-            };
-            let Some(size) = size else { continue };
+            let Some((bundle, size)) = self.read_upload(&key).await? else { continue };
             if size > MAX_BUNDLE_BYTES {
                 return none();
             }
-            let bytes = match &self.deps.objects {
-                Some(o) => o.get(&key).await.map_err(|e| Error::Internal(e.to_string()))?,
-                None => tokio::fs::read(self.cfg.home.join(&key)).await.ok().map(bytes::Bytes::from),
-            };
-            let Some(bytes) = bytes else { continue };
-            let files = match tokio::task::spawn_blocking(move || files(&bytes)).await.map_err(|e| Error::Internal(e.to_string()))? {
+            let files = match tokio::task::spawn_blocking(move || files(bundle, size)).await.map_err(|e| Error::Internal(e.to_string()))? {
                 Ok(f) => f,
                 Err(Error::BadRequest(_)) => return none(),
                 Err(e) => return Err(e),

@@ -509,8 +509,7 @@ pub struct AppsConfig {
     pub prices: Prices,
     /// The biggest `roll up` upload.
     pub upload_max: usize,
-    /// What uploads take of this node's memory at once: all of them, and one project's. Each has room for one of
-    /// [`AppsConfig::upload_max`].
+    /// What uploads take of this node's memory at once, on their way to where they're stored: all of them, and one project's.
     pub upload_room: budget::Share,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
@@ -600,7 +599,7 @@ impl AppsConfig {
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,
-            upload_room: budget::Share { node: 1 << 30, owner: 512 << 20, database: 512 << 20 },
+            upload_room: budget::Share { node: 512 << 20, owner: 256 << 20, database: 256 << 20 },
             web_url: None,
             api_url: None,
             visitor_recheck: Duration::from_secs(300),

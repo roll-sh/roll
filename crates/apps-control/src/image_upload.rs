@@ -19,8 +19,13 @@ const CONFIG_MAX: u64 = 1 << 20;
 
 /// `input` (a `docker save` archive) written to `out` without any name in it; the image's
 /// platform (`linux/arm64`) when its config says.
-pub fn untagged(input: &[u8], out: &Path) -> anyhow::Result<Option<String>> {
-    let reader: Box<dyn Read> = if input.starts_with(&[0x1f, 0x8b]) { Box::new(flate2::read::GzDecoder::new(input)) } else { Box::new(input) };
+pub fn untagged(input: impl Read, out: &Path) -> anyhow::Result<Option<String>> {
+    let mut input = std::io::BufReader::with_capacity(256 << 10, input);
+    let mut start = Vec::new();
+    (&mut input).take(2).read_to_end(&mut start)?;
+    let zipped = start == [0x1f, 0x8b];
+    let input = std::io::Cursor::new(start).chain(input);
+    let reader: Box<dyn Read + '_> = if zipped { Box::new(flate2::read::GzDecoder::new(input)) } else { Box::new(input) };
     let mut archive = tar::Archive::new(reader);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(out)?;
     let mut builder = tar::Builder::new(std::io::BufWriter::new(file));
@@ -129,7 +134,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("a.tar");
         // Its platform, from the config the manifest names.
-        assert_eq!(super::untagged(&input, &out).unwrap().as_deref(), Some("linux/arm64"));
+        assert_eq!(super::untagged(input.as_slice(), &out).unwrap().as_deref(), Some("linux/arm64"));
         let mut seen = std::collections::BTreeMap::new();
         for e in tar::Archive::new(std::fs::File::open(&out).unwrap()).entries().unwrap() {
             let mut e = e.unwrap();
@@ -142,7 +147,7 @@ mod tests {
         assert!(!seen["manifest.json"].contains("nginx") && seen["manifest.json"].contains("blobs/sha256/l"), "{}", seen["manifest.json"]);
         assert!(!seen["index.json"].contains("nginx") && !seen["index.json"].contains("ref.name") && seen["index.json"].contains("keep"), "{}", seen["index.json"]);
         // Not an image archive at all.
-        assert!(super::untagged(&archive(&[("hello.txt", "hi")]), &dir.path().join("b.tar")).is_err());
-        assert!(super::untagged(&archive(&[("../x", "hi"), ("manifest.json", "[]")]), &dir.path().join("c.tar")).is_err());
+        assert!(super::untagged(&*archive(&[("hello.txt", "hi")]), &dir.path().join("b.tar")).is_err());
+        assert!(super::untagged(&*archive(&[("../x", "hi"), ("manifest.json", "[]")]), &dir.path().join("c.tar")).is_err());
     }
 }

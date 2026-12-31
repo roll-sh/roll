@@ -1584,10 +1584,10 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     let key = callers_key(&headers)?;
     let upload = match upload {
         Some(sent) => {
-            let b = apps.upload(&id, sent, apps.cfg.upload_max).await?;
+            let stored = apps.store_upload(&id, sent, ct.starts_with("application/x-docker-image")).await?;
             // That may have taken minutes.
             may_bring_code(&apps, &ext, &id, &env).await?;
-            Some(b)
+            Some(stored)
         }
         None => None,
     };
@@ -3153,11 +3153,11 @@ async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Qu
     let sent = Sent::new(req.into_body());
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
-    let b = apps.upload(&id, sent, crate::shell::FILES_MAX).await?;
+    let tar = apps.upload_file(&id, sent, crate::shell::FILES_MAX).await?;
     // That may have taken minutes.
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
-    let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, b).await?;
+    let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, tar).await?;
     apps.audit("files.written", &id, &env, actor(&ext), json!({ "instance": name, "path": q.path })).await;
     ok(json!({ "instance": name, "path": q.path }))
 }
