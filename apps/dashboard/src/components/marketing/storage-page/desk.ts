@@ -687,7 +687,7 @@ export class Desk extends Stage {
     for (const { i, there } of flat) {
       if (!there) this.ghost(g, i);
       else {
-        drawShadow(g, i.sp, i.x, i.y, i.r, 1, i.lift, i.glyph ? 0.62 : 0.5);
+        drawShadow(g, i.sp, i.x, i.y, i.r, 1, i.lift, !i.glyph ? 0.5 : this.look.dark ? 0.62 : 0.14 + 0.3 * Math.min(1, i.lift));
         drawSprite(g, i.sp, i.x, i.y, i.r, 1 + i.lift * 0.045);
       }
     }
