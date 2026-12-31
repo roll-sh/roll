@@ -7219,7 +7219,8 @@ async fn a_server_that_cant_read_repo_names_holds_only_repos() {
     let names = Names(down.clone());
     let d = Daemon::with_resolvers(50, |_| {}, move |r| r.repos(names));
     let (token, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "write": "allow", "delete": "allow" } }]), json!({})).await;
-    let ready = async || tokio::time::timeout(std::time::Duration::from_millis(300), d.access.names_first()).await.is_ok();
+    // (Whether it is soon; where it has to be, a slow disk has its time.)
+    let ready_in = async |ms| tokio::time::timeout(std::time::Duration::from_millis(ms), d.access.names_first()).await.is_ok();
     // A database, a repo no guardrail names, and the one it does.
     let answers = async || {
         let mut out = Vec::new();
@@ -7228,13 +7229,13 @@ async fn a_server_that_cant_read_repo_names_holds_only_repos() {
         }
         out
     };
-    assert_eq!((ready().await, answers().await), (true, vec![200, 200, 200]));
+    assert_eq!((ready_in(20_000).await, answers().await), (true, vec![200, 200, 200]));
 
     // Stored by another server, one that keeps no repos beside the policy.
     d.access.store.set_setting("policy", &json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/site" }], "actions": ["write"] }] })).unwrap();
-    assert_eq!((ready().await, answers().await), (false, vec![200, 503, 503]));
+    assert_eq!((ready_in(300).await, answers().await), (false, vec![200, 503, 503]));
     down.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!((ready().await, answers().await), (true, vec![200, 200, 403]));
+    assert_eq!((ready_in(20_000).await, answers().await), (true, vec![200, 200, 403]));
 }
 
 /// roll code's names while the operator stores this policy through another server: it's there once
