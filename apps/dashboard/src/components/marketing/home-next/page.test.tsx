@@ -35,8 +35,10 @@ test("what somebody picks is built, opened to play with, and asleep once it's cl
   expect(screen.getByRole("group", { name: "web-bakery.up.roll.site" })).toBeVisible();
 });
 
-test("every product has a card, and the ones customers can't have yet say so", () => {
+test("every product has a card, and the ones customers can't have yet say so", async () => {
   render(<Grid />);
+  // The cards' code has a file of its own.
+  await screen.findByRole("link", { name: /^Postgres/ });
   for (const p of PRODUCTS) {
     const card = screen.getByRole("link", { name: new RegExp(`^${p.name}`) });
     expect(card).toHaveAttribute("href", productHref(p.slug));
