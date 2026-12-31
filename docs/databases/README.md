@@ -777,8 +777,8 @@ their agents or users, and the same storage, as it costs the same.
 **Without billing** every account has the limits of the plan that `ROLL_DATABASES_PLAN` names (`--databases-plan`), in both products; without
 that setting nothing is limited, as on a rolld of one's own. The fleet sets `free` until billing is on, and then each account's own plan
 decides. Nothing else of a plan holds then: there are no prices and no cap, and nobody is told to change a plan they don't have
-(`usage` has `plan: null`). Nor has an account a smaller part of a node: each may use the whole of one account's share, of which
-billing leaves a free one a quarter. On roll.sh whoever needs more than that writes to team@roll.sh. (The refusals
+(`usage` has `plan: null`). An account has that plan's part of a node, as with billing, and roll's own the whole of one account's share
+once the node has heard that they are. On roll.sh whoever needs more than that writes to team@roll.sh. (The refusals
 don't say so: a rolld of one's own gives the same ones.)
 
 roll's own accounts have no limit, with billing and without: an admin's, the org that has roll's own names, an org that the operator made

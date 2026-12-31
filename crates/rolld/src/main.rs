@@ -856,8 +856,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let billing_orgs = billing.orgs;
     let billing = billing.billing;
     if let Some(d) = &databases {
-        d.paid_by(&workspace, billing.clone());
-        d.limited_by(&workspace, billing.clone(), &billing_orgs, args.databases_plan.as_deref().filter(|p| !p.is_empty()));
+        let plan = args.databases_plan.as_deref().filter(|p| !p.is_empty());
+        d.paid_by(&workspace, billing.clone(), plan);
+        d.limited_by(&workspace, billing.clone(), &billing_orgs, plan);
     }
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;

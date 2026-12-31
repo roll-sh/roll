@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tenant_control::{Catalog, Control, Usage};
 use tenant_log::{Log, LogConfig};
 use tokio::net::TcpListener;
@@ -32,6 +32,7 @@ pub struct Databases {
     pub mysql_front: Option<Arc<Front>>,
     /// rolld's own port of MySQL's protocol, bound at start, until it's served.
     pub mysql_listener: Option<TcpListener>,
+    own: Arc<Own>,
 }
 
 /// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
@@ -226,7 +227,7 @@ impl Databases {
         } else {
             None
         };
-        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener };
+        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener, own: Arc::default() };
         if clustered {
             me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
         }
@@ -263,14 +264,18 @@ impl Databases {
     }
 
     /// The account that pays for a database is its project's: a person, or an org. Its plan says how much
-    /// of a node it may take. Without billing every account has the whole of one account's share.
-    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+    /// of a node it may take. Without billing that's `plan`'s (`ROLL_DATABASES_PLAN`), and the whole of one account's share for roll's own
+    /// once this node has heard that they are ([`Own`]), and for everybody where there's no plan.
+    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>, plan: Option<&str>) {
         for (kind, control) in self.controls() {
-            let (ws, plans) = (workspace.clone(), billing.clone());
+            let (ws, plans, own, for_all) = (workspace.clone(), billing.clone(), self.own.clone(), plan.map(str::to_string));
             control.paid_by(Box::new(move |id| {
                 let Some(project) = ws.home_of(kind, id).map_err(|e| e.to_string())? else { return Ok(None) };
                 let Some(account) = account_of(&ws, &project)? else { return Ok(None) };
-                let plan = plans.as_ref().map(|b| b.terms_of(&account).map(|t| t.plan.id)).transpose().map_err(|e| e.to_string())?;
+                let plan = match &plans {
+                    Some(b) => Some(b.terms_of(&account).map_err(|e| e.to_string())?.plan.id),
+                    None => for_all.clone().filter(|_| !own.has(&account)),
+                };
                 Ok(Some(tenant_control::Payer { account, percent: percent_of(plan.as_deref()) }))
             }));
             let ws = workspace.clone();
@@ -323,10 +328,11 @@ impl Databases {
                 Ok((terms.plan.id, limits, capped))
             }),
             (None, Some(plan)) => {
-                let (orgs, plan) = (orgs.clone(), plan.to_string());
+                let (orgs, plan, known) = (orgs.clone(), plan.to_string(), self.own.clone());
                 Arc::new(move |product, account| {
                     // (Neither a person nor an org: a database that nobody pays for, which only the operator makes.)
                     let own = roll_billing::kind_of(account) == "other" || orgs.internal(account)?.is_some();
+                    known.heard(account, own);
                     Ok((plan.clone(), if own { None } else { Limits::of(product, &plan).map(Limits::for_all) }, false))
                 })
             }
@@ -488,6 +494,32 @@ impl Databases {
         }
         self.log.flush().await?;
         Ok(())
+    }
+}
+
+/// Which accounts are roll's own, where there's no billing to say so. Who pays for a database is asked at every login: this answers
+/// without asking anybody. Whoever asks what an account may do ([`Databases::limited_by`]), as each database that is opened does and
+/// about every minute after it, remembers here what they heard.
+#[derive(Default)]
+struct Own(Mutex<HashMap<String, Instant>>);
+
+impl Own {
+    /// How long it's remembered.
+    const KNOWN: Duration = Duration::from_secs(3600);
+
+    fn heard(&self, account: &str, own: bool) {
+        let now = Instant::now();
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|_, until| *until > now);
+        if own {
+            known.insert(account.to_string(), now + Self::KNOWN);
+        } else {
+            known.remove(account);
+        }
+    }
+
+    fn has(&self, account: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(account).is_some_and(|until| *until > Instant::now())
     }
 }
 
