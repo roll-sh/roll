@@ -289,7 +289,8 @@ async fn turns(mut looked_after: LookedAfter, awaken: Arc<Notify>, seats: Arc<Se
         let mut still = None;
         if statements == 0 {
             let mut s = w.at_work.lock();
-            if s.statements.is_empty() {
+            // (On a busy machine it can have answered before its nursery says which process it is. Then it's looked at again.)
+            if s.statements.is_empty() && w.known() {
                 (s.rests, s.exact) = (Some(!exact), false);
                 still = Some(Still::new(&w));
             }
