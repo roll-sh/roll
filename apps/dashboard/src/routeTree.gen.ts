@@ -40,6 +40,7 @@ import { Route as ProductsAppsRouteImport } from './routes/products/apps'
 import { Route as ProductsCodeRouteImport } from './routes/products/code'
 import { Route as ProductsPostgresRouteImport } from './routes/products/postgres'
 import { Route as ProductsPreviewsRouteImport } from './routes/products/previews'
+import { Route as ProductsQueuesRouteImport } from './routes/products/queues'
 import { Route as ProductsRedisRouteImport } from './routes/products/redis'
 import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
 import { Route as ProductsStorageRouteImport } from './routes/products/storage'
@@ -290,6 +291,11 @@ const ProductsPostgresRoute = ProductsPostgresRouteImport.update({
 const ProductsPreviewsRoute = ProductsPreviewsRouteImport.update({
   id: '/products/previews',
   path: '/products/previews',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsQueuesRoute = ProductsQueuesRouteImport.update({
+  id: '/products/queues',
+  path: '/products/queues',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsRedisRoute = ProductsRedisRouteImport.update({
@@ -822,6 +828,7 @@ export interface FileRoutesByFullPath {
   '/products/code': typeof ProductsCodeRoute
   '/products/postgres': typeof ProductsPostgresRoute
   '/products/previews': typeof ProductsPreviewsRoute
+  '/products/queues': typeof ProductsQueuesRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -950,6 +957,7 @@ export interface FileRoutesByTo {
   '/products/code': typeof ProductsCodeRoute
   '/products/postgres': typeof ProductsPostgresRoute
   '/products/previews': typeof ProductsPreviewsRoute
+  '/products/queues': typeof ProductsQueuesRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -1080,6 +1088,7 @@ export interface FileRoutesById {
   '/products/code': typeof ProductsCodeRoute
   '/products/postgres': typeof ProductsPostgresRoute
   '/products/previews': typeof ProductsPreviewsRoute
+  '/products/queues': typeof ProductsQueuesRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -1211,6 +1220,7 @@ export interface FileRouteTypes {
     | '/products/code'
     | '/products/postgres'
     | '/products/previews'
+    | '/products/queues'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1339,6 +1349,7 @@ export interface FileRouteTypes {
     | '/products/code'
     | '/products/postgres'
     | '/products/previews'
+    | '/products/queues'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1468,6 +1479,7 @@ export interface FileRouteTypes {
     | '/products/code'
     | '/products/postgres'
     | '/products/previews'
+    | '/products/queues'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1598,6 +1610,7 @@ export interface RootRouteChildren {
   ProductsCodeRoute: typeof ProductsCodeRoute
   ProductsPostgresRoute: typeof ProductsPostgresRoute
   ProductsPreviewsRoute: typeof ProductsPreviewsRoute
+  ProductsQueuesRoute: typeof ProductsQueuesRoute
   ProductsRedisRoute: typeof ProductsRedisRoute
   ProductsSecretsRoute: typeof ProductsSecretsRoute
   ProductsStorageRoute: typeof ProductsStorageRoute
@@ -1885,6 +1898,13 @@ declare module '@tanstack/react-router' {
       path: '/products/previews'
       fullPath: '/products/previews'
       preLoaderRoute: typeof ProductsPreviewsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/queues': {
+      id: '/products/queues'
+      path: '/products/queues'
+      fullPath: '/products/queues'
+      preLoaderRoute: typeof ProductsQueuesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/redis': {
@@ -2695,6 +2715,7 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsCodeRoute: ProductsCodeRoute,
   ProductsPostgresRoute: ProductsPostgresRoute,
   ProductsPreviewsRoute: ProductsPreviewsRoute,
+  ProductsQueuesRoute: ProductsQueuesRoute,
   ProductsRedisRoute: ProductsRedisRoute,
   ProductsSecretsRoute: ProductsSecretsRoute,
   ProductsStorageRoute: ProductsStorageRoute,

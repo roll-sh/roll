@@ -20,7 +20,6 @@ import {
   Feather,
   Fingerprint,
   Flag,
-  Gauge,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
@@ -371,13 +370,13 @@ export const PRODUCTS: Product[] = [
     insteadOf: "RabbitMQ, Amazon MQ, CloudAMQP, SQS",
     connect: "AMQP, MQTT and STOMP clients",
     headline: "Clients change only the URL.",
-    tagline: "RabbitMQ's protocols, a vhost per app that sleeps.",
-    blurb: "AMQP 0-9-1 and 1.0, MQTT 3.1.1 and 5, STOMP, the RabbitMQ Stream protocol and the management API, checked against RabbitMQ 4.3.",
+    tagline: "Whoever’s free takes the next one.",
+    blurb: "A queue keeps your jobs in line and hands each one to a single bot. Once it’s done it’s gone, and if the bot quits halfway another one gets it.",
+    // docs/queues/README.md and http-api.md.
     features: [
-      { icon: Plug, title: "Every protocol", body: "Your AMQP, MQTT and STOMP clients connect unchanged, and the management API answers your tools." },
-      { icon: Moon, title: "A vhost per app", body: "Each one sleeps when idle and wakes on connect. An idle queue costs 7 KiB, against RabbitMQ's 51 KiB." },
-      { icon: Gauge, title: "Fast where it counts", body: "Quorum queues at 180k msg/s against RabbitMQ's 71k; fan-out at 510k against 91k." },
-      { icon: ArrowRightLeft, title: "Move over", body: "Guides from RabbitMQ, Amazon MQ, CloudAMQP and SQS." },
+      { icon: Plug, title: "Works like RabbitMQ", body: "Code you have for RabbitMQ only needs a new address. Devices, older programs and plain web requests use the same queue." },
+      { icon: ArrowRightLeft, title: "Nothing gets lost halfway", body: "A job goes back to the front of the line if whoever had it stops before it’s done." },
+      { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last connection closes. The next one wakes it." },
     ],
     scenes: [
       {
@@ -391,12 +390,8 @@ export const PRODUCTS: Product[] = [
       },
     ],
     dashboard: "/dashboard",
-    facts: [
-      { value: "180k", label: "messages a second on a quorum queue", against: { name: "RabbitMQ 4", value: "71k", ours: 180.2, theirs: 71.3 } },
-      { value: "510k", label: "messages a second, fanned out to ten queues", against: { name: "RabbitMQ 4", value: "91k", ours: 509.8, theirs: 90.9 } },
-      { value: "7 KiB", label: "of memory for an idle queue", against: { name: "RabbitMQ 4", value: "51 KiB", ours: 7, theirs: 51 } },
-    ],
-    factsNote: "Against RabbitMQ 4 on one machine (docs/benchmarks/queues.md). roll's peak memory was higher in that run.",
+    // Only roll's own admins can make one there (docs/members.md, "streams, NoSQL, queues, tasks"): delete this line once everyone can.
+    status: "You can’t make a queue on roll.sh yet: only our own team can for now.",
   },
   {
     slug: "tasks",
