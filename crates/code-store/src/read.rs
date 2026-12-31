@@ -875,11 +875,9 @@ impl Store {
             match color.get(&id).copied() {
                 None => {
                     color.insert(id, c);
-                    let most = ahead.load(Relaxed);
-                    if most > 0 && !self.has_meta(repo, &id) {
-                        let (read, new) = self.read_line(repo, &id, most)?;
-                        ahead.store(if new * 2 > read { (most * 2).min(256) } else { (most / 2).max(1) }, Relaxed);
-                    }
+                    let mut most = ahead.load(Relaxed);
+                    self.read_ahead(repo, &id, &mut most)?;
+                    ahead.store(most, Relaxed);
                     heap.push((self.meta_or_404(repo, &id)?.generation, id));
                     if c == WANT {
                         *want_only += 1;

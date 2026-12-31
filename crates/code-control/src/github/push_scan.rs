@@ -12,7 +12,7 @@
 //! - **What it reads.** The commits the push brought (reachable from `after`, not from `before`
 //!   or, for a branch other than the default, the default branch), each one's lines new against
 //!   every parent; and for such a branch, everything it adds since its merge base (the newest
-//!   commit it shares with the default branch, [`Code::merge_base`]: after merging the default
+//!   commit it shares with the default branch, found with the new ones by [`new_commits`]: after merging the default
 //!   branch, what it merged), so the check stays failing while the branch still adds a value (a
 //!   later clean push doesn't hide it). A branch too far from it to find its merge base
 //!   ([`MergeBase::TooFar`]) is named as unread; one sharing no history with it at all
@@ -21,7 +21,8 @@
 //! - **Bounded**: [`LARGE`]'s commits and bytes, files up to
 //!   [`FILE`], lines up to [`LINE`], [`CANDIDATES`] candidates (asked about [`ASKED`] at a time). A line that the default branch
 //!   has in the same file is none of the push's. What isn't read is named in the check run, whose title says it's incomplete, and
-//!   the check fails: never passed unread.
+//!   the check fails: never passed unread. One past [`SMALL`]'s is read in the node's [`Line`]; one that fails there waits longer
+//!   each time.
 //! - **Only the repo's own pushes**: a branch of the installed repo itself. A fork's pull request
 //!   is GitHub's `pull_request`, never a push here; tags and roll's own mirror pushes (landings,
 //!   which roll's blockers checked) aren't read.
@@ -59,8 +60,9 @@ struct Limits {
 const SMALL: Limits = Limits { commits: 1000, bytes: 256 << 20, says: "256 MiB" };
 /// The most that's read of any: a branch of months, new to roll.
 const LARGE: Limits = Limits { commits: 10_000, bytes: 1 << 30, says: "1 GiB" };
-/// So many commits are walked to find a push's.
-const WALKED: usize = 200_000;
+/// So many commits are walked to find which of a push's the default branch has. Where that's further ahead, its first-parent line says
+/// (a few questions, however long it is): what it has by merges only is then read with the push.
+const WALKED: usize = 5_000;
 /// The largest file and the longest line.
 const FILE: u64 = 64 << 20;
 const LINE: usize = 8 << 20;
@@ -93,11 +95,34 @@ pub(crate) struct Line {
     one: tokio::sync::Semaphore,
     /// Those that wait in it or are being read, by repo and commit.
     within: parking_lot::Mutex<HashSet<String>>,
+    /// Those that couldn't be read or asked about: how often in a row, and when they may stand in it again.
+    failed: parking_lot::Mutex<HashMap<String, (u32, i64)>>,
+}
+
+/// How long one that failed waits before it's read again: twice as long each time, up to the last.
+const AGAIN_MS: i64 = 60_000;
+const AGAIN_MAX_MS: i64 = 6 * 3_600_000;
+
+impl Line {
+    /// When `key` may be read again, if it failed and that's still to come.
+    fn waits(&self, key: &str, now: i64) -> Option<i64> {
+        self.failed.lock().get(key).map(|f| f.1).filter(|at| *at > now)
+    }
+
+    /// `key` failed: when it's read again.
+    fn fails(&self, key: &str, now: i64) -> i64 {
+        let mut failed = self.failed.lock();
+        // (One whose delivery is gone never comes back for its place.)
+        failed.retain(|_, f| f.1 > now - 2 * AGAIN_MAX_MS);
+        let f = failed.entry(key.to_string()).or_default();
+        *f = (f.0 + 1, now + (AGAIN_MS << f.0.min(16)).min(AGAIN_MAX_MS));
+        f.1
+    }
 }
 
 impl Default for Line {
     fn default() -> Line {
-        Line { one: tokio::sync::Semaphore::new(1), within: Default::default() }
+        Line { one: tokio::sync::Semaphore::new(1), within: Default::default(), failed: Default::default() }
     }
 }
 
@@ -106,13 +131,8 @@ pub(crate) enum Scanned {
     /// Nothing to report.
     Nothing,
     Done(Outcome),
-    /// It's in the node's [`Line`]: the delivery comes again for what it finds.
-    Later,
-}
-
-/// When a delivery whose push is in the [`Line`] comes again, unless that's over earlier.
-pub(crate) fn later() -> i64 {
-    code_store::now_ms() + 60_000
+    /// It's in the node's [`Line`], or failed there: the delivery comes again at this time (or as it's read, if that's earlier).
+    Later(i64),
 }
 
 /// A finished scan, kept per commit (`secret-scan-out:`) so a retry of its report doesn't read
@@ -133,20 +153,25 @@ pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&
         return Ok(kept.map_or(Scanned::Nothing, Scanned::Done));
     }
     let key = format!("{}:{after}", r.id);
+    let now = code_store::now_ms();
+    if let Some(at) = code.large_pushes.waits(&key, now) {
+        return Ok(Scanned::Later(at));
+    }
+    let later = Scanned::Later(now + 60_000);
     if code.large_pushes.within.lock().contains(&key) {
-        return Ok(Scanned::Later);
+        return Ok(later);
     }
     let push = crate::PushScan { principal, pusher: pusher.map(str::to_string), r#ref: r#ref.chars().take(256).collect() };
     if let Some(done) = read_and_ask(code, r, r#ref, before, after, &push, SMALL).await? {
         return Ok(done.map_or(Scanned::Nothing, Scanned::Done));
     }
-    let Some(code) = code.me.upgrade() else { return Ok(Scanned::Later) };
+    let Some(code) = code.me.upgrade() else { return Ok(later) };
     if !code.large_pushes.within.lock().insert(key.clone()) {
-        return Ok(Scanned::Later);
+        return Ok(later);
     }
     let (r, r#ref, before, after) = (r.clone(), r#ref.to_string(), before.map(str::to_string), after.to_string());
     tokio::spawn(async move {
-        let _over = Over(code.clone(), key);
+        let over = Over(code.clone(), key);
         let Ok(_one) = code.large_pushes.one.acquire().await else { return };
         if !code.owns_repo(&r.id) {
             return;
@@ -154,11 +179,15 @@ pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&
         let read = read_and_ask(&code, &r, &r#ref, before.as_deref(), &after, &push, LARGE).await;
         // (That there's nothing to report is kept too: the delivery that comes for it is to find that.)
         let kept = read.and_then(|o| if let Some(None) = o { set_mark(&code, &out_key(&r, &after), "null") } else { Ok(()) });
-        if let Err(e) = kept.and_then(|()| due_now(&code, &r.id)) {
-            tracing::warn!(repo = %r.id, commit = %after, error = %e, "reading a large push: its delivery comes again");
+        match kept.and_then(|()| due_now(&code, &r.id)) {
+            Ok(()) => drop(code.large_pushes.failed.lock().remove(&over.1)),
+            Err(e) => {
+                let at = code.large_pushes.fails(&over.1, code_store::now_ms());
+                tracing::warn!(repo = %r.id, commit = %after, error = %e, again_in_s = (at - code_store::now_ms()) / 1000, "reading a large push failed: it's read again later");
+            }
         }
     });
-    Ok(Scanned::Later)
+    Ok(later)
 }
 
 /// Repo `repo`'s deliveries that wait for a scan in the [`Line`] come now.
@@ -219,7 +248,7 @@ pub(super) async fn run(code: &Code, hub: &Hub, repo_id: &str, r#ref: &str, befo
     let outcome = match scan(code, &r, r#ref, before, after, format!("github:{}", link.installation_id), pusher).await? {
         Scanned::Nothing => return Ok(()),
         Scanned::Done(o) => o,
-        Scanned::Later => return Err(Error::Internal(Later(later()).into())),
+        Scanned::Later(at) => return Err(Error::Internal(Later(at).into())),
     };
     let conclusion = if outcome.failed { CheckConclusion::Failure } else { CheckConclusion::Success };
     let output = Some(CheckOutput { title: outcome.title, summary: outcome.summary, text: None });
@@ -404,7 +433,6 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
     let default = r#ref == code_store::full_ref(&r.default_branch);
     let before = before.and_then(oid).and_then(|o| code.store.changeset_of_git(repo, &o).ok().flatten());
     let main = if default { None } else { code.head(r)? };
-    let stops: Vec<ChangesetId> = before.into_iter().chain(main).collect();
     // What the default branch has in the same file is no line of this push's, whichever commits it came there by (a branch that
     // was squashed there has its old commits still).
     let on_main = |path: &str| -> Result<Option<Oid>> {
@@ -414,7 +442,7 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
     let mut read = Read::new(limits);
     // (How many there are first: a large push is known by that before anything of it is read.)
     let (store, id) = (code.store.clone(), repo.to_string());
-    let (commits, more) = tokio::task::spawn_blocking(move || new_commits(&store, &id, head, &stops, limits.commits)).await.map_err(|e| Error::Internal(e.into()))??;
+    let New { commits, more, base } = tokio::task::spawn_blocking(move || new_commits(&store, &id, head, main, before, limits.commits, WALKED)).await.map_err(|e| Error::Internal(e.into()))??;
     if more && limits.commits < LARGE.commits {
         return Ok(None);
     }
@@ -422,10 +450,9 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
     // it still holds. That's everything since its merge base; for one sharing no history with the
     // default branch, everything its tree holds. One too far from the default branch to find where
     // it left has no known "since": said, never read as all.
-    let base = if default { None } else { Some(code.merge_base_of(r, &head)?) };
-    let own = match base {
+    let own = match (!default).then_some(base) {
         Some(MergeBase::TooFar) => {
-            read.unread(format!("the branch since it left the default branch: roll can't find where within {} commits", code.config.merge_base_walk));
+            read.unread(format!("the branch since it left the default branch: roll can't find where within {} commits", LARGE.commits));
             None
         }
         Some(MergeBase::Unrelated) => {
@@ -482,60 +509,75 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
     Ok((!read.more).then_some(read))
 }
 
-/// The commits reachable from `head` and from none of `stops`, newest first: at most
-/// `most` (true when there were more, or too many to walk).
-fn new_commits(store: &code_store::Store, repo: &str, head: ChangesetId, stops: &[ChangesetId], most: usize) -> anyhow::Result<(Vec<ChangesetId>, bool)> {
-    // By generation, which is higher than each parent's: whatever leads to a commit was looked at before it, so it's known by then
-    // whether a stop does. Over once only such are left.
-    let (mut queue, mut known, mut out) = (BinaryHeap::new(), HashMap::new(), Vec::new());
-    let mut new = 0;
-    for (c, stop) in stops.iter().map(|s| (*s, true)).chain([(head, false)]) {
-        if let Some(m) = store.meta(repo, &c)? {
-            reach(&mut queue, &mut known, &mut new, m.generation, c, stop);
-        }
-    }
-    let mut walked = 0;
-    while let Some((_, c)) = queue.pop() {
-        let stop = known[&c];
-        if !stop {
-            if out.len() >= most {
-                return Ok((out, true));
-            }
-            new -= 1;
-            out.push(c);
-        }
-        walked += 1;
-        if walked > WALKED {
-            return Ok((out, true));
-        }
-        if let Some(m) = store.meta(repo, &c)? {
-            for p in &m.cs.parents {
-                if let Some(pm) = store.meta(repo, p)? {
-                    reach(&mut queue, &mut known, &mut new, pm.generation, *p, stop);
-                }
-            }
-        }
-        if new == 0 {
-            break;
-        }
-    }
-    Ok((out, false))
+/// What a push brought: its new commits, newest first, whether there are more than were asked for, and where its branch left the
+/// default branch.
+struct New {
+    commits: Vec<ChangesetId>,
+    more: bool,
+    base: MergeBase,
 }
 
-/// A way to `c` was found, from a stop or not. `new`: how many wait in `queue` that no stop is known to lead to.
-fn reach(queue: &mut BinaryHeap<(u64, ChangesetId)>, known: &mut HashMap<ChangesetId, bool>, new: &mut usize, generation: u64, c: ChangesetId, stop: bool) {
-    match known.get(&c).copied() {
-        None => {
-            known.insert(c, stop);
-            queue.push((generation, c));
-            *new += usize::from(!stop);
+/// The commits reachable from `head`, but not from `main` (the default branch's head; `None` for a push to that) nor from `before`:
+/// at most `most`. `walked`: [`WALKED`].
+fn new_commits(store: &code_store::Store, repo: &str, head: ChangesetId, main: Option<ChangesetId>, before: Option<ChangesetId>, most: usize, walked: usize) -> anyhow::Result<New> {
+    // The branch's own first: what `from` hasn't.
+    let from = main.or(before);
+    let generation = |c: &ChangesetId| -> anyhow::Result<u64> { Ok(store.meta(repo, c)?.map_or(0, |m| m.generation)) };
+    let met = match &from {
+        // (At least so many are walked as one is ahead of the other.)
+        Some(f) if !store.is_fp_ancestor(repo, &head, f)? && generation(f)?.saturating_sub(generation(&head)?) <= walked as u64 => {
+            Some(store.meet(repo, f, &head, LARGE.commits, walked + LARGE.commits)?)
         }
-        Some(false) if stop => {
-            known.insert(c, true);
-            *new -= 1;
+        _ => None,
+    };
+    let whole = met.as_ref().is_some_and(|m| !m.too_far);
+    let has = |c: &ChangesetId| -> anyhow::Result<bool> {
+        let Some(f) = &from else { return Ok(false) };
+        Ok(met.as_ref().is_some_and(|m| m.a_has(c) == Some(true)) || !whole && store.is_fp_ancestor(repo, c, f)?)
+    };
+    let (mut own, mut left, mut over) = (Vec::new(), None, false);
+    let (mut queue, mut seen) = (BinaryHeap::from([(generation(&head)?, head)]), HashSet::from([head]));
+    let mut ahead = 8;
+    while let Some((g, c)) = queue.pop() {
+        if has(&c)? {
+            // (The newest that it has: they come by generation.)
+            left.get_or_insert(c);
+            continue;
         }
-        _ => {}
+        if own.len() >= LARGE.commits {
+            over = true;
+            break;
+        }
+        own.push((g, c));
+        for p in store.parents_ahead(repo, &c, &mut ahead)? {
+            if seen.insert(p) {
+                queue.push((generation(&p)?, p));
+            }
+        }
     }
+    let base = match met.as_ref().filter(|_| whole).map_or(left, |m| m.base) {
+        _ if main.is_none() => MergeBase::Unrelated,
+        _ if over => MergeBase::TooFar,
+        Some(c) => MergeBase::At(c),
+        None => MergeBase::Unrelated,
+    };
+    // Of those, what the branch had before the push isn't new either.
+    let mut known = HashSet::new();
+    if let (Some(b), Some((oldest, _))) = (before.filter(|_| main.is_some()), own.last().copied()) {
+        let mut queue = vec![b];
+        while let Some(c) = queue.pop() {
+            if known.len() > LARGE.commits + walked {
+                break;
+            }
+            if generation(&c)? >= oldest && !has(&c)? && known.insert(c) {
+                queue.extend(store.parents_ahead(repo, &c, &mut ahead)?);
+            }
+        }
+    }
+    let mut commits: Vec<ChangesetId> = own.into_iter().map(|(_, c)| c).filter(|c| !known.contains(c)).collect();
+    let more = commits.len() > most || over && (main.is_none() || before.is_none());
+    commits.truncate(most);
+    Ok(New { commits, more, base })
 }
 
 /// Ask roll secrets about what was read and say what it found: where, the key and the
@@ -600,4 +642,64 @@ async fn ask(secrets: &dyn crate::SecretEnv, repo: &str, push: &crate::PushScan,
     } else {
         Outcome { failed: false, title: "Adds no value of roll secrets".into(), summary: format!("Read {what}: none of it adds a value roll secrets holds.") }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A large push that fails again and again is read ever later, so its place is the others' meanwhile.
+    #[test]
+    fn a_large_push_that_fails_is_read_ever_later() {
+        let line = Line::default();
+        let waits: Vec<i64> = (0..12).map(|_| line.fails("r:c", 0) / 60_000).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 360, 360, 360]);
+        assert_eq!((line.waits("r:c", 0), line.waits("r:c", AGAIN_MAX_MS), line.waits("r:other", 0)), (Some(AGAIN_MAX_MS), None, None));
+    }
+
+    /// A push's new commits are those that neither the default branch nor the branch before it had. Where the default branch is too far
+    /// ahead to walk, what it has by a merge alone is read with them: more, never less.
+    #[test]
+    fn which_commits_are_a_pushs() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let store = code_store::Store::open(dir.path(), objects).unwrap();
+        store.create_repo("r").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let commit = |what: &str, parents: &[ChangesetId]| {
+            let who = code_store::Signature::new("Ada", "ada@example.com", 1_790_000_000, 0);
+            let edits = vec![(code_store::RepoPath::new(what).unwrap(), code_store::Edit::Write { content: bytes::Bytes::from(what.to_string()), mode: Mode::Regular })];
+            let new = code_store::NewChangeset { base: parents.first().copied(), other_parents: parents.iter().skip(1).copied().collect(), author: who, committer: None, message: what.to_string(), edits };
+            rt.block_on(store.create_changeset("r", new)).unwrap()
+        };
+        // The default branch took `side` by a merge, `m3`; `b1` and `b2` were made on `side`.
+        let m1 = commit("m1", &[]);
+        let side = commit("side", &[m1]);
+        let m2 = commit("m2", &[m1]);
+        let m3 = commit("m3", &[m2, side]);
+        let main = (4..40).fold(m3, |at, n| commit(&format!("m{n}"), &[at]));
+        let b1 = commit("b1", &[side]);
+        let b2 = commit("b2", &[b1]);
+        let took_main = commit("b3", &[b2, main]);
+        let alone = commit("alone", &[]);
+        let new = |head, main, before, most, walked| {
+            let n = new_commits(&store, "r", head, main, before, most, walked).unwrap();
+            (n.commits, n.more, n.base)
+        };
+        use MergeBase::{At, Unrelated};
+        for walked in [1000, 1] {
+            assert_eq!(new(took_main, Some(main), Some(b2), 9, walked), (vec![took_main], false, At(main)), "main came in with it");
+            assert_eq!(new(main, Some(main), None, 9, walked), (vec![], false, At(main)), "a branch at main's head");
+            assert_eq!(new(m2, Some(main), None, 9, walked), (vec![], false, At(m2)), "a branch at an older one of main's");
+            assert_eq!(new(alone, Some(main), None, 9, walked), (vec![alone], false, Unrelated));
+            assert_eq!(new(b1, Some(main), Some(b2), 9, walked), (vec![], false, if walked == 1 { At(m1) } else { At(side) }), "set back to what it had");
+            assert_eq!(new(m3, None, Some(m2), 9, walked).0.first(), Some(&m3), "the default branch's own push");
+        }
+        assert_eq!(new(b2, Some(main), None, 9, 1000), (vec![b2, b1], false, At(side)));
+        assert_eq!(new(b2, Some(main), None, 9, 1), (vec![b2, b1, side], false, At(m1)), "`side` too: main has it by its merge only");
+        assert_eq!(new(b2, Some(main), Some(b1), 9, 1), (vec![b2], false, At(m1)), "but not what the branch had before");
+        assert_eq!(new(b2, Some(main), None, 1, 1000), (vec![b2], true, At(side)), "more than were asked for");
+        assert_eq!(new(m3, None, Some(m2), 9, 1000).0, [m3, side]);
+        assert!(new(main, None, None, 9, 1000).1, "a first push of many");
+    }
 }

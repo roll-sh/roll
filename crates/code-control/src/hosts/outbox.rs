@@ -9,7 +9,7 @@
 //! A host that's down is retried for as long as it takes; only its refusals (a 4xx) count
 //! towards giving up (GitHub's [`Failure`] and backoff).
 
-use crate::github::push_scan::{Later, Scanned, later};
+use crate::github::push_scan::{Later, Scanned};
 use super::{remote_of, sync::HostSide};
 use crate::github::outbox::Failure;
 use crate::model::{Change, ChangeState, RepoRow, WorkState};
@@ -297,7 +297,7 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
             let o = match scanned.map_err(wrap)? {
                 Scanned::Nothing => return Ok(()),
                 Scanned::Done(o) => o,
-                Scanned::Later => return Err(Failure { retry_at: Some(later()), ..Failure::transient(Later(later()).to_string()) }),
+                Scanned::Later(at) => return Err(Failure { retry_at: Some(at), ..Failure::transient(Later(at).to_string()) }),
             };
             if !side.forge.features().statuses {
                 return Ok(());
