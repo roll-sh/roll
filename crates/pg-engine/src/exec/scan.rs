@@ -173,17 +173,23 @@ pub fn encode_table_row_at(row: &[Value], xid: u64, tid: Option<(u32, u16)>) -> 
 
 /// A stored row's bytes with its heap TID replaced (a table rewrite moved it).
 pub fn with_tid(bytes: &[u8], tid: (u32, u16)) -> Result<Vec<u8>> {
-    let (xid, _, rest) = split_header_tid(bytes)?;
-    let ext = crate::storage::toast::has_external(bytes);
     // (Its size at once: the tag, three varints of at most 10 bytes, the rest. Grown push by
     // push it was reallocated twice a row, a COPY's modelled rows stamped with their TIDs.)
-    let mut out = Vec::with_capacity(31 + rest.len());
-    out.push(if ext { ROW_HEADER_TID_EXT } else { ROW_HEADER_TID });
-    crate::storage::sst::put_varint(&mut out, xid);
-    crate::storage::sst::put_varint(&mut out, tid.0 as u64);
-    crate::storage::sst::put_varint(&mut out, tid.1 as u64);
+    let mut out = Vec::with_capacity(31 + bytes.len());
+    let (_, rest) = tid_header(bytes, tid, &mut out)?;
     out.extend_from_slice(rest);
     Ok(out)
+}
+
+/// `with_tid` in two parts: the header with the TID, in `head`, and the encoded values; with the row's xmin.
+pub(crate) fn tid_header<'a>(bytes: &'a [u8], tid: (u32, u16), head: &mut Vec<u8>) -> Result<(u64, &'a [u8])> {
+    let (xid, _, rest) = split_header_tid(bytes)?;
+    head.clear();
+    head.push(if crate::storage::toast::has_external(bytes) { ROW_HEADER_TID_EXT } else { ROW_HEADER_TID });
+    crate::storage::sst::put_varint(head, xid);
+    crate::storage::sst::put_varint(head, tid.0 as u64);
+    crate::storage::sst::put_varint(head, tid.1 as u64);
+    Ok((xid, rest))
 }
 
 /// Number of system columns appended to scans that ask for them.
