@@ -38,6 +38,7 @@ import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
 import { Route as ProductsAppsRouteImport } from './routes/products/apps'
 import { Route as ProductsCodeRouteImport } from './routes/products/code'
 import { Route as ProductsPostgresRouteImport } from './routes/products/postgres'
+import { Route as ProductsPreviewsRouteImport } from './routes/products/previews'
 import { Route as ProductsRedisRouteImport } from './routes/products/redis'
 import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
 import { Route as ProductsStorageRouteImport } from './routes/products/storage'
@@ -277,6 +278,11 @@ const ProductsCodeRoute = ProductsCodeRouteImport.update({
 const ProductsPostgresRoute = ProductsPostgresRouteImport.update({
   id: '/products/postgres',
   path: '/products/postgres',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsPreviewsRoute = ProductsPreviewsRouteImport.update({
+  id: '/products/previews',
+  path: '/products/previews',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsRedisRoute = ProductsRedisRouteImport.update({
@@ -802,6 +808,7 @@ export interface FileRoutesByFullPath {
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
   '/products/postgres': typeof ProductsPostgresRoute
+  '/products/previews': typeof ProductsPreviewsRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -927,6 +934,7 @@ export interface FileRoutesByTo {
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
   '/products/postgres': typeof ProductsPostgresRoute
+  '/products/previews': typeof ProductsPreviewsRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -1054,6 +1062,7 @@ export interface FileRoutesById {
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
   '/products/postgres': typeof ProductsPostgresRoute
+  '/products/previews': typeof ProductsPreviewsRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -1182,6 +1191,7 @@ export interface FileRouteTypes {
     | '/products/apps'
     | '/products/code'
     | '/products/postgres'
+    | '/products/previews'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1307,6 +1317,7 @@ export interface FileRouteTypes {
     | '/products/apps'
     | '/products/code'
     | '/products/postgres'
+    | '/products/previews'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1433,6 +1444,7 @@ export interface FileRouteTypes {
     | '/products/apps'
     | '/products/code'
     | '/products/postgres'
+    | '/products/previews'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1560,6 +1572,7 @@ export interface RootRouteChildren {
   ProductsAppsRoute: typeof ProductsAppsRoute
   ProductsCodeRoute: typeof ProductsCodeRoute
   ProductsPostgresRoute: typeof ProductsPostgresRoute
+  ProductsPreviewsRoute: typeof ProductsPreviewsRoute
   ProductsRedisRoute: typeof ProductsRedisRoute
   ProductsSecretsRoute: typeof ProductsSecretsRoute
   ProductsStorageRoute: typeof ProductsStorageRoute
@@ -1832,6 +1845,13 @@ declare module '@tanstack/react-router' {
       path: '/products/postgres'
       fullPath: '/products/postgres'
       preLoaderRoute: typeof ProductsPostgresRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/previews': {
+      id: '/products/previews'
+      path: '/products/previews'
+      fullPath: '/products/previews'
+      preLoaderRoute: typeof ProductsPreviewsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/redis': {
@@ -2633,6 +2653,7 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsAppsRoute: ProductsAppsRoute,
   ProductsCodeRoute: ProductsCodeRoute,
   ProductsPostgresRoute: ProductsPostgresRoute,
+  ProductsPreviewsRoute: ProductsPreviewsRoute,
   ProductsRedisRoute: ProductsRedisRoute,
   ProductsSecretsRoute: ProductsSecretsRoute,
   ProductsStorageRoute: ProductsStorageRoute,
