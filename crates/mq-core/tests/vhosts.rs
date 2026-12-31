@@ -17,15 +17,16 @@ use std::time::Duration;
 /// writes it.
 struct Meta(Arc<MemMeta>, Late);
 
-/// A row that takes a minute to arrive, once.
-type Late = Arc<parking_lot::Mutex<Option<(&'static str, String)>>>;
+/// A row that takes so many seconds to arrive, once.
+type Late = Arc<parking_lot::Mutex<Option<(&'static str, String, u64)>>>;
 
 #[async_trait::async_trait]
 impl MetaStore for Meta {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         let row = self.0.get(kind, key).await;
-        if self.1.lock().take_if(|(k, x)| *k == kind && x == key).is_some() {
-            tokio::time::sleep(Duration::from_secs(60)).await;
+        let late = self.1.lock().take_if(|(k, x, _)| *k == kind && x == key);
+        if let Some((_, _, secs)) = late {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
         }
         row
     }
@@ -43,8 +44,8 @@ impl MetaStore for Meta {
     }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         let row = self.0.get_versioned(kind, key).await;
-        let late = self.1.lock().take_if(|(k, x)| *k == kind && x == key).is_some();
-        tokio::time::sleep(if late { Duration::from_secs(60) } else { Duration::from_millis(5) }).await;
+        let late = self.1.lock().take_if(|(k, x, _)| *k == kind && x == key);
+        tokio::time::sleep(late.map_or(Duration::from_millis(5), |(_, _, secs)| Duration::from_secs(secs))).await;
         row
     }
     async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<Change>, i64)> {
@@ -199,7 +200,7 @@ async fn a_vhost_made_again_is_another_one_on_every_node() {
         queue(&second, "jobs").await;
         a.set_permission("shop", "guest", may()).await.unwrap();
         // It takes long until b hears that ann's right is gone.
-        *b.2.lock() = Some((kind::PERMISSION, key(&["shop", "ann"])));
+        *b.2.lock() = Some((kind::PERMISSION, key(&["shop", "ann"]), 60));
         let hears = async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let id = b.0.vhost_info("shop").and_then(|vh| vh.id);
@@ -226,7 +227,7 @@ async fn a_vhost_that_goes_to_sleep_too_late_stays_gone() {
     b.open_vhost("shop").await.unwrap();
     a.delete_vhost("shop").await.unwrap();
     // (b reads the row, which takes long, with the vhost's lock.)
-    *b.2.lock() = Some((kind::VHOST, "shop".into()));
+    *b.2.lock() = Some((kind::VHOST, "shop".into(), 60));
     let sleeps = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         b.0.suspend_vhost("shop").await
@@ -344,32 +345,68 @@ async fn a_deletion_that_is_cut_short_is_ended_by_another_node() {
     assert_eq!((row(&meta, "shop").await, c.vhost("shop").is_none()), (Value::Null, true));
 }
 
-/// A node stands still while it deletes a vhost. Another one ends that, and makes the next vhost of the name. When the first one goes on
-/// it takes nothing from it.
+/// A node stands still while it deletes a vhost, at a permission or among its delayed exchanges. Another one ends that, and makes the next
+/// vhost of the name. When the first one goes on it takes nothing from it.
 #[tokio::test(start_paused = true)]
 async fn a_deletion_that_goes_on_late_leaves_the_next_vhost_alone() {
-    let meta = MemMeta::new();
-    let (a, b) = (Node::start(&meta).await, Node::start(&meta).await);
-    let may = || Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() };
     let guests = key(&["shop", "guest"]);
-    a.make_vhost(named("shop"), None).await.unwrap();
-    a.set_permission("shop", "guest", may()).await.unwrap();
-    *a.2.lock() = Some((kind::PERMISSION, guests.clone()));
-    let next = async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(a.2.lock().is_none(), "a has read it, and doesn't know yet");
-        for (kind, key) in [(kind::PERMISSION, &*guests), (kind::VHOST, "shop")] {
-            meta.delete(kind, key).await.unwrap();
+    let later: Vec<String> = (0..8).map(|i| key(&["shop", &format!("later{i}")])).collect();
+    for (kind, stands_at) in [(kind::PERMISSION, &guests), (kind::EXCHANGE, &later[0])] {
+        let meta = MemMeta::new();
+        let (a, b) = (Node::start(&meta).await, Node::start(&meta).await);
+        let fill = async |on: &Node| {
+            let (vh, new) = on.make_vhost(named("shop"), None).await.unwrap();
+            assert!(new);
+            on.set_permission("shop", "guest", Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+            for i in 0..8 {
+                let args = [("x-delayed-type", mq_core::FieldValue::from("fanout"))].into_iter().collect();
+                vh.declare_exchange(&format!("later{i}"), "x-delayed-message", true, false, false, args, false).await.unwrap();
+            }
+        };
+        let all = async || (row(&meta, "shop").await, meta.list_vhost(kind::EXCHANGE, "shop").await.unwrap(), meta.get(kind::PERMISSION, &guests).await.unwrap());
+        fill(&a).await;
+        // (The exchanges look at their rows too, at first.)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *a.2.lock() = Some((kind, stands_at.clone(), 30));
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(a.2.lock().is_none(), "a has read it, and doesn't know yet");
+            for (key, _) in meta.list_vhost(kind::EXCHANGE, "shop").await.unwrap() {
+                meta.delete(kind::EXCHANGE, &key).await.unwrap();
+            }
+            for (kind, key) in [(kind::PERMISSION, &*guests), (kind::VHOST, "shop")] {
+                meta.delete(kind, key).await.unwrap();
+            }
+            fill(&b).await;
+            all().await
+        };
+        let (late, next) = tokio::join!(a.delete_vhost("shop"), next);
+        assert_eq!(late.unwrap_err().code, RESOURCE_LOCKED);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(all().await, next);
+        assert!(next.1.len() == 8 && next.2.is_some());
+    }
+}
+
+/// A deletion takes longer than anybody waits before they think that it was left. Whoever is at it says so all the time, and ends it.
+#[tokio::test(start_paused = true)]
+async fn a_long_deletion_is_left_to_who_began_it() {
+    let meta = MemMeta::new();
+    let (a, mut b) = (Node::start(&meta).await, Node::start(&meta).await);
+    let (shop, _) = a.make_vhost(named("shop"), None).await.unwrap();
+    let args = [("x-delayed-type", mq_core::FieldValue::from("fanout"))].into_iter().collect();
+    shop.declare_exchange("later", "x-delayed-message", true, false, false, args, false).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *a.2.lock() = Some((kind::EXCHANGE, key(&["shop", "later"]), 400));
+    let hears = async {
+        for _ in 0..45 {
+            b.follow().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
-        assert!(b.make_vhost(named("shop"), None).await.unwrap().1);
-        b.set_permission("shop", "guest", may()).await.unwrap();
-        row(&meta, "shop").await
     };
-    let (late, next) = tokio::join!(a.delete_vhost("shop"), next);
-    assert_eq!(late.unwrap_err().code, RESOURCE_LOCKED);
-    tokio::time::sleep(Duration::from_secs(600)).await;
-    assert_eq!(row(&meta, "shop").await, next);
-    assert!(meta.get(kind::PERMISSION, &guests).await.unwrap().is_some());
+    let (ended, _) = tokio::join!(a.delete_vhost("shop"), hears);
+    ended.unwrap();
+    assert_eq!((row(&meta, "shop").await, b.vhost_info("shop").is_none()), (Value::Null, true));
 }
 
 /// AMQP takes any text for a name, also the character that separates the parts of the metadata's keys. Such names are known on every

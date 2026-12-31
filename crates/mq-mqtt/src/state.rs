@@ -23,10 +23,13 @@ pub const RETAINED_KIND: &str = meta::kind::MQTT_RETAINED;
 
 pub(crate) struct BrokerState {
     broker: Weak<Broker>,
-    /// By vhost, with the id of the one they're of.
-    retained: Mutex<HashMap<String, (Option<String>, Arc<VhostRetained>)>>,
+    /// By vhost.
+    retained: Mutex<HashMap<String, Of>>,
     sessions: Mutex<HashMap<(String, String), Arc<SessionCtl>>>,
 }
+
+/// A vhost's retained messages, with its id.
+type Of = (Option<String>, Arc<VhostRetained>);
 
 static STATES: Mutex<Vec<Arc<BrokerState>>> = Mutex::new(Vec::new());
 
