@@ -757,7 +757,7 @@ mod tests {
         frame.resize(8192, 0);
         assert!(Value::decode(&mut Bytes::from(frame)).is_err());
         // Several values out of one message share what it has.
-        let (one, mut budget) = (Bytes::from(of_nothing(60, &[], 0x40)), Budget::of(20));
+        let (one, mut budget) = (Bytes::from(of_nothing(60, &[], 0x40)), Budget::within(20, usize::MAX));
         assert!(Value::decode_within(&mut one.clone(), &mut budget).is_ok() && Value::decode_within(&mut one.clone(), &mut budget).is_err());
     }
 
