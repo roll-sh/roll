@@ -292,3 +292,118 @@ async fn a_failover_to_public_addresses_only() {
         }
     }
 }
+
+/// A database that follows a server holds what that one holds: its own memory limit removes nothing, or
+/// it would be another data set, under the same offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_evicts_nothing() {
+    use redis_server::repl::psync;
+    let out = Database::new("outside", Default::default(), 1);
+    let up = redis_server::start_single(out.clone(), None).await.unwrap();
+    let mut c = Client::new(1);
+    run(&out, &mut c, "SET first v");
+    let mut cfg = Config { maxmemory: 4 << 20, ..Default::default() };
+    cfg.maxmemory_policy = redis_engine::config::Policy::AllKeysLru;
+    let db = Database::new("a", cfg, 1);
+    let link = psync::follow(&db, up.ip().to_string(), up.port(), 0);
+    eventually(|| link.connected.load(std::sync::atomic::Ordering::SeqCst)).await;
+    let v = "x".repeat(10_000);
+    // (More than it may have, but not by far.)
+    for i in 0..430 {
+        run(&out, &mut c, &format!("SET k{i} {v}"));
+    }
+    eventually(|| db.total_keys() == 431).await;
+    assert!(db.used_memory() > 4 << 20);
+    let mut reader = Client::new(2);
+    for i in 0..50 {
+        assert_eq!(run(&db, &mut reader, &format!("STRLEN k{i}")), Reply::Int(10_000));
+    }
+    assert_eq!((db.total_keys(), db.repl_offset()), (431, out.repl_offset()));
+}
+
+/// What a primary goes on sending has to fit as well. The link ends when it doesn't, the reason is said,
+/// and what's here stays as it is. Once the primary has less, asking again brings that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_that_outgrows_its_replica_is_refused() {
+    use redis_server::repl::psync;
+    use std::sync::atomic::Ordering::SeqCst;
+    let out = Database::new("outside", Default::default(), 1);
+    let up = redis_server::start_single(out.clone(), None).await.unwrap();
+    let mut c = Client::new(1);
+    run(&out, &mut c, "SET first v");
+    let max = 4 << 20;
+    let db = Database::new("a", Config { maxmemory: max as u64, ..Default::default() }, 1);
+    let link = psync::follow(&db, up.ip().to_string(), up.port(), 0);
+    eventually(|| link.connected.load(SeqCst)).await;
+    let v = "x".repeat(10_000);
+    for by in [440, 3000] {
+        for i in 0..by {
+            run(&out, &mut c, &format!("SET k{i} {v}"));
+            if i % 100 == 99 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if by == 440 {
+            // A little over, and not for long.
+            eventually(|| db.total_keys() == 441).await;
+            assert!(db.used_memory() > max);
+            run(&out, &mut c, "FLUSHALL");
+            eventually(|| db.total_keys() == 0).await;
+            assert!(link.connected.load(SeqCst) && link.refused.lock().is_none());
+        }
+    }
+    eventually(|| link.refused.lock().is_some()).await;
+    let why = link.refused.lock().clone().unwrap();
+    assert_eq!(why, "the primary's data takes more than the 4 MB of memory this database may have");
+    let (keys, used) = (db.total_keys(), db.used_memory());
+    assert!(!link.connected.load(SeqCst) && keys > 400 && used < max * 2, "{keys} keys, {used} bytes");
+    assert_eq!(run(&db, &mut Client::new(2), "STRLEN k5"), Reply::Int(10_000));
+    // Less by now.
+    run(&out, &mut c, "FLUSHALL");
+    run(&out, &mut c, "SET last v");
+    link.stop();
+    let link = psync::follow(&db, up.ip().to_string(), up.port(), 0);
+    eventually(|| link.connected.load(SeqCst) && db.total_keys() == 1).await;
+    assert_eq!((run(&db, &mut Client::new(2), "GET last"), db.repl_offset()), (Reply::bulk(b"v"), out.repl_offset()));
+}
+
+/// A command that never ends is more than fits at some point, and not kept until then and beyond.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_without_an_end_is_refused() {
+    use redis_server::repl::psync;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap();
+    // An empty primary, which then begins a value of half a gigabyte.
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = sent.clone();
+    tokio::spawn(async move {
+        let (mut rd, mut wr) = l.accept().await.unwrap().0.into_split();
+        let mut lines = BufReader::new(&mut rd).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match line.to_ascii_lowercase().as_str() {
+                "ping" => wr.write_all(b"+PONG\r\n").await.unwrap(),
+                "replconf" => wr.write_all(b"+OK\r\n").await.unwrap(),
+                "psync" => break,
+                _ => {}
+            }
+        }
+        let rdb = redis_server::snapshot::RdbCodec;
+        let mut empty = Vec::new();
+        persist::SnapshotCodec::save(&rdb, &Database::new("e", Default::default(), 1).engine(0), &mut empty).unwrap();
+        wr.write_all(format!("+FULLRESYNC {} 0\r\n${}\r\n", "a".repeat(40), empty.len()).as_bytes()).await.unwrap();
+        wr.write_all(&empty).await.unwrap();
+        wr.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$536870912\r\n").await.unwrap();
+        let piece = vec![b'x'; 64 << 10];
+        while count.load(std::sync::atomic::Ordering::SeqCst) < 400 << 20 && wr.write_all(&piece).await.is_ok() {
+            count.fetch_add(piece.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let db = Database::new("a", Config { maxmemory: 4 << 20, ..Default::default() }, 1);
+    let link = psync::follow(&db, up.ip().to_string(), up.port(), 0);
+    eventually(|| link.refused.lock().is_some()).await;
+    assert_eq!(link.refused.lock().as_deref(), Some("the primary's data takes more than the 4 MB of memory this database may have"));
+    // (What's on its way between the two counts too.)
+    assert!(sent.load(std::sync::atomic::Ordering::SeqCst) < 40 << 20);
+    assert_eq!(db.total_keys(), 0);
+}

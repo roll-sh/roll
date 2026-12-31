@@ -806,5 +806,16 @@ async fn a_copy_larger_than_the_database_may_be_is_refused() {
         }
         assert!(info.contains("master_sync_refused:the primary's data takes more than the 16 MB of memory this database may have"), "compressible: {compressible}: {info}");
         assert_eq!(databases(&mut c).await, own, "compressible: {compressible}");
+        // There's room now: whoever asks again doesn't wait until it's tried by itself.
+        assert_eq!(o.cmd(["FLUSHALL"]).await.unwrap(), Reply::Ok);
+        assert_eq!(o.cmd(["SET", "small", "x"]).await.unwrap(), Reply::Ok);
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if databases(&mut c).await == databases(&mut o).await {
+                break;
+            }
+        }
+        assert_eq!(databases(&mut c).await, databases(&mut o).await, "compressible: {compressible}");
     }
 }
