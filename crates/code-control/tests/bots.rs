@@ -450,6 +450,25 @@ async fn full_access_follows_current_repos_and_rights() {
     assert_eq!(w.a.req("GET", org_access, None, t).await.1, json!([]));
 }
 
+/// With full access off on this node, a turn's row says what it was served once it's on elsewhere (a deploy has nodes of both for a
+/// while): until then it's marked when full access goes on again, whoever ran.
+#[tokio::test]
+async fn a_node_with_full_access_off_keeps_what_a_turn_reads_once_its_on_elsewhere() {
+    let w = world().await;
+    let (_, turn) = w.chat("ana", "check").await;
+    let token = w.a.code.mint_turn_token(&turn, i64::MAX).unwrap();
+    let sql = w.a.code.db.sql();
+    let reads = async || {
+        assert_eq!(w.a.req("GET", "/v1/code/repos/acme/web", None, Some(token.as_str())).await.0, StatusCode::OK);
+        sql.query_row("SELECT COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [turn.as_str()], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    sql.execute("UPDATE bot_turns SET untrusted = 0 WHERE id = ?", [turn.as_str()]).unwrap();
+    assert_eq!((reads().await, w.a.code.lowers_turns()), (0, false));
+    // (What another node does as it opens with full access on. Roll's other products ask the same of a turn's grant.)
+    sql.execute("DELETE FROM code_migrations WHERE name = 'bots_full_access_seen_off'", ()).unwrap();
+    assert_eq!((reads().await, w.a.code.lowers_turns()), (1, true));
+}
+
 /// §4.1: a token named `agent:<x>` is a bot's: made only when the bot exists (400 `no_bot`),
 /// following it when it's renamed, and gone with it.
 #[tokio::test]
@@ -1772,6 +1791,11 @@ async fn a_full_access_turn_keeps_and_reads_its_persons_profile_and_stays_full_a
     let create = json!({ "id": "own-1", "command": { "type": "thread.create", "project": project, "provider": "claude", "runtime_mode": "full_access" } });
     let (s, v) = w.a.req("POST", &format!("/v1/code/agents/ana/machines/{}/commands", home.machine), Some(create), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "still full access: {v}");
+    // A node of the fleet opened with it off: nothing more starts in it here.
+    sql.execute("INSERT INTO code_migrations (name, at) VALUES ('bots_full_access_seen_off', ?)", [code_control::db::now_ms()]).unwrap();
+    let create = json!({ "id": "own-2", "command": { "type": "thread.create", "project": project, "provider": "claude", "runtime_mode": "full_access" } });
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/ana/machines/{}/commands", home.machine), Some(create), Some(&token)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
 }
 
 /// Full access only on a provider whose own web tools its daemon turns off (Claude, Codex): a bot
@@ -5616,6 +5640,19 @@ impl World {
         self.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
     }
 
+    /// Once no run of routine `id` is going: it's heard of on the stream before its run is over, and one that's due meanwhile is skipped.
+    async fn between_runs(&self, id: &str) {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let going = || -> i64 {
+            let sql = self.a.code.db.sql();
+            sql.query_row("SELECT COUNT(*) FROM automation_runs WHERE automation_id = ? AND status IN ('queued', 'running', 'waiting')", [format!("aut_{id}")], |r| r.get(0)).unwrap()
+        };
+        while going() > 0 {
+            assert!(tokio::time::Instant::now() < deadline, "a run of {id} goes on");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// acme/rev's routine `id` as Ana lists it, once `f` holds.
     async fn routine_until(&self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -5676,6 +5713,7 @@ async fn service_failing_skips_a_healthy_night() {
     assert_eq!(live["only_if"]["service"].as_str(), Some("svc_web"), "{live}");
     assert!(home.sent("bot.start").is_empty(), "no model on a healthy night");
     apps.attention.lock().unwrap().push("deploy_failed");
+    w.between_runs(&id).await;
     w.fire(&id);
     let (_, start) = home.nth("bot.start", 1).await;
     let Command::BotStart { prompt, .. } = &start else { panic!("{start:?}") };

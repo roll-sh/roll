@@ -44,6 +44,11 @@ pub(crate) fn may_start_full(code: &Code, caller: &Caller, bearer: Option<&str>,
     if !code.config.bots_full_access {
         return Ok(false);
     }
+    // Nor while a node of the fleet has it off: what turns read there isn't kept.
+    if crate::bots::lower::seen_off(code)? {
+        tracing::warn!("a bot's turn doesn't start in full access: a node of the fleet last opened with it off (ROLL_BOTS_FULL_ACCESS); it's on again once one opens with it on");
+        return Ok(false);
+    }
     // Only where what agents run can't reach the daemon's data (docs/code/agents.md, "Two users"):
     // a sandbox whose daemon couldn't switch users runs every command as itself.
     if !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::ISOLATED)) {
