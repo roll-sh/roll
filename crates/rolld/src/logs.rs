@@ -567,9 +567,11 @@ impl ClusterMetrics {
 
 // ---- a stop ----
 
-/// How late rolld's runtime is while the process stops: a task sleeps [`Stop::NAP`] again and again, and whatever it was late,
-/// all that waited on the runtime was too. Something that blocks its workers shows here, and so does a machine that has too much to
-/// do. A process that isn't asked to stop has none of this.
+/// How late rolld's runtime is while the process stops: a task sleeps [`Stop::NAP`] again and again, and is late when no worker is
+/// free to wake it. So a high number says that something held all of them, or that the machine had too much to do. A low one doesn't
+/// say that nothing was held up: with one worker blocked another wakes this task in time, and what the blocked one was to run next
+/// waits unseen. (A process that isn't asked to stop has none of this, and a stop that hangs before the products store their rest
+/// ends without the line.)
 struct Stop {
     node: String,
     began: Instant,
