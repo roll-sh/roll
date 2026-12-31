@@ -1126,8 +1126,8 @@ thread's other work on before it is parsed and bound, which have nowhere to wait
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
 `sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes), `nodes.rs` (three nodes that
-freeze, leave and die under many clients, whose every answer is checked afterwards) and `idle.rs` (what an
-unused database costs).
+freeze, leave and die under many clients, whose every answer is checked afterwards), `going.rs` (what clients hear of
+a node that stops) and `idle.rs` (what an unused database costs).
 
 The engine's are in `mysql-engine/tests/`:
 

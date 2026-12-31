@@ -1,0 +1,60 @@
+//! What clients hear of a node that stops. In a program of its own: it's a matter of time, and beside other tests of nodes even the
+//! database's move takes most of it.
+
+#[path = "../../tenant-log/tests/common/mod.rs"]
+mod bucket;
+mod common;
+mod world;
+
+use mysql_async::prelude::Queryable;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+use world::*;
+
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
+/// Clients ask something ten times a second, directly at a node that goes. Each of its connections ends, but at a moment when nobody
+/// waits for anything on it: whoever's command was stored hears so. That holds for commands that take less than the last step of the
+/// node, half of its time (docs/mysql/README.md, "Who waits for a database of a node that stops"). One that wasn't stored says
+/// nothing here: a client can't tell whether it was sent before its connection ended. (`who_has_just_asked_doesnt_rest` holds that
+/// one that had arrived is waited for.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_asks_while_a_node_goes_is_answered() {
+    let (_w, mut all, id, url) = patient_pair("mysql_asks_going").await;
+    let at = owner(&all, &id).await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push((n, all[at].node.connect(&url).await.unwrap()));
+    }
+    let leaves = all.remove(at);
+    // What each was told is stored, and the command that had no answer: when it ended, how long it had waited.
+    let asks = clients.into_iter().map(|(n, mut c)| async move {
+        let (mut rng, mut stored) = (StdRng::seed_from_u64(n as u64), Vec::new());
+        for row in n * 10_000.. {
+            let asked = Instant::now();
+            if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
+                return (stored, Some((row, Instant::now(), asked.elapsed(), e.to_string())));
+            }
+            stored.push(row);
+            sleep(MS * rng.gen_range(50..150)).await;
+        }
+        (stored, None)
+    });
+    let began = Instant::now();
+    let (of, ()) = tokio::join!(futures::future::join_all(asks), leaves.leave());
+    let there: BTreeSet<i64> = rows(&mut all[0].node.connect(&url).await.unwrap()).await.into_iter().collect();
+    assert!(of.iter().flat_map(|o| &o.0).all(|row| there.contains(row)), "an acknowledged row is lost");
+    let lost: Vec<(Duration, String)> = of
+        .iter()
+        .filter_map(|o| o.1.as_ref())
+        .filter(|(row, ..)| there.contains(row))
+        .map(|(row, at, waited, e)| (*waited, format!("row {row}, after {:.1?}, having waited {waited:.1?}: {e}", at.duration_since(began))))
+        .collect();
+    println!("ASKS {} of 40 were stored, and their clients don't know: {lost:#?}", lost.len());
+    assert!(lost.iter().all(|(waited, _)| *waited >= GRACE / 2), "{lost:#?}");
+}
