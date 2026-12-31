@@ -147,7 +147,7 @@ impl GitAdapter {
             return code_git::walk::plan_fetch(self, repo, req).await;
         }
         let haves: Vec<Oid> = req.haves.iter().map(to_store).collect();
-        match self.code.store.objects_for_fetch(&r.id, &wants, &haves) {
+        match self.code.store.objects_for_fetch(&r.id, &wants, &haves).await {
             Ok(objects) => Ok(FetchPlan { objects: objects.iter().map(|(o, _)| to_git(o)).collect(), ..FetchPlan::default() }),
             // Wants that aren't commits or tags (a partial clone fetching blobs lazily).
             Err(e) if e.downcast_ref::<code_store::NotFound>().is_some() => code_git::walk::plan_fetch(self, repo, req).await,
@@ -303,6 +303,11 @@ impl GitBackend for GitAdapter {
         })
         .await?;
         Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
+    }
+
+    async fn line_of(&self, repo: &str, id: &ObjectId, most: usize) -> GitResult<Vec<(ObjectId, code_git::CommitInfo)>> {
+        let line = self.code.store.commit_line(&self.repo(repo)?.id, &to_store(id), most).map_err(internal)?;
+        line.iter().map(|(id, data)| Ok((to_git(id), code_git::headers(&to_git(id), data)?))).collect()
     }
 
     async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, code_git::Kind>> {
