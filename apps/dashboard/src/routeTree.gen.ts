@@ -33,8 +33,21 @@ import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-image/$owner'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
-import { Route as ProductsProductRouteImport } from './routes/products/$product'
+import { Route as ProductsAccessRouteImport } from './routes/products/access'
 import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
+import { Route as ProductsAppsRouteImport } from './routes/products/apps'
+import { Route as ProductsCodeRouteImport } from './routes/products/code'
+import { Route as ProductsGatewayRouteImport } from './routes/products/gateway'
+import { Route as ProductsNosqlRouteImport } from './routes/products/nosql'
+import { Route as ProductsPostgresRouteImport } from './routes/products/postgres'
+import { Route as ProductsPreviewsRouteImport } from './routes/products/previews'
+import { Route as ProductsQueuesRouteImport } from './routes/products/queues'
+import { Route as ProductsRedisRouteImport } from './routes/products/redis'
+import { Route as ProductsSearchRouteImport } from './routes/products/search'
+import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
+import { Route as ProductsStorageRouteImport } from './routes/products/storage'
+import { Route as ProductsStreamsRouteImport } from './routes/products/streams'
+import { Route as ProductsTasksRouteImport } from './routes/products/tasks'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
 import { Route as V2IndexRouteImport } from './routes/v2/index'
@@ -247,14 +260,79 @@ const ProductsIndexRoute = ProductsIndexRouteImport.update({
   path: '/products/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ProductsProductRoute = ProductsProductRouteImport.update({
-  id: '/products/$product',
-  path: '/products/$product',
+const ProductsAccessRoute = ProductsAccessRouteImport.update({
+  id: '/products/access',
+  path: '/products/access',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsAgentsRoute = ProductsAgentsRouteImport.update({
   id: '/products/agents',
   path: '/products/agents',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsAppsRoute = ProductsAppsRouteImport.update({
+  id: '/products/apps',
+  path: '/products/apps',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsCodeRoute = ProductsCodeRouteImport.update({
+  id: '/products/code',
+  path: '/products/code',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsGatewayRoute = ProductsGatewayRouteImport.update({
+  id: '/products/gateway',
+  path: '/products/gateway',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsNosqlRoute = ProductsNosqlRouteImport.update({
+  id: '/products/nosql',
+  path: '/products/nosql',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsPostgresRoute = ProductsPostgresRouteImport.update({
+  id: '/products/postgres',
+  path: '/products/postgres',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsPreviewsRoute = ProductsPreviewsRouteImport.update({
+  id: '/products/previews',
+  path: '/products/previews',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsQueuesRoute = ProductsQueuesRouteImport.update({
+  id: '/products/queues',
+  path: '/products/queues',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsRedisRoute = ProductsRedisRouteImport.update({
+  id: '/products/redis',
+  path: '/products/redis',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsSearchRoute = ProductsSearchRouteImport.update({
+  id: '/products/search',
+  path: '/products/search',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsSecretsRoute = ProductsSecretsRouteImport.update({
+  id: '/products/secrets',
+  path: '/products/secrets',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsStorageRoute = ProductsStorageRouteImport.update({
+  id: '/products/storage',
+  path: '/products/storage',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsStreamsRoute = ProductsStreamsRouteImport.update({
+  id: '/products/streams',
+  path: '/products/streams',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsTasksRoute = ProductsTasksRouteImport.update({
+  id: '/products/tasks',
+  path: '/products/tasks',
   getParentRoute: () => rootRouteImport,
 } as any)
 const RequestTokenRoute = RequestTokenRouteImport.update({
@@ -755,8 +833,21 @@ export interface FileRoutesByFullPath {
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
-  '/products/$product': typeof ProductsProductRoute
+  '/products/access': typeof ProductsAccessRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/apps': typeof ProductsAppsRoute
+  '/products/code': typeof ProductsCodeRoute
+  '/products/gateway': typeof ProductsGatewayRoute
+  '/products/nosql': typeof ProductsNosqlRoute
+  '/products/postgres': typeof ProductsPostgresRoute
+  '/products/previews': typeof ProductsPreviewsRoute
+  '/products/queues': typeof ProductsQueuesRoute
+  '/products/redis': typeof ProductsRedisRoute
+  '/products/search': typeof ProductsSearchRoute
+  '/products/secrets': typeof ProductsSecretsRoute
+  '/products/storage': typeof ProductsStorageRoute
+  '/products/streams': typeof ProductsStreamsRoute
+  '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -873,8 +964,21 @@ export interface FileRoutesByTo {
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
-  '/products/$product': typeof ProductsProductRoute
+  '/products/access': typeof ProductsAccessRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/apps': typeof ProductsAppsRoute
+  '/products/code': typeof ProductsCodeRoute
+  '/products/gateway': typeof ProductsGatewayRoute
+  '/products/nosql': typeof ProductsNosqlRoute
+  '/products/postgres': typeof ProductsPostgresRoute
+  '/products/previews': typeof ProductsPreviewsRoute
+  '/products/queues': typeof ProductsQueuesRoute
+  '/products/redis': typeof ProductsRedisRoute
+  '/products/search': typeof ProductsSearchRoute
+  '/products/secrets': typeof ProductsSecretsRoute
+  '/products/storage': typeof ProductsStorageRoute
+  '/products/streams': typeof ProductsStreamsRoute
+  '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -993,8 +1097,21 @@ export interface FileRoutesById {
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
-  '/products/$product': typeof ProductsProductRoute
+  '/products/access': typeof ProductsAccessRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/apps': typeof ProductsAppsRoute
+  '/products/code': typeof ProductsCodeRoute
+  '/products/gateway': typeof ProductsGatewayRoute
+  '/products/nosql': typeof ProductsNosqlRoute
+  '/products/postgres': typeof ProductsPostgresRoute
+  '/products/previews': typeof ProductsPreviewsRoute
+  '/products/queues': typeof ProductsQueuesRoute
+  '/products/redis': typeof ProductsRedisRoute
+  '/products/search': typeof ProductsSearchRoute
+  '/products/secrets': typeof ProductsSecretsRoute
+  '/products/storage': typeof ProductsStorageRoute
+  '/products/streams': typeof ProductsStreamsRoute
+  '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -1114,8 +1231,21 @@ export interface FileRouteTypes {
     | '/oauth/authorize'
     | '/oauth/device'
     | '/opengraph-image/$owner'
-    | '/products/$product'
+    | '/products/access'
     | '/products/agents'
+    | '/products/apps'
+    | '/products/code'
+    | '/products/gateway'
+    | '/products/nosql'
+    | '/products/postgres'
+    | '/products/previews'
+    | '/products/queues'
+    | '/products/redis'
+    | '/products/search'
+    | '/products/secrets'
+    | '/products/storage'
+    | '/products/streams'
+    | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1232,8 +1362,21 @@ export interface FileRouteTypes {
     | '/oauth/authorize'
     | '/oauth/device'
     | '/opengraph-image/$owner'
-    | '/products/$product'
+    | '/products/access'
     | '/products/agents'
+    | '/products/apps'
+    | '/products/code'
+    | '/products/gateway'
+    | '/products/nosql'
+    | '/products/postgres'
+    | '/products/previews'
+    | '/products/queues'
+    | '/products/redis'
+    | '/products/search'
+    | '/products/secrets'
+    | '/products/storage'
+    | '/products/streams'
+    | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1351,8 +1494,21 @@ export interface FileRouteTypes {
     | '/oauth/authorize'
     | '/oauth/device'
     | '/opengraph-image/$owner'
-    | '/products/$product'
+    | '/products/access'
     | '/products/agents'
+    | '/products/apps'
+    | '/products/code'
+    | '/products/gateway'
+    | '/products/nosql'
+    | '/products/postgres'
+    | '/products/previews'
+    | '/products/queues'
+    | '/products/redis'
+    | '/products/search'
+    | '/products/secrets'
+    | '/products/storage'
+    | '/products/streams'
+    | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1471,8 +1627,21 @@ export interface RootRouteChildren {
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
   OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
-  ProductsProductRoute: typeof ProductsProductRoute
+  ProductsAccessRoute: typeof ProductsAccessRoute
   ProductsAgentsRoute: typeof ProductsAgentsRoute
+  ProductsAppsRoute: typeof ProductsAppsRoute
+  ProductsCodeRoute: typeof ProductsCodeRoute
+  ProductsGatewayRoute: typeof ProductsGatewayRoute
+  ProductsNosqlRoute: typeof ProductsNosqlRoute
+  ProductsPostgresRoute: typeof ProductsPostgresRoute
+  ProductsPreviewsRoute: typeof ProductsPreviewsRoute
+  ProductsQueuesRoute: typeof ProductsQueuesRoute
+  ProductsRedisRoute: typeof ProductsRedisRoute
+  ProductsSearchRoute: typeof ProductsSearchRoute
+  ProductsSecretsRoute: typeof ProductsSecretsRoute
+  ProductsStorageRoute: typeof ProductsStorageRoute
+  ProductsStreamsRoute: typeof ProductsStreamsRoute
+  ProductsTasksRoute: typeof ProductsTasksRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
   V2SplatRoute: typeof V2SplatRoute
@@ -1708,11 +1877,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProductsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/products/$product': {
-      id: '/products/$product'
-      path: '/products/$product'
-      fullPath: '/products/$product'
-      preLoaderRoute: typeof ProductsProductRouteImport
+    '/products/access': {
+      id: '/products/access'
+      path: '/products/access'
+      fullPath: '/products/access'
+      preLoaderRoute: typeof ProductsAccessRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/agents': {
@@ -1720,6 +1889,97 @@ declare module '@tanstack/react-router' {
       path: '/products/agents'
       fullPath: '/products/agents'
       preLoaderRoute: typeof ProductsAgentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/apps': {
+      id: '/products/apps'
+      path: '/products/apps'
+      fullPath: '/products/apps'
+      preLoaderRoute: typeof ProductsAppsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/code': {
+      id: '/products/code'
+      path: '/products/code'
+      fullPath: '/products/code'
+      preLoaderRoute: typeof ProductsCodeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/gateway': {
+      id: '/products/gateway'
+      path: '/products/gateway'
+      fullPath: '/products/gateway'
+      preLoaderRoute: typeof ProductsGatewayRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/nosql': {
+      id: '/products/nosql'
+      path: '/products/nosql'
+      fullPath: '/products/nosql'
+      preLoaderRoute: typeof ProductsNosqlRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/postgres': {
+      id: '/products/postgres'
+      path: '/products/postgres'
+      fullPath: '/products/postgres'
+      preLoaderRoute: typeof ProductsPostgresRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/previews': {
+      id: '/products/previews'
+      path: '/products/previews'
+      fullPath: '/products/previews'
+      preLoaderRoute: typeof ProductsPreviewsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/queues': {
+      id: '/products/queues'
+      path: '/products/queues'
+      fullPath: '/products/queues'
+      preLoaderRoute: typeof ProductsQueuesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/redis': {
+      id: '/products/redis'
+      path: '/products/redis'
+      fullPath: '/products/redis'
+      preLoaderRoute: typeof ProductsRedisRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/search': {
+      id: '/products/search'
+      path: '/products/search'
+      fullPath: '/products/search'
+      preLoaderRoute: typeof ProductsSearchRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/secrets': {
+      id: '/products/secrets'
+      path: '/products/secrets'
+      fullPath: '/products/secrets'
+      preLoaderRoute: typeof ProductsSecretsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/storage': {
+      id: '/products/storage'
+      path: '/products/storage'
+      fullPath: '/products/storage'
+      preLoaderRoute: typeof ProductsStorageRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/streams': {
+      id: '/products/streams'
+      path: '/products/streams'
+      fullPath: '/products/streams'
+      preLoaderRoute: typeof ProductsStreamsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/tasks': {
+      id: '/products/tasks'
+      path: '/products/tasks'
+      fullPath: '/products/tasks'
+      preLoaderRoute: typeof ProductsTasksRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/request/$token': {
@@ -2488,8 +2748,21 @@ const rootRouteChildren: RootRouteChildren = {
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
   OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,
-  ProductsProductRoute: ProductsProductRoute,
+  ProductsAccessRoute: ProductsAccessRoute,
   ProductsAgentsRoute: ProductsAgentsRoute,
+  ProductsAppsRoute: ProductsAppsRoute,
+  ProductsCodeRoute: ProductsCodeRoute,
+  ProductsGatewayRoute: ProductsGatewayRoute,
+  ProductsNosqlRoute: ProductsNosqlRoute,
+  ProductsPostgresRoute: ProductsPostgresRoute,
+  ProductsPreviewsRoute: ProductsPreviewsRoute,
+  ProductsQueuesRoute: ProductsQueuesRoute,
+  ProductsRedisRoute: ProductsRedisRoute,
+  ProductsSearchRoute: ProductsSearchRoute,
+  ProductsSecretsRoute: ProductsSecretsRoute,
+  ProductsStorageRoute: ProductsStorageRoute,
+  ProductsStreamsRoute: ProductsStreamsRoute,
+  ProductsTasksRoute: ProductsTasksRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,
   V2SplatRoute: V2SplatRoute,

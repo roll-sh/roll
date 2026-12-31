@@ -52,6 +52,7 @@ mod replication;
 mod response;
 mod select;
 pub mod sends;
+mod stored;
 mod sse;
 mod sts;
 mod temporary;
@@ -83,14 +84,14 @@ pub use cdn::{Cdn, CdnConfig, CdnStats};
 /// Check an IAM identity policy (a role's inline policy, or a session policy) of at most `max`
 /// bytes, and return it minified. `Err` says what's wrong.
 pub fn validate_identity_policy(doc: &str, max: usize) -> Result<String, String> {
-    policy::Policy::parse_identity(doc.as_bytes(), max).map_err(|e| e.message)?;
+    policy::Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.storable()).map_err(|e| e.message)?;
     serde_json::from_str::<serde_json::Value>(doc).map(|v| v.to_string()).map_err(|e| e.to_string())
 }
 
 /// [`validate_identity_policy`] for one about to be saved: roll must be able to decide all of it, too
 /// (a stored one is read as it is, and a session's is only ever as wide as what roll can decide).
 pub fn check_new_identity_policy(doc: &str, max: usize) -> Result<(), String> {
-    policy::Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity()).map_err(|e| e.message)
+    policy::Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity().and_then(|()| p.storable())).map_err(|e| e.message)
 }
 
 /// Check a bucket policy for `bucket` as PutBucketPolicy does. `Ok`: whether it's public (grants

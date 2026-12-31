@@ -33,6 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/test-tasks.sh --force --unit
 
   # The log store on S3 (MinIO) and DynamoDB Local.
@@ -47,6 +48,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Pull images
         run: |
           docker pull -q "$DYNAMODB_IMAGE" & docker pull -q "$SEAWEEDFS_IMAGE" &

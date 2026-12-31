@@ -141,6 +141,19 @@ pub fn verify(kind: HostKind, headers: &Headers<'_>, body: &[u8], secret: &str) 
     }
 }
 
+/// What [`verify`] can tell before the body is here: the whole of it where the host sends a password (GitLab, Azure DevOps), else
+/// that the delivery has a signature, and a well-formed one.
+pub fn verify_headers(kind: HostKind, headers: &Headers<'_>, secret: &str) -> Result<()> {
+    match kind {
+        HostKind::GitLab => crate::gitlab::verify_token(headers, secret),
+        HostKind::Bitbucket => crate::bitbucket::signature(headers).map(drop),
+        HostKind::BitbucketDc => crate::bitbucket_dc::signature(headers).map(drop),
+        HostKind::Gitea => crate::gitea::signatures(headers).map(drop),
+        HostKind::Azure => crate::azure::verify(headers, &[], secret),
+        HostKind::GitHub | HostKind::Git => Err(no_hooks(kind)),
+    }
+}
+
 /// The headers a delivery of this kind is parsed with ([`parse`], [`delivery_id`],
 /// [`delivery_repository`]): all a caller keeps of one it records. Never the secret a host
 /// authenticates deliveries with (GitLab's `X-Gitlab-Token`, Azure's `Authorization`).

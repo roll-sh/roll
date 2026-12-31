@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use code_preview::isolation::{BROWSE_OUT, Browse, Browser, BuildRef, Cache, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop, strip_roll_headers};
+use code_preview::leaving::{Leaving, Left, Sending};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -353,6 +354,10 @@ pub struct Runtime {
     /// [`REQUESTS_KEPT`] a preview, gone with its last service. Each with whose it was, where
     /// its visitor has the feedback button ([`OwnVisit`]): never kept anywhere else.
     requests: Mutex<HashMap<String, RequestLog>>,
+    /// What each preview here still sends, and the containers of those that went to another node
+    /// ([`code_preview::leaving`]).
+    sending: Mutex<HashMap<String, Sending>>,
+    leaving: Leaving,
 }
 
 /// A preview's latest requests, newest last, each with the visit it was of (if any).
@@ -604,6 +609,8 @@ impl Runtime {
             oidc_told: Mutex::default(),
             intercepting: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
+            sending: Mutex::default(),
+            leaving: Leaving::default(),
             builds: Mutex::new(HashMap::new()),
             told_rebuilds: Mutex::default(),
             fleet_refused: Mutex::default(),
@@ -667,7 +674,8 @@ impl Runtime {
     }
 
     /// Serve preview hosts on their preview's holder, and stop a preview's containers here when
-    /// its lease moves to another node.
+    /// its lease moves to another node: its workers at once, a web service once it has sent what it
+    /// was sending ([`code_preview::leaving`]).
     pub fn set_cluster(self: &Arc<Self>, cluster: Arc<roll_cluster::Cluster>) {
         let mut ownership = cluster.subscribe_ownership();
         let _ = self.cluster.set(cluster);
@@ -678,19 +686,31 @@ impl Runtime {
                 let Some(preview) = key.strip_prefix("preview:") else { continue };
                 let Some(rt) = this.upgrade() else { return };
                 let lives: Vec<((String, String), Arc<Live>)> = rt.live.lock().iter().filter(|((p, _), _)| p == preview).map(|(k, l)| (k.clone(), l.clone())).collect();
+                let handoff = rt.cluster.get().map_or(Duration::ZERO, |c| c.config().handoff_timeout);
+                let sending = rt.sending.lock().remove(preview).unwrap_or_default();
+                let mut left = Vec::new();
                 for ((p, s), live) in lives {
                     info!(preview = %p, service = %s, "the preview moved to another node; stopping its service here");
-                    rt.stop(&p, &s, &live, None).await;
+                    let until = tokio::time::Instant::now() + handoff.min(*live.sleep_after.lock());
+                    left.extend(rt.halt(&p, &s, &live, None, true).await.map(|l| (l, until)));
                     rt.forget(&(p, s), live);
                 }
                 // Its request log is the new holder's now, and the builds this node kept of it go
                 // (ones kept for every node are the new holder's to start from).
                 rt.requests.lock().remove(preview);
-                if rt.iso.can().builds == Keeps::Image {
-                    rt.drop_builds(preview, None).await;
-                }
-                // Its network was this node's: its new holder makes its own.
-                rt.drop_network(preview).await;
+                let (key, preview) = (key.clone(), preview.to_string());
+                tokio::spawn(async move {
+                    futures::future::join_all(left.into_iter().map(|(l, until)| rt.leaving.end(&*rt.iso, l, &sending, until))).await;
+                    // Here again: what's left is what it runs with.
+                    if rt.cluster.get().is_some_and(|c| c.owns(&key)) {
+                        return;
+                    }
+                    if rt.iso.can().builds == Keeps::Image {
+                        rt.drop_builds(&preview, None).await;
+                    }
+                    // Its network was this node's: its new holder makes its own.
+                    rt.drop_network(&preview).await;
+                });
             }
         });
     }
@@ -745,25 +765,31 @@ impl Runtime {
     /// Stop a service. When it was the preview's last web service awake here, its workers stop
     /// with it ([`Runtime::rest_workers`]).
     async fn stop(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
-        self.halt(preview, service, live, why).await;
+        self.halt(preview, service, live, why, false).await;
         if !live.is_worker() {
             self.rest_workers(preview).await;
         }
     }
 
-    /// Stop one service's container, and nothing else.
-    async fn halt(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
+    /// Stop one service's container, and nothing else. `leaves`: the preview goes to another node;
+    /// a web service's container is only given back, to be stopped by [`Leaving::end`].
+    async fn halt(&self, preview: &str, service: &str, live: &Live, why: Option<String>, leaves: bool) -> Option<Left> {
         // Stopped on purpose: whatever asked for it by itself no longer holds it up (a worker put
         // to sleep by hand stays asleep, however lately it was woken).
         live.asked.lock().take();
         live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = live.lifecycle.lock().await;
         let name = live.container.lock().take();
+        let mut left = None;
         let output = match name {
             Some(name) => {
                 // Its output goes with its container: kept first (a sleep, a redeploy).
                 let out = self.iso.logs_tail(&name, KEEP_LINES).await;
-                self.iso.release(&name).await;
+                if leaves && !live.is_worker() {
+                    left = Some(self.leaving.begin(&name));
+                } else {
+                    self.iso.release(&name).await;
+                }
                 Some(out)
             }
             None => None,
@@ -787,6 +813,7 @@ impl Runtime {
         {
             e.observed(preview, service, ServiceState::Sleeping, why, ran).await;
         }
+        left
     }
 
     async fn reap(&self) {
@@ -901,7 +928,7 @@ impl Runtime {
             let up = matches!(*live.phase.borrow(), Phase::Running { .. } | Phase::Starting);
             if up && !Self::held(&live) {
                 info!(%preview, service = %s, "the preview's web services sleep; stopping its worker");
-                self.halt(preview, &s, &live, None).await;
+                self.halt(preview, &s, &live, None, false).await;
             }
         }
     }
@@ -919,7 +946,7 @@ impl Runtime {
             match phase {
                 Phase::Running { .. } if !wanted => {
                     info!(preview = %p, service = %s, "nothing of the preview is awake; stopping its worker");
-                    self.halt(&p, &s, &live, None).await;
+                    self.halt(&p, &s, &live, None, false).await;
                 }
                 Phase::Running { .. } => {
                     let name = live.container.lock().clone();
@@ -1275,7 +1302,9 @@ impl Runtime {
         *live.sleep_after.lock() = t.sleep_after;
         live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
         let name = container_name(&t.host);
-        self.iso.remove(&name).await;
+        // A worker has no answers to end, and two of them would do its work twice: another node's goes before this one is made.
+        let moves = self.cluster.get().filter(|_| !t.spec.worker).map(|c| c.config().handoff_timeout);
+        self.leaving.free(&self.iso, &name, moves).await;
         *live.container.lock() = Some(name.clone());
         *live.head.lock() = self.store.row(preview).ok().map(|r| r.build().to_string());
         let reach = |v: &str| reach_local(&self.iso.reach(v), self.iso.name() == "docker");
@@ -4171,6 +4200,7 @@ impl Apps for Runtime {
         // Its request log goes with its last service.
         if !self.live.lock().keys().any(|(p, s)| p == preview && s != service) {
             self.requests.lock().remove(preview);
+            self.sending.lock().remove(preview);
         }
         let live = self.live.lock().get(&key).cloned();
         if let Some(live) = live {
@@ -5994,8 +6024,9 @@ async fn held(rt: &Arc<Runtime>, preview: String, service: String, mut req: Requ
     cluster
         .dispatch(&crate::engine::preview_key(&preview.clone()), req, move |req, guard| async move {
             let resp = rt2.proxy(&preview, &service, req, feedback).await;
-            drop(guard);
-            resp
+            let resp = rt2.sending.lock().entry(preview).or_default().count(resp);
+            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
+            guard.let_go().until_sent(resp)
         })
         .await
 }

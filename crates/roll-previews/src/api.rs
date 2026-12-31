@@ -249,8 +249,12 @@ async fn on_leader(AxState(e): S, req: axum::extract::Request, next: axum::middl
     cluster
         .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
             let resp = next.run(req).await;
-            drop(guard);
-            resp
+            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on. Not for an event stream,
+            // which has no end to wait for.)
+            match code_preview::leaving::is_event_stream(&resp) {
+                true => resp,
+                false => guard.let_go().until_sent(resp),
+            }
         })
         .await
 }
@@ -1974,6 +1978,20 @@ async fn shell_resize(AxState(e): S, Path((id, sh)): Path<(String, String)>, b: 
 
 /// Trace bodies read and parsed at once on this node ([`otlp_traces`]).
 static OTLP_PARSES: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
+/// And of one preview: a single one. Here are those that have a body read, or wait for that.
+static OTLP_OF: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Preview `id`'s turn to have a trace body read, for as long as it's kept.
+async fn otlp_turn(id: &str) -> crate::Result<(tokio::sync::OwnedSemaphorePermit, tokio::sync::SemaphorePermit<'static>)> {
+    let of_preview = {
+        let mut all = OTLP_OF.lock();
+        all.retain(|_, s| Arc::strong_count(s) > 1);
+        all.entry(id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))).clone()
+    };
+    let closed = |err: tokio::sync::AcquireError| Error::Internal(err.to_string());
+    // (Its own first: who waits for that takes no other preview's place.)
+    Ok((of_preview.acquire_owned().await.map_err(closed)?, OTLP_PARSES.acquire().await.map_err(closed)?))
+}
 
 /// How long one of them has to arrive.
 const OTLP_BODY: std::time::Duration = std::time::Duration::from_secs(15);
@@ -1989,7 +2007,7 @@ async fn otlp_traces(AxState(e): S, Path((id, token)): Path<(String, String)>, h
     e.check_trace_token(&id, &token)?;
     // At most a few bodies read and parsed at once on a node, whatever every preview's services
     // send: a parse can hold many times its body's bytes, and one waiting here holds no body yet.
-    let _parsing = OTLP_PARSES.acquire().await.map_err(|err| Error::Internal(err.to_string()))?;
+    let _parsing = otlp_turn(&id).await?;
     // (Nor does a body that hardly comes keep the others' waiting.)
     let b = tokio::time::timeout(OTLP_BODY, axum::body::to_bytes(body, 8 << 20)).await.map_err(|_| Error::BadRequest("the traces didn't arrive in time".into()))?;
     let b = b.map_err(|_| Error::BadRequest("traces are at most 8 MiB a request".into()))?;
@@ -2926,6 +2944,22 @@ async fn usage(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json
 
 #[cfg(test)]
 mod tests {
+    /// Of one preview a single trace body is read at a time, and however many it sends, another's is read beside it.
+    #[tokio::test]
+    async fn one_trace_body_of_each_preview_at_a_time() {
+        let soon = std::time::Duration::from_millis(50);
+        let first = super::otlp_turn("pv_a").await.unwrap();
+        let more: Vec<_> = (0..10).map(|_| tokio::spawn(async { super::otlp_turn("pv_a").await })).collect();
+        assert!(tokio::time::timeout(soon, super::otlp_turn("pv_a")).await.is_err(), "it waits for the first");
+        drop(tokio::time::timeout(soon * 100, super::otlp_turn("pv_b")).await.expect("another preview's doesn't").unwrap());
+        drop(first);
+        for m in more {
+            drop(m.await.unwrap().unwrap());
+        }
+        drop(super::otlp_turn("pv_b").await.unwrap());
+        assert_eq!(super::OTLP_OF.lock().len(), 1, "nothing is kept of those that are done");
+    }
+
     /// A route's id read by the middlewares is the one the handler's `Path` reads: a client may
     /// percent-encode it (`pv%5Fabc`), and a `+` in a path is itself.
     #[test]

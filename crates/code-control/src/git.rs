@@ -71,7 +71,7 @@ pub(crate) fn busy(code: &Code) -> axum::response::Response {
 
 /// The client's address, as roll's edge saw it, on whichever node it came in ([`roll_cluster::client_addr`]). An IPv6 client has a
 /// whole /64 to choose from: that's one.
-fn address(req: &axum::extract::Request) -> Who {
+pub(crate) fn address(req: &axum::extract::Request) -> Who {
     let ip = roll_cluster::client_addr(req).and_then(|a| a.parse::<std::net::IpAddr>().ok()).map(|ip| ip.to_canonical());
     match ip {
         Some(std::net::IpAddr::V4(ip)) => Who::Address(format!("{ip}").into()),

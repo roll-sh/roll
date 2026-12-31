@@ -3401,9 +3401,37 @@ fn command_outcome(id: &str, r: Api) -> Outcome {
     out
 }
 
-/// Threads (with their machine and project name) and pending requests from an agents snapshot.
+/// Whether a mirrored project is the folder a daemon keeps for its bots' chats, not one of the
+/// owner's (`leads_project` in agent-host; the dashboard's `botWorkspace` decides the same way):
+/// beside the machine's config, or in the home of the user agents run as.
+fn bots_folder(project: &Value, config: Option<&str>) -> bool {
+    let path = project["path"].as_str().unwrap_or_default().replace('\\', "/");
+    project["name"] == "Bots' leads"
+        && project["repo"].is_null()
+        && project["git"].is_null()
+        && (path.ends_with("/.local/share/roll/agent/leads") || config.is_some_and(|c| c.replace('\\', "/").strip_suffix("/config.toml").is_some_and(|dir| path == format!("{dir}/leads"))))
+}
+
+/// Threads (with their machine and project name) and pending requests from an agents snapshot. A
+/// bot's own chat isn't among them, nor the folder it runs in: it's in the bot's panel, and nothing
+/// else starts there. The agents it started are.
 fn agent_threads(state: &Value, machine: Option<&str>) -> Value {
-    let entities = state["entities"].as_array().cloned().unwrap_or_default();
+    let mut entities = state["entities"].as_array().cloned().unwrap_or_default();
+    let configs: std::collections::HashMap<&str, &str> =
+        state["machines"].as_array().into_iter().flatten().filter_map(|m| Some((m["id"].as_str()?, m["info"]["settings"]["config_path"].as_str()?))).collect();
+    let ids = |hidden: &dyn Fn(&Value) -> bool| -> std::collections::HashSet<String> {
+        entities.iter().filter(|m| hidden(m)).filter_map(|m| m["entity"]["id"].as_str().map(String::from)).collect()
+    };
+    let folders = ids(&|m| m["entity"]["kind"] == "project" && bots_folder(&m["entity"], m["machine"].as_str().and_then(|id| configs.get(id).copied())));
+    let is = |set: &std::collections::HashSet<String>, v: &Value| v.as_str().is_some_and(|id| set.contains(id));
+    let chats = ids(&|m| {
+        let t = &m["entity"];
+        t["kind"] == "thread" && ((!t["private_to"].is_null() && t["lineage"].is_null()) || is(&folders, &t["project"]))
+    });
+    entities.retain(|m| {
+        let e = &m["entity"];
+        !(is(&folders, &e["id"]) || is(&chats, &e["id"]) || (e["kind"] == "request" && is(&chats, &e["thread"])))
+    });
     let of = |kind: &str| -> Vec<Value> {
         entities.iter().filter(|m| m["entity"]["kind"] == kind && machine.is_none_or(|x| m["machine"] == x)).cloned().collect()
     };

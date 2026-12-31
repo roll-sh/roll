@@ -684,7 +684,7 @@ pub async fn grant(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if body.get("client_authentication").is_some() && grant_type == Some("password") {
         return Err(EsError::action_request_validation(&["[client_authentication] is not supported for grant_type [password]".into()]));
     }
-    let mut owner = super::tokens::grant_principal(ctx.cluster, &body, "cluster:admin/xpack/security/api_key/grant")?;
+    let mut owner = super::tokens::grant_principal(ctx.cluster, &body, "cluster:admin/xpack/security/api_key/grant").await?;
     // Client authentication goes with JWTs, which roll doesn't issue: no access token of roll's
     // takes it.
     if body.get("client_authentication").is_some() {

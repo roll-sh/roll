@@ -218,7 +218,7 @@ impl Loaded {
     pub fn kick_within(&self, spread: Duration) {
         self.kick_spread_ms.store(spread.as_millis() as u64, Ordering::Relaxed);
         self.set_closed(true);
-        let _ = self.kick.send(true);
+        self.kick.send_replace(true);
     }
 
     /// Becomes `true` when the database disconnects its users.
@@ -228,7 +228,7 @@ impl Loaded {
 
     /// Lets users in again after a [`Loaded::kick`] (a database that stays loaded).
     pub(crate) fn reopen(&self) {
-        let _ = self.kick.send(false);
+        self.kick.send_replace(false);
         self.set_closed(false);
     }
 

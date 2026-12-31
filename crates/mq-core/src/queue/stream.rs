@@ -1203,7 +1203,7 @@ mod tests {
             let confirm = ConfirmTicket::new(move |ok| {
                 let _ = told.send(ok);
             });
-            q.stream_publish(NativePublish { writer: None, entries: entries.collect(), confirm, passed: passed.map(|number| Box::new(Passed { number, held: None })) }).await.unwrap();
+            q.stream_publish(NativePublish { writer: None, entries: entries.collect(), confirm, passed: passed.map(|number| Box::new(Passed { number, held: None, seen: 0, generation: String::new() })) }).await.unwrap();
             assert!(stored.await.unwrap());
         };
         let has = async || -> Vec<u8> { log.read(0, 100, 1 << 20).await.unwrap().into_iter().map(|(_, e)| Native::decode(e).unwrap().amqp[0]).collect() };

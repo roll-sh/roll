@@ -832,7 +832,7 @@ impl Secrets {
         // Before any work: a login is public, and verifying one can mean fetching keys.
         self.login_counted(identity, ip.as_deref())?;
         let denied = || Error::Unauthorized(format!("no identity {identity} takes this token"));
-        let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [identity], identity_row).optional())?;
+        let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [identity], identity_row).known())?;
         let (i, project, jwks) = found.ok_or_else(denied)?;
         // Disabled by an incident's cut-off. Why is the admins' (the login is public).
         if i.disabled_at.is_some() {
@@ -1183,7 +1183,7 @@ impl Secrets {
     pub fn machine_credential(&self, identity: &str, secret: &str, from_bootstrap: bool, ip: Option<String>) -> Result<MachineSecret> {
         self.login_counted(identity, ip.as_deref())?;
         let denied = || Error::Unauthorized(format!("no identity {identity} takes this credential"));
-        let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [identity], identity_row).optional())?;
+        let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [identity], identity_row).known())?;
         let (i, project, _) = found.ok_or_else(denied)?;
         if i.kind != IdentityKind::Machine {
             return Err(denied());

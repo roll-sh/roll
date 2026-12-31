@@ -868,6 +868,42 @@ pub fn watch_bodies(access: &Arc<roll_access::Access>) {
     });
 }
 
+/// Publishes how often each product's requests had to wait for room in the last minute, and were refused for want of it, or as too
+/// large (docs/cloud/README.md, "What requests take of a node"). A product without any writes no line.
+pub fn watch_room(room: &Arc<budget::room::Room>) {
+    if !json_on() {
+        return;
+    }
+    let room = Arc::downgrade(room);
+    tokio::spawn(async move {
+        let mut last = std::collections::HashMap::new();
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        loop {
+            tick.tick().await;
+            let Some(room) = room.upgrade() else { return };
+            for p in room.products() {
+                let now = p.crowded();
+                let was = last.insert(p.name, now).unwrap_or_default();
+                if now != was {
+                    write_line(line("INFO", "metrics", "room", room_fields(p.name, now, was)));
+                }
+            }
+        }
+    });
+}
+
+fn room_fields(product: &str, now: budget::room::Crowded, was: budget::room::Crowded) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("service".into(), SERVICE.into());
+    f.insert("product".into(), product.into());
+    let counts = [("RequestsWaited", now.waited - was.waited), ("RequestsRefused", now.refused - was.refused), ("RequestsTooLarge", now.too_large - was.too_large)];
+    for (name, n) in counts {
+        f.insert(name.into(), n.into());
+    }
+    f.insert("_aws".into(), emf(&counts.map(|(name, _)| (name, "Count")), &[&["service", "product"]]));
+    f
+}
+
 fn gate_fields(too_large: u64, busy: u64) -> Map<String, Value> {
     let mut f = Map::new();
     f.insert("service".into(), SERVICE.into());
@@ -886,6 +922,10 @@ mod tests {
         let f = gate_fields(2, 1);
         check_emf(&f);
         assert_eq!((&f["GateBodiesTooLarge"], &f["GateBodiesBusy"]), (&json!(2), &json!(1)));
+        let crowded = |waited, refused, too_large| budget::room::Crowded { waited, refused, too_large };
+        let f = room_fields("gate", crowded(5, 2, 1), crowded(3, 2, 0));
+        check_emf(&f);
+        assert_eq!((&f["product"], &f["RequestsWaited"], &f["RequestsRefused"], &f["RequestsTooLarge"]), (&json!("gate"), &json!(2), &json!(0), &json!(1)));
     }
 
     /// Every metric and dimension an EMF record declares is a top-level field of the right type,

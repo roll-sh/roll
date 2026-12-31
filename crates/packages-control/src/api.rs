@@ -73,7 +73,10 @@ impl ApiError {
 
 impl From<code_sql::Error> for ApiError {
     fn from(e: code_sql::Error) -> ApiError {
-        ApiError::unavailable(e)
+        match e.callers_mistake() {
+            Some(why) => ApiError::invalid(why),
+            None => ApiError::unavailable(e),
+        }
     }
 }
 

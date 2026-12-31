@@ -1655,8 +1655,8 @@ impl Accounts {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
             })
             .optional()
-        })?;
-        let Some((email, user, invite, hash, device)) = row else { return Err(Error::bad_code()) };
+        });
+        let Some((email, user, invite, hash, device)) = row.known()?.flatten() else { return Err(Error::bad_code()) };
         // Counted against the person, the invite, or (someone joining by their domain) the
         // challenge itself: each exists.
         let key = format!("code:{}", user.as_deref().or(invite.as_deref()).unwrap_or(challenge));

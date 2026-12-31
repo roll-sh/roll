@@ -2237,6 +2237,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -9344,6 +9345,7 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "ipnet",
+ "libc",
  "pg-proxy",
  "pg-storage",
  "rcgen",
@@ -9450,6 +9452,7 @@ dependencies = [
  "apps-control",
  "axum",
  "base64 0.22.1",
+ "budget",
  "chrono",
  "code-control",
  "code-sql",
@@ -9483,6 +9486,8 @@ version = "0.1.0"
 name = "roll-net"
 version = "0.1.0"
 dependencies = [
+ "hickory-resolver",
+ "parking_lot",
  "reqwest",
  "tokio",
  "url",

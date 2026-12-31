@@ -9,7 +9,7 @@ use crate::{Error, Isolation, PgOptions, Result, ValueRef, translate};
 use bytes::{BufMut, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -580,9 +580,12 @@ impl Pool {
                 Ok(v) if c.failed.borrow().is_some() => {
                     // A statement failed and `f` carried on: Postgres has aborted the transaction,
                     // and COMMIT would silently roll it back. Never report that as success.
-                    let first = c.failed.borrow_mut().take().unwrap_or_default();
+                    let first = c.failed.borrow_mut().take();
                     drop(v);
-                    Err(Error::Other(format!("a statement failed inside the transaction, so nothing was written: {first}")))
+                    match first {
+                        Some(e @ Error::Unfit(_)) => Err(e),
+                        first => Err(Error::Other(format!("a statement failed inside the transaction, so nothing was written: {}", first.map(|e| e.to_string()).unwrap_or_default()))),
+                    }
                 }
                 Ok(v) => match c.commit() {
                     Ok(()) => {
@@ -1339,7 +1342,7 @@ pub(crate) struct PgConn {
     in_tx: Cell<bool>,
     idle_since: Cell<Instant>,
     /// The first statement that failed in the current transaction.
-    failed: RefCell<Option<String>>,
+    failed: RefCell<Option<Error>>,
     /// What [`PgConn::claim`] hashes keys with: the schema's, so two schemas' claims (or a claim
     /// and a schema's migration lock) never meet.
     salt: u64,
@@ -1437,7 +1440,7 @@ impl PgConn {
         if self.in_tx.get() {
             let mut failed = self.failed.borrow_mut();
             if failed.is_none() {
-                *failed = Some(err.to_string());
+                *failed = Some(err.again());
             }
         }
         err
@@ -1471,7 +1474,11 @@ impl PgConn {
                         retried = true;
                         continue;
                     }
-                    return Err(self.note(e));
+                    let e = self.note(e);
+                    if e.callers_mistake().is_some() {
+                        unfit(sql);
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -1506,7 +1513,14 @@ impl PgConn {
         for chunk in calls.chunks(PIPELINE) {
             let refs: Vec<Vec<&(dyn ToSql + Sync)>> = chunk.iter().map(|(_, p)| p.iter().map(|p| p as &(dyn ToSql + Sync)).collect()).collect();
             let futs = chunk.iter().zip(&refs).map(|((i, _), r)| self.client.execute(stmts[*i].as_ref().expect("prepared"), r));
-            let n = self.wait_for_all(futures::future::try_join_all(futs)).map_err(|e| self.note(e))?;
+            let n = self.wait_for_all(futures::future::try_join_all(futs)).map_err(|e| {
+                let e = self.note(e);
+                if e.callers_mistake().is_some() {
+                    let has = |(_, rows): &&(&str, Vec<Vec<ValueRef<'_>>>)| rows.iter().flatten().any(|v| matches!(v, ValueRef::Text(s) if s.contains('\0')));
+                    unfit(steps.iter().find(has).map_or("", |s| s.0));
+                }
+                e
+            })?;
             for ((i, _), n) in chunk.iter().zip(n) {
                 counts[*i] += n;
             }
@@ -1548,9 +1562,46 @@ fn is_text(t: &Type) -> bool {
 
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
 
+/// What [`Error::Unfit`] says of text with a NUL in it.
+pub(crate) const NUL: &str = "text can't contain NUL (\\u0000) characters";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{NUL}")]
+struct HasNul;
+
+pub(crate) fn has_nul(e: &tokio_postgres::Error) -> bool {
+    std::error::Error::source(e).is_some_and(|c| c.is::<HasNul>())
+}
+
+/// A statement was given a value that the database can't hold. As a rule a caller sent it, and hears so. But where it's something
+/// of roll's (a key joined with NULs), nobody would see that any more: so each statement says it once, never with a value.
+fn unfit(sql: &str) {
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let name = named(sql);
+    let mut said = SAID.lock();
+    if said.len() < 1000 && said.insert(name.clone()) {
+        tracing::warn!(statement = %name, "text with a NUL in it was refused: a caller's as a rule, and if not, roll's own mistake (said once for each statement)");
+    }
+}
+
+/// The beginning of a statement, up to where values may be: what it does, and to which table.
+fn named(sql: &str) -> String {
+    let words = sql.split_whitespace().take_while(|w| !["WHERE", "VALUES", "SET"].contains(&w.to_ascii_uppercase().as_str()));
+    let mut name = String::new();
+    for w in words {
+        if name.len() + w.len() > 200 {
+            name.push('…');
+            break;
+        }
+        name.push_str(if name.is_empty() { "" } else { " " });
+        name.push_str(w);
+    }
+    name
+}
+
 fn put_text(s: &str, out: &mut BytesMut) -> std::result::Result<IsNull, BoxError> {
     if s.contains('\0') {
-        return Err("text can't contain NUL characters".into());
+        return Err(HasNul.into());
     }
     out.put_slice(s.as_bytes());
     Ok(IsNull::No)

@@ -45,29 +45,29 @@ pub fn repository_id(_headers: &Headers, body: &[u8]) -> Option<String> {
     [&v["repository"]["id"], &v["new"]["id"], &v["pullRequest"]["toRef"]["repository"]["id"]].into_iter().find_map(|id| id.as_u64()).map(|id| id.to_string())
 }
 
-/// Check `X-Hub-Signature` against `secret`, in constant time. A hook without a secret sends no
-/// signature, so a missing one fails too.
-pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
-    let bad = |why: &str| Err(ForgeError::Invalid(format!("Bitbucket Data Center webhook: {why}")));
-    let Some(header) = headers.get("X-Hub-Signature") else {
-        return bad("no X-Hub-Signature");
-    };
+fn bad(why: &str) -> ForgeError {
+    ForgeError::Invalid(format!("Bitbucket Data Center webhook: {why}"))
+}
+
+/// The digest in `X-Hub-Signature`. A hook without a secret sends no signature, so a missing one is an error too.
+pub fn signature(headers: &Headers) -> Result<[u8; 32]> {
+    let header = headers.get("X-Hub-Signature").ok_or_else(|| bad("no X-Hub-Signature"))?;
     // HMAC-SHA256 is the default; a hook set to another algorithm isn't one roll made.
-    let Some(sig) = header.trim().strip_prefix("sha256=") else {
-        return bad("signature isn't sha256");
-    };
-    let Ok(sig) = hex::decode(sig) else {
-        return bad("signature isn't hex");
-    };
+    let sig = header.trim().strip_prefix("sha256=").ok_or_else(|| bad("signature isn't sha256"))?;
+    let mut digest = [0; 32];
+    hex::decode_to_slice(sig, &mut digest).map_err(|_| bad("signature isn't hex"))?;
+    Ok(digest)
+}
+
+/// Check `X-Hub-Signature` against `secret`, in constant time.
+pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
+    let sig = signature(headers)?;
     if secret.is_empty() {
-        return bad("no secret to check against");
+        return Err(bad("no secret to check against"));
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac takes any key length");
     mac.update(body);
-    match mac.verify_slice(&sig) {
-        Ok(()) => Ok(()),
-        Err(_) => bad("signature doesn't match"),
-    }
+    mac.verify_slice(&sig).map_err(|_| bad("signature doesn't match"))
 }
 
 /// The `X-Hub-Signature` value for `body` (tests, replays).

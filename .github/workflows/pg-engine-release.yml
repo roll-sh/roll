@@ -45,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
           RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build --locked --profile fleet -p pg-engine --bin roll-engine

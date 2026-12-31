@@ -1,0 +1,580 @@
+/* The tasks page (page.tsx): one day on a small planet, dark in both themes, and under it the same day
+   written down in the page's own colours. colours.ts has the greys its canvases draw with. Every
+   class starts with `td-`: `tk-` is the tasks card's in the dashboard. */
+.tasks-day {
+  --td-focus: #4c8dff;
+  --td-black: #0a0a0a;
+  --td-white: #ffffff;
+  --td-night: #161616;
+  --td-soft: rgb(255 255 255 / 0.7);
+  --td-pad: max(20px, calc(50vw - 672px));
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+@media (min-width: 768px) {
+  .tasks-day {
+    --td-pad: max(48px, calc(50vw - 672px));
+  }
+}
+
+/* The header: clear over the day, and the page's own after it. */
+.td-header {
+  display: contents;
+}
+.td-header[data-over="night"] {
+  --bg: #000000;
+  --fg: #ffffff;
+  --muted: #b4b4b4;
+  --subtle: #9a9a9a;
+  --panel: #111111;
+  --panel-2: #1c1c1c;
+  --line: rgb(255 255 255 / 0.16);
+  --line-2: rgb(255 255 255 / 0.24);
+  --accent: #4c8dff;
+  color-scheme: dark;
+  color: var(--fg);
+}
+.td-header[data-over="night"] > header:not(:has([aria-expanded="true"])) {
+  border-color: transparent;
+  background-color: transparent;
+  backdrop-filter: none;
+}
+
+/* The closed menu's panel is only its own clear border. */
+.td-header > header > div {
+  background-clip: padding-box;
+}
+
+/* The day. */
+.td-day {
+  position: relative;
+  /* world.ts: 15.1 screens of day and one to stand in. */
+  height: calc(16.1 * 100svh);
+  /* Up under the site's header. */
+  margin-top: -65px;
+}
+.td-stage {
+  /* Where world.ts puts the ground, so the first picture is there before it runs. */
+  --td-rim: clamp(52svh, calc(100svh - clamp(200px, 30.4svh + 5.4px, 262px)), 72svh);
+  --td-tall: calc(var(--td-rim) - 78px);
+  --td-size: min(calc((100vw - 40px) / 7.76), 19vw, calc(var(--td-tall) * 0.27));
+  position: sticky;
+  top: 0;
+  height: 100svh;
+  overflow: hidden;
+  isolation: isolate;
+  background: radial-gradient(circle max(104vw, 560px) at 50% calc(var(--td-rim) + max(104vw, 560px)), var(--td-night) 99.9%, transparent 100%) #000;
+  color: var(--td-white);
+  user-select: none;
+  -webkit-user-select: none;
+}
+@media (min-width: 768px) {
+  .td-stage {
+    --td-rim: clamp(52svh, calc(100svh - 266px), 72svh);
+    --td-tall: calc(var(--td-rim) - 84px);
+    --td-size: min(calc((100vw - 96px) / 7.76), 9.4vw, calc(var(--td-tall) * 0.27));
+  }
+}
+.td-stage button {
+  cursor: pointer;
+}
+.td-stage :focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+.td-skip {
+  position: absolute;
+  left: 16px;
+  top: -60px;
+  z-index: 6;
+  border-radius: 8px;
+  background: var(--td-white);
+  color: var(--td-black);
+  padding: 10px 14px;
+  font-size: 14px;
+}
+.td-skip:focus {
+  top: 72px;
+}
+.td-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.td-world {
+  touch-action: pan-y;
+  cursor: grab;
+}
+.td-world[data-turning] {
+  cursor: grabbing;
+}
+
+/* The words. words.ts sizes and places them; until then they stand where midnight's do. */
+.td-say {
+  position: absolute;
+  inset: 0;
+  color: var(--td-white);
+  pointer-events: none;
+}
+.td-over {
+  color: var(--td-black);
+  clip-path: circle(0);
+}
+.td-head {
+  position: absolute;
+  left: 20px;
+  top: 82px;
+  font-size: var(--td-size);
+  font-weight: 600;
+  letter-spacing: -0.058em;
+  line-height: 0.93;
+  white-space: nowrap;
+}
+.td-line {
+  position: relative;
+  display: block;
+  margin: -0.04em -0.08em -0.2em;
+  padding: 0.04em 0.08em 0.2em;
+  clip-path: inset(0 -100vw);
+}
+.td-line i {
+  display: block;
+  font-style: normal;
+  will-change: transform;
+}
+.td-line [data-out] {
+  position: absolute;
+  inset: 0.04em 0.08em auto;
+}
+.td-line [data-out="right"] {
+  left: auto;
+}
+.td-sub {
+  position: absolute;
+  left: 20px;
+  top: calc(82px + var(--td-size) * 1.86 + 12px);
+  width: calc(100vw - 40px);
+  font-size: 16px;
+  line-height: 1.42;
+  letter-spacing: -0.012em;
+  text-wrap: pretty;
+}
+@media (min-width: 768px) {
+  .td-head {
+    left: 0;
+    right: 0;
+    top: calc(84px + var(--td-tall) * 0.05);
+    text-align: center;
+  }
+  .td-sub {
+    left: calc(50% - 260px);
+    top: calc(106px + var(--td-tall) * 0.05 + var(--td-size) * 1.86);
+    width: 520px;
+    font-size: 18px;
+    text-align: center;
+  }
+}
+.td-act {
+  position: absolute;
+  height: 40px;
+  border-radius: 20px;
+  padding: 0 16px;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 40px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.td-act:empty {
+  display: none;
+}
+button.td-act {
+  z-index: 3;
+  background: var(--td-white);
+  color: var(--td-black);
+  /* Its edge where the sun is behind it. */
+  box-shadow: 0 0 0 3px rgb(0 0 0 / 0.35);
+  pointer-events: auto;
+  transition: scale 0.12s;
+}
+.td-stage button.td-act:focus-visible {
+  outline-color: var(--td-white);
+  outline-offset: 5px;
+  border-radius: 20px;
+}
+button.td-act:active {
+  scale: 0.96;
+}
+.td-over .td-act {
+  opacity: 0;
+}
+
+/* What can be pressed in the picture. */
+.td-hits {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.td-hits button {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 10px;
+  pointer-events: auto;
+  touch-action: pan-y;
+}
+.td-hits button[hidden] {
+  display: none;
+}
+.td-hits .td-own {
+  cursor: grab;
+  touch-action: none;
+}
+.td-hits .td-own:active,
+.td-stage .td-disc:active {
+  cursor: grabbing;
+}
+.td-stage .td-hits button:focus-visible {
+  outline-color: var(--td-focus);
+  border-radius: 10px;
+}
+.td-stage .td-disc {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  border-radius: 50%;
+  cursor: grab;
+  touch-action: none;
+}
+.td-stage .td-disc:focus-visible {
+  outline-color: var(--td-focus);
+  border-radius: 50%;
+}
+
+/* The ground: the clock and what you put in the day. */
+.td-ground {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  z-index: 4;
+  width: min(480px, calc(100vw - 40px));
+  transform: translate(-50%, calc(var(--td-rim) + 54px));
+  color: var(--td-white);
+  text-align: center;
+  pointer-events: none;
+}
+@media (min-width: 768px) {
+  .td-ground {
+    transform: translate(-50%, calc(var(--td-rim) + 66px));
+  }
+}
+.td-ground > * {
+  pointer-events: auto;
+}
+.td-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: -44px;
+}
+.td-clock span {
+  font: 500 26px/1 var(--font-geist-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.05em;
+}
+.td-clock button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+.td-clock button:hover {
+  background: rgb(255 255 255 / 0.12);
+}
+.td-ground form {
+  margin-top: 12px;
+}
+.td-ground label {
+  display: block;
+  margin-bottom: 9px;
+  color: var(--td-soft);
+  font-size: 14px;
+  line-height: 1.25;
+}
+.td-field {
+  display: flex;
+  height: 50px;
+  border: 1px solid rgb(255 255 255 / 0.22);
+  border-radius: 25px;
+  background: #000;
+  color: var(--td-white);
+  padding: 3px 3px 3px 21px;
+}
+.td-field:focus-within {
+  box-shadow: 0 0 0 3px var(--td-focus);
+}
+.td-field input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  color: inherit;
+  font-size: 17px;
+  letter-spacing: -0.015em;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.td-stage .td-field input:focus-visible {
+  outline: none;
+}
+.td-field input::placeholder {
+  text-overflow: ellipsis;
+  color: rgb(255 255 255 / 0.6);
+}
+.td-field button {
+  border-radius: 21px;
+  background: var(--td-white);
+  color: var(--td-black);
+  padding: 0 18px;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.td-stage .td-field button:focus-visible {
+  outline: 2px solid var(--td-black);
+  outline-offset: -5px;
+  border-radius: 21px;
+}
+.td-note {
+  min-height: 20px;
+  margin-top: 10px;
+  color: var(--td-soft);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.td-note b {
+  font: 500 13px var(--font-geist-mono), ui-monospace, monospace;
+  letter-spacing: -0.02em;
+  color: var(--td-white);
+}
+.td-note button {
+  color: var(--td-white);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.td-ground[data-leaving] .td-note {
+  visibility: hidden;
+}
+.td-ground[data-small] label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.td-ground[data-small] .td-field {
+  height: 44px;
+  padding-left: 18px;
+}
+.td-ground[data-small] .td-field input {
+  font-size: 15px;
+}
+.td-ground[data-small] .td-field button {
+  padding: 0 13px;
+  font-size: 14px;
+}
+
+/* The same day, written down. */
+.td-written {
+  position: relative;
+  border-top: 1px solid var(--line);
+  padding: clamp(96px, 14vw, 200px) var(--td-pad) 120px;
+}
+.td-written :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+.td-written h2 {
+  font-size: clamp(42px, 9.4vw, 150px);
+  font-weight: 600;
+  letter-spacing: -0.058em;
+  line-height: 0.93;
+}
+.td-lead {
+  margin-top: 36px;
+  max-width: 34em;
+  font-size: 19px;
+  line-height: 1.45;
+  letter-spacing: -0.012em;
+  text-wrap: pretty;
+  color: var(--muted);
+}
+.td-list {
+  margin-top: clamp(64px, 8vw, 120px);
+}
+.td-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 3.1fr) minmax(0, 7fr);
+  align-items: start;
+  gap: 24px;
+  border-top: 1px solid var(--line-2);
+  padding: 26px 0 30px;
+}
+.td-list a {
+  display: inline-block;
+  justify-self: start;
+  font-size: clamp(44px, 6.6vw, 104px);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 0.86;
+  white-space: nowrap;
+  transition: translate 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.td-list a:hover {
+  translate: 10px 0;
+}
+.td-list p {
+  margin-bottom: 12px;
+  font-size: 17px;
+  letter-spacing: -0.012em;
+}
+.td-list pre {
+  font: 400 14px/1.65 var(--font-geist-mono), ui-monospace, monospace;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--muted);
+}
+/* An option never breaks between its dashes. */
+.td-list pre span {
+  white-space: nowrap;
+}
+.td-list [data-own] {
+  margin: 0 -20px;
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  background: var(--panel);
+  padding: 26px 19px 30px;
+}
+.td-list [data-own] + li {
+  border-top-color: transparent;
+}
+.td-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px 40px;
+  margin-top: 72px;
+}
+.td-end p {
+  color: var(--muted);
+  max-width: 27em;
+  font-size: 15px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.td-end code {
+  font: 500 13px var(--font-geist-mono), ui-monospace, monospace;
+  letter-spacing: -0.02em;
+}
+.td-end .td-go {
+  border-radius: 12px;
+  background: var(--fg);
+  color: var(--bg);
+  padding: 20px 34px;
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  transition: scale 0.15s;
+}
+.td-end .td-go:hover {
+  scale: 1.03;
+}
+.td-end .td-go:focus-visible {
+  border-radius: 12px;
+}
+
+@media (max-width: 767px) {
+  .td-ground label {
+    margin-bottom: 7px;
+    font-size: 13px;
+  }
+  .td-ground form {
+    margin-top: 8px;
+  }
+  .td-clock span {
+    font-size: 22px;
+  }
+  .td-note,
+  .td-note b {
+    font-size: 12px;
+  }
+  .td-lead {
+    font-size: 17px;
+  }
+  .td-list li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .td-list pre {
+    font-size: 12.5px;
+  }
+}
+/* A phone on its side (world.ts, `short`). */
+@media (max-height: 519px) and (orientation: landscape) {
+  .td-stage {
+    --td-rim: calc(100svh - 150px);
+    --td-tall: calc(var(--td-rim) - 66px);
+    --td-size: calc(var(--td-tall) * 0.2);
+  }
+  .td-head {
+    left: 48px;
+    right: auto;
+    top: calc(66px + var(--td-tall) * 0.05);
+    text-align: left;
+  }
+  .td-sub {
+    left: 48px;
+    top: calc(74px + var(--td-tall) * 0.05 + var(--td-size) * 1.86);
+    width: 300px;
+    font-size: 13px;
+    line-height: 1.35;
+    text-align: left;
+  }
+  .td-act {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+    line-height: 32px;
+  }
+  .td-ground {
+    transform: translate(-50%, calc(var(--td-rim) + 38px));
+  }
+  .td-ground label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .td-ground form {
+    margin-top: 2px;
+  }
+  .td-ground .td-field,
+  .td-ground[data-small] .td-field {
+    height: 42px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tasks-day * {
+    transition: none !important;
+  }
+}

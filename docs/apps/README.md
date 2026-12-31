@@ -8554,7 +8554,9 @@ storage bucket on the project's own canvas, nothing is pasted in (`roll apps dra
 drain a key of its own through the bucket link's provider (the permissions catalogue asks the
 caller for write on that bucket, as a link asks reveal), reaches roll storage's own endpoint
 past the public-only client, and revokes the key when the drain goes (the drain and its key's record are written and deleted in
-one transaction; the operator's projects, as a stream must be). `api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`.
+one transaction; the operator's projects, as a stream must be). A key just made is recorded in `retired_drain_keys` before it's
+used, due in ten minutes, and the write that gives it to its drain takes it out of there: one that no drain got ends by itself.
+`api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`.
 
 
 **Into a roll search cluster** (Elastic's and OpenSearch's ingestion, `{ search, namespace?,

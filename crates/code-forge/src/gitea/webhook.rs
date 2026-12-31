@@ -22,25 +22,32 @@ use roll_crypto::sha2::Sha256;
 /// Signature headers and the prefix their hex digest carries.
 const SIGNATURES: [(&str, &str); 3] = [("X-Forgejo-Signature", ""), ("X-Gitea-Signature", ""), ("X-Hub-Signature-256", "sha256=")];
 
+fn bad(why: &str) -> ForgeError {
+    ForgeError::Invalid(format!("webhook delivery refused: {why}"))
+}
+
+/// The digests a delivery is signed with: at least one, and each of them well-formed.
+pub fn signatures(headers: &Headers) -> Result<Vec<[u8; 32]>> {
+    let mut all = Vec::new();
+    for (name, prefix) in SIGNATURES {
+        let Some(value) = headers.get(name).map(str::trim).filter(|v| !v.is_empty()) else { continue };
+        let mut digest = [0; 32];
+        value.strip_prefix(prefix).and_then(|d| hex::decode_to_slice(d, &mut digest).ok()).ok_or_else(|| bad("a malformed signature"))?;
+        all.push(digest);
+    }
+    if all.is_empty() { Err(bad("it isn't signed")) } else { Ok(all) }
+}
+
 /// Check a delivery's signature against `secret`, in constant time.
 pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
-    let bad = |why: &str| ForgeError::Invalid(format!("webhook delivery refused: {why}"));
     if secret.is_empty() {
         return Err(bad("no secret to check it with"));
     }
-    let mut checked = 0;
-    for (name, prefix) in SIGNATURES {
-        let Some(value) = headers.get(name).map(str::trim).filter(|v| !v.is_empty()) else { continue };
-        let digest = value.strip_prefix(prefix).and_then(|hex_digest| hex::decode(hex_digest).ok()).ok_or_else(|| bad("a malformed signature"))?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
-        mac.update(body);
-        mac.verify_slice(&digest).map_err(|_| bad("the signature doesn't match"))?;
-        checked += 1;
-    }
-    if checked == 0 {
-        return Err(bad("it isn't signed"));
-    }
-    Ok(())
+    let signatures = signatures(headers)?;
+    // The body is hashed once, however many signatures there are.
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
+    mac.update(body);
+    if signatures.iter().all(|s| mac.clone().verify_slice(s).is_ok()) { Ok(()) } else { Err(bad("the signature doesn't match")) }
 }
 
 /// The delivery's unique id (`X-Forgejo-Delivery`, else `X-Gitea-Delivery`: the same UUID),

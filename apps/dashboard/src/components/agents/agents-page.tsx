@@ -8,10 +8,10 @@ import { Link } from "@/components/link";
 import { isBusy, reachable, type Request, type Thread } from "@/lib/agents-api";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { setActiveClient, type AgentsClient } from "@/lib/agents-client";
-import { absorbChildren, deriveGraph, foldCommands, foldQuiet, groupByStatus, newestRuns, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
+import { absorbChildren, deriveGraph, FOLDED_MACHINES, foldCommands, foldMachines, foldQuiet, groupByStatus, newestRuns, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
 import { rolling } from "@/lib/agents-rolling";
 import { emptyData, runsOf, waitingOnYou, type AgentsData } from "@/lib/agents-store";
-import type { Direction, Size } from "@/lib/agents-layout";
+import { FLEET, FLEET_STAYS, type Direction, type Size } from "@/lib/agents-layout";
 import { closePalette, noteThreadOpen, openPalette, togglePalette } from "@/lib/agents-palette";
 import { useSayHere } from "@/lib/use-here";
 import { useKeyboard } from "@/lib/keyboard-inset";
@@ -45,6 +45,7 @@ import { changeTone } from "./change";
 import { insideRows, MachineNode, ProjectNode, RequestNode, SubagentNode, THREAD_H, ThreadCard, useThreadFacts, type InsideRow, type ThreadFacts } from "./nodes";
 import { CanvasProjectsProvider, type CanvasProjects } from "./machine-projects";
 import { CanvasFoldsProvider, type CanvasFolds } from "./canvas-folds";
+import { FoldedMachines } from "./folded-machines";
 import { FoldedThreads, StatusHeader } from "./folded-threads";
 import type { StatusGroup } from "@/lib/agents-graph";
 import { ProjectDialogs } from "./project-actions";
@@ -1081,7 +1082,7 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
       );
     }
     case "fold":
-      return <FoldedThreads container={n.id} />;
+      return n.key === FOLDED_MACHINES ? <FoldedMachines /> : <FoldedThreads container={n.id} />;
     case "group": {
       const fold = folded.get(n.key);
       return <StatusHeader group={n.id as StatusGroup} count={n.children.filter((c) => c.startsWith("t:")).length + (fold?.expanded === false ? fold.threads.length : 0)} />;
@@ -1239,12 +1240,30 @@ function CanvasViewBody({
   // Arranged by project: a machine's card has no projects on it, they stand on their own.
   const loose = !byMachine(display);
   const narrowed = useMemo(() => (focused ? focusOn(viewed, `p:${focused}`) : viewed), [viewed, focused]);
+  // Kept while its shape is (`sameGraph`): the canvas renders again only when that changes.
+  const shaped = useRef<Graph | null>(null);
+  // Where machines reach models: cards in a column of their own, lines from the machines that use
+  // them (`components/agents/access.tsx`). Not inside one project's space.
+  const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
+  const access = useAccess(machines, (k) => (shaped.current?.nodes.has(k) ? canvasRef.current?.reveal(k) : onElsewhere(k)));
   // The canvas at scale (docs/code/agents.md, "Canvas"): the overview shows each project's work
   // that matters now and folds its quiet threads into one card; drilled into a project (its space,
   // `focused`), its threads sit under status headers and only long Done and Quiet groups fold.
   const [expandedFolds, setExpandedFolds] = useState<ReadonlySet<string>>(() => new Set());
-  // Threads asked for (a deep link, ⌘K) keep their card while they're shown.
+  // Threads and sandboxes asked for (a deep link, ⌘K) keep their card while they're shown.
   const [asked, setAsked] = useState<ReadonlySet<string>>(() => new Set());
+  // Everything: the sandboxes with nothing on them are one card. Looked for, each has its own.
+  const wasFolded = useRef(false);
+  const boxes = useMemo(() => {
+    if (page.kind !== "canvas" || !isEmptyFilter(filter)) return { graph: narrowed, machines: [] };
+    const used = new Set([...[...data.projects.values(), ...data.threads.values()].map((r) => r.machine), ...visibleBots.keys(), ...access.links.flatMap((l) => (l.kind === "hosts" ? l.from.slice(2) : []))]);
+    const bare = (id: string) => {
+      const box = data.machines.get(id)?.value.sandbox;
+      return !!box && box.status !== "failed" && !used.has(id) && !asked.has(id) && selected !== `m:${id}`;
+    };
+    return foldMachines(narrowed, bare, wasFolded.current ? FLEET_STAYS : FLEET + 1);
+  }, [narrowed, page.kind, filter, data.projects, data.threads, data.machines, visibleBots, access.links, asked, selected]);
+  useEffect(() => void (wasFolded.current = boxes.machines.length > 0), [boxes]);
   const folds = useMemo(() => {
     const newest = newestRuns(data);
     const highlight = new Set(highlighted ?? []);
@@ -1257,14 +1276,14 @@ function CanvasViewBody({
     const failedUnder = new Set<string>();
     for (const r of data.threads.values()) if (r.value.status === "error" && r.value.lineage) failedUnder.add(r.value.lineage.parent);
     const grouped = space
-      ? groupByStatus(narrowed, space, (id) => {
+      ? groupByStatus(boxes.graph, space, (id) => {
           const t = data.threads.get(id)!.value;
           if (waitingOnYou(data).has(id)) return "needs";
           if (isBusy(t.status)) return "running";
           if (t.status === "error" || failedUnder.has(id)) return "failed";
           return threadDone(t, newest.get(id)) ? "done" : "quiet";
         })
-      : narrowed;
+      : boxes.graph;
     return foldQuiet(grouped, {
       shown: (n) => (space ? (n.kind === "group" && (n.id === "done" || n.id === "quiet") ? SHOWN_IN_GROUP : null) : n.kind === "project" ? SHOWN_THREADS : null),
       keep,
@@ -1275,10 +1294,11 @@ function CanvasViewBody({
       },
       expanded: expandedFolds,
     });
-  }, [narrowed, data, docked, asked, highlighted, expandedFolds, focused]);
+  }, [boxes.graph, data, docked, asked, highlighted, expandedFolds, focused]);
   const foldsCtx: CanvasFolds = useMemo(
     () => ({
       folded: folds.folded,
+      machines: boxes.machines,
       toggle: (container) =>
         setExpandedFolds((prev) => {
           const next = new Set(prev);
@@ -1291,7 +1311,7 @@ function CanvasViewBody({
       entered: machine,
       loose,
     }),
-    [folds.folded, onFocus, focused, machine, loose],
+    [folds.folded, boxes.machines, onFocus, focused, machine, loose],
   );
   const folded = folds.graph;
   // What Fit frames when everything is too much to read: work going on, waiting on you or failed.
@@ -1310,14 +1330,8 @@ function CanvasViewBody({
     if (t.change && changeTone(t.change.status) === "bad") return true;
     return !!latestInside.current.get(key)?.some((r) => r.status !== "done" && r.status !== "idle");
   }, []);
-  // Kept while its shape is (`sameGraph`): the canvas renders again only when that changes.
-  const shaped = useRef<Graph | null>(null);
   // Forks and subagents show on their thread's card, not as cards of their own.
   const absorbed = useMemo(() => absorbChildren(folded), [folded]);
-  // Where machines reach models: cards in a column of their own, lines from the machines that use
-  // them (`components/agents/access.tsx`). Not inside one project's space.
-  const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
-  const access = useAccess(machines, (k) => (shaped.current?.nodes.has(k) ? canvasRef.current?.reveal(k) : onElsewhere(k)));
   // The commands on a machine show on its card too, not as cards that come and go.
   const folding = useMemo(() => foldCommands(absorbed.graph), [absorbed.graph]);
   const host = useSameMap(useMemo(() => new Map([...absorbed.host, ...folding.host]), [absorbed.host, folding.host]));
@@ -1415,6 +1429,12 @@ function CanvasViewBody({
       // A quiet thread folded into its project's card: it keeps a card of its own while asked for.
       if (k.startsWith("t:") && !asked.has(k.slice(2)) && [...folds.folded.values()].some((f) => f.threads.includes(k.slice(2)))) {
         setAsked((prev) => new Set(prev).add(k.slice(2)));
+        return;
+      }
+      // A sandbox folded with the others, or a terminal on one: it too.
+      const box = k.startsWith("m:") ? k : whole.nodes.get(k)?.parent;
+      if (box && boxes.machines.includes(box.slice(2)) && !asked.has(box.slice(2))) {
+        setAsked((prev) => new Set(prev).add(box.slice(2)));
         return;
       }
       // Not in this view: All has everything.
@@ -1593,7 +1613,7 @@ function defaultSize(n: GraphNode): Size {
     case "pin":
       return { w: 520, h: 600 };
     case "fold":
-      return { w: 296, h: THREAD_H };
+      return n.key === FOLDED_MACHINES ? { w: 272, h: 72 } : { w: 296, h: THREAD_H };
     case "group":
       return { w: 296, h: 40 };
     case "access":

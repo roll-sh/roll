@@ -19,8 +19,10 @@
 //! that leaves none open ([`Ends::Postgres`]). One in a transaction, or in the middle of a long answer, stays until that's over or the
 //! edge closes what's left. One that asks again before it has its answer has to be quiet for a while as well.
 //!
-//! Not for a protocol whose clients have several requests on one connection at once (Kafka, CQL): there an answer doesn't say that
-//! nothing is waited for.
+//! With several requests on one connection at once (Kafka, CQL) an answer doesn't say that nothing is waited for, but whoever serves it
+//! knows ([`Ends::Several`]). There the edge stops reading from the client, in a quiet moment or after [`PATIENCE`] at any byte, and whoever
+//! serves it reads an end (another node over its hop too). It does and answers what came whole, and ends its side; only then is the
+//! client's connection ended. What the client sent after that moment was never passed on.
 //!
 //! What it can't see elsewhere: an answer that takes a break longer than that in the middle, a second command on the same
 //! connection that is still being worked on (a Redis client that many callers share). For those it is as it was before, a
@@ -44,17 +46,24 @@ const SPREAD: Duration = Duration::from_secs(5);
 const QUIET: [(Duration, Duration); 3] =
     [(Duration::from_secs(1), Duration::from_millis(50)), (Duration::from_secs(1), Duration::from_millis(10)), (Duration::MAX, Duration::from_millis(3))];
 
+/// So long [`Ends::Several`] waits for a moment in which nothing moves, before it stops reading in the middle.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 /// How long a stop waits for clients to go. Longer than [`SPREAD`] and the first steps of [`QUIET`]; as long as the queues'
 /// clients get, which go beside it (rolld's `stop`).
 pub(crate) const GO: Duration = Duration::from_secs(10);
 
-/// How long a client gets to close its side too, once its connection was ended. What it still sends in that time is read and
-/// dropped: a socket closed over it would answer with a reset, which can take the last answer from the client.
+/// How long a client gets to close its side too, once its connection was ended, from when it last took something of what is on its
+/// way to it: a slow one gets the rest of its answers (until the edge closes what's left). What it still sends in that time is read
+/// and dropped: a socket closed over it would answer with a reset, which can take the last answer from the client.
 const GOODBYE: Duration = Duration::from_secs(1);
 
-/// A stream that can say whether something has come on its socket that nobody has read.
+/// A stream that can say what its socket holds.
 pub trait Unread {
+    /// Whether something has come that nobody has read.
     fn unread(&self) -> bool;
+    /// How much of what was written the client's machine hasn't taken yet, where the system tells.
+    fn untaken(&self) -> Option<usize>;
 }
 
 impl Unread for tokio_rustls::server::TlsStream<TcpStream> {
@@ -63,15 +72,40 @@ impl Unread for tokio_rustls::server::TlsStream<TcpStream> {
         let mut b = [std::mem::MaybeUninit::uninit()];
         matches!(socket2::SockRef::from(self.get_ref().0).peek(&mut b), Ok(n) if n > 0)
     }
+
+    #[cfg(target_os = "linux")]
+    fn untaken(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let mut n: libc::c_int = 0;
+        // SAFETY: the socket is open for as long as it is borrowed here, and the kernel writes one int.
+        let asked = unsafe { libc::ioctl(self.get_ref().0.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+        (asked == 0).then_some(n.max(0) as usize)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn untaken(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let (mut n, mut len): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: as above.
+        let asked = unsafe { libc::getsockopt(self.get_ref().0.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut n).cast(), &mut len) };
+        (asked == 0).then_some(n.max(0) as usize)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    fn untaken(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Who ends a client's connection when the node leaves, and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Ends {
+pub enum Ends {
     /// Whoever serves it (the queues tell their clients in their own protocol).
     Served,
-    /// The edge, when it's quiet ([`QUIET`]).
+    /// The edge, when it's quiet ([`QUIET`]). For a protocol whose clients ask and wait.
     Quiet,
+    /// The edge stops reading, and whoever serves it answers what is open and ends it.
+    Several,
     /// The edge, after an answer with no transaction open.
     Postgres,
 }
@@ -109,6 +143,8 @@ struct Turn {
     /// It has had a ReadyForQuery since it last spoke, whatever that says of a transaction.
     ready: bool,
     timer: Pin<Box<Sleep>>,
+    /// In the goodbye: what the client hadn't taken when that was looked at last. Only what's written there can make it more.
+    untaken: Option<usize>,
     /// Who reads, and is told of the phase: an answer written by another task makes it look again.
     reader: Option<Waker>,
     stage: Stage,
@@ -117,6 +153,8 @@ struct Turn {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Open,
+    /// [`Ends::Several`]: who reads was told of the end, and still writes.
+    Heard,
     /// The end is being sent: TLS's close_notify, then the socket's.
     Ending,
     /// The client is read until it closes too.
@@ -143,6 +181,7 @@ impl<S> Leaving<S> {
                 signed_in: false,
                 ready: false,
                 timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+                untaken: None,
                 reader: None,
                 stage: Stage::Open,
             })
@@ -177,10 +216,7 @@ impl Turn {
             if !self.client.is_refused() && (same || self.phase.as_mut().poll(cx).is_pending()) {
                 return false;
             }
-            let drain = self.client.drain().clone();
-            self.begins = Some(drain.refused_at().unwrap_or_else(Instant::now) + self.place);
-            self.moved = Instant::now();
-            self.phase = Box::pin(async move { drain.closing().await });
+            self.begin();
         }
         // The edge closes what's left: at least it ends in order. (Once that has come, the phase isn't asked again.)
         if self.client.is_over() || self.phase.as_mut().poll(cx).is_ready() {
@@ -189,6 +225,12 @@ impl Turn {
         let (now, begins) = (Instant::now(), self.begins.expect("set above"));
         let next = if now < begins {
             begins
+        } else if self.ends == Ends::Several {
+            let (quiet, latest) = (self.moved + QUIET[0].1, begins + PATIENCE);
+            if now >= quiet.min(latest) {
+                return true;
+            }
+            quiet.min(latest)
         } else if !self.answered {
             // It waits for an answer. When that is written, this is asked again.
             return false;
@@ -205,6 +247,26 @@ impl Turn {
             cx.waker().wake_by_ref();
         }
         false
+    }
+
+    /// The listeners stopped.
+    fn begin(&mut self) {
+        let drain = self.client.drain().clone();
+        self.begins = Some(drain.refused_at().unwrap_or_else(Instant::now) + self.place);
+        self.moved = Instant::now();
+        self.phase = Box::pin(async move { drain.closing().await });
+    }
+
+    /// It has waited long enough for a quiet moment: whatever comes, nothing more is read.
+    fn is_due(&mut self) -> bool {
+        if self.ends != Ends::Several {
+            return false;
+        }
+        // (One that sends all the time is never found with nothing to read.)
+        if self.begins.is_none() && self.client.is_refused() {
+            self.begin();
+        }
+        self.begins.is_some_and(|b| Instant::now() >= b + PATIENCE)
     }
 
     /// `b` came from the client.
@@ -254,6 +316,23 @@ impl Turn {
         }
     }
 
+    fn writes(&self) -> bool {
+        matches!(self.stage, Stage::Open | Stage::Heard)
+    }
+
+    /// Ready once the client has taken nothing for [`GOODBYE`]. Where the system doesn't tell, it has until the edge closes what's left.
+    fn poll_patience(&mut self, io: &impl Unread, cx: &mut Context<'_>) -> Poll<()> {
+        let (before, now) = (self.untaken, io.untaken());
+        self.untaken = now;
+        if now.is_none() {
+            return Poll::Pending;
+        }
+        if now < before {
+            self.timer.as_mut().reset(Instant::now() + GOODBYE);
+        }
+        self.timer.as_mut().poll(cx)
+    }
+
     fn go(&mut self, stage: Stage) {
         self.stage = stage;
         if stage == Stage::Ending {
@@ -279,14 +358,53 @@ fn over() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "this node leaves, and has ended the client's connection")
 }
 
+/// Ends a client's connection in order. Ready once the client has closed its side too, or had its time for it.
+fn poll_goodbye<S: AsyncRead + AsyncWrite + Unread + Unpin>(io: &mut S, turn: &mut Turn, cx: &mut Context<'_>) -> Poll<()> {
+    loop {
+        match turn.stage {
+            Stage::Open | Stage::Heard => {
+                turn.go(Stage::Ending);
+                turn.untaken = io.untaken();
+            }
+            // What was written before goes first, also what TLS still has of it. So that can fill the socket up again as fast as the
+            // client takes it: what it took is looked at before.
+            Stage::Ending => {
+                let over = turn.poll_patience(io, cx);
+                let sent = Pin::new(&mut *io).poll_shutdown(cx);
+                turn.untaken = io.untaken();
+                if sent.is_pending() {
+                    ready!(over);
+                }
+                turn.go(Stage::Ended);
+            }
+            Stage::Ended => {
+                // (Before it's read: one that sends all the time has no more time than others.)
+                if turn.poll_patience(io, cx).is_ready() {
+                    turn.go(Stage::Over);
+                    continue;
+                }
+                let mut dropped = [0; 1024];
+                let mut dropped = ReadBuf::new(&mut dropped);
+                match ready!(Pin::new(&mut *io).poll_read(cx, &mut dropped)) {
+                    Ok(()) if !dropped.filled().is_empty() => {}
+                    _ => turn.go(Stage::Over),
+                }
+            }
+            Stage::Over => return Poll::Ready(()),
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let Self { io, turn, .. } = &mut *self;
         let Some(turn) = turn else { return Pin::new(io).poll_read(cx, out) };
+        let ending = if turn.ends == Ends::Several { Stage::Heard } else { Stage::Ending };
         loop {
+            let due = turn.is_due();
             match turn.stage {
                 // Nothing is taken any more that might not be done.
-                Stage::Open if turn.client.is_over() => turn.go(Stage::Ending),
+                Stage::Open if turn.client.is_over() || due => turn.go(ending),
                 Stage::Open => {
                     let had = out.filled().len();
                     let read = Pin::new(&mut *io).poll_read(cx, out);
@@ -299,7 +417,7 @@ impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
                     if !turn.is_now(cx) {
                         return Poll::Pending;
                     }
-                    if !turn.client.is_over() && io.unread() {
+                    if !turn.client.is_over() && !due && io.unread() {
                         // (The runtime tells of it any moment, and then it's read.)
                         turn.timer.as_mut().reset(Instant::now() + Duration::from_millis(1));
                         if turn.timer.as_mut().poll(cx).is_ready() {
@@ -307,32 +425,11 @@ impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
                         }
                         return Poll::Pending;
                     }
-                    turn.go(Stage::Ending);
+                    turn.go(ending);
                 }
-                // (What was written before goes first. A client that takes nothing holds this up no longer than the goodbye.)
-                Stage::Ending => {
-                    if Pin::new(&mut *io).poll_shutdown(cx).is_pending() {
-                        ready!(turn.timer.as_mut().poll(cx));
-                    }
-                    turn.go(Stage::Ended);
-                }
-                Stage::Ended => {
-                    if Instant::now() >= turn.timer.deadline() {
-                        turn.go(Stage::Over);
-                        continue;
-                    }
-                    let mut dropped = [0; 1024];
-                    let mut dropped = ReadBuf::new(&mut dropped);
-                    match Pin::new(&mut *io).poll_read(cx, &mut dropped) {
-                        Poll::Ready(Ok(())) if !dropped.filled().is_empty() => {}
-                        Poll::Ready(_) => turn.go(Stage::Over),
-                        Poll::Pending => {
-                            ready!(turn.timer.as_mut().poll(cx));
-                            turn.go(Stage::Over);
-                        }
-                    }
-                }
-                Stage::Over => return Poll::Ready(Ok(())),
+                // (The rest is for who writes, once it has nothing more to say.)
+                _ if turn.ends == Ends::Several => return Poll::Ready(Ok(())),
+                _ => return poll_goodbye(io, turn, cx).map(Ok),
             }
         }
     }
@@ -340,7 +437,7 @@ impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Leaving<S> {
     fn write(&mut self, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>], write: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
-        if self.turn.as_ref().is_some_and(|t| t.stage != Stage::Open) {
+        if self.turn.as_ref().is_some_and(|t| !t.writes()) {
             return Poll::Ready(Err(over()));
         }
         let wrote = write(Pin::new(&mut self.io), cx);
@@ -363,7 +460,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Leaving<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Leaving<S> {
+impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncWrite for Leaving<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
         self.write(cx, &[io::IoSlice::new(b)], |io, cx| io.poll_write(cx, b))
     }
@@ -375,14 +472,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Leaving<S> {
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &self.turn {
-            Some(t) if t.stage != Stage::Open => Poll::Ready(Ok(())),
+            Some(t) if !t.writes() => Poll::Ready(Ok(())),
             _ => Pin::new(&mut self.io).poll_flush(cx),
         }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &self.turn {
+        let Self { io, turn, .. } = &mut *self;
+        match turn {
+            // All is answered, or whoever serves it ends it by itself on a node that leaves. (The client has nearly always sent something
+            // meanwhile that nobody read.)
+            Some(t) if t.ends == Ends::Several && (t.stage != Stage::Open || t.client.is_refused()) => poll_goodbye(io, t, cx).map(Ok),
             Some(t) if t.stage != Stage::Open => Poll::Ready(Ok(())),
-            _ => Pin::new(&mut self.io).poll_shutdown(cx),
+            _ => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -400,6 +501,9 @@ mod tests {
     impl Unread for Mem {
         fn unread(&self) -> bool {
             self.1.load(Ordering::SeqCst)
+        }
+        fn untaken(&self) -> Option<usize> {
+            Some(0)
         }
     }
     impl AsyncRead for Mem {
@@ -639,5 +743,97 @@ mod tests {
             let _ = passes.await.unwrap();
             stopped.await.unwrap();
         }
+    }
+
+    /// Clients with up to eight requests open all the time, sometimes a slow one, of a node that passes them on: each ends in its time, with
+    /// an answer to every request that was passed on, though it goes on sending all along.
+    #[tokio::test(start_paused = true)]
+    async fn clients_with_several_requests_open_get_every_answer() {
+        for every in [Duration::from_millis(5), Duration::ZERO] {
+            let drain = Drain::new();
+            let mut all = Vec::new();
+            for _ in 0..20 {
+                let (mut io, client, _) = pair_of(&drain, Ends::Several);
+                let (mut hop, owner) = tokio::io::duplex(1 << 10);
+                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+                // Answers in order, each 30 ms after it came, the slow one after 2 s. At the end of what comes it answers what it has, and ends.
+                let taken = tokio::spawn(async move {
+                    let (mut from, mut to) = tokio::io::split(owner);
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let answers = tokio::spawn(async move {
+                        while let Some((at, b)) = rx.recv().await {
+                            tokio::time::sleep_until(at).await;
+                            to.write_u8(b).await.unwrap();
+                        }
+                        to.shutdown().await.unwrap();
+                    });
+                    let mut taken = 0u32;
+                    while let Ok(b) = from.read_u8().await {
+                        taken += 1;
+                        tx.send((Instant::now() + Duration::from_millis(if b == b's' { 2000 } else { 30 }), b)).unwrap();
+                    }
+                    drop(tx);
+                    answers.await.unwrap();
+                    taken
+                });
+                let (mut answers, mut asks) = tokio::io::split(client);
+                let free = Arc::new(tokio::sync::Semaphore::new(8));
+                let may = free.clone();
+                let sends = tokio::spawn(async move {
+                    let mut n = 0u32;
+                    loop {
+                        may.acquire().await.unwrap().forget();
+                        if asks.write_all(if n % 1000 == 999 { b"s" } else { b"q" }).await.is_err() {
+                            return;
+                        }
+                        n += 1;
+                        if !every.is_zero() {
+                            tokio::time::sleep(every).await;
+                        }
+                    }
+                });
+                all.push(tokio::spawn(async move {
+                    let mut answered = 0u32;
+                    while answers.read_u8().await.is_ok() {
+                        answered += 1;
+                        free.add_permits(1);
+                    }
+                    let at = Instant::now();
+                    sends.abort();
+                    (at, answered, taken.await.unwrap())
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (began, stopped) = (Instant::now(), tokio::spawn(stop(drain)));
+            for one in all {
+                let (at, answered, taken) = one.await.unwrap();
+                assert!(taken > 10 && answered == taken, "{answered} answered of {taken}");
+                assert!(at - began < SPREAD + PATIENCE + Duration::from_millis(2500), "{:?}", at - began);
+            }
+            assert!(stopped.await.unwrap() < GO);
+        }
+    }
+
+    /// One whose requests rest for a moment goes then, and one that whoever serves it never answers is cut with the rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_with_a_request_that_takes_for_ever_is_cut_at_the_end() {
+        let drain = Drain::new();
+        let (mut io, mut client, _) = pair_of(&drain, Ends::Several);
+        let served = tokio::spawn({
+            let drain = drain.clone();
+            async move {
+                let conn = async {
+                    let mut b = [0; 8];
+                    while io.read(&mut b).await.unwrap() > 0 {}
+                    std::future::pending::<()>().await
+                };
+                drain.until_cut(conn).await
+            }
+        });
+        client.write_all(b"?").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let took = stop(drain).await;
+        assert!(served.await.unwrap().is_none() && took >= GO && took < GO + Duration::from_secs(1), "{took:?}");
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
     }
 }
