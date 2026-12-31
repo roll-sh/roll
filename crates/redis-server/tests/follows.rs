@@ -497,3 +497,38 @@ async fn it_goes_on_in_the_right_logical_database() {
     assert_eq!(state(&db), state(&out));
     assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
 }
+
+/// What the primary runs in one go (a transaction, a script) comes as `MULTI`, its commands and `EXEC`. The log
+/// can end between any two of them: what comes after the load is the rest, and all of it is there then, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_cut_in_the_middle_is_whole_after_a_load() {
+    let (out, up) = outside().await;
+    let o = persist::test_objects("cut");
+    let all = [&["MULTI"][..], &["SET", "one", "v"], &["INCR", "count"], &["SELECT", "2"], &["SET", "two", "v"], &["EXEC"]];
+    let send = |cmds: &[&[&str]]| {
+        let mut raw = bytes::BytesMut::new();
+        for c in cmds {
+            redis_proto::encode_command(c.iter().map(|a| a.as_bytes()), &mut raw);
+        }
+        out.publish_bytes(raw.freeze(), 0);
+    };
+    let (mut at, mut n) = node("n0", &o, Some(1)).await;
+    assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
+    until("the link", || follows(&n.get_loaded("a").unwrap())).await;
+    let copies = out.io.sync_full.load(SeqCst);
+    for cut in 1..all.len() {
+        send(&[&["SELECT", "0"]]);
+        send(&all[..cut]);
+        let db = n.get_loaded("a").unwrap();
+        until("the first part", || db.repl_offset() == out.repl_offset()).await;
+        n.evict("a").await.unwrap();
+        send(&all[cut..]);
+        (at, n) = node(&format!("n{cut}"), &o, Some(1)).await;
+        client(at, "a").await;
+        let db = n.get_loaded("a").unwrap();
+        until("the rest", || follows(&db) && db.repl_offset() == out.repl_offset()).await;
+        let count = format!("0 b\"count\" Bulk(b\"{cut}\")");
+        assert_eq!(state(&db), [&count, "0 b\"first\" Bulk(b\"v\")", "0 b\"one\" Bulk(b\"v\")", "2 b\"two\" Bulk(b\"v\")"], "cut after {cut}");
+    }
+    assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
+}
