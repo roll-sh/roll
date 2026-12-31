@@ -24,7 +24,7 @@ const ARRIVES: Duration = Duration::from_secs(60);
 const SLOWLY: usize = 32 << 10;
 /// So long one waits for room.
 const WAITS: Duration = Duration::from_secs(5);
-/// What a node reads at a time for everybody, and for one account.
+/// What a node reads at a time for everybody, and for one account: about, as what a body becomes is counted, not measured.
 const ROOM: Share = Share { node: 256 << 20, owner: 64 << 20, database: 64 << 20 };
 /// The most that one body may become.
 const BECOMES: usize = ROOM.owner - 2 * MOST;
