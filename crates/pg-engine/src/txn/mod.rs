@@ -3642,56 +3642,9 @@ impl TxnState {
         self.maybe_spill()
     }
 
-    /// `put_new_index_entry` of many entries of one new index at once, all in [start,
-    /// end): when this transaction has written nothing there (and no savepoint is open),
-    /// they go to disk sorted, as a run of the transaction's spilled writes (`txn::spill`),
-    /// without passing through the write buffer (an index build's sorted runs). `direct`:
-    /// how an earlier batch of the same build went in (its runs are the range's only
-    /// writes); returns how this one did (true: as a run).
-    pub fn put_new_index_entries(
-        &mut self,
-        mut entries: Vec<(Vec<u8>, Vec<u8>)>,
-        start: &[u8],
-        end: &[u8],
-        direct: Option<bool>,
-    ) -> Result<bool> {
-        let direct = match direct {
-            Some(d) => d,
-            None => {
-                let written = self
-                    .writes
-                    .range::<WK, _>(wk_range(start, end))
-                    .next()
-                    .is_some()
-                    || match &self.runs {
-                        Some(r) => r.scan(start, end, LATEST).next().transpose()?.is_some(),
-                        None => false,
-                    };
-                !(self.read_only || !self.savepoints.is_empty() || written)
-            }
-        };
-        if !direct {
-            for (k, v) in entries {
-                self.put_new_index_entry(k, v)?;
-            }
-            return Ok(false);
-        }
-        sort_by_key_after(&mut entries, start.len(), |e| e.0.as_slice());
-        let (cid, ts) = (Some(self.write_cid), self.position() as u64);
-        let dir = self.db.store.spill_dir().join(self.id.to_string());
-        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        // (Keys of a new index, none written before: linked at commit as they are.)
-        runs.write(&mut entries.into_iter().map(|(k, v)| {
-            let v = Some(Bytes::from(v));
-            (k, Ent { v, cid, ts })
-        }), true)?;
-        self.wrote = true;
-        self.cur_xid();
-        Ok(true)
-    }
-
-    /// Whether a new index's entries in [start, end) can go in as sorted runs
-    /// (`put_new_index_entries`' rule): nothing written there, no savepoint open.
+    /// Whether a new index's entries in [start, end) can go to disk sorted, as a run of the
+    /// transaction's spilled writes (`txn::spill`), without passing through the write buffer:
+    /// nothing written there, no savepoint open.
     pub fn index_runs_direct(&self, start: &[u8], end: &[u8]) -> Result<bool> {
         if self.read_only || !self.savepoints.is_empty() {
             return Ok(false);

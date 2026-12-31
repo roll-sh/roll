@@ -99,8 +99,7 @@ thread_local! {
     static SPILLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// `f` with this thread's parallel index builds spilling their sorted runs past `bytes` a
-/// participant, not their share of maintenance_work_mem (tests: a small table's build spills).
+/// `f` with this thread's index builds spilling their sorted runs past `bytes` a participant or list, not their share of maintenance_work_mem (tests: a small table's build spills).
 pub fn with_build_spill_bytes<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
     let old = SPILL_AT.with(|c| c.replace(Some(bytes)));
     let r = f();
@@ -112,7 +111,7 @@ pub(crate) fn build_spill_bytes() -> Option<usize> {
     SPILL_AT.with(std::cell::Cell::get)
 }
 
-/// Runs this thread's parallel index builds spilled, for tests.
+/// Runs this thread's index builds spilled, for tests.
 pub fn index_build_spills() -> u64 {
     SPILLED.with(std::cell::Cell::get)
 }
