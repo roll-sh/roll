@@ -3,7 +3,7 @@
 //!
 //! - **An answer is never older than the question:** who comes while one is being asked isn't told what that finds.
 //! - **Whoever comes when nobody asks begins it themselves,** and is answered then and there if the catalog answers at once. On a busy
-//!   node another task has its turn late, and a network's clients are looked up one after the other. What isn't done in that one step
+//!   node another task has its turn late, and a network's clients are looked up a few at a time. What isn't done in that one step
 //!   goes on in a task of its own, so nobody's question depends on who began it.
 //! - **One that is asked goes on** whoever leaves: the others get their answer. Who has left before it was asked isn't in it. What
 //!   somebody brought along (a stranger's place) is kept until their question is over, also if they left.
@@ -117,14 +117,18 @@ impl<Q: Clone + Eq + Hash + Send + Sync + 'static, A: Send + Sync + 'static, K: 
                 Ok(_) => vec![Err(Arc::new(anyhow::anyhow!("not everybody was answered"))); n],
                 Err(e) => vec![Err(Arc::new(e)); n],
             };
+            // (Many may have asked the same: one application behind one address.)
+            let told: usize = who.iter().map(Vec::len).sum();
             for (who, answer) in who.into_iter().zip(answers) {
                 who.into_iter().for_each(|w| _ = w.tell.send(answer.clone()));
             }
-            next = self.next();
-            if next.is_some() {
-                // (Whoever began this goes with their answer now.)
+            // Those whose place in the line hung on this question come first: a network's next ones, whose places are free now. Or each
+            // second question would have but the one who came before them. (And whoever began this goes with their answer. One who was
+            // alone, with nobody behind them, is answered at once.)
+            if told > 1 || !self.line.lock().waits.is_empty() {
                 tokio::task::yield_now().await;
             }
+            next = self.next();
         }
     }
 }
@@ -186,7 +190,10 @@ mod tests {
             assert_eq!(*m.await.unwrap().unwrap(), 1);
         }
         // Nobody asks for anything any more, and the next begins anew.
-        assert!(!t.line.lock().asking && t.line.lock().who.is_empty());
+        while t.line.lock().asking {
+            tokio::task::yield_now().await;
+        }
+        assert!(t.line.lock().who.is_empty());
         goes.add_permits(1);
         assert_eq!(*t.ask(q("a", "x"), ()).await.unwrap(), 2);
     }

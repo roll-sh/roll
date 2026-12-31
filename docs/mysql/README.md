@@ -517,7 +517,7 @@ counts for both, down to 32 MB, which any database has.
 | What it says | up to 80 KB, as clients may send 64 KB of attributes. What is over 4 KB counts for all logins together: 16 MB, and who finds no room is refused (1040) |
 | What is kept of that | names up to 300 bytes (longer ones are cut, and are nobody's), 512 bytes of attributes and 128 of them |
 | Once it's refused | a second to read why. It has its place until it's gone; who found none is told if it takes that at once |
-| A look at the users | one at a time for all strangers together, and in that line each network has one place. Sessions that wake, and logged in clients that change their user, have a line of their own, with one place for each database, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
+| A look at the users | one at a time for all strangers together, and whoever waits is in the next one with the others: up to 256 of them, 16 of one network and 16 of one database. So a pool behind one address that connects again all at once is in after a few looks. Sessions that wake, and logged in clients that change their user, have looks of their own, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
 | A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
 
 **What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked

@@ -4,8 +4,8 @@
 //! opens hundreds of connections gets them all, a few at a time. When all places are taken the
 //! oldest login goes: an honest one is over in milliseconds, so it is somebody's who says nothing.
 //!
-//! **Whose user is looked up** ([`Logins::stranger`]): each network has one place among those whose password nobody has checked
-//! yet, so that who asks from many connections isn't asked for sooner.
+//! **Whose user is looked up** ([`Logins::stranger`]): each network has [`ASKS`] places among those whose password nobody has checked
+//! yet, so that who asks from many connections doesn't fill the questions (`together.rs`) that the others are in.
 
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -22,6 +22,10 @@ pub(crate) const SHORT: usize = 4 << 10;
 /// For each place as many clients may wait, all networks' together. One network's are at most as many
 /// as there are places.
 const WAIT: usize = 8;
+
+/// So many clients of one network have their user looked up at a time. A customer's come from one address when they connect again
+/// all at once, and a question takes as long for sixteen as for one. The most in a question are [`crate::together::MOST`].
+const ASKS: usize = 16;
 
 pub(crate) struct Logins {
     most: usize,
@@ -43,11 +47,11 @@ struct Network {
     share: Arc<Semaphore>,
     /// Its clients, at work or waiting.
     here: usize,
-    /// One of them at a time has a user looked up.
+    /// For those who have a user looked up.
     asks: Arc<Semaphore>,
 }
 
-/// The one of a network whose user is looked up, until it is dropped: that may be later than its client leaves.
+/// One of a network whose user is looked up, until it is dropped: that may be later than its client leaves.
 pub(crate) struct Stranger {
     of: Arc<Logins>,
     network: IpAddr,
@@ -86,8 +90,7 @@ impl Logins {
     fn here(&self, from: IpAddr) -> (Here<'_>, Arc<Semaphore>, Arc<Semaphore>, usize) {
         let network = network(from);
         let mut s = self.state.lock();
-        let one = || Arc::new(Semaphore::new(1));
-        let n = s.networks.entry(network).or_insert_with(|| Network { share: Arc::new(Semaphore::new(self.each)), here: 0, asks: one() });
+        let n = s.networks.entry(network).or_insert_with(|| Network { share: Arc::new(Semaphore::new(self.each)), here: 0, asks: Arc::new(Semaphore::new(ASKS)) });
         n.here += 1;
         let (share, asks, others) = (n.share.clone(), n.asks.clone(), n.here - 1);
         drop(s);
@@ -182,6 +185,7 @@ impl Drop for Stranger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::together::{MOST, Together};
     use std::time::Duration;
 
     #[tokio::test]
@@ -207,17 +211,46 @@ mod tests {
         assert!(s.active.is_empty() && s.networks.is_empty() && s.waiting == 0);
     }
 
-    /// Who asks from many connections has one place among strangers.
+    /// Who asks from many connections has so many places among strangers, and no more.
     #[tokio::test]
-    async fn a_network_has_one_user_looked_up_at_a_time() {
+    async fn a_network_has_a_few_users_looked_up_at_a_time() {
         let l = Arc::new(Logins::new(64, 64));
         let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
         let soon = |n| tokio::time::timeout(Duration::from_millis(50), l.stranger(ip(n)));
-        let first = l.stranger(ip(1)).await;
+        let mut first = futures::future::join_all((0..ASKS).map(|_| l.stranger(ip(1)))).await;
         assert!(soon(1).await.is_err() && soon(2).await.is_ok());
-        drop(first);
+        first.pop();
         assert!(soon(1).await.is_ok());
+        drop(first);
         assert!(l.state.lock().networks.is_empty());
+    }
+
+    /// Hundreds of one network, each for another user of another database, while a look at the users takes 200 ms: all are answered
+    /// within a few looks, and somebody from elsewhere waits for the one that goes on and for their own.
+    #[tokio::test(start_paused = true)]
+    async fn many_of_one_network_are_in_soon_and_hold_nobody_up() {
+        let long = Duration::from_millis(200);
+        let (l, asked) = (Arc::new(Logins::new(1024, 64)), Together::new(MOST, |q: &(String, String)| &q.0, move |all: Vec<(String, String)>| {
+            Box::pin(async move {
+                tokio::time::sleep(long).await;
+                Ok(vec![(); all.len()])
+            })
+        }));
+        let began = tokio::time::Instant::now();
+        let ask = |from: u8, n: usize| {
+            let (l, asked) = (l.clone(), asked.clone());
+            tokio::spawn(async move {
+                let one = l.stranger(IpAddr::from([198, 51, 100, from])).await;
+                asked.ask((format!("my-{n}"), "app".into()), one).await.unwrap();
+                began.elapsed()
+            })
+        };
+        let many: Vec<_> = (0..200).map(|n| ask(1, n)).collect();
+        tokio::time::sleep(long * 5 / 2).await;
+        let other = ask(2, 1000).await.unwrap();
+        assert!(other <= long * 4, "{other:?}");
+        let last = futures::future::join_all(many).await.into_iter().map(|m| m.unwrap()).max().unwrap();
+        assert!(last <= long * 15, "{last:?}");
     }
 
     #[tokio::test]
