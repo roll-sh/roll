@@ -300,3 +300,37 @@ async fn a_statement_whose_connection_closes_while_it_wakes_doesnt_run() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(s.counts.rows.load(SeqCst), 0);
 }
+
+/// Its client left while the database was opened: nobody would hear that the statement was run.
+#[tokio::test]
+async fn a_statement_whose_client_leaves_while_it_wakes_doesnt_run() {
+    let s = server(quick(), None).await;
+    s.node.set_owner(Arc::new(Slow));
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    until("it sleeps", || s.node.loaded() == 0).await;
+    c.command(b"\x03rows 1 1").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(c);
+    until("it is closed", || s.node.connections("my-1") == 0).await;
+    assert_eq!(s.counts.rows.load(SeqCst), 0);
+}
+
+/// The same while another session's look at the users takes long: it isn't even looked up.
+#[tokio::test]
+async fn a_statement_whose_client_leaves_while_it_stands_in_line_doesnt_run() {
+    let s = server(quick(), None).await;
+    let (mut before, mut c) = (Client::connect(s.addr, "app.my-2").await, Client::connect(s.addr, "app.my-1").await);
+    until("they sleep", || s.node.loaded() == 0).await;
+    *s.users.silent.lock() = Some("my-2".into());
+    let looked = s.users.lookups.load(SeqCst);
+    before.command(b"\x03get").await;
+    until("the first is looked up", || s.users.lookups.load(SeqCst) == looked + 1).await;
+    c.command(b"\x03rows 1 1").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *s.users.silent.lock() = None;
+    before.recv().await.unwrap();
+    until("the second is closed", || s.node.connections("my-1") == 0).await;
+    assert_eq!((s.counts.rows.load(SeqCst), s.users.lookups.load(SeqCst)), (0, looked + 1));
+}

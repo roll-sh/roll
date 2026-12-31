@@ -320,12 +320,14 @@ fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resum
 async fn a_connection_follows_its_database_from_node_to_node() {
     let cluster = Cluster { places: Places::default(), ending: Arc::default() };
     cluster.places.lock().insert("my-1".into(), "b".into());
-    let mut nodes = HashMap::new();
-    let mut counts = HashMap::new();
+    let (mut nodes, mut counts, mut users) = (HashMap::new(), HashMap::new(), HashMap::new());
     for name in ["a", "b"] {
         let engine = Fake::default();
         counts.insert(name, engine.0.clone());
-        let node = Node::new(Config { grace: Duration::from_secs(5), ..quick() }, Arc::new(Users::default()), engine);
+        let of = Arc::new(Users::default());
+        *of.owner.lock() = Some("payer".into());
+        users.insert(name, of.clone());
+        let node = Node::new(Config { grace: Duration::from_secs(5), ..quick() }, of, engine);
         node.set_owner(Arc::new(Member(name.into(), cluster.clone())));
         nodes.insert(name.to_string(), node);
     }
@@ -348,6 +350,9 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     let mut c = Client::connect(addr, "app.my-1").await;
     c.query("set kept").await.unwrap();
     assert_eq!((opened("a"), opened("b")), (0, 1));
+    // Who it is was looked up at each step, and who pays only at the login: it came along.
+    let asked = |n: &str| (users[n].lookups.load(SeqCst), users[n].payers.load(SeqCst));
+    assert_eq!((asked("a"), asked("b")), ((2, 1), (1, 0)));
     // The connection's id is the one it was greeted with, wherever it is.
     assert_eq!(nodes["b"].connections("my-1"), 1);
 
@@ -356,6 +361,8 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     cluster.places.lock().insert("my-1".into(), "a".into());
     assert_eq!(c.query("get").await.unwrap()[0], "kept");
     assert_eq!((opened("a"), opened("b")), (1, 1));
+    // One that slept asks for both, and is handed on with the answer.
+    assert_eq!((asked("a"), asked("b")), ((3, 1), (2, 1)));
 
     // It moves while in use: what is open may end first, then the session sleeps and follows.
     c.query("begin").await.unwrap();
