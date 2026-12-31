@@ -14,7 +14,7 @@ each job in parallel with a two-minute timeout (three for the Rust tests and the
 whose tests still get two: a checkout that hangs has room to try again). Its `server` jobs build the server the smoke tests
 don't: `cargo check --tests` of code-control, rolld, agent-host, roll-mcp and roll-access, rolld's
 own tests with this map's `coverage_map`, and roll-mcp's lib tests with roll-access's `access`
-suite. They start from main's build of roll's crates (`scripts/ci-workspace-cache.sh`) and take
+suite; in the merge queue also rolld's auth suite, when a change decides who may call what. They start from main's build of roll's crates (`scripts/ci-workspace-cache.sh`) and take
 about 8 minutes when code-control changed, 2 to 4 otherwise. A job runs only
 when a change touches something it reads (`scripts/ci-changed.sh`). It does not run the full feature map before merging.
 The full code suite remains available manually in `.github/workflows/code.yml`; the other
