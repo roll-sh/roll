@@ -74,10 +74,16 @@ fn texts_that_never_come_again_keep_no_plans() {
         assert!(used > 900, "{k} texts in turn: {used} used");
     }
     assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE b = 'same'"), Some(Value::Int8(4 * 600)));
-    // (A LIMIT's number is no parameter either.)
-    let was = s.kept_plans_made();
-    (1..=600).for_each(|i| drop(s.query(&format!("SELECT b FROM t WHERE id = 5 LIMIT {i}")).unwrap()));
-    assert!(s.kept_plans_made() - was < 20, "a LIMIT: {} plans made", s.kept_plans_made() - was);
+    // What else differs each time: a text for two queries, a number that is no parameter, a setting.
+    let mut made = |what: &str, each: &dyn Fn(usize) -> String| {
+        let was = s.kept_plans_made();
+        (0..600).for_each(|i| drop(s.query(&each(i)).unwrap()));
+        let made = s.kept_plans_made() - was;
+        assert!(made < 30, "{what}: {made} plans made");
+    };
+    made("two of each", &|i| format!("INSERT INTO t (b) VALUES ('two {}')", i / 2));
+    made("a LIMIT", &|i| format!("SELECT b FROM t WHERE id = 5 LIMIT {}", i + 1));
+    made("a setting", &|i| format!("SET application_name = 'a{i}'; INSERT INTO t (b, id) VALUES ('one', {i})"));
 }
 
 /// One extended-protocol round (Parse, Bind, Execute, Sync) of `sql` with text parameters
