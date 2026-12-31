@@ -3950,6 +3950,26 @@ impl Trigger {
     }
 }
 
+/// Who makes roll's own moves: the instances of what's live go to a new deployment of the same
+/// image (another interception CA, another project, an address that leaked). No request can be it
+/// (`api.rs`, `actor`).
+///
+/// **A move changes where the same version runs, and nothing else:**
+/// - it supersedes no deploy that waits, and none supersedes it (`Store::insert_deployment`);
+/// - it holds no deploys back, as a rollback does (`Apps::rollback`);
+/// - it's put live only over what it was made of. When another deploy went live meanwhile, that
+///   one stays: it's moved instead, if it was under way before there was a reason (`Apps::gave_way`);
+/// - what is live is still what somebody deployed (`Store::live_deployment`).
+pub const ROLL: &str = "roll";
+
+/// Whether a deployment is one of [`ROLL`]'s moves.
+pub fn is_move(trigger: Trigger, actor: Option<&str>) -> bool {
+    trigger == Trigger::Rollback && actor == Some(ROLL)
+}
+
+/// The same of a row of `deployments`, in SQL.
+pub const IS_MOVE: &str = "cause = 'rollback' AND COALESCE(actor, '') = 'roll'";
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Deployment {
     pub id: String,

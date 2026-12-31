@@ -2241,6 +2241,162 @@ async fn a_get_to_a_vanished_instance_goes_to_a_fresh_one() {
     assert_eq!(resent(), before, "not sent again: {:?}", log());
 }
 
+/// roll moves what runs to another deployment of the same image by itself (`model::ROLL`): no push
+/// is held back after it, one that waits isn't replaced by it, and one that was being built stays
+/// live over what the move was made of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_move_changes_nothing_but_where_the_version_runs() {
+    let w = world().await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let first = svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", &first).await;
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let pkg = ("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#);
+    let moves = async |of: &str| w.apps.rollback(&id, "production", of, Some("roll".into()), true, false, None).await.unwrap().id;
+    let live = async || call(&w.api, "GET", &env, None).await.1["active"].clone();
+    let deploys = async || call(&w.api, "GET", &format!("{env}/deploys"), None).await.1;
+    // A push's deployment once it's `status`.
+    let push_is = async |rev: &str, status: &str| {
+        let mut all = Value::Null;
+        for _ in 0..2000 {
+            all = deploys().await;
+            if let Some(d) = all.as_array().unwrap().iter().find(|d| d["revision"] == rev && d["trigger"] == "push" && d["status"] == status) {
+                return d["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{rev} is never {status}: {all}")
+    };
+    // Nothing waits any more: what's live stays so.
+    let quiet = async || {
+        for _ in 0..2000 {
+            if !deploys().await.as_array().unwrap().iter().any(|d| ["queued", "building", "deploying"].iter().any(|s| d["status"] == *s)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{}", deploys().await)
+    };
+
+    // Moved: the next push goes live.
+    let moved = moves(&first).await;
+    assert_eq!(settled(&w, &id, "production", &moved).await["status"], "active");
+    let (_, e) = call(&w.api, "GET", &env, None).await;
+    assert_eq!(e["held_after"], Value::Null, "{e}");
+    w.code.push("b2b2b2b2b2b2", "next", &[pkg]);
+    let pushed = push_is("b2b2b2b2b2b2", "active").await;
+
+    // Moved while a push is built: that one is live in the end, however the move's turn comes.
+    w.code.push("c3c3c3c3c3c3", "built meanwhile", &[pkg, ("SLOW_BUILD", "500")]);
+    push_is("c3c3c3c3c3c3", "building").await;
+    let late = moves(&pushed).await;
+    push_is("c3c3c3c3c3c3", "active").await;
+    quiet().await;
+    let (now, all) = (live().await, deploys().await);
+    assert_eq!(now["revision"], "c3c3c3c3c3c3", "{all}");
+    let made = push_is("c3c3c3c3c3c3", "inactive").await;
+    assert_eq!(w.apps.store.live_deployment(&id, "production").unwrap().map(|(of, _)| of), Some(made), "it was under way before the move, so it's moved in turn: {all}");
+    assert_eq!(settled(&w, &id, "production", &late).await["status"], "superseded");
+
+    // Moved while a deploy waits behind another: it's neither replaced nor put back.
+    // (Other files than the push before, or there's nothing to build.)
+    w.code.push("d4d4d4d4d4d4", "before it", &[pkg, ("SLOW_BUILD", "700")]);
+    push_is("d4d4d4d4d4d4", "building").await;
+    let (_, waits) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"revision": "d4d4d4d4d4d4", "message": "waits"}))).await;
+    let waits = waits["id"].as_str().unwrap();
+    moves(now["id"].as_str().unwrap()).await;
+    quiet().await;
+    let all = deploys().await;
+    // (Moved in turn, as it began right after the move was made.)
+    assert_eq!(w.apps.store.live_deployment(&id, "production").unwrap().map(|(made, _)| made).as_deref(), Some(waits), "{all}");
+}
+
+/// However often roll moved what runs, "the version before" is the one somebody deployed before it,
+/// and a deploy that waits for an approval hasn't been passed by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_roll_moved_is_still_the_version_somebody_deployed() {
+    let w = world().await;
+    let (svc, first) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let moves_twice = async |of: &str| {
+        let mut of = of.to_string();
+        for _ in 0..2 {
+            of = w.apps.rollback(&id, "production", &of, Some("roll".into()), true, false, None).await.unwrap().id;
+            assert_eq!(settled(&w, &id, "production", &of).await["status"], "active");
+        }
+        of
+    };
+    let as_person = async |path: &str, user: &str| {
+        let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        let resp = w.api.clone().oneshot(req).await.unwrap();
+        (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    };
+    let (_, second) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await;
+    let second = second["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", &second).await;
+    moves_twice(&second).await;
+    let (st, back) = call(&w.api, "POST", &format!("{env}/rollback"), Some(json!({}))).await;
+    assert!(st.is_success(), "{back}");
+    assert_eq!(back["rollback_of"], first["id"], "{back}");
+    let back = back["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &back).await["status"], "active");
+
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 1}))).await.0, StatusCode::OK);
+    let (_, d) = as_person(&format!("{env}/deploys"), "usr_ada").await;
+    let dep = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+    moves_twice(&back).await;
+    let (st, a) = as_person(&format!("{env}/deploys/{dep}/approve"), "usr_grace").await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    let live = a["live"].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+    assert_eq!(settled(&w, &id, "production", &live).await["status"], "active");
+
+    // Back to a version by the deployment that roll had moved it to: what came before is another.
+    let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
+    let moved = all.as_array().unwrap().iter().find(|d| d["actor"] == "roll" && d["rollback_of"] == json!(second)).unwrap()["id"].clone();
+    let (st, back) = call(&w.api, "POST", &format!("{env}/deploys/{}/rollback", moved.as_str().unwrap()), Some(json!({}))).await;
+    assert!(st.is_success(), "{back}");
+    settled(&w, &id, "production", back["id"].as_str().unwrap()).await;
+    let (st, before) = call(&w.api, "POST", &format!("{env}/rollback"), Some(json!({}))).await;
+    assert!(st.is_success(), "{before}");
+    assert_eq!(before["rollback_of"], first["id"], "{before}");
+}
+
+/// A hold that a move of roll's own set is lifted; one after somebody's rollback stays, given back
+/// to it if roll moved that one since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_somebodys_rollback_holds_pushes() {
+    let w = world().await;
+    let (svc, was) = image_service(&w, "api", json!({"port": 80})).await;
+    let (id, was) = (svc["id"].as_str().unwrap().to_string(), was["id"].as_str().unwrap().to_string());
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let held = async || call(&w.api, "GET", &env, None).await.1["held_after"].clone();
+    let moves = async |of: &str| {
+        let moved = w.apps.rollback(&id, "production", of, Some("roll".into()), true, false, None).await.unwrap().id;
+        assert_eq!(settled(&w, &id, "production", &moved).await["status"], "active");
+        moved
+    };
+    let moved = moves(&was).await;
+    w.apps.store.set_hold(&id, "production", Some(&moved)).unwrap();
+    let hour = code_sql::now_ms() + 3_700_000;
+    w.apps.cron_pass(hour).await;
+    assert_eq!(held().await, Value::Null, "nobody rolled back");
+
+    let (_, back) = call(&w.api, "POST", &format!("{env}/deploys/{was}/rollback"), Some(json!({}))).await;
+    let back = back["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", &back).await;
+    assert_eq!(held().await, json!(back));
+    let moved = moves(&back).await;
+    assert_eq!(held().await, json!(back), "a move leaves it");
+    w.apps.store.set_hold(&id, "production", Some(&moved)).unwrap();
+    w.apps.cron_pass(hour + 3_700_000).await;
+    assert_eq!(held().await, json!(back));
+}
+
 /// A newer push stops a push's build that's still running (superseded, its minutes saved); the
 /// newer one goes live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
