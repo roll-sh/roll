@@ -2399,6 +2399,144 @@ fn rows_to_check(keys: &[Vec<u8>], sn: &crate::txn::Snap, cols: Option<&[bool]>,
     }
 }
 
+/// How many leading columns of `cols` (an index's, `entry_columns`) two entries must share for all
+/// those between them to pass `quals` when they both do: each condition a built-in `<`, `<=`, `=`,
+/// `>=` or `>` of one of them with a value of a type in the same order (not a timestamp with a
+/// timestamptz: a clock put back makes theirs another one), which holds for the values between two
+/// it holds for. None when one isn't.
+fn between_pass(cols: &[(usize, crate::types::DataType, bool)], quals: &[crate::sql::plan::IndexQual]) -> Option<usize> {
+    use crate::types::DataType as T;
+    // (The types that compare as one kind of number, or as moments of one kind.)
+    let kind = |t: &T| match t {
+        T::Int2 | T::Int4 | T::Int8 | T::Numeric(_) => 1,
+        T::Date | T::Timestamp(_) => 2,
+        T::Timestamptz(_) => 3,
+        T::Oid => 4,
+        T::Uuid => 5,
+        _ => 0,
+    };
+    let mut lead = 0;
+    for q in quals {
+        let Expr::Call(def, args, T::Bool) = &q.orig else { return None };
+        let test = crate::sql::func::ops::cmp_op(def.imp)?;
+        let [a, b] = &args[..] else { return None };
+        let (col, with) = match (a, b) {
+            (Expr::Col(i, _), x) | (x, Expr::Col(i, _)) => (*i, x),
+            _ => return None,
+        };
+        let mut fixed = true;
+        with.walk(&mut |e| fixed &= !matches!(e, Expr::Col(..)));
+        if !fixed {
+            return None;
+        }
+        // (Not `<>`.)
+        if kind(&a.ty()) == 0 || kind(&a.ty()) != kind(&b.ty()) || !test(std::cmp::Ordering::Equal) && test(std::cmp::Ordering::Less) && test(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        lead = lead.max(cols.iter().position(|c| c.0 == col)?);
+    }
+    Some(lead)
+}
+
+/// Whether every entry of `batch` passes: its first and last do (`passes`) and share the `lead`
+/// leading columns, so those between them do (`between_pass`).
+fn all_between(
+    batch: &crate::storage::batch::RowBatch,
+    lead: usize,
+    cols: &[(usize, crate::types::DataType, bool)],
+    row: &mut [Value],
+    mut passes: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<bool> {
+    let n = batch.len();
+    if n < 3 {
+        return Ok(false);
+    }
+    let (a, b) = (batch.get(0).0, batch.get(n - 1).0);
+    let Some(to) = entry_into(row, &cols[..lead], a) else { return Ok(false) };
+    Ok(b.get(..to) == Some(&a[..to]) && passes(a)? && passes(b)?)
+}
+
+/// The data keys of the rows whose entries in `ranges` pass `quals`, checked on the entries' own
+/// values `cols` (`entry_columns`), into `out`; into `left` those of entries that don't give theirs.
+fn entry_keys(
+    t: &Table,
+    cols: &[(usize, crate::types::DataType, bool)],
+    quals: &[crate::sql::plan::IndexQual],
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    out: &mut Vec<Vec<u8>>,
+    left: &mut Vec<Vec<u8>>,
+    ctx: &ExecCtx,
+) -> Result<()> {
+    // (One row the entries' values are put in, checked by a kernel; what it leaves to `eval` is
+    // evaluated.)
+    let kernel = super::kernel::compile_bound(&Expr::And(quals.iter().map(|q| q.orig.clone()).collect()), ctx);
+    let lead = between_pass(cols, quals);
+    let mut row = vec![Value::Null; t.columns.len()];
+    let mut batch = crate::storage::batch::RowBatch::default();
+    // (The last decoded entry's values as stored, and whether they pass: the same for the next
+    // entries of them.)
+    let mut last: Option<(Vec<u8>, bool)> = None;
+    // Whether entry `k` passes; None when it doesn't decode.
+    let mut passes = |k: &[u8]| -> Result<Option<bool>> {
+        if let Some((vals, pass)) = &last
+            && k.get(8..8 + vals.len()) == Some(vals.as_slice())
+        {
+            return Ok(Some(*pass));
+        }
+        let Some(to) = entry_into(&mut row, cols, k) else { return Ok(None) };
+        let pass = match kernel.as_ref().and_then(|f| f.passes(&row[..])) {
+            Some(pass) => pass,
+            None => {
+                let mut ok = true;
+                for c in quals {
+                    if !eval_bool(&c.orig, &row, ctx)? {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+        };
+        last = Some((k[8..to].to_vec(), pass));
+        Ok(Some(pass))
+    };
+    let mut ends = vec![Value::Null; t.columns.len()];
+    for (start, end) in ranges {
+        let mut it = {
+            let txn = ctx.txn.borrow();
+            match ctx.snapshot().as_deref() {
+                Some(sn) => txn.scan_snap(start, end, sn),
+                None => txn.scan(start, end),
+            }
+            .raw()
+        };
+        loop {
+            ctx.check()?;
+            batch.clear();
+            it.fill_batch(&mut batch, 1024)?;
+            let n = batch.len();
+            if n == 0 {
+                break;
+            }
+            if let Some(lead) = lead
+                && all_between(&batch, lead, cols, &mut ends, |k| Ok(passes(k)? == Some(true)))?
+            {
+                out.extend((0..n).map(|i| batch.get(i).1.to_vec()));
+                continue;
+            }
+            for i in 0..n {
+                let (k, v) = batch.get(i);
+                match passes(k)? {
+                    Some(true) => out.push(v.to_vec()),
+                    Some(false) => {}
+                    None => left.push(v.to_vec()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The data keys of the rows a bitmap selects, each leaf's index conditions checked on
 /// the row; counted per bitmap node for EXPLAIN ANALYZE.
 fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut Option<KeptRows>, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
@@ -2464,8 +2602,9 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             let tuples = ctx.catalog().relstats.get(&t.oid).map_or(-1.0, |r| r.tuples);
             let dense = secondary && tuples > 0.0 && super::sizing::is_estimated(t.oid, &ctx.sess.db);
             // (Quals reading only index columns whose entries give their values back are
-            // checked on the entries: the rows aren't read here and again by the heap scan.)
-            let ecols = super::sizing::is_estimated(t.oid, &ctx.sess.db).then(|| entry_columns(t, index, bounds, quals, ctx)).flatten();
+            // checked on the entries: the rows aren't read here and again by the heap scan. An
+            // entry the snapshot, or the transaction's own command, sees names a row it sees.)
+            let ecols = entry_columns(t, index, bounds, quals, ctx);
             let mut sorted_keys: Vec<Vec<u8>> = Vec::new();
             // An index not read by its entries (GIN, GiST, SP-GiST, BRIN): the rows its
             // search structure places near the conditions, else every row.
@@ -2504,7 +2643,12 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 Some(super::search::Found::Ranges(rs, own)) => Batches::ranges(rs.clone(), own),
                 None => Batches::ranges(ranges.clone(), &[]),
             });
-            let turns = match (exact, secondary) {
+            // (Read by batches: a skip scan's entries are found one by one, below.)
+            let by_entries = ecols.as_ref().filter(|_| bounds.skip.is_none());
+            if let Some(cols) = by_entries {
+                entry_keys(t, cols, quals, &ranges, &mut out, &mut sorted_keys, ctx)?;
+            }
+            let turns = match (exact || by_entries.is_some(), secondary) {
                 (true, _) => 0,
                 (_, true) => ranges.len(),
                 (_, false) => usize::MAX,
@@ -2563,7 +2707,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                     let mut row = vec![Value::Null; t.columns.len()];
                     for (k, v) in entries {
                         ctx.check()?;
-                        if !entry_into(&mut row, cols, &k) {
+                        if entry_into(&mut row, cols, &k).is_none() {
                             left.push((k, v));
                             continue;
                         }
@@ -3003,6 +3147,8 @@ fn dense_bitmap_scan(
                 }
                 let kernel = ecols.as_ref().and_then(|_| super::kernel::compile(&Expr::And(quals.iter().map(|q| q.orig.clone()).collect())));
                 let mut row = vec![Value::Null; t.columns.len()];
+                let lead = between_pass(ecols.as_deref().unwrap_or_default(), quals);
+                let mut ends = row.clone();
                 // (The entries' keys a batch at a time. An entry's values are fixed-width
                 // keys: one whose encoded values are the last decoded one's has its verdict,
                 // so the check runs once per distinct value, not per entry.)
@@ -3029,6 +3175,17 @@ fn dense_bitmap_scan(
                             }
                             continue;
                         };
+                        if let (Some(lead), Some(f)) = (lead, &kernel)
+                            && all_between(&batch, lead, cols, &mut ends, |k| {
+                                Ok(entry_into(&mut row, cols, k).is_some() && f.passes(&row[..]) == Some(true))
+                            })?
+                        {
+                            n += batch.len() as i64;
+                            for i in 0..batch.len() {
+                                keep_key(keys, batch.get(i).1);
+                            }
+                            continue;
+                        }
                         for i in 0..batch.len() {
                             let k = batch.get(i).0;
                             if let Some((vals, pass)) = &last
@@ -3427,18 +3584,16 @@ fn bitmap_order(s: &ScanPlan, mut keys: Vec<Vec<u8>>, ctx: &ExecCtx) -> Vec<Vec<
     // looking each one's TID up is for EXPLAIN ANALYZE's pages.)
     let in_order = !ctx.instrumented() && super::sizing::heap_in_key_order(&s.table, ctx);
     if !in_order && let Some(locs) = super::sizing::row_roots(&s.table, &keys, ctx) {
-        let mut pairs: Vec<(Option<(u32, u16)>, Vec<u8>)> = locs.into_iter().zip(keys).collect();
-        pairs.sort_by(|a, b| match (a.0, b.0) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.1.cmp(&b.1),
-        });
-        let mut pages: Vec<u32> = pairs.iter().filter_map(|p| p.0.map(|t| t.0)).collect();
-        pages.dedup();
-        let n = pages.len() as u64;
-        ctx.count(s as *const ScanPlan as usize, |st| st.pages += n);
-        keys = pairs.into_iter().map(|p| p.1).collect();
+        // (By their TIDs, the keys the model doesn't place last, by themselves.)
+        let mut order = super::placed::by_tid(&locs);
+        let placed = order.partition_point(|&i| locs[i as usize].is_some());
+        order[placed..].sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));
+        if ctx.instrumented() {
+            let page = |&i: &u32| locs[i as usize].map(|t| t.0);
+            let n = order[..placed].chunk_by(|a, b| page(a) == page(b)).count() as u64;
+            ctx.count(s as *const ScanPlan as usize, |st| st.pages += n);
+        }
+        keys = order.iter().map(|&i| std::mem::take(&mut keys[i as usize])).collect();
     }
     keys
 }
@@ -4069,17 +4224,17 @@ fn entry_columns(
 
 /// The values of index entry `entry` (`entry_columns`) put in their columns of `row` (a
 /// row of the table's width; its other columns left as they are, NULL where nothing else
-/// is put); false when one doesn't decode.
-fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)], entry: &[u8]) -> bool {
+/// is put); where they end in it, None when one doesn't decode.
+fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)], entry: &[u8]) -> Option<usize> {
     // (Past the table and index ids.)
     let mut pos = 8;
     for (col, ty, desc) in cols {
         match crate::storage::keys::decode_index_value(entry, &mut pos, ty, *desc) {
             Some(v) => row[*col] = v,
-            None => return false,
+            None => return None,
         }
     }
-    true
+    Some(pos)
 }
 
 /// An index-only scan whose rows can come from the index entries alone: a btree's over
@@ -8380,12 +8535,15 @@ impl ScanNode {
             return Ok(None);
         }
         // Plain arguments or a single arithmetic operation on two bounded
-        // numerics. Leave checked integer sums and fallible expressions serial.
+        // numerics. Leave integer sums that might leave an int8 and fallible expressions
+        // serial: no sum of int2s or int4s does over the rows of a modelled heap.
+        let small = |i: &usize| matches!(s.table.columns.get(*i).map(|c| &c.ty), Some(crate::types::DataType::Int2 | crate::types::DataType::Int4));
         let bounded = |k: &K| matches!(k, K::Col(i) if matches!(s.table.columns.get(*i).map(|c| &c.ty),
             Some(crate::types::DataType::Numeric(m)) if *m >= 0));
         if aggregate && !groups && let Some(spec) = spec
             && !spec.aggs.iter().all(|(arg, _, state)| match arg {
-                None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
+                None => !matches!(state, Partial::SumInt(_)),
+                Some(K::Col(i)) => !matches!(state, Partial::SumInt(_)) || small(i),
                 Some(K::Num { args, .. }) => args.iter().all(bounded),
                 _ => false,
             }) {
