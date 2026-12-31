@@ -235,6 +235,8 @@ pub struct Auth {
     hosted: Vec<String>,
     /// What's open behind the gate, asked about again (stay.rs).
     stays: OnceLock<Arc<Stays>>,
+    /// Where the bodies of unknown callers are counted (roll-access's unknown.rs).
+    unknown: OnceLock<Arc<roll_access::unknown::Unknown>>,
 }
 
 impl Auth {
@@ -291,7 +293,7 @@ impl Auth {
         let gate = Gate::new(token.clone(), RULES.to_vec());
         let hosted = vec![args.code_preview_domain.clone()];
         gate.set_hosted(hosted.clone());
-        Ok(Self { token, gate, origins, hosted, stays: OnceLock::new() })
+        Ok(Self { token, gate, origins, hosted, stays: OnceLock::new(), unknown: OnceLock::new() })
     }
 
     /// Whether requests need the token: products with credentials of their own then require
@@ -324,7 +326,21 @@ impl Auth {
             debug!(target: "rolld::auth", host = %host, route = %r, scoped = %scoped, access = %access, methods = %m, "route");
         }
         info!(host = %host, routes = routes.len(), operator, operator_or_credential = credential, user, product, public, "control-plane routes");
-        self.asked_again(router).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+        self.asked_again(self.counted(router)).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+    }
+
+    /// The bodies of unknown callers of `router` take from `room` from here on: set before the first router gets its gate.
+    pub fn count_unknown(&self, room: &Arc<budget::room::Room>) {
+        let (gate, ip) = (self.gate.clone(), self.gate.clone());
+        let _ = self.unknown.set(roll_access::unknown::Unknown::new(room, move |route| gate.access(route), move |req| ip.address(req)));
+    }
+
+    /// `router`, where a body that nobody knows whose it is takes its room.
+    pub fn counted(&self, router: axum::Router) -> axum::Router {
+        match self.unknown.get() {
+            Some(u) => router.layer(axum::middleware::from_fn_with_state(u.clone(), roll_access::unknown::count)),
+            None => router,
+        }
     }
 
     /// The rules the gate goes by (stay.rs).

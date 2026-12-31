@@ -892,6 +892,7 @@ is in the table below. It is a quarter of what the process has: the container's 
 | Who takes from the room | The most for one account |
 | --- | --- |
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
+| whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet
 

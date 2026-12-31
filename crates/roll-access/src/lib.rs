@@ -65,6 +65,7 @@ pub mod turns;
 pub mod recordings;
 pub mod reseal;
 pub mod upstreams;
+pub mod unknown;
 pub mod unusual;
 
 use axum::Json;
