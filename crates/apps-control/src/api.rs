@@ -134,7 +134,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/transfers", get(service_transfers))
         .route("/v1/apps/projects/{project}/transfers", get(project_transfers))
         .route(env, get(get_env).put(put_env).delete(delete_env))
-        .route(&format!("{env}/deploys"), get(deploys).post(create_deploy).layer(DefaultBodyLimit::max(apps.cfg.upload_max)))
+        .route(&format!("{env}/deploys"), get(deploys).post(create_deploy))
         .route(&format!("{env}/registry-login"), post(registry_login))
         .route(&format!("{env}/deploys/{{dep}}"), get(get_deploy))
         .route(&format!("{env}/deploys/{{dep}}/logs"), get(deploy_logs))
@@ -1546,14 +1546,19 @@ fn with_override(mut b: Value, headers: &HeaderMap) -> crate::Result<Value> {
     Ok(b)
 }
 
+/// The most bytes of a deploy that brings no archive: a revision or an image by name, a message and some switches.
+const DEPLOY_JSON: usize = 64 << 10;
+
 /// JSON (`NewDeploy`), or a gzipped tar of the tree (`roll up`).
-async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
+async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, req: Request) -> R {
     let actor = actor(&ext);
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Code from outside the service's own source (a tree or an image uploaded, an image the caller
     // names) runs with the environment's values, as an exec's command does: asked the same. The
     // service's own image, and the head of the branch the environment follows, are a plain deploy.
     let archive = ct.starts_with("application/gzip") || ct.starts_with("application/x-gzip") || ct.starts_with("application/x-docker-image");
+    let most = if archive { apps.cfg.upload_max } else { DEPLOY_JSON };
+    let b = axum::body::to_bytes(req.into_body(), most).await.map_err(|_| Error::TooLarge(format!("a deploy's body is at most {} KiB, and it has to arrive whole", most >> 10)))?;
     let json = if archive { None } else { serde_json::from_slice::<Value>(&b).ok() };
     let outside = archive
         || match json.as_ref().and_then(|v| v.get("image")).and_then(Value::as_str) {
