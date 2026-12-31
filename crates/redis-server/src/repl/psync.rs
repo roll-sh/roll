@@ -354,6 +354,7 @@ impl Follower {
         self.selected.store(self.db.followed_db(), Ordering::SeqCst);
         self.redis.store(true, Ordering::Relaxed);
         self.set_state("connect");
+        let mut refusals = 0;
         loop {
             let stopped = self.stop.notified();
             tokio::select! {
@@ -361,6 +362,7 @@ impl Follower {
                 r = self.redis_link(&conf) => {
                     if self.connected.swap(false, Ordering::SeqCst) {
                         self.link_changed.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
+                        refusals = 0;
                     }
                     self.syncing.store(false, Ordering::Relaxed);
                     self.set_state("connect");
@@ -371,8 +373,13 @@ impl Follower {
                     *self.refused.lock() = refused;
                 }
             }
-            // (What was refused will be again: the primary makes a copy each time.)
-            let wait = Duration::from_secs(if self.refused.lock().is_some() { 60 } else { 1 });
+            // (What was refused will likely be again, and the primary makes a copy each time.)
+            let wait = if self.refused.lock().is_some() {
+                refusals += 1;
+                asks_again(refusals)
+            } else {
+                Duration::from_secs(1)
+            };
             let stopped = self.stop.notified();
             tokio::select! {
                 _ = stopped => return,
@@ -447,6 +454,8 @@ impl Follower {
             }
             self.set_state("sync");
             self.syncing.store(true, Ordering::Relaxed);
+            // (Asked for again: a `REPLICAOF` in between leaves this one to it.)
+            *self.refused.lock() = None;
             // (A script may hold the engine.)
             let db = self.db.clone();
             let cfg = tokio::task::spawn_blocking(move || db.engine(0).cfg.clone()).await?;
@@ -647,6 +656,12 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// How long until the primary is asked again, after its data was refused `refusals` times without a copy
+/// in between: a minute, then twice as long each time, up to an hour.
+fn asks_again(refusals: u32) -> Duration {
+    Duration::from_secs((60 << (refusals - 1).min(6)).min(3600))
+}
+
 /// The most a copy of a primary may take here: the memory the database may have.
 fn copy_limit(cfg: &redis_engine::Config) -> Option<u64> {
     Some(if cfg.maxmemory_cap > 0 { cfg.maxmemory_cap } else { cfg.maxmemory }).filter(|n| *n > 0)
@@ -654,6 +669,18 @@ fn copy_limit(cfg: &redis_engine::Config) -> Option<u64> {
 
 fn too_large(limit: u64) -> anyhow::Error {
     Refused(format!("the primary's data takes more than the {} MB of memory this database may have", limit >> 20)).into()
+}
+
+/// So long a database that follows a primary outside waits for one it can't reach before it may sleep.
+const WAITS_FOR_PRIMARY_MS: u64 = 86_400_000;
+
+/// Whether the database follows a primary outside: it's in use then, whether or not anybody is connected.
+/// Not one that has been without its primary for a day (since it began to follow, if it never reached it):
+/// nobody seems to be moving anything.
+pub(crate) fn follows(db: &Database) -> bool {
+    let Some(f) = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade()) else { return false };
+    let without = (redis_engine::util::now_ms() as u64).saturating_sub(f.link_changed.load(Ordering::Relaxed));
+    f.connected.load(Ordering::SeqCst) || f.syncing.load(Ordering::Relaxed) || without < WAITS_FOR_PRIMARY_MS
 }
 
 /// The link to a primary outside ends with the database's stay on this server: it holds all of its data.
@@ -759,10 +786,10 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
     if let Some(i) = beyond {
         return Err(Refused(format!("the primary has data in logical database {i}, and there are {} here", eng.dbs.len())).into());
     }
-    loaded.map_err(|e| anyhow::anyhow!("MASTER sent a bad RDB: {e}"))?;
+    loaded.map_err(|e| Refused(format!("the primary's data can't be read here: {e}")))?;
     eng.scripting
         .restore_libraries_within(&functions, redis_engine::commands::scripting::RestorePolicy::Flush, super::LIBRARY_MS, super::LIBRARIES_MS)
-        .map_err(|e| anyhow::anyhow!("MASTER sent bad functions: {e}"))?;
+        .map_err(|e| Refused(format!("the primary's function libraries can't be loaded here: {e}")))?;
     eng.take_effects();
     Ok(())
 }

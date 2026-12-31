@@ -127,7 +127,8 @@ pub fn replicaof(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let Some(port) = parse_i64(&args[2]).filter(|p| (0..=65535).contains(p)) else { return Err(Error::new("ERR Invalid master port")) };
     let host = lossy(&args[1]);
-    if master.as_ref().is_some_and(|m| m.host.eq_ignore_ascii_case(&host) && m.port as i64 == port) {
+    // (Not one whose data was refused: that link waits, up to an hour, and is asked for again now.)
+    if master.as_ref().is_some_and(|m| m.host.eq_ignore_ascii_case(&host) && m.port as i64 == port && m.refused.is_none()) {
         return Ok(R::status("OK Already connected to specified master"));
     }
     // A name is only looked up when the link connects, which checks what it resolves to.
