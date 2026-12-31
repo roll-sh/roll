@@ -20,7 +20,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
 - A product page: seven sections, each with its own composition (see "The product pages"). Agents
-  has a page of its own (see "The agents page").
+  and Code have pages of their own (see "The agents page" and "The code page").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -236,6 +236,28 @@ floor is one thing roll does with agents, and you do it there:
 - The knocking makes a sound only after the sound button is pressed.
 - The prices come from `lib/marketing.ts`. The commands and what they print are roll's own.
 
+## The code page
+
+`/products/code` (`routes/products/code.tsx`, `components/marketing/code-page/`) is a page of its own
+too. Its headline is main, built of blocks, and the bots throw their changes on it.
+
+| Section | What you do | What it says |
+| --- | --- | --- |
+| main (`hero.tsx`, `stack.ts`) | land the changes yourself, or pull the headline apart | the merge queue gives a broken change back and lands the rest |
+| one second (`second.tsx`) | hold the button | how many merges roll does, and in which test |
+| the lines (`lines.tsx`) | pull a line down, or press it | who changed it last, and what was there before |
+| the review (`review.tsx`) | pull the line to Juno or Ana | a person approves what a bot writes |
+| roll and GitHub (`mirror.tsx`) | write a commit | GitHub gets the same commit with the same id |
+| still git (`still-git.tsx`) | run the commands again | the CLI, and how to start |
+
+- It follows the site's theme. The bots are its colour: their heads, a thin edge on a change, line or
+  commit that's theirs, and a change's whole block for a moment when it lands. Red is a broken change
+  or a broken main. The canvases read the page's tokens through `tune` (`colors.ts`), again when the
+  theme changes. Every class starts with `cd-`.
+- It shares `ticker.ts`, `head.ts`, `live-bot.tsx` and `palette.ts` with the agents page.
+- The commit ids are real ones (`commit-id.ts`). What the commands print is copied from `roll-cli`:
+  change both together.
+
 ## Screenshots and the tour
 
 - `apps/dashboard/scripts/marketing-shots` renders the real app at 1360×850 (3×) against made-up
@@ -317,8 +339,7 @@ can't push a section past a phone's width.
 
 ## Demos
 
-`branch-timeline`, `stream-flow`, `scale-sim` and `merge-queue`
-follow AGENTS.md's motion rules: canvas, SVG or (for a handful of moving cards) DOM, paused
+`branch-timeline`, `stream-flow` and `scale-sim` follow AGENTS.md's motion rules: canvas or SVG, paused
 offscreen, a still frame under reduced motion. Each product page frames its demo in “Try it”.
 
 - `branch-timeline`: what can branch and how, main's history with branches forking from where it
@@ -328,6 +349,3 @@ offscreen, a still frame under reduced motion. Each product page frames its demo
   consumer group. Framed (a product page), its `Steps` light one part at a time.
 - `scale-sim` (the apps page): requests a second over four instance lanes, the wake from zero
   marked with its measured time, and what it bills beside a server that never sleeps.
-- `merge-queue`: three columns (pushed, the queue, main) with the same cards moving across them
-  (`motion`'s shared layout); the state is a pure reducer (`advance`), ticked only on screen. The
-  batch area keeps three cards' height, so the page under it never jumps.

@@ -35,6 +35,7 @@ import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-imag
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
+import { Route as ProductsCodeRouteImport } from './routes/products/code'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
 import { Route as V2IndexRouteImport } from './routes/v2/index'
@@ -255,6 +256,11 @@ const ProductsProductRoute = ProductsProductRouteImport.update({
 const ProductsAgentsRoute = ProductsAgentsRouteImport.update({
   id: '/products/agents',
   path: '/products/agents',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsCodeRoute = ProductsCodeRouteImport.update({
+  id: '/products/code',
+  path: '/products/code',
   getParentRoute: () => rootRouteImport,
 } as any)
 const RequestTokenRoute = RequestTokenRouteImport.update({
@@ -757,6 +763,7 @@ export interface FileRoutesByFullPath {
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/code': typeof ProductsCodeRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -875,6 +882,7 @@ export interface FileRoutesByTo {
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/code': typeof ProductsCodeRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -995,6 +1003,7 @@ export interface FileRoutesById {
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/code': typeof ProductsCodeRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -1116,6 +1125,7 @@ export interface FileRouteTypes {
     | '/opengraph-image/$owner'
     | '/products/$product'
     | '/products/agents'
+    | '/products/code'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1234,6 +1244,7 @@ export interface FileRouteTypes {
     | '/opengraph-image/$owner'
     | '/products/$product'
     | '/products/agents'
+    | '/products/code'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1353,6 +1364,7 @@ export interface FileRouteTypes {
     | '/opengraph-image/$owner'
     | '/products/$product'
     | '/products/agents'
+    | '/products/code'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1473,6 +1485,7 @@ export interface RootRouteChildren {
   OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
   ProductsProductRoute: typeof ProductsProductRoute
   ProductsAgentsRoute: typeof ProductsAgentsRoute
+  ProductsCodeRoute: typeof ProductsCodeRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
   V2SplatRoute: typeof V2SplatRoute
@@ -1720,6 +1733,13 @@ declare module '@tanstack/react-router' {
       path: '/products/agents'
       fullPath: '/products/agents'
       preLoaderRoute: typeof ProductsAgentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/code': {
+      id: '/products/code'
+      path: '/products/code'
+      fullPath: '/products/code'
+      preLoaderRoute: typeof ProductsCodeRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/request/$token': {
@@ -2490,6 +2510,7 @@ const rootRouteChildren: RootRouteChildren = {
   OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,
   ProductsProductRoute: ProductsProductRoute,
   ProductsAgentsRoute: ProductsAgentsRoute,
+  ProductsCodeRoute: ProductsCodeRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,
   V2SplatRoute: V2SplatRoute,

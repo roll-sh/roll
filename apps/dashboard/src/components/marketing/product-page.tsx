@@ -11,7 +11,6 @@ import { CodePanel } from "./code-panel";
 import { CountUp, Reveal } from "./fx";
 import { useInView } from "./in-view";
 import { EYEBROW, H2, WRAP } from "./layout";
-import { MergeQueue } from "./merge-queue";
 import { ScaleSim } from "./scale-sim";
 import { Scene, Versus } from "./scene";
 import { Tour } from "./shot";
@@ -200,7 +199,6 @@ const DEMOS: Record<NonNullable<Product["visual"]>, { title: string; lede: strin
   branch: { title: "Branch it yourself", lede: "Hover main's history and click to branch from that moment. The command under it is the one you'd run.", render: (p) => <BranchTimeline product={p.slug} /> },
   zero: { title: "Scale to zero", lede: "Send it a request, then leave it alone for a few seconds, and watch what it bills against a server that never sleeps.", render: () => <ScaleSim /> },
   stream: { title: "A topic, live", lede: "Choose how many producers to run and watch the consumers keep up. The steps under it point at each part.", render: () => <StreamFlow /> },
-  queue: { title: "The merge queue", lede: "Open a pull request and follow it through its batch's checks onto main, or out of the queue.", render: () => <MergeQueue /> },
 };
 
 /** The product's demo, on a band of its own. */

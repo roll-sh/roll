@@ -1,7 +1,7 @@
 {
   "entry": {
     "kib": 490,
-    "why": "every page, public ones too: 479 KiB on 2026-12-26 in 5 files, when the bundler was told which modules share a file (chunks.ts); 507 in 41 before, mostly names of files; 487 on 2026-12-28 with the step that has a public page's frame here before it's drawn for someone signed in; 1 more is what loads the desks' host and its file's name; 2 more are the names of the seven files the notifications page brings, whose parts are the project settings' too; 1 more is the agents page's own route"
+    "why": "every page, public ones too: 479 KiB on 2026-12-26 in 5 files, when the bundler was told which modules share a file (chunks.ts); 507 in 41 before, mostly names of files; 487 on 2026-12-28 with the step that has a public page's frame here before it's drawn for someone signed in; 1 more is what loads the desks' host and its file's name; 2 more are the names of the seven files the notifications page brings, whose parts are the project settings' too; 2 more are the agents page's and the Code page's own routes"
   },
   "home": {
     "kib": 958,

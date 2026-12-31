@@ -1,5 +1,5 @@
 import { Database, GitPullRequest, HardDrive, Rocket, Zap, type LucideIcon } from "lucide-react";
-import { Art, Beacon, Check, Chip, Cross, Dither, Glyph, T, Tile, flow, pulse } from "./kit";
+import { Art, Beacon, Chip, Dither, Glyph, T, Tile, flow } from "./kit";
 
 /** The pictures on the build-and-run products' own pages (see hero-data.tsx for the rules). */
 const W = 560;
@@ -133,66 +133,6 @@ export function PreviewsHero() {
         </T>
         <T x={16} y={306} tone="faint" size={8.5}>
           of everything it stores
-        </T>
-      </g>
-    </Art>
-  );
-}
-
-const CHANGES = [
-  { id: "chg_9a41", y: 56 },
-  { id: "chg_9a42", y: 112 },
-  { id: "chg_9a43", y: 168 },
-  { id: "chg_9a44", y: 224 },
-];
-
-/** Code: changes from many agents join one queue, a batch is tested on main's tip, a failure drops out, the rest land. */
-export function CodeHero() {
-  return (
-    <Art w={W} h={H}>
-      <g transform="translate(0 40)">
-        {CHANGES.map((c, i) => (
-          <g key={c.id}>
-            <path d={`M16,${c.y} C110,${c.y} 130,168 204,168`} className="stroke-subtle" strokeDasharray="4 4" {...flow(1.5 + i * 0.3, 8)} />
-            <circle cx={16} cy={c.y} r={2.6} className="fill-muted" />
-            <T x={26} y={c.y - 8} tone="faint" size={8.5}>
-              {c.id}
-            </T>
-          </g>
-        ))}
-        <path d="M16,292 H130" className="stroke-line-2" strokeDasharray="3 4" />
-        <circle cx={16} cy={292} r={2.6} className="fill-subtle" />
-        <T x={26} y={284} tone="faint" size={8.5}>
-          chg_9a40
-        </T>
-        <Cross cx={142} cy={292} />
-        <T x={156} y={295} tone="faint" size={8.5}>
-          failed its checks: out, and the next goes on
-        </T>
-
-        <path d="M204,168 H384" className="stroke-subtle" />
-        <rect x={228} y={142} width={128} height={52} rx={26} className="fill-panel stroke-fg" />
-        {[262, 292, 322].map((x, i) => (
-          <circle key={x} cx={x} cy={168} r={4} className="fill-accent" {...pulse(1.8, i * 0.3)} />
-        ))}
-        <T x={292} y={130} tone="muted" anchor="middle" size={8.5}>
-          one batch, tested on main's tip
-        </T>
-        <circle cx={396} cy={168} r={12} className="fill-panel stroke-fg" />
-        <Check cx={396} cy={168} />
-        <path d="M408,168 H560" className="stroke-fg" />
-        {[434, 462, 490, 518].map((x) => (
-          <circle key={x} cx={x} cy={168} r={2.8} className="fill-fg" />
-        ))}
-        <T x={544} y={152} tone="fg" anchor="end" size={10.5}>
-          main
-        </T>
-        <path d="M490,174 V216" className="stroke-subtle" strokeDasharray="2 3" {...flow(1.6, 5)} />
-        <Chip x={424} y={216} w={120} h={24}>
-          GitHub mirror
-        </Chip>
-        <T x={544} y={258} tone="faint" anchor="end" size={8.5}>
-          fast-forward, commit ids intact
         </T>
       </g>
     </Art>

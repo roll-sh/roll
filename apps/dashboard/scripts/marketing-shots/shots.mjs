@@ -42,17 +42,6 @@ const SHOTS = {
       await page.waitForTimeout(500);
     },
   },
-  // The repo's pages load on the server when opened directly, out of the fixtures' reach: open
-  // the code page and follow the link, so they load in the browser.
-  code: {
-    path: "/dashboard/code",
-    before: async (page) => {
-      await page.getByTitle("acme/shop").click();
-      await page.waitForURL("**/acme/shop");
-      await page.getByRole("link", { name: /^Queue/ }).click();
-      await page.waitForTimeout(2500);
-    },
-  },
   postgres: { path: "/dashboard/open/postgres/proj_main" },
 };
 

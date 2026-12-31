@@ -1,5 +1,4 @@
-import { Database, GitMerge, KeyRound, Rocket, Search, Waves, type LucideIcon } from "lucide-react";
-import code from "@/assets/marketing/dash-code.webp";
+import { Database, KeyRound, Rocket, Search, Waves, type LucideIcon } from "lucide-react";
 import postgres from "@/assets/marketing/dash-postgres.webp";
 import search from "@/assets/marketing/dash-search.webp";
 import secrets from "@/assets/marketing/dash-secrets.webp";
@@ -69,18 +68,6 @@ export const SHOTS = {
     ],
     alt: "A web app on roll: a day of requests, its instances, its deployments with a button to roll back, and the month's spend",
   },
-  code: {
-    src: code,
-    ...size,
-    label: "Merge queue",
-    icon: GitMerge,
-    beats: [
-      { title: "The merge queue", body: "Pull requests tested together on main's tip. Only trees that passed land, and nobody rebases by hand." },
-      { title: "A batch in flight", body: "Two pull requests on top of the default branch, tested once, together.", focus: [104, 388, 1206, 182] },
-      { title: "The queue at a glance", body: "Who's waiting, what's being tested, and what landed in the last hour.", focus: [104, 264, 1206, 100] },
-    ],
-    alt: "roll code's merge queue for a repo: a batch of two pull requests being tested, one waiting, and recent landings",
-  },
   secrets: {
     src: secrets,
     ...size,
@@ -115,7 +102,6 @@ const FOR: Partial<Record<string, ShotName>> = {
   search: "search",
   streams: "streams",
   apps: "service",
-  code: "code",
   secrets: "secrets",
 };
 

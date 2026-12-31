@@ -129,7 +129,7 @@ export interface Product {
   facts?: Fact[];
   /** Where the facts were measured, and how. */
   factsNote?: string;
-  visual?: "branch" | "zero" | "queue" | "stream";
+  visual?: "branch" | "zero" | "stream";
   /** What isn't there yet, said plainly. */
   status?: string;
 }
@@ -549,11 +549,11 @@ export const PRODUCTS: Product[] = [
         mark: "success",
         lines: [
           cmd("roll clone acme/web"),
-          out("https://roll.sh/acme/web"),
+          out("✓ cloned acme/web into web (main @ 3f2c1ab)"),
           cmd('roll commit -m "Fix typo"'),
-          out("main  1 file changed"),
+          out("✓ committed 8d04e6b on main · 1 file changed"),
           cmd("roll push"),
-          out("chg_9a41  checks passed  landed on main", "ok"),
+          out("✓ landed cs_4be2a91c07d3 (8d04e6b) on main", "ok"),
         ],
       },
     ],
@@ -564,7 +564,6 @@ export const PRODUCTS: Product[] = [
       { value: "64", label: "agents pushing at once" },
     ],
     factsNote: "On a laptop (README.md, roll code).",
-    visual: "queue",
   },
   {
     slug: "agents",
