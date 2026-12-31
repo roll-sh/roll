@@ -143,7 +143,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], start, popup = false, o
             onChange={setSource}
             options={[
               ["url", "A URL", null],
-              ["service", "A service in this project", "Reached privately: it needs no public address."],
+              ["service", "An app in this project", "Reached privately: it needs no public address."],
             ]}
           />
         )}
@@ -170,16 +170,16 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], start, popup = false, o
             <div className="min-w-0 flex-1">
               <Field
                 named
-                label="Service"
+                label="App"
                 hint={
                   servicesError ? (
-                    <span className="text-danger">The project&apos;s services didn&apos;t load: {servicesError}</span>
+                    <span className="text-danger">The project&apos;s apps didn&apos;t load: {servicesError}</span>
                   ) : (
-                    services?.length === 0 && "This project has no web service yet: deploy the server on roll apps first."
+                    services?.length === 0 && "This project has no web app yet: deploy the server on roll apps first."
                   )
                 }
               >
-                <Select label="Service" value={service || null} onChange={setService} disabled={!services?.length} placeholder={services ? "None" : "Loading…"} options={(services ?? []).map((s) => ({ value: s.id, label: s.name }))} className={pick} />
+                <Select label="App" value={service || null} onChange={setService} disabled={!services?.length} placeholder={services ? "None" : "Loading…"} options={(services ?? []).map((s) => ({ value: s.id, label: s.name }))} className={pick} />
               </Field>
             </div>
             <div className="w-32 shrink-0">

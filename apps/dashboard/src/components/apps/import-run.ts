@@ -133,9 +133,9 @@ export function stepLine(s: ImportStep): { mark: string; text: string } {
     case "have-db":
       return { mark: "=", text: `${dbLabel(s.kind)} ${s.name}` };
     case "make-service":
-      return { mark: "+", text: `service ${s.name} (${s.from})${s.upload ? ": roll up --all uploads its code" : ""}` };
+      return { mark: "+", text: `app ${s.name} (${s.from})${s.upload ? ": roll up --all uploads its code" : ""}` };
     case "have-service":
-      return { mark: "=", text: `service ${s.name} (${s.from})` };
+      return { mark: "=", text: `app ${s.name} (${s.from})` };
     case "link":
       return { mark: "~", text: `link ${s.service} to ${s.db}${s.access ? ` (${s.access === "read" ? "reads" : "reads, adds and deletes"} files)` : ""}` };
     case "settings":

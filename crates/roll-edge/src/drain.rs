@@ -16,15 +16,18 @@
 //!    may do something, and an answer under way, get as long as the stop has ([`Asked`]);
 //! 3. meanwhile the products drain: each hands its tenants to other nodes and closes those tenants'
 //!    connections itself, gradually, as it lets each one go;
-//! 4. the edge closes the connections still open: the ones no product here owns (spliced on to
-//!    another node's tenant, or never past their first message).
+//!    The clients of a protocol the edge only carries go beside that, each between two commands ([`crate::leaving`]), so
+//!    those whose tenant is another node's (spliced on to it) too;
+//! 4. the edge closes the connections still open: clients that waited for an answer all that time, and the ones that no
+//!    product here owns or that never got past their first message.
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 /// How long an HTTP connection may stay silent once the listeners stopped accepting. A new one
 /// needs a TLS handshake's round trips (and maybe a packet sent again) before its first request;
@@ -37,6 +40,9 @@ const LINGER: Duration = Duration::from_secs(3);
 /// No longer than queue clients get to move (rolld's `stop`), which runs beside it: a deploy
 /// waits for it on every node.
 pub const HANDOVER_LINGER: Duration = Duration::from_secs(10);
+
+/// How long the clients that are cut at the end have for hearing of it.
+pub(crate) const CUT: Duration = Duration::from_millis(250);
 
 /// How long a closed HTTP connection waits for its client to close it too: a round trip, and some.
 pub(crate) const GOODBYE: Duration = Duration::from_secs(1);
@@ -116,6 +122,8 @@ struct State {
     phase: Phase,
     /// Listeners still accepting ([`Listening`] guards alive).
     listening: usize,
+    /// When they were told to stop.
+    refused: Option<tokio::time::Instant>,
 }
 
 /// A listener's accept loop is running: the drain's stop waits for every one to close before the
@@ -140,9 +148,54 @@ impl Drop for Open {
 
 /// Shared by everything that needs to know: the health check, the listeners, the products' own
 /// drains. The second is how many HTTP connections are open: apart, so that one coming or going
-/// wakes nobody but a stop. The third is those of their requests a stop waits for.
+/// wakes nobody but a stop. The third is those of their requests a stop waits for. The fourth is the clients of the protocols
+/// that the edge only carries.
 #[derive(Clone)]
-pub struct Drain(Arc<watch::Sender<State>>, Arc<watch::Sender<usize>>, Asked);
+pub struct Drain(Arc<watch::Sender<State>>, Arc<watch::Sender<usize>>, Asked, Arc<Clients>);
+
+/// The clients of the protocols that the edge only carries, and how those left that have left.
+struct Clients {
+    open: watch::Sender<usize>,
+    /// The listeners were told to stop; the edge closes what's left. The [`State`] says so too: these are for whoever asks at every
+    /// read.
+    refused: AtomicBool,
+    over: AtomicBool,
+    /// Fires once, for `refused`: whoever waits here is woken for nothing else.
+    refusing: Notify,
+    between: AtomicU64,
+    cut: AtomicU64,
+}
+
+/// One of them, until it's dropped: a stop waits for it, for a while ([`crate::leaving::GO`]).
+pub struct Client(Drain);
+
+impl Client {
+    pub(crate) fn drain(&self) -> &Drain {
+        &self.0
+    }
+
+    /// The listeners were told to stop accepting.
+    pub(crate) fn is_refused(&self) -> bool {
+        self.0.3.refused.load(Ordering::SeqCst)
+    }
+
+    /// The edge closes what's left.
+    pub(crate) fn is_over(&self) -> bool {
+        self.0.3.over.load(Ordering::SeqCst)
+    }
+
+    /// This node ended it: between two commands, or because the time was over.
+    pub(crate) fn went(&self) {
+        let c = &self.0.3;
+        if self.is_over() { &c.cut } else { &c.between }.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.0.3.open.send_modify(|n| *n -= 1);
+    }
+}
 
 impl Default for Drain {
     fn default() -> Self {
@@ -160,8 +213,9 @@ impl std::fmt::Debug for Drain {
 impl Drain {
     /// Not serving yet, not draining.
     pub fn new() -> Self {
-        let state = State { serving: false, held: false, waiting: None, relieved: false, phase: Phase::Running, listening: 0 };
-        Self(Arc::new(watch::channel(state).0), Arc::new(watch::channel(0).0), Asked::default())
+        let state = State { serving: false, held: false, waiting: None, relieved: false, phase: Phase::Running, listening: 0, refused: None };
+        let clients = Clients { open: watch::channel(0).0, refused: AtomicBool::new(false), over: AtomicBool::new(false), refusing: Notify::new(), between: AtomicU64::new(0), cut: AtomicU64::new(0) };
+        Self(Arc::new(watch::channel(state).0), Arc::new(watch::channel(0).0), Asked::default(), Arc::new(clients))
     }
 
     /// The listeners are up (or, `false`, down).
@@ -191,10 +245,19 @@ impl Drain {
     }
 
     fn reach(&self, phase: Phase) {
+        // (Before anybody is woken.)
+        self.3.refused.fetch_or(phase >= Phase::Refusing, Ordering::SeqCst);
+        self.3.over.fetch_or(phase >= Phase::Closing, Ordering::SeqCst);
+        if phase >= Phase::Refusing {
+            self.3.refusing.notify_waiters();
+        }
         self.0.send_if_modified(|s| {
             let later = phase > s.phase;
             if later {
                 s.phase = phase;
+                if phase >= Phase::Refusing {
+                    s.refused.get_or_insert_with(tokio::time::Instant::now);
+                }
             }
             later
         });
@@ -226,6 +289,39 @@ impl Drain {
     pub fn opened(&self) -> Open {
         self.1.send_modify(|n| *n += 1);
         Open(self.clone())
+    }
+
+    /// A client of a protocol that the edge only carries.
+    pub fn client(&self) -> Client {
+        self.3.open.send_modify(|n| *n += 1);
+        Client(self.clone())
+    }
+
+    /// Resolves once the listeners were told to stop accepting. Asked once, it wakes who asked then, and for nothing before.
+    pub(crate) async fn clients_turn(&self) {
+        let mut told = std::pin::pin!(self.3.refusing.notified());
+        told.as_mut().enable();
+        if !self.3.refused.load(Ordering::SeqCst) {
+            told.await;
+        }
+    }
+
+    /// When the listeners were told to stop accepting.
+    pub(crate) fn refused_at(&self) -> Option<tokio::time::Instant> {
+        self.0.borrow().refused
+    }
+
+    /// Resolves once there is no [`Client`].
+    async fn clients_gone(&self) {
+        let _ = self.3.open.subscribe().wait_for(|n| *n == 0).await;
+    }
+
+    /// Resolves once every [`Client`] went, or the time they have for it is over ([`crate::leaving::GO`], from when the listeners were
+    /// told to stop).
+    pub async fn clients_went(&self) {
+        self.refusing().await;
+        let until = self.refused_at().unwrap_or_else(tokio::time::Instant::now) + crate::leaving::GO;
+        let _ = tokio::time::timeout_at(until, self.clients_gone()).await;
     }
 
     /// The requests a stop waits for.
@@ -278,8 +374,16 @@ impl Drain {
         // Closed before the products let go of anything (an accept loop stuck elsewhere doesn't
         // hold the stop up for long).
         let _ = tokio::time::timeout(Duration::from_secs(2), self.listeners_closed()).await;
-        let (out, ()) = tokio::join!(products, self.last_answers(until));
+        let (began, clients) = (tokio::time::Instant::now(), *self.3.open.borrow());
+        let (out, (), ()) = tokio::join!(products, self.last_answers(until), self.clients_went());
         self.close();
+        if clients > 0 {
+            // The rest is told that it's over, which takes a moment.
+            let _ = tokio::time::timeout(CUT, self.clients_gone()).await;
+            let c = &self.3;
+            let (between, cut) = (c.between.load(Ordering::Relaxed), c.cut.load(Ordering::Relaxed));
+            tracing::info!(clients, between, cut, waited_ms = began.elapsed().as_millis() as u64, "edge: clients went between two commands; the rest was cut");
+        }
         out
     }
 
@@ -323,6 +427,19 @@ impl Drain {
     /// Resolves once [`Drain::close`] was called.
     pub async fn closing(&self) {
         self.reached(Phase::Closing).await
+    }
+
+    /// [`Drain::until_closing`], and a moment longer: whoever reads from a [`crate::leaving::Leaving`] hears of the end there, and
+    /// the client is told in order.
+    pub(crate) async fn until_cut<T>(&self, conn: impl Future<Output = T>) -> Option<T> {
+        let over = async {
+            self.closing().await;
+            tokio::time::sleep(CUT).await;
+        };
+        tokio::select! {
+            v = conn => Some(v),
+            _ = over => None,
+        }
     }
 
     /// Run a connection's handler until it ends or the edge closes what's left: `None` if it was

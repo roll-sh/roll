@@ -77,8 +77,8 @@ it("doesn't say that the services have the new signing keys when the list of the
   });
   const step = (await screen.findByText(/^shop has the new keys/)).closest("li")!;
   expect(step).not.toHaveAttribute("data-done");
-  expect(step).toHaveTextContent("roll couldn't check whether every service that's connected has the new keys.");
+  expect(step).toHaveTextContent("roll couldn't check whether every app that's connected has the new keys.");
   fireEvent.click(screen.getByRole("button", { name: "Change them again" }));
   await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
-  expect(vi.mocked(confirmAction).mock.calls[0]![0]).toMatch(/roll couldn't check whether every service/);
+  expect(vi.mocked(confirmAction).mock.calls[0]![0]).toMatch(/roll couldn't check whether every app/);
 });

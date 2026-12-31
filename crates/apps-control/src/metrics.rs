@@ -14,8 +14,11 @@ pub struct Minute {
     pub requests: i64,
     pub errors: i64,
     hist: [u64; 16],
+    /// What's metered: what was measured, and what the instances nothing measures were given.
     pub cpu_seconds: f64,
     pub gb_seconds: f64,
+    /// The measured part of `cpu_seconds`, and the most memory measured.
+    cpu_measured: f64,
     pub memory_max: i64,
     pub instances_max: i64,
     pub cold_starts: i64,
@@ -56,8 +59,8 @@ impl Minute {
             p50_ms: self.quantile(0.5),
             p95_ms: self.quantile(0.95),
             p99_ms: self.quantile(0.99),
-            // Cores used on average over the minute.
-            cpu: self.cpu_seconds / 60.0,
+            // Cores used on average over the minute, as measured.
+            cpu: self.cpu_measured / 60.0,
             memory_bytes: self.memory_max,
             instances: self.instances_max,
             cold_starts: self.cold_starts,
@@ -78,14 +81,18 @@ impl Minute {
 
 /// A finished minute as the gauges a search drain's metrics data stream gets
 /// (docs/apps/README.md, "Log drains"): the scraper endpoint's names where they say the same
-/// thing, each with its unit in its name. Latency is left out of a minute without requests, and
-/// the cold start time out of one without cold starts: a 0 there would read as a measurement.
+/// thing, each with its unit in its name. Latency is left out of a minute without requests, the
+/// cold start time out of one without cold starts, and CPU and memory where nothing measured the
+/// instances: a 0 there would read as a measurement.
 pub fn gauges(r: &MinuteRow) -> Vec<(&'static str, f64)> {
     let mut g = vec![("roll_apps_requests_per_minute", r.requests as f64), ("roll_apps_errors_per_minute", r.errors as f64)];
     if r.requests > 0 {
         g.extend([("roll_apps_latency_p50_ms", r.p50_ms), ("roll_apps_latency_p95_ms", r.p95_ms), ("roll_apps_latency_p99_ms", r.p99_ms)]);
     }
-    g.extend([("roll_apps_cpu_cores", r.cpu), ("roll_apps_memory_bytes", r.memory_bytes as f64), ("roll_apps_instances", r.instances as f64), ("roll_apps_cold_starts_per_minute", r.cold_starts as f64)]);
+    if r.measured() {
+        g.extend([("roll_apps_cpu_cores", r.cpu), ("roll_apps_memory_bytes", r.memory_bytes as f64)]);
+    }
+    g.extend([("roll_apps_instances", r.instances as f64), ("roll_apps_cold_starts_per_minute", r.cold_starts as f64)]);
     if r.cold_starts > 0 {
         g.push(("roll_apps_cold_start_ms", r.cold_start_ms));
     }
@@ -138,9 +145,18 @@ impl Meter {
     pub fn sample(&mut self, now_ms: i64, cpu_seconds: f64, memory_bytes: u64, seconds: f64, instances: usize) {
         let m = self.at(now_ms / 60_000);
         m.cpu_seconds += cpu_seconds;
+        m.cpu_measured += cpu_seconds;
         m.gb_seconds += memory_bytes as f64 / 1e9 * seconds;
         m.memory_max = m.memory_max.max(memory_bytes as i64);
         m.instances_max = m.instances_max.max(instances as i64);
+    }
+
+    /// What instances nothing can measure (Fargate's) were given over the last `seconds`: metered,
+    /// and never told as what they used (a memory at its limit reads as an app about to fail).
+    pub fn given(&mut self, now_ms: i64, cpu_seconds: f64, memory_bytes: u64, seconds: f64) {
+        let m = self.at(now_ms / 60_000);
+        m.cpu_seconds += cpu_seconds;
+        m.gb_seconds += memory_bytes as f64 / 1e9 * seconds;
     }
 
     pub fn build(&mut self, now_ms: i64, seconds: f64) {
@@ -265,6 +281,12 @@ mod tests {
         assert_eq!((row.p50_ms, row.p99_ms), (5.0, 1000.0));
         let p = Prices::default();
         assert!(p.cost(&done[0].usage()) > 0.0);
+        // Instances nothing measures are metered by what they were given, and not said to use it.
+        m.sample(120_500, 0.0, 0, 1.0, 1);
+        m.given(120_500, 0.5, 512 << 20, 1.0);
+        let done = m.take(180_000, false);
+        assert!(p.cost(&done[0].usage()) > 0.0);
+        assert_eq!((done[0].row().cpu, done[0].row().memory_bytes, done[0].row().measured()), (0.0, 0, false));
         // A minute where nothing ran isn't even written.
         m.sample(180_000, 0.0, 0, 0.0, 0);
         assert!(m.take(240_000, true).is_empty());

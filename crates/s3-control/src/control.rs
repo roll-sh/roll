@@ -37,6 +37,7 @@ impl From<StoreError> for ControlError {
             StoreError::BucketExists(_)
             | StoreError::BucketNotEmpty(_)
             | StoreError::BucketHasBranches(_)
+            | StoreError::BucketHasAccessPoints { .. }
             | StoreError::PreconditionFailed
             | StoreError::ObjectLocked(_)
             | StoreError::InvalidBucketState(_)

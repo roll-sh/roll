@@ -663,6 +663,12 @@ impl Store {
     /// Delete a bucket. Without `force` its view must be empty (S3's rule); with it, every
     /// object (and the trash) goes. Buckets with branches can't be deleted.
     pub async fn delete_bucket(&self, name: &str, force: bool) -> Result<()> {
+        self.delete_bucket_with(name, force, &[]).await.map(drop)
+    }
+
+    /// [`Store::delete_bucket`], and its own account's access points that `with` names, in the same write as the bucket. Any other
+    /// keeps it. Says which went.
+    pub async fn delete_bucket_with(&self, name: &str, force: bool, with: &[crate::Attached]) -> Result<Vec<crate::Attached>> {
         let b = self.read(|c| find_bucket(c, name))?;
         if !self.read(|c| rows::children(c, &b.id))?.is_empty() {
             return Err(StoreError::BucketHasBranches(name.to_string()));
@@ -676,6 +682,7 @@ impl Store {
         if self.read(|c| holds_locked(c, &b.id, now))? {
             return Err(StoreError::ObjectLocked(format!("bucket {name} holds versions under Object Lock")));
         }
+        self.read(|c| crate::access_points::going(c, &b.account_id, &b.name, with))?;
         // Uploads first (each aborts its backend upload), then rows in batches, then the bucket.
         loop {
             let uploads: Vec<String> = self.read(|c| {
@@ -705,6 +712,7 @@ impl Store {
                     if !force && !bucket_empty(c, &b.id)? {
                         return Err(StoreError::BucketNotEmpty(name.to_string()));
                     }
+                    let points = crate::access_points::going(c, &b.account_id, &b.name, with)?;
                     let own = c
                         .prepare(&format!("SELECT {} FROM objects WHERE bucket_id = ?1 LIMIT ?2", rows::COLS))?
                         .query_map(params![&b.id, batch], |r| rows::row_at(r, 0))?
@@ -752,14 +760,15 @@ impl Store {
                         }
                         crate::cdn::purge_bucket(c, &b, now)?;
                         crate::config::drop_bucket_config(c, &b.id)?;
+                        crate::access_points::delete(c, &b.account_id, &points)?;
                         c.execute("DELETE FROM buckets WHERE id = ?1", [&b.id])?;
-                        return Ok(true);
+                        return Ok(Some(points));
                     }
-                    Ok(false)
+                    Ok(None)
                 })
                 .await?;
-            if done {
-                return Ok(());
+            if let Some(points) = done {
+                return Ok(points);
             }
         }
     }

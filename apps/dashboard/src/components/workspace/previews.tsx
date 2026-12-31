@@ -374,8 +374,8 @@ function Empty({ projectId, repos, onBranch }: { projectId: string; repos: strin
       </p>
       {repos.length > 0 && (
         <p className="mt-2 max-w-[56ch] text-[12.5px] leading-relaxed text-pretty text-subtle">
-          Its services are the project's roll apps services, or a repo's <span className="font-mono">roll.toml</span> <span className="font-mono">[preview]</span>. A repo with a
-          Compose file becomes roll apps services with New service → A file.
+          Its services are the project's apps, or a repo's <span className="font-mono">roll.toml</span> <span className="font-mono">[preview]</span>. A repo with a
+          Compose file becomes apps with New app → A file.
         </p>
       )}
       {repos.length > 0 && (

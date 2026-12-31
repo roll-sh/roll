@@ -238,7 +238,7 @@ function Claim({ desk, host, done }: { desk: Desk; host: string; done: () => voi
       const r = await asking(`Take ${host} over`, () => appsApi.claimDomain(app.id, app.name, host));
       if (r.claimed) {
         await app.again();
-        showNotice({ text: `${host} is this service's now` });
+        showNotice({ text: `${host} is this app's now` });
         done();
       } else setRecord({ type: "TXT", ...r.txt, ...(record && { state: "missing", says: "Not there yet. A new one can take a few minutes" }) });
     } catch (e) {

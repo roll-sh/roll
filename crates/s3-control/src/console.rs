@@ -232,6 +232,11 @@ pub(crate) fn checks(method: &Method, route: &str, path: &str, query: &[(String,
             if q("force") == Some("true") {
                 v.push(check("s3:DeleteObject", b, Some("*")));
             }
+            for (points, action) in [("access_points", "s3:DeleteAccessPoint"), ("object_lambda", "s3:DeleteAccessPointForObjectLambda")] {
+                if q(points).is_some_and(|p| !p.is_empty()) {
+                    v.push(Check { identity: true, ..check(action, b, None) });
+                }
+            }
             v
         }
         ("POST", "/v1/storage/buckets/{name}/branches") => vec![check("s3:ListBucket", b, None), Check { identity: true, ..check("s3:CreateBucket", Some(field("name").unwrap_or_default()), None) }],
@@ -357,6 +362,10 @@ mod tests {
         assert!(checks(&get, "/v1/storage/keys", "/v1/storage/keys", &[], None).is_none());
         assert!(checks(&get, "/v1/storage/usage", "/v1/storage/usage", &q("accounts=true"), None).is_none());
         assert!(checks(&get, "/v1/storage/usage", "/v1/storage/usage", &q("days=30"), None).is_some());
+        // Access points that go with a bucket are deletes of their own.
+        let gone = |query: &str| checks(&Method::DELETE, "/v1/storage/buckets/{name}", "/v1/storage/buckets/b", &q(query), None).unwrap().into_iter().map(|c| c.action).collect::<Vec<_>>();
+        assert_eq!(gone("access_points="), ["s3:DeleteBucket"]);
+        assert_eq!(gone("force=true&access_points=a&object_lambda=o"), ["s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteAccessPoint", "s3:DeleteAccessPointForObjectLambda"]);
         let del = json!({"keys": ["x", "y"], "prefix": "p/"});
         let c = checks(&Method::POST, "/v1/storage/buckets/{name}/delete", "/v1/storage/buckets/b/delete", &[], Some(&del)).unwrap();
         assert_eq!(c.iter().map(|c| c.key.clone().unwrap()).collect::<Vec<_>>(), vec!["x", "y", "p/*"]);

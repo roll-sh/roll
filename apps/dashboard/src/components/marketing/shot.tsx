@@ -82,8 +82,6 @@ export function pin(ring: Rect | null, vw: number, vh: number, w: number, h: num
   return spots.reduce((best, p) => (covered(p) < covered(best) ? p : best));
 }
 
-const TOUR: ShotName[] = ["canvas", "postgres", "streams", "service", "code", "agents", "secrets", "search"];
-
 /**
  * The dashboard, shown the way you'd show it to someone: a page at a time, and on each page the
  * parts worth a look pointed at one by one: the part lit with a ring around it, the rest of the
@@ -92,7 +90,7 @@ const TOUR: ShotName[] = ["canvas", "postgres", "streams", "service", "code", "a
  * and the callout's bars pick a stop. Under reduced motion nothing moves by itself and the camera
  * cuts. With one page (a product's own) there are no tabs.
  */
-export function Tour({ pages = TOUR, className }: { pages?: ShotName[]; className?: string }) {
+export function Tour({ pages, className }: { pages: ShotName[]; className?: string }) {
   const [at, setAt] = useState(0);
   const [stop, setStop] = useState(0);
   const [held, setHeld] = useState(false);

@@ -7,6 +7,7 @@
 pub mod cores;
 pub mod json;
 pub mod line;
+pub mod room;
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};

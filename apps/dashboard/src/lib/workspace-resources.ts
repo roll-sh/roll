@@ -111,7 +111,7 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   queue: "Queues",
   tasks: "Tasks",
   repo: "Repository",
-  service: "Service",
+  service: "App",
   mcp_upstream: "MCP server",
   ci: "CI",
 };
