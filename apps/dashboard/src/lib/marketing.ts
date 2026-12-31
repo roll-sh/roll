@@ -611,17 +611,18 @@ export const PRODUCTS: Product[] = [
     group: "platform",
     icon: Route,
     compat: "Messages, Responses, Chat Completions",
-    what: "One endpoint in front of your model API keys.",
-    insteadOf: "LiteLLM-style proxies, keys on every laptop",
-    connect: "the Messages, Chat or Responses API",
-    headline: "Point every agent at one URL.",
-    tagline: "Your team's model access, behind one gateway you run.",
-    blurb: "Anthropic Messages, OpenAI Responses and Chat Completions in; your team's subscriptions, Anthropic, OpenAI, Azure, Bedrock, Vertex, OpenRouter or any compatible URL out.",
+    what: "One address for all your AI plans and keys.",
+    insteadOf: "LiteLLM, keys on every laptop",
+    connect: "what Anthropic’s and OpenAI’s clients send",
+    headline: "Any tool, with any model.",
+    tagline: "Your AI plans, taking turns.",
+    blurb: "Put your Claude, ChatGPT and other plans in one place and point every coding agent at it. When one hits its limit, the next takes over.",
+    // docs/code/gateway.md: "Subscriptions", "Routing", "The public address", "Usage and cost".
     features: [
-      { icon: Shuffle, title: "Failover", body: "Move to the next upstream when one fails, translating between APIs on the way." },
-      { icon: KeyRound, title: "Keys per machine", body: "Each member's machine gets its own client key, revocable on its own." },
-      { icon: Receipt, title: "Usage and cost", body: "Every request is recorded with its tokens and its cost." },
-      { icon: Scale, title: "Sign-ins stay put", body: "Subscription sign-ins live only on the gateway's machine; roll never holds them, and each person manages their own." },
+      { icon: Shuffle, title: "The next takes over", body: "When a plan or a key hits its limit, the work goes on with the next one in your order." },
+      { icon: KeyRound, title: "A key for each person", body: "With its own models, tokens a day and end date. Taking one back stops only that one." },
+      { icon: Receipt, title: "See who used what", body: "Tokens and cost, by person, computer and model." },
+      { icon: Scale, title: "Sign-ins stay with you", body: "They’re kept on the computer the gateway runs on, never with roll. What a plan allows is between you and its provider." },
     ],
     scenes: [
       {
