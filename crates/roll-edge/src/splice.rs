@@ -38,6 +38,9 @@ const PROTOCOL: &str = "roll-splice";
 const HOP_HEADER: &str = "x-roll-hop";
 const TIME_HEADER: &str = "x-roll-hop-time";
 const SIGNATURE_HEADER: &str = "x-roll-hop-signature";
+/// Of the request: whoever passes the connection on waits for what the owner says before it answers. Of the answer: the owner does say it.
+/// (Between two versions one of them isn't there.)
+const SAYS_HEADER: &str = "x-roll-hop-says";
 /// How far the two nodes' clocks (and the hop's age) may differ.
 const MAX_SKEW_S: u64 = 60;
 /// How long the owner may take to answer a connection attempt. The nodes are in one region, where that is
@@ -215,11 +218,20 @@ impl Signer {
 /// An error comes within [`OPEN_WITHIN`], and nothing of the client's was sent by then: whoever has the
 /// client may ask who the owner is and try again.
 pub async fn connect(node: &str, signer: &Signer, hop: &Hop) -> io::Result<TokioIo<Upgraded>> {
-    let late = |what: &str| io::Error::new(io::ErrorKind::TimedOut, format!("splice to {node}: {what}"));
-    tokio::time::timeout(OPEN_WITHIN, open(node, signer, hop, late)).await.unwrap_or_else(|_| Err(late("it didn't take the hop in time")))
+    Ok(connect_with(node, signer, hop, false).await?.0)
 }
 
-async fn open(node: &str, signer: &Signer, hop: &Hop, late: impl Fn(&str) -> io::Error) -> io::Result<TokioIo<Upgraded>> {
+/// [`connect`], and whether the owner says something before its answer ([`Handlers::register_saying`]).
+pub async fn connect_asking(node: &str, signer: &Signer, hop: &Hop) -> io::Result<(TokioIo<Upgraded>, bool)> {
+    connect_with(node, signer, hop, true).await
+}
+
+async fn connect_with(node: &str, signer: &Signer, hop: &Hop, asks: bool) -> io::Result<(TokioIo<Upgraded>, bool)> {
+    let late = |what: &str| io::Error::new(io::ErrorKind::TimedOut, format!("splice to {node}: {what}"));
+    tokio::time::timeout(OPEN_WITHIN, open(node, signer, hop, asks, late)).await.unwrap_or_else(|_| Err(late("it didn't take the hop in time")))
+}
+
+async fn open(node: &str, signer: &Signer, hop: &Hop, asks: bool, late: impl Fn(&str) -> io::Error) -> io::Result<(TokioIo<Upgraded>, bool)> {
     let other = |e: &dyn std::fmt::Display| io::Error::other(format!("splice to {node}: {e}"));
     let authority = node.strip_prefix("http://").unwrap_or(node).split('/').next().unwrap_or_default().to_string();
     let tcp = tokio::time::timeout(CONNECT_WITHIN, TcpStream::connect(&authority)).await.map_err(|_| late("no answer to the connection attempt"))??;
@@ -233,7 +245,7 @@ async fn open(node: &str, signer: &Signer, hop: &Hop, late: impl Fn(&str) -> io:
     });
     let encoded = B64.encode(serde_json::to_vec(hop).expect("a hop serializes"));
     let time = now_s();
-    let req = axum::http::Request::get(PATH)
+    let mut req = axum::http::Request::get(PATH)
         .header(header::HOST, &authority)
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, PROTOCOL)
@@ -242,11 +254,15 @@ async fn open(node: &str, signer: &Signer, hop: &Hop, late: impl Fn(&str) -> io:
         .header(HOP_HEADER, encoded)
         .body(http_body_util::Empty::<Bytes>::new())
         .map_err(|e| other(&e))?;
+    if asks {
+        req.headers_mut().insert(SAYS_HEADER, HeaderValue::from_static("1"));
+    }
     let resp = sender.send_request(req).await.map_err(|e| other(&e))?;
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         return Err(other(&format!("refused: {}", resp.status())));
     }
-    Ok(TokioIo::new(hyper::upgrade::on(resp).await.map_err(|e| other(&e))?))
+    let says = resp.headers().contains_key(SAYS_HEADER);
+    Ok((TokioIo::new(hyper::upgrade::on(resp).await.map_err(|e| other(&e))?), says))
 }
 
 /// A product's side of a hop: serve the stream as if the client had connected here.
@@ -255,9 +271,13 @@ pub type Handler = Arc<dyn Fn(Box<dyn Io>, Hop) -> BoxFuture<'static, ()> + Send
 /// the socket under the stream too, if that was found, to ask after the other end.
 pub type StayingHandler = Arc<dyn Fn(Box<dyn Io>, Hop, Option<Under>) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// The same for a product that says something before its answer, if whoever passed the connection on waits for that (the last argument).
+pub type SayingHandler = Arc<dyn Fn(Box<dyn Io>, Hop, bool) -> BoxFuture<'static, ()> + Send + Sync>;
+
 #[derive(Clone)]
 enum Kind {
     Usual(Handler),
+    Saying(SayingHandler),
     Staying(StayingHandler),
 }
 
@@ -269,6 +289,11 @@ pub struct Handlers(Arc<RwLock<HashMap<String, Kind>>>);
 impl Handlers {
     pub fn register(&self, product: &str, handler: Handler) {
         self.0.write().unwrap().insert(product.to_string(), Kind::Usual(handler));
+    }
+
+    /// `product`'s connections are opened with [`connect_asking`].
+    pub fn register_saying(&self, product: &str, handler: SayingHandler) {
+        self.0.write().unwrap().insert(product.to_string(), Kind::Saying(handler));
     }
 
     pub fn register_staying(&self, product: &str, handler: StayingHandler) {
@@ -293,6 +318,7 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
     }
     let Some(hop) = signer.verify(req.headers()) else { return (StatusCode::FORBIDDEN, "bad hop signature\n").into_response() };
     let Some(handler) = handlers.get(&hop.product) else { return (StatusCode::NOT_FOUND, "no such product here\n").into_response() };
+    let says = matches!(handler, Kind::Saying(_)) && req.headers().contains_key(SAYS_HEADER);
     let on = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match on.await {
@@ -300,6 +326,7 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
                 let (io, under) = watched(up);
                 match handler {
                     Kind::Usual(handler) => handler(io, hop).await,
+                    Kind::Saying(handler) => handler(io, hop, says).await,
                     Kind::Staying(handler) => handler(io, hop, under).await,
                 }
             }
@@ -309,6 +336,9 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
     let mut resp = StatusCode::SWITCHING_PROTOCOLS.into_response();
     resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     resp.headers_mut().insert(header::UPGRADE, HeaderValue::from_static(PROTOCOL));
+    if says {
+        resp.headers_mut().insert(SAYS_HEADER, HeaderValue::from_static("1"));
+    }
     resp
 }
 
