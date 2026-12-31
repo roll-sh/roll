@@ -266,7 +266,7 @@ async fn modern_clients_need_no_session() {
     let (s, _, v) = c.post(rpc(6, "initialize", json!({})), &headers("initialize", None)).await;
     assert_eq!((s, v["id"].as_u64(), v["error"]["code"].as_i64()), (StatusCode::NOT_FOUND, Some(6), Some(-32601)), "{v}");
     let (s, _, v) = Client::new(&a, Some("rlc_never_issued")).post(rpc(7, "tools/list", json!({})), &headers("tools/list", None)).await;
-    assert_eq!((s, v["id"].as_u64()), (StatusCode::UNAUTHORIZED, Some(7)), "{v}");
+    assert_eq!((s, &v["id"]), (StatusCode::UNAUTHORIZED, &Value::Null), "nothing of it was read: {v}");
 
     // Lockdown holds on this revision too.
     let (_, _, v) = c.post(rpc(8, "server/discover", json!({})), &[headers("server/discover", None), vec![("x-mcp-lockdown", "1")]].concat()).await;
@@ -450,9 +450,9 @@ async fn requests_have_limits() {
     let (s, _, v) = admin.post(batch(100), &[]).await;
     assert_eq!((s, v.as_array().map(Vec::len)), (StatusCode::OK, Some(100)));
     assert_eq!(admin.post(batch(101), &[]).await.0, StatusCode::BAD_REQUEST);
-    for token in [None, Some("rlc_nobodys")] {
+    for (token, says) in [(None, "64 KiB"), (Some("rlc_nobodys"), "isn't valid")] {
         let (s, _, v) = Client::new(&a, token).post(text(64 << 10), &[]).await;
-        assert!(s == StatusCode::UNAUTHORIZED && v["error"]["message"].as_str().unwrap().contains("64 KiB"), "{token:?} {s} {v}");
+        assert!(s == StatusCode::UNAUTHORIZED && v["error"]["message"].as_str().unwrap().contains(says), "{token:?} {s} {v}");
     }
 }
 
@@ -491,6 +491,12 @@ async fn invalid_tokens_and_foreign_sessions() {
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("isn't valid"), "{v}");
     assert!(!h.contains_key("mcp-session-id"));
+
+    // Its answer is there before its body is.
+    let never = Body::from_stream(futures::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    let req = Request::post(MCP).header("authorization", "Bearer rlc_never_issued").body(never).unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), a.send(req)).await.expect("it doesn't wait for the body");
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
 
     // A garbage token on a live session: 401, and the session is gone for its owner too.
     let mut root = Client::new(&a, Some("root"));

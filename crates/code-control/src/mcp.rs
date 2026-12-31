@@ -256,6 +256,17 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
+    // A revoked (or otherwise invalid) token ends its session at once. Its headers say so: nothing of its body is read, but for what
+    // lets whoever still sends it hear this.
+    if bearer(&headers).is_some() && conn.revoked() {
+        roll_cluster::read_off(req.into_body());
+        if let Some(id) = header_str(&headers, SESSION_HEADER)
+            && let Err(e) = m.end_session(id)
+        {
+            return e.into_response();
+        }
+        return http_error(StatusCode::UNAUTHORIZED, "the token isn't valid (revoked?)");
+    }
     let (msg, mut kept) = match m.code.messages.read(crate::mcp_room::account(&conn.caller), req).await {
         Ok(read) => read,
         // (Whose token it is couldn't be read: it may be a right one.)
@@ -288,20 +299,10 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         if messages.len() != 1 {
             return http_error(StatusCode::BAD_REQUEST, "initialize must be sent on its own");
         }
-        if bearer(&headers).is_some() && conn.revoked() {
-            return http_error(StatusCode::UNAUTHORIZED, "the token isn't valid (revoked?)");
-        }
     } else {
         let Some(id) = header_str(&headers, SESSION_HEADER) else {
             return http_error(StatusCode::BAD_REQUEST, "Mcp-Session-Id is required (send initialize first)");
         };
-        // A revoked (or otherwise invalid) token ends its session at once.
-        if bearer(&headers).is_some() && conn.revoked() {
-            if let Err(e) = m.end_session(id) {
-                return e.into_response();
-            }
-            return http_error(StatusCode::UNAUTHORIZED, "the token isn't valid (revoked?)");
-        }
         let s = match m.session(id) {
             Ok(s) => s,
             Err(e) => return e.into_response(),
@@ -373,12 +374,8 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
         return http_error(StatusCode::BAD_REQUEST, "a 2026-07-28 request is one JSON-RPC message, not a batch");
     }
     let msg = messages.remove(0);
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
     if let Err((status, body)) = roll_auth::mcp::check(&headers, &msg, &PROTOCOL_VERSIONS) {
         return (status, Json(body)).into_response();
-    }
-    if bearer(&headers).is_some() && conn.revoked() {
-        return (StatusCode::UNAUTHORIZED, Json(rpc_error(id, -32600, "the token isn't valid (revoked?)"))).into_response();
     }
     if msg.get("method").is_none() || msg.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();

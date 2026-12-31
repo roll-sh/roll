@@ -360,7 +360,7 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
   - Every result carries `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]`;
     lists carry `ttlMs` and `cacheScope: "private"` (tools follow the caller's rights).
   - `initialize`, `ping` and any other method the revision doesn't have answer 404 with `-32601`.
-    Every error carries the request's id.
+    Every error carries the request's id, but for a request that isn't read (a token that isn't valid, one that is too long).
 - **Sessions** (the handshake revisions): `initialize` returns `Mcp-Session-Id`. Every later request has to send it:
   - without a session id: 400
   - with an unknown or ended session: 404
@@ -389,7 +389,7 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
     gets `429` with `Retry-After`, and plain JSON answers still work.
   - There's no server-initiated stream, so `GET` answers 405.
 - **Revoked tokens:** a request with a token that no longer works (revoked, or never valid) gets
-  401 and ends its session, and `initialize` with one gets 401 too.
+  401 and ends its session, and `initialize` with one gets 401 too. Its body isn't read.
 - **Origin:** a request with an `Origin` header (from a browser) must come from the web app's origin
   or the API's own origin, otherwise it gets 403. This stops a web page from driving a local daemon
   through DNS rebinding.
