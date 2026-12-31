@@ -439,7 +439,12 @@ impl Front {
                     t.soon.cancelled().await;
                     // (It has to hit the moment between an answer and the next command. The more there are the less often each looks.)
                     let look = Duration::from_millis(1 + t.count.load(SeqCst) as u64 / 200);
-                    talk.rests(Duration::ZERO, Duration::ZERO, look, link).await
+                    for silent in QUIET {
+                        if tokio::time::timeout(cfg.grace / 10, talk.rests(silent, Duration::ZERO, look, link)).await.is_ok() {
+                            return;
+                        }
+                    }
+                    talk.rests(Duration::from_millis(1), Duration::ZERO, look, link).await
                 };
                 tokio::select! {
                     () = talk.rests(cfg.idle_grace, cfg.spread, LOOK_IN, link) => {}
@@ -495,6 +500,10 @@ fn some_of(long: Duration) -> Duration {
 const LOOK: Duration = Duration::from_secs(2);
 /// How often it's looked whether somebody still waits for an answer, on a connection of a node that stops.
 const LOOK_IN: Duration = Duration::from_millis(50);
+/// In the last step of a node that stops a connection has to be silent for so long to end, for a tenth of its time each, and after
+/// that for a millisecond: an answer may come in parts, and in a pause between two of them nobody seems to wait. Who asks again
+/// sooner than that has its turn later.
+const QUIET: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(10)];
 /// So long after an owner's last byte its answer counts as whole. (What passes isn't read: its next part
 /// may be on its way.)
 const WHOLE: Duration = Duration::from_secs(30);
