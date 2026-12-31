@@ -20,7 +20,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
 - A product page: seven sections, each with its own composition (see "The product pages"). Agents,
-  Code, Secrets and Redis have pages of their own, each with a section below.
+  Code, Secrets, Redis and Storage have pages of their own, each with a section below.
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -305,6 +305,31 @@ you do it there:
   the small mark on what's being written or running out. Every class starts with `rd-`.
 - On black the lamp lights the plaster round the socket (`ROOM` in `gl.ts`), because a shadow has to fall
   on something. On light mode's wall there are only the shadows. With the plug out it's dark in both.
+
+## The storage page
+
+`/products/storage` (`routes/products/storage.tsx`, `components/marketing/storage-page/`) is a desk
+full of files with a bin on it. Each part is one thing roll does with files, and you do it there:
+
+| Part | What you do | What it says |
+| --- | --- | --- |
+| the desk (`hero.tsx`, `desk.ts`) | throw a file, or everything, in the bin | what's deleted is kept for seven days |
+| the portrait (`over.tsx`, `portrait.ts`) | draw on Kit, then pick an older one | what's saved over is kept too |
+| the week (`days.tsx`, `week.ts`) | fold today back to an older day | the trash day by day, and what's older is gone |
+| the tracing sheet (`tracing.tsx`, `branch.ts`) | change files on it, then slide it away | a branch leaves the bucket as it was |
+| the tools (`tools.tsx`) | pick your S3 tool | only the address changes |
+
+- It follows the site's theme and is drawn in the site's own colours: the desk, the days and the
+  tracing sheet are its greys, which the canvases read from the page (`lookOf` in `stage.ts`). The
+  colour is the files' own pictures and the two bots. Few files lie on the first screen, and none on
+  the headline. Every class starts with `st-`.
+- Every file is drawn in code (`photos.ts`, `documents.ts`), with no image files. The bots are the
+  app's own heads, through `../building/head.ts` and `live-bot.tsx`.
+- `stage.ts` is what the four canvases share: built when near, run by `../building/ticker.ts` only on
+  screen, played once if nobody touches it, and a still picture under reduced motion.
+- Every file on the desk is also a real button, so the keyboard and a screen reader get all of it.
+- The days, the commands and the S3 address are roll's own: when `recover_days`' default or the
+  hosted address changes, change them here.
 
 ## Screenshots and the tour
 

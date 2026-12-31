@@ -320,7 +320,7 @@ export const PRODUCTS: Product[] = [
         lines: [
           cmd("roll storage create assets"),
           out("assets  ready"),
-          cmd("aws s3 cp ./logo.svg s3://assets/ --endpoint-url $ROLL_S3"),
+          cmd("aws s3 cp ./logo.svg s3://assets/ --endpoint-url $AWS_ENDPOINT_URL"),
           out("upload: ./logo.svg to s3://assets/logo.svg", "ok"),
           cmd("roll storage branch assets assets-pr-42"),
           out("branch assets-pr-42"),
@@ -328,7 +328,6 @@ export const PRODUCTS: Product[] = [
       },
     ],
     dashboard: "/dashboard",
-    visual: "branch",
   },
   {
     slug: "streams",

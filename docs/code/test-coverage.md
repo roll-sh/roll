@@ -2776,6 +2776,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | the Code page (`/products/code`): the queue gives a broken change back to its bot and lands the others, the same change by hand breaks main, and the queue puts it right | `src/components/marketing/code-page/page.test.tsx` |
 | the secrets page (`/products/secrets`): a name held opens only what that role may see, per environment, and whoever looked is in the log | `src/components/marketing/secrets-page/page.test.tsx` |
 | the Redis page (`/products/redis`): what was written is still there after the plug was pulled and pushed back in, and in the dark only the plug works | `src/components/marketing/plug/page.test.tsx` |
+| the storage page (`/products/storage`): a file thrown away says how long it's kept and comes back, and so does everything at once | `src/components/marketing/storage-page/page.test.tsx` |
 | Home offers the desktop app on a computer whose person has no session of the app on such a one, until they close the offer in that browser | `src/components/workspace/get-app.test.tsx` |
 | a drawing the browser refuses (a throw on a canvas) stops alone: the page and the still behind the canvas stay, it's reported once, and a project's canvas draws its dots one by one | `src/components/drawing.test.tsx` |
 | browsers' error reports: taken from the site's own pages (the server sees http behind the load balancer), refused from another site, bounded, rate limited, no query strings; a stopped drawing has an event of its own | `src/lib/client-errors.test.ts` |

@@ -1,4 +1,4 @@
-import { FileText, Film, Image, Search, Undo2 } from "lucide-react";
+import { Search } from "lucide-react";
 import { Art, Beacon, Chip, Dither, Glyph, T, flow, pulse } from "./kit";
 
 /**
@@ -272,70 +272,6 @@ export function SearchHero() {
           </g>
         );
       })}
-    </Art>
-  );
-}
-
-const FILES = [Image, FileText, Film];
-
-/** Storage: a bucket, a branch of it that shares every object until one changes, and the trash that deletes go to first. */
-export function StorageHero() {
-  return (
-    <Art w={W} h={H}>
-      <g transform="translate(0 22)">
-      <Chip x={16} y={10} w={104} tone="fg" line="stroke-subtle">
-        s3://assets
-      </Chip>
-      <Chip x={312} y={10} w={120} tone="muted">
-        assets-pr-42
-      </Chip>
-      {[0, 1, 2].map((r) =>
-        [0, 1, 2, 3].map((c) => {
-          const y = 46 + r * 58;
-          const changed = r === 1 && c === 1;
-          const Icon = FILES[(r + c) % 3];
-          return (
-            <g key={`${r}${c}`}>
-              <rect x={16 + c * 58} y={y} width={48} height={48} rx={10} className="stroke-subtle" />
-              <Glyph icon={Icon} cx={40 + c * 58} cy={y + 24} size={17} className="text-muted" />
-              <rect x={312 + c * 58} y={y} width={48} height={48} rx={10} strokeDasharray={changed ? undefined : "3 3"} className={changed ? "stroke-fg" : "stroke-line-2"} />
-              <Glyph icon={Icon} cx={336 + c * 58} cy={y + 24} size={17} className={changed ? "text-fg" : "text-subtle/60"} />
-            </g>
-          );
-        }),
-      )}
-      <path d="M250,128 H298 M292,122 l6,6 l-6,6" className="stroke-subtle" strokeLinecap="round" strokeLinejoin="round" />
-      <T x={274} y={116} tone="faint" anchor="middle" size={8.5}>
-        branch
-      </T>
-      <T x={312} y={234} tone="faint" size={8.5}>
-        shared with assets · one object changed
-      </T>
-
-      <rect x={16} y={270} width={528} height={76} rx={12} strokeDasharray="4 4" className="stroke-line-2" />
-      <T x={34} y={304} tone="muted">
-        trash
-      </T>
-      <T x={34} y={320} tone="faint" size={8.5}>
-        7 days
-      </T>
-      {[0, 1, 2].map((i) => {
-        const x = 110 + i * 54;
-        const undo = i === 1;
-        return (
-          <g key={i}>
-            <rect x={x} y={286} width={44} height={44} rx={9} strokeDasharray="3 3" className={undo ? "stroke-subtle" : "stroke-line-2"} />
-            <Glyph icon={undo ? Undo2 : FILES[i]} cx={x + 22} cy={308} size={16} className={undo ? "text-accent" : "text-subtle/60"} />
-          </g>
-        );
-      })}
-      <T x={282} y={304} tone="accent" size={8.5}>
-        restore logo.svg
-      </T>
-      <T x={282} y={320} tone="faint" size={8.5}>
-        deleted and overwritten objects wait here first
-      </T>
-      </g>
     </Art>
   );
 }

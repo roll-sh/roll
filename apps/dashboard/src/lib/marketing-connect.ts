@@ -112,32 +112,6 @@ es = Elasticsearch(os.environ["ELASTICSEARCH_URL"], api_key=os.environ["ELASTICS
 result = es.search(index="books", query={"match": {"title": "dune"}})`,
     },
   ],
-  // README.md, Storage. `roll storage keys create` prints AWS_ACCESS_KEY_ID, _SECRET and AWS_ENDPOINT_URL.
-  storage: [
-    {
-      label: "aws",
-      lang: "sh",
-      code: `roll storage create assets
-roll storage keys create laptop --permission write
-
-aws s3 cp ./logo.png s3://assets/img/logo.png`,
-    },
-    {
-      label: "boto3",
-      lang: "py",
-      code: `import boto3
-
-# the key and AWS_ENDPOINT_URL come from the environment
-s3 = boto3.client("s3")
-s3.upload_file("logo.png", "assets", "img/logo.png")`,
-    },
-    {
-      label: "Branch and undo",
-      lang: "sh",
-      code: `roll storage branch assets assets-pr-42   # instant, no data copied
-roll storage trash assets                 # recently deleted, restorable`,
-    },
-  ],
   // README.md, Streams. `roll stream create` prints the bootstrap address, a key and client properties.
   streams: [
     {

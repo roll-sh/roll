@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { AppsHero, PreviewsHero } from "./hero-build";
-import { NosqlHero, PostgresHero, SearchHero, StorageHero } from "./hero-data";
+import { NosqlHero, PostgresHero, SearchHero } from "./hero-data";
 import { QueuesHero, StreamsHero, TasksHero } from "./hero-messaging";
 import { AccessHero, GatewayHero } from "./hero-platform";
 
@@ -9,7 +9,6 @@ export const HERO: Partial<Record<string, () => ReactNode>> = {
   postgres: PostgresHero,
   nosql: NosqlHero,
   search: SearchHero,
-  storage: StorageHero,
   streams: StreamsHero,
   queues: QueuesHero,
   tasks: TasksHero,
