@@ -36,7 +36,8 @@ pub(super) async fn run(c: &Call<'_>, action: &str) -> Result<Option<String>, St
 /// or a control-plane role's trust as the equivalent trust policy.
 pub(crate) fn trust_document(store: &s3_store::Store, r: &Role) -> String {
     if let Some(d) = &r.iam.trust_policy {
-        return crate::principals::rewrite(store, d, &r.iam.trust_principals).into_owned();
+        // (To be shown: as it was put, if who it names can't be read just then.)
+        return crate::principals::rewrite(store, d, &r.iam.trust_principals).map_or_else(|_| d.clone(), |d| d.into_owned());
     }
     let mut statements = Vec::new();
     if !r.trust.keys.is_empty() {
