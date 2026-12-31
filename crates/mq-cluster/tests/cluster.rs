@@ -3092,7 +3092,7 @@ fn a_delayed_exchange_that_belongs_on_an_older_node_is_held_by_another() {
     let old = rt.block_on(async {
         let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}", api.local_addr().unwrap());
-        let nodes = roll_cluster::Cluster::join(env.backend(), env.timings(roll_cluster::ClusterConfig::for_tests("old", at, SECRET))).unwrap();
+        let nodes = roll_cluster::Cluster::join(env.backend("old"), env.timings(roll_cluster::ClusterConfig::for_tests("old", at, SECRET))).unwrap();
         let config = ClusterConfig { listeners: Default::default(), follow: Duration::from_millis(30) };
         let cluster = Cluster::join(nodes.clone(), config, env.meta.clone(), env.logs()).await.unwrap();
         tokio::spawn(axum::serve(api, cluster.routes()).into_future());
