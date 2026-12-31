@@ -440,7 +440,8 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
   bots (`#how`), stacked over the windows (`#previews`), beside the panel (`#pricing`).
 - The edges of the screen are the bots': `Peek` leans one in beside a section on a wide screen.
 - `#ci` (`ci-price.tsx`, on `/next` too) is what a month of CI costs here and elsewhere, as rows of blocks
-  across the screen. A block is what the month costs on roll, so the rows are at true scale for any number of
+  across the screen (`cost-rows.tsx`; `/next`'s sandboxes at scale, `home-next/at-scale.tsx`, are the same rows,
+  each company on its cheapest plan for that month, fees per start marked, and shared or a VM said beside every name). A block is what the month costs on roll, so the rows are at true scale for any number of
   changes. Nobody may take another company's price for roll's: theirs is grey and always beside its name, and
   roll's is the only one in the accent, and large. Read the list prices again before changing their date.
   Under it is why (`ci-jobs.tsx`): the jobs of an example shop on a clock, with one's log. Pick what changed,

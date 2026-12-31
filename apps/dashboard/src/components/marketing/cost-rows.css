@@ -1,0 +1,201 @@
+/* Rows of what a month costs, here and elsewhere (cost-rows.tsx). The words are on the page's column, the
+   rows go out to the screen's edges. */
+.cr-say {
+  display: grid;
+  gap: 1.25rem;
+}
+.cr-say h3 {
+  font-size: 1.75rem;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+/* Roll's is the only one in the accent, and large. Everybody else's is grey, beside its name. */
+.cr-chart {
+  --high: 1.5rem;
+  --price: 0rem;
+  margin-top: 2.5rem;
+}
+.cr-row {
+  /* The longest row and its price are as wide as there's room for. */
+  --block: calc((100cqw - var(--price)) / var(--most));
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.35rem 1rem;
+  padding-block: 0.55rem;
+  container-type: inline-size;
+}
+.cr-row > a,
+.cr-row > p:first-child {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: max-content;
+  border-radius: 3px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.cr-row > a:hover {
+  color: var(--fg);
+}
+.cr-row > p:first-child {
+  color: var(--fg);
+  font-weight: 500;
+}
+.cr-row small {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+/* Only for starting them. */
+.cr-blocks i[data-starts] {
+  border: 2px solid color-mix(in oklab, var(--fg) 42%, var(--bg));
+  background: none;
+}
+.cr-ours .cr-price {
+  color: var(--accent);
+}
+.cr-price small {
+  position: absolute;
+  right: 0;
+  bottom: 0.7rem;
+}
+.cr-blocks {
+  display: flex;
+  grid-area: 2 / 1 / auto / -1;
+  min-height: var(--high);
+}
+.cr-blocks i {
+  flex: none;
+  width: calc((100cqw - var(--price)) / var(--most) * var(--part, 1) - 2px);
+  height: var(--high);
+  margin-right: 2px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 42%, var(--bg));
+}
+.cr-ours .cr-blocks i {
+  background: var(--accent);
+}
+.cr-price {
+  color: var(--muted);
+  font-size: 17px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.cr-figure {
+  color: var(--accent);
+  white-space: nowrap;
+}
+.cr-figure b {
+  font-size: 3.5rem;
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 1;
+}
+.cr-figure span {
+  font-size: 16px;
+  font-weight: 500;
+}
+.cr-sitter {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 4rem;
+  height: 4rem;
+}
+.cr-first {
+  padding-right: 4.5rem;
+}
+@media (min-width: 48rem) {
+  .cr-say {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: end;
+    gap: 2rem;
+  }
+  .cr-chart {
+    --high: 3.25rem;
+    --name: 8.5rem;
+    --price: 15.5rem;
+    margin-top: 3.5rem;
+  }
+  .cr-row {
+    display: flex;
+    gap: 0;
+    padding-block: 0.3rem;
+  }
+  .cr-row > a,
+  .cr-row > p:first-child {
+    flex: none;
+    width: var(--name);
+    font-size: 18px;
+  }
+  .cr-blocks i {
+    border-radius: 5px;
+    margin-right: 3px;
+    width: calc((100cqw - var(--price)) / var(--most) * var(--part, 1) - 3px);
+  }
+  .cr-price {
+    margin-left: 1rem;
+    font-size: 26px;
+    letter-spacing: -0.03em;
+  }
+  .cr-first {
+    --high: 6.5rem;
+    padding: 0 0 0.6rem;
+  }
+  .cr-figure {
+    margin-left: 1.25rem;
+  }
+  .cr-row > :is(a, p:first-child):has(small) {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 0 0.45rem;
+    line-height: 1.25;
+  }
+  .cr-row > :is(a, p:first-child) small {
+    width: 100%;
+    font-size: 14px;
+  }
+  .cr-price small {
+    position: static;
+    margin-left: 0.75rem;
+    font-size: 16px;
+  }
+  .cr-say h3 {
+    font-size: 2.5rem;
+  }
+  .cr-figure b {
+    font-size: 7rem;
+  }
+  .cr-figure span {
+    margin-left: 0.5rem;
+    font-size: 20px;
+  }
+  .cr-sitter {
+    position: static;
+    width: 7rem;
+    height: 7rem;
+    margin-left: 2rem;
+  }
+}
+@media (min-width: 64rem) {
+  .cr-say {
+    gap: 4rem;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cr-blocks i {
+    animation: cr-lay 260ms cubic-bezier(0.3, 0, 0.7, 1);
+  }
+}
+@keyframes cr-lay {
+  from {
+    opacity: 0;
+    translate: 2rem 0;
+  }
+}

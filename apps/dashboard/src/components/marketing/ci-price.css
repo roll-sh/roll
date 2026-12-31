@@ -1,10 +1,5 @@
-/* The home page's CI section: rows of what a month costs (ci-price.tsx), then one change's jobs as they
-   run (ci-jobs.tsx). The words are on the page's column, the pictures go out to the screen's edges. */
-.ck-say,
-.ck-why {
-  display: grid;
-  gap: 1.25rem;
-}
+/* The home page's CI section: one change's jobs as they run (ci-jobs.tsx), under what a month costs
+   (cost-rows.css). */
 .ck-picks {
   display: flex;
   flex-wrap: wrap;
@@ -38,159 +33,9 @@
   color: var(--bg);
 }
 
-/* ── what a month costs ── */
-/* Roll's is the only one in the accent, and large. Everybody else's is grey, beside its name. */
-.ck-chart {
-  --high: 1.5rem;
-  --price: 0rem;
-  margin-top: 2.5rem;
-}
-.ck-row {
-  /* The longest row and its price are as wide as there's room for. */
-  --block: calc((100cqw - var(--price)) / var(--most));
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 0.35rem 1rem;
-  padding-block: 0.55rem;
-  container-type: inline-size;
-}
-.ck-row > a,
-.ck-row > p:first-child {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  width: max-content;
-  border-radius: 3px;
-  color: var(--muted);
-  font-size: 15px;
-}
-.ck-row > a:hover {
-  color: var(--fg);
-}
-.ck-row > p:first-child {
-  color: var(--fg);
-  font-weight: 500;
-}
-.ck-blocks {
-  display: flex;
-  grid-area: 2 / 1 / auto / -1;
-  min-height: var(--high);
-}
-.ck-blocks i {
-  flex: none;
-  width: calc((100cqw - var(--price)) / var(--most) * var(--part, 1) - 2px);
-  height: var(--high);
-  margin-right: 2px;
-  border-radius: 3px;
-  background: color-mix(in oklab, var(--fg) 42%, var(--bg));
-}
-.ck-ours .ck-blocks i {
-  background: var(--accent);
-}
-.ck-price {
-  color: var(--muted);
-  font-size: 17px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-.ck-figure {
-  color: var(--accent);
-  white-space: nowrap;
-}
-.ck-figure b {
-  font-size: 3.5rem;
-  font-weight: 600;
-  letter-spacing: -0.06em;
-  line-height: 1;
-}
-.ck-figure span {
-  font-size: 16px;
-  font-weight: 500;
-}
-.ck-sitter {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  width: 4rem;
-  height: 4rem;
-}
-.ck-ours {
-  padding-right: 4.5rem;
-}
-@media (min-width: 48rem) {
-  .ck-say,
-  .ck-why {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: end;
-    gap: 2rem;
-  }
-  .ck-chart {
-    --high: 3.25rem;
-    --name: 8.5rem;
-    --price: 15.5rem;
-    margin-top: 3.5rem;
-  }
-  .ck-row {
-    display: flex;
-    gap: 0;
-    padding-block: 0.3rem;
-  }
-  .ck-row > a,
-  .ck-row > p:first-child {
-    flex: none;
-    width: var(--name);
-    font-size: 18px;
-  }
-  .ck-blocks i {
-    border-radius: 5px;
-    margin-right: 3px;
-    width: calc((100cqw - var(--price)) / var(--most) * var(--part, 1) - 3px);
-  }
-  .ck-price {
-    margin-left: 1rem;
-    font-size: 26px;
-    letter-spacing: -0.03em;
-  }
-  .ck-ours {
-    --high: 6.5rem;
-    padding: 0 0 0.6rem;
-  }
-  .ck-figure {
-    margin-left: 1.25rem;
-  }
-  .ck-figure b {
-    font-size: 7rem;
-  }
-  .ck-figure span {
-    margin-left: 0.5rem;
-    font-size: 20px;
-  }
-  .ck-sitter {
-    position: static;
-    width: 7rem;
-    height: 7rem;
-    margin-left: 2rem;
-  }
-}
-@media (min-width: 64rem) {
-  .ck-say,
-  .ck-why {
-    gap: 4rem;
-  }
-}
-
 /* ── why: one change's jobs ── */
 .ck-jobs {
   margin-top: 6rem;
-}
-.ck-why h3 {
-  font-size: 1.75rem;
-  font-weight: 600;
-  letter-spacing: -0.04em;
-  line-height: 1.1;
-  text-wrap: balance;
 }
 /* The bot that made the change sits on the board. */
 .ck-bot {
@@ -419,9 +264,6 @@
   color: var(--fg);
 }
 @media (min-width: 48rem) {
-  .ck-why h3 {
-    font-size: 2.5rem;
-  }
   .ck-bot {
     margin-inline: 2.5rem;
   }
@@ -470,9 +312,6 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .ck-blocks i {
-    animation: ck-lay 260ms cubic-bezier(0.3, 0, 0.7, 1);
-  }
   .ck-track i {
     transition: transform 130ms linear;
   }
@@ -481,12 +320,6 @@
   }
   .ck-log i {
     animation: ck-blink 1.1s steps(2, jump-none) infinite;
-  }
-}
-@keyframes ck-lay {
-  from {
-    opacity: 0;
-    translate: 2rem 0;
   }
 }
 @keyframes ck-turn {

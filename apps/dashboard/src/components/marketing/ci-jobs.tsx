@@ -93,7 +93,7 @@ export function CiJobs({ needed, every }: { needed: number; every: number }) {
 
   return (
     <div className="ck-jobs">
-      <div className={`${WRAP} ck-why`}>
+      <div className={`${WRAP} cr-say`}>
         <h3>You changed one button. Why test the whole shop?</h3>
         <div>
           <p className="text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
