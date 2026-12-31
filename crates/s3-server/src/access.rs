@@ -71,7 +71,10 @@ impl Access {
         // A stored policy was valid when it was put; if it no longer parses, deny rather than
         // silently drop it.
         // As it reads now: principals deleted since show as their unique ids (`principals.rs`).
-        let policy_doc = settings.get(kind::POLICY).map(|p| crate::principals::rewrite(store, p, &crate::principals::from_stored(settings.get(kind::POLICY_PRINCIPALS))).into_owned());
+        let policy_doc = match settings.get(kind::POLICY) {
+            Some(p) => Some(crate::principals::rewrite(store, p, &crate::principals::from_stored(settings.get(kind::POLICY_PRINCIPALS))).s3()?.into_owned()),
+            None => None,
+        };
         let policy = match &policy_doc {
             Some(p) => Some(Policy::load(p.as_bytes()).map_err(|e| {
                 tracing::error!(bucket = bucket.name, error = %e, "a stored bucket policy doesn't parse");

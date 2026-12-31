@@ -76,7 +76,7 @@ fn group(c: &Call, name: &str) -> Result<Group, StsError> {
 
 /// A managed policy ARN a boundary or attachment may name (AWS's built-ins or the account's).
 pub(super) fn attachable(c: &Call, arn: &str) -> Result<(), StsError> {
-    if crate::identity::managed_document(c.store, &c.account, arn).is_none() {
+    if crate::identity::managed_document(c.store, &c.account, arn).map_err(crate::sts::store_failure)?.is_none() {
         return Err(no_such(format!("Policy {arn} does not exist or is not attachable.")));
     }
     Ok(())

@@ -377,9 +377,14 @@ async fn delete(ctx: &mut Ctx, call: &Call<'_>) -> Reply {
 
 /// The public access block in force for an access point's policy: its own, its bucket's and
 /// the deployment's.
-fn blocks_public_policy(ctx: &Ctx, bucket: &str, ap: &AccessPoint) -> bool {
-    let bucket_block = ctx.store().bucket(bucket).ok().and_then(|b| ctx.store().public_access_block(&b.id).ok()).map(|(_, eff)| eff).unwrap_or_default();
-    ap.block.block_public_policy || bucket_block.block_public_policy || ctx.store().cfg.block_public_access
+fn blocks_public_policy(ctx: &Ctx, bucket: &str, ap: &AccessPoint) -> Result<bool, S3Error> {
+    let bucket_block = match ctx.store().bucket(bucket) {
+        Ok(b) => ctx.store().public_access_block(&b.id).map_err(crate::identity::not_now).s3()?.1,
+        // It's gone, and has nothing to block any more.
+        Err(StoreError::NoSuchBucket(_)) => PublicAccessBlock::default(),
+        Err(e) => return Err(crate::error::store_error(crate::identity::not_now(e))),
+    };
+    Ok(ap.block.block_public_policy || bucket_block.block_public_policy || ctx.store().cfg.block_public_access)
 }
 
 async fn put_policy(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
@@ -400,7 +405,7 @@ async fn put_policy(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
         Some(_) => S3Error::msg(Code::MalformedPolicy, crate::principals::INVALID),
         None => S3Error::new(Code::InternalError),
     })?;
-    if public && blocks_public_policy(ctx, &bucket, &ap) {
+    if public && blocks_public_policy(ctx, &bucket, &ap)? {
         return Err(S3Error::msg(Code::AccessDenied, "Access Denied: public access is blocked (BlockPublicPolicy)"));
     }
     ctx.store().set_access_point_policy(&call.account, call.kind, call.name(), Some(&doc)).await.map_err(|e| store_err(e, call.name()))?;
