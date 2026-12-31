@@ -1927,6 +1927,7 @@ mod tests {
                 {"vhost": "/", "name": "mirrored-ttl", "pattern": "^orders", "apply-to": "queues", "definition": {"ha-mode": "exactly", "ha-params": 2, "ha-sync-batch-size": 5, "queue-master-locator": "min-masters", "message-ttl": 60000}, "priority": 1},
                 {"vhost": "/", "name": "lookahead", "pattern": "^(?!amq\\.).*", "apply-to": "all", "definition": {"max-length": 10}, "priority": 0},
                 {"vhost": "/", "name": "plugin", "pattern": ".*", "apply-to": "all", "definition": {"some-plugin-key": 1}, "priority": 0},
+                {"vhost": "/", "name": "tries-on", "pattern": "^jobs", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1, "dead-letter-exchange": "dlx"}, "priority": 0},
             ],
             "exchanges": [
                 {"vhost": "/", "name": "orders.x", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
@@ -1962,6 +1963,7 @@ mod tests {
         assert!(vh.exchange("orders.x").is_some() && vh.queue("orders").is_some());
         assert!(vh.exchange("orders.x").unwrap().bindings().iter().any(|x| x.routing_key == "order.#"));
         assert_eq!(report.skipped.len(), 8, "{:#?}", report.skipped);
+        assert!(b.policies.read().iter().any(|p| p.name == "tries-on" && p.definition == json!({"delivery-limit": -1, "dead-letter-exchange": "dlx"})));
 
         // Parameters can be validated by the caller.
         let defs = json!({"parameters": [
