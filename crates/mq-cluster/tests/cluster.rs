@@ -42,6 +42,8 @@ struct Env {
     logs: Option<Arc<dyn LogStore>>,
     /// How long a node may take to hand a lease on, if not the tests' 1.5 s.
     handoff: Option<Duration>,
+    /// How long a lease lasts, if not as long as in the tests otherwise.
+    lease: Option<Duration>,
 }
 
 /// What a lease store does for all its nodes, one request after the other.
@@ -135,7 +137,7 @@ impl Backend for FarStore {
 impl Env {
     fn memory() -> Env {
         logs_on();
-        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None }
+        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None }
     }
 
     /// On DynamoDB Local, or `None` (with a message) when it isn't available.
@@ -143,7 +145,7 @@ impl Env {
         logs_on();
         let endpoint = dynamodb_endpoint()?;
         let table = format!("q-{name}-{:x}", mq_core::rand_u64());
-        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None })
+        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None })
     }
 
     fn backend(&self, id: &str) -> Box<dyn Backend> {
@@ -167,6 +169,7 @@ impl Env {
             }
         }
         c.handoff_timeout = self.handoff.unwrap_or(c.handoff_timeout);
+        c.lease_ttl = self.lease.unwrap_or(c.lease_ttl);
         // The leases of the node that dies there run on: nobody can have its queues meanwhile.
         if matches!(self.leases, Leases::Far(..)) && c.node_id == "b" {
             c.lease_ttl = Duration::from_secs(30);
@@ -185,7 +188,7 @@ impl Env {
 }
 
 fn logs_on() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=warn,mq_core=warn".into());
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=info,mq_core=warn".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
 }
 
@@ -1115,11 +1118,11 @@ struct Fate {
 
 /// Every message is followed while its queue's owner dies, or hands it on: publishers go on, readers
 /// acknowledge and refuse, and what's refused comes back to the queue as a dead letter, some of it on its way
-/// at that moment.
+/// at that moment. (Nobody dies in a planned move, so no lease runs out in one, however slow the machine is.)
 fn followed(dies: bool) -> Vec<Fate> {
     const ALL: usize = 1500;
     let away = Away(Arc::new(object_store::memory::InMemory::new()));
-    let env = Env { objects: Arc::new(away), handoff: Some(Duration::from_secs(10)), ..Env::memory() };
+    let env = Env { objects: Arc::new(away), handoff: Some(Duration::from_secs(10)), lease: (!dies).then_some(Duration::from_secs(30)), ..Env::memory() };
     let client = Runtime::new().unwrap();
     let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
     client.block_on(async {
