@@ -157,7 +157,8 @@ impl HttpBody for Answer {
 
 impl Stay {
     /// `resp`, for which this is kept until the last of it is handed over to be sent (some MB may still be on their way) or it's dropped.
-    /// Not for an answer that doesn't end by itself (an event stream): a node that drains would wait for it.
+    /// A node that drains waits for it no longer than a handoff may take (`handoff_timeout`, from the drain's start), so an answer that
+    /// doesn't end by itself (an event stream) holds the node for that long.
     pub fn until_sent(self, resp: Response) -> Response {
         if resp.body().is_end_stream() {
             return resp;

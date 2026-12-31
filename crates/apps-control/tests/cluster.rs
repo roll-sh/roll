@@ -217,8 +217,8 @@ impl Fleet {
     }
 }
 
-/// A visitor, an API call or a tunnel (`roll apps proxy`: a WebSocket carrying one TCP
-/// connection, its upgrade forwarded) at a node that doesn't own the service reaches the owner;
+/// A visitor (a WebSocket's too), an API call or a tunnel (`roll apps proxy`: a WebSocket carrying one
+/// TCP connection, its upgrade forwarded) at a node that doesn't own the service reaches the owner;
 /// a static site's `service:` rewrite reaches the project's service where it lives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_visitor_at_a_node_that_doesnt_own_the_service_gets_the_owners_answer() {
@@ -267,6 +267,18 @@ async fn a_visitor_at_a_node_that_doesnt_own_the_service_gets_the_owners_answer(
     let text = String::from_utf8_lossy(&got);
     assert!(text.starts_with("HTTP/1.1 200") && text.contains(r#""path":"/through""#), "{text}");
     assert!(owner.fake.instances(&id).iter().any(|(n, ..)| text.contains(n.as_str())), "the owner's instance answered: {text}");
+    // A visitor's WebSocket to the app through that node.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{}/ws", listener.local_addr().unwrap())).unwrap();
+    req.headers_mut().insert("host", h.parse().unwrap());
+    let public = other.public.clone();
+    tokio::spawn(async move { axum::serve(listener, public).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    for said in ["one", "two"] {
+        ws.send(Message::Text(said.into())).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::Text(said.into()));
+    }
+    ws.close(None).await.unwrap();
     // The site on one node, the api on the other: an upload the fake builds into a static site
     // whose `_redirects` sends `/api/*` to `service:api/v1/:splat`.
     let via = &f.nodes[0];
