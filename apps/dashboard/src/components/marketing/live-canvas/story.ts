@@ -66,9 +66,9 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
     pieces: [
       web([300, 22.4], 1, ["proj_main", "rdb_cache", "sc_catalog", "photos"]),
       { ref: "proj_main", kind: "postgres", name: "orders", at: [600, 0], by: 2, uses: [] },
+      { ref: "rdb_cache", kind: "redis", name: "carts", at: [600, 224], by: 2, uses: [] },
       { ref: "sc_catalog", kind: "search", name: "lamps", at: [0, 0], by: 0, uses: [] },
       { ref: "photos", kind: "bucket", name: "photos", at: [0, 224], by: 0, uses: [] },
-      { ref: "rdb_cache", kind: "redis", name: "carts", at: [600, 224], by: 2, uses: [] },
     ],
     view: { x: -541, y: -286, k: 1.02 },
     tried: { ...NEW, keys: 1, stored: 7.5 * MB, connections: 1 },
@@ -99,9 +99,9 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
     reply: "**Your quiz is ready** at [web-quiz.up.roll.site](https://web-quiz.up.roll.site).\n\nI played a round against myself to check. The scores are in Redis, and everybody sees them change.",
     address: "web-quiz.up.roll.site",
     pieces: [
-      web([0, 89.6], 2, ["svc_api"]),
-      { ref: "svc_api", kind: "service", name: "live", at: [360, 0], by: 1, uses: ["rdb_cache"] },
-      { ref: "rdb_cache", kind: "redis", name: "scores", at: [360, 179.2], by: 2, uses: [] },
+      web([360, 89.6], 2, ["svc_api"]),
+      { ref: "svc_api", kind: "service", name: "live", at: [0, 0], by: 1, uses: ["rdb_cache"] },
+      { ref: "rdb_cache", kind: "redis", name: "scores", at: [0, 179.2], by: 0, uses: [] },
     ],
     view: { x: -532, y: -280, k: 1.4 },
     tried: { ...NEW, keys: 6 },

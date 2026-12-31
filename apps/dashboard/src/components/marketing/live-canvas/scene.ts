@@ -5,7 +5,7 @@ import type { ResourceView } from "@/lib/workspace-resources";
 import { saysOf, type Says } from "../../workspace/canvas/facts";
 import type { Edge, Point, Positions } from "../../workspace/canvas/geometry";
 import { drawnAt } from "../../workspace/canvas/place";
-import { ASLEEP, chatAt, CONNECT, DEPLOY, elapsed, LIVE, NEW, STORIES, TRY, WRITE, type Holds, type Piece, type Story, type StoryId } from "./story";
+import { ASLEEP, CANVAS, chatAt, CONNECT, DEPLOY, elapsed, LIVE, NEW, STORIES, TRY, WRITE, type Holds, type Piece, type Story, type StoryId } from "./story";
 
 /**
  * What's on the live canvas at a moment of a step: everything that's said, counted or there, from the
@@ -72,7 +72,7 @@ const WALK = 0.75;
 const GO_IN = 0.35;
 export const SENT = 0.85;
 /** After the last one is in, the website opens; whoever picked it doesn't wait for all of them. */
-export const opensAt = (theirs: boolean) => (theirs ? 3.6 : 6.4);
+const opensAt = (theirs: boolean) => (theirs ? 3.6 : 6.4);
 const LAST = 5;
 
 /** How long a step takes, live. */
@@ -162,7 +162,7 @@ export function sceneAt(id: StoryId, step: number, t: number, theirs: boolean, n
   const at = placesOf(id, story);
   const [app, ...rest] = story.pieces;
   const appKey = keyOf(app);
-  const inWindow = (p: Point): Point => ({ x: 9 + 573 + story.view.x + p.x * story.view.k, y: 54 + 320.5 + story.view.y + p.y * story.view.k });
+  const inWindow = (p: Point): Point => ({ x: CANVAS.x + CANVAS.w / 2 + story.view.x + p.x * story.view.k, y: CANVAS.y + CANVAS.h / 2 - 26 + story.view.y + p.y * story.view.k });
 
   // ── the cards ──
   /** Not in this step (NaN), or long ago. */
@@ -243,11 +243,11 @@ export function sceneAt(id: StoryId, step: number, t: number, theirs: boolean, n
   if (step === WRITE && t < 1.15) pointer = BOX;
   else if (step === WRITE && t < 2.1) (pointer = SEND_BUTTON), (presses = Number(t > 1.55));
   else if (step === LIVE && t > opensAt(theirs) - 1.1) (pointer = { x: appAt.x + 40, y: appAt.y + 10 }), (presses = Number(t >= opensAt(theirs) - 0.1));
-  else if (step === LIVE || step === ASLEEP) pointer = { x: appAt.x + 260, y: appAt.y + 330 };
+  else if (step === LIVE || step === ASLEEP) pointer = { x: appAt.x + (appAt.x < CANVAS.w / 2 + 40 ? 260 : -300), y: Math.min(640, appAt.y + 330) };
 
   // ── what a small window looks at ──
   const lately = letting.at(-1) ?? (step === CONNECT ? { key: keyOf(rest.at(-1)!) } : null);
-  const focus = step === WRITE && t < 2 ? CHAT : lately ? inWindow(at[lately.key]) : step === TRY ? CHAT : step === LIVE && sends.length ? inWindow(at[sends[0].edge.split(" ")[1]]) : appAt;
+  const focus = step === WRITE && t < 2 ? CHAT : lately ? inWindow(at[lately.key]) : appAt;
 
   return {
     id, step, story, cards, at, lines, letting, ropes, visitors, sends, chat, dims: step === ASLEEP && t > 1.3, pointer, presses, focus,

@@ -20,8 +20,8 @@ import { linesOf } from "../../workspace/canvas/lines";
 import { Wire } from "../../workspace/canvas/wire";
 import { BOTS } from "../bots";
 import { CREW } from "../crew";
-import { Motion } from "./motion";
-import { opensAt, sceneAt, secondsOf, type Scene, type Send } from "./scene";
+import { Motion, SETTLED } from "./motion";
+import { sceneAt, secondsOf, type Scene, type Send } from "./scene";
 import { CANVAS, DEPLOY, FRAME, LIVE, type StoryId } from "./story";
 
 /** What's being built: which of the three, for the how manyth time, and how far it is. */
@@ -198,7 +198,8 @@ export default function Stage(p: LiveProps) {
   const [hovered, setHovered] = useState("");
   const [dragging, setDragging] = useState("");
   const of = `${p.run}:${p.step}`;
-  const starts = p.visit && p.step === LIVE ? opensAt(true) : 0;
+  // Back at what was built, everybody has been there.
+  const starts = p.visit && p.step === LIVE ? SETTLED : 0;
   const t = moment.of === of ? moment.t : starts;
   const { scene, now } = useScene(p, t);
   const say = useRef(p);
@@ -318,6 +319,8 @@ export default function Stage(p: LiveProps) {
                   const dx = e.clientX - h.x, dy = e.clientY - h.y;
                   if (!h.to) {
                     if (Math.hypot(dx, dy) < (touch(e) ? 8 : 4)) return;
+                    // Up or down, a finger scrolls the page.
+                    if (touch(e) && Math.abs(dy) > Math.abs(dx)) return void (hand.current = null);
                     h.to = motion.current!.grab(h.key);
                     moved.current = true;
                     e.currentTarget.setPointerCapture(h.id);

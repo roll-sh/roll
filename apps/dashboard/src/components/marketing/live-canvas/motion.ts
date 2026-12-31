@@ -53,7 +53,7 @@ type Body = {
 };
 const POINTS = 33;
 type Wire = { g: SVGGElement; line: Line; ends: readonly [string, string]; x: Float32Array; y: Float32Array; vx: Float32Array; vy: Float32Array; base: Float32Array; bent: boolean; drawn: number };
-type Walker = { el: HTMLElement; x: Spring; y: Spring; from: number };
+type Walker = { el: HTMLElement; x: Spring; y: Spring };
 
 const size = { w: 308, h: 140 };
 const sizes: Sizes = () => size;
@@ -71,6 +71,9 @@ function even(points: readonly Point[]): Point[] {
     return { x: points[j - 1].x + (points[j].x - points[j - 1].x) * p, y: points[j - 1].y + (points[j].y - points[j - 1].y) * p };
   });
 }
+
+/** So many seconds into any step, nothing more happens in it. */
+export const SETTLED = 20;
 
 export type Tells = {
   /** The scene is this far on. */
@@ -185,7 +188,7 @@ export class Motion {
       const el = this.walkers.has(v.id) ? null : run.querySelector<HTMLElement>(`[data-visitor="${v.id}"]`);
       if (!el) continue;
       const to = this.placeOf(v.place, scene);
-      this.walkers.set(v.id, { el, x: spring(to.x), y: spring(v.place === "in" || v.place === "gone" ? to.y : this.below(scene)), from: 0 });
+      this.walkers.set(v.id, { el, x: spring(to.x + (v.place === 0 ? 70 : 0) / scene.story.view.k), y: spring(v.place === "in" || v.place === "gone" ? to.y : this.below(scene)) });
     }
     for (const id of [...this.walkers.keys()]) if (!scene.visitors.some((v) => v.id === id)) this.walkers.delete(id);
     this.write();
@@ -234,7 +237,7 @@ export class Motion {
     const app = { x: scene.at[key].x + (body?.x.x ?? 0), y: scene.at[key].y + (body?.y.x ?? 0) };
     const { k } = scene.story.view;
     if (place === "in") return { x: app.x, y: app.y + 20 };
-    if (place === "gone") return { x: app.x - 70 / k, y: this.below(scene) };
+    if (place === "gone") return { x: app.x - 130 / k, y: this.below(scene) };
     return { x: app.x + (place * 84) / k, y: app.y + size.h / 2 + 52 / k };
   }
   private places(): Positions {
@@ -326,7 +329,7 @@ export class Motion {
   /** What's in the air lands, also when somebody has stopped the show. */
   private get rolls() {
     const s = this.scene!;
-    return this.playing && (!this.held || s.ropes.length > 0 || s.sends.length > 0 || s.visitors.some((v) => typeof v.place === "number"));
+    return this.playing && (this.t < SETTLED || this.ends < Infinity) && (!this.held || s.ropes.length > 0 || s.sends.length > 0 || s.visitors.some((v) => typeof v.place === "number"));
   }
 
   private frame = (now: number) => {
@@ -335,11 +338,12 @@ export class Motion {
     this.last = now;
     const rolls = this.rolls;
     if (rolls) {
-      this.t += dt * this.rate;
+      // Looking at one thing after the other takes longer than seeing them all.
+      this.t += dt * this.rate * (this.window.stage > this.window.w * 1.5 ? 0.8 : 1);
       if (this.t >= this.ends && !this.held) {
         this.tells.end();
         this.told = 0;
-      } else if (now - this.told > 75) {
+      } else if (now - this.told > 90) {
         this.told = now;
         this.tells.tick(this.t);
       }
