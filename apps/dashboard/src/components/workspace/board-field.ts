@@ -208,7 +208,9 @@ export class BoardField {
 
   private local(e: PointerEvent): Point {
     const r = this.canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
+    // In its own px, also where the whole canvas is shown at another size (the home page).
+    const by = this.w / r.width || 1;
+    return { x: (e.clientX - r.left) * by, y: (e.clientY - r.top) * by };
   }
 
   private open(e: PointerEvent) {

@@ -112,6 +112,7 @@
   position: absolute;
   inset: 0.5rem;
   z-index: 30;
+  transform-origin: 0 0;
 }
 .hn-site {
   display: flex;
@@ -165,28 +166,43 @@
 }
 @media (min-width: 40rem) {
   .hn-built {
-    inset: 9% auto auto 18%;
-    width: 56%;
+    inset: 9% auto auto 9%;
+    width: 60%;
     height: auto;
   }
 }
 @media (min-width: 64rem) {
   .hn-built {
-    inset: 10.5% auto auto 18.5%;
-    width: 52%;
+    inset: 9.5% auto auto 11%;
+    width: 54%;
   }
 }
-@media (prefers-reduced-motion: no-preference) {
-  .hn-built {
-    animation: hn-open 420ms var(--ease-out-soft) 500ms backwards;
-    transform-origin: 40% 30%;
-  }
+
+/* The live canvas, over the picture it goes on from. */
+.hn-live {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  opacity: 0;
+  pointer-events: none;
 }
-@keyframes hn-open {
-  from {
-    opacity: 0;
-    transform: scale(0.86);
-  }
+.hn-live[data-on] {
+  opacity: 1;
+  pointer-events: auto;
+  transition: opacity 300ms ease-out;
+}
+/* A bot leans over what it lets down. */
+.hn-bot {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 100%;
+  transition: transform 500ms var(--ease-out-soft);
+}
+.hn-bot[data-leans] {
+  transform: translateY(5%) rotate(4deg) scale(1.05);
+}
+.hn-seat:last-child .hn-bot[data-leans] {
+  transform: translateY(5%) rotate(-4deg) scale(1.05);
 }
 
 /* The websites. They're somebody's own, so the colours are theirs, the same in dark and light. */
