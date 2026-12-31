@@ -2,16 +2,20 @@
 //! order (GROUP_CONCAT's ORDER BY) are taken care of here, before a state sees them.
 //!
 //! When memory is full, the groups there are go on; rows of others are split by the hash of their
-//! key onto disk, and grouped piece by piece after the rest.
+//! key onto disk, and grouped piece by piece after the rest. Of the groups there are, the values of a
+//! DISTINCT go the same way ([`Beyond`]).
 
+use super::dedup::Dedup;
 use super::many::{Held, Many, Pace};
+use super::sort::Sorter;
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge};
 use super::{BATCH, Cx, one_key, row_key};
-use crate::plan::{Aggregate, Expr};
+use crate::plan::{Aggregate, Expr, Order};
+use crate::typing;
 use mysql_types::agg::State;
 use mysql_types::compare::order;
-use mysql_types::{Env, Result, Row, Type, Value};
+use mysql_types::{Env, Kind, Result, Row, Type, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -26,6 +30,9 @@ pub struct Grouping {
     /// In the order they were met: how many of the keys count, the keys, and the aggregates.
     groups: Vec<Group>,
     charge: Charge,
+    /// The same of the values of a DISTINCT that came already, and those that came when memory was full.
+    seen: Charge,
+    beyond: Option<Beyond>,
     level: u32,
     later: Option<Parts>,
     pieces: Vec<(u32, Run)>,
@@ -35,6 +42,20 @@ pub struct Grouping {
 
 type Group = (usize, Row, Vec<Collected>);
 
+/// Values of a DISTINCT that aren't in their group's set, which grows no more. Which of them are new is found for all aggregates and
+/// groups together, on disk if need be. Each is a row: which aggregate it's for and of which group, how many came before it, and
+/// the aggregate's arguments and order.
+struct Beyond {
+    values: Dedup,
+    came: u64,
+}
+
+/// What stands before the arguments there.
+const BEFORE: usize = 3;
+
+/// One for a group, by its aggregate's and its own place, with its key.
+type Late = (usize, usize, Vec<u8>, Row);
+
 /// An aggregate's rows so far.
 pub struct Collected {
     /// DISTINCT: what came already.
@@ -42,8 +63,9 @@ pub struct Collected {
     /// `None`: the group's first value, once there is one.
     state: Option<State>,
     first: Option<Value>,
-    /// Rows that wait to be put in order.
+    /// Rows that wait to be put in order, and with how many the next look is taken at which of them a text has no use for.
     waiting: Vec<Row>,
+    look: usize,
     /// What is counted for a text's buffer.
     buffer: usize,
 }
@@ -52,7 +74,7 @@ impl Grouping {
     pub fn new(keys: &[Expr], aggregates: &[Aggregate], rollup: bool, budget: &Arc<Budget>) -> Grouping {
         let mut g = Grouping {
             budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Held::new(Charge::new(budget)), groups: Vec::new(),
-            charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), out: None,
+            charge: Charge::new(budget), seen: Charge::new(budget), beyond: None, level: 0, later: None, pieces: Vec::new(), out: None,
         };
         // Without GROUP BY there is one group, of no rows too.
         if keys.is_empty() {
@@ -64,14 +86,14 @@ impl Grouping {
 
     /// A row: its key's values, and for each aggregate its arguments and what it orders by.
     pub async fn add(&mut self, key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
-        let mut bytes = row_key(&key, &self.keys)?;
+        let (mut bytes, mut late) = (row_key(&key, &self.keys)?, Vec::new());
         if self.rollup {
             for level in (0..self.keys.len()).rev() {
                 let mut shorter = key.clone();
                 shorter[level..].fill(Value::Null);
                 let mut bytes = row_key(&shorter, &self.keys)?;
                 bytes.push(level as u8);
-                self.put(level, bytes, shorter, args.clone(), aggregates, env)?;
+                self.put(level, bytes, shorter, args.clone(), aggregates, &mut late, env)?;
             }
             // A NULL that is a value isn't one that stands for all of them.
             bytes.push(self.keys.len() as u8);
@@ -81,14 +103,72 @@ impl Grouping {
             parts.extend(args.iter().map(|a| &a[..]));
             return later.push(&bytes, &parts).await;
         }
-        self.put(self.keys.len(), bytes, key, args, aggregates, env)?;
-        if self.later.is_none() && !self.rollup && !self.keys.is_empty() && (self.charge.is_full() || self.by_key.charge.is_full()) {
-            self.later = Some(Parts::new(&self.budget, self.level));
+        self.put(self.keys.len(), bytes, key, args, aggregates, &mut late, env)?;
+        for (n, at, key, args) in late {
+            let b = self.beyond.as_mut().expect("it is there from when one comes late");
+            b.came += 1;
+            let mut row = Vec::with_capacity(BEFORE + args.len());
+            row.extend([n as u64, at as u64, b.came].map(Value::UInt));
+            row.extend(args);
+            if let Some(row) = b.values.offer(key, row).await? {
+                self.take(row, aggregates, env)?;
+            }
+        }
+        if (self.later.is_none() || self.beyond.is_none()) && (self.charge.is_full() || self.seen.is_full() || self.by_key.charge.is_full()) {
+            if self.beyond.is_none() && aggregates.iter().any(|a| a.distinct) {
+                self.beyond = Some(Beyond { values: Dedup::new(&self.budget), came: 0 });
+            }
+            if self.later.is_none() && !self.rollup && !self.keys.is_empty() {
+                self.later = Some(Parts::new(&self.budget, self.level));
+            }
         }
         Ok(())
     }
 
-    fn put(&mut self, level: usize, bytes: Vec<u8>, mut key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
+    /// A row of [`Beyond`] that is new.
+    fn take(&mut self, mut row: Row, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
+        let args = row.split_off(BEFORE);
+        let (n, at) = (place(&row[0]), place(&row[1]));
+        self.groups[at].2[n].take(&aggregates[n], args, env, &mut self.charge)
+    }
+
+    /// After the last row of the groups there are: the new ones among those that came late.
+    async fn take_late(&mut self, mut late: Beyond, aggregates: &[Aggregate], cx: &mut Cx<'_>) -> Result<()> {
+        // None of them is in the sets.
+        let mut pace = Pace::default();
+        for c in self.groups.iter_mut().flat_map(|g| &mut g.2) {
+            if let Some(seen) = c.seen.take() {
+                seen.let_go().await;
+            }
+            pace.row().await;
+        }
+        self.seen.clear();
+        // They come in any order. A sum of integers doesn't mind; a text does, and the last digits of a DOUBLE.
+        let in_order: Vec<bool> = aggregates.iter().map(|a| a.func.as_ref().is_some_and(|f| !matches!(f.0.state(), State::Count(_) | State::Exact { .. } | State::Bits(_)))).collect();
+        let by = [Order { expr: typing::column(0, Type::int(Kind::BigInt, true), false), desc: false }];
+        let mut sorter = Sorter::new(usize::MAX, &self.budget);
+        while let Some(rows) = late.values.rest().await? {
+            cx.step().await?;
+            for row in rows {
+                if in_order[place(&row[0])] {
+                    sorter.push(vec![row[2].clone()], row, &by).await?;
+                } else {
+                    self.take(row, aggregates, cx.env)?;
+                }
+            }
+        }
+        let mut sorted = sorter.finish(&by).await?;
+        while let Some(rows) = sorted.batch(&by).await? {
+            cx.step().await?;
+            for row in rows {
+                self.take(row, aggregates, cx.env)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "a row and where it goes")]
+    fn put(&mut self, level: usize, bytes: Vec<u8>, mut key: Row, args: Vec<Row>, aggregates: &[Aggregate], late: &mut Vec<Late>, env: &mut Env) -> Result<()> {
         let at = match self.by_key.get(&bytes) {
             Some(at) => *at,
             None => {
@@ -100,8 +180,30 @@ impl Grouping {
                 self.groups.len() - 1
             }
         };
-        for ((c, a), args) in self.groups[at].2.iter_mut().zip(aggregates).zip(args) {
-            c.add(a, args, env, &mut self.charge)?;
+        for (n, ((c, a), args)) in self.groups[at].2.iter_mut().zip(aggregates).zip(args).enumerate() {
+            if !a.distinct {
+                c.take(a, args, env, &mut self.charge)?;
+                continue;
+            }
+            let mut key = Vec::new();
+            if self.beyond.is_some() {
+                key.extend_from_slice(&(n as u32).to_le_bytes());
+                key.extend_from_slice(&(at as u64).to_le_bytes());
+            }
+            let before = key.len();
+            for (v, e) in args.iter().zip(&a.args) {
+                one_key(v, &e.ty, &mut key)?;
+            }
+            if c.has_enough(a) || c.seen.as_ref().is_some_and(|seen| seen.contains(&key[before..])) {
+                continue;
+            }
+            if self.beyond.is_some() {
+                late.push((n, at, key, args));
+                continue;
+            }
+            self.seen.add(key.len() + 48)?;
+            c.seen.get_or_insert_default().insert(key, ());
+            c.take(a, args, env, &mut self.charge)?;
         }
         Ok(())
     }
@@ -136,6 +238,7 @@ impl Grouping {
                     self.pieces.extend(parts.finish().await?.into_iter().flatten().map(|r| (level, r)));
                 }
                 self.charge.clear();
+                self.seen.clear();
                 let Some((level, run)) = self.pieces.pop() else { return Ok(None) };
                 self.level = level;
                 let (mut run, mut pace) = (run.read(), Pace::default());
@@ -148,6 +251,9 @@ impl Grouping {
             }
             self.by_key.empty().await;
             cx.turn().await?;
+            if let Some(late) = self.beyond.take() {
+                self.take_late(late, aggregates, cx).await?;
+            }
             self.out = Some((0, self.finish(cx.env)?.into_iter()));
         }
     }
@@ -175,6 +281,12 @@ impl Grouping {
     }
 }
 
+/// A number that this file put into a row.
+fn place(v: &Value) -> usize {
+    let Value::UInt(n) = v else { unreachable!("it was put there") };
+    *n as usize
+}
+
 /// What a row takes here, in steps of some nanoseconds.
 const ROW: usize = 64;
 
@@ -195,13 +307,33 @@ fn add(state: &mut State, counted: &mut usize, f: &mysql_types::agg::Aggregate, 
     Ok(())
 }
 
+/// So many rows wait before the first look at them.
+const LOOK: usize = 1 << 10;
+
+/// Sort an aggregate's rows by its ORDER BY. The same to that stay as they came.
+fn in_order(rows: &mut [Row], a: &Aggregate, env: &mut Env) -> Result<()> {
+    let from = a.args.len();
+    super::sort_by(rows, &mut env.work, |x, y| {
+        let mut each = a.order.iter().enumerate().map(|(n, o)| {
+            let c = order(&x[from + n], &y[from + n], &o.expr.ty);
+            if o.desc { c.reverse() } else { c }
+        });
+        each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
+    })
+}
+
 impl Collected {
     pub fn new(a: &Aggregate) -> Collected {
-        Collected { seen: a.distinct.then(Many::default), state: a.func.as_ref().map(|f| f.0.state()), first: None, waiting: vec![], buffer: 0 }
+        Collected { seen: None, state: a.func.as_ref().map(|f| f.0.state()), first: None, waiting: vec![], look: LOOK, buffer: 0 }
     }
 
-    /// `row`: the arguments, then what the aggregate orders by.
-    pub fn add(&mut self, a: &Aggregate, mut row: Row, env: &mut Env, charge: &mut Charge) -> Result<()> {
+    /// A text that was cut has no use for more, unless what comes may stand before it.
+    fn has_enough(&self, a: &Aggregate) -> bool {
+        a.order.is_empty() && matches!(self.state, Some(State::Text { cut: true, .. }))
+    }
+
+    /// `row`: the arguments, then what the aggregate orders by. (With DISTINCT it is one that didn't come before.)
+    fn take(&mut self, a: &Aggregate, mut row: Row, env: &mut Env, charge: &mut Charge) -> Result<()> {
         if !a.grouping.is_empty() {
             return Ok(());
         }
@@ -214,27 +346,51 @@ impl Collected {
             }
             return Ok(());
         }
-        if let Some(seen) = &mut self.seen {
-            let mut key = Vec::new();
-            for (v, e) in row.iter().zip(&a.args) {
-                one_key(v, &e.ty, &mut key)?;
-            }
-            if seen.contains(&key) {
-                return Ok(());
-            }
-            charge.add(key.len() + 48)?;
-            seen.insert(key, ());
-        }
         if !a.order.is_empty() {
             charge.keep(&mut row)?;
             self.waiting.push(row);
-            return Ok(());
+            return if self.waiting.len() < self.look { Ok(()) } else { self.cut(a, env, charge) };
         }
         row.truncate(a.args.len());
         self.feed(a, &row, env, charge)
     }
 
-    fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, charge: &mut Charge) -> Result<()> {
+    /// Let go of the rows that a text comes to only once it is as long as it may be.
+    fn cut(&mut self, a: &Aggregate, env: &mut Env, charge: &mut Charge) -> Result<()> {
+        if let (Some(State::Text { .. }), Some(f)) = (&self.state, &a.func) {
+            in_order(&mut self.waiting, a, env)?;
+            // (At least: in another character set four bytes may become one. A row with a NULL adds nothing.)
+            let least = |(v, e): (&Value, &Expr)| match v {
+                Value::Bytes(b) if e.ty.is_string() && e.ty.charset() == f.0.ty.charset() => b.len(),
+                Value::Bytes(b) => b.len() / 4,
+                _ => 1,
+            };
+            let (mut long, separator) = (0, f.0.adds(&[]));
+            let enough = self.waiting.iter().position(|r| {
+                let args = &r[..a.args.len()];
+                if !args.iter().any(Value::is_null) {
+                    long += separator + args.iter().zip(&a.args).map(least).sum::<usize>();
+                }
+                // (The first has no separator before it.)
+                long > env.group_concat_max_len.saturating_add(separator)
+            });
+            for gone in self.waiting.drain(enough.map_or(self.waiting.len(), |n| n + 1)..) {
+                charge.give(super::work::row_size(&gone));
+            }
+        }
+        self.look = LOOK.max(2 * self.waiting.len());
+        Ok(())
+    }
+
+    /// Of the rows it has.
+    pub fn so_far(&self, a: &Aggregate, env: &mut Env) -> Result<Value> {
+        match (&self.state, &a.func) {
+            (Some(state), Some(f)) => state.finish(&f.0, env),
+            _ => Ok(self.first.clone().unwrap_or(Value::Null)),
+        }
+    }
+
+    pub fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, charge: &mut Charge) -> Result<()> {
         env.work.step(ROW)?;
         let (Some(state), Some(f)) = (&mut self.state, &a.func) else { return Ok(()) };
         // Only the ones that keep their rows grow.
@@ -261,13 +417,7 @@ impl Collected {
         let (Some(mut state), Some(f)) = (self.state, &a.func) else { return Ok(self.first.unwrap_or(Value::Null)) };
         let from = a.args.len();
         let (mut waiting, mut counted) = (self.waiting, self.buffer);
-        super::sort_by(&mut waiting, &mut env.work, |x, y| {
-            let mut each = a.order.iter().enumerate().map(|(n, o)| {
-                let c = order(&x[from + n], &y[from + n], &o.expr.ty);
-                if o.desc { c.reverse() } else { c }
-            });
-            each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
-        })?;
+        in_order(&mut waiting, a, env)?;
         if let State::Text { .. } = state && !waiting.is_empty() {
             // How long it gets is known. (The row that is too much is put in before it's cut.)
             let each = || waiting.iter().map(|r| f.0.adds(&r[..from]));
