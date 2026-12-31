@@ -18,8 +18,8 @@
 
 use super::{connections, remote_of, sync};
 use crate::{Code, Error, Result, new_id};
+use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
-use bytes::Bytes;
 use code_forge::Headers;
 use code_sql::{OptionalExtension, params};
 use std::sync::Arc;
@@ -45,17 +45,19 @@ const DELIVERED_KEEP_S: i64 = 30 * 24 * 3600;
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 
 /// `POST /v1/code/hosts/hooks/{repo}`.
-pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body: Bytes) -> Result<StatusCode> {
-    let gone = || Error::NotFound("webhook".into());
-    let r = code.db.repo_by_id(&repo_id)?.ok_or_else(gone)?;
-    let remote = remote_of(&r).filter(|rm| rm.connected).ok_or_else(gone)?;
-    let secret = connections::hook_secret_kept(&code, &r.id)?.ok_or_else(gone)?;
-    let pairs = header_pairs(&headers);
+pub async fn webhook(code: Arc<Code>, repo_id: String, req: Request) -> Result<StatusCode> {
+    // A repo that has no hook answers as one does whose secret is another.
+    let refused = || Error::Unauthorized;
+    let r = code.db.repo_by_id(&repo_id)?.ok_or_else(refused)?;
+    let remote = remote_of(&r).filter(|rm| rm.connected).ok_or_else(refused)?;
+    let secret = connections::hook_secret_kept(&code, &r.id)?.ok_or_else(refused)?;
+    let pairs = header_pairs(req.headers());
     let h = Headers(&pairs);
     let connector = code.host_connector();
-    if connector.verify(remote.kind, &h, &body, &secret).is_err() {
-        return Err(Error::Unauthorized);
-    }
+    connector.verify_headers(remote.kind, &h, &secret).map_err(|_| refused())?;
+    let body = code.intake.read(req).await?;
+    connector.verify(remote.kind, &h, &body.bytes, &secret).map_err(|_| refused())?;
+    let body = code.intake.verified(body).await?;
     if let (Some(said), Some(ours)) = (code_forge::delivery_repository(remote.kind, &h, &body), &remote.id)
         && &said != ours
     {
@@ -69,6 +71,7 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
     let kept: Vec<&(String, String)> = pairs.iter().filter(|(k, _)| keep.iter().any(|w| w.eq_ignore_ascii_case(k))).collect();
     let headers_json = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into());
     let payload = String::from_utf8_lossy(&body).into_owned();
+    drop(body);
     let now = code.db.sql().now_ms()?;
     let until = now + CLAIM_MS;
     let id = code.db.write(|c| {

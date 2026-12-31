@@ -91,6 +91,7 @@ impl From<tokio_postgres::Error> for Failed {
     }
 }
 
+/// (Whether it was a value that the database can't hold, [`Error::Unfit`], is said where it's known what was sent: `PgConn::note_of`.)
 impl From<Failed> for Error {
     fn from(f: Failed) -> Self {
         match f {

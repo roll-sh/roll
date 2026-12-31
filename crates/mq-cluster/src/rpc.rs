@@ -112,12 +112,17 @@ impl Frame {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Req {
     /// blob 0: the message. `passed`: its [`Number`], which a node that doesn't know it doesn't look at.
+    /// `seen` and `generation` are for a delayed exchange, and an older node sends none.
     Publish {
         q: String,
         wait: bool,
         confirm: bool,
         #[serde(default)]
         passed: Option<[u64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        generation: String,
     },
     /// blob 0: consumer arguments (field table).
     Consume { q: String, sub: u64, channel: u64, conn: u64, tag: String, no_ack: bool, exclusive: bool, priority: i32, credit: u32 },
@@ -166,7 +171,7 @@ pub fn number_out(p: &Passed) -> [u64; 3] {
 }
 
 pub fn number_in(number: Option<[u64; 3]>) -> Option<Box<Passed>> {
-    number.map(|[from, n, open]| Box::new(Passed { number: Number { from, n, open }, held: None }))
+    number.map(|[from, n, open]| Box::new(Passed { number: Number { from, n, open }, held: None, seen: 0, generation: String::new() }))
 }
 
 /// A stream offset specification on the wire (`StreamOffset`).

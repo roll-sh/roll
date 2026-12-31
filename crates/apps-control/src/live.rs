@@ -816,6 +816,9 @@ pub struct LiveConfig {
     pub read_again: Duration,
     /// How long one such reading may take: a product that hangs is asked anew the next time.
     pub read_within: Duration,
+    /// How long the first one may take, as an environment is loaded (a restart, a takeover):
+    /// visitors wait for it.
+    pub load_within: Duration,
 }
 
 impl Default for LiveConfig {
@@ -834,6 +837,7 @@ impl Default for LiveConfig {
             cpu_window: Duration::from_secs(60),
             read_again: Duration::from_secs(60),
             read_within: Duration::from_secs(30),
+            load_within: Duration::from_secs(5),
         }
     }
 }
@@ -863,6 +867,8 @@ pub struct EnvLive {
     reads: Mutex<Reads>,
     /// One such reading at a time, which everyone who waits for it shares.
     pub(crate) reading: Arc<tokio::sync::Mutex<()>>,
+    /// The same for its load ([`crate::Apps::load_kept`]).
+    pub(crate) loading: Arc<tokio::sync::Mutex<()>>,
     /// Those of the instances it adopted while their values weren't known, there for as long as
     /// something writes to their logs (one that drains, too).
     unkept: Mutex<Vec<std::sync::Weak<Unkept>>>,
@@ -967,6 +973,7 @@ impl EnvLive {
             held: AtomicBool::new(false),
             reads: Mutex::default(),
             reading: Arc::default(),
+            loading: Arc::default(),
             unkept: Mutex::default(),
             wanted: AtomicU32::new(0),
             backlog: AtomicU64::new(u64::MAX),
@@ -2590,6 +2597,11 @@ impl EnvLive {
             stopped
         };
         self.discard(&stopped).await;
+    }
+
+    /// Whether nothing starts because something it starts with can't be read now.
+    pub(crate) fn waits_for_a_reading(&self) -> bool {
+        self.template().is_some_and(|t| !t.held && startable(&t).is_err())
     }
 
     /// Whether an instance may start: why not, while what it starts with can't be read.

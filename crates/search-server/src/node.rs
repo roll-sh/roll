@@ -507,7 +507,7 @@ pub struct Node {
     /// hold all but one of them and several writing share them evenly.
     fair_write: Option<Arc<FairScheduler>>,
     /// Checks of passwords that have to be hashed.
-    passwords: crate::passwords::Passwords,
+    passwords: Arc<crate::passwords::Passwords>,
     leases: OnceLock<Arc<dyn Leases>>,
     /// Spec updates that arrived while their cluster was loading ([`Node::update_spec`]).
     pending_specs: Mutex<HashMap<String, ClusterSpec>>,
@@ -1815,6 +1815,7 @@ impl Node {
                 return Err(e);
             }
         };
+        let _ = cluster.xpack.password_turns.set(Box::new(crate::passwords::OfCluster { all: self.passwords.clone(), cluster: name.as_str().into() }));
         // The cap as the catalog has it now decides whether its jobs run.
         cluster.jobs.hold(&cluster, spec.spend_capped.is_some());
         // Loaded: its keys are the live cluster's again.

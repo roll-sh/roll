@@ -400,29 +400,52 @@ pub fn checkout_root(m: code_control::prepared::Metrics) {
 
 // ---- the system database ----
 
-/// Every minute from now on (JSON logs only): for how many seconds of it the system database didn't answer, and how many calls ended
-/// for that or were refused.
+/// Every minute from now on (JSON logs only): for how many seconds of it the system database didn't answer, how many calls ended for
+/// that or were refused, and which connections were opened. (The first line has all those of the process' start.)
 pub fn watch_system_database(node: String) {
     if !json_on() {
         return;
     }
     tokio::spawn(async move {
-        let mut before = code_sql::away_so_far();
+        let (mut before, mut had) = (code_sql::away_so_far(), Default::default());
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.tick().await;
         loop {
             tick.tick().await;
-            let now = code_sql::away_so_far();
-            let mut f = Map::new();
-            f.insert("node".into(), node.clone().into());
-            f.insert("service".into(), SERVICE.into());
-            f.insert("SystemDatabaseAway".into(), (now.0 - before.0).into());
-            f.insert("SystemDatabaseRefused".into(), (now.1 - before.1).into());
-            f.insert("_aws".into(), emf(&[("SystemDatabaseAway", "Milliseconds"), ("SystemDatabaseRefused", "Count")], &[&["service"]]));
-            write_line(line("INFO", "metrics", "system database", f));
-            before = now;
+            let (now, opened) = (code_sql::away_so_far(), code_sql::opened_so_far());
+            write_line(line("INFO", "metrics", "system database", system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened)));
+            (before, had) = (now, opened);
         }
     });
+}
+
+type Opened = std::collections::BTreeMap<Arc<str>, code_sql::Opened>;
+
+/// `away`: for how many ms, and how many calls ended for it. `had`: what was `opened` when the last line was written.
+fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &Opened) -> Map<String, Value> {
+    let (mut all, mut pools) = (code_sql::Opened::default(), Map::new());
+    for (pool, now) in opened {
+        let was = had.get(pool).copied().unwrap_or_default();
+        let new = code_sql::Opened { connections: now.connections - was.connections, in_place: now.in_place - was.in_place, took: now.took - was.took };
+        if new.connections > 0 {
+            pools.insert(pool.to_string(), json!({ "opened": new.connections, "in_place": new.in_place, "ms": new.took.as_millis() as u64 }));
+        }
+        all = code_sql::Opened { connections: all.connections + new.connections, in_place: all.in_place + new.in_place, took: all.took + new.took };
+    }
+    let mut f = Map::new();
+    f.insert("node".into(), node.into());
+    f.insert("service".into(), SERVICE.into());
+    let metrics = [
+        ("SystemDatabaseAway", "Milliseconds", away.0),
+        ("SystemDatabaseRefused", "Count", away.1),
+        ("SystemDatabaseOpened", "Count", all.connections),
+        ("SystemDatabaseOpening", "Milliseconds", all.took.as_millis() as u64),
+    ];
+    metrics.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
+    f.insert("opened_in_place".into(), all.in_place.into());
+    f.insert("opened_by".into(), pools.into());
+    f.insert("_aws".into(), emf(&metrics.map(|(name, unit, _)| (name, unit)), &[&["service"]]));
+    f
 }
 
 // ---- roll sqlite and roll mysql ----
@@ -868,6 +891,42 @@ pub fn watch_bodies(access: &Arc<roll_access::Access>) {
     });
 }
 
+/// Publishes how often each product's requests had to wait for room in the last minute, and were refused for want of it, or as too
+/// large (docs/cloud/README.md, "What requests take of a node"). A product without any writes no line.
+pub fn watch_room(room: &Arc<budget::room::Room>) {
+    if !json_on() {
+        return;
+    }
+    let room = Arc::downgrade(room);
+    tokio::spawn(async move {
+        let mut last = std::collections::HashMap::new();
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        loop {
+            tick.tick().await;
+            let Some(room) = room.upgrade() else { return };
+            for p in room.products() {
+                let now = p.crowded();
+                let was = last.insert(p.name, now).unwrap_or_default();
+                if now != was {
+                    write_line(line("INFO", "metrics", "room", room_fields(p.name, now, was)));
+                }
+            }
+        }
+    });
+}
+
+fn room_fields(product: &str, now: budget::room::Crowded, was: budget::room::Crowded) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("service".into(), SERVICE.into());
+    f.insert("product".into(), product.into());
+    let counts = [("RequestsWaited", now.waited - was.waited), ("RequestsRefused", now.refused - was.refused), ("RequestsTooLarge", now.too_large - was.too_large)];
+    for (name, n) in counts {
+        f.insert(name.into(), n.into());
+    }
+    f.insert("_aws".into(), emf(&counts.map(|(name, _)| (name, "Count")), &[&["service", "product"]]));
+    f
+}
+
 fn gate_fields(too_large: u64, busy: u64) -> Map<String, Value> {
     let mut f = Map::new();
     f.insert("service".into(), SERVICE.into());
@@ -882,10 +941,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_system_databases_line_has_what_was_opened_since_the_last() {
+        let of = |connections, in_place, ms: u64| code_sql::Opened { connections, in_place, took: Duration::from_micros(ms * 1000 + 600) };
+        let had = Opened::from([("apps".into(), of(3, 1, 90)), ("code".into(), of(2, 0, 40))]);
+        let now = Opened::from([("apps".into(), of(5, 2, 140)), ("code".into(), of(2, 0, 40)), ("tasks".into(), of(1, 1, 20))]);
+        let f = system_database_fields("n1", (7, 2), &had, &now);
+        check_emf(&f);
+        let numbers = ["SystemDatabaseAway", "SystemDatabaseRefused", "SystemDatabaseOpened", "SystemDatabaseOpening", "opened_in_place"].map(|k| f[k].as_u64().unwrap());
+        assert_eq!(numbers, [7, 2, 3, 70, 2]);
+        assert_eq!(f["opened_by"], json!({ "apps": { "opened": 2, "in_place": 1, "ms": 50 }, "tasks": { "opened": 1, "in_place": 1, "ms": 20 } }));
+        // The first line has everything since the process began.
+        assert_eq!(system_database_fields("n1", (0, 0), &Opened::new(), &had)["SystemDatabaseOpened"], 5);
+    }
+
+    #[test]
     fn the_gates_line_has_its_metrics() {
         let f = gate_fields(2, 1);
         check_emf(&f);
         assert_eq!((&f["GateBodiesTooLarge"], &f["GateBodiesBusy"]), (&json!(2), &json!(1)));
+        let crowded = |waited, refused, too_large| budget::room::Crowded { waited, refused, too_large };
+        let f = room_fields("gate", crowded(5, 2, 1), crowded(3, 2, 0));
+        check_emf(&f);
+        assert_eq!((&f["product"], &f["RequestsWaited"], &f["RequestsRefused"], &f["RequestsTooLarge"]), (&json!("gate"), &json!(2), &json!(0), &json!(1)));
     }
 
     /// Every metric and dimension an EMF record declares is a top-level field of the right type,

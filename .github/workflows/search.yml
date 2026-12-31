@@ -35,6 +35,8 @@ jobs:
           toolchain: ${{ env.RUST }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-web
         with:
           filter: dashboard...
@@ -49,6 +51,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Elasticsearch's rest-resources zip is downloaded at test time into target/ (never
       # committed: it isn't Apache-licensed); OpenSearch's suite is a sparse clone.
       - name: YAML REST suites against search-dev
@@ -87,6 +91,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Elasticsearch 9.5.5
         run: |
           docker run -d --name roll-search-es-ref -m 3g -p 127.0.0.1:9200:9200 \
@@ -119,6 +125,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Client matrix
         run: tests/search/clients/run.sh
       - uses: actions/upload-artifact@v4
@@ -143,6 +151,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: S3 object store (SeaweedFS)
         run: |
           docker run -d --name seaweed -p 8333:8333 chrislusf/seaweedfs server -s3

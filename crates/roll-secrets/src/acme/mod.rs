@@ -320,6 +320,7 @@ impl From<Error> for Problem {
             Error::NotFound(m) => Problem::new("malformed", 404, m),
             Error::Unauthorized(m) | Error::Forbidden(m) => Problem::unauthorized(m),
             Error::Conflict(_, m) | Error::TooMany(m) => Problem::new("rateLimited", 429, m),
+            Error::Db(code_sql::Error::Unfit(why)) => Problem::malformed(why),
             e => {
                 tracing::error!("roll secrets ACME: {e}");
                 Problem::new("serverInternal", 500, "roll couldn't answer this request; try again")
@@ -573,7 +574,7 @@ impl Secrets {
         let gone = || Problem::new("accountDoesNotExist", 400, "no account with that URL on this CA");
         let id = kid.strip_prefix(&format!("{}/acct/", req.base)).ok_or_else(gone)?;
         let row: Option<(String, String, String, String, String)> = self.db.read(|c| {
-            c.query_row("SELECT id, binding_id, jwk, status, contact FROM acme_accounts WHERE id = ? AND ca_id = ?", [id, req.ca], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()
+            c.query_row("SELECT id, binding_id, jwk, status, contact FROM acme_accounts WHERE id = ? AND ca_id = ?", [id, req.ca], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).known()
         })?;
         let (id, binding, jwk, status, contact) = row.ok_or_else(gone)?;
         let jwk = Jwk::parse(&serde_json::from_str(&jwk).unwrap_or_default())?;
@@ -596,7 +597,7 @@ impl Secrets {
                 [binding, ca],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
             )
-            .optional()
+            .known()
         })?;
         let (project, label, names, expires_at, revoked_at, created_by, policy, ca_name, pre, live, device) = row.ok_or_else(|| Problem::unauthorized("no such external account binding on this CA"))?;
         // A deleted project's CA issues nothing (its CRL is still served); it issues again if the

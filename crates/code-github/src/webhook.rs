@@ -9,13 +9,17 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use roll_crypto::sha2::Sha256;
 
+/// The digest in `X-Hub-Signature-256: sha256=<hex>`; `None` for whatever isn't one.
+pub fn signature(header: Option<&str>) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(header?.trim().strip_prefix("sha256=")?, &mut digest).ok()?;
+    Some(digest)
+}
+
 /// Check `X-Hub-Signature-256: sha256=<hex>` against an HMAC-SHA256 of the raw body. The
 /// comparison is constant-time.
 pub fn verify_signature(secret: &[u8], body: &[u8], header: Option<&str>) -> bool {
-    let Some(sig) = header.and_then(|h| h.trim().strip_prefix("sha256=")) else {
-        return false;
-    };
-    let Ok(sig) = hex::decode(sig) else {
+    let Some(sig) = signature(header) else {
         return false;
     };
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {

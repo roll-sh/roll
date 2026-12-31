@@ -26,7 +26,9 @@ runs:
           pnpm=pnpm
         fi
         echo "PNPM_STORE=$("$pnpm" store path)" >> "$GITHUB_ENV"
-    - uses: actions/cache@v4
+    # Only main saves: every pull request starts from its copy, and one of each would push the server's builds out of GitHub's 10 GB.
+    - id: store
+      uses: actions/cache/restore@v4
       with:
         path: ${{ env.PNPM_STORE }}
         key: pnpm-store-${{ inputs.filter || 'all' }}-${{ hashFiles('pnpm-lock.yaml') }}
@@ -35,3 +37,8 @@ runs:
       env:
         FILTER: ${{ inputs.filter }}
       run: pnpm install --frozen-lockfile --prefer-offline ${FILTER:+--filter "$FILTER"}
+    - if: github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.PNPM_STORE }}
+        key: ${{ steps.store.outputs.cache-primary-key }}

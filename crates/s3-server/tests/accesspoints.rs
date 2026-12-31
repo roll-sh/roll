@@ -394,6 +394,31 @@ async fn a_bucket_with_access_points_stays() {
     t.client.delete_bucket().bucket("doors").send().await.unwrap();
 }
 
+/// A public policy is taken only if the bucket's public access block is known not to forbid it.
+#[tokio::test]
+async fn a_public_policy_waits_for_its_buckets_block() {
+    use s3_store::{AccessPointKind::Standard, config::kind::PUBLIC_ACCESS_BLOCK};
+    let t = start().await;
+    let account = t.store.account_id();
+    versioned_bucket(&t, "open").await;
+    let ctl = control_client(t.port, ACCESS, SECRET);
+    let open = PublicAccessBlockConfiguration::builder().block_public_acls(false).ignore_public_acls(false).block_public_policy(false).restrict_public_buckets(false).build();
+    ctl.create_access_point().account_id(&account).name("reader").bucket("open").public_access_block_configuration(open).send().await.unwrap();
+    let policy = format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:{REGION}:{account}:accesspoint/reader/object/*"}}]}}"#);
+    let once = aws_sdk_s3control::Client::from_conf(ctl.config().to_builder().retry_config(aws_sdk_s3control::config::retry::RetryConfig::disabled()).build());
+    let put = async || once.put_access_point_policy().account_id(&account).name("reader").policy(&policy).send().await.map_err(|e| (e.raw_response().unwrap().status().as_u16(), svc_code(&e.into_service_error())));
+    let stored = || t.store.access_point(&account, Standard, "reader").unwrap().unwrap().policy;
+    let blocks = r#"{"block_public_policy":true}"#;
+    for (block, status) in [("not one", 503), (blocks, 403)] {
+        t.store.set_bucket_config("open", PUBLIC_ACCESS_BLOCK, "", Some(block), None).await.unwrap();
+        assert_eq!(put().await.unwrap_err().0, status, "{block}");
+        assert_eq!(stored(), None, "{block}");
+    }
+    t.store.set_bucket_config("open", PUBLIC_ACCESS_BLOCK, "", None, None).await.unwrap();
+    put().await.unwrap();
+    assert!(stored().is_some());
+}
+
 #[tokio::test]
 async fn copy_source_by_access_point() {
     let t = start().await;

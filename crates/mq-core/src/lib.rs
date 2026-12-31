@@ -14,6 +14,7 @@ pub mod delayed;
 pub mod error;
 pub mod exchange;
 pub mod gate;
+pub mod inflow;
 pub mod log;
 pub mod message;
 pub mod meta;
@@ -25,12 +26,14 @@ pub mod transport;
 pub mod value;
 pub mod vhost;
 pub mod wal;
+pub mod whose;
 
 pub use broker::{AwakeGuard, Broker, BrokerConfig, ImportOptions, ImportReport, Skipped};
 pub use error::{AmqpError, Result};
 pub use message::{Message, MessageRef, Properties};
 pub use value::{FieldTable, FieldValue};
 pub use vhost::VHost;
+pub use whose::Whose;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {

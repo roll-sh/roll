@@ -344,7 +344,7 @@ fn expired(u: &Value) -> bool {
 const MAX_BCRYPT_COST: u32 = 14;
 
 /// Checks a password against a stored hash: roll's `{PBKDF2}`, or bcrypt (`$2a$`, `$2b$`, `$2y$`).
-fn verify_hash(password: &str, stored: &str) -> bool {
+pub(super) fn verify_hash(password: &str, stored: &str) -> bool {
     if stored.starts_with("{PBKDF2}") {
         return super::verify_password(password, stored);
     }

@@ -4182,3 +4182,66 @@ async fn a_terms_enum_wildcard_lists_only_what_its_reader_may_enumerate() {
     }
     assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// A new password waits for its turn between what was read and what is written: what somebody else changed meanwhile stays, and
+/// whoever waited hears of it.
+#[tokio::test]
+async fn a_change_that_waited_for_its_turn_undoes_nobody_elses() {
+    use search_es::xpack::security::turns::{Turn, Turns};
+    use std::sync::Arc;
+    struct Line(Arc<tokio::sync::Semaphore>);
+    impl Turns for Line {
+        fn turn(&self) -> std::pin::Pin<Box<dyn Future<Output = Turn> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(self.0.clone().acquire_owned().await.unwrap()) as _) })
+        }
+    }
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("turns") };
+    let c = Arc::new(Cluster::open(cfg, Arc::new(search_es::MemoryStore::new())).await.unwrap());
+    let line = Arc::new(tokio::sync::Semaphore::new(1));
+    assert!(c.xpack.password_turns.set(Box::new(Line(line.clone()))).is_ok());
+    let user = |n: &str| format!("/_plugins/_security/api/internalusers/{n}");
+    let basic = |up: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(up)));
+    for n in ["ann", "bob"] {
+        let (s, v) = call(&c, "PUT", &user(n), r#"{"password":"Mt-pass-1234!","backend_roles":["one"]}"#, None).await;
+        assert!(s < 300, "{}", v.to_json());
+    }
+    let later = |method: &'static str, uri: &str, body: &'static str, auth: Option<String>| {
+        let (c, uri) = (c.clone(), uri.to_string());
+        tokio::spawn(async move { call_as(&c, method, &uri, body, auth).await.0 })
+    };
+    let roles = async |n: &str| call(&c, "GET", &user(n), "", None).await.1.get(n).and_then(|u| u.get("backend_roles")).map(Value::to_json);
+    let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+
+    // Bob's password and roles are changed in one request, which waits; meanwhile his roles are taken away.
+    let held = line.clone().acquire_owned().await.unwrap();
+    let both = r#"[{"op":"add","path":"/bob/password","value":"Mt-pass-5678!"},{"op":"add","path":"/bob/description","value":"b"}]"#;
+    let waits = later("PATCH", "/_plugins/_security/api/internalusers", both, None);
+    settle().await;
+    let (s, v) = call(&c, "PATCH", &user("bob"), r#"[{"op":"replace","path":"/backend_roles","value":[]}]"#, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    drop(held);
+    assert_eq!(waits.await.unwrap(), 409);
+    assert_eq!(roles("bob").await.as_deref(), Some("[]"));
+
+    // Another user's change is no reason.
+    let held = line.clone().acquire_owned().await.unwrap();
+    let waits = later("PATCH", "/_plugins/_security/api/internalusers", both, None);
+    settle().await;
+    assert_eq!(call(&c, "PATCH", &user("ann"), r#"[{"op":"replace","path":"/backend_roles","value":["two"]}]"#, None).await.0, 200);
+    drop(held);
+    assert_eq!(waits.await.unwrap(), 200);
+    assert_eq!(roles("ann").await.as_deref(), Some(r#"["two"]"#));
+
+    // Ann changes her password herself, and an admin gives her another one first.
+    let account = "/_plugins/_security/api/account";
+    let ann = basic("ann:Mt-pass-1234!");
+    assert_eq!(call_as(&c, "GET", account, "", ann.clone()).await.0, 200);
+    let held = line.clone().acquire_owned().await.unwrap();
+    let waits = later("PUT", account, r#"{"current_password":"Mt-pass-1234!","password":"Mt-pass-hers1!"}"#, ann);
+    settle().await;
+    let hash = search_es::xpack::security::hash_password("Mt-pass-admins1!");
+    assert_eq!(call(&c, "PATCH", &user("ann"), &format!(r#"[{{"op":"add","path":"/hash","value":"{hash}"}}]"#), None).await.0, 200);
+    drop(held);
+    assert_eq!(waits.await.unwrap(), 400);
+    assert_eq!(call_as(&c, "GET", account, "", basic("ann:Mt-pass-admins1!")).await.0, 200);
+}
