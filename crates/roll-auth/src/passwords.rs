@@ -177,6 +177,9 @@ mod tests {
         assert!((WAIT..WAIT * 3).contains(&began.elapsed()), "{:?}", began.elapsed());
         work.let_go();
         assert_eq!(line.run(Who::Known, || 7).await, Ok(7));
-        assert_eq!(work.done.load(Ordering::SeqCst), CHECKS);
+        // (The first of them to end gave its turn; the others may take a moment more.)
+        while work.done.load(Ordering::SeqCst) < CHECKS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
