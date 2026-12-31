@@ -168,9 +168,12 @@ It follows `redis-server`:
     parsed to. One that needs more is a `ValidationException` that asks for smaller batches. 25
     items of 400 KB count as about 20 to 30 MB, 25 embeddings of 3,072 numbers as 44 MB, and 25
     items with 5,000 small attributes each as 89 MB.
-  - One database's requests over HTTP have 128 MB at a time, and a node's 512 MB. A DynamoDB
-    request that finds no room in five seconds hears `RequestLimitExceeded`, which SDKs try again,
-    and CQL over HTTP answers 503.
+  - One database's requests over HTTP have 128 MB at a time, and a node's 384 MB. While bodies
+    arrive they have a room of their own: 32 MB for one database, 112 MB for a node, and for
+    bodies of at most 64 KB another, 4 MB and 16 MB. The slowest line that works sends 64 KB a
+    second over the whole of a body, and never stops for 10 seconds. A DynamoDB request that is
+    slower, or finds no room in time, hears `RequestLimitExceeded`, which SDKs try again; CQL over
+    HTTP answers 408 and 503.
   - Until its login a CQL connection sends messages of 64 KiB at most, and 100 of them.
   - A password in the ScyllaDB dialect has at most 1,024 bytes. A stored hash has at most a bcrypt
     cost of 14 or 1,000,000 rounds of SHA-crypt, and an `auth_bcrypt_log2_rounds` over 14 counts

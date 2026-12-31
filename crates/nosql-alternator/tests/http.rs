@@ -626,6 +626,15 @@ async fn signature_failures() {
             "{h}"
         );
     }
+    // Whoever isn't let in hears that, whatever the body is, and it isn't unpacked.
+    for (mut r, want) in [
+        (api("ListTables", "{}"), "MissingAuthenticationTokenException"),
+        (signed("ListTables", "{}", "alice", "wrong", &now), "UnrecognizedClientException"),
+        (signed("ListTables", "{}", "alice", "s3cret", &now), "InternalServerError"),
+    ] {
+        r.headers.push(("Content-Encoding".into(), "gzip".into()));
+        assert_eq!(error_type(&a.handle(r).await), want);
+    }
     // The health check needs no signature.
     assert_eq!(a.handle(req("GET", "/", &[], "")).await.status, 200);
 }

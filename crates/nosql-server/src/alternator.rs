@@ -13,9 +13,9 @@
 //!   expiration scanner, which stops when the database is unloaded.
 //! - **Metrics.** API requests count in the database's [`Metrics`] (`requests`,
 //!   `alternator_requests`, `alternator_errors`, bytes in and out).
-//! - **Bodies.** A request that its headers alone don't let in is answered before its body is looked at. The others' bodies, what
-//!   they unpack to and what that is parsed to have 512 MB of a node, 128 MB of it for one database: one that finds no room in five
-//!   seconds hears `RequestLimitExceeded`, which SDKs try again, and one that needs more than 128 MB alone a `ValidationException`.
+//! - **Bodies.** A request that its headers alone don't let in is answered before its body is looked at. The others' bodies have
+//!   128 MB of a node while they arrive (16 of them for small ones), 32 MB of it for one database. Once their signature is right they, what they unpack to and
+//!   what that is parsed to have 384 MB, 128 MB of it for one database. One that finds no room in time hears `RequestLimitExceeded`, which SDKs try again, and one that needs more than 128 MB alone a `ValidationException`.
 //! - **HTTPS.** [`serve_tls`] terminates TLS (ScyllaDB's `alternator_https_port`).
 
 use std::net::SocketAddr;
@@ -203,6 +203,8 @@ fn busy(why: impl std::fmt::Display) -> Error {
 
 /// What a request holds, counted among the node's.
 struct Counted {
+    /// Its body's, until it has a place at work.
+    arrived: Option<Hold>,
     place: Hold,
     kicked: watch::Receiver<bool>,
 }
@@ -222,9 +224,11 @@ impl Room for Counted {
         tokio::select! {
             biased;
             // The lease keeps the database here, and that doesn't wait for room.
-            _ = self.kicked.wait_for(|k| *k) => Err(busy(OpenError::Closing)),
-            r = body::more(&mut self.place, n) => r.map_err(busy),
+            _ = self.kicked.wait_for(|k| *k) => return Err(busy(OpenError::Closing)),
+            r = body::more(&mut self.place, n) => r.map_err(busy)?,
         }
+        self.arrived = None;
+        Ok(())
     }
 }
 
@@ -267,7 +271,8 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
         c.note(&lease, r.peer, r.header("user-agent"), tls);
     }
     let api = matches!(nosql_alternator::http::route(&r.method, &r.path), Route::Api);
-    let mut room = Counted { place: body::place(lease.id(), &body), kicked: lease.kicked() };
+    let (mut arriving, place) = body::places(lease.id(), &body);
+    let mut room = Counted { arrived: None, place, kicked: lease.kicked() };
     let mut refused = if api { alt.refuses(&r).await } else { None };
     if refused.is_some() || !api {
         // (Nothing else has a use for a body.)
@@ -278,10 +283,10 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
             biased;
             // The lease keeps the database here, and that doesn't wait for a body.
             _ = kicked.wait_for(|k| *k) => return unavailable(&OpenError::Closing),
-            taken = body::read(body, MAX_REQUEST_BYTES, &mut room.place) => taken,
+            taken = body::read(body, MAX_REQUEST_BYTES, &mut arriving) => taken,
         };
         match taken {
-            Ok(body) => r.body = body,
+            Ok(body) => (r.body, room.arrived) = (body, Some(arriving)),
             Err(Refused::TooLarge) => refused = Some(alt.error(&r, &payload_too_large())),
             Err(why) => refused = Some(alt.error(&r, &busy(why))),
         }
