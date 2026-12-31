@@ -81,13 +81,19 @@ enum Adds {
 }
 
 /// A UNION ALL, in FROM or of an IN: PostgreSQL merges its arms into the query without a mark (pull_up_simple_union_all), and a recheck
-/// reads them again whole.
+/// reads them again whole. So where a semi join has them made unique, too (create_unique_paths); a DISTINCT over them in the query is a subquery's.
 fn union_all(p: &Plan) -> bool {
+    fn arms(p: &Plan) -> bool {
+        match p {
+            Plan::Append { inh: None, pw: None, .. } => true,
+            Plan::SetOp { kind, all, .. } => *all && *kind == crate::sql::plan::SetOpKind::Union,
+            Plan::Barrier { input, secure: false, .. } | Plan::Project { input, .. } => arms(input),
+            _ => false,
+        }
+    }
     match p {
-        Plan::Append { inh: None, pw: None, .. } => true,
-        Plan::SetOp { kind, all, .. } => *all && *kind == crate::sql::plan::SetOpKind::Union,
-        Plan::Barrier { input, secure: false, .. } | Plan::Project { input, .. } => union_all(input),
-        _ => false,
+        Plan::Distinct { input, .. } => arms(input),
+        p => arms(p),
     }
 }
 
@@ -367,9 +373,9 @@ pub struct Copies {
 pub struct KeptCopies(Vec<(Arc<Plan>, Arc<Plan>, Arc<Copies>)>);
 
 impl KeptCopies {
-    /// `input` with its copies. None: it is run as it is.
+    /// `input` with its copies, and its semi joins' inner sides stored where they can't be read twice (`stored`). None: it is run as it is.
     pub fn of(&mut self, input: &Arc<Plan>) -> Option<(Arc<Plan>, Arc<Copies>)> {
-        if !copies_any(input) {
+        if !copies_any(input) && !stores_any(input) {
             return None;
         }
         // (The plan itself: held here, so that no other is where it was.)
@@ -412,6 +418,13 @@ pub struct RowMarks {
     pub copies: Copies,
 }
 
+impl Copies {
+    /// Where `with_copies` put the other sources' rows (their columns in the row it gives).
+    pub fn copied(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rows.iter().flat_map(|r| r.cols.iter().chain(&r.flags).copied())
+    }
+}
+
 impl RowMarks {
     pub fn column(&self, c: usize) -> Option<usize> {
         self.map.get(c).copied()
@@ -435,11 +448,13 @@ pub fn with_rows(plan: &Plan) -> Option<(Plan, RowMarks)> {
     Some((p, marks))
 }
 
+/// Whether `p` is a semi join's inner side made unique, for a plain join.
+fn unique(p: &Plan) -> bool {
+    matches!(p, Plan::Distinct { .. }) || matches!(p, Plan::Project { input, .. } if unique(input))
+}
+
 /// Whether a sub-select of the level's WHERE clause was made a join of it (pull_up_sublinks).
 pub fn pulled_up(source: &Plan) -> bool {
-    fn unique(p: &Plan) -> bool {
-        matches!(p, Plan::Distinct { .. }) || matches!(p, Plan::Project { input, .. } if unique(input))
-    }
     match source {
         Plan::Join { kind: JoinKind::Semi, .. } => true,
         Plan::Join { left, right, .. } => [left, right].into_iter().any(|p| unique(p) || pulled_up(p)),
@@ -460,9 +475,108 @@ pub fn locks_rows(p: &Plan) -> bool {
 /// such source, or the keys didn't go up either.
 fn with_copies(input: &Arc<Plan>) -> Option<(Arc<Plan>, Copies)> {
     MADE.set(Some(Vec::new()));
-    let r = copied_up(input);
-    let nodes = MADE.take().unwrap_or_default();
-    r.map(|(p, c)| (p, Copies { nodes, ..c }))
+    let stored = stores_any(input).then(|| stored(input));
+    let first = MADE.replace(Some(Vec::new())).unwrap_or_default();
+    let r = copied_up(stored.as_ref().unwrap_or(input));
+    let mut nodes = MADE.take().unwrap_or_default();
+    // (Those made of one that was made count as the first.)
+    for n in &mut nodes {
+        n.1 = first.iter().find(|f| f.0 == n.1).map_or(n.1, |f| f.1);
+    }
+    nodes.extend(first);
+    match (r, stored) {
+        (Some((p, c)), _) => Some((p, Copies { nodes, ..c })),
+        (None, Some(p)) => Some((p, Copies { nodes, ..Copies::default() })),
+        (None, None) => None,
+    }
+}
+
+/// Which sides of join `p` `stored` stores: a semi join's inner one, made unique or not, that calls something volatile and reads nothing of the other.
+fn stores(p: &Plan) -> [bool; 2] {
+    let Plan::Join { kind, left, right, params, .. } = p else { return [false; 2] };
+    let once = |p: &Plan| super::plan_volatile_deep(p) && !crate::exec::reads_enclosing(p, 0);
+    [unique(left) && once(left), (*kind == JoinKind::Semi || unique(right)) && params.is_empty() && once(right)]
+}
+
+fn stores_any(p: &Plan) -> bool {
+    match p {
+        Plan::Join { left, right, .. } => stores(p) != [false; 2] || stores_any(left) || stores_any(right),
+        Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::ProjectSet { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } => stores_any(input),
+        Plan::With { body, .. } => stores_any(body),
+        _ => false,
+    }
+}
+
+/// `plan` with each inner side that `stores` names read as a WITH query is, once: a recheck looks the row joined up in what it gave (its ROW_MARK_COPY), and
+/// reading it again gives others.
+fn stored(plan: &Arc<Plan>) -> Arc<Plan> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new((1 << 39) + (1 << 37));
+    fn go(p: &Arc<Plan>, ctes: &mut Vec<(usize, Arc<Plan>)>) -> Arc<Plan> {
+        if !stores_any(p) {
+            return p.clone();
+        }
+        let mut new = (**p).clone();
+        match &mut new {
+            Plan::Join { left, right, .. } => {
+                for (side, stores) in [left, right].into_iter().zip(stores(p)) {
+                    *side = if stores {
+                        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let ncols = crate::sql::binder::plan_width(side);
+                        ctes.push((id, side.clone()));
+                        Arc::new(Plan::CteScan { id, ncols, name: String::new(), alias: String::new(), cols: vec![String::new(); ncols], rti: Default::default() })
+                    } else {
+                        go(side, ctes)
+                    };
+                }
+            }
+            Plan::With { body, .. } => *body = go(body, ctes),
+            q => crate::sql::explain::plan_inputs_mut(q).into_iter().for_each(|c| *c = go(c, ctes)),
+        }
+        made(p, new)
+    }
+    let mut ctes = Vec::new();
+    let body = go(plan, &mut ctes);
+    let names = vec![String::new(); ctes.len()];
+    Arc::new(Plan::With { ctes, body, names })
+}
+
+/// `plan` (`with_rows`'s) to look a joined row up again: the conditions of its level that call something volatile held for it, and what its list
+/// has of such isn't asked for.
+pub fn looked_up(plan: &Plan) -> Plan {
+    fn calm(e: &mut Option<Expr>) {
+        let Some(all) = e.take() else { return };
+        let mut quals = Vec::new();
+        crate::sql::binder::optimize::conjuncts(all, &mut quals);
+        quals.retain(|q| !crate::exec::epq::asks_volatile(q));
+        *e = quals.into_iter().reduce(|a, b| Expr::And(vec![a, b]));
+    }
+    let mut new = plan.clone();
+    match &mut new {
+        Plan::Scan(s) => calm(&mut s.filter),
+        Plan::Filter { input, pred } => {
+            let input = Arc::new(looked_up(input));
+            let mut pred = Some(pred.clone());
+            calm(&mut pred);
+            return match pred {
+                Some(pred) => Plan::Filter { input, pred },
+                None => Arc::unwrap_or_clone(input),
+            };
+        }
+        Plan::Project { input, exprs } => {
+            *input = Arc::new(looked_up(input));
+            for e in exprs.iter_mut().filter(|e| crate::exec::epq::asks_volatile(e)) {
+                *e = Expr::Const(crate::types::Value::Null, e.ty());
+            }
+        }
+        Plan::Join { left, right, cond, .. } => {
+            *left = Arc::new(looked_up(left));
+            *right = Arc::new(looked_up(right));
+            calm(cond);
+        }
+        Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } | Plan::With { body: input, .. } => *input = Arc::new(looked_up(input)),
+        _ => {}
+    }
+    new
 }
 
 fn copied_up(input: &Arc<Plan>) -> Option<(Arc<Plan>, Copies)> {

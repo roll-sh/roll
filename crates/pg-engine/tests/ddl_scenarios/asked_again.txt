@@ -4496,3 +4496,57 @@ s1: BEGIN
 s1: INSERT INTO leaf VALUES (1)
 s2: UPDATE t SET k = 5 WHERE id = 1
 s1: COMMIT
+
+== FOR UPDATE, the row of a volatile function in the list stays the one found
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 1; UPDATE t SET amount = 7 WHERE id = 1
+s2: SELECT id FROM t WHERE k IN (SELECT gp()) FOR UPDATE
+s1: COMMIT
+
+== FOR UPDATE, the row of a volatile function in the list isn't another one
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE t SET k = 4 WHERE id = 1
+s2: SELECT id FROM t WHERE k IN (SELECT gp()) FOR UPDATE
+s1: COMMIT
+
+== FOR UPDATE, beside a volatile condition an IN's row isn't another one
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE t SET k = 4 WHERE id = 1
+s2: SELECT id FROM t WHERE k IN (SELECT generate_series(1, 4)) AND hs(2) FOR UPDATE
+s1: COMMIT
+
+== FOR UPDATE, a UNION ALL is read again whole
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE t SET k = 4 WHERE id = 1
+s2: SELECT id FROM t WHERE k IN (SELECT id FROM onoff WHERE yes UNION ALL SELECT 99) FOR UPDATE
+s1: COMMIT
+
+== FOR UPDATE, a DISTINCT over a UNION ALL isn't
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE t SET k = 4 WHERE id = 1
+s2: SELECT id FROM t WHERE k IN (SELECT DISTINCT id FROM (SELECT id FROM onoff WHERE yes UNION ALL SELECT 99) q) FOR UPDATE
+s1: COMMIT
+
+== an EXISTS with something volatile in a sub-select isn't a join
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE t SET k = 9 - k WHERE id IN (2, 3)
+s2: SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND (SELECT count(*) FROM gp() v WHERE v = o.id) = 1) FOR UPDATE
+s1: COMMIT
+
+== an EXISTS with something volatile in a sub-select: the plan
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND (SELECT count(*) FROM gp() v WHERE v = o.id) = 1)
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND (SELECT count(*) FROM gp() v WHERE v = o.id) = 1)
+
+== an EXISTS whose row is found by a sub-select over the row outside keeps that row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: WITH d AS (DELETE FROM t WHERE EXISTS (SELECT 1 FROM gp() o WHERE o = (SELECT t.k)) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+s1: COMMIT

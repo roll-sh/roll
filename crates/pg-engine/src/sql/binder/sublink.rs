@@ -1034,6 +1034,10 @@ fn exists_join(
     anti: bool,
     bound: &[crate::sql::paths::BoundTree],
 ) -> Option<Plan> {
+    // (Its WHERE clause calls something volatile, perhaps in a sub-select's FROM.)
+    if sub.joined == crate::sql::expr::Joined::Apart {
+        return None;
+    }
     // simplify_EXISTS_query: the select list and a positive constant LIMIT don't matter.
     let mut p: &Plan = &sub.plan;
     let mut limited = false;
