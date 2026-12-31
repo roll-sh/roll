@@ -34,6 +34,8 @@ enum Fate {
     LostAfter,
     /// The two are of two versions: neither hears or says anything first.
     Old,
+    /// It goes to this node: the one that had the project, as the first remembers it.
+    To(usize),
 }
 
 /// A node's connections to others: who was called, and for what.
@@ -107,19 +109,23 @@ impl Fleet {
         let s = signer.clone();
         let hops = Arc::new(Hops::default());
         let h = hops.clone();
+        let known: Vec<String> = self.nodes.iter().map(|n| n.api.clone()).collect();
         control
             .join(
                 cluster.clone(),
-                Arc::new(move |to: pg_control::cluster::HopTo| {
+                Arc::new(move |mut to: pg_control::cluster::HopTo| {
                     let s = s.clone();
                     let fate = h.fates.lock().unwrap().pop_front();
+                    if let Some(Fate::To(i)) = fate {
+                        to.node = known[i].clone();
+                    }
                     h.made.lock().unwrap().push((to.node.clone(), to.host.clone()));
                     Box::pin(async move {
                         let says: Option<&[u8]> = match fate {
                             Some(Fate::Lost) => Some(b""),
                             Some(Fate::LostStarting) => Some(b"H"),
                             Some(Fate::LostAfter) => Some(b"HG"),
-                            Some(Fate::Old) | None => None,
+                            Some(Fate::Old | Fate::To(_)) | None => None,
                         };
                         if let Some(says) = says {
                             let (near, mut far) = tokio::io::duplex(1 << 12);
@@ -241,6 +247,9 @@ async fn every_node_reaches_the_owner() {
         reconciler::scale(&n.control, &mut Default::default()).await.unwrap();
     }
     assert_eq!(f.nodes[1].control.endpoint_or_404(&ep.id).unwrap().state, EndpointState::Running);
+    // What nodes ask each other is for nobody else, whatever it says.
+    let r = reqwest::Client::new().post(format!("{}/internal/postgres/sql", f.nodes[0].api)).body("x").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
 
     // A cancel request comes in on a connection of its own, at any node: here, one that has
     // nothing to do with the query's.
@@ -268,6 +277,28 @@ async fn a_drained_node_hands_its_projects_over() {
         assert_eq!(count(&n.connect(&project, &ep).await).await, 500);
     }
     assert_eq!(f.owner(&project.id), Some(1));
+}
+
+/// A node remembers for a moment who had a project. Clients that it sends there while the project is another's already come to that one
+/// without noticing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_follows_a_project_that_moved() {
+    let Some(f) = Fleet::new("follows", 3).await else { return };
+    let (project, ep) = f.project(0).await;
+    let c = f.nodes[0].connect(&project, &ep).await;
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)").await.unwrap();
+    f.nodes[0].cluster.drain(Duration::from_secs(30)).await;
+    assert_eq!(count(&f.nodes[1].connect(&project, &ep).await).await, 1);
+    let owner = f.owner(&project.id).expect("an owner");
+    let first = &f.nodes[3 - owner];
+    first.hops.made.lock().unwrap().clear();
+    first.hops.fates.lock().unwrap().extend([Fate::To(0); 10]);
+    let begun = Instant::now();
+    let starts = (0..10).map(|_| async { count(&first.connect(&project, &ep).await).await });
+    assert_eq!(futures::future::join_all(starts).await, [1; 10]);
+    assert!(begun.elapsed() < Duration::from_secs(5), "they waited {:?}", begun.elapsed());
+    let to = |i: usize| first.hops.made.lock().unwrap().iter().filter(|(node, _)| *node == f.nodes[i].api).count();
+    assert_eq!((to(0), to(owner)), (10, 10), "each asked the old one once");
 }
 
 /// A start whose node is gone before a compute had it goes to the owner after all. Not one that a compute may have had. And a cancel request

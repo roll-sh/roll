@@ -36,6 +36,7 @@ use redis_server::node::{Owner, Refused, Tenure};
 use redis_server::preauth::{self, FirstAuth};
 use roll_cluster::{Cluster, Guard, Node, Route, while_client_is_there};
 use roll_edge::splice::{Hop, Signer};
+use roll_sign_in::{Place, SignIns};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -162,12 +163,17 @@ pub struct Front {
     signer: Signer,
     /// The address shown for spliced connections (`CLIENT LIST`'s `laddr`).
     pub public: SocketAddr,
+    /// The clients of connections that other nodes passed on, until they have signed in.
+    sign_ins: Arc<SignIns>,
 }
+
+/// So long a client has to sign in.
+pub const SIGNS_IN: Duration = Duration::from_secs(30);
 
 impl Front {
     /// `secret` is the cluster's (it signs the hop to the owner).
     pub fn new(control: Arc<Control>, secret: &str, public: SocketAddr) -> anyhow::Result<Arc<Self>> {
-        Ok(Arc::new(Self { control, signer: Signer::new(secret)?, public }))
+        Ok(Arc::new(Self { control, signer: Signer::new(secret)?, public, sign_ins: SignIns::new("redis, passed on", roll_sign_in::MANY) }))
     }
 
     fn dir(&self) -> Arc<dyn Directory> {
@@ -175,9 +181,9 @@ impl Front {
     }
 
     /// Serve a client connection (TLS done; `sni` is its server name).
-    pub async fn serve<S: Portable>(self: Arc<Self>, mut stream: S, peer: SocketAddr, local: SocketAddr, sni: Option<String>, fd: i64) {
+    pub async fn serve<S: Portable>(self: Arc<Self>, mut stream: S, peer: SocketAddr, local: SocketAddr, sni: Option<String>, fd: i64, place: Option<Place>) {
         let Some(cluster) = self.control.cluster().cloned() else {
-            return redis_server::conn::serve_with(stream, peer, local, self.dir(), sni, fd).await;
+            return redis_server::conn::serve_placed(stream, peer, local, self.dir(), sni, fd, place).await;
         };
         let domain = self.control.node.cfg.domain.clone();
         let (db, mut first) = match sni.as_deref().and_then(|s| redis_server::node::sni_db(s, domain.as_deref())) {
@@ -188,6 +194,7 @@ impl Front {
                 FirstAuth::Closed => return,
             },
         };
+        let waits = place.as_ref().map(Place::waits_for_us);
         // Unknown databases are answered here (WRONGPASS), and so is one that is still moving
         // after a lease's length (LOADING).
         let hop = match db.as_deref().and_then(|db| Some((db, self.control.key_of(db)?))) {
@@ -200,8 +207,13 @@ impl Front {
             }
             None => None,
         };
+        drop(waits);
         match hop {
             Some(mut owner) => {
+                // The owner signs it in, and gives it a place of its own there.
+                if let Some(p) = place {
+                    p.signed_in();
+                }
                 let r = async {
                     owner.write_all(&first).await?;
                     tokio::io::copy_bidirectional(&mut stream, &mut owner).await
@@ -210,8 +222,8 @@ impl Front {
                     tracing::debug!(error = %e, "redis: spliced connection ended");
                 }
             }
-            None if first.is_empty() => redis_server::conn::serve_with(stream, peer, local, self.dir(), sni, fd).await,
-            None => redis_server::conn::serve_with(Fixed(roll_edge::stream::Prefixed::new(first.freeze(), stream)), peer, local, self.dir(), sni, fd).await,
+            None if first.is_empty() => redis_server::conn::serve_placed(stream, peer, local, self.dir(), sni, fd, place).await,
+            None => redis_server::conn::serve_placed(Fixed(roll_edge::stream::Prefixed::new(first.freeze(), stream)), peer, local, self.dir(), sni, fd, place).await,
         }
     }
 
@@ -261,7 +273,8 @@ impl Front {
                 return;
             }
         }
-        redis_server::conn::serve_with(Fixed(io), hop.client, self.public, self.dir(), hop.sni, -1).await
+        let place = Place::from(self.sign_ins.enter(hop.client.ip(), SIGNS_IN));
+        redis_server::conn::serve_placed(Fixed(io), hop.client, self.public, self.dir(), hop.sni, -1, Some(place)).await
     }
 
     /// Accept RESP connections forever (TLS and the PROXY protocol as `opts` says), each through
@@ -285,9 +298,9 @@ impl Front {
                     Some(acceptor) => {
                         let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await else { return };
                         let sni = tls.get_ref().1.server_name().map(str::to_ascii_lowercase);
-                        me.serve(tls, peer, local, sni, fd).await
+                        me.serve(tls, peer, local, sni, fd, None).await
                     }
-                    None => me.serve(sock, peer, local, None, fd).await,
+                    None => me.serve(sock, peer, local, None, fd, None).await,
                 }
             });
         }
@@ -322,7 +335,7 @@ pub fn internal_router(control: Arc<Control>) -> axum::Router {
 async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next: Next) -> Response {
     let Some(cluster) = control.cluster().cloned() else { return next.run(req).await };
     let token = redis_server::http::token(req.headers(), req.uri()).unwrap_or_default();
-    let auth = AuthRequest { user: None, password: token.as_bytes(), sni: None, client: None, command: b"auth" };
+    let auth = AuthRequest { user: None, password: token.as_bytes(), sni: None, client: None, command: b"auth", place: None };
     let Some(key) = redis_server::node::route(&auth, None).and_then(|(db, _, _)| control.key_of(&db)) else { return next.run(req).await };
     // Sent on, it lands on the owner's internal API, under REST_FORWARDED.
     let original = req.uri().clone();

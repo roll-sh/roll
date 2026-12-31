@@ -2,6 +2,8 @@
 //! through `mq-core`, or on a remote broker over AMQP 0-9-1 (lapin, `amqp://` or `amqps://`).
 
 use crate::convert::{self, short};
+use crate::frames::{self, Held, Link};
+use crate::share::{self, Share};
 use crate::uri::Target;
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
@@ -84,15 +86,17 @@ struct LocalSink {
     inflight: AtomicU32,
     prefetch: u32,
     active: AtomicBool,
+    has: Mutex<share::Held>,
 }
 
 impl ConsumerSink for LocalSink {
     fn has_credit(&self) -> bool {
-        self.active.load(Ordering::Acquire) && (self.prefetch == 0 || self.inflight.load(Ordering::Acquire) < self.prefetch)
+        self.active.load(Ordering::Acquire) && (self.prefetch == 0 || self.inflight.load(Ordering::Acquire) < self.prefetch) && !self.has.lock().is_full()
     }
 
     fn deliver(&self, d: Delivery) {
         self.inflight.fetch_add(1, Ordering::AcqRel);
+        self.has.lock().add(d.seq, Share::new(d.msg.body.len()));
         let _ = self.tx.send(Event::Delivery(d));
     }
 
@@ -103,7 +107,8 @@ impl ConsumerSink for LocalSink {
 
 /// A connection to a remote broker.
 pub struct Remote {
-    conn: Connection,
+    conn: Arc<Connection>,
+    flow: Link,
     ch: lapin::Channel,
     name: String,
     confirms: bool,
@@ -130,13 +135,15 @@ impl Session {
             Target::Remote { uri, .. } => {
                 let props = ConnectionProperties::default().with_connection_name(label.into());
                 let address = address(uri).map_err(|e| anyhow!("{}: {e}", crate::uri::redact(uri)))?;
-                let conn = tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect_uri(address, props))
+                let largest = broker.config.max_message_size;
+                let (conn, flow) = tokio::time::timeout(CONNECT_TIMEOUT, frames::connect(address, props, largest, FRAME_MAX))
                     .await
                     .map_err(|_| anyhow!("timed out connecting to {}", crate::uri::redact(uri)))?
                     .with_context(|| format!("connecting to {}", crate::uri::redact(uri)))?;
                 let ch = conn.create_channel().await?;
                 Ok(Session::Remote(Box::new(Remote {
-                    conn,
+                    conn: Arc::new(conn),
+                    flow,
                     ch,
                     name: label.to_string(),
                     confirms: false,
@@ -167,7 +174,7 @@ impl Session {
                 }
             },
             Session::Remote(r) => {
-                if let Some(n) = r.passive_queue(name).await {
+                if let Some(n) = passive_queue(r.conn.clone(), name.to_string()).await {
                     return Ok(n);
                 }
                 let opts = QueueDeclareOptions { durable: true, ..Default::default() };
@@ -181,7 +188,7 @@ impl Session {
     pub async fn queue_len(&mut self, name: &str) -> Option<u64> {
         match self {
             Session::Local(l) => l.vh.queue(name).map(|q| q.shared.ready.load(Ordering::Relaxed)),
-            Session::Remote(r) => r.passive_queue(name).await,
+            Session::Remote(r) => passive_queue(r.conn.clone(), name.to_string()).await,
         }
     }
 
@@ -304,7 +311,9 @@ impl Session {
                 if !r.paused
                     && let Some(c) = &r.consumer
                 {
-                    r.ch.basic_cancel(c.tag(), BasicCancelOptions::default()).await?;
+                    // (Its answer comes after what is on its way, which `next` goes on taking.)
+                    let (ch, tag) = (r.ch.clone(), c.tag());
+                    tokio::spawn(async move { ch.basic_cancel(tag, BasicCancelOptions::default()).await });
                     r.paused = true;
                 }
             }
@@ -344,6 +353,8 @@ impl Session {
         match self {
             Session::Local(l) => {
                 if let Some(c) = &l.consumer {
+                    // (Before: one that goes back may be here again at once.)
+                    c.sink.has.lock().remove(tag);
                     c.queue.settle(l.channel, vec![tag], outcome).await;
                     c.sink.inflight.fetch_sub(1, Ordering::AcqRel);
                     c.queue.wake();
@@ -351,11 +362,12 @@ impl Session {
                 Ok(())
             }
             Session::Remote(r) => {
-                match outcome {
-                    Outcome::Ack => r.ch.basic_ack(tag, BasicAckOptions::default()).await?,
-                    o => r.ch.basic_nack(tag, BasicNackOptions { multiple: false, requeue: o == Outcome::Requeue }).await?,
-                }
-                Ok(())
+                r.flow.settles(tag);
+                let sent = match outcome {
+                    Outcome::Ack => r.ch.basic_ack(tag, BasicAckOptions::default()).await,
+                    o => r.ch.basic_nack(tag, BasicNackOptions { multiple: false, requeue: o == Outcome::Requeue }).await,
+                };
+                sent.map_err(|e| r.why(e))
             }
         }
     }
@@ -398,6 +410,25 @@ impl Session {
         }
     }
 
+    /// The same as [`Session::queue_len`], for whoever does something else meanwhile.
+    pub fn asks_queue_len(&self, name: &str) -> BoxFuture<'static, Option<u64>> {
+        match self {
+            Session::Local(l) => {
+                let n = l.vh.queue(name).map(|q| q.shared.ready.load(Ordering::Relaxed));
+                Box::pin(std::future::ready(n))
+            }
+            Session::Remote(r) => Box::pin(passive_queue(r.conn.clone(), name.to_string())),
+        }
+    }
+
+    /// End the session once what was said last is heard: an acknowledgement has no answer.
+    pub async fn finish(&mut self) {
+        if let Session::Remote(r) = self {
+            r.flow.leaves();
+            let _ = tokio::time::timeout(Duration::from_secs(5), r.conn.close(200, "OK".into())).await;
+        }
+    }
+
     /// Resolves (with a reason) once the session can no longer be used: force-closed through
     /// the management API, or the remote connection dropped.
     pub async fn closed(&self) -> String {
@@ -409,7 +440,7 @@ impl Session {
             Session::Remote(r) => loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if !r.conn.status().connected() {
-                    return "connection to the remote broker was lost".into();
+                    return r.why(anyhow!("connection to the remote broker was lost")).to_string();
                 }
             },
         }
@@ -463,7 +494,7 @@ impl Local {
                     o.queue.channel_closed(self.channel).await;
                 }
                 let (tx, rx) = mpsc::unbounded_channel();
-                let sink = Arc::new(LocalSink { tx, inflight: AtomicU32::new(0), prefetch: spec.prefetch, active: AtomicBool::new(false) });
+                let sink = Arc::new(LocalSink { tx, inflight: AtomicU32::new(0), prefetch: spec.prefetch, active: AtomicBool::new(false), has: Mutex::default() });
                 let tag: Arc<str> = Arc::from(format!("amq.ctag-direct-{}", self.channel).as_str());
                 LocalConsumer { queue: q, tag, sink, rx }
             }
@@ -502,6 +533,7 @@ impl Local {
             match ev {
                 Some(Event::Delivery(d)) => {
                     if no_ack {
+                        c.sink.has.lock().remove(d.seq);
                         c.sink.inflight.fetch_sub(1, Ordering::AcqRel);
                         c.queue.wake();
                     }
@@ -533,15 +565,58 @@ impl Drop for Local {
     }
 }
 
+/// A link ends here until somebody starts it again: it would meet the same message each time.
+#[derive(Debug)]
+pub struct HeldMessage {
+    pub reason: String,
+    pub queue: String,
+    /// Its size and the most a link takes, if it's that.
+    pub bytes: Option<(u64, u64)>,
+}
+
+impl HeldMessage {
+    /// One that was written down already.
+    pub fn again(reason: String) -> HeldMessage {
+        HeldMessage { reason, queue: String::new(), bytes: None }
+    }
+}
+
+impl std::fmt::Display for HeldMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for HeldMessage {}
+
+/// Message count of an existing queue, checked on a throwaway channel (a failed passive
+/// declare closes the channel).
+async fn passive_queue(conn: Arc<Connection>, name: String) -> Option<u64> {
+    let tmp = conn.create_channel().await.ok()?;
+    let opts = QueueDeclareOptions { passive: true, ..Default::default() };
+    let q = tmp.queue_declare(short(&name), opts, Default::default()).await.ok()?;
+    let _ = tmp.close(200, "OK".into()).await;
+    Some(q.message_count() as u64)
+}
+
 impl Remote {
-    /// Message count of an existing queue, checked on a throwaway channel (a failed passive
-    /// declare closes the channel).
-    async fn passive_queue(&self, name: &str) -> Option<u64> {
-        let tmp = self.conn.create_channel().await.ok()?;
-        let opts = QueueDeclareOptions { passive: true, ..Default::default() };
-        let q = tmp.queue_declare(short(name), opts, Default::default()).await.ok()?;
-        let _ = tmp.close(200, "OK".into()).await;
-        Some(q.message_count() as u64)
+    /// Why the connection ended.
+    fn why(&self, e: impl Into<anyhow::Error>) -> anyhow::Error {
+        self.flow.broken().map_or_else(|| e.into(), |why| anyhow!(why))
+    }
+
+    fn held(&self, held: Held) -> HeldMessage {
+        let (queue, no_ack) = self.spec.as_ref().map_or(("", false), |s| (&s.queue, s.no_ack));
+        let (what, bytes) = match held {
+            Held::TooLarge(n) => (format!("a message of {n} bytes, and roll queues takes {} at most", self.flow.message()), Some((n, self.flow.message()))),
+            Held::Headers(how) => (format!("a message whose headers are {how} for roll queues"), None),
+        };
+        let then = if no_ack {
+            "with ack-mode no-ack the source has let go of it already, and of what it sent after it. Start this link again to go on"
+        } else {
+            "it stays there, with what is behind it. Take it out of that queue, then start this link again"
+        };
+        HeldMessage { reason: format!("queue '{queue}' has {what}: {then}"), queue: queue.to_string(), bytes }
     }
 
     async fn resume(&mut self) -> anyhow::Result<()> {
@@ -551,7 +626,8 @@ impl Remote {
         }
         let spec = self.spec.clone().ok_or_else(|| anyhow!("nothing to consume"))?;
         let opts = BasicConsumeOptions { no_ack: spec.no_ack, ..Default::default() };
-        let c = self.ch.basic_consume(short(&spec.queue), "".into(), opts, convert::table_to_lapin(&spec.args)).await?;
+        self.flow.asks(spec.prefetch.min(u16::MAX as u32), !spec.no_ack);
+        let c = self.ch.basic_consume(short(&spec.queue), "".into(), opts, convert::table_to_lapin(&spec.args)).await.map_err(|e| self.why(e))?;
         self.consumer = Some(c);
         self.paused = false;
         Ok(())
@@ -559,17 +635,28 @@ impl Remote {
 
     async fn next(&mut self) -> anyhow::Result<InMsg> {
         loop {
+            if let Some(held) = self.flow.held() {
+                return Err(self.held(held).into());
+            }
             let Some(c) = self.consumer.as_mut() else {
                 return std::future::pending().await;
             };
-            match c.next().await {
+            let next = tokio::select! {
+                next = c.next() => next,
+                () = self.flow.holds() => continue,
+            };
+            match next {
                 Some(Ok(d)) => {
+                    self.flow.taken();
                     let props = convert::props_from_lapin(&d.properties);
                     let msg = Message::new(d.exchange.as_str(), d.routing_key.as_str(), props, Bytes::from(d.data));
                     return Ok(InMsg { tag: d.delivery_tag, msg: Arc::new(msg), redelivered: d.redelivered });
                 }
-                Some(Err(e)) => return Err(e.into()),
-                None if self.paused => self.consumer = None,
+                Some(Err(e)) => return Err(self.why(e)),
+                None if self.paused => {
+                    self.flow.drained();
+                    self.consumer = None;
+                }
                 None => bail!("consumer cancelled by the remote broker"),
             }
         }

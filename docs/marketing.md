@@ -19,7 +19,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
-- A product page: eight sections, each with its own composition (see "The product pages"). Agents
+- A product page: seven sections, each with its own composition (see "The product pages"). Agents
   has a page of its own (see "The agents page").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
@@ -30,34 +30,36 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its own.
 
 - What they link to, beside the products, is `components/marketing/nav.ts`. Every link there is a
-  route or an anchor that exists. The Learn links go to `/#tour`, `/#how` and `/#previews`.
+  route or an anchor that exists.
 - The bar is the Horizon logo, the Products and Developers menus, the products in `PINNED`, Sign in
   and the one primary button. At the top of a page it's clear, so a hero's backdrop runs under it;
   once the page has moved it takes a hairline and a blurred backdrop.
-- A menu (`nav-panels.tsx`) opens as a band under the bar, one surface with it, and the page behind
-  steps back. Both menus share one grid, four columns and a tile, so moving between them only
-  changes the band's height (measured, animated; 220 ms).
-  - Products: every product by family with its icon, name and `compat`, and a tile that draws the
-    product being pointed at (its bento drawing, `what` and `insteadOf`). Until one is, it shows
-    `FEATURED`.
-  - Developers: where to start, what to read, what to wire in, the install line, and a terminal
-    whose lines are the catalogue's own (`transcript()`).
-  - The tiles are there from `xl`; between `lg` and `xl` the columns take the width.
+- The menus (`menus/doors.tsx`) are one floating panel under the bar, and the page behind steps back.
+  Going between the two only changes the panel's height (220 to 300 ms).
+  - Products: five doors named after what somebody needs, with three products each by the marks the
+    dashboard has for them (`menus/mark.tsx`). The door you're at opens wide: it shows the bento's drawing
+    of the product you point at, and a line about each. The others make room, so every name stays on screen.
+  - Developers (`SETUP`): only what a developer can't get from the bar or from Products, which is three
+    lines to copy: the sentence for a coding agent, the install line (Windows' own on Windows) and the
+    MCP server's address. No links: a page goes in the bar, in Products or in the footer.
+  - A new product goes in a door (`DOORS`), with its few words for a narrow screen (`SHORT`).
+- `MarketingHeader` holds what opens and closes a menu and the keys; the panel gets that as
+  `MenuProps` (`menus/menu.ts`).
 - It opens on hover, a click, or the keyboard (Enter, Space, the down arrow). Tab goes from a
-  trigger into its menu and out the other end to what follows in the bar; Escape closes it and
+  trigger into its menu and out the other end to what follows in the bar; the arrow keys go to the
+  nearest link that way (`toward`), and up from the first row to the trigger; Escape closes it and
   gives the focus back to its trigger. A menu opened by hover stays open through the click that
   follows. Leaving the header closes it after 140 ms.
-- Below `lg` the menus are one sheet under the bar (`MobileSheet`): every product by family, the
-  developers' links, the install line, and Sign in and the primary button pinned at the bottom.
+- Below `lg` the menus are one sheet under the bar (`DoorsSheet`): the same doors above each other, one
+  open at a time, then the lines to copy, roll's own code, and Sign in and the primary button pinned at the bottom.
   The page under it doesn't scroll; it's `inert` while closed.
 - Under reduced motion nothing slides or grows: menus and the sheet cut.
-- The footer is the logo, one sentence and the install line, then a column per family and two for
+- The footer is the logo, one sentence and the install line, then a column per family and one for
   the rest of the site (`FOOTER`), over a line with the legal pages (`LEGAL_LINKS`), and the year
   with the company's name, number and office (`COMPANY_LINE`), which UK law asks for on its site, and
   roll code's tagline. The home page already has the install line above the footer, so it passes
   `showInstall={false}`.
-- Panels are flat here like everywhere else: depth comes from the band's hairline and the page
-  dimming, never a shadow.
+- The menus' panel is `pop`, as everything that floats is (AGENTS.md, "What floats"). Everything else is flat.
 
 ## The home page's hero
 
@@ -175,8 +177,8 @@ each has one picture.
 | `ProductDemo` | a `bg-panel` band | the product's demo in a `Scene` |
 | `ProductFeatures` | the heading pins on the left, a 2×2 grid on the right | each feature's icon |
 | `ProductStart` | words beside a terminal | the product's terminal, typed |
-| `ProductRelated` | a row of cards | the family's other products |
 
+- No page ends with cards of other products (the owner's request): the header's menu and the footer have them all.
 - The hero's headline is the product's `tagline`; its name sits over it with its icon. On a phone
   the stage shows the card drawing instead, whose labels are still readable at that width.
 - `ProductFacts` counts each number up once. A fact with `against` draws both sides in one unit

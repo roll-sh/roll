@@ -18,6 +18,8 @@ pub const PATH: &str = "/__roll/password";
 const DAYS: i64 = 7;
 const TRIES: u32 = 10;
 const WINDOW_MS: i64 = 10 * 60 * 1000;
+/// Clients counted at once ([`budget::counts::room`]).
+const CLIENTS: usize = 10_000;
 
 /// Hash a password for somebody who may set one, once it's its turn ([`passwords`]).
 pub async fn hash(password: &str) -> Result<Result<String, String>, Busy> {
@@ -77,11 +79,15 @@ impl Apps {
             }
         }
         let now = code_sql::now_ms();
-        let key = (crate::env_key(service, env), client);
+        // (An IPv6 address counts with its /64.)
+        let key = (crate::env_key(service, env), client.map(crate::ssh::subnet));
         {
             let mut tries = self.password_tries.lock();
-            tries.retain(|_, (at, _)| now - *at < WINDOW_MS);
+            budget::counts::room(&mut tries, &key, CLIENTS, |(at, n)| (now - *at < WINDOW_MS).then_some(u64::from(*n)));
             let t = tries.entry(key.clone()).or_insert((now, 0));
+            if now - t.0 >= WINDOW_MS {
+                *t = (now, 0);
+            }
             if t.1 >= TRIES {
                 let mut r = page(StatusCode::TOO_MANY_REQUESTS, &to, "Too many tries from your address. Try again in a few minutes.");
                 if let Ok(v) = HeaderValue::from_str(&((WINDOW_MS - (now - t.0)) / 1000).max(1).to_string()) {

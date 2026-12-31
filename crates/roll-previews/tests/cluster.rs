@@ -152,6 +152,8 @@ async fn only_a_preview_is_looked_for_at_its_holder() {
         assert_eq!(traces(other, &token).await, wrong, "{other}");
         assert_eq!(call("GET", format!("{other}/errors/count")).await.0, 404, "{other}");
     }
+    let held: Vec<String> = n.owned().into_iter().map(|(k, _)| k).filter(|k| k.starts_with("preview:")).collect();
+    assert_eq!(held, [preview_key(&id)], "only the preview has a holder");
     assert_eq!(traces(&id, &token).await.0, 200);
     assert_eq!(traces(&id.replace('_', "%5F"), &token).await.0, 200);
     assert_eq!(call("GET", format!("{id}/errors/count")).await.0, 200);

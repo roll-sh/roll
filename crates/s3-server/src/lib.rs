@@ -135,7 +135,8 @@ pub fn bucket_policy_principals(store: &Store, doc: &str) -> Result<String, Stri
 pub fn bucket_policy(store: &Store, bucket: &str) -> Option<String> {
     let doc = store.bucket_config(bucket, s3_store::config::kind::POLICY, "").ok()??;
     let bound = store.bucket_config(bucket, s3_store::config::kind::POLICY_PRINCIPALS, "").ok().flatten();
-    Some(principals::rewrite(store, &doc, &principals::from_stored(bound.as_ref())).into_owned())
+    // (To be shown: as it was put, if who it names can't be read just then.)
+    Some(principals::rewrite(store, &doc, &principals::from_stored(bound.as_ref())).map_or_else(|_| doc.clone(), |d| d.into_owned()))
 }
 
 #[derive(Clone, Debug)]

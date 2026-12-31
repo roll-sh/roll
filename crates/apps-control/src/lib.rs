@@ -977,6 +977,11 @@ impl Default for OncallApis {
 /// ([`Apps::open_stream`]): longer than a request waits between rolld's gate and its handler.
 const STREAM_HOLD_MS: i64 = 30_000;
 
+/// Room for `key` among those counted this minute ([`budget::counts::room`]).
+pub(crate) fn room_for(seen: &mut HashMap<String, (i64, u32)>, key: &str, minute: i64) {
+    budget::counts::room(seen, key, 10_000, |(m, n)| (*m == minute).then_some(u64::from(*n)));
+}
+
 pub(crate) fn env_key(service: &str, env: &str) -> String {
     format!("{service}/{env}")
 }
