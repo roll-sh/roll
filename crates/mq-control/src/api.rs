@@ -144,12 +144,17 @@ impl<T: BeginsWithVhost> axum::extract::FromRequestParts<AppState> for At<T> {
     async fn from_request_parts(parts: &mut axum::http::request::Parts, c: &AppState) -> Result<Self, Response> {
         let Path(mut path) = Path::<T>::from_request_parts(parts, c).await.map_err(IntoResponse::into_response)?;
         let given = path.vhost();
-        let Some(there) = c.broker.find_vhost(given).filter(|i| i.name != *given) else { return Ok(At(path)) };
+        let gone = || ApiError::not_found(format!("no vhost '{given}'")).into_response();
+        let there = match c.broker.find_vhost(given) {
+            Some(there) if there.name != *given => there,
+            None if mq_core::vhost::reads_like_an_id(given) => return Err(gone()),
+            _ => return Ok(At(path)),
+        };
         // Another node may have deleted it and made the next one of its name, and this one hasn't heard yet.
         if parts.method != axum::http::Method::GET {
             let row = c.broker.meta.get(mq_core::meta::kind::VHOST, &there.name).await.map_err(|e| ApiError::from(e).into_response())?;
             if row.is_none_or(|r| r["id"] != *given) {
-                return Err(ApiError::not_found(format!("no vhost '{given}'")).into_response());
+                return Err(gone());
             }
         }
         *given = there.name;
@@ -593,9 +598,9 @@ async fn create_vhost(
         return Err(ApiError::new(StatusCode::CONFLICT, format!("user '{}' already exists", u.trim())));
     }
     let info = VHostInfo { name: name.clone(), description: body.description, default_queue_type: body.default_queue_type, ..Default::default() };
-    // (A request with a grant is the operator's too, narrowed: it isn't roll's own token. And one for a project makes that one's.)
-    let own = operator.is_some() && grant.is_none() && !headers.contains_key("x-roll-project") && !body.preview;
-    let by = own.then_some(mq_core::vhost::OPERATOR);
+    // (A request with a grant is the operator's too, narrowed: it isn't roll's own token.)
+    let own = operator.is_some() && grant.is_none() && !body.preview;
+    let by = if headers.contains_key("x-roll-project") { Some(mq_core::vhost::PROJECT) } else { own.then_some(mq_core::vhost::OPERATOR) };
     if !c.broker.make_vhost(info, by).await?.1 {
         return Err(there());
     }
@@ -616,13 +621,14 @@ async fn create_vhost(
 }
 
 async fn delete_vhost(State(c): State<AppState>, At(name): At<String>) -> ApiResult<StatusCode> {
-    if !c.broker.vhost_exists(&name) {
+    // The one that this node knows, and that whoever asks may delete: not another that has the name by now.
+    let Some(VHostInfo { id, .. }) = c.broker.vhost_info(&name) else {
         return Err(ApiError::not_found(format!("no vhost '{name}'")));
-    }
+    };
     // Its own user (`credentials`) goes with it, or its password would be good for the next vhost of this name.
     let rights: Vec<_> = c.broker.permissions().into_iter().filter(|(_, u, _)| *u == name).map(|(vh, _, _)| vh).collect();
     let own = rights == [name.clone()] && c.broker.user(&name).is_some_and(|u| u.tags == ["management"]);
-    c.broker.delete_vhost(&name).await?;
+    c.broker.delete_the_vhost(&name, id.as_deref()).await?;
     if own {
         c.broker.delete_user(&name).await?;
     }

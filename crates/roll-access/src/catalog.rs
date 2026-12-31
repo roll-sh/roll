@@ -2778,7 +2778,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/overview", "queues", R, Tgt::Product),
     row("GET", "/v1/queues/rates", "queues", R, Tgt::Product),
     row("GET", "/v1/queues/usage", "queues", R, Tgt::Product),
-    row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
+    row("GET", "/v1/queues/vhosts", "queues", R, list_of("vhost", "name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
     // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A

@@ -302,7 +302,7 @@ async fn a_vhost_knows_its_maker_and_takes_its_own_user_with_it() {
     let made_by = |api: &Api, name: &str| api.control.broker.vhost(name).unwrap().info.read().made_by.clone();
     for name in ["one", "two"] {
         let v = api.post("/v1/queues/vhosts", json!({ "name": name, "credentials": true })).await;
-        assert_eq!((v["credentials"]["user"].as_str(), made_by(&api, name)), (Some(name), None));
+        assert_eq!((v["credentials"]["user"].as_str(), made_by(&api, name)), (Some(name), Some("other".into())));
     }
     let may = json!({ "configure": "", "write": "", "read": ".*" });
     assert_eq!(api.send(reqwest::Method::PUT, "/v1/queues/permissions/%2F/two", may).await.0, 200);
@@ -321,7 +321,7 @@ async fn a_vhost_knows_its_maker_and_takes_its_own_user_with_it() {
     let r = api.http.post(format!("{}/v1/queues/vhosts", api.base)).header("x-roll-project", "prj_1").json(&json!({ "name": "four" })).send().await.unwrap();
     assert_eq!(r.status(), 201);
     api.post("/v1/queues/vhosts", json!({ "name": "five", "preview": true })).await;
-    assert_eq!((made_by(&api, "four"), made_by(&api, "five")), (None, None));
+    assert_eq!((made_by(&api, "four").as_deref(), made_by(&api, "five").as_deref()), (Some("project"), Some("other")));
     let (status, e) = api.send(reqwest::Method::POST, "/v1/queues/vhosts", json!({ "name": "vh_3" })).await;
     assert_eq!(status, 400, "{e}");
 
@@ -367,10 +367,11 @@ async fn a_vhost_goes_by_its_id_too() {
     let mut next = row.clone();
     next["id"] = "vh_00000000000000000001".into();
     b.meta.put("vhost", "a/b", &next).await.unwrap();
-    for (method, path) in [(Method::DELETE, at.clone()), (Method::POST, format!("{at}/credentials")), (Method::DELETE, format!("{at}/queues/jobs"))] {
+    for (method, path) in [(Method::DELETE, at.clone()), (Method::DELETE, "/v1/queues/vhosts/a%2Fb".into()), (Method::POST, format!("{at}/credentials")), (Method::DELETE, format!("{at}/queues/jobs"))] {
         assert_eq!(api.send(method, &path, json!({ "user": "ann" })).await.0, 404, "{path}");
     }
     b.meta.put("vhost", "a/b", &row).await.unwrap();
     assert_eq!(api.send(Method::DELETE, &at, json!({})).await.0, 204);
     assert!(!b.vhost_exists("a/b"));
+    assert_eq!(api.send(Method::DELETE, &format!("/v1/queues/permissions/{id}/guest"), json!({})).await.0, 404);
 }

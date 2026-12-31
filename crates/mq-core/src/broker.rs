@@ -550,7 +550,6 @@ impl Broker {
 
     async fn load(self: &Arc<Self>) -> anyhow::Result<()> {
         let m = &self.meta;
-        self.learn_opened().await?;
         for (_, v) in m.list(kind::USER).await? {
             let u: User = serde_json::from_value(v)?;
             self.users.write().insert(u.name.clone(), u);
@@ -586,6 +585,8 @@ impl Broker {
             warn!(error = %format!("{e:#}"), "not every vhost has been given an id yet: it's tried again");
         }
         let vhosts = m.list(kind::VHOST).await?;
+        // (After that: it's older than any vhost it's about.)
+        self.learn_opened().await?;
         if vhosts.is_empty() && self.users.read().is_empty() {
             info!(user = %self.config.default_user, vhost = %self.config.default_vhost, "first start: creating default vhost and user");
             let vh = self.config.default_vhost.clone();
@@ -810,7 +811,7 @@ impl Broker {
     }
 
     /// Make a vhost, unless there's one of this name: then that one, as it is. Whether it's new: of two who make it at the same
-    /// moment, on whichever nodes, one hears yes. `by`: who makes it, if that's known ([`VHostInfo::made_by`]).
+    /// moment, on whichever nodes, one hears yes. `by`: who makes it ([`VHostInfo::made_by`]), none for [`vhost::OTHER`].
     pub async fn make_vhost(self: &Arc<Self>, info: VHostInfo, by: Option<&str>) -> Result<(Arc<VHost>, bool)> {
         let (b, by) = (self.clone(), by.map(String::from));
         // (It goes on if whoever asked for it doesn't wait.)
@@ -838,7 +839,7 @@ impl Broker {
             // Until all that the last one of this name has left behind is gone it's marked, and no node has it. If this one doesn't
             // come so far, what there is of it is deleted again.
             let now = crate::now_ms();
-            let mut new = VHostInfo { id: Some(vhost::new_id()), made_by: by.clone(), made_at: Some(now), deleting: Some(now), ..info.clone() };
+            let mut new = VHostInfo { id: Some(vhost::new_id()), made_by: Some(by.clone().unwrap_or_else(|| vhost::OTHER.into())), made_at: Some(now), deleting: Some(now), ..info.clone() };
             let Some(version) = self.write_new(&new, None).await? else { continue };
             let cleared = self.clear_rows(name, version).await;
             new.deleting = None;
@@ -913,7 +914,7 @@ impl Broker {
     pub fn find_vhost(&self, given: &str) -> Option<VHostInfo> {
         let is = |i: &VHostInfo| i.id.as_deref() == Some(given);
         let by_id = || {
-            let awake = self.vhosts.read().values().find_map(|vh| Some(vh.info.read().clone()).filter(is));
+            let awake = self.vhosts.read().values().find_map(|vh| Some(vh.info.read()).filter(|i| is(i)).map(|i| i.clone()));
             awake.or_else(|| self.asleep.read().values().find(|i| is(i)).cloned())
         };
         vhost::reads_like_an_id(given).then(by_id).flatten().or_else(|| self.vhost_info(given))
@@ -925,10 +926,15 @@ impl Broker {
     }
 
     /// Whether what was kept under this vhost's name is meant for it. Not if somebody else could have had the name before: only the
-    /// operator's is sure to be that, and one from before others could make any.
+    /// operator's is sure to be that, and one from before others could make any. (Times are only compared where nothing says who made
+    /// it, which is so for none that's made since: nodes' clocks can be wrong.)
     pub fn goes_by_name(&self, vhost: &VHostInfo) -> bool {
         let opened = self.opened.load(Ordering::Acquire);
-        opened == 0 || vhost.made_by.as_deref() == Some(vhost::OPERATOR) || vhost.made_at.is_some_and(|at| at < opened)
+        opened == 0
+            || match vhost.made_by.as_deref() {
+                Some(by) => by == vhost::OPERATOR,
+                None => vhost.made_at.is_some_and(|at| at < opened),
+            }
     }
 
     async fn learn_opened(&self) -> anyhow::Result<()> {
@@ -970,16 +976,21 @@ impl Broker {
 
     /// Delete a vhost and all that's in it.
     pub async fn delete_vhost(self: &Arc<Self>, name: &str) -> Result<()> {
-        let (b, name) = (self.clone(), name.to_string());
+        self.delete_the_vhost(name, None).await
+    }
+
+    /// [`Broker::delete_vhost`], if the one that has the name by then is the one with this id.
+    pub async fn delete_the_vhost(self: &Arc<Self>, name: &str, id: Option<&str>) -> Result<()> {
+        let (b, name, id) = (self.clone(), name.to_string(), id.map(String::from));
         // (It goes on if whoever asked for it doesn't wait.)
-        tokio::spawn(async move { b.delete_marked(&name, None).await }).await.map_err(AmqpError::internal)?
+        tokio::spawn(async move { b.delete_marked(&name, id.as_deref(), None).await }).await.map_err(AmqpError::internal)?
     }
 
     /// Delete a vhost: mark its row, so that nobody else begins to and nobody makes one of this name, and delete the row last. `began`:
     /// go on with one that has been marked since then.
-    async fn delete_marked(self: &Arc<Self>, name: &str, began: Option<u64>) -> Result<()> {
+    async fn delete_marked(self: &Arc<Self>, name: &str, id: Option<&str>, began: Option<u64>) -> Result<()> {
         let mut since = crate::now_ms();
-        let (info, version) = self.mark_deleted(name, began, since).await?;
+        let (info, version) = self.mark_deleted(name, id, began, since).await?;
         let done = self.delete_all_of(name, info, version, &mut since).await;
         if done.is_err() {
             self.finish_deleting(name, since);
@@ -987,13 +998,16 @@ impl Broker {
         done
     }
 
-    /// Mark a vhost as being deleted `since` then, if it's marked as `began` says. Its row as it is now, and that one's version.
-    async fn mark_deleted(self: &Arc<Self>, name: &str, began: Option<u64>, since: u64) -> Result<(VHostInfo, i64)> {
+    /// Mark a vhost as being deleted `since` then, if it's the one with that id and marked as `began` says. Its row as it is now, and that one's version.
+    async fn mark_deleted(self: &Arc<Self>, name: &str, id: Option<&str>, began: Option<u64>, since: u64) -> Result<(VHostInfo, i64)> {
         for _ in 0..20 {
             let Some((mut row, version)) = self.meta.get_versioned(kind::VHOST, name).await? else {
                 self.catch_up_with(name).await;
                 return Err(AmqpError::not_found(format!("vhost '{name}'")));
             };
+            if let Some(id) = id.filter(|id| row["id"] != **id) {
+                return Err(AmqpError::not_found(format!("vhost '{id}'")));
+            }
             if row["deleting"].as_u64() != began {
                 return Err(being_deleted(name));
             }
@@ -1034,14 +1048,14 @@ impl Broker {
             tokio::pin!(all);
             while tokio::time::timeout(STILL_AT_IT, &mut all).await.is_err() {
                 let now = crate::now_ms();
-                self.mark_deleted(name, Some(*since), now).await?;
+                self.mark_deleted(name, None, Some(*since), now).await?;
                 *since = now;
             }
         }
         loop {
             // Written again: what clients have declared until now goes as well.
             let now = crate::now_ms();
-            let (_, version) = self.mark_deleted(name, Some(*since), now).await?;
+            let (_, version) = self.mark_deleted(name, None, Some(*since), now).await?;
             *since = now;
             self.clear_rows(name, version).await?;
             if self.meta.delete_at(kind::VHOST, name, version).await? {
@@ -1060,7 +1074,7 @@ impl Broker {
             // (By this node's clock alone: another's may be wrong.)
             tokio::time::sleep(FINISHED_WITHIN).await;
             let Some(b) = me.upgrade().filter(|b| !b.picture.is_closed()) else { return };
-            match b.delete_marked(&name, Some(since)).await {
+            match b.delete_marked(&name, None, Some(since)).await {
                 Ok(()) => info!(vhost = %name, "a vhost that was left half deleted, or half made, is deleted"),
                 // (It's done, or another node is at it.)
                 Err(e) if matches!(e.code, NOT_FOUND | RESOURCE_LOCKED) => {}
@@ -2013,6 +2027,11 @@ impl Broker {
                         return Ok(());
                     }
                     self.learn_rights(key).await?;
+                    // This node may hear of the opening later than of what was made since: until it does the vhost would get what was
+                    // kept under its name.
+                    if self.opened.load(Ordering::Acquire) == 0 && info.made_by.as_deref() != Some(vhost::OPERATOR) {
+                        self.learn_opened().await?;
+                    }
                     if sleeps {
                         self.asleep.write().insert(key.into(), info);
                     } else {

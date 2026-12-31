@@ -233,6 +233,7 @@ fn postgres() -> Router {
         .route("/v1/endpoints/{id}/query", post(|ext: axum::http::Extensions, body: String| async move { axum::Json(json!({ "ran": body, "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
         .route("/v1/queues/overview", get(|| async { "{}" }))
         // A vhost's password, as roll queues answers it: only when the gate says it may be seen.
+        .route("/v1/queues/vhosts", get(|| async { axum::Json(json!([{ "name": "shop", "id": "vh_shop" }, { "name": "theirs", "id": "vh_theirs" }])) }))
         .route("/v1/queues/vhosts/{vhost}/credentials", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
         .route("/v1/unclassified", get(|| async { "{}" }))
         .route("/v1/mcp/upstreams", get(|| async { "[]" }))
@@ -3525,18 +3526,31 @@ async fn a_rule_with_a_vhosts_name_is_not_for_a_strangers() {
         let d = &d;
         async move { d.call(&token, Method::POST, &format!("/v1/queues/vhosts/{vhost}/credentials"), Some(json!({}))).await.0 == StatusCode::OK }
     };
+    let listed = |token: String| {
+        let d = &d;
+        async move {
+            let (_, all) = d.call(&token, Method::GET, "/v1/queues/vhosts", None).await;
+            all.as_array().into_iter().flatten().map(|v| v["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
     for (rule, shop, theirs) in [("shop", true, false), ("vh_shop", true, false), ("theirs", false, false), ("vh_theirs", false, true)] {
-        let (token, _) = d.token(json!([{ "product": "queues", "resources": [{ "id": rule }], "actions": { "reveal": "allow" } }]), json!({})).await;
+        let (token, _) = d.token(json!([{ "product": "queues", "resources": [{ "id": rule }], "actions": { "read": "allow", "reveal": "allow" } }]), json!({})).await;
+        let seen = listed(token.clone()).await;
+        assert_eq!((seen.contains(&"shop".into()), seen.contains(&"theirs".into())), (shop, theirs), "a rule for {rule}: {seen:?}");
         for (vhost, may) in [("shop", shop), ("vh_shop", shop), ("theirs", theirs), ("vh_theirs", theirs), ("nowhere", false)] {
             assert_eq!(ok(token.clone(), vhost).await, may, "a rule for {rule}, asked for {vhost}");
         }
     }
-    // A guardrail with the name holds the id as well.
-    let never = json!({ "never": [{ "product": "queues", "actions": ["reveal"], "resources": [{ "id": "shop" }] }] });
-    let (s, out) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await;
-    assert_eq!(s, StatusCode::OK, "{out}");
-    let (all, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "reveal": "allow" } }]), json!({})).await;
-    assert!(!ok(all.clone(), "vh_shop").await && !ok(all.clone(), "shop").await && ok(all, "vh_theirs").await);
+    // A guardrail with the name holds the id as well, and the other way round.
+    let (all, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]), json!({})).await;
+    assert_eq!(listed(all.clone()).await, ["shop", "theirs"]);
+    for id in ["shop", "vh_shop"] {
+        let never = json!({ "never": [{ "product": "queues", "actions": ["read", "reveal"], "resources": [{ "id": id }] }] });
+        let (s, out) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+        assert!(!ok(all.clone(), "vh_shop").await && !ok(all.clone(), "shop").await && ok(all.clone(), "vh_theirs").await);
+        assert_eq!(listed(all.clone()).await, ["theirs"], "never {id}");
+    }
 }
 
 /// What the policy says about seeing a password holds however it's asked for (docs/permissions.md,

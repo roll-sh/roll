@@ -15,7 +15,10 @@ use std::time::Duration;
 
 /// The nodes' metadata. An answer to `get_versioned` takes a moment to arrive, so two nodes can both have read a row before either
 /// writes it.
-struct Meta(Arc<MemMeta>, Late);
+struct Meta(Arc<MemMeta>, Late, Refused);
+
+/// Rows of this kind can't be read.
+type Refused = Arc<parking_lot::Mutex<Option<&'static str>>>;
 
 /// A row that takes so many seconds to arrive, once.
 type Late = Arc<parking_lot::Mutex<Option<(&'static str, String, u64)>>>;
@@ -23,6 +26,7 @@ type Late = Arc<parking_lot::Mutex<Option<(&'static str, String, u64)>>>;
 #[async_trait::async_trait]
 impl MetaStore for Meta {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
+        anyhow::ensure!(*self.2.lock() != Some(kind), "out of reach");
         let row = self.0.get(kind, key).await;
         let late = self.1.lock().take_if(|(k, x, _)| *k == kind && x == key);
         if let Some((_, _, secs)) = late {
@@ -56,7 +60,7 @@ impl MetaStore for Meta {
     }
 }
 
-struct Node(Arc<Broker>, i64, Late);
+struct Node(Arc<Broker>, i64, Late, Refused);
 
 impl std::ops::Deref for Node {
     type Target = Arc<Broker>;
@@ -73,8 +77,9 @@ impl Node {
     /// `idle`: after how many ms it lets go of a vhost that nobody uses. It loads those only when somebody comes.
     async fn start_with(meta: &Arc<MemMeta>, idle: u64) -> Node {
         let from = meta.changes_since(0).await.unwrap().1;
-        let late = Late::default();
-        Node(Broker::start(BrokerConfig { vhost_idle_suspend_ms: idle, ..Default::default() }, Arc::new(Meta(meta.clone(), late.clone())), MemStore::new()).await.unwrap(), from, late)
+        let (late, refused) = (Late::default(), Refused::default());
+        let store = Arc::new(Meta(meta.clone(), late.clone(), refused.clone()));
+        Node(Broker::start(BrokerConfig { vhost_idle_suspend_ms: idle, ..Default::default() }, store, MemStore::new()).await.unwrap(), from, late, refused)
     }
 
     /// What `mq-cluster` does with the feed.
@@ -116,7 +121,7 @@ async fn of_two_nodes_that_make_a_vhost_at_once_one_does() {
     let ((_, one), (_, other)) = (one.unwrap(), other.unwrap());
     assert!(one != other, "one of them has made it: {one}, {other}");
     let row = row(&meta, "shop").await;
-    assert_eq!(row["made_by"].as_str(), one.then_some(OPERATOR), "by whom is what the one who made it said");
+    assert_eq!(row["made_by"].as_str(), Some(if one { OPERATOR } else { "other" }), "by whom is what the one who made it said");
     assert!(row["made_at"].as_u64().is_some_and(|at| at > 0));
     let id = row["id"].as_str().map(String::from);
     assert!(id.as_ref().is_some_and(|id| id.len() == 23 && id.starts_with("vh_")), "{id:?}");
@@ -469,7 +474,7 @@ async fn an_id_is_no_name_and_definitions_have_none() {
     let report = a.import_definitions(&file, None).await.unwrap();
     assert_eq!(report.skipped.iter().map(|s| (&*s.kind, &*s.name)).collect::<Vec<_>>(), [("vhost", "vh_2")]);
     let now = row(&meta, "shop").await;
-    assert_eq!((now["id"].as_str(), &now["made_by"], &now["description"]), (id.as_deref(), &Value::Null, &json!("from the file")));
+    assert_eq!((now["id"].as_str(), &now["made_by"], &now["description"]), (id.as_deref(), &json!("other"), &json!("from the file")));
     assert!(a.vhost("vh_2").is_none() && a.permission("vh_2", "ann").is_none());
     assert_eq!(a.import_definitions(&json!({}), Some("vh_2")).await.unwrap_err().code, PRECONDITION_FAILED);
 }
@@ -479,20 +484,39 @@ async fn an_id_is_no_name_and_definitions_have_none() {
 #[tokio::test(start_paused = true)]
 async fn what_is_kept_by_name_is_not_for_a_strangers_vhost() {
     let meta = MemMeta::new();
-    let (a, mut b) = (Node::start(&meta).await, Node::start_with(&meta, 300_000).await);
+    let (mut a, mut b) = (Node::start(&meta).await, Node::start_with(&meta, 300_000).await);
     a.make_vhost(named("before"), None).await.unwrap();
+    assert!(a.kept_vhost("before").is_some());
+    // (As the version before this one wrote it.)
+    let set = async |vhost: &str, field: &str, to: Value| {
+        let mut there = row(&meta, vhost).await;
+        there[field] = to;
+        meta.put(kind::VHOST, vhost, &there).await.unwrap();
+    };
+    set("before", "made_by", Value::Null).await;
     std::thread::sleep(Duration::from_millis(5));
     meta.put(kind::VHOST_IDS, "opened", &json!({ "at": mq_core::now_ms() })).await.unwrap();
     std::thread::sleep(Duration::from_millis(5));
     a.make_vhost(named("theirs"), None).await.unwrap();
+    // (On a node whose clock is far behind.)
+    set("theirs", "made_at", json!(1)).await;
     a.make_vhost(named("ours"), Some(OPERATOR)).await.unwrap();
     let ids = ["before", "theirs", "ours"].map(|n| a.id(n).unwrap());
     let kept = |n: &Node| ["before", "theirs", "ours"].map(|name| n.kept_vhost(name).is_some());
+    // A node that hears of everything but the opening doesn't take in what may be a stranger's.
+    *b.3.lock() = Some(kind::VHOST_IDS);
     b.follow().await;
-    // (It has them asleep.)
+    assert_eq!(kept(&b), [false, false, true]);
+    assert!(b.find_vhost("theirs").is_none());
+    *b.3.lock() = None;
+    // (What failed is tried again a while later.)
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    b.follow().await;
+    a.follow().await;
     let c = Node::start(&meta).await;
-    for (n, heard) in [(&a, false), (&b, true), (&c, true)] {
-        assert_eq!(kept(n), [true, !heard, true]);
+    // (b has them asleep.)
+    for n in [&a, &b, &c] {
+        assert_eq!(kept(n), [true, false, true]);
         for (id, name) in ids.iter().zip(["before", "theirs", "ours"]) {
             for given in [id.as_str(), name] {
                 assert_eq!(n.find_vhost(given).map(|v| v.name).as_deref(), Some(name));

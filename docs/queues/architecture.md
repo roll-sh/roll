@@ -188,7 +188,8 @@ message is never lost, and throughput rises with load instead of falling.
   a client still writes meanwhile are deleted when the next vhost of that name is made: they're older than its row.
   roll's API, rules and tokens, canvases, links, scaling and a bucket's notifications take the id as well as the name
   (`Broker::find_vhost`). What was kept under a name is meant for the vhost that has it now only if the operator made that one, or if it's
-  from before others could make any (`Broker::kept_vhost`): else a stranger's vhost would get what the last one of that name had.
+  from before others could make any (`Broker::kept_vhost`): else a stranger's vhost would get what the last one of that name had. The row
+  `vhost_ids/opened` says since when others can, and it's written before the first of them does. Without it every name is good.
 - **A durable delayed exchange has one owner** (`delayed.rs`), found and moved like a queue's: the holder of
   the lease `mq:<vhost>//<exchange>`. Other nodes pass on what's published there. What a publish brings
   along is the version of the metadata its node goes by, and the owner sends the message on once it has
