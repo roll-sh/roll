@@ -3004,7 +3004,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
         }
         for e in self.ctx.enrs.borrow().iter() {
-            (&e.name, &e.cols).hash(&mut h);
+            (&e.name, &e.cols, &e.colls).hash(&mut h);
         }
         if self.fn_name == "inline_code_block" {
             crate::sql::scs::opts().standard_strings.hash(&mut h);
@@ -3024,12 +3024,12 @@ impl<'c, 'a> Interp<'c, 'a> {
         // Row-level security binds policies for the current role into plans.
         let row_security = self.cx().sess.settings.borrow().get_raw("row_security");
         // Transition tables bind as relations, so their shapes are part of the plan.
-        let enrs: Vec<(String, Vec<(String, DataType)>)> = self
+        let enrs: Vec<_> = self
             .ctx
             .enrs
             .borrow()
             .iter()
-            .map(|e| (e.name.clone(), e.cols.clone()))
+            .map(|e| (e.name.clone(), e.cols.clone(), e.colls.clone()))
             .collect();
         let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(

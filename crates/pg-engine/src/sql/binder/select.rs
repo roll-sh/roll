@@ -5068,14 +5068,15 @@ impl Binder<'_, '_> {
                 let mut cols: Vec<OutCol> = e
                     .cols
                     .iter()
-                    .map(|(n, t)| OutCol {
+                    .zip(&e.colls)
+                    .map(|((n, t), coll)| OutCol {
                         name: n.clone(),
                         ty: t.clone(),
                         table: 0,
                         attnum: 0,
                         domain_array: None,
                         domain: None,
-                        collation: None,
+                        collation: coll.clone().map(super::Coll::Implicit),
                     })
                     .collect();
                 for (col, n) in cols.iter_mut().zip(&colnames) {
