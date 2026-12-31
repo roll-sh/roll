@@ -220,6 +220,8 @@ pub(crate) async fn spawn(s: &QueueStart, vhost: Weak<VHost>) -> anyhow::Result<
         shared: shared.clone(),
         log: None,
         pending: BTreeMap::new(),
+        ahead: BTreeMap::new(),
+        look_at: 0,
         out: HashMap::new(),
         tell,
         persisted: BTreeMap::new(),
@@ -294,6 +296,10 @@ struct Actor {
     log: Option<Arc<dyn Log>>,
     /// By when they're due.
     pending: BTreeMap<(u64, u64), Held>,
+    /// Those that are due and whose sender knew more of the metadata than this node does, by how much that was, and when it looks
+    /// again. Nobody waits behind them.
+    ahead: BTreeMap<(u64, u64, u64), Held>,
+    look_at: u64,
     /// Those sent on that haven't arrived yet, and who tells.
     out: HashMap<u64, Held>,
     tell: mpsc::UnboundedSender<(u64, Arrived)>,
@@ -411,6 +417,7 @@ impl Actor {
         // Nobody here knows what their senders knew: no more than there was by now.
         let needs = if live.is_empty() { 0 } else { broker.meta.changes_since(i64::MAX).await?.1.max(0) as u64 };
         let mut had = HashMap::new();
+        self.pending.extend(std::mem::take(&mut self.ahead).into_iter().map(|((_, due, id), h)| ((due, id), h)));
         for ((due, id), h) in std::mem::take(&mut self.pending) {
             if id < LOOSE {
                 had.insert(id, (due, h));
@@ -481,7 +488,7 @@ impl Actor {
     }
 
     fn count(&self) {
-        self.shared.ready.store((self.pending.len() + self.out.len()) as u64, Ordering::Relaxed);
+        self.shared.ready.store((self.pending.len() + self.ahead.len() + self.out.len()) as u64, Ordering::Relaxed);
         self.shared.leaving.store(self.out.len() as u64, Ordering::Relaxed);
         self.shared.log_bytes.store(self.log.as_ref().map(|l| l.bytes()).unwrap_or(0), Ordering::Relaxed);
     }
@@ -492,7 +499,8 @@ impl Actor {
         loop {
             // The gate is for what fell due while the vhost was down: it waits until its queues are there.
             let now = crate::now_ms();
-            let next_due = self.pending.first_key_value().map(|((d, _), _)| (*d).max(self.held_until));
+            let next_due = self.pending.first_key_value().map(|((d, _), _)| *d).into_iter().chain((!self.ahead.is_empty()).then_some(self.look_at));
+            let next_due = next_due.min().map(|d| d.max(self.held_until));
             let sleep = Duration::from_millis(next_due.map_or(3_600_000, |d| d.saturating_sub(now)));
             let room = self.out.len() < FIRE;
             let due = async {
@@ -578,6 +586,7 @@ impl Actor {
         ensure!(there.is_some_and(|g| g == generation), "exchange '{}' has been deleted", self.exchange);
         self.generation = generation.into();
         self.pending.clear();
+        self.ahead.clear();
         self.out.clear();
         self.open().await
     }
@@ -649,6 +658,14 @@ impl Actor {
             self.held_until = now + wait.as_millis() as u64;
             return;
         }
+        // (Whoever knows as much as one needs knows what's needed by those that need less.)
+        while let Some(first) = self.ahead.first_entry()
+            && self.host.knows(first.key().0)
+        {
+            let ((_, due, id), h) = first.remove_entry();
+            self.pending.insert((due, id), h);
+        }
+        let (mut known, mut unknown) = (None, u64::MAX);
         let pass = Arc::new(pass);
         let mut due = Vec::new();
         let (mut copies, mut bytes) = (0, 0);
@@ -658,11 +675,14 @@ impl Actor {
             && let Some(first) = self.pending.first_entry()
             && first.key().0 <= now
         {
-            if !self.host.knows(first.get().needs) {
-                self.held_until = now + LOOK_AGAIN;
-                break;
+            let ((at, id), mut h) = first.remove_entry();
+            if known.is_none_or(|k| h.needs > k) && h.needs < unknown {
+                if self.host.knows(h.needs) { known = Some(h.needs) } else { unknown = h.needs }
             }
-            let ((_, id), mut h) = first.remove_entry();
+            if h.needs >= unknown {
+                self.ahead.insert((h.needs, at, id), h);
+                continue;
+            }
             h.tries += 1;
             h.pass = Some(pass.clone());
             let to = vh.route(&ex, &h.msg).iter().filter(|q| !h.at.contains(q)).count();
@@ -671,6 +691,7 @@ impl Actor {
             due.push(Handed { msg: h.msg.clone(), at: h.at.clone(), tries: h.tries, keep: false, tell: Tell::new(id, &self.tell) });
             self.out.insert(id, h);
         }
+        self.look_at = now + LOOK_AGAIN;
         vh.send_due(&ex, due).await;
     }
 
