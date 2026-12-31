@@ -53,9 +53,12 @@ pub struct Feed {
     /// exists (one past `offset - delta`); without one it stays put, but for one per propagated
     /// command while the write log is durable (the AOF's fsync tracking).
     pub repl: u64,
-    /// A backlog is attached: `repl` follows `offset`, `delta` apart.
+    /// A backlog is attached: `repl` follows `offset`, `delta` apart (below 0 after a copy of a
+    /// primary that has written more than this stream has).
     pub attached: bool,
-    pub delta: u64,
+    pub delta: i64,
+    /// The logical database a followed Redis primary's stream is in ([`Database::publish_bytes`]).
+    followed_db: u16,
     sinks: Vec<(u64, Arc<dyn FeedSink>)>,
     next_sink: u64,
 }
@@ -235,6 +238,7 @@ impl redis_engine::commands::info::Host for DbHost {
                 offset: f.applied(),
                 down_since: if up { 0 } else { changed },
                 up_since: if up { changed } else { 0 },
+                refused: f.refused.lock().clone(),
             });
         }
         r
@@ -250,6 +254,9 @@ pub struct Durability {
     pub durable: watch::Receiver<u64>,
     /// Ask for an early flush.
     pub kick: Arc<dyn Fn() + Send + Sync>,
+    /// Who stores it, for as long as it does ([`crate::persist::Shipper::replace`]).
+    pub shipper: std::sync::Weak<crate::persist::Shipper>,
+    pub(crate) stay: std::sync::Weak<()>,
 }
 
 impl Durability {
@@ -579,12 +586,12 @@ impl Database {
 
     /// A replication offset as a stream position, while a backlog is attached.
     pub fn repl_to_stream(&self, repl: u64) -> u64 {
-        repl + self.feed.lock().delta
+        repl.saturating_add_signed(self.feed.lock().delta)
     }
 
     /// A stream position as a replication offset, while a backlog is attached.
     pub fn stream_to_repl(&self, offset: u64) -> u64 {
-        offset.saturating_sub(self.feed.lock().delta)
+        offset.saturating_add_signed(-self.feed.lock().delta)
     }
 
     /// Continue the stream at `offset` (after restoring state up to it, or a primary's stream
@@ -603,7 +610,7 @@ impl Database {
         let (id, offset) = self.subscribe(sink);
         let mut f = self.feed.lock();
         f.attached = true;
-        f.delta = f.offset - f.repl;
+        f.delta = f.offset as i64 - f.repl as i64;
         (id, offset)
     }
 
@@ -624,7 +631,28 @@ impl Database {
     pub fn follow_stream(&self) {
         let mut f = self.feed.lock();
         f.attached = true;
-        f.delta = f.offset - f.repl;
+        f.delta = f.offset as i64 - f.repl as i64;
+    }
+
+    /// The keyspace became a copy of a primary's, at that one's replication offset `repl`. This stream
+    /// goes on from where it is: a `SELECT` gives what comes from here on a position of its own, which
+    /// is returned. Call with the engine locked, and a backlog attached: that one isn't told of the
+    /// `SELECT`, or who reads it would go on from there with the data from before.
+    pub fn copied(&self, repl: u64) -> u64 {
+        let backlog = self.backlog.lock().as_ref().map(|b| b.sink_id());
+        let mut out = BytesMut::new();
+        redis_proto::encode_command(&[b"SELECT".as_slice(), b"0"], &mut out);
+        let chunk = out.freeze();
+        let mut f = self.feed.lock();
+        f.offset += chunk.len() as u64;
+        for (_, s) in f.sinks.iter().filter(|(id, _)| Some(*id) != backlog) {
+            s.write(&chunk, f.offset);
+        }
+        f.repl = repl;
+        f.delta = f.offset as i64 - repl as i64;
+        f.last_db = u16::MAX;
+        f.followed_db = 0;
+        f.offset
     }
 
     /// The backlog is gone (`freeReplicationBacklog`): the replication offset stops following
@@ -640,6 +668,12 @@ impl Database {
         let mut f = self.feed.lock();
         f.last_db = u16::MAX;
         f.offset
+    }
+
+    /// The logical database the stream is in, if it's a followed primary's: that one doesn't name it
+    /// again for a snapshot taken here.
+    pub fn followed_db(&self) -> u16 {
+        self.feed.lock().followed_db
     }
 
     /// Put a command outside any database into the stream (PING, REPLCONF GETACK), as Redis'
@@ -658,9 +692,17 @@ impl Database {
         }
     }
 
-    /// Append a primary's stream verbatim (a replica's own stream, for its replicas and backlog).
-    pub fn publish_bytes(&self, chunk: Bytes) {
+    /// The stay in which it's shipped, if it is.
+    pub(crate) fn stay(&self) -> std::sync::Weak<()> {
+        self.durability.lock().as_ref().map(|d| d.stay.clone()).unwrap_or_default()
+    }
+
+    /// Append a primary's stream verbatim (a replica's own stream, for its replicas and backlog); it's
+    /// in logical database `db` afterwards. What this server writes itself later names its own.
+    pub fn publish_bytes(&self, chunk: Bytes, db: u16) {
         let mut f = self.feed.lock();
+        f.followed_db = db;
+        f.last_db = u16::MAX;
         f.offset += chunk.len() as u64;
         if f.attached {
             f.repl += chunk.len() as u64;
