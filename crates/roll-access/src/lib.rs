@@ -626,8 +626,8 @@ impl Resolvers {
         self.by_kind.insert(kind, Arc::new(Fns(Box::new(f))));
     }
 
-    /// Register a `kind` that rules name by its id, and some still by its name: `f(id or name)` answers the id, and the name if a rule
-    /// with it is meant for this one.
+    /// Register a `kind` that rules name by its name or by its id: `f(either)` answers the one it goes by (the audit log, approvals and
+    /// new rules have that), and the other one if a rule with it is meant for this one.
     pub fn named_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Option<String>)> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Named(Box::new(f))));
     }

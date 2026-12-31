@@ -66,6 +66,17 @@ impl roll_access::follow::Repos for RepoNames {
     }
 }
 
+/// What a vhost goes by, in rules and in what people read, and what a rule may have for it too. That's its name, and its id beside it. If
+/// somebody else could have had the name before, only its id: a rule with that name isn't meant for it.
+fn vhost_names(broker: &mq_core::Broker, given: &str) -> Option<(String, Option<String>)> {
+    let v = broker.find_vhost(given)?;
+    let by_name = broker.goes_by_name(&v);
+    Some(match v.id {
+        Some(id) if !by_name => (id, None),
+        id => (v.name, id),
+    })
+}
+
 fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Resolvers {
     let mut r = Resolvers { workspace: Some(Arc::new(WorkspaceResolver(workspace))), ..Default::default() };
     let slot = p.secrets.0.clone();
@@ -138,12 +149,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         r.look_fn("stream", move |id: &str| Ok(broker.look_up_stream(id).map_err(|e| e.to_string())?.map(|s| s.id.clone())));
     }
     if let Some(broker) = p.queues {
-        // By its id. A rule or a token that has its name is good for it only if nobody else could have had that name.
-        r.named_fn("vhost", move |given: &str| {
-            let v = broker.find_vhost(given)?;
-            let name = broker.goes_by_name(&v).then(|| v.name.clone());
-            Some((v.id.unwrap_or(v.name), name))
-        });
+        r.named_fn("vhost", move |given: &str| vhost_names(&broker, given));
     }
     if let Some(search) = p.search {
         // A cluster by its id, also when a path names it.
@@ -1133,6 +1139,23 @@ impl roll_mcp::ToolSet for CodeTools {
 
 #[cfg(test)]
 mod tests {
+    /// People read a vhost's name, whichever of the two a request has, until it could be a stranger's.
+    #[tokio::test]
+    async fn a_vhost_goes_by_its_name_for_as_long_as_that_is_good() {
+        let b = mq_core::Broker::start(Default::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        b.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
+        let id = b.vhost_info("shop").unwrap().id.unwrap();
+        for given in ["shop", id.as_str()] {
+            assert_eq!(super::vhost_names(&b, given), Some(("shop".into(), Some(id.clone()))));
+        }
+        b.meta.put("vhost_ids", "opened", &serde_json::json!({ "at": 1 })).await.unwrap();
+        b.apply_change("vhost_ids", "opened").await.unwrap();
+        for given in ["shop", id.as_str()] {
+            assert_eq!(super::vhost_names(&b, given), Some((id.clone(), None)));
+        }
+        assert_eq!(super::vhost_names(&b, "nowhere"), None);
+    }
+
     /// A chat card has Approve on it only when it shows who asks to do what, to which thing, where. A
     /// long name is shortened in the title and said whole under it; what doesn't fit takes the yes away.
     #[test]

@@ -3517,7 +3517,7 @@ async fn the_cdn_workers_keys_ask_the_guardrails_about_every_bucket() {
 async fn a_rule_with_a_vhosts_name_is_not_for_a_strangers() {
     let d = Daemon::with_resolvers(0, |_| {}, |r| {
         r.named_fn("vhost", |given| match given {
-            "shop" | "vh_shop" => Some(("vh_shop".into(), Some("shop".into()))),
+            "shop" | "vh_shop" => Some(("shop".into(), Some("vh_shop".into()))),
             "theirs" | "vh_theirs" => Some(("vh_theirs".into(), None)),
             _ => None,
         })
@@ -3541,6 +3541,11 @@ async fn a_rule_with_a_vhosts_name_is_not_for_a_strangers() {
             assert_eq!(ok(token.clone(), vhost).await, may, "a rule for {rule}, asked for {vhost}");
         }
     }
+    // What people read has the name, also if the request had the id.
+    let (asks, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "reveal": "ask" } }]), json!({})).await;
+    assert!(!ok(asks, "vh_shop").await);
+    let (_, waiting) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+    assert_eq!(waiting[0]["resource"], "shop", "{waiting}");
     // A guardrail with the name holds the id as well, and the other way round.
     let (all, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]), json!({})).await;
     assert_eq!(listed(all.clone()).await, ["shop", "theirs"]);
