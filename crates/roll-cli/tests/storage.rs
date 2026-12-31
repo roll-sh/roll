@@ -416,6 +416,27 @@ async fn branches_and_delete() {
     );
 }
 
+/// `roll` may be newer than the server: one that doesn't list a bucket's access points would delete the bucket and leave them.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_points_go_only_where_the_server_knows_them() {
+    let mut t = start().await;
+    let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = deletes.clone();
+    let older = axum::Router::new().route(
+        "/v1/storage/buckets/{name}",
+        axum::routing::get(|| async { axum::Json(json!({ "name": "doors", "branches": [] })) }).delete(move || async move {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({ "deleted": "doors" }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    t.api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+    assert!(t.fail(&["delete", "doors", "--force", "--with-access-points"]).await.contains("nothing was deleted"));
+    assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(t.ok(&["delete", "doors"]).await, "deleted bucket doors\n");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn upload_variants() {
     let t = start().await;
