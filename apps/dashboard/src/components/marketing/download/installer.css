@@ -6,6 +6,14 @@
   translate: 0 var(--up);
 }
 @media (prefers-reduced-motion: no-preference) {
+  /* Somebody on the floor hops as roll passes. */
+  .installer-fan {
+    transition: translate 260ms ease-out;
+  }
+  .installer-fan[data-hop] {
+    translate: 0 -1.75rem;
+    transition-delay: var(--wait);
+  }
   .installer-catcher {
     transition: translate 300ms ease-out;
   }
