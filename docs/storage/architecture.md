@@ -896,6 +896,9 @@ and `s3-store/src/cdn.rs`.
   `purge_per_minute`. With the CDN on, a bucket's `public_url` and its objects' URLs are the
   CDN's.
 
+The Worker reports what it served by the bucket's name. A bucket that takes over a deleted one's name
+before the last report is in has that traffic on its own usage.
+
 ## S3 API (`s3-server`, `s3-proto`)
 
 **Addressing.**
@@ -1222,7 +1225,12 @@ attached to the key (IAM users and roles have IAM policies instead; see
   account's root user
 
 A key with a `buckets` list only sees those buckets (ListBuckets is filtered, and other buckets
-answer `AccessDenied`, existing or not), unless a bucket's policy or ACL grants it more.
+answer `AccessDenied`, existing or not), unless a bucket's policy or ACL grants it more. The list
+is of names, as an IAM policy's resources are: it isn't changed when a bucket is deleted, and holds
+for the next bucket of that name in the account. So the control plane's answer to a bucket's delete
+says which keys and roles are limited to it (`named_by`). To go on using a name, empty the bucket
+and keep it, as AWS recommends. What changes before people have buckets of their own:
+[Before storage opens to people](#before-storage-opens-to-people-not-built).
 
 **Authorization** (`s3-server/src/access.rs`; every operation maps to its IAM action name):
 1. an explicit `Deny` refuses, whoever asks: the bucket policy, the requester's identity
@@ -1453,11 +1461,16 @@ PATCH  /v1/storage/buckets/{name}  { public?, recover_days?, cors?: [CorsRule], 
                                      send_to_new?: { kind, id?, bucket, now } /* an entry of not_sent; 409: another
                                                                                 bucket has the name by then */ } → Bucket
 DELETE /v1/storage/buckets/{name}?force=true&access_points=a,b&object_lambda=c
-                                                 → { deleted, access_points?: [AccessPoint] }
+                                                 → { deleted, access_points?: [AccessPoint], named_by?:
+                                                     { keys: [{ id, name }], roles: [name], others: number } }
                                                    (force: delete all objects first. A bucket with access
                                                    points of its own account is a 409 that names them,
                                                    unless each is named here: they go in the same write,
-                                                   and the answer says which went)
+                                                   and the answer says which went. named_by: the
+                                                   account's keys and roles limited to this name, which a
+                                                   new bucket of that name would be open to; those for
+                                                   several buckets are only counted. Not for an IAM user,
+                                                   and missing if there are none)
 POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket & { left_out?: ["public" | "policy"] }
                                                    (left_out: only of a parent with a policy. "public": the
                                                    parent is public, the branch starts private; "policy":
@@ -1874,6 +1887,28 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   metadata moves), the real tools (`tests/tools.rs`, through a node that doesn't
   own the metadata, the AWS CLI uploading across a drain) and `s3-store/tests/durability.rs`
   (`a_standby_follows_the_log_and_takes_over_from_its_copy`).
+
+### Before storage opens to people (not built)
+
+A bucket can't be at home in a person's project ([members.md](../members.md)): only what never gives
+its name or id to another can. These have to be so before that changes, since roll's products make
+their keys in one account:
+
+- **A key bound to the bucket itself, where asked for.** `POST /v1/storage/keys` takes it as an option.
+  The key keeps its buckets' names and their ids, and covers a bucket if both fit; a name without a
+  bucket is refused. roll apps, roll secrets and roll previews ask for it. Keys made without it go by
+  name, as IAM policies do, and a bucket's delete ends none.
+- **What that has to keep.**
+  - A create looks the bucket up before it asks what the key covers: making a bucket that's there
+    already is answered as today. A bound key can't make its bucket again once it's deleted, nor open
+    a session for one that isn't there.
+  - Sessions carry names and ids as pairs, also narrowed ones, or a bound role's session goes by name.
+  - A bound key whose bucket is gone covers nothing. That isn't an empty list, which means that it has
+    no permission level at all.
+  - The policy simulator decides by the same pairs.
+  - The API goes on answering `buckets` as names, with the ids beside them: roll secrets and roll
+    previews compare the list before they end a key of theirs.
+  - Within a request, `s3_store::named` knows which bucket a name is.
 
 ### Per-account ownership (not built)
 

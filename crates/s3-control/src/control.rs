@@ -578,6 +578,30 @@ impl Control {
         Ok(self.store.keys_of(account)?.into_iter().filter(|k| k.id != CONTROL_KEY_ID && k.id != s3_server::cdn::CDN_KEY_ID).collect())
     }
 
+    /// The account's keys and roles that are limited to bucket `name`, now that it's gone: a new bucket of that name would be theirs too.
+    /// Those for this bucket alone by name; of those for several only how many, whose they are isn't this bucket's to say. `None`: there
+    /// are none.
+    pub(crate) fn named_by(&self, account: &str, name: &str) -> Result<Option<Value>> {
+        let limited = |buckets: &Option<Vec<String>>| buckets.as_ref().filter(|b| b.iter().any(|n| n == name)).map(|b| b.iter().all(|n| n == name));
+        let (mut keys, mut roles, mut others) = (Vec::new(), Vec::new(), 0);
+        // (An IAM user's key goes by the user's policies.)
+        for k in self.keys(account)?.iter().filter(|k| k.user.is_none()) {
+            match limited(&k.buckets) {
+                Some(true) => keys.push(json!({ "id": k.id, "name": k.name })),
+                Some(false) => others += 1,
+                None => {}
+            }
+        }
+        for r in self.store.roles_in(account)?.iter().filter(|r| r.permission.is_some()) {
+            match limited(&r.buckets) {
+                Some(true) => roles.push(r.name.clone()),
+                Some(false) => others += 1,
+                None => {}
+            }
+        }
+        Ok((!keys.is_empty() || !roles.is_empty() || others > 0).then(|| json!({ "keys": keys, "roles": roles, "others": others })))
+    }
+
     pub async fn create_key(&self, account: &str, name: &str, permission: &str, buckets: Option<Vec<String>>) -> Result<AccessKey> {
         let p = Permission::parse(permission).ok_or_else(|| ControlError::Invalid("permission must be read, write or admin".into()))?;
         if let Some(bs) = &buckets {

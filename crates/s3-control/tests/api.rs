@@ -255,6 +255,24 @@ async fn virtual_host_urls_use_the_domain_and_port() {
     assert_eq!(t.ok("GET", "/v1/storage", None).await["virtual_host_domain"], "s3.roll.test");
 }
 
+/// Keys and roles go by a bucket's name, so they stay when it's deleted: the answer says which.
+#[tokio::test]
+async fn a_deleted_bucket_says_who_is_limited_to_its_name() {
+    let t = start().await;
+    for b in ["photos", "other", "plain"] {
+        t.bucket(b).await;
+    }
+    let mut ids = Vec::new();
+    for (name, buckets) in [("app", json!(["photos"])), ("both", json!(["photos", "other"])), ("else", json!(["other"])), ("all", Value::Null)] {
+        ids.push(t.ok("POST", "/v1/storage/keys", Some(json!({ "name": name, "permission": "write", "buckets": buckets }))).await["id"].clone());
+        t.ok("POST", "/v1/storage/roles", Some(json!({ "name": format!("r-{name}"), "permission": "read", "buckets": buckets }))).await;
+    }
+    assert_eq!(t.ok("DELETE", "/v1/storage/buckets/plain", None).await, json!({ "deleted": "plain" }));
+    let gone = t.ok("DELETE", "/v1/storage/buckets/photos", None).await;
+    assert_eq!(gone, json!({ "deleted": "photos", "named_by": { "keys": [{ "id": ids[0], "name": "app" }], "roles": ["r-app"], "others": 2 } }));
+    assert_eq!(t.ok("GET", "/v1/storage/keys", None).await.as_array().unwrap().len(), 4, "they stay");
+}
+
 #[tokio::test]
 async fn a_buckets_access_points_go_with_it_when_named() {
     use s3_store::{AccessPointKind, NewAccessPoint};

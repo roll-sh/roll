@@ -972,6 +972,17 @@ pub async fn run(api: &Api, as_json: bool, cmd: Storage) -> anyhow::Result<()> {
                         println!("deleted Object Lambda access point {}", s(o));
                     }
                 }
+                let by = &v["named_by"];
+                let keys = by["keys"].as_array().into_iter().flatten().map(|k| format!("key {} ({})", s(&k["name"]), s(&k["id"])));
+                let roles = by["roles"].as_array().into_iter().flatten().map(|r| format!("role {}", s(r)));
+                let mut who: Vec<String> = keys.chain(roles).collect();
+                match by["others"].as_u64() {
+                    Some(n) if n > 0 => who.push(format!("{n} for several buckets")),
+                    _ => {}
+                }
+                if !who.is_empty() {
+                    println!("limited to this name, so a new bucket called {bucket} would be theirs too: {}", who.join(", "));
+                }
                 return Ok(());
             }
             v

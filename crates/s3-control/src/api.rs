@@ -277,7 +277,7 @@ struct DeleteQuery {
     object_lambda: String,
 }
 
-async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
+async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
     c.bucket_in(&a, &name)?;
     if q.force && c.mfa_delete(&name)? {
         return Err(ControlError::Conflict(format!("bucket {name} has MFA Delete on: its versions can only be deleted through the S3 API with x-amz-mfa")));
@@ -289,6 +289,12 @@ async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Pat
     let mut v = json!({ "deleted": name });
     if !went.is_empty() {
         v["access_points"] = json!(went);
+    }
+    // (The bucket is gone, whatever comes of looking. The account's keys aren't an IAM user's to see.)
+    if user.is_none()
+        && let Ok(Some(by)) = c.named_by(&a, &name)
+    {
+        v["named_by"] = by;
     }
     Ok(Json(v))
 }

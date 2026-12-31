@@ -409,7 +409,11 @@ async fn branches_and_delete() {
         t.store.create_access_point(kind, new).await.unwrap();
     }
     assert!(t.fail(&["delete", "doors", "--force"]).await.contains("bucket doors has access points: reader (Object Lambda: upper)"));
-    assert_eq!(t.ok(&["delete", "doors", "--with-access-points"]).await, "deleted bucket doors\ndeleted access point reader\ndeleted Object Lambda access point upper\n");
+    let key = t.json(&["keys", "create", "app", "--permission", "read", "--bucket", "doors"]).await["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        t.ok(&["delete", "doors", "--with-access-points"]).await,
+        format!("deleted bucket doors\ndeleted access point reader\ndeleted Object Lambda access point upper\nlimited to this name, so a new bucket called doors would be theirs too: key app ({key})\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
