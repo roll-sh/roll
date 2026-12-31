@@ -855,6 +855,8 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `RuntimeLate` | Milliseconds | `service` | the most that rolld's runtime was late while a process stopped, for every product on it: one line at the end of a stop, which also says how often it was more than 50 ms (`late_over_50_ms`) and how long the stop took (`stop_ms`). Hundreds of milliseconds mean that something held all of its workers, or that the machine had too much to do. A low number doesn't rule out that one worker was held |
 | `SystemDatabaseAway` | Milliseconds | `service` | of the last minute, how long the system database answered nobody on this node ("Shared state"), once a minute |
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
+| `SystemDatabaseOpened` | Count | `service` | connections to it that this process' pools opened in the last minute, and in the first line all since it began. The line also has them by pool (`opened_by`), and how many were opened once another idle one had been closed for them (`opened_in_place`). Not in it: what roll queues' metadata store opens for itself, and the connections for LISTEN and for asking whether the database is there |
+| `SystemDatabaseOpening` | Milliseconds | `service` | how long those took to log in, all together, without the wait for a place among `ROLL_SYSTEM_DB_CONNECTIONS` |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
 | `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041 and 1105 in the last minute (docs/databases/README.md, "What to watch"); only where it's on, like the next |
@@ -892,6 +894,7 @@ is in the table below. It is a quarter of what the process has: the container's 
 | Who takes from the room | The most for one account |
 | --- | --- |
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
+| whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet
 

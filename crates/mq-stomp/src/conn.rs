@@ -9,6 +9,7 @@ use bytes::{Bytes, BytesMut};
 use mq_core::auth::{Access, User};
 use mq_core::broker::{Broker, ChannelInfo, ConnectionInfo, RABBITMQ_VERSION};
 use mq_core::exchange::{Dest as BindDest, ExchangeKind};
+use mq_core::inflow::{FREE, Part, Source};
 use mq_core::message::Message;
 use mq_core::queue::{ConfirmTicket, ConsumerSink, ConsumerSpec, Delivery, Outcome, QueueHandle, QueueRef, QueueType};
 use mq_core::value::{FieldTable, FieldValue};
@@ -314,12 +315,14 @@ pub async fn serve_client<S: Stream>(
         acks: Mutex::new(Acks::default()),
     });
     let writer = tokio::spawn(writer_loop(wr, out_rx, shared.clone(), auth.send_ms));
+    let source = broker.inflow.source(&broker.whose(&shared.vhost.name), &shared.vhost.name);
     let mut s = Session {
         conn: shared.clone(),
         config,
         subs: HashMap::new(),
         reply_queues: HashMap::new(),
         declared: HashSet::new(),
+        source: Arc::new(source),
         txs: HashMap::new(),
         perm_ok: HashSet::new(),
         tx_settled: None,
@@ -353,6 +356,9 @@ async fn session_loop<R: AsyncRead + Unpin>(
     let tolerance = (recv_ms > 0).then(|| Duration::from_millis(recv_ms * 2));
     let mut last_read = Instant::now();
     let info = s.conn.info.clone();
+    let (broker, source) = (s.conn.broker.clone(), s.source.clone());
+    // What is here of a frame.
+    let mut part = source.part();
     loop {
         loop {
             let f = match pending.take() {
@@ -368,6 +374,7 @@ async fn session_loop<R: AsyncRead + Unpin>(
             };
             info.recv_cnt.fetch_add(1, Ordering::Relaxed);
             let receipt = f.header("receipt").map(String::from);
+            let _busy = source.holds().then(|| source.busy());
             match s.handle(f).await {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::Stop) => return Closed::ByServer,
@@ -377,8 +384,22 @@ async fn session_loop<R: AsyncRead + Unpin>(
                 }
             }
         }
+        part.is(parser.buf.len());
+        // (While there is an alarm, only small frames still come.)
+        let large = parser.buf.len() > FREE;
+        let alarm = || large && broker.alarm.load(Ordering::Acquire);
+        let lacks = source.lacks(alarm());
+        if lacks {
+            // It's this node that doesn't read on, and not the client that is silent.
+            last_read = Instant::now();
+        }
         tokio::select! {
             biased;
+            _ = source.told(), if source.holds() => {
+                s.fail(&err("Resource limit exceeded", "A frame or a transaction wasn't complete while others waited for room\n"), None);
+                return Closed::ByServer;
+            }
+            _ = source.room(alarm), if lacks => last_read = Instant::now(),
             c = ctl.recv() => {
                 let Some(c) = c else { return Closed::ByServer };
                 if let Err(e) = s.on_ctl(c).await {
@@ -391,11 +412,11 @@ async fn session_loop<R: AsyncRead + Unpin>(
                 s.fail(&err("Connection forced", reason), None);
                 return Closed::ByServer;
             }
-            _ = tokio::time::sleep_until(last_read + tolerance.unwrap_or(Duration::ZERO)), if tolerance.is_some() => {
+            _ = tokio::time::sleep_until(last_read + tolerance.unwrap_or(Duration::ZERO)), if tolerance.is_some() && !lacks => {
                 warn!(conn = %info.name, "STOMP detected missed client heartbeats, timeout: {recv_ms} ms");
                 return Closed::ByPeer;
             }
-            r = rd.read_buf(&mut parser.buf) => {
+            r = rd.read_buf(&mut parser.buf), if !lacks => {
                 match r {
                     Ok(0) | Err(_) => return Closed::ByPeer,
                     Ok(n) => {
@@ -675,7 +696,10 @@ struct Session {
     reply_queues: HashMap<String, String>,
     /// `/queue/` destinations already declared on this connection.
     declared: HashSet<String>,
-    txs: HashMap<String, Vec<Frame>>,
+    /// What the client has sent and no queue has yet.
+    source: Arc<Source>,
+    /// Open transactions: what they hold is counted.
+    txs: HashMap<String, Vec<(Frame, Part)>>,
     perm_ok: HashSet<(u8, bool, String)>,
     /// Deliveries settled by cumulative acks during the running COMMIT.
     tx_settled: Option<HashSet<(Arc<str>, u64)>>,
@@ -730,7 +754,14 @@ impl Session {
                     if actions.len() >= MAX_TRANSACTION_ACTIONS {
                         return Err(err("Transaction too large", format!("Too many actions in transaction (limit {MAX_TRANSACTION_ACTIONS})")));
                     }
-                    actions.push(f.clone());
+                    // (Copies, or a short frame would keep all that was read with it.)
+                    let f = Frame { body: Bytes::copy_from_slice(&f.body), ..f.clone() };
+                    let mut part = self.source.part();
+                    part.is(f.body.len() + f.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>());
+                    if part.too_much() {
+                        return Err(err("Transaction too large", "The open transactions of this connection are too large\n"));
+                    }
+                    actions.push((f, part));
                 }
                 None => {
                     self.action(&f, None).await?;
@@ -774,11 +805,13 @@ impl Session {
         }
     }
 
-    async fn commit(&mut self, actions: Vec<Frame>) -> Res<()> {
+    async fn commit(&mut self, mut actions: Vec<(Frame, Part)>) -> Res<()> {
+        // It ends without the client from here on.
+        actions.iter_mut().for_each(|(_, part)| part.stays(false));
         self.tx_settled = Some(HashSet::new());
         let mut waits = Vec::new();
         let mut result = Ok(());
-        for f in &actions {
+        for (f, _) in &actions {
             result = self.action(f, Some(&mut waits)).await;
             if result.is_err() {
                 break;

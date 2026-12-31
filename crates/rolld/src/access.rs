@@ -339,6 +339,7 @@ fn trusted_proxies() -> anyhow::Result<Vec<ipnet::IpNet>> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path::Path, auth: &crate::auth::Auth, on: &[String], trial: &[String], products: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> anyhow::Result<Arc<Access>> {
     let target = match args.code.cluster.system_database.as_deref().filter(|u| !u.is_empty()) {
         Some(url) => code_sql::Target::Postgres { url: url.to_string(), schema: "access".into() },

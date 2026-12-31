@@ -412,6 +412,11 @@ to 56613 (WebSocket: 55674 `/ws`), Stream protocol clients to 55552, and the man
   see them. Let them fire before you decommission the source.
 - **Delivery counts reset.** Messages moved by a shovel are new messages on roll, so their
   `x-delivery-count` starts again.
+- **Large messages on many channels.** A connection has room for ten messages of the largest size (16 MiB by default) that
+  are only half sent or in an open transaction. The channel that goes past it closes with 406 (an AMQP 1.0 link
+  detaches with `amqp:resource-limit-exceeded`). A connection a busy node has no room for isn't read on until there is, and
+  hears `connection.blocked`. While others wait, one that stops in the middle of a message for 20 seconds gives it up. If
+  so much is held that nobody can go on, one that has had its turn gives way too, even if it was neither silent nor slow.
 
 ## Verification checklist
 

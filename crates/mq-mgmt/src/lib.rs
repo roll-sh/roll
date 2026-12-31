@@ -13,6 +13,7 @@ mod http;
 mod metrics;
 mod stats;
 mod sys;
+pub use sys::total_memory;
 
 use axum::Router;
 use axum::response::Html;
