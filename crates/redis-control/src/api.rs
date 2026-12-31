@@ -16,6 +16,11 @@ type ApiResult<T> = Result<Json<T>, ControlError>;
 
 impl IntoResponse for ControlError {
     fn into_response(self) -> Response {
+        if let ControlError::Internal(e) = &self
+            && let Some(why) = code_sql::callers_mistake(e)
+        {
+            return ControlError::Invalid(why.into()).into_response();
+        }
         let status = match &self {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,

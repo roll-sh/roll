@@ -270,6 +270,7 @@ impl IntoResponse for Error {
             Error::Unavailable(_) | Error::Full(..) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Db(e) if e.is_unavailable() => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Db(code_sql::Error::Unfit(why)) => return Error::BadRequest((*why).into()).into_response(),
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut answer = json!({ "error": self.to_string() });

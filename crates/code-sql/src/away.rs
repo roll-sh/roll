@@ -91,10 +91,10 @@ impl From<tokio_postgres::Error> for Failed {
     }
 }
 
+/// (Whether it was a value that the database can't hold, [`Error::Unfit`], is said where it's known what was sent: `PgConn::note_of`.)
 impl From<Failed> for Error {
     fn from(f: Failed) -> Self {
         match f {
-            Failed::Said(e) if crate::pg::has_nul(&e) => Error::Unfit(crate::pg::NUL),
             Failed::Said(e) => Error::Postgres(e),
             Failed::Away => away(),
             Failed::Late(d) => Error::Unavailable(format!("the database had no answer within {} s; try again", d.as_secs())),

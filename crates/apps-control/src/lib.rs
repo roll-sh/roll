@@ -212,7 +212,10 @@ impl From<code_sql::Error> for Error {
         if e.is_unavailable() {
             return Error::Unavailable("roll's database doesn't answer just now; try again in a moment".into());
         }
-        Error::Db(db_failed("apps", &e))
+        match e.callers_mistake() {
+            Some(why) => Error::BadRequest(why.into()),
+            None => Error::Db(db_failed("apps", &e)),
+        }
     }
 }
 
@@ -255,6 +258,7 @@ fn folders_answer(folders: &[integrations::FolderGone]) -> Value {
 /// The workspace's failure as apps': its database's own words stay in the log too.
 pub(crate) fn workspace_failed(e: roll_workspace::Error) -> Error {
     match e {
+        roll_workspace::Error::Db(code_sql::Error::Unfit(why)) => Error::BadRequest(why.into()),
         roll_workspace::Error::Db(db) => Error::Db(db_failed("apps: the workspace", &db)),
         e => Error::Internal(e.to_string()),
     }

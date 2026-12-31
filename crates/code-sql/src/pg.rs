@@ -1445,6 +1445,11 @@ impl PgConn {
 
     /// Classify an error: remember whether the transaction can be re-run.
     fn note(&self, e: Failed) -> Error {
+        self.note_of(e, None)
+    }
+
+    /// The same of a statement and how many bytes went with it.
+    fn note_of(&self, e: Failed, asked: Option<(&str, usize)>) -> Error {
         match e.code() {
             Some("40001" | "40P01") => self.conflict.set(true),
             // A cached plan went stale after a schema change (another node migrating), or a
@@ -1459,7 +1464,8 @@ impl PgConn {
         if self.client.is_closed() || match &e { Failed::Said(e) => e.is_closed() || ends_session(e), Failed::Away | Failed::Late(_) => true } {
             self.broken.set(true);
         }
-        let err = Error::from(e);
+        let why = asked.and_then(|(sql, sent)| unfit(&e, sql, sent));
+        let err = why.map_or_else(|| Error::from(e), Error::Unfit);
         if self.in_tx.get() {
             let mut failed = self.failed.borrow_mut();
             if failed.is_none() {
@@ -1484,7 +1490,7 @@ impl PgConn {
     }
 
     /// Run `op` with the statement; once more after a stale cached plan.
-    fn with_statement<T>(&self, sql: &str, mut op: impl FnMut(&Statement) -> std::result::Result<T, Failed>) -> Result<T> {
+    fn with_statement<T>(&self, sql: &str, sent: usize, mut op: impl FnMut(&Statement) -> std::result::Result<T, Failed>) -> Result<T> {
         let mut retried = false;
         loop {
             let st = self.statement(sql)?;
@@ -1497,11 +1503,7 @@ impl PgConn {
                         retried = true;
                         continue;
                     }
-                    let e = self.note(e);
-                    if e.callers_mistake().is_some() {
-                        unfit(sql);
-                    }
-                    return Err(e);
+                    return Err(self.note_of(e, Some((sql, sent))));
                 }
             }
         }
@@ -1510,7 +1512,7 @@ impl PgConn {
     pub(crate) fn execute(&self, sql: &str, values: &[ValueRef<'_>]) -> Result<u64> {
         let params: Vec<Param<'_>> = values.iter().map(|v| Param(*v)).collect();
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        self.with_statement(sql, |st| self.wait(self.client.execute(st, &refs)))
+        self.with_statement(sql, sent(values), |st| self.wait(self.client.execute(st, &refs)))
     }
 
     pub(crate) fn execute_many(&self, sql: &str, rows: &[Vec<ValueRef<'_>>]) -> Result<u64> {
@@ -1518,7 +1520,8 @@ impl PgConn {
         for chunk in rows.chunks(PIPELINE) {
             let params: Vec<Vec<Param<'_>>> = chunk.iter().map(|r| r.iter().map(|v| Param(*v)).collect()).collect();
             let refs: Vec<Vec<&(dyn ToSql + Sync)>> = params.iter().map(|r| r.iter().map(|p| p as &(dyn ToSql + Sync)).collect()).collect();
-            total += self.with_statement(sql, |st| {
+            let most = chunk.iter().map(|r| sent(r)).max().unwrap_or(0);
+            total += self.with_statement(sql, most, |st| {
                 let futs = refs.iter().map(|r| self.client.execute(st, r));
                 self.wait_for_all(futures::future::try_join_all(futs)).map(|n| n.iter().sum::<u64>())
             })?;
@@ -1537,12 +1540,9 @@ impl PgConn {
             let refs: Vec<Vec<&(dyn ToSql + Sync)>> = chunk.iter().map(|(_, p)| p.iter().map(|p| p as &(dyn ToSql + Sync)).collect()).collect();
             let futs = chunk.iter().zip(&refs).map(|((i, _), r)| self.client.execute(stmts[*i].as_ref().expect("prepared"), r));
             let n = self.wait_for_all(futures::future::try_join_all(futs)).map_err(|e| {
-                let e = self.note(e);
-                if e.callers_mistake().is_some() {
-                    let has = |(_, rows): &&(&str, Vec<Vec<ValueRef<'_>>>)| rows.iter().flatten().any(|v| matches!(v, ValueRef::Text(s) if s.contains('\0')));
-                    unfit(steps.iter().find(has).map_or("", |s| s.0));
-                }
-                e
+                // (Which of them it was isn't said: the one with the longest row, for a name.)
+                let longest = steps.iter().map(|(sql, rows)| (*sql, rows.iter().map(|r| sent(r)).max().unwrap_or(0))).max_by_key(|s| s.1);
+                self.note_of(e, longest)
             })?;
             for ((i, _), n) in chunk.iter().zip(n) {
                 counts[*i] += n;
@@ -1554,7 +1554,7 @@ impl PgConn {
     pub(crate) fn query(&self, sql: &str, values: &[ValueRef<'_>]) -> Result<Vec<tokio_postgres::Row>> {
         let params: Vec<Param<'_>> = values.iter().map(|v| Param(*v)).collect();
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        self.with_statement(sql, |st| self.wait(self.client.query(st, &refs)))
+        self.with_statement(sql, sent(values), |st| self.wait(self.client.query(st, &refs)))
     }
 
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {
@@ -1585,26 +1585,51 @@ fn is_text(t: &Type) -> bool {
 
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
 
-/// What [`Error::Unfit`] says of text with a NUL in it.
-pub(crate) const NUL: &str = "text can't contain NUL (\\u0000) characters";
+/// What [`Error::Unfit`] says of text with a NUL in it, and of text that is too long for an index: with what is beside it there it
+/// may take up to 2,704 bytes, after packing.
+const NUL: &str = "text can't contain NUL (\\u0000) characters";
+const TOO_LONG: &str = "a name or an id in this is too long: use at most 2,000 bytes (if nothing you sent is that long, it's a fault of roll's)";
+/// So much text at least was sent with a statement if what's too long for an index came with it.
+const FILLS_AN_INDEX: usize = 2_500;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{NUL}")]
 struct HasNul;
 
-pub(crate) fn has_nul(e: &tokio_postgres::Error) -> bool {
-    std::error::Error::source(e).is_some_and(|c| c.is::<HasNul>())
+/// The bytes that go with a statement's values.
+fn sent(values: &[ValueRef<'_>]) -> usize {
+    values.iter().map(|v| match v {
+        ValueRef::Text(s) => s.len(),
+        ValueRef::Blob(b) => b.len(),
+        _ => 0,
+    }).sum()
 }
 
-/// A statement was given a value that the database can't hold. As a rule a caller sent it, and hears so. But where it's something
-/// of roll's (a key joined with NULs), nobody would see that any more: so each statement says it once, never with a value.
-fn unfit(sql: &str) {
+/// Why, if `sql` was refused for a value that the database can't hold, of the `sent` bytes that came with it. As a rule a caller sent
+/// it, and hears so. Not what the database made itself: a calculation's answer, what is stored already, an index's entry that is
+/// longer than all that was sent. Those stay errors.
+///
+/// What roll made before it sent it (a key joined of several, a list) looks the same as a caller's here, and nobody would see that any
+/// more: so each statement says it once, with the index and how much was sent, and never a value.
+fn unfit(e: &Failed, sql: &str, sent: usize) -> Option<&'static str> {
+    let Failed::Said(e) = e else { return None };
+    let (why, index) = if std::error::Error::source(e).is_some_and(|c| c.is::<HasNul>()) {
+        (NUL, None)
+    } else {
+        let db = e.as_db_error()?;
+        let long = *db.code() == SqlState::PROGRAM_LIMIT_EXCEEDED && db.message().starts_with("index row");
+        if !long || sent < FILLS_AN_INDEX {
+            return None;
+        }
+        (TOO_LONG, db.constraint())
+    };
     static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let name = named(sql);
     let mut said = SAID.lock();
-    if said.len() < 1000 && said.insert(name.clone()) {
-        tracing::warn!(statement = %name, "text with a NUL in it was refused: a caller's as a rule, and if not, roll's own mistake (said once for each statement)");
+    if said.len() < 1000 && said.insert(format!("{name} {}", index.unwrap_or_default())) {
+        tracing::warn!(statement = %name, index, sent, why, "the database can't hold a value: a caller's as a rule, and if not, roll's own mistake (said once for each statement)");
     }
+    Some(why)
 }
 
 /// The beginning of a statement, up to where values may be: what it does, and to which table.

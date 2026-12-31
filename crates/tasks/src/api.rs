@@ -39,6 +39,8 @@ impl IntoResponse for TaskError {
                 res.headers_mut().insert(crate::cluster::NOT_LEADER, header::HeaderValue::from_static("1"));
                 return res;
             }
+            #[cfg(feature = "fleet")]
+            TaskError::Internal(e) if let Some(why) = code_sql::callers_mistake(e) => return TaskError::Invalid(why.into()).into_response(),
             TaskError::Internal(e) => {
                 // The whole chain goes to the log; clients don't see backend details.
                 tracing::error!(error = format!("{e:#}"), "internal error");
