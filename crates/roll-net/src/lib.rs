@@ -6,6 +6,7 @@
 
 #[cfg(feature = "egress")]
 pub mod egress;
+pub mod isolated;
 pub mod subnets;
 
 use std::net::{IpAddr, SocketAddr};

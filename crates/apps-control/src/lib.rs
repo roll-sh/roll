@@ -3244,6 +3244,9 @@ impl Apps {
             notices.extend(tpl.as_ref().and_then(|t| t.unread.as_ref().map(live::Unread::said)));
             notices.extend(l.unkept().then(|| live::unkept_said(tpl.is_some_and(|t| t.held))));
         }
+        if r.egress.closed() {
+            notices.extend(self.deps.runtime.network_notice(&closed_network_name(&svc.project, &r.name)));
+        }
         let (sid, e) = (r.service.clone(), r.name.clone());
         let (own, branches, left_out, links) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.env_left_out(&sid, &e)?, s.links(&sid)?))).await?;
         let linked: Vec<LinkKind> = links.iter().map(|(k, _, _)| *k).collect();

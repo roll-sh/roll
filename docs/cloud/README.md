@@ -560,7 +560,9 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   endpoint, branch or project), once no container, stopped ones included, is on it. A daemon only
   ever removes networks labelled with its own home, and at start removes those of its home with
   nothing on them (a daemon stopped mid-way leaves them). On Docker before 28 the network is
-  `--internal` only and the host's gateway address stays on it (a warning says so).
+  `--internal` only and the host's gateway address stays on it, and a network made there keeps it
+  after an upgrade. Computes run on it all the same; rolld's log says so once a network, and what to
+  do: upgrade Docker, stop the project's computes and remove the network, and roll makes it again.
 - **Its addresses are roll's.** Each project network is a /26 (62 addresses: a compute and its front
   per endpoint) of `ROLL_PG_COMPUTE_NETWORKS`, by default `10.251.0.0/16`, room for 1,024 projects
   on a node. Docker's default pools are shared by every network on the host and hold about 30 (a /16

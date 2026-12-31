@@ -18,7 +18,7 @@
 
 use std::future::Future;
 
-pub use roll_net::subnets::Pool as NetworkPool;
+pub use roll_net::subnets::{Pool as NetworkPool, gateway};
 
 pub const ENVIRONMENT: u8 = 24;
 pub const BUILDER: u8 = 28;
