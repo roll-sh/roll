@@ -1984,7 +1984,7 @@ impl Engine {
                 if let Err(e) = db.persist_sequences() {
                     warn!(database = %db.name, error = %e, "saving sequence positions failed");
                 }
-                self.keep_models(&db);
+                self.keep_models(&db, None);
             }
             crate::exec::sizing::packed::closed(&db);
             match db.store.close() {
@@ -2315,14 +2315,15 @@ impl Engine {
     }
 
     /// The database is closing cleanly: its tables' models are kept for its next open, GIN's with the last commits in them.
-    fn keep_models(&self, db: &Arc<Database>) {
+    /// Not after `until`.
+    fn keep_models(&self, db: &Arc<Database>, until: Option<Instant>) {
         let mut s = self.internal_session(db);
         s.apply_begin();
         if let Err(e) = s.apply_step(crate::exec::sizing::amkeep::catch_up).and_then(|_| s.apply_commit()) {
             debug!(database = %db.name, error = %e.message, "GIN indexes' models aren't kept with the last commits");
         }
         drop(s);
-        crate::exec::sizing::kept::persist(db);
+        crate::exec::sizing::kept::persist(db, until);
     }
 
     /// An internal session on `db` as the bootstrap superuser, whatever it is called by now
@@ -3842,6 +3843,8 @@ impl Engine {
 
     /// Flush and close everything (server shutdown).
     pub fn shutdown(&self) {
+        // (roll's servers and its containers kill what hasn't stopped after 60 s.)
+        let (until, tidy) = (Instant::now() + Duration::from_secs(32), Instant::now() + Duration::from_secs(10));
         let first = !self.stopped.swap(true, Ordering::AcqRel);
         // (Apply workers hold sessions: they end before the databases close.)
         self.workers.shutdown();
@@ -3875,11 +3878,11 @@ impl Engine {
                 }
                 // A terminated session may still commit. Rebuild as after a crash.
                 if db.sessions.load(Ordering::Acquire) == 0 {
-                    self.keep_models(&db);
+                    self.keep_models(&db, Some(until));
                 }
             }
             crate::exec::sizing::packed::closed(&db);
-            if let Err(e) = db.store.close() {
+            if let Err(e) = db.store.close_tidy(Instant::now() < tidy) {
                 warn!(database = %db.name, error = %e, "close failed");
             }
         }

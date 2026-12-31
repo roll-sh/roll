@@ -806,7 +806,7 @@ pub struct RoutesNow {
 }
 
 /// statement_timeout is over.
-fn timed_out(deadline: Option<Instant>) -> Result<()> {
+pub(crate) fn timed_out(deadline: Option<Instant>) -> Result<()> {
     match deadline {
         Some(d) if Instant::now() > d => Err(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout")),
         _ => Ok(()),

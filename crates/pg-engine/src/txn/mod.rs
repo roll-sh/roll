@@ -5330,6 +5330,12 @@ impl TxnState {
         // an index built from that missed their rows, a rewrite dropped them.
         // (A DDL statement reads what committed while it waited for any lock: ANALYZE's and
         // VACUUM's SHARE UPDATE EXCLUSIVE too, `begin_latest_reads`.)
+        if got {
+            crate::exec::sizing::in_nobodys_hand(rel, &self.db, || {
+                self.check_cancel()?;
+                crate::exec::timed_out(self.deadline)
+            })?;
+        }
         if got && mode >= self.refresh_from {
             self.refresh_after_lock(mode);
         }

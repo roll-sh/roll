@@ -10,11 +10,12 @@
 //! - Before that single leaves of btrees go (`btsim::cell`): most of what models take, and a statement needs a few of them. To pack a
 //!   whole table takes longer, and to bring it back for one row much longer, so it is what is left to do when no more leaves are there.
 //!
-//! - What says when: the memory the process really has (`own_memory`) beside what it may use (`set_memory`), so that models which fit
+//! - What says when: the memory the server really uses (`Use`) beside what it may use (`configuration::server_memory`), so that models which fit
 //!   stay. Past `START` of it leaves go, down to `STOP`: any of tables nobody has used for `IDLE`, then those nobody has looked at
-//!   lately, then any. Past `MOST` whole tables, the one used longest ago first, of several the largest (`to_go`). Asked before models
-//!   are laid out (`room_for`), as many leaves have come back (`fetched`), and once a second while the process uses more than half of
-//!   its memory.
+//!   lately, then any. Past `MOST` whole tables, the one used longest ago first, of several the largest (`to_go`); they go as soon as
+//!   leaves would where the disk has no room for leaves. Asked before models are laid out (`room_for`), as many leaves have come back
+//!   (`fetched`), and once a second, on a small server four times, while the process uses more than half of its memory. Where it is
+//!   nearly all in use (`Use::tight`), sessions wait for what is being let go before they bring more back.
 //! - A table's models leave the maps, and come back, under its shard's lock at once; the packing itself holds no lock. Meanwhile
 //!   its entry in `RelFiles::packed` is `Moving`: whoever needs them waits. A table forgotten meanwhile (dropped, truncated)
 //!   has no entry any more, or another one: what was packed is thrown away.
@@ -53,6 +54,11 @@ struct Models1 {
 pack_struct!(Models1 { heaps, btrees, toast });
 
 impl Models1 {
+    /// Whose models they are.
+    fn oids(&self) -> Vec<u32> {
+        self.heaps.iter().map(|h| h.0).chain(self.btrees.iter().map(|b| b.0)).collect()
+    }
+
     fn packed(&self) -> std::io::Result<Vec<u8>> {
         let mut w = Out::new()?;
         self.pack(&mut w);
@@ -153,6 +159,8 @@ pub(super) struct Packed {
     state: State,
     /// Its indexes that were dropped meanwhile.
     gone: Vec<u32>,
+    /// The insertion targets forgotten meanwhile: a session's, or all.
+    targets: Vec<Option<u64>>,
     /// About what its models take laid out.
     laid: usize,
 }
@@ -160,6 +168,11 @@ pub(super) struct Packed {
 impl Packed {
     pub fn moving(&self) -> bool {
         matches!(self.state, State::Moving(_))
+    }
+
+    /// About what its models take laid out.
+    pub fn laid(&self) -> usize {
+        self.laid
     }
 
     /// Relation `oid` is gone: its model too, if it is here.
@@ -173,6 +186,48 @@ impl Packed {
             State::Moving(_) => 0,
         }
     }
+}
+
+/// A table's models are out of the maps, on their way into a file or back, with its entry `State::Moving(ticket)`: whoever needs them
+/// waits for that to end. Should the way end early (a panic), the entry goes as this is dropped, and the table is laid out from its
+/// rows as it is next used.
+struct OnTheWay<'a> {
+    db: &'a Database,
+    oid: u32,
+    ticket: u64,
+}
+
+impl Drop for OnTheWay<'_> {
+    fn drop(&mut self) {
+        let mut rf = self.db.relfiles.of(self.oid).write();
+        if rf.packed.get(&self.oid).is_some_and(|p| matches!(p.state, State::Moving(x) if x == self.ticket)) {
+            lost(self.db, &mut rf, self.oid);
+            drop(rf);
+            self.db.relfiles.notify_built();
+        }
+    }
+}
+
+/// Whoever has table `oid`'s models in hand has had them too long: they are gone, and what comes of it is thrown away
+/// (`State::Moving`'s ticket, `kept::Building`'s mark).
+pub(super) fn take_over(db: &Database, oid: u32) {
+    let mut rf = db.relfiles.of(oid).write();
+    if rf.building.contains(&oid) || rf.packed.get(&oid).is_some_and(Packed::moving) {
+        tracing::error!(table = oid, "a table's layout wasn't given back in time; it is made anew from its rows");
+        lost(db, &mut rf, oid);
+        drop(rf);
+        db.relfiles.notify_built();
+    }
+}
+
+/// Table `oid`'s models are gone, wherever they were: its next user lays them out from its rows.
+fn lost(db: &Database, rf: &mut RelFiles, oid: u32) {
+    if let Some(t) = &db.catalog().index_table(oid) {
+        super::forget(rf, t);
+    }
+    kept::forget(rf, oid);
+    rf.dropped.insert(oid);
+    rf.saved.remove(oid);
 }
 
 fn ticket() -> u64 {
@@ -200,12 +255,15 @@ pub(super) fn pack(db: &Database, t: &Table) -> bool {
         let heaps = m.heaps.iter().map(|(o, h)| (*o, [h.nblocks(), h.fsm_blocks(), h.vm_blocks()]));
         let pages = heaps.chain(m.btrees.iter().map(|(o, b)| (*o, [b.nblocks(), b.fsm_blocks(), 0]))).collect();
         rf.kept_pages.insert(oid, pages);
-        rf.packed.insert(oid, Packed { state: State::Moving(mine), gone: Vec::new(), laid });
+        rf.packed.insert(oid, Packed { state: State::Moving(mine), gone: Vec::new(), targets: Vec::new(), laid });
         rf.kept_sizes.insert(oid, Some(sizes));
         rf.saved.add(oid);
         // (Unchanged since they were laid out from it: their file is still right.)
-        (m, rf.clean.remove(&oid))
+        // (Unless an index was made or dropped since: the catalog last committed says whose models are taken.)
+        let clean = rf.clean.remove(&oid).filter(|c| c.1 == m.oids()).map(|c| c.0);
+        (m, clean)
     };
+    let _way = OnTheWay { db, oid, ticket: mine };
     let bytes = match clean {
         Some(f) => {
             debug_assert!(same_models(&f, &models), "models of {oid} changed without a word");
@@ -262,11 +320,14 @@ fn same_models(f: &PackedBytes, m: &Models1) -> bool {
 }
 
 fn put_back(rf: &mut RelFiles, oid: u32, m: Models1) {
-    let gone = rf.packed.remove(&oid).map_or(Vec::new(), |p| p.gone);
+    let (gone, targets) = rf.packed.remove(&oid).map(|p| (p.gone, p.targets)).unwrap_or_default();
     if let Some((_, h)) = m.heaps.first() {
         h.sizes.watch().touch();
     }
     rf.heaps.extend(m.heaps);
+    if let Some(h) = rf.heaps.get_mut(&oid) {
+        targets.into_iter().for_each(|of| h.forget_target(of));
+    }
     rf.btrees.extend(m.btrees.into_iter().filter(|(i, _)| !gone.contains(i)));
     if let Some(x) = m.toast {
         rf.toast.insert(oid, x);
@@ -287,11 +348,12 @@ pub(super) fn unpack(db: &Database, oid: u32) -> bool {
             other => {
                 p.state = other;
                 drop(rf);
-                db.relfiles.wait_built(oid);
+                db.relfiles.wait_built(db, oid);
                 return true;
             }
         }
     };
+    let _way = OnTheWay { db, oid, ticket: mine };
     // (A read that fails is tried again: nothing else has them.)
     let read = || packed.get().and_then(|b| In::new(&b).and_then(|mut r| Models1::unpack(&mut r)));
     let m = read().or_else(|_| read()).or_else(|_| read());
@@ -299,11 +361,14 @@ pub(super) fn unpack(db: &Database, oid: u32) -> bool {
     if rf.packed.get(&oid).is_some_and(|p| matches!(p.state, State::Moving(x) if x == mine)) {
         match m {
             Ok(m) => {
-                let whole = rf.packed[&oid].gone.is_empty();
+                let p = &rf.packed[&oid];
+                let whole = (p.gone.is_empty() && p.targets.is_empty()).then(|| m.oids());
                 BACK.fetch_add(rf.packed[&oid].laid as u64, Relaxed);
                 put_back(&mut rf, oid, m);
-                if whole && matches!(packed, PackedBytes::File { .. }) {
-                    rf.clean.insert(oid, packed);
+                if let Some(of) = whole
+                    && matches!(packed, PackedBytes::File { .. })
+                {
+                    rf.clean.insert(oid, (packed, of));
                 }
             }
             Err(e) => {
@@ -320,8 +385,8 @@ pub(super) fn unpack(db: &Database, oid: u32) -> bool {
     true
 }
 
-/// The memory this process may use (`set_memory`; 0: no bound).
-static MEMORY: AtomicUsize = AtomicUsize::new(0);
+/// Whether models are let go as the server's memory runs short (`set_bounded`): a server's, not a test's or a tool's.
+static BOUNDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Percents of it: past which models go, down to which, and past which those of tables in use are packed whole.
 const START: usize = 78;
 const STOP: usize = 73;
@@ -334,25 +399,46 @@ pub(super) static LOADS: AtomicU64 = AtomicU64::new(0);
 /// The databases open in this process.
 static OPEN: parking_lot::Mutex<Vec<std::sync::Weak<Database>>> = parking_lot::Mutex::new(Vec::new());
 
-/// The process may use `bytes` of memory.
-pub fn set_memory(bytes: usize) {
-    MEMORY.store(bytes, Relaxed);
+/// Models are let go as the server's memory (`configuration::server_memory`) runs short.
+pub fn set_bounded() {
+    BOUNDED.store(true, Relaxed);
 }
 
-/// The memory that counts against it now.
-fn own_memory() -> usize {
-    #[cfg(test)]
-    if let n @ 1.. = tests::OWN.load(Relaxed) {
-        return n;
+/// What the server uses now and what it may.
+#[derive(Clone, Copy)]
+struct Use {
+    now: usize,
+    may: usize,
+}
+
+impl Use {
+    /// None: there is no bound.
+    fn read() -> Option<Use> {
+        #[cfg(test)]
+        if let n @ 1.. = tests::OWN.load(Relaxed) {
+            return Some(Use { now: n, may: 1000 << 20 });
+        }
+        if !BOUNDED.load(Relaxed) {
+            return None;
+        }
+        let (may, now) = crate::configuration::memory_and_used();
+        Some(Use { now, may: may.min(usize::MAX as u64) as usize })
     }
-    crate::configuration::memory_and_used().1
-}
 
-/// Percent `p` of the memory the process may use.
-fn share(p: usize) -> usize {
-    match MEMORY.load(Relaxed) {
-        0 => usize::MAX,
-        m => m / 100 * p,
+    /// Percent `p` of what it may.
+    fn share(self, p: usize) -> usize {
+        self.may / 100 * p
+    }
+
+    /// So much is in use that whoever wants models back waits for what is being let go: 92 percent, or all but 24 MB. (As much as
+    /// sessions bring back at once doesn't shrink with the server.)
+    fn tight(self) -> bool {
+        self.now > self.share(92).min(self.may.saturating_sub(24 << 20))
+    }
+
+    /// The time from look to look.
+    fn pause(self) -> std::time::Duration {
+        std::time::Duration::from_millis(if self.may < 1 << 30 { 250 } else { 1000 })
     }
 }
 
@@ -395,19 +481,30 @@ struct Looked {
 static LOOKED: parking_lot::Mutex<Looked> = parking_lot::Mutex::new(Looked { at: None, loads: 0, read: 0, turns: std::collections::VecDeque::new(), idle: 0, minute: None });
 /// Bytes of leaves read back as `make_room` last looked.
 static READ: AtomicU64 = AtomicU64::new(0);
+/// So many may come back before the next look: 16 MB, less on a small server.
+static STEP: AtomicU64 = AtomicU64::new(16 << 20);
 
 /// So many bytes of leaves have come back since the last look that another one is due.
 pub(super) fn fetched() -> bool {
-    btsim::cell::READ.load(Relaxed).wrapping_sub(READ.load(Relaxed)) > 16 << 20
+    btsim::cell::READ.load(Relaxed).wrapping_sub(READ.load(Relaxed)) > STEP.load(Relaxed)
 }
 
 /// Let models go while the process uses more memory than it may. Called with no lock held; `mine`: the table whose models the caller
 /// has just laid out, to use them.
 pub(super) fn make_room(mine: Option<(u64, u32)>) {
     // (One at a time.)
-    let Some(mut last) = LOOKED.try_lock() else { return };
+    let Some(mut last) = LOOKED.try_lock() else {
+        if Use::read().is_some_and(Use::tight) {
+            drop(LOOKED.try_lock_for(std::time::Duration::from_secs(1)));
+        }
+        return;
+    };
+    let pause = Use::read().map_or(std::time::Duration::from_secs(1), |u| {
+        STEP.store((u.may as u64 / 64).min(16 << 20), Relaxed);
+        u.pause()
+    });
     let (loads, read, at) = (LOADS.load(Relaxed), btsim::cell::READ.load(Relaxed), std::time::Instant::now());
-    if last.loads == loads && !fetched() && last.at.is_some_and(|l| (at - l).as_secs() < 1) {
+    if last.loads == loads && !fetched() && last.at.is_some_and(|l| at - l < pause) {
         return;
     }
     (last.at, last.loads, last.read) = (Some(at), loads, read);
@@ -425,7 +522,7 @@ pub(super) fn make_room(mine: Option<(u64, u32)>) {
     look(last.idle, mine, 0);
     say_so(&mut last, at);
     drop(last);
-    if own_memory() > share(50) {
+    if Use::read().is_some_and(|u| u.now > u.share(50)) {
         keep_looking();
     }
 }
@@ -471,30 +568,55 @@ impl Drop for Room {
 
 /// Before table `oid`'s models are laid out: others go first where there is no room for them, one table coming back at a time then.
 /// Sessions that each need another table would otherwise lay them all out beside each other, whatever the memory.
-pub(super) fn room_for(db: &Database, oid: u32) -> Room {
-    if MEMORY.load(Relaxed) == 0 {
-        return Room { bytes: 0, _one: None };
+///
+/// `go_on` is asked while another table comes back: whether to wait on. (A statement's hears a cancel and its timeouts.)
+pub(super) fn room_for(db: &Database, oid: u32, mut go_on: impl FnMut() -> Result<bool>) -> Result<Room> {
+    if Use::read().is_none() {
+        return Ok(Room { bytes: 0, _one: None });
     }
     let bytes = db.relfiles.of(oid).read().packed.get(&oid).map(|p| p.laid).unwrap_or_else(|| {
         let cat = db.catalog();
         cat.index_table(oid).map_or(0, |t| kept::guessed_bytes(&cat, &t))
     });
-    let full = || own_memory() + COMING.load(Relaxed) + bytes > share(START);
+    let full = || Use::read().is_some_and(|u| u.now + COMING.load(Relaxed) + bytes > u.share(START));
     let mut one = None;
     if bytes >= SMALL && full() {
         static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        // (Nobody asks with a shard's lock in hand, which whoever has it may need. Should somebody, it isn't for ever.)
-        one = ONE.try_lock_for(std::time::Duration::from_secs(60));
+        while one.is_none() {
+            one = ONE.try_lock_for(std::time::Duration::from_millis(20));
+            if one.is_none() && !go_on()? {
+                break;
+            }
+        }
         // (Laid out by somebody else meanwhile.)
         if !db.relfiles.saved.has(oid) && db.relfiles.of(oid).read().heaps.contains_key(&oid) {
-            return Room { bytes: 0, _one: None };
+            return Ok(Room { bytes: 0, _one: None });
         }
         if full() {
             look(LOOKED.lock().idle, None, bytes);
         }
     }
     COMING.fetch_add(bytes, Relaxed);
-    Room { bytes, _one: one }
+    Ok(Room { bytes, _one: one })
+}
+
+/// `room_for`'s `go_on` for whoever can't be cancelled. (Nobody asks with a shard's lock in hand, which whoever lays a table out may
+/// need. Should somebody, it isn't for ever.)
+pub(super) fn no_longer_than(wait: std::time::Duration) -> impl FnMut() -> Result<bool> {
+    let until = std::time::Instant::now() + wait;
+    move || Ok(std::time::Instant::now() < until)
+}
+
+/// Table `oid`'s models are there for a statement about to use them: laid out again if they were kept or packed. It waits for others
+/// that have them in hand, or lay another table out, as long as it isn't cancelled.
+pub(super) fn ready(oid: u32, ctx: &ExecCtx) -> Result<()> {
+    let db = &ctx.sess.db;
+    while db.relfiles.saved.has(oid) {
+        db.relfiles.waits(db, oid, || ctx.check_now())?;
+        let room = room_for(db, oid, || ctx.check_now().map(|()| true))?;
+        kept::load_in(db, oid, room);
+    }
+    Ok(())
 }
 
 /// While the process uses more than half of its memory, a look each second: writes make models grow without laying any out.
@@ -504,8 +626,8 @@ fn keep_looking() {
         return;
     }
     let spawned = std::thread::Builder::new().name("roll-models-room".into()).spawn(|| {
-        while own_memory() > share(50) {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        while let Some(u) = Use::read().filter(|u| u.now > u.share(50)) {
+            std::thread::sleep(u.pause());
             make_room(None);
         }
         LOOKING.store(false, Relaxed);
@@ -517,8 +639,9 @@ fn keep_looking() {
 
 /// Let models go if the process, with `more` that is about to be laid out, uses more memory than it may.
 fn look(idle: u32, mine: Option<(u64, u32)>, more: usize) {
-    let now = own_memory() + COMING.load(Relaxed) + more;
-    if now <= share(START) {
+    let Some(u) = Use::read() else { return };
+    let now = u.now + COMING.load(Relaxed) + more;
+    if now <= u.share(START) {
         return;
     }
     let open: Vec<Arc<Database>> = OPEN.lock().iter().filter_map(std::sync::Weak::upgrade).collect();
@@ -538,13 +661,27 @@ fn look(idle: u32, mine: Option<(u64, u32)>, more: usize) {
     }
     let (tables, held) = (all.len(), all.iter().map(|t| t.bytes).sum::<usize>());
     let (whole, parts) = (LET_GO.load(Relaxed), btsim::cell::WRITTEN.load(Relaxed));
-    let freed = to_go(all, now - share(STOP), now.saturating_sub(share(MOST)), idle, |(d, t), what| match what {
+    let over = now - u.share(STOP);
+    // (Leaves have nowhere to go on a full disk. Whole tables take a part of their memory there.)
+    let (nowhere, back) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
+    let badly = || if nowhere.get() { over } else { now.saturating_sub(u.share(MOST)) };
+    let freed = to_go(all, over, badly, idle, |(d, t), what| match what {
         Go::Whole => {
             let left = pack(&open[*d], t).then(|| open[*d].relfiles.of(t.oid).read().packed.get(&t.oid).map_or((0, 0), |p| (p.laid, p.bytes())))?;
             LET_GO.fetch_add(1, Relaxed);
             Some(left.0.saturating_sub(left.1))
         }
-        Go::Leaves { any, want } => leaves_go(&open[*d], t, any, want),
+        Go::Leaves { any, want } => {
+            let freed = leaves_go(&open[*d], t, any, want);
+            // (Not all at the end: the sessions go on meanwhile.)
+            back.set(back.get() + freed.unwrap_or(0));
+            if back.get() > 16 << 20 {
+                back.set(0);
+                crate::catalog::modelmem::give_back();
+            }
+            nowhere.set(nowhere.get() || open[*d].relfiles.no_room());
+            freed
+        }
     });
     // (What a table takes had changed hands by the time: counted as it went.)
     crate::catalog::modelmem::give_back();
@@ -572,10 +709,10 @@ enum Go {
 }
 
 /// Let models of the tables `all` go until `over` bytes were freed: leaves of tables not used since turn `idle`; of the others those
-/// not looked at lately, then any; then, where it is too much by `badly` bytes or more, whole tables. The table used longest ago
+/// not looked at lately, then any; then whole tables until `badly` bytes were, asked once the leaves are gone. The table used longest ago
 /// first, of several the largest, and small ones after all the others: they give little and are missed as soon. `go` lets go and says
 /// what that freed; None: the table is in use just now. The bytes freed.
-fn to_go<T>(mut all: Vec<Laid<T>>, over: usize, badly: usize, idle: u32, mut go: impl FnMut(&T, Go) -> Option<usize>) -> usize {
+fn to_go<T>(mut all: Vec<Laid<T>>, over: usize, badly: impl FnOnce() -> usize, idle: u32, mut go: impl FnMut(&T, Go) -> Option<usize>) -> usize {
     all.retain(|t| t.bytes >= SMALL);
     all.sort_by_key(|x| (x.bytes < BIG, x.turn, std::cmp::Reverse(x.bytes)));
     let mut freed = 0;
@@ -589,6 +726,7 @@ fn to_go<T>(mut all: Vec<Laid<T>>, over: usize, badly: usize, idle: u32, mut go:
             }
         }
     }
+    let badly = badly();
     for t in &all {
         // (Never the one that has just been laid out to be used.)
         if freed < badly
@@ -622,6 +760,25 @@ fn leaves_go(db: &Database, t: &Table, any: bool, want: usize) -> Option<usize> 
 }
 
 impl Models {
+    /// Session `of`'s insertion target in table `table`, or every one's, is forgotten: noted where the table is packed, which needn't
+    /// come back for it. (A COMMIT asks, and would stand as long as the disk.) False: it isn't packed.
+    pub(super) fn forget_target(&self, table: u32, of: Option<u64>) -> bool {
+        if !self.saved.has(table) {
+            return false;
+        }
+        let mut rf = self.of(table).write();
+        let Some(p) = rf.packed.get_mut(&table) else { return false };
+        if !p.targets.contains(&of) {
+            p.targets.push(of);
+        }
+        true
+    }
+
+    /// Whether the disk had no room for leaves a moment ago, or for the file they go into.
+    fn no_room(&self) -> bool {
+        self.leaves.lock().as_ref().is_none_or(|f| f.no_room())
+    }
+
     /// The file single leaves go into (`btsim::cell`), made as it is first needed. None: the disk has no room for one.
     fn leaf_file(&self, db: &Database) -> Option<Arc<btsim::cell::LeafFile>> {
         let mut f = self.leaves.lock();
@@ -642,17 +799,10 @@ pub(super) fn damaged(db: &Database, oid: u32) -> bool {
     if !db.relfiles.saved.damaged.lock().contains(&oid) {
         return false;
     }
-    let cat = db.catalog();
     let mut rf = db.relfiles.of(oid).write();
-    if !db.relfiles.saved.damaged.lock().remove(&oid) {
-        return true;
+    if db.relfiles.saved.damaged.lock().remove(&oid) {
+        lost(db, &mut rf, oid);
     }
-    if let Some(t) = &cat.index_table(oid) {
-        super::forget(&mut rf, t);
-    }
-    kept::forget(&mut rf, oid);
-    rf.dropped.insert(oid);
-    rf.saved.remove(oid);
     true
 }
 
@@ -716,7 +866,7 @@ mod tests {
             let all: Vec<_> = all.map(|(table, turn, mb)| Laid { turn, bytes: if mb == 0 { MB / 2 } else { mb * MB }, table }).into();
             let mut size: std::collections::HashMap<&str, usize> = all.iter().map(|t| (t.table, t.bytes)).collect();
             let mut gone = Vec::new();
-            let freed = to_go(all, over * MB, badly * MB, 5, |t, what| {
+            let freed = to_go(all, over * MB, || badly * MB, 5, |t, what| {
                 let n = match what {
                     _ if *t == busy => return None,
                     Go::Whole => size[t],
@@ -874,6 +1024,102 @@ mod tests {
         std::fs::read_dir(db.store.spill_dir().join("models")).map_or(Vec::new(), |d| d.map(|f| f.unwrap().path()).collect())
     }
 
+    /// A file holds the models of the indexes there were: with one more or one less it isn't used again. (As sessions see the catalog
+    /// a moment before the models' own marks go: `CREATE INDEX`, packing meanwhile.) And whoever stops half way with a table's
+    /// models in hand leaves no mark that others wait for.
+    #[test]
+    fn a_file_is_of_the_indexes_it_was_made_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let (db, t) = table(&mut s, 9000);
+        assert!(pack(&db, &t));
+        let shape = answer(&mut s, SHAPE);
+        let clean = |db: &Database| db.relfiles.of(t.oid).read().clean.get(&t.oid).map(|c| c.1.len());
+        let all = clean(&db).unwrap();
+        // (An index less in the table's definition, its tree still there.)
+        let mut less = (*t).clone();
+        let ix = less.indexes.pop().unwrap();
+        assert!(pack(&db, &less));
+        assert!(db.relfiles.of(t.oid).read().btrees.contains_key(&ix), "the tree nobody named stays");
+        drop(db.models(t.oid).read());
+        assert_eq!(clean(&db), Some(all - 1));
+        assert!(pack(&db, &t));
+        assert_eq!(answer(&mut s, SHAPE), shape);
+        assert_eq!(clean(&db), Some(all));
+        // Half way: the mark goes, and the table is laid out from its rows.
+        assert!(pack(&db, &t));
+        let mine = ticket();
+        db.relfiles.of(t.oid).write().packed.get_mut(&t.oid).unwrap().state = State::Moving(mine);
+        drop(OnTheWay { db: &db, oid: t.oid, ticket: mine });
+        assert_eq!(answer(&mut s, "SELECT count(*) FROM t WHERE id > 0"), "[[Int8(6000)]]");
+        s.query("UPDATE t SET a = 'z' WHERE id = 10").unwrap();
+        // Where it inserts next is forgotten while the table stays packed.
+        let target = |db: &Database| db.models(t.oid).read().heaps[&t.oid].target();
+        for forgotten in [false, true] {
+            s.query(&format!("INSERT INTO t VALUES ({}, 't')", 150_000 + forgotten as i32)).unwrap();
+            assert!(pack(&db, &t));
+            if forgotten {
+                crate::exec::sizing::invalidated(t.oid, &db);
+                assert!(db.relfiles.of(t.oid).read().packed.contains_key(&t.oid));
+            }
+            assert_eq!(target(&db).is_none(), forgotten);
+        }
+        // Whoever waits for them hears its timeout, whatever it came for.
+        s.query("CREATE EXTENSION pgstattuple; CREATE EXTENSION pg_visibility; CREATE TABLE u (id int REFERENCES t, b int); INSERT INTO u VALUES (10, 1)").unwrap();
+        let mut slow = Vec::new();
+        for q in [
+            "UPDATE t SET a = 'y' WHERE id = 10",
+            "UPDATE t SET id = id + 100000 WHERE id = 11",
+            "INSERT INTO t VALUES (200000, 'n')",
+            "INSERT INTO t VALUES (10, 'n') ON CONFLICT (id) DO UPDATE SET a = 'c'",
+            "INSERT INTO t SELECT g, 'n' FROM generate_series(300000, 300100) g",
+            "DELETE FROM t WHERE id = 13",
+            "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET a = 'm'",
+            "SELECT a FROM t WHERE id = 10",
+            "SELECT a FROM t WHERE id = 10 FOR UPDATE",
+            "SELECT count(*) FROM t",
+            "SELECT count(*) FROM t WHERE a > 'c'",
+            "SELECT t.a FROM u JOIN t USING (id)",
+            "EXPLAIN SELECT * FROM t ORDER BY a LIMIT 3",
+            "SELECT ctid, xmin FROM t WHERE ctid = '(0,1)'",
+            "INSERT INTO u VALUES (14, 2)",
+            "DELETE FROM u WHERE id = 10",
+            "VACUUM t",
+            "VACUUM FULL t",
+            "ANALYZE t",
+            "REINDEX TABLE t",
+            "CLUSTER t USING t_a",
+            "CREATE INDEX t_more ON t (a, id)",
+            "ALTER TABLE t ADD c int DEFAULT 1",
+            "ALTER TABLE t ALTER a TYPE varchar(100)",
+            "SELECT pg_relation_size('t'), pg_total_relation_size('t')",
+            "SELECT * FROM pgstattuple('t')",
+            "SELECT * FROM pg_visibility_map('t')",
+            "TRUNCATE t CASCADE",
+        ] {
+            s.query("SET statement_timeout = 0").unwrap();
+            let t = db.catalog().tables.values().find(|t| t.name == "t").unwrap().clone();
+            if !pack(&db, &t) {
+                answer(&mut s, "SELECT pg_relation_size('t')");
+                assert!(pack(&db, &t), "before {q}");
+            }
+            let mine = ticket();
+            db.relfiles.of(t.oid).write().packed.get_mut(&t.oid).unwrap().state = State::Moving(mine);
+            let way = OnTheWay { db: &db, oid: t.oid, ticket: mine };
+            s.query("SET statement_timeout = 200").unwrap();
+            let (began, got) = (std::time::Instant::now(), answer(&mut s, q));
+            // (Or it needs none of it.)
+            let heard = got == "57014 canceling statement due to statement timeout";
+            if began.elapsed() > std::time::Duration::from_millis(1500) {
+                slow.push(format!("{q}: {:?}, {}", began.elapsed(), &got[..got.len().min(60)]));
+            }
+            assert!(heard || !got.starts_with("57") && !got.starts_with("XX"), "{q}: {got}");
+            drop(way);
+        }
+        assert!(slow.is_empty(), "{slow:#?}");
+    }
+
     /// Leaves that can't be read back fail the statement that needs them, once; the next lays the models out from the rows. A full
     /// disk leaves them in memory. None of it changes an answer.
     #[test]
@@ -889,6 +1135,7 @@ mod tests {
         NO_ROOM.set(true);
         assert_eq!(leaves_all(&db), 0);
         NO_ROOM.set(false);
+        db.relfiles.leaves.lock().as_ref().unwrap().try_again();
         assert_eq!((leaves(&db), answer(&mut s, SHAPE)), (all, shape.clone()));
         assert!(leaves_all(&db) > 0);
         assert!(leaves(&db) < all / 10, "{} of {all}", leaves(&db));

@@ -30,6 +30,8 @@ const UNIT: u64 = 512;
 pub(crate) struct LeafFile {
     file: std::fs::File,
     room: parking_lot::Mutex<Room>,
+    /// When a write last failed.
+    failed: parking_lot::Mutex<Option<std::time::Instant>>,
     damaged: Damaged,
 }
 
@@ -54,7 +56,18 @@ impl LeafFile {
         let path = dir.join(format!("leaves.{}.{}", std::process::id(), NAME.fetch_add(1, Relaxed)));
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
         std::fs::remove_file(&path)?;
-        Ok(LeafFile { file, room: Default::default(), damaged })
+        Ok(LeafFile { file, room: Default::default(), failed: Default::default(), damaged })
+    }
+
+    /// The disk has room again, as far as this knows.
+    #[cfg(test)]
+    pub fn try_again(&self) {
+        *self.failed.lock() = None;
+    }
+
+    /// Whether a write failed a moment ago, the disk full: another leaf's would too, and there are thousands.
+    pub fn no_room(&self) -> bool {
+        self.failed.lock().is_some_and(|at| at.elapsed().as_secs() < 10)
     }
 
     /// What was written since goes to the disk now, not waited for: pages of a file that aren't on it yet are memory nobody else can
@@ -301,10 +314,14 @@ impl LeafCell {
         let Some(l) = self.here.get_mut() else { return 0 };
         let n = l.bytes();
         if self.place.is_none() {
+            if file.no_room() {
+                return 0;
+            }
             l.tidy();
             match Place::write(file, table, l) {
                 Ok(p) => self.place = Some(Box::new(p)),
                 Err(e) => {
+                    *file.failed.lock() = Some(std::time::Instant::now());
                     tracing::debug!(error = %e, "an index page's layout stays in memory");
                     return 0;
                 }
@@ -392,6 +409,10 @@ pub(crate) mod tests {
         assert_eq!(cells[1].let_go(&file, 9), 0);
         FULL.set(false);
         assert!(cells[1].bytes_here() > 0);
+        // (No other is tried for a while; one that is in the file goes all the same.)
+        assert_eq!(cells[1].let_go(&file, 9), 0);
+        assert!(cells[2].len() > 0 && cells[2].let_go(&file, 9) > 0);
+        file.try_again();
         // What can't be read now is there when it can be.
         cells[2].let_go(&file, 9);
         UNREADABLE.set(true);

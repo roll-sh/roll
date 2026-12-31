@@ -262,17 +262,28 @@ impl<'a> ModelLock<'a> {
         }
     }
 
-    /// None: somebody has the lock.
-    pub fn try_read(&self) -> Option<parking_lot::RwLockReadGuard<'a, RelFiles>> {
+    /// `try_read`, `try_write`: whether the models are here, or can be without waiting for somebody who has them in hand.
+    fn here_at_once(&self) -> bool {
         if self.away() {
+            if self.db.relfiles.busy(self.table) {
+                return false;
+            }
             kept::load(self.db, self.table);
+        }
+        true
+    }
+
+    /// None: somebody has the lock, or the models in hand.
+    pub fn try_read(&self) -> Option<parking_lot::RwLockReadGuard<'a, RelFiles>> {
+        if !self.here_at_once() {
+            return None;
         }
         self.shard().try_read().filter(|_| !self.away())
     }
 
     pub fn try_write(&self) -> Option<parking_lot::RwLockWriteGuard<'a, RelFiles>> {
-        if self.away() {
-            kept::load(self.db, self.table);
+        if !self.here_at_once() {
+            return None;
         }
         let mut g = self.shard().try_write().filter(|_| !self.away())?;
         g.changes(self.table);
@@ -286,6 +297,9 @@ impl RelFiles {
         if !self.clean.is_empty() {
             self.clean.remove(&table);
         }
+        if !self.as_kept.is_empty() {
+            self.as_kept.remove(&table);
+        }
     }
 
     /// About the memory table `t`'s models take: its heap's, its out-of-line values' and its btrees'.
@@ -295,6 +309,10 @@ impl RelFiles {
         self.heaps.get(&t.oid).map_or(0, Heap::bytes) + toast + btrees
     }
 }
+
+/// How long somebody waits for a table's models in another's hand (`Models::wait_built`). Packing or laying out the largest takes about
+/// a second, some on a machine with too much to do.
+const TAKEN_OVER: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 impl Models {
     /// The shard with table `table`'s models. An index's or a TOAST relation's are in its
@@ -349,19 +367,42 @@ impl Models {
         self.shards.iter()
     }
 
-    /// Wait until table `table`'s models are no longer being laid out, or packed.
-    fn wait_built(&self, table: u32) {
-        let busy = || {
-            let rf = self.of(table).read();
-            rf.building.contains(&table) || rf.packed.get(&table).is_some_and(packed::Packed::moving)
-        };
-        while busy() {
-            let mut g = self.built.0.lock();
-            // (Checked again under the mutex the builder signals under; and a timeout, as
-            // `kept::forget` clears the mark without a signal.)
-            if busy() {
-                self.built.1.wait_for(&mut g, std::time::Duration::from_millis(20));
+    /// Wait until table `table`'s models are no longer being laid out, or packed, by whoever can't give up (`waits` has who can).
+    fn wait_built(&self, db: &Database, table: u32) {
+        let _ = self.waits(db, table, || Ok(()));
+    }
+
+    /// `wait_built`, or `go_on`'s error.
+    ///
+    /// Not for ever: nobody knows what holds the other up, a disk that doesn't answer or a fault. After `TAKEN_OVER` its hand is void
+    /// (`packed::take_over`).
+    #[cold]
+    fn waits(&self, db: &Database, table: u32, go_on: impl Fn() -> Result<()>) -> Result<()> {
+        let began = std::time::Instant::now();
+        while self.busy(table) {
+            self.wait_a_moment(table);
+            go_on()?;
+            if began.elapsed() > TAKEN_OVER {
+                packed::take_over(db, table);
+                break;
             }
+        }
+        Ok(())
+    }
+
+    /// Whether somebody has table `table`'s models in hand: lays them out, or packs them. (It ends whichever way that somebody goes:
+    /// `kept::Building`, `packed::OnTheWay`.)
+    fn busy(&self, table: u32) -> bool {
+        let rf = self.of(table).read();
+        rf.building.contains(&table) || rf.packed.get(&table).is_some_and(packed::Packed::moving)
+    }
+
+    fn wait_a_moment(&self, table: u32) {
+        let mut g = self.built.0.lock();
+        // (Checked again under the mutex the builder signals under; and a timeout, as
+        // `kept::forget` clears the mark without a signal.)
+        if self.busy(table) {
+            self.built.1.wait_for(&mut g, std::time::Duration::from_millis(20));
         }
     }
 
@@ -417,9 +458,12 @@ pub struct RelFiles {
     /// Tables whose models are packed (`packed`), or on their way there or back.
     packed: HashMap<u32, packed::Packed>,
     /// The files of models laid out again and only read since: whoever takes the lock to change them removes theirs (`ModelLock`).
-    clean: HashMap<u32, packed::PackedBytes>,
+    /// With whose models each holds.
+    clean: HashMap<u32, (packed::PackedBytes, Vec<u32>)>,
     /// Tables with a kept record in the store.
     kept_stored: HashSet<u32>,
+    /// Those whose models came from it and were only read since: the storage and definition it is of (`kept::persist`).
+    as_kept: HashMap<u32, (u32, u64)>,
     /// The kept records loaded, by table (a hash: what the close needn't write again).
     kept_hash: HashMap<u32, u64>,
     /// Kept tables' sizes as their records' headers have them (`kept::sizes`; None: the
@@ -1017,6 +1061,19 @@ pub fn estimated_ctid(table: u32, key: &[u8], db: &Database) -> Option<Tid> {
         return None;
     }
     db.relfiles.of(table).read().estimated.get(&table)?.rowid_tid(key)
+}
+
+/// A statement waits here, as it locks or opens table `t`, while somebody has the table's models in hand, so that it hears a cancel
+/// and its timeouts (`go_on`'s error): whoever asks for the models later has no way to give up (`Models::wait_built`).
+#[inline]
+pub fn in_nobodys_hand(t: u32, db: &Database, go_on: impl Fn() -> Result<()>) -> Result<()> {
+    if db.relfiles.saved.has(t) { db.relfiles.waits(db, t, go_on) } else { Ok(()) }
+}
+
+/// `in_nobodys_hand` for a statement that has the table's lock.
+#[inline]
+pub fn opens(t: u32, ctx: &ExecCtx) -> Result<()> {
+    in_nobodys_hand(t, &ctx.sess.db, || ctx.check_now())
 }
 
 /// Whether table `t` is too big to model (its sizes are estimates).
@@ -2637,7 +2694,7 @@ fn lay_out(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     let db = &ctx.sess.db;
     // (First used since its database last closed cleanly, or since it was packed: those models, without reading the rows. An
     // index made since is added to them below.)
-    drop(db.models(t.oid).read());
+    packed::ready(t.oid, ctx)?;
     let wanted = || -> Option<(bool, Vec<&BoundIndex>)> {
         let rf = db.models(t.oid).read();
         if rf.untracked.contains(&t.oid) {
@@ -2720,7 +2777,7 @@ fn lay_out(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         set_estimated(db, t, Some(EstHeap { pages, ..Default::default() }));
         return Ok(false);
     }
-    let _room = heap_missing.then(|| packed::room_for(db, t.oid));
+    let _room = heap_missing.then(|| packed::room_for(db, t.oid, || ctx.check_now().map(|()| true))).transpose()?;
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     // Each row decoded as it is read, its layout and index keys taken, then dropped: the
@@ -6538,9 +6595,12 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
 /// PostgreSQL's backends drop their SMgrRelation's smgr_targblock when they take the
 /// invalidation.
 pub fn invalidated(table: u32, db: &Database) {
+    if db.relfiles.forget_target(table, None) {
+        return;
+    }
     let mut rf = db.models(table).write();
     if let Some(h) = rf.heaps.get_mut(&table) {
-        h.invalidate();
+        h.forget_target(None);
     } else if let Some(e) = rf.estimated.get_mut(&table) {
         e.fsm_target = None;
     }
@@ -6550,9 +6610,12 @@ pub fn invalidated(table: u32, db: &Database) {
 /// command's end; or its transaction's end, an abort's): this session's insertion target is
 /// forgotten; the others keep theirs until the change commits.
 pub fn forget_own_target(table: u32, db: &Database) {
+    if db.relfiles.forget_target(table, Some(heapsim::session_key())) {
+        return;
+    }
     let mut rf = db.models(table).write();
     if let Some(h) = rf.heaps.get_mut(&table) {
-        h.forget_target();
+        h.forget_target(Some(heapsim::session_key()));
     } else if let Some(e) = rf.estimated.get_mut(&table)
         && e.fsm_target.is_some_and(|(owner, _)| owner == heapsim::session_key())
     {
@@ -9386,6 +9449,7 @@ pub fn visibility(oid: u32, ctx: &ExecCtx) -> Result<Option<Vec<(bool, bool, boo
         Some(Rel::Toast(t, false)) => (t.oid, t.toast),
         _ => return Ok(None),
     };
+    opens(owner, ctx)?;
     let rf = ctx.sess.db.models(owner).read();
     Ok(Some(
         (0..main)
@@ -9408,6 +9472,7 @@ pub fn heap_tuple_stats(oid: u32, ctx: &ExecCtx) -> Result<Option<(u64, u64, u64
         Some(Rel::Toast(t, false)) => (t.oid, t.toast),
         _ => return Ok(None),
     };
+    opens(owner, ctx)?;
     let xids = ctx.sess.db.xids();
     let v = heapsim::Vis::new(xids).with_multis(&ctx.sess.db.multis);
     let rf = ctx.sess.db.models(owner).read();
@@ -9455,6 +9520,7 @@ pub fn btree_page_stats(ix: u32, ctx: &ExecCtx) -> Result<Option<(crate::catalog
         Some(Rel::Index(t, _) | Rel::Toast(t, _)) => t.oid,
         _ => return Ok(None),
     };
+    opens(owner, ctx)?;
     let rf = ctx.sess.db.models(owner).read();
     Ok(rf.btrees.get(&ix).map(|b| (b.page_stats(), b.height(), blocks)))
 }

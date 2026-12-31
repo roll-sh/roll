@@ -207,9 +207,9 @@ pub fn set_models_ahead_bytes(bytes: usize) {
     crate::exec::sizing::kept::set_ahead_bytes(bytes);
 }
 
-/// The memory this process may use: where it comes near, size models are let go, those not used first.
-pub fn set_process_memory(bytes: usize) {
-    crate::exec::sizing::packed::set_memory(bytes);
+/// Size models are let go as the server's memory (`configuration::server_memory`) runs short.
+pub fn bound_models_by_memory() {
+    crate::exec::sizing::packed::set_bounded();
 }
 
 /// Every shared cache's footprint, by name.

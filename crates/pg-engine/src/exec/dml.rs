@@ -759,6 +759,7 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
         txn.lock_relation(table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| table.name.clone())?;
         routing.over >= txn.locked_at()
     };
+    super::sizing::opens(table.oid, ctx)?;
     // (Open until the statement ends, as in ExecInitPartitionInfo: no DDL on it by a function that the statement calls.)
     ctx.sess.uses_too(table.oid);
     if current || ctx.routes_now.borrow().as_ref().is_some_and(|n| n.leaves.contains_key(&(routing.id, i))) {
@@ -6056,6 +6057,7 @@ impl InsertNode {
         for &e in Self::events(&plan) {
             trigger::statement(&rules.triggers, &rules.table, true, e, &conflict_cols, ctx)?;
         }
+        super::sizing::opens(rules.table.oid, ctx)?;
         let source = source(&plan, ctx)?;
         let last_table = plan.rules.table.oid;
         let copied = plan.copy.as_ref().filter(|_| !rules.view && rules.table.partkey.is_none());
