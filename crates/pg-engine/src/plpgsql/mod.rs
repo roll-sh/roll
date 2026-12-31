@@ -1809,13 +1809,16 @@ fn run_routine(
     if f.modes.is_empty() {
         it.dollar = in_slots.clone();
     } else {
-        let (mut ins, mut outs) = (in_slots.iter(), it.out_slots.clone().into_iter());
+        let (mut ins, mut outs) = (in_slots.iter(), it.out_slots.clone().into_iter().enumerate());
         for m in &f.modes {
             let s = match m {
-                'o' | 't' => outs.next(),
+                'o' | 't' => outs.next().map(|(_, s)| s),
+                // (One variable, with a name or without.)
                 'b' => {
                     let s = ins.next().copied();
-                    outs.next();
+                    if let (Some(s), Some((i, _))) = (s, outs.next()) {
+                        it.out_slots[i] = s;
+                    }
                     s
                 }
                 _ => ins.next().copied(),
@@ -2657,6 +2660,10 @@ impl<'c, 'a> Interp<'c, 'a> {
             .rev()
             .find(|(n, _)| n == name)
             .map(|(_, s)| *s)
+            .or_else(|| {
+                let n: usize = name.strip_prefix('$')?.parse().ok()?;
+                self.dollar.get(n.checked_sub(1)?).copied()
+            })
     }
 
     /// The scope entries a label names.
@@ -2693,6 +2700,13 @@ impl<'c, 'a> Interp<'c, 'a> {
                 } else {
                     aliases.push((name.clone(), *slot));
                 }
+            }
+        }
+        // (Each parameter as `$n` too, if no loop's variable is called so: `bind_param`.)
+        for (i, slot) in self.dollar.iter().enumerate() {
+            let name = format!("${}", i + 1);
+            if !seen.contains(name.as_str()) {
+                aliases.push((name, *slot));
             }
         }
         let mut quals = Vec::new();
@@ -3585,12 +3599,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         let (slot, field) = match t.parts.as_slice() {
             [name] => (
-                self.lookup(name)
-                    .or_else(|| {
-                        let n: usize = name.strip_prefix('$')?.parse().ok()?;
-                        self.dollar.get(n.checked_sub(1)?).copied()
-                    })
-                    .ok_or_else(unknown)?,
+                self.lookup(name).ok_or_else(unknown)?,
                 None,
             ),
             [a, b] => match self.label_lookup(a, b) {
@@ -3623,19 +3632,19 @@ impl<'c, 'a> Interp<'c, 'a> {
                     if self.ret == DataType::Trigger
                         && if slot < 2 { self.emptied[slot] } else { var.dynamic && (var.value.is_null() || self.never_set(&var.value)) } =>
                 {
-                    return Err(unassigned(&var.name));
+                    return Err(unassigned(self.shown(slot, &t.parts[0])));
                 }
                 DataType::Row(fields) => match fields.iter().position(|(n, _)| *n == f) {
                     Some(i) => (Some(i), fields[i].1.clone()),
                     None => {
                         return Err(Error::new(
                             code::UNDEFINED_COLUMN,
-                            format!("record \"{}\" has no field \"{f}\"", var.name),
+                            format!("record \"{}\" has no field \"{f}\"", self.shown(slot, &t.parts[0])),
                         ));
                     }
                 },
                 DataType::Record => {
-                    return Err(unassigned(&var.name));
+                    return Err(unassigned(self.shown(slot, &t.parts[0])));
                 }
                 _ => return Err(unknown()),
             },
@@ -5357,15 +5366,20 @@ impl<'c, 'a> Interp<'c, 'a> {
                         subscripts: Vec::new(),
                     })
                 }
+                Some(NodeEnum::ParamRef(p)) => {
+                    let name = format!("${}", p.number);
+                    self.lookup(&name).map(|_| Target { parts: vec![name], subscripts: Vec::new() })
+                }
                 _ => None,
             };
             let Some(t) = target else {
-                let pname = pname.clone().unwrap_or_else(|| format!("${}", i + 1));
+                let which = match pname {
+                    Some(n) => format!("\"{n}\""),
+                    None => (i + 1).to_string(),
+                };
                 return Err(Error::new(
                     code::SYNTAX_ERROR,
-                    format!(
-                        "procedure parameter \"{pname}\" is an output parameter but corresponding argument is not writable"
-                    ),
+                    format!("procedure parameter {which} is an output parameter but corresponding argument is not writable"),
                 ));
             };
             targets.push(t);
@@ -5417,9 +5431,17 @@ impl<'c, 'a> Interp<'c, 'a> {
         match &self.vars[slot].value {
             Value::Null => Err(Error::new(
                 code::NULL_VALUE_NOT_ALLOWED,
-                format!("cursor variable \"{var}\" is null"),
+                format!("cursor variable \"{}\" is null", self.shown(slot, var)),
             )),
             v => Ok(format_value(v, &DataType::Text, self.cx().fmt())),
+        }
+    }
+
+    /// What messages call variable `slot`, written `name`: a parameter written `$n` by the name it has.
+    fn shown<'n>(&'n self, slot: usize, name: &'n str) -> &'n str {
+        match self.vars[slot].name.as_str() {
+            "" => name,
+            own => own,
         }
     }
 

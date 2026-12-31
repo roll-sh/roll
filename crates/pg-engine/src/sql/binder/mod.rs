@@ -46,6 +46,7 @@ pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
 };
 
+pub(crate) use expr::out_col_name;
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
