@@ -1668,6 +1668,8 @@ async fn two_on_slow() -> (Slow, Arc<search_control::store::Store>, Node, Node) 
     };
     let a = node_with("a", &leases, &objects, &catalog, quick).await;
     let b = node_with("b", &leases, &objects, &catalog, quick).await;
+    // Before that `a` takes itself for the only node, and what is placed on it then moves later.
+    eventually(20, async || (a.cluster.nodes().len() == 2 && b.cluster.nodes().len() == 2, ())).await.expect("the nodes see each other");
     (slow, catalog, a, b)
 }
 
@@ -1995,6 +1997,46 @@ async fn a_half_made_branch_goes_and_its_name_is_free() {
         let one = a.control.get(&id).await.unwrap();
         still_there(&a, &one.name, &one.password, "first", how).await;
     }
+}
+
+/// A call about a cluster that comes while the cluster moves (its node is replaced, and a write still
+/// runs there) waits for the next owner and is done there, through either node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_waits_while_its_cluster_moves() {
+    use reqwest::Method;
+    let (slow, _, a, b) = two_on_slow().await;
+    let name = placed_on(&a, "one");
+    let (id, pw) = with_a_document(&a, &name, "first", false).await;
+    let hold = slow.hold(true, &search_store::keys::wal_prefix("a"), false);
+    let write = tokio::spawn({
+        let (url, name, pw) = (format!("{}/docs/_doc/2?refresh=true", a.rest), name.clone(), pw.clone());
+        async move { call(&reqwest::Client::new(), Method::PUT, url, Some((&name, &pw)), Some(json!({"text": "second"}))).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect("the write is on its way");
+    let drained = tokio::spawn({
+        let c = a.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let key = search_control::cluster::key(&name);
+    let leaves = async || (matches!(a.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })), ());
+    eventually(10, leaves).await.expect("the cluster is on its way");
+    let calls = [(&a, 70), (&b, 80)].map(|(n, per_minute)| {
+        let url = format!("{}/v1/search/clusters/{id}", n.api);
+        tokio::spawn(async move { call(&reqwest::Client::new(), Method::PATCH, url, None, Some(json!({"browser_per_minute": per_minute}))).await })
+    });
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = calls.iter().filter(|c| c.is_finished()).count();
+    hold.go.notify_one();
+    for c in calls {
+        let (s, v) = tokio::time::timeout(Duration::from_secs(20), c).await.expect("the call ends").unwrap();
+        assert_eq!((s, early), (200, 0), "{v}");
+    }
+    let (s, v) = write.await.unwrap();
+    assert_eq!(s, 201, "{v}");
+    drained.await.unwrap();
+    assert!(matches!(b.control.get(&id).await.unwrap().browser_per_minute, Some(70 | 80)));
+    still_there(&b, &name, &pw, "first", "after the move").await;
 }
 
 /// Who may reach a branch is what its parent says when the branch is whole: an address or a page
