@@ -2,9 +2,9 @@ import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { useRef, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { snippetsFor } from "@/lib/marketing-connect";
-import { GROUPS, PRODUCTS, type Fact, type Product } from "@/lib/marketing";
+import { GROUPS, type Fact, type Product } from "@/lib/marketing";
 import { HERO } from "./art/hero";
-import { ART, Bento } from "./bento";
+import { ART } from "./bento";
 import { BranchTimeline } from "./branch-timeline";
 import { InstallCommand } from "./chrome";
 import { CodePanel } from "./code-panel";
@@ -288,29 +288,6 @@ export function ProductStart({ p }: { p: Product }) {
         <Reveal delay={120}>
           <Terminal scenes={p.scenes} />
         </Reveal>
-      </div>
-    </section>
-  );
-}
-
-/** The rest of the family as cards that fill their rows: two wide, three as one wide and two, four as they are. */
-const alongside = (slugs: string[]) => slugs.map((s, i) => (slugs.length === 2 || (slugs.length === 3 && i === 0) ? `*${s}` : s));
-
-export function ProductRelated({ p }: { p: Product }) {
-  const group = GROUPS.find((g) => g.id === p.group)!;
-  const related = PRODUCTS.filter((o) => o.group === p.group && o.slug !== p.slug);
-  if (related.length === 0) return null;
-  return (
-    <section className="border-t border-line">
-      <div className={`${WRAP} py-20 sm:py-24`}>
-        <div className="flex items-baseline justify-between gap-6">
-          <p className={EYEBROW}>More in {group.name}</p>
-          <Link href="/products" className="group inline-flex items-center gap-1.5 text-[13px] text-muted transition-colors hover:text-fg">
-            All products
-            <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" strokeWidth={1.5} />
-          </Link>
-        </div>
-        <Bento items={alongside(related.map((o) => o.slug))} className="mt-6" />
       </div>
     </section>
   );
