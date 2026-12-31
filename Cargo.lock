@@ -1833,6 +1833,9 @@ dependencies = [
 name = "budget"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http-body 1.1.0",
+ "http-body-util",
  "parking_lot",
  "rustix 1.1.5",
  "thiserror 2.0.21",

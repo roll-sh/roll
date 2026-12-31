@@ -434,6 +434,28 @@ async fn protocol_edges() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A request is as long as docs/code/mcp.md says, a longer one is told what else there is, and a batch has a hundred messages.
+#[tokio::test]
+async fn requests_have_limits() {
+    let a = app(Some("admin-secret"));
+    let text = |n: usize| json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": { "text": "x".repeat(n) } });
+    let mut admin = Client::new(&a, Some("admin-secret"));
+    admin.initialize("2025-06-18").await;
+    let (s, _, v) = admin.post(text((16 << 20) - 200), &[]).await;
+    assert_eq!((s, &v["result"]), (StatusCode::OK, &json!({})));
+    let (s, _, v) = admin.post(text(16 << 20), &[]).await;
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(s == StatusCode::PAYLOAD_TOO_LARGE && said.contains("16 MiB") && said.contains("git push") && said.contains("64 MiB"), "{s} {v}");
+    let batch = |n: u64| Value::Array((0..n).map(ping).collect());
+    let (s, _, v) = admin.post(batch(100), &[]).await;
+    assert_eq!((s, v.as_array().map(Vec::len)), (StatusCode::OK, Some(100)));
+    assert_eq!(admin.post(batch(101), &[]).await.0, StatusCode::BAD_REQUEST);
+    for token in [None, Some("rlc_nobodys")] {
+        let (s, _, v) = Client::new(&a, token).post(text(64 << 10), &[]).await;
+        assert!(s == StatusCode::UNAUTHORIZED && v["error"]["message"].as_str().unwrap().contains("64 KiB"), "{token:?} {s} {v}");
+    }
+}
+
 /// A token that was never valid gets 401 on initialize and ends a session it's used on; a
 /// session can't be used or ended by another caller (anonymous or another token).
 #[tokio::test]
