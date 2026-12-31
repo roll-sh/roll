@@ -163,6 +163,19 @@ It follows `redis-server`:
   - batch size warn/fail
   - tombstone warn/fail
   - page size
+- **Limits of roll's own**, which the references don't have:
+  - A DynamoDB request takes at most 128 MB, for its body, what that unpacks to and what it is
+    parsed to. One that needs more is a `ValidationException` that asks for smaller batches. 25
+    items of 400 KB count as about 20 to 30 MB, 25 embeddings of 3,072 numbers as 44 MB, and 25
+    items with 5,000 small attributes each as 89 MB.
+  - One database's requests over HTTP have 128 MB at a time, and a node's 512 MB. A DynamoDB
+    request that finds no room in five seconds hears `RequestLimitExceeded`, which SDKs try again,
+    and CQL over HTTP answers 503.
+  - Until its login a CQL connection sends messages of 64 KiB at most, and 100 of them.
+  - A password in the ScyllaDB dialect has at most 1,024 bytes. A stored hash has at most a bcrypt
+    cost of 14 or 1,000,000 rounds of SHA-crypt, and an `auth_bcrypt_log2_rounds` over 14 counts
+    as 14.
+  - A node hashes four passwords at a time, two of them for one database.
 - **Allocations.** Integration tests run under the capped allocator from
   `crates/stream-broker/tests/common` (any single allocation over 1 GiB fails). Copy it into
   `crates/nosql-server/tests/common`.
