@@ -87,6 +87,12 @@ pub struct Before {
     pub on: std::sync::atomic::AtomicBool,
     /// How often it was asked.
     pub asked: std::sync::atomic::AtomicUsize,
+    /// It doesn't know the route that takes an upload's commit.
+    pub no_commits: std::sync::atomic::AtomicBool,
+    /// So many answers to such commits are lost once it has them.
+    pub lost: std::sync::atomic::AtomicUsize,
+    /// And were.
+    pub were_lost: std::sync::atomic::AtomicUsize,
 }
 
 impl Before {
@@ -99,6 +105,18 @@ impl Before {
         axum::Router::new().fallback(move |mut req: axum::extract::Request| {
             let (before, internal, gated) = (before.clone(), internal.clone(), gated.clone());
             async move {
+                if req.uri().path().ends_with("/commit") {
+                    if before.no_commits.load(SeqCst) {
+                        return tower::ServiceExt::oneshot(gated, { *req.uri_mut() = axum::http::Uri::from_static("/internal/storage/later"); req }).await;
+                    }
+                    let resp = tower::ServiceExt::oneshot(internal, req).await;
+                    if before.lost.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                        assert_eq!(resp.as_ref().unwrap().status(), 200);
+                        before.were_lost.fetch_add(1, SeqCst);
+                        return Ok(axum::response::IntoResponse::into_response(axum::http::StatusCode::BAD_GATEWAY));
+                    }
+                    return resp;
+                }
                 if !before.on.load(SeqCst) {
                     return tower::ServiceExt::oneshot(internal, req).await;
                 }
