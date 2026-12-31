@@ -57,7 +57,7 @@ function Products() {
           <h2 className={H2}>Go live faster with a fully serverless stack.</h2>
           <div>
             <p className="max-w-xl text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
-              Host your app, databases, files and background jobs in one project. In our tests, a Node app went live in <strong className="font-medium text-fg">11.1 seconds</strong> and a suspended service resumed in <strong className="font-medium text-fg">13 ms</strong>.
+              Host your app, databases, files and background jobs in one project. An app nobody visits goes to sleep, and <strong className="font-medium text-fg">costs nothing</strong> until the next visit.
             </p>
             <Link href="/products" className="mt-4 inline-flex items-center gap-2 text-[14px] font-medium hover:text-accent">
               All products <ArrowRight className="size-4" strokeWidth={1.5} />
