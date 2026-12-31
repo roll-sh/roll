@@ -195,6 +195,10 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **A database that closes asks the catalog nothing**: its clients wait meanwhile. It weighs what it stores by the history it is to
   keep (`Tenant::keeps`), which it's told when it opens, by every look at the catalog's row, and at once by whoever changes it on
   its node. A change on another node it hears within a minute; one that closes before that is weighed again at its next close.
+- **Databases that are opened at the same time share their questions to the catalog** (`tenant-control/src/together.rs`), as all do that a
+  node takes over: one for their rows, and one for what their accounts may do, while storage is read. Who pays was asked for by the
+  client's login or waking. An opening waits two seconds at most for what its account may do (`Control::room_soon`): then it goes by what
+  was said last of it, and the answer holds as soon as it's there.
 - **A node that takes a database over claims it** (`Log::open_claiming`): one write of the manifest, after
   which it's the node before that is refused, not this one. It does so unless nobody had the database, so an
   ordinary wake still writes nothing.

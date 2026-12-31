@@ -445,10 +445,12 @@ impl Billing {
     /// code's sandboxes an owner may have) lift it when this says so, rather than deciding who
     /// is roll's themselves.
     pub fn unlimited(&self, account: &str) -> Result<bool> {
-        if kind_of(account) == "other" {
-            return Ok(true);
-        }
-        Ok(self.terms_of(account)?.internal.is_some())
+        Ok(kind_of(account) == "other" || self.is_unlimited(account, &self.terms_of(account)?))
+    }
+
+    /// The same for whoever has read its terms.
+    pub fn is_unlimited(&self, account: &str, terms: &Terms) -> bool {
+        kind_of(account) == "other" || terms.internal.is_some()
     }
 
     pub fn terms(&self, a: &store::AccountRow) -> Terms {

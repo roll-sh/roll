@@ -213,9 +213,8 @@ impl Databases {
             let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
-            let control = Arc::downgrade(&mysql.control);
+            engine.limited_by(&mysql.control);
             mysql_engine = Some(engine.clone());
-            engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
             Some(mysql)
         } else {
             None
@@ -319,8 +318,9 @@ impl Databases {
                         Some(a) => a,
                     },
                 };
-                let plan = billing.terms_of(&account).map_err(|e| e.to_string())?.plan.id;
-                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(product, &plan) };
+                let terms = billing.terms_of(&account).map_err(|e| e.to_string())?;
+                let limits = if billing.is_unlimited(&account, &terms) { None } else { Limits::of(product, &terms.plan.id) };
+                let plan = terms.plan.id;
                 // (What isn't charged for is under no cap.)
                 let capped = PRICES.is_some() && match billing.check_spend(&account) {
                     Ok(()) => false,
