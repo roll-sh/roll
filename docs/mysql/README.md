@@ -59,6 +59,8 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
+  - The old node asks nothing for them then: whether the user is still there, and who pays, is the new owner's to look up. One that
+    waits for such an answer when the database leaves goes after it at once.
   - A move takes milliseconds when nobody is in the middle of something. Otherwise it waits up to 10 seconds for
     statements and transactions, then ends them.
     - **The database's other clients don't wait for all of that.** New commands wait for the first second. If something is

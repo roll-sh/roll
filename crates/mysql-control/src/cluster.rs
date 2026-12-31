@@ -61,6 +61,11 @@ impl Tenure for Held {
 }
 
 impl Owner for Leases {
+    fn is_elsewhere(&self, db: &str) -> bool {
+        let (c, key) = (&self.0, key(db));
+        !c.owns(&key) && c.preferred(&key).is_some_and(|n| n.id != c.node_id())
+    }
+
     fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
         Box::pin(async move {
             let until = Instant::now() + ride_out(&self.0);

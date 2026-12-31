@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 /// A move that holds clients up for longer is in the node's log.
 const A_PAUSE: Duration = Duration::from_millis(100);
+/// So often one that waits looks whether its database is another node's by now: nobody tells that.
+const LOOK_AFTER: Duration = Duration::from_millis(100);
 
 pub struct Config {
     /// What clients are told; many decide by it what they may ask.
@@ -171,6 +173,11 @@ pub trait Catalog: Send + Sync + 'static {
 pub trait Owner: Send + Sync + 'static {
     /// Hold `db` on this node for as long as the tenure lives, waiting out a move in progress.
     fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>>;
+
+    /// Whether another node has `db`, or is to, as far as this one knows without asking anybody. [`Owner::claim`] says it for sure.
+    fn is_elsewhere(&self, _db: &str) -> bool {
+        false
+    }
 }
 
 /// Why a database isn't served here.
@@ -451,6 +458,78 @@ impl<E: Engine> Node<E> {
                         Ok(Err(e)) => return Err(e),
                         Err(e) => return Err(OpenError::Failed(e.into())),
                     }
+                }
+            }
+        }
+    }
+
+    /// What the database's stay here is told when it's to end, if it's open.
+    fn round(&self, id: &str) -> Option<Arc<Round>> {
+        let slot = self.loaded.lock().get(id).cloned()?;
+        // (One that is being loaded or closed can't be looked at now.)
+        match &*slot.state.try_lock().ok()? {
+            State::Open { round, .. } => Some(round.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the database is on its way to another node, or has gone there, as far as this one knows without asking anybody.
+    pub(crate) fn leaves(&self, id: &str) -> bool {
+        self.stopping.is_cancelled() || self.round(id).is_some_and(|r| r.leaving.is_cancelled()) || self.owner.get().is_some_and(|o| o.is_elsewhere(id))
+    }
+
+    /// Resolves once it [`Node::leaves`].
+    pub(crate) async fn left(&self, id: &str) {
+        while !self.leaves(id) {
+            let told = async {
+                match self.round(id) {
+                    Some(round) => round.leaving.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            // (Nobody tells that it's elsewhere, nor that it was opened here meanwhile.)
+            tokio::select! {
+                () = told => {}
+                () = self.stopping.cancelled() => {}
+                () = tokio::time::sleep(LOOK_AFTER) => {}
+            }
+        }
+    }
+
+    /// [`Node::open`] for whoever hasn't been looked up yet, of a database that [`Node::leaves`]: where it is now, or that it goes on
+    /// here. It loads nothing. `None`: it's this node's after all, and not open. To be looked up first, as always.
+    pub(crate) async fn follow(self: &Arc<Self>, id: &str) -> Result<Option<Lease<E>>, OpenError> {
+        loop {
+            let stopping = self.stopping.is_cancelled();
+            let slot = self.loaded.lock().get(id).cloned();
+            let Some(slot) = slot else {
+                let Some(owner) = self.owner.get() else { return if stopping { Err(OpenError::Moving) } else { Ok(None) } };
+                return match owner.claim(id).await {
+                    Err(Refused::Elsewhere(node)) => Err(OpenError::Elsewhere(node)),
+                    Err(Refused::Moving) => Err(OpenError::Moving),
+                    Ok(_) if stopping => Err(OpenError::Moving),
+                    Ok(_) => Ok(None),
+                };
+            };
+            let state = slot.state.lock().await;
+            match &*state {
+                State::Open { round, .. } if !round.leaving.is_cancelled() && stopping => return Err(OpenError::Moving),
+                State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
+                    let lease = self.lease(&slot, db, round, tenure.as_ref());
+                    drop(state);
+                    // (If it isn't, whoever opens it next sees to that.)
+                    return Ok(self.engine.is_current(id, &lease.db).await.then_some(lease));
+                }
+                // Moving away: gone in a moment, or it goes on here for a while.
+                State::Open { .. } => {
+                    drop(state);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // Somebody else loads it.
+                State::New if !stopping => return Ok(None),
+                State::New | State::Over => {
+                    drop(state);
+                    self.forget(&slot);
                 }
             }
         }
