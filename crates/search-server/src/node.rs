@@ -300,6 +300,8 @@ pub struct Loaded {
     /// It's unloaded, maybe with answers still being sent: what they count from now on is theirs to hand on
     /// ([`Node::carry_over`]).
     unloaded: AtomicBool,
+    /// It moves to another node, and what still runs on it was told to end ([`Node::end_requests`]).
+    leaving: AtomicBool,
     waiting: AtomicUsize,
     permits: Arc<Semaphore>,
     /// Permits to retire as they come back (`max_in_flight` lowered while they were in use).
@@ -877,7 +879,11 @@ impl Lease {
         let kind = crate::metrics::Kind::of(&req.method, &req.uri);
         let head = EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: Vec::new(), body: bytes::Bytes::new() };
         let since = self.since.unwrap_or_else(Instant::now);
-        let resp = self.handle(req).await;
+        // What waited for its turn until now would begin after the others were told to end. Nothing of it is done.
+        let mut resp = if self.loaded.leaving.load(Ordering::SeqCst) { self.moving(&head) } else { self.handle(req).await };
+        if self.loaded.leaving.load(Ordering::SeqCst) && self.cut_by_a_move(&resp, &head) {
+            resp = self.moving(&head);
+        }
         if self.browser.is_some() && crate::browser::is_policy_refusal(resp.status, &resp.body) {
             self.browser_refused(crate::browser::Reason::Policy, None);
         }
@@ -886,6 +892,21 @@ impl Lease {
             return resp;
         }
         self.hold(resp, &head, kind, since)
+    }
+
+    /// The answer of a request that ends because its cluster moves to another node.
+    fn moving(&self, req: &EsRequest) -> EsResponse {
+        let why = format!("cluster [{}] is moving to another node: ask again", self.loaded.name);
+        search_es::rest::error_response(&EsError::new(503, "cluster_block_exception", why).with_header("Retry-After", "1"), req, self.dialect)
+    }
+
+    /// Whether `resp`, to `req`, is that of a search that was told to end, or of a part of it: with some of its shards or items done it's
+    /// a 200 with too few hits. Not of a request that changes something, whose answer says how far it got.
+    fn cut_by_a_move(&self, resp: &EsResponse, req: &EsRequest) -> bool {
+        const CANCELLED: &[u8] = b"task_cancelled_exception";
+        resp.stream.is_none()
+            && (!writes(req) || search_es::rest::on_disconnect(self.dialect, &req.method, &req.uri).stops)
+            && resp.body.windows(CANCELLED.len()).any(|w| w == CANCELLED)
     }
 
     /// A streamed answer (`_inference/…/_stream`) keeps the lease until its body ends or its
@@ -1820,6 +1841,7 @@ impl Node {
             in_flight: AtomicUsize::new(0),
             streaming: AtomicUsize::new(0),
             unloaded: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             permits: Arc::new(Semaphore::new(permits)),
             permit_debt: AtomicUsize::new(0),
@@ -2168,6 +2190,24 @@ impl Node {
         self.unload_for(name, true, None, HANDED_OVER).await
     }
 
+    /// Tells what runs on cluster `name`, which moves to another node, to end: its tasks, requests that somebody waits for among them, are
+    /// cancelled, saying so, and those that wait for their turn don't begin. A write that has only to be stored isn't one that can be
+    /// told. To be said again until the cluster is unloaded: one that was just about to begin isn't a task yet.
+    pub fn end_requests(&self, name: &str) {
+        let Some(l) = self.get_loaded(name) else { return };
+        let first = !l.leaving.swap(true, Ordering::SeqCst);
+        let ended = search_es::api::tasks::cancel_all(&l.cluster, HANDED_OVER);
+        if first {
+            tracing::info!(cluster = name, tasks = ended.len(), "ending what runs on a cluster that moves");
+        }
+    }
+
+    /// [`Node::hand_over`] at once, whatever still runs ([`Node::force_unload`]): what isn't
+    /// acknowledged by now won't be.
+    pub async fn hand_over_now(&self, name: &str) -> bool {
+        self.unload_for(name, false, None, HANDED_OVER).await
+    }
+
     /// Unloads `name`; with `only`, just that instance (a reload since is left alone).
     async fn unload_with(&self, name: &str, flush: bool, only: Option<&Arc<Loaded>>) -> bool {
         self.unload_for(name, flush, only, search_es::tasks::USER_CANCEL_REASON).await
@@ -2213,7 +2253,8 @@ impl Node {
         if ended > 0 {
             tracing::info!(cluster = name, runs = ended, "ended the watch and monitor runs of a cluster being unloaded");
         }
-        if !cancelled.is_empty() {
+        // (By force they've been told already, and had their time.)
+        if !cancelled.is_empty() && (flush || !loaded.leaving.load(Ordering::SeqCst)) {
             // They stop between documents; a few seconds at most, so a stuck one can't hold the
             // unload (its writes find the cluster closed below).
             let ended = search_es::api::tasks::wait_for(&loaded.cluster, &cancelled, std::time::Duration::from_secs(5)).await;

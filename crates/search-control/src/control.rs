@@ -1317,12 +1317,17 @@ impl Control {
         anyhow::ensure!(self.cfg.sync_objects, "search on a fleet needs sync_objects: acknowledged writes must be in object storage");
         let leases = crate::cluster::ClusterLeases::new(cluster.clone());
         let node = Arc::downgrade(&self.node);
-        leases.on_ending(Arc::new(move |name: String| {
+        leases.on_ending(Arc::new(move |name: String, how: crate::cluster::Move| {
             let node = node.clone();
             Box::pin(async move {
-                match node.upgrade() {
-                    Some(n) => n.hand_over(&name).await,
-                    None => true,
+                let Some(n) = node.upgrade() else { return true };
+                match how {
+                    crate::cluster::Move::InOrder => n.hand_over(&name).await,
+                    crate::cluster::Move::End => {
+                        n.end_requests(&name);
+                        false
+                    }
+                    crate::cluster::Move::Now => n.hand_over_now(&name).await,
                 }
             })
         }));
