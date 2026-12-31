@@ -767,6 +767,44 @@ async fn produce(c: &mut Conn, topic: &str, records: Bytes, wait: Duration) -> O
     Some(ProduceResponse::decode(&mut frame, 9).unwrap().responses[0].partition_responses[0].error_code)
 }
 
+/// A client whose side ends while it has requests open, on the owner and through another node (a node that leaves ends it so,
+/// `roll_edge::leaving`): whatever came whole is done and answered, in order, a fetch that waits too, and then the connection ends. What
+/// came in half isn't done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn what_is_open_when_the_clients_side_ends_is_answered() {
+    let f = Fleet::new(Kind::Memory, "half").unwrap();
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    create_topic(owner, "quiet", serde_json::json!({})).await;
+    for (at, topic) in [(owner, "here"), (via, "there")] {
+        create_topic(owner, topic, serde_json::json!({})).await;
+        let name = |t: &str| TopicName(StrBytes::from_string(t.into()));
+        let put = |v: i32, acks: i16| {
+            let one = batch::build(&[NewRecord { value: Some(Bytes::from(v.to_string())), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+            let t = TopicProduceData::default().with_name(name(topic)).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one))]);
+            ProduceRequest::default().with_acks(acks).with_timeout_ms(20_000).with_topic_data(vec![t])
+        };
+        let next = fetch_request::FetchPartition::default().with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let next = fetch_request::FetchTopic::default().with_topic(name("quiet")).with_partitions(vec![next]);
+        let next = FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(1500).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![next]);
+        let mut c = Conn::connect(&at.kafka).await;
+        let mut asked = vec![];
+        for v in 0..5 {
+            asked.push(c.send(9, &put(v, -1)).await);
+        }
+        c.send(9, &put(5, 0)).await;
+        asked.push(c.send(12, &next).await);
+        asked.push(c.send(9, &put(6, -1)).await);
+        c.send_half_and_end(9, &put(7, -1)).await;
+        let mut answered = vec![];
+        while let Some(frame) = c.recv_frame().await {
+            answered.push(i32::from_be_bytes(frame[..4].try_into().unwrap()));
+        }
+        assert_eq!(answered, asked, "{topic}");
+        assert_eq!(http_read(&at.http, topic).await, ["0", "1", "2", "3", "4", "5", "6"], "{topic}");
+    }
+}
+
 async fn a_producer_goes_on_after_a_kill_without_an_answer(kind: Kind) {
     killed_beside_an_upload(kind, false).await;
 }

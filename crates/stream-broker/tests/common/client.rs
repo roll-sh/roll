@@ -71,13 +71,26 @@ impl Conn {
         matches!(tokio::time::timeout(d, self.io.read(&mut b)).await, Ok(Ok(0)) | Ok(Err(_)))
     }
 
-    pub async fn send<R: Request>(&mut self, version: i16, req: &R) -> i32 {
+    fn encoded<R: Request>(&mut self, version: i16, req: &R) -> (i32, BytesMut) {
         let (id, h) = self.header(R::KEY, version);
         let mut buf = BytesMut::new();
         h.encode(&mut buf, R::header_version(version)).unwrap();
         req.encode(&mut buf, version).unwrap();
+        (id, buf)
+    }
+
+    pub async fn send<R: Request>(&mut self, version: i16, req: &R) -> i32 {
+        let (id, buf) = self.encoded(version, req);
         self.send_frame(&buf).await;
         id
+    }
+
+    /// The first half of a request, and then the end of what this side sends. It still reads.
+    pub async fn send_half_and_end<R: Request>(&mut self, version: i16, req: &R) {
+        let (_, buf) = self.encoded(version, req);
+        self.io.write_u32(buf.len() as u32).await.unwrap();
+        self.io.write_all(&buf[..buf.len() / 2]).await.unwrap();
+        self.io.shutdown().await.unwrap();
     }
 
     pub async fn recv<R: Request>(&mut self, version: i16) -> (i32, R::Response) {
