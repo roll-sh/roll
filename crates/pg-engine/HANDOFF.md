@@ -51685,4 +51685,9 @@ A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql
 volatile function in its FROM or JOIN ON ran for each row, and after a wait saw what the statement's had not. The binder binds the second form (`Binder::hashed_exists`, `HashKey::of`: the conditions `outer = inner` of a WHERE clause without anything volatile) of those alone whose runs can be seen; every other
 EXISTS is planned as before. `explain::decide_exists` chooses once the level is planned, by the code that chooses for EXPLAIN (`AltSubPlan::pick`), and `HashedExists::chosen` is shared by all copies of the condition, a recheck's too. MERGE's own copy of ON is by row unless there is a RETURNING: a
 ModifyTable without one gives no rows, so its conditions count as asked no times.
+
+**Rows read only as far as they are needed (a373-35).**
+- An IN / ANY / ALL sub-select of no row outside that PostgreSQL makes no hash table of (a test other than `=`, or `x = true`, which eval_const_expressions makes `x`) is read a row at a time as far as the test needs (`ExecCtx::rows_in_turn`; not one of equalities that is made a join, which reads it whole), where that shows: the rest is read by a later row, after a wait too. Its
+  left side is evaluated for each row anew where it is volatile. EXPLAIN shows it without `hashed`, and `x` for `true = x`.
+- A recursion that a recheck starts, of a WITH nothing had read before in the statement, gives the rows of its first term alone (`RecursiveNode::first_alone`, `CteState::asked`); one begun before goes on, and one read again for another row runs whole.
 OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in.

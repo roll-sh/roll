@@ -4250,3 +4250,47 @@ s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM onoff o
 s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hs(id)) SELECT 1 FROM q WHERE id = t.k) OR t.id < 0
 s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND hs(o.id)) OR t.id < 0
 s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id > t.k) OR t.id < 0
+
+== a recursion that a recheck starts gives its first rows alone
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE t SET amount = 7 WHERE id = 3
+s2: DELETE FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 1 RETURNING id
+s1: COMMIT
+
+== a recursion begun before the wait goes on
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE t SET amount = 7 WHERE id = 3
+s2: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) DELETE FROM t WHERE CASE WHEN id = 1 THEN EXISTS (SELECT 1 FROM r WHERE n = t.id) WHEN amount = id * 10 THEN true ELSE EXISTS (SELECT 1 FROM r WHERE n = 5 AND t.id > 0) END RETURNING id
+s1: COMMIT
+
+== a recursion over the row, a nested loop
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int PRIMARY KEY, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; ANALYZE t, onoff, src
+s1: BEGIN
+s1: UPDATE t SET k = 9 - k WHERE id = 2
+s2: SET enable_hashjoin = off
+s2: SET enable_mergejoin = off
+s2: DELETE FROM t USING src s WHERE t.id = s.id AND (WITH RECURSIVE w(n) AS (SELECT t.k UNION ALL SELECT n + 100 FROM w WHERE n < 200) SELECT count(*) FROM w) = 3 RETURNING t.id
+s1: COMMIT
+
+== (x, true) IN is read as far as the match
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET amount = 7 WHERE id = 3
+s2: DELETE FROM t WHERE (id, true) IN (SELECT o.id, hs(o.id) FROM onoff o) OR id < 0 RETURNING id
+s1: COMMIT
+
+== < ANY is read as far as the match
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id >= 4; UPDATE t SET amount = 7 WHERE id = 2
+s2: DELETE FROM t WHERE k < ANY (SELECT o.id FROM onoff o WHERE hs(o.id)) RETURNING id
+s1: COMMIT
+
+== (x, true) IN: the plan
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE (k, true) IN (SELECT o.id, hs(o.id) FROM onoff o) OR id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE (k, false) IN (SELECT o.id, o.yes FROM onoff o) OR id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE true IN (SELECT o.yes FROM onoff o) OR id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE (k, 1) IN (SELECT o.id, 1 FROM onoff o) OR id < 0

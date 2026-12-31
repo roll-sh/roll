@@ -5931,8 +5931,9 @@ impl Builder<'_, '_> {
                 // equality doesn't, bug #17363.)
                 None => {
                     let cat = self.ctx.catalog();
+                    // (`x = true` is `x` by then: eval_const_expressions.)
                     s.ops.iter().all(|o| o.name == "=")
-                        && s.left.iter().all(|l| cat.type_hashable(&l.ty()))
+                        && s.left.iter().all(|l| cat.type_hashable(&l.ty()) && !matches!(l, Expr::Const(Value::Bool(_), _)))
                 }
             };
         if !correlated

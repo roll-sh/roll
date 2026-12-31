@@ -73,6 +73,8 @@ fn own_copy(e: &Expr, returning: bool) -> Result<Expr> {
             Expr::Subquery(mut s) => {
                 crate::sql::paths::make_subquery_copy(&mut s);
                 s.hashed = s.hashed.filter(|_| returning);
+                // (Nothing of it is made a join.)
+                s.joined = crate::sql::expr::Joined::No;
                 Expr::Subquery(s)
             }
             x => x,
