@@ -43,6 +43,7 @@ import { Route as ProductsPreviewsRouteImport } from './routes/products/previews
 import { Route as ProductsRedisRouteImport } from './routes/products/redis'
 import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
 import { Route as ProductsStorageRouteImport } from './routes/products/storage'
+import { Route as ProductsStreamsRouteImport } from './routes/products/streams'
 import { Route as ProductsTasksRouteImport } from './routes/products/tasks'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
@@ -304,6 +305,11 @@ const ProductsSecretsRoute = ProductsSecretsRouteImport.update({
 const ProductsStorageRoute = ProductsStorageRouteImport.update({
   id: '/products/storage',
   path: '/products/storage',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsStreamsRoute = ProductsStreamsRouteImport.update({
+  id: '/products/streams',
+  path: '/products/streams',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsTasksRoute = ProductsTasksRouteImport.update({
@@ -819,6 +825,7 @@ export interface FileRoutesByFullPath {
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
+  '/products/streams': typeof ProductsStreamsRoute
   '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -946,6 +953,7 @@ export interface FileRoutesByTo {
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
+  '/products/streams': typeof ProductsStreamsRoute
   '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -1075,6 +1083,7 @@ export interface FileRoutesById {
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
+  '/products/streams': typeof ProductsStreamsRoute
   '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
@@ -1205,6 +1214,7 @@ export interface FileRouteTypes {
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
+    | '/products/streams'
     | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
@@ -1332,6 +1342,7 @@ export interface FileRouteTypes {
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
+    | '/products/streams'
     | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
@@ -1460,6 +1471,7 @@ export interface FileRouteTypes {
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
+    | '/products/streams'
     | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
@@ -1589,6 +1601,7 @@ export interface RootRouteChildren {
   ProductsRedisRoute: typeof ProductsRedisRoute
   ProductsSecretsRoute: typeof ProductsSecretsRoute
   ProductsStorageRoute: typeof ProductsStorageRoute
+  ProductsStreamsRoute: typeof ProductsStreamsRoute
   ProductsTasksRoute: typeof ProductsTasksRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
@@ -1893,6 +1906,13 @@ declare module '@tanstack/react-router' {
       path: '/products/storage'
       fullPath: '/products/storage'
       preLoaderRoute: typeof ProductsStorageRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/streams': {
+      id: '/products/streams'
+      path: '/products/streams'
+      fullPath: '/products/streams'
+      preLoaderRoute: typeof ProductsStreamsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/tasks': {
@@ -2678,6 +2698,7 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsRedisRoute: ProductsRedisRoute,
   ProductsSecretsRoute: ProductsSecretsRoute,
   ProductsStorageRoute: ProductsStorageRoute,
+  ProductsStreamsRoute: ProductsStreamsRoute,
   ProductsTasksRoute: ProductsTasksRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,

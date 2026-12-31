@@ -24,7 +24,6 @@ import {
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
-  Globe,
   HardDrive,
   History,
   Import,
@@ -335,13 +334,13 @@ export const PRODUCTS: Product[] = [
     insteadOf: "Kafka, Confluent, Amazon MSK",
     connect: "any Kafka client, or plain HTTP",
     headline: "Kafka clients, or just curl.",
-    tagline: "Kafka-compatible streams, bottomless on S3.",
-    blurb: "Produce and fetch go to disk and back without decoding a record. Partitions tier to object storage, and an idle broker costs almost nothing.",
+    tagline: "Write it once. Everyone reads it.",
+    blurb: "A stream keeps what happens, in the order it happened. Every bot and service reads all of it, each at its own place and in its own time.",
+    // crates/stream-broker/README.md; a topic's `retention.ms` is seven days unless told otherwise (src/topic_config.rs).
     features: [
-      { icon: Plug, title: "Your Kafka clients", body: "Tested with Apache Kafka 4.1's tools, librdkafka and Kafka Streams." },
-      { icon: CheckCheck, title: "Exactly once", body: "Idempotent producers, transactions and log compaction." },
-      { icon: Globe, title: "HTTP too", body: "Produce and consume over HTTP, follow with Server-Sent Events, or use Confluent REST v3." },
-      { icon: GitBranch, title: "Stream branches", body: "Branch a stream to replay production traffic into a test, sharing its data instead of copying it." },
+      { icon: Plug, title: "Your Kafka clients", body: "The clients and tools made for Kafka connect as they are. A web request writes and reads too." },
+      { icon: CheckCheck, title: "Nothing is used up", body: "Reading takes nothing out. Whoever stops goes on from the same place, and a new reader can start with the oldest." },
+      { icon: GitBranch, title: "A copy to try things on", body: "Branch a stream and a test reads what really happened, without touching the real one." },
     ],
     scenes: [
       {
@@ -358,13 +357,8 @@ export const PRODUCTS: Product[] = [
       },
     ],
     dashboard: "/dashboard",
-    facts: [
-      { value: "1.1M", label: "records/s produced at 200 B" },
-      { value: "1–4 ms", label: "broker start" },
-      { value: "30×", label: "less memory than Kafka, idle" },
-    ],
-    factsNote: "Local release build (README.md and crates/stream-broker/README.md).",
-    status: "One broker serves every partition today; replication across brokers is next.",
+    // Only roll's own admins can make one there (docs/members.md, "streams, NoSQL, queues, tasks"): delete this line once everyone can.
+    status: "You can’t make a stream on roll.sh yet: only our own team can for now.",
     visual: "stream",
   },
   {
