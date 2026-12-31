@@ -19,35 +19,61 @@ env:
   ROLL_CASSANDRA_IMAGE: cassandra:5.0.9@sha256:7e2afd76d5afb991f64c5d9be7d1f8abf749e7ab0e9daaccfd6e865efcece7cc
   SEAWEEDFS_IMAGE: chrislusf/seaweedfs:4.50@sha256:c2658820e763294a9e9de7b36c81e59b879e3459148351aee4e31a126ca64860
 
+# No job here keeps a build cache: all end in time without one, and GitHub's room for caches is the
+# merge gate's (ci.yml).
 jobs:
+  # What `scripts/test-nosql.sh --force --unit` runs, in parts side by side, each on a machine of its
+  # own: in one job it doesn't end within an hour. A check added there goes here too.
+  # The tests go on after a red one (`--no-fail-fast`), so that it hides no other.
   unit:
+    name: unit (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: build
+            run: cargo build $CRATES -p rolld -p roll-cli
+          - part: clippy
+            run: |
+              cargo clippy $CRATES --all-targets --all-features -- -D warnings
+              cargo clippy -p rolld -p roll-cli --all-targets -- -D warnings
+          - part: crates
+            run: cargo test --no-fail-fast $CRATES --all-features
+          - part: cli
+            run: cargo test --no-fail-fast -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+          - part: rolld
+            run: cargo test --no-fail-fast -p rolld --test nosql
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The longest part takes about half of this.
+    timeout-minutes: 60
+    env:
+      CRATES: >-
+        -p nosql-types -p nosql-proto -p nosql-cql -p nosql-storage -p nosql-engine -p nosql-alternator
+        -p nosql-server -p nosql-control -p nosql-sstable-import
+      # Nothing the build makes is run, so it does without what only a backtrace needs.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.part == 'build' && '0' || 'line-tables-only' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: scripts/test-nosql.sh --force --unit
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - run: ${{ matrix.run }}
 
   references:
     # The packed host binaries and the image must use the same libc.
     runs-on: ubuntu-24.04
     env:
       ROLL_NOSQL_IMAGE_RUNTIME: ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
-    # Includes building the roll/nosql image and its image, tool and driver suites.
-    timeout-minutes: 45
+    # Includes building the roll/nosql image and its image, tool and driver suites: up to
+    # an hour, most of it building.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Swap
+        run: scripts/ci-swap.sh
       - run: sudo sysctl -w fs.aio-max-nr=1048576
       - run: docker pull -q "$ROLL_SCYLLA_IMAGE" && docker pull -q "$ROLL_CASSANDRA_IMAGE"
       - name: Differential, driver and cqlsh tests against ScyllaDB and Cassandra
@@ -62,10 +88,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Fails on a test that passes on the reference, fails on roll and is not a listed known
       # failure (or when roll panics or exits). Listed tests that pass now are printed for pruning.
       - name: ScyllaDB cqlpy suite against roll (scylla dialect)
@@ -95,9 +117,27 @@ jobs:
             target/nosql-conformance/*.txt
             target/nosql-conformance/out/*.log
 
+  # Storage, branches, restore, the servers, the control plane, rolld and the CLI on S3.
   s3:
+    name: s3 (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: crates
+            run: |
+              failed=0
+              cargo test --no-fail-fast -p nosql-storage || failed=1
+              cargo test --no-fail-fast -p nosql-server --test node --test rest --test http --test alternator --test drivers || failed=1
+              cargo test --no-fail-fast -p nosql-alternator --tests || failed=1
+              cargo test --no-fail-fast -p nosql-control --tests || failed=1
+              exit $failed
+          - part: cli
+            run: cargo test --no-fail-fast -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+          - part: rolld
+            run: cargo test --no-fail-fast -p rolld --test nosql
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       AWS_ACCESS_KEY_ID: roll
       AWS_SECRET_ACCESS_KEY: roll
@@ -107,20 +147,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: S3 object store (SeaweedFS)
         run: |
           docker run -d --name seaweed -p 8333:8333 "$SEAWEEDFS_IMAGE" server -s3
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && break; sleep 1; done
           docker exec seaweed sh -c 'echo "s3.bucket.create -name roll-e2e" | weed shell'
-      - name: Storage, branches, restore, the servers, the control plane and rolld on S3
-        run: |
-          cargo test -p nosql-storage
-          cargo test -p nosql-server --test node --test rest --test http --test alternator --test drivers
-          cargo test -p nosql-alternator --tests
-          cargo test -p nosql-control --tests
-          cargo test -p rolld --test nosql
-          cargo test -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - run: ${{ matrix.run }}
