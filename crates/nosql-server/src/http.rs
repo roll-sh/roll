@@ -207,8 +207,13 @@ async fn cql(
         }
     };
     // (The database may move meanwhile: it's opened once the body is here.)
-    let mut place = body::place(&spec.id, &body);
-    let body = match body::read(body, MAX_BODY, &mut place).await {
+    let (mut arriving, mut place) = body::places(&spec.id, &body);
+    let taken = match body::read(body, MAX_BODY, &mut arriving).await {
+        Ok(b) => body::more(&mut place, b.len()).await.map(|()| b),
+        Err(why) => Err(why),
+    };
+    drop(arriving);
+    let body = match taken {
         Ok(b) => b,
         Err(why) => {
             let status = match why {
