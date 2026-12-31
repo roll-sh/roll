@@ -88,6 +88,35 @@ k:int4
 k:int4
 -- UPDATE 0
 
+> CREATE VIEW wc AS SELECT k, i, c COLLATE "default" AS d, i COLLATE "C" AS b, coalesce(c, 'z' COLLATE ci) AS ci FROM t
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE wc SET k = k WHERE i = upper(d) RETURNING k
+k:int4
+1
+2
+3
+-- UPDATE 3
+
+> UPDATE wc SET k = k WHERE d = 'A' COLLATE ci RETURNING k
+k:int4
+1
+-- UPDATE 1
+
+> UPDATE wc SET k = k WHERE ci = 'A' RETURNING k
+k:int4
+1
+-- UPDATE 1
+
+> DELETE FROM wc WHERE i = b
+-- DELETE 3
+
+> ROLLBACK
+-- ROLLBACK
+
 > CREATE VIEW dv AS SELECT DISTINCT * FROM t
 -- CREATE VIEW
 
