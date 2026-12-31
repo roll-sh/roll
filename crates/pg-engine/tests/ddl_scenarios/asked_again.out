@@ -9713,3 +9713,11 @@ s3: UPDATE y SET v = 3 WHERE id = 1
 s3: COMMIT
   s3 <- ok
 F101
+== FOR UPDATE, one session: the first outer row is read before a hash table over something volatile
+s0: CREATE SEQUENCE s; CREATE TABLE b(id int, x int); INSERT INTO b SELECT i, i % 4 FROM generate_series(1, 8) i; CREATE TABLE c(id int, x int); INSERT INTO c SELECT i, i % 5 FROM generate_series(1, 5) i; CREATE FUNCTION h(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN nextval(''s'') % 5 <> i; END'; ANALYZE b; ANALYZE c
+  s0 <- ERR 42P07 relation "s" already exists
+s1: SELECT z.id FROM b z WHERE id IN (SELECT x FROM c WHERE nextval('s') % 3 <> 1) AND h(1) FOR UPDATE
+  s1 <- ERR 42P01 relation "b" does not exist
+s1: SELECT last_value FROM s
+  s1 <- ERR 42703 column "last_value" does not exist
+F101

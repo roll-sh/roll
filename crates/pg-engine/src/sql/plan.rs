@@ -2280,6 +2280,12 @@ impl Plan {
         Arc::new(self)
     }
 
+    /// Whether this is the scan `rowmarks::stored` put in place of a join side that calls something volatile, and so counts as that side does (the only
+    /// CTE scan without a name).
+    pub(crate) fn stands_in(&self) -> bool {
+        matches!(self, Plan::CteScan { name, .. } if name.is_empty())
+    }
+
     /// Whether the statement itself writes (in WITH: query.hasModifyingCTE), not a function it calls.
     pub fn modifies(&self) -> bool {
         match self {
