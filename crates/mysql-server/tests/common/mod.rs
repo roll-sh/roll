@@ -412,6 +412,8 @@ impl Session for FakeSession {
 pub struct Users {
     pub local: Arc<LocalUsers>,
     pub lookups: AtomicUsize,
+    /// How often it was asked who pays.
+    pub payers: AtomicUsize,
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
@@ -425,7 +427,7 @@ pub struct Users {
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -450,6 +452,7 @@ impl Catalog for Users {
     }
 
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        self.payers.fetch_add(1, Ordering::SeqCst);
         let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
         Box::pin(async move { who })
     }
