@@ -341,8 +341,13 @@ pub const OOM_RETIRING: i32 = 1000;
 
 /// This process's own score, as rolld moves from staged to serving to leaving. Its file is opened
 /// the first time and kept: once Postgres runs on roll's engine, rolld's files in /proc are root's
-/// (`PR_SET_DUMPABLE`), and neither it nor its supervisor can open them.
+/// (`PR_SET_DUMPABLE`), and neither it nor its supervisor can open them. One that leaves stays so: a
+/// build given up as too slow may come to serving while it drains.
 pub fn own_oom_score(score: i32) {
+    static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LEAVING.fetch_or(score == OOM_RETIRING, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     static OWN: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
     let own = OWN.get_or_init(|| match std::fs::OpenOptions::new().write(true).open("/proc/self/oom_score_adj") {
         Ok(f) => Some(f),

@@ -50,10 +50,25 @@ impl End {
         // Cut off: their person's hold ended it, before the gate was asked.
         self.why.get().copied().or_else(|| (self.at.is_cancelled() && !self.gone.is_cancelled()).then_some(NOT_ANY_MORE))
     }
+
+    /// It's over, and whoever has stopped reading had their time to be told so.
+    pub(crate) async fn past(&self) {
+        self.at.cancelled().await;
+        tokio::time::sleep(SAID_WITHIN).await;
+    }
+
+    /// What's said last by one that ended by itself. Its client may still be reading what came
+    /// before, so it has as long as a quiet one, unless it's over meanwhile.
+    pub(crate) async fn last(&self, said: impl Future<Output = Result<(), axum::Error>>) {
+        tokio::select! {
+            _ = tokio::time::timeout(crate::shell::IDLE, said) => {}
+            _ = self.past() => {}
+        }
+    }
 }
 
 /// How long somebody who has stopped reading is waited for, to be told why it ends.
-pub(crate) const SAID_WITHIN: Duration = Duration::from_secs(5);
+const SAID_WITHIN: Duration = Duration::from_secs(5);
 
 /// The last of a socket: `words` as its kind says it, and `why` in its close.
 pub(crate) async fn say(tx: &mut SplitSink<WebSocket, Message>, words: Option<String>, why: &str) {

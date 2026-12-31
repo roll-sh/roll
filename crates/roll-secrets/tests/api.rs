@@ -10673,6 +10673,25 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     let (s, _) = api.req(Method::GET, "/environments/staging/values", None, before["token"].as_str()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
+    // One that ran out a moment ago ends too when its identity does: an upload it began goes on for
+    // an hour (`roll_auth::stay`), and wouldn't. One that ended before that has nothing left.
+    let tokens = || api.gate.tokens.lock().unwrap().len();
+    api.ok(Method::PATCH, &format!("/identities/{}", p["id"].as_str().unwrap()), Some(json!({ "disabled": true }))).await;
+    for (path, method, body) in [("/jwks", Method::PUT, Some(json!({ "jwks": rotated.jwks().to_string() }))), ("", Method::PATCH, Some(json!({ "disabled": true }))), ("", Method::DELETE, None)] {
+        for (ago, left) in [(10, 0), (120, 1)] {
+            if path.is_empty() && method == Method::DELETE && ago == 120 {
+                continue; // It's deleted by then.
+            }
+            api.ok(Method::PATCH, &format!("/identities/{}", p["id"].as_str().unwrap()), Some(json!({ "disabled": false }))).await;
+            let before = tokens();
+            assert_eq!(api.call(Method::POST, "/v1/secrets/login", Some(pod(&rotated))).await.0, StatusCode::OK);
+            let ended = code_sql::now_ms() - ago * 60_000;
+            api.db.write(|c| c.execute("UPDATE identity_logins SET expires_at = ? WHERE identity = ? AND expires_at > ?", code_sql::params![ended, p["id"].as_str().unwrap(), code_sql::now_ms()])).unwrap();
+            api.ok(method.clone(), &format!("/identities/{}{path}", p["id"].as_str().unwrap()), body.clone()).await;
+            assert_eq!(tokens(), before + left, "{method} {path}, {ago} minutes after its end");
+        }
+    }
+
     // Azure Pipelines: one issuer per organization, so an identity names one pipeline (or service
     // connection), and the token's audience is Azure's own.
     let ado = "https://vstoken.dev.azure.com/00000000-0000-0000-0000-00000000a0b1";

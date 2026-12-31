@@ -472,7 +472,7 @@ impl Apps {
             _ = tokio::time::sleep(EXEC_MAX) => None,
             // (`screen` ends with it too, and gives back what says why. Not when its client has
             // stopped reading.)
-            _ = async { over.at.cancelled().await; tokio::time::sleep(crate::open::SAID_WITHIN).await } => None,
+            _ = over.past() => None,
         };
         end.bytes_in = bytes_in.load(Ordering::Relaxed);
         end.bytes_out = bytes_out.load(Ordering::Relaxed);
@@ -485,8 +485,11 @@ impl Apps {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            let _ = ws_tx.send(Message::Text(serde_json::json!({ "exit": end.exit }).to_string().into())).await;
-            let _ = ws_tx.send(Message::Close(None)).await;
+            over.last(async {
+                ws_tx.send(Message::Text(serde_json::json!({ "exit": end.exit }).to_string().into())).await?;
+                ws_tx.send(Message::Close(None)).await
+            })
+            .await;
         }
         if end.exit.is_none() {
             self.hang_up(id);
@@ -508,7 +511,7 @@ const MAX_SESSIONS: usize = 8;
 /// Of those, one person's execs (`…/exec`, SSH's sessions) at once.
 const PER_PERSON_EXECS: usize = 4;
 /// A session nobody reads and nobody types in for this long is closed.
-const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// A WebSocket shell's place in its environment's [`MAX_SESSIONS`], given back when dropped.
 pub struct Slot(Arc<std::sync::atomic::AtomicUsize>);

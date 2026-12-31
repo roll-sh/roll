@@ -3004,9 +3004,10 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
 
 /// What's open in roll apps ends with its reader's access too (docs/permissions.md, "What's open asks
 /// again"): a followed log says why as its last line and that it's over, so nobody takes it for a
-/// drop. Somebody else's goes on.
+/// drop. An archive of theirs that's still on its way deploys nothing once it's there ("An upload
+/// asks again"). Somebody else's go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_followed_log_ends_and_says_why_when_its_reader_is_cut_off() {
+async fn a_followed_log_and_an_upload_end_when_their_person_is_cut_off() {
     let home = tempfile::tempdir().unwrap();
     let env = vec![
         ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
@@ -3046,6 +3047,19 @@ async fn a_followed_log_ends_and_says_why_when_its_reader_is_cut_off() {
     does(bob, M::POST, format!("/v1/workspace/invites/{invite}/accept"), serde_json::json!({})).await;
     let service = does(ada, M::POST, format!("/v1/apps/projects/{project}/services"), serde_json::json!({ "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
     does(ada, M::PUT, format!("/v1/apps/services/{service}/environments/staging"), serde_json::json!({})).await;
+    // Each sends an archive too, of which half is there.
+    std::fs::write(home.path().join("index.html"), "hello").unwrap();
+    let packed = std::process::Command::new("tar").args(["czf", "-", "-C"]).arg(home.path()).arg("index.html").output().unwrap().stdout;
+    let (first, rest) = packed.split_at(packed.len() / 2);
+    let deploys = format!("{api}/v1/apps/services/{service}/environments/staging/deploys");
+    let mut uploads = Vec::new();
+    for (cookie, csrf) in &people {
+        let (more, mut comes) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        more.send(first.to_vec()).await.unwrap();
+        let body = futures_util::stream::poll_fn(move |cx| comes.poll_recv(cx).map(|b| b.map(Ok::<_, std::io::Error>)));
+        let sent = http.post(&deploys).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).header("content-type", "application/gzip");
+        uploads.push((more, tokio::spawn(sent.body(reqwest::Body::wrap_stream(body)).send())));
+    }
     let mut logs = Vec::new();
     for (cookie, _) in &people {
         let r = http.get(format!("{api}/v1/apps/services/{service}/environments/staging/logs?follow=1")).header("cookie", cookie).send().await.unwrap();
@@ -3069,6 +3083,41 @@ async fn a_followed_log_ends_and_says_why_when_its_reader_is_cut_off() {
     let (over, last) = said(&mut logs[bob], 20).await;
     assert!(over && last.contains("You can't do this here any more.") && last.ends_with("event: end\ndata: end\n\n"), "{over} {last}");
     assert!(!said(&mut logs[ada], 3).await.0, "Ada's goes on");
+    let mut answers = Vec::new();
+    for (more, answer) in uploads {
+        assert!(!answer.is_finished(), "it's answered before all of it was there");
+        more.send(rest.to_vec()).await.unwrap();
+        drop(more);
+        answers.push(answer.await.unwrap().unwrap().status().as_u16());
+    }
+    assert_eq!(answers, [202, 401]);
+    let made = does(ada, M::GET, format!("/v1/apps/services/{service}/environments/staging/deploys"), serde_json::Value::Null).await;
+    assert_eq!(made.as_array().map(Vec::len), Some(1), "Ada's alone: {made}");
+}
+
+/// Every handler that takes a body which may take a while hands on its request's extensions to be
+/// asked about: a new one that forgets would do what its sender may not do any more.
+#[test]
+fn every_handler_of_an_upload_asks_again() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(crates).unwrap().flatten().map(|e| e.path().join("src")).collect();
+    let mut handlers = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(&path).unwrap().flatten().map(|e| e.path()));
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs") || path.starts_with(crates.join("roll-uploads")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for handler in text.split("\nasync fn ").skip(1).filter(|f| f.split("\n}\n").next().unwrap().contains("Sent::new(") || f.starts_with("sandbox_put_file(")) {
+            handlers += 1;
+            let body = handler.split("\n}\n").next().unwrap();
+            assert!(body.contains("still(&mut ext)") || body.contains("&mut parts.extensions"), "{}: {}", path.display(), body.lines().next().unwrap());
+        }
+    }
+    assert_eq!(handlers, 4, "roll apps' deploys, files and a sandbox's (small, but nothing says how fast it comes), previews' files");
 }
 
 /// roll code's search across repos (`GET /v1/code/search`, roll MCP's `search`) with a person's own
