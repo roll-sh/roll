@@ -2272,7 +2272,7 @@ impl Ddl<'_, '_> {
                     && bix.index.method == "btree"
                     && crate::exec::sizing::within_model(t.oid, db))
                     .then(Vec::new);
-                // (A GIN index over its model's limit too: `ginsim::MODEL_BYTES`.)
+                // (A GIN index over its model's limit too: `ginsim::model_bytes`.)
                 let own = (modelled.is_none() && (!heap_modelled || bix.index.method == "gin"))
                     .then(|| super::am_measure::AmMeasure::of(&bix, &types, mwm_kb))
                     .flatten();
