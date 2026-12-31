@@ -121,8 +121,13 @@ impl Handle {
     /// needs to reach, an address inside the fleet; on a cluster, each stream's router carries
     /// its publishes and reads to whichever node owns it, across moves.
     pub async fn serve_connection<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(&self, stream: S, peer: SocketAddr, local: SocketAddr, tls: bool, virtual_node: Option<(String, u16)>) -> anyhow::Result<()> {
+        self.serve_client(stream, peer, local, tls, virtual_node, || {}).await
+    }
+
+    /// [`Self::serve_connection`], calling `signed_in` once the connection's user is known.
+    pub async fn serve_client<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(&self, stream: S, peer: SocketAddr, local: SocketAddr, tls: bool, virtual_node: Option<(String, u16)>, signed_in: impl FnOnce()) -> anyhow::Result<()> {
         let (rd, wr) = tokio::io::split(stream);
-        conn::run_split(self.0.clone(), Box::new(rd), Box::new(wr), peer, local, tls, virtual_node).await
+        conn::run_split(self.0.clone(), Box::new(rd), Box::new(wr), peer, local, tls, virtual_node, signed_in).await
     }
 
     /// Accept connections on `listener` forever.

@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 #[derive(Debug)]
@@ -137,6 +138,11 @@ pub struct ProxyConfig {
 
 type CancelKey = (i32, Vec<u8>);
 
+/// So many cancel requests of clients of other nodes are passed on to those at once; the next wait their turn.
+const PASSED_ON: usize = 16;
+/// So long one has to reach them. (They're all connected to first.)
+const PASSES_ON: Duration = Duration::from_secs(10);
+
 /// How long an endpoint's compute takes to answer a startup when it's up, until one is measured.
 const WARM_DEFAULT: Duration = Duration::from_millis(2);
 /// A first answer slower than this came from a compute that was started for it: not a sample.
@@ -155,11 +161,13 @@ pub struct Proxy<R: Router> {
     cancel_map: Arc<Mutex<HashMap<CancelKey, SocketAddr>>>,
     /// By endpoint, for endpoints that woke (so only real ones).
     seen: Mutex<HashMap<String, Seen>>,
+    /// [`PASSED_ON`].
+    passes_on: Semaphore,
 }
 
 impl<R: Router> Proxy<R> {
     pub fn new(router: Arc<R>, config: ProxyConfig) -> Self {
-        Self { router, config, cancel_map: Arc::default(), seen: Mutex::default() }
+        Self { router, config, cancel_map: Arc::default(), seen: Mutex::default(), passes_on: Semaphore::new(PASSED_ON) }
     }
 
     pub async fn serve(self) -> anyhow::Result<()> {
@@ -446,10 +454,14 @@ impl<R: Router> Proxy<R> {
             let mut s = TcpStream::connect(addr).await?;
             write_all(&mut s, &protocol::encode_cancel(pid, &key)).await?;
         } else if !spliced {
-            for mut node in self.router.others().await {
-                let _ = write_all(&mut node, &protocol::encode_cancel(pid, &key)).await;
-                let _ = node.shutdown().await;
-            }
+            let _turn = self.passes_on.acquire().await?;
+            let pass_on = async {
+                for mut node in self.router.others().await {
+                    let _ = write_all(&mut node, &protocol::encode_cancel(pid, &key)).await;
+                    let _ = node.shutdown().await;
+                }
+            };
+            tokio::time::timeout(PASSES_ON, pass_on).await?;
         }
         Ok(())
     }

@@ -136,7 +136,7 @@ fn heartbeat_ms(ms: u64) -> u64 {
     }
 }
 
-async fn login(broker: &Arc<Broker>, config: &Config, f: &Frame, peer: SocketAddr) -> Res<Login> {
+async fn login(broker: &Arc<Broker>, config: &Config, f: &Frame, peer: SocketAddr, signed_in: impl FnOnce()) -> Res<Login> {
     let version = Version::negotiate(f.header("accept-version")).ok_or_else(|| err("Version mismatch", format!("Supported versions are {SUPPORTED_VERSIONS}\n")))?;
     let h = |k: &str| f.header(k).map(|v| if version == Version::V10 { v.trim_start() } else { v }.to_string());
     let (default_login, default_pass) = config.default_login.clone().unzip();
@@ -154,6 +154,7 @@ async fn login(broker: &Arc<Broker>, config: &Config, f: &Frame, peer: SocketAdd
             err("Bad CONNECT", format!("Access refused for user '{login}'"))
         }
     })?;
+    signed_in();
     let denied = || err("Bad CONNECT", format!("Virtual host '{vhost_name}' access denied"));
     broker.check_vhost_access(&user, &vhost_name).map_err(|_| denied())?;
     let vhost = broker.open_vhost(&vhost_name).await.ok_or_else(denied)?;
@@ -182,11 +183,11 @@ pub async fn serve_connection<S: Stream>(
     tls: bool,
     config: Arc<Config>,
 ) -> anyhow::Result<()> {
-    run(broker, stream, peer, local, tls, config, || {}).await
+    serve_client(broker, stream, peer, local, tls, config, || {}).await
 }
 
 /// [`serve_connection`], calling `signed_in` once the connection's user is known.
-pub(crate) async fn run<S: Stream>(
+pub async fn serve_client<S: Stream>(
     broker: Arc<Broker>,
     stream: S,
     peer: SocketAddr,
@@ -226,14 +227,13 @@ pub(crate) async fn run<S: Stream>(
         return Ok(());
     }
     let connect = if explicit { first.clone() } else { Frame::default() };
-    let auth = match login(&broker, &config, &connect, peer).await {
+    let auth = match login(&broker, &config, &connect, peer, signed_in).await {
         Ok(l) => l,
         Err(e) => {
             refuse(&mut wr, &mut rd, e).await;
             return Ok(());
         }
     };
-    signed_in();
     let session = dest::guid("session");
     if explicit {
         let hb = format!("{},{}", auth.send_ms, auth.recv_ms);

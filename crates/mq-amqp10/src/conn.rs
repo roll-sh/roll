@@ -60,10 +60,10 @@ impl Default for Config {
 
 /// A hand-off for `mq_amqp::ServerConfig::amqp10`: AMQP 1.0 connections on the AMQP port.
 pub fn handoff(config: Config) -> mq_amqp::Handoff {
-    Arc::new(move |broker: Arc<Broker>, stream: Box<dyn Stream>, header: [u8; 8], peer: SocketAddr, local: SocketAddr, tls: bool| {
+    Arc::new(move |broker: Arc<Broker>, stream: Box<dyn Stream>, header: [u8; 8], peer: SocketAddr, local: SocketAddr, tls: bool, signed_in: mq_amqp::SignedIn| {
         let config = config.clone();
         Box::pin(async move {
-            if let Err(e) = serve_connection(broker, stream, header, peer, local, tls, config).await {
+            if let Err(e) = serve_client(broker, stream, header, peer, local, tls, config, signed_in).await {
                 debug!(%peer, error = %e, "amqp 1.0 connection ended");
             }
         })
@@ -248,6 +248,21 @@ pub async fn serve_connection<S: Stream>(
     tls: bool,
     config: Config,
 ) -> anyhow::Result<()> {
+    serve_client(broker, stream, header, peer, local, tls, config, || {}).await
+}
+
+/// [`serve_connection`], calling `signed_in` once the connection's user is known.
+#[allow(clippy::too_many_arguments)]
+async fn serve_client<S: Stream>(
+    broker: Arc<Broker>,
+    stream: S,
+    header: [u8; 8],
+    peer: SocketAddr,
+    local: SocketAddr,
+    tls: bool,
+    config: Config,
+    signed_in: impl FnOnce(),
+) -> anyhow::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
     let max_frame_size = config.max_frame_size.max(MIN_MAX_FRAME);
     let mut reader = FrameReader { rd, buf: BytesMut::with_capacity(64 * 1024), max: max_frame_size.min(MAX_FRAME_BEFORE_SIGN_IN) };
@@ -322,6 +337,7 @@ pub async fn serve_connection<S: Stream>(
             bail!("unsupported AMQP 1.0 protocol header {header:?}");
         }
     };
+    signed_in();
     reader.max = max_frame_size;
     send(&mut wr, &AMQP_HEADER).await?;
 
