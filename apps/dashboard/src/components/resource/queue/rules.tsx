@@ -58,7 +58,7 @@ export function doesOf(d: Table): string {
   if (full === "drop-head" && Object.keys(d).length === 1) return "The same as without a rule";
   const known = [
     d["message-ttl"] !== undefined && `kept for ${keptFor(Number(d["message-ttl"]))}`,
-    d["delivery-limit"] !== undefined && many(Number(d["delivery-limit"]), "try", "tries"),
+    d["delivery-limit"] !== undefined && (Number(d["delivery-limit"]) < 0 ? "any number of tries" : many(Number(d["delivery-limit"]), "try", "tries")),
     to !== undefined && `failed ones go to ${String(to)}`,
     d["max-length"] !== undefined && `at most ${many(Number(d["max-length"]), "message")}`,
     d["max-length-bytes"] !== undefined && `at most ${formatBytes(Number(d["max-length-bytes"]))}`,

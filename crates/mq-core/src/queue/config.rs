@@ -254,7 +254,9 @@ impl QueueConfig {
         c.federation_upstream_set = pol_str(p, "federation-upstream-set");
         c.federation_upstream = pol_str(p, "federation-upstream");
 
-        if kind == QueueType::Quorum && c.delivery_limit.is_none() {
+        // A policy's `-1` is no limit, where neither the queue nor an operator's policy names one.
+        let unlimited = p.get("delivery-limit").and_then(Value::as_i64) == Some(-1);
+        if kind == QueueType::Quorum && c.delivery_limit.is_none() && !unlimited {
             c.delivery_limit = Some(DEFAULT_DELIVERY_LIMIT);
         }
         // `-1` (or 0 in some clients) disables the quorum delivery limit.
@@ -329,6 +331,13 @@ mod tests {
     fn quorum_defaults() {
         let c = QueueConfig::resolve(QueueType::Quorum, &FieldTable::new(), "q", "/", None, None).unwrap();
         assert_eq!(c.delivery_limit, Some(DEFAULT_DELIVERY_LIMIT));
+        let limit = |args: &FieldTable, op: Option<(&str, &Value)>| {
+            QueueConfig::resolve(QueueType::Quorum, args, "q", "/", Some(("p", &json!({"delivery-limit": -1}))), op).unwrap().delivery_limit
+        };
+        let own: FieldTable = [("x-delivery-limit", FieldValue::I32(5))].into_iter().collect();
+        assert_eq!(limit(&FieldTable::new(), None), None);
+        assert_eq!(limit(&own, None), Some(5));
+        assert_eq!(limit(&FieldTable::new(), Some(("o", &json!({"delivery-limit": 7})))), Some(7));
         assert_eq!(parse_age("7D"), Some(7 * 86_400_000));
     }
 }
