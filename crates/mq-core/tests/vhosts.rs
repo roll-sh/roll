@@ -2,6 +2,8 @@
 
 use bytes::Bytes;
 use mq_core::auth::{Permission, User};
+use mq_core::exchange::Dest;
+use mq_core::policy::Policy;
 use mq_core::error::{NOT_FOUND, PRECONDITION_FAILED, RESOURCE_LOCKED};
 use mq_core::log::MemStore;
 use mq_core::meta::{Change, MemMeta, MetaStore, key, kind};
@@ -286,6 +288,46 @@ async fn a_deletion_that_goes_on_late_leaves_the_next_vhost_alone() {
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert_eq!(row(&meta, "shop").await, next);
     assert!(meta.get(kind::PERMISSION, &guests).await.unwrap().is_some());
+}
+
+/// AMQP takes any text for a name, also the character that separates the parts of the metadata's keys. Such names are known on every
+/// node and after a restart, and one that begins like another vhost's rows isn't taken for that.
+#[tokio::test(start_paused = true)]
+async fn names_with_the_keys_separator_are_names_like_others() {
+    let meta = MemMeta::new();
+    let (a, mut b) = (Node::start(&meta).await, Node::start(&meta).await);
+    let (odd, all) = ("a\u{1f}b", || Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() });
+    let policy = |vhost: &str| -> Policy { serde_json::from_value(json!({ "vhost": vhost, "name": "p\u{1f}", "pattern": ".*", "definition": { "max-length": 7 } })).unwrap() };
+    a.put_user(User::new("u\u{1e}s", "x", vec![])).await.unwrap();
+    for vhost in ["a", odd] {
+        let (vh, _) = a.make_vhost(named(vhost), None).await.unwrap();
+        queue(&vh, "q\u{1f}q").await;
+        vh.declare_exchange("x\u{1e}\u{1f}", "direct", true, false, false, Default::default(), false).await.unwrap();
+        vh.bind("x\u{1e}\u{1f}", Dest::queue("q\u{1f}q"), "x\u{1f}y", Default::default(), None).await.unwrap();
+        a.set_permission(vhost, "u\u{1e}s", all()).await.unwrap();
+        a.put_policy(policy(vhost), false).await.unwrap();
+        a.put_parameter("c", vhost, "n\u{1f}", json!(1)).await.unwrap();
+    }
+    b.follow().await;
+    let c = Node::start(&meta).await;
+    let has = |n: &Node, vhost: &str| {
+        let Some(vh) = n.vhost(vhost) else { return [false; 6] };
+        let bound = vh.bindings().iter().any(|b| b.source == "x\u{1e}\u{1f}" && b.dest == Dest::queue("q\u{1f}q") && b.routing_key == "x\u{1f}y");
+        let policy = n.policies(Some(vhost)).iter().any(|p| p.name == "p\u{1f}");
+        [vh.queue("q\u{1f}q").is_some() && vh.queues().len() == 1, vh.exchange("x\u{1e}\u{1f}").is_some(), bound, n.permission(vhost, "u\u{1e}s").is_some(), policy, n.parameter("c", vhost, "n\u{1f}").is_some()]
+    };
+    for (node, n) in [("a", &a), ("b", &b), ("c", &c)] {
+        assert_eq!((has(n, "a"), has(n, odd)), ([true; 6], [true; 6]), "{node}");
+    }
+    a.delete_vhost("a").await.unwrap();
+    b.follow().await;
+    let c = Node::start(&meta).await;
+    for (node, n) in [("a", &a), ("b", &b), ("c", &c)] {
+        assert_eq!((has(n, "a"), has(n, odd)), ([false; 6], [true; 6]), "{node}");
+    }
+    a.vhost(odd).unwrap().delete_queue("q\u{1f}q", false, false, None).await.unwrap();
+    b.follow().await;
+    assert!(b.vhost(odd).unwrap().queues().is_empty() && b.vhost(odd).unwrap().bindings().iter().all(|b| b.routing_key != "x\u{1f}y"));
 }
 
 /// What can be taken for an id is no name, and definitions carry no id, out or in.

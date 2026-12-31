@@ -71,6 +71,8 @@ impl Default for Places {
 fn whose(kind: &str, key: &str) -> Option<String> {
     let nth = match kind {
         kind::USER | kind::GLOBAL_PARAMETER => return None,
+        // (Its key is its name.)
+        kind::VHOST => return Some(key.into()),
         // (Its component comes first.)
         kind::PARAMETER => 1,
         _ => 0,
@@ -93,7 +95,7 @@ impl Picture {
     /// Whether a change to the vhost's exchanges, queues or bindings that came with `version` or before is still to be applied, and
     /// it's worth waiting for it. (One that came without a version may be of any time.)
     pub fn lacks(&self, vhost: &str, version: u64) -> bool {
-        let of_it = |k: &str, key: &str| [kind::EXCHANGE, kind::QUEUE, kind::BINDING].contains(&k) && split_key(key).first() == Some(&vhost);
+        let of_it = |k: &str, key: &str| [kind::EXCHANGE, kind::QUEUE, kind::BINDING].contains(&k) && split_key(key).first().is_some_and(|v| v == vhost);
         self.has_missed() && self.state.lock().missed.iter().any(|((k, key), m)| !m.unfit && m.since <= version && of_it(k, key))
     }
 

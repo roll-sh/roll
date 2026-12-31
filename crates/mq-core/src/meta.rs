@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -36,23 +37,36 @@ pub mod kind {
     pub const HELD_LINK: &str = "held_link";
 }
 
-/// Join key parts with a separator that can't appear in AMQP names.
+/// Join key parts with a separator. A part that has it itself (AMQP takes any text for a name) is written differently.
 pub fn key(parts: &[&str]) -> String {
-    parts.join("\u{1f}")
+    parts.iter().map(|p| key_part(p)).collect::<Vec<_>>().join("\u{1f}")
+}
+
+/// A name as it is within a [`key`]: itself, but for the separator, and the character that stands for it.
+pub fn key_part(name: &str) -> Cow<'_, str> {
+    if !name.contains(['\u{1e}', '\u{1f}']) {
+        return name.into();
+    }
+    name.replace('\u{1e}', "\u{1e}e").replace('\u{1f}', "\u{1e}s").into()
 }
 
 /// Keys of a vhost's rows start with this.
 pub fn vhost_prefix(vhost: &str) -> String {
-    format!("{vhost}\u{1f}")
+    format!("{}\u{1f}", key_part(vhost))
 }
 
 /// Just past every key that starts with `vhost_prefix(vhost)`.
 fn vhost_prefix_end(vhost: &str) -> String {
-    format!("{vhost}\u{20}")
+    format!("{}\u{20}", key_part(vhost))
 }
 
-pub fn split_key(k: &str) -> Vec<&str> {
-    k.split('\u{1f}').collect()
+/// The parts of a [`key`].
+pub fn split_key(k: &str) -> Vec<Cow<'_, str>> {
+    let name = |p| match k.contains('\u{1e}') {
+        true => str::replace(p, "\u{1e}s", "\u{1f}").replace("\u{1e}e", "\u{1e}").into(),
+        false => Cow::Borrowed(p),
+    };
+    k.split('\u{1f}').map(name).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -132,7 +146,7 @@ pub trait MetaStore: Send + Sync {
             return Ok(false);
         }
         for (k, _) in bindings {
-            if matches!(split_key(&k)[..], [_, _, "q", to, ..] if to == name) {
+            if matches!(&split_key(&k)[..], [_, _, kind, to, ..] if kind == "q" && to == name) {
                 self.delete(kind::BINDING, &k).await?;
             }
         }
@@ -382,7 +396,8 @@ mod tests {
         let (changes, latest) = m.changes_since(0).await.unwrap();
         assert_eq!(changes.last().unwrap().value, None);
         assert_eq!(changes.last().unwrap().version, latest);
-        for k in [key(&["v", "x"]), key(&["v", "y", "z"]), key(&["v2", "x"]), key(&["", "x"]), "v".into(), "vx".into()] {
+        // (One whose name has the separator in it.)
+        for k in [key(&["v", "x"]), key(&["v", "y", "z"]), key(&["v2", "x"]), key(&["", "x"]), "v".into(), "vx".into(), key(&["v\u{1f}w", "x"])] {
             m.put("e", &k, &json!(1)).await.unwrap();
         }
         let keys = |v: Vec<(String, Value)>| v.into_iter().map(|(k, _)| k).collect::<Vec<_>>();

@@ -41,7 +41,7 @@ impl Store {
             match meta.list(kind).await {
                 Ok(rows) => {
                     for (k, _) in rows {
-                        if let [vh, s, ..] = meta::split_key(&k)[..] {
+                        if let [vh, s, ..] = &meta::split_key(&k)[..] {
                             st.streams.insert((vh.to_string(), s.to_string()));
                         }
                     }

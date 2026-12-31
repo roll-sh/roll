@@ -539,13 +539,13 @@ impl Broker {
         for (k, v) in m.list(kind::PERMISSION).await? {
             let parts = meta::split_key(&k);
             if parts.len() == 2 {
-                self.permissions.write().insert((parts[0].into(), parts[1].into()), serde_json::from_value(v)?);
+                self.permissions.write().insert((parts[0].to_string(), parts[1].to_string()), serde_json::from_value(v)?);
             }
         }
         for (k, v) in m.list(kind::TOPIC_PERMISSION).await? {
             let parts = meta::split_key(&k);
             if parts.len() == 2 {
-                self.topic_permissions.write().insert((parts[0].into(), parts[1].into()), serde_json::from_value(v)?);
+                self.topic_permissions.write().insert((parts[0].to_string(), parts[1].to_string()), serde_json::from_value(v)?);
             }
         }
         for (_, v) in m.list(kind::POLICY).await? {
@@ -557,7 +557,7 @@ impl Broker {
         for (k, v) in m.list(kind::PARAMETER).await? {
             let p = meta::split_key(&k);
             if p.len() == 3 {
-                self.parameters.write().insert((p[0].into(), p[1].into(), p[2].into()), v);
+                self.parameters.write().insert((p[0].to_string(), p[1].to_string(), p[2].to_string()), v);
             }
         }
         for (k, v) in m.list(kind::GLOBAL_PARAMETER).await? {
@@ -955,7 +955,7 @@ impl Broker {
         for k in topology.into_iter().chain([kind::WEBHOOK, kind::STREAM_OFFSET, kind::STREAM_PUBLISHER, kind::MQTT_RETAINED]) {
             rows.extend(m.list_vhost(k, vhost).await?.into_iter().map(|(key, _)| (k, key)));
         }
-        rows.extend(m.list(kind::PARAMETER).await?.into_iter().filter(|(key, _)| meta::split_key(key).get(1) == Some(&vhost)).map(|(key, _)| (kind::PARAMETER, key)));
+        rows.extend(m.list(kind::PARAMETER).await?.into_iter().filter(|(key, _)| meta::split_key(key).get(1).is_some_and(|v| v == vhost)).map(|(key, _)| (kind::PARAMETER, key)));
         rows.extend(m.list(kind::TOKEN).await?.into_iter().filter(|(_, t)| t["vhost"] == vhost).map(|(key, _)| (kind::TOKEN, key)));
         for (k, key) in rows {
             while let Some((_, at)) = m.get_versioned(k, &key).await?.filter(|(_, at)| *at < version) {
@@ -1833,6 +1833,7 @@ impl Broker {
 
     async fn apply(self: &Arc<Self>, kind_name: &str, key: &str, bindings: &mut Bindings) -> anyhow::Result<()> {
         let parts = meta::split_key(key);
+        let parts: Vec<&str> = parts.iter().map(|p| &**p).collect();
         let in_vhost = matches!(kind_name, kind::EXCHANGE | kind::QUEUE | kind::BINDING);
         if in_vhost
             && self.vhost(parts[0]).is_none()
@@ -2065,7 +2066,7 @@ impl Broker {
     async fn replaced(&self, vh: &Arc<VHost>) -> anyhow::Result<()> {
         // A queue that the new one has too takes over from the old one's as it's opened.
         let rows = self.picture.asks(self.meta.list_vhost(kind::QUEUE, &vh.name)).await?;
-        let stays = |name: &str| rows.iter().any(|(key, _)| meta::split_key(key).get(1) == Some(&name));
+        let stays = |name: &str| rows.iter().any(|(key, _)| meta::split_key(key).get(1).is_some_and(|q| q == name));
         self.vhosts.write().remove(&vh.name);
         for c in self.connections().into_iter().filter(|c| c.vhost == vh.name) {
             c.request_close("vhost deleted");
