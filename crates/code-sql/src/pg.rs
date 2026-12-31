@@ -586,6 +586,8 @@ impl Pool {
             }
             // The transaction's id comes back with BEGIN (one round trip), so if the connection
             // drops during COMMIT we can ask whether it committed.
+            // (Set before it's sent: the BEGIN may have worked and what follows not. Then the connection isn't anybody's any more.)
+            c.in_tx.set(true);
             let xid = match c.wait(c.client.simple_query(&format!("{begin}; SELECT pg_current_xact_id()::text"))) {
                 Ok(msgs) => msgs.iter().find_map(|m| match m {
                     tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
@@ -602,7 +604,6 @@ impl Pool {
                     return Err(e.into());
                 }
             };
-            c.in_tx.set(true);
             let out = f(c);
             for k in c.claims.borrow_mut().drain(..) {
                 if !claimed.contains(&k) {
