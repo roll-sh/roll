@@ -493,6 +493,7 @@ impl Host {
         tasks::spawn_worker(Arc::downgrade(&host), task_work);
         projects::spawn_puller(Arc::downgrade(&host));
         settle::spawn_sweeper(Arc::downgrade(&host));
+        cleanup::spawn_tidier(Arc::downgrade(&host));
         whole_diff::spawn_counting(Arc::downgrade(&host));
         disk::spawn_keeper(Arc::downgrade(&host));
         Ok(host)
@@ -542,10 +543,8 @@ impl Host {
                 changed.push(Entity::Run(run));
             }
         }
-        for entity in self.store.list(EntityKind::Node)? {
-            if let Entity::Node(mut node) = entity
-                && matches!(node.status, NodeStatus::Running | NodeStatus::Waiting)
-            {
+        for entity in self.store.open_nodes()? {
+            if let Entity::Node(mut node) = entity {
                 // A parked run's requests still wait; anything else of it stopped with its turn.
                 let waits = parked.contains(&node.run)
                     && matches!(&node.body, NodeBody::Request { request } if requests.iter().any(|r| &r.id == request && r.status == RequestStatus::Pending));
