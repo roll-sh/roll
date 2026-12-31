@@ -389,7 +389,7 @@ pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, from: From) {
             f.goes_on.store(from.position.is_some(), Ordering::SeqCst);
             *f.refused.lock() = Some("whom this database follows can't be read here: say it again with REPLICAOF, or REPLICAOF NO ONE".into());
             f.set_state("connect");
-            *db.upstream.lock() = Some(Upstream { host: "unknown".into(), port: 0, follower: Arc::downgrade(&f), user: true });
+            f.is_the_one("unknown", 0);
             // (Until somebody does, or the database leaves.)
             tokio::spawn(async move { f.stop.notified().await });
         }
@@ -482,20 +482,34 @@ fn hand_over(db: &Arc<Database>, host: String, port: u16, listening_port: u16) {
 
 impl Follower {
     fn begin(self: Arc<Self>, conf: MasterConf) {
-        *self.db.upstream.lock() = Some(Upstream { host: conf.host.clone(), port: conf.port, follower: Arc::downgrade(&self), user: true });
+        self.is_the_one(&conf.host, conf.port);
         tokio::spawn(self.follow_redis(conf));
+    }
+
+    /// The database follows `host` from now on, with this link. (Whose it is comes first: whoever ends it before
+    /// it began has to know that the stream's position is ours, and not where this one is.)
+    fn is_the_one(self: &Arc<Self>, host: &str, port: u16) {
+        self.redis.store(true, Ordering::SeqCst);
+        *self.db.upstream.lock() = Some(Upstream { host: host.into(), port, follower: Arc::downgrade(self), user: true });
     }
 
     /// Follow a Redis primary until [`Follower::promote`] / [`Follower::stop`], reconnecting
     /// every second like Redis' replication cron, with partial resynchronization when the
     /// primary's backlog still has our offset.
-    pub async fn follow_redis(self: Arc<Self>, conf: MasterConf) {
-        *self.db.upstream.lock() = Some(Upstream { host: conf.host.clone(), port: conf.port, follower: Arc::downgrade(&self), user: true });
-        // A primary turned replica continues its own history (`replicationCacheMasterUsingMyself`).
-        self.applied.store(self.db.repl_offset(), Ordering::SeqCst);
-        // Another replica of the same primary goes on with the stream where this one was in it.
-        self.selected.store(self.db.followed_db(), Ordering::SeqCst);
-        self.redis.store(true, Ordering::Relaxed);
+    async fn follow_redis(self: Arc<Self>, conf: MasterConf) {
+        // Who was followed before applies what it has under the engine's lock, and nothing once somebody else
+        // is ([`Follower::apply_redis`]): with it, this is where that ended.
+        let me = self.clone();
+        let taken = tokio::task::spawn_blocking(move || {
+            let _engine = me.db.engine(0);
+            // A primary turned replica continues its own history (`replicationCacheMasterUsingMyself`).
+            me.applied.store(me.db.repl_offset(), Ordering::SeqCst);
+            // Another replica of the same primary goes on with the stream where this one was in it.
+            me.selected.store(me.db.followed_db(), Ordering::SeqCst);
+        });
+        if taken.await.is_err() {
+            return;
+        }
         self.set_state("connect");
         let mut refusals = 0;
         loop {
@@ -662,6 +676,8 @@ impl Follower {
             let id = rest.trim();
             if !id.is_empty() && !id.eq_ignore_ascii_case(&replid) {
                 // The primary's history continues under a new id (it was promoted).
+                let _turn = self.db.following.lock().await;
+                anyhow::ensure!(self.is_followed(), "this server follows somebody else, or nobody, by now");
                 let offset = self.applied();
                 let mut cur = self.db.replid.lock();
                 *self.db.replid2.lock() = Some((std::mem::replace(&mut *cur, id.to_string()), offset + 1));
@@ -873,6 +889,8 @@ impl Follower {
         let consumed = (offset - self.applied()) as usize;
         if consumed > 0 {
             let mut eng = self.db.engine(0);
+            // (Nobody waits for this link when somebody else is followed from now on, or nobody.)
+            anyhow::ensure!(eng.replica && self.is_followed(), "this server follows somebody else, or nobody, by now");
             if !effects.is_empty() {
                 eng.apply_all(&effects);
             }
