@@ -658,14 +658,21 @@ impl Actor {
             self.held_until = now + wait.as_millis() as u64;
             return;
         }
-        // (Whoever knows as much as one needs knows what's needed by those that need less.)
-        while let Some(first) = self.ahead.first_entry()
-            && self.host.knows(first.key().0)
-        {
+        // (Whoever knows as much as one needs knows what's needed by those that need less. To ask takes a while: once for all of them, if
+        // it can be.)
+        let (mut known, mut unknown) = (self.ahead.last_key_value().map(|(k, _)| k.0).filter(|most| self.host.knows(*most)), u64::MAX);
+        while let Some(first) = self.ahead.first_entry() {
+            let needs = first.key().0;
+            if known.is_none_or(|k| needs > k) {
+                if !self.host.knows(needs) {
+                    unknown = needs;
+                    break;
+                }
+                known = Some(needs);
+            }
             let ((_, due, id), h) = first.remove_entry();
             self.pending.insert((due, id), h);
         }
-        let (mut known, mut unknown) = (None, u64::MAX);
         let pass = Arc::new(pass);
         let mut due = Vec::new();
         let (mut copies, mut bytes) = (0, 0);

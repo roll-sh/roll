@@ -185,7 +185,7 @@ message is never lost, and throughput rises with load instead of falling.
   followed the metadata that far: a queue bound just before is not missed. Each vhost's
   changes are followed by themselves. While dozens of queues a second are declared and deleted in one, what's
   sent there meanwhile comes late, by more the longer that goes on; what was sent before, and other vhosts,
-  aren't held up. The exchange's row has a
+  aren't held up, so a later message of the same exchange can arrive before one that waits. The exchange's row has a
   generation, which is also written in its log: an exchange declared again under the same name doesn't send
   on what the one before held. A message is confirmed once it's in the log. If nobody takes it within ten
   seconds the publisher hears no, though it may still arrive. An owner that dies between sending a message on and noting that sends it
