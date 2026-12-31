@@ -1013,14 +1013,14 @@ One that lies in the middle of its two shortest texts has the one with the even 
 4208670871.2382812 (`types/doubles_between_two_texts.sql`). **A number in a JSON text** is the nearest DOUBLE here. MySQL can take the one beside it where a number has
 17 digits or more: `CAST('[4208670871.23828125]' AS JSON)` is [4208670871.2382817] there.
 
-How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
+What a function hands on has the digits that it has there (`types/floats_handed_on.sql`; `f` a DOUBLE column, `g` a FLOAT one): IFNULL, COALESCE, GREATEST, LEAST,
+ANY_VALUE, MAX and MIN give a calculated number, 19.989999771118164 for a FLOAT of 19.99, in 22 characters; IF, CASE and NULLIF give what they were given, 19.99, and a DOUBLE has
+the 24 characters of its column. Two differ:
 
 | What becomes a text | In MySQL | Here |
 |---|---|---|
-| `IFNULL(g, 1)`, `COALESCE(g, 1)`, `COALESCE(g, g)`, `ANY_VALUE(g)` | a DOUBLE's digits, 19.989999771118164 for 19.99 | a FLOAT's six |
-| `CASE WHEN 1 THEN g ELSE f END` | a FLOAT's six | a DOUBLE's |
-| `IF(1, f, 0)`, `NULLIF(f, 9)`, `f` out of a derived table with DISTINCT | 24 characters | 22 |
-| `MAX(f)`, `(SELECT f …)` | 22 characters | 24 |
+| `IF(id > 0, g, f)` and CASE with a FLOAT and a DOUBLE or DECIMAL | the digits of whichever was taken | a DOUBLE's |
+| `IF(1, f, 0)` out of a derived table with DISTINCT | 24 characters | 22 |
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a

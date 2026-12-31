@@ -266,7 +266,7 @@ impl Binder<'_> {
                 if columns.len() != 1 {
                     return Err(one_column().into());
                 }
-                self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
+                self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone().calculated(), true) })?
             }
             A::Exists(q) => {
                 self.exists = if self.asks_anew() || matches!(stands, Stands::Part | Stands::Turned) { Stands::Within } else { stands };

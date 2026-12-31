@@ -1001,7 +1001,8 @@ impl Typing<'_> {
 
     pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
         let results = || whens.iter().map(|(_, r)| r).chain(&otherwise);
-        let ty = self.unify(results(), "case")?.computed();
+        // (What was taken has the text that it had.)
+        let ty = Type { calculated: results().any(|r| r.ty.calculated), ..self.unify(results(), "case")?.computed() };
         let nullable = otherwise.is_none() || results().any(|r| r.nullable);
         let strength = results().map(|r| r.strength).min().unwrap_or(Coercibility::Ignorable);
         let otherwise = otherwise.map(Box::new);

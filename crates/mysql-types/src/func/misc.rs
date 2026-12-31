@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 pub(super) static DEFS: &[Def] = &[
     // The engine evaluates only the branch it needs and asks these for their type alone; called
     // with every value they answer the same.
-    def("if", 3, 3, |c, e| unified(c, &[1, 2], e), |c, a, e| { let t = cast::to_bool(&a[0], c.arg(0), e)? == Some(true); give(c, a, if t { 1 } else { 2 }, e) }).nulls(),
+    def("if", 3, 3, if_type, |c, a, e| { let t = cast::to_bool(&a[0], c.arg(0), e)? == Some(true); give(c, a, if t { 1 } else { 2 }, e) }).nulls(),
     def("ifnull", 2, 2, first_of, coalesce).nulls(),
     def("coalesce", 1, usize::MAX, first_of, coalesce).nulls(),
     def("nullif", 2, 2, nullif_type, nullif).nulls(),
@@ -29,7 +29,7 @@ pub(super) static DEFS: &[Def] = &[
     def("least", 2, usize::MAX, extreme_type, |c, a, e| extreme(c, a, e, Ordering::Less)),
     def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
-    def("any_value", 1, 1, |c, e| { unified(c, &[0], e)?; c.ty = c.ty.clone().counted(); Ok(()) }, |c, a, e| give(c, a, 0, e)).nulls(),
+    def("any_value", 1, 1, |c, e| { unified(c, &[0], e)?; c.ty = c.ty.clone().counted().calculated(); Ok(()) }, |c, a, e| give(c, a, 0, e)).nulls(),
     def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |c, a, e| give(c, a, 1, e)).nulls(),
     def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
@@ -83,7 +83,7 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
     let types: Vec<Type> = which.iter().map(|&i| c.arg(i).as_text()).collect();
     c.ty = unify(&types, c.collation).unwrap_or_else(|| Type::new(Kind::Null)).computed();
     if c.ty.is_real() && c.ty.scale == NOT_FIXED {
-        c.ty.length = 23;
+        (c.ty.length, c.ty.calculated) = (23, false);
     }
     if c.ty.is_numeric() || c.ty.is_temporal() {
         c.coercibility = crate::compare::Coercibility::Numeric;
@@ -108,9 +108,22 @@ fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
     }
 }
 
+/// What IF takes has the text that it had: a column's room for a DOUBLE, a FLOAT's own digits. (One that takes a FLOAT in some rows and a
+/// DOUBLE in others writes both as a DOUBLE. In MySQL each has its own text.)
+fn if_type(c: &mut Call, env: &Env) -> Result<()> {
+    unified(c, &[1, 2], env)?;
+    let real = |of: fn(&Type) -> bool| [1, 2].iter().any(|&i| c.arg(i).is_real() && of(c.arg(i)));
+    match c.ty.kind {
+        Kind::Float => c.ty.calculated = real(|t| t.calculated),
+        Kind::Double if c.ty.scale == NOT_FIXED && !real(|t| cast::real_width(t) != 24) => (c.ty.length, c.ty.loose) = (24, true),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn first_of(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
-    c.ty = c.ty.clone().counted();
+    c.ty = c.ty.clone().counted().calculated();
     if c.ty.is_string() {
         c.ty.loose = true;
     }
@@ -130,6 +143,9 @@ fn nullif_type(c: &mut Call, env: &Env) -> Result<()> {
     let k = c.collation;
     c.data = Some(Arc::new(Comparator::new(&c.args[0], &c.args[1], k)));
     unified(c, &[0], env)?;
+    if c.ty.is_real() {
+        c.ty = c.arg(0).clone();
+    }
     // Of a date, a time and a year: its text.
     if c.ty.is_temporal() || c.ty.kind == Kind::Year {
         let n = cast::text_width(c.arg(0));
@@ -181,7 +197,7 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 /// times, otherwise as strings, two at a time, where one with a DATE is compared as dates.
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
-    c.ty = c.ty.clone().counted();
+    c.ty = c.ty.clone().counted().calculated();
     // (A date's text: as a number it is that of its digits. But a TEXT is one like any other: the year.)
     let any = |of: fn(&Type) -> bool| (0..c.args.len()).any(|i| of(c.arg(i)));
     c.ty.dated = c.ty.is_string() && !c.ty.is_blob() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));

@@ -272,6 +272,7 @@ pub fn to_bool(v: &Value, t: &Type, env: &mut Env) -> Result<Option<bool>> {
 pub fn real_width(t: &Type) -> usize {
     match t.length {
         n if t.loose => n as usize,
+        _ if t.calculated => 22,
         _ if t.kind == Kind::Float => 12,
         22 => 24,
         _ => 22,
@@ -283,7 +284,7 @@ pub fn real_width(t: &Type) -> usize {
 pub fn to_text(v: &Value, t: &Type, env: &Env) -> Text {
     let b = match v {
         Value::Real(r) if t.is_real() && t.scale == NOT_FIXED => {
-            let shown = if t.kind == Kind::Float && !t.loose { float_text(*r as f32).parse().unwrap_or(*r) } else { *r };
+            let shown = if t.kind == Kind::Float && !t.loose && !t.calculated { float_text(*r as f32).parse().unwrap_or(*r) } else { *r };
             Text::from(real_text_within(shown, real_width(t)))
         }
         _ => text(v, t, &env.zone).unwrap_or_default(),
