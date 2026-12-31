@@ -25,12 +25,13 @@ use crate::logs::{LogSink, Stream, pump};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use roll_net::isolated;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 /// A `docker` call that should be quick: a hung daemon fails it after a minute.
@@ -157,7 +158,11 @@ pub const HOME_LABEL: &str = "sh.roll.apps.home";
 async fn create_network(pool: &super::subnets::NetworkPool, home_label: &str, name: &str, size: u8, args: &[&str]) -> anyhow::Result<()> {
     super::subnets::create(pool, size, super::subnets::used, |subnet| async move {
         let base = ["network", "create", "--subnet", subnet.as_str(), "--label", home_label];
-        docker(&[&base[..], args, &[name]].concat()).await.map(drop)
+        // Its gateway is named, as not every Docker says which one it chose ([`gateway`] reads
+        // it). An isolated one has none.
+        let at = super::subnets::gateway(&subnet).filter(|_| !args.contains(&isolated::OPTIONS[1]));
+        let named = at.as_deref().map_or_else(Vec::new, |g| vec!["--gateway", g]);
+        docker(&[&base[..], &named, args, &[name]].concat()).await.map(drop)
     })
     .await
 }
@@ -499,6 +504,13 @@ impl Docker {
         }
     }
 
+    /// Whether a closed environment's network is asked for with no address of the host's on it:
+    /// where rolld reaches its web instances through their sandboxes' sockets
+    /// ([`super::ingress`]).
+    fn isolates(&self) -> bool {
+        self.netns && self.ingress.is_some()
+    }
+
     /// Whether network `name` is this home's (by its label).
     async fn home_of(&self, name: &str) -> bool {
         let home = docker(&["network", "inspect", "-f", &format!("{{{{index .Labels \"{HOME_LABEL}\"}}}}"), name]).await;
@@ -525,11 +537,11 @@ impl Docker {
     }
 
     /// A build's network: no route out and no address of the host's on it (Docker 28's isolated
-    /// gateway), made once on a `/size` (labelled `label`). One with a gateway (an older Docker
-    /// ignores the option and leaves the host's address on an "internal" network) is refused.
+    /// gateway), made once on a `/size` (labelled `label`). One that isn't that, made now or
+    /// there already, is refused.
     async fn build_network(&self, network: &str, label: &str, size: u8) -> anyhow::Result<()> {
         if docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await.is_err() {
-            let args = ["--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
+            let args = [&["--internal", "--label", label][..], &isolated::OPTIONS].concat();
             let made = create_network(&self.networks, &self.home_label, network, size, &args).await;
             if let Err(e) = made
                 && !e.to_string().contains("already exists")
@@ -537,10 +549,8 @@ impl Docker {
                 return Err(e.context("a build's network (Docker 28 or later: its isolated gateway)"));
             }
         }
-        let internal = docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await?;
-        anyhow::ensure!(internal.trim() == "true", "the build network {network} isn't internal: remove it, and roll makes it again");
-        if let Some(g) = gateway(network).await {
-            anyhow::bail!("the build network {network} has the host's address {g} on it: builds need Docker 28 or later (its isolated gateway); remove the network once Docker is upgraded");
+        if let Some(why) = not_isolated(network).await? {
+            anyhow::bail!("builds need a network of their own that they can't use here ({network}): {why}. Once Docker is 28 or later, remove the network, and roll makes it again");
         }
         Ok(())
     }
@@ -902,6 +912,54 @@ fn labelled<'a>(args: &'a [String], label: &'a str) -> Vec<&'a str> {
     let mut argv: Vec<&str> = args.iter().map(String::as_str).collect();
     argv.splice(1.min(argv.len())..1.min(argv.len()), ["--label", label]);
     argv
+}
+
+/// Why `network` isn't one with no address of the host's on it ([`isolated::judge`]); None: it
+/// is.
+async fn not_isolated(network: &str) -> anyhow::Result<Option<String>> {
+    let version = docker(&isolated::VERSION).await?;
+    Ok(isolated::judge(&version, &docker(&isolated::inspect(network)).await?).err())
+}
+
+/// What's known of a closed environment's network.
+enum Judged {
+    /// Docker was asked then, and hasn't answered.
+    Asked(Instant),
+    /// None: it's isolated. Else what the environment says of it.
+    Known(Option<String>),
+}
+
+static JUDGED: Mutex<BTreeMap<String, Judged>> = Mutex::new(BTreeMap::new());
+
+/// Judges a closed environment's `network` that's there already, beside whatever starts there:
+/// nobody waits for it. Once; and at most once a minute while Docker doesn't answer, or the
+/// network isn't there. One that isn't isolated is used all the same, and the log and the
+/// environment's notices say so: what ran on an older Docker still runs after roll's update.
+fn judge_network(network: &str) {
+    {
+        let mut judged = JUDGED.lock();
+        match judged.get(network) {
+            Some(Judged::Known(_)) => return,
+            Some(Judged::Asked(at)) if at.elapsed() < Duration::from_secs(60) => return,
+            _ => judged.insert(network.to_string(), Judged::Asked(Instant::now())),
+        };
+    }
+    let network = network.to_string();
+    tokio::spawn(async move {
+        let Ok(why) = not_isolated(&network).await else { return };
+        let said = why.as_ref().map(|_| {
+            format!("This environment's network isn't fully closed. Once the server has Docker 28 or later, remove the network {network} with the containers on it and deploy each of the environment's services again (they're down in between).")
+        });
+        let mut judged = JUDGED.lock();
+        // Made anew meanwhile, or gone: this was about the one before.
+        if !matches!(judged.get(&network), Some(Judged::Asked(_))) {
+            return;
+        }
+        if let Some(why) = why {
+            tracing::warn!(%network, "a closed environment's network isn't fully closed: {why}. Once Docker is 28 or later, remove it with the containers on it and deploy the environment's services again");
+        }
+        judged.insert(network, Judged::Known(said));
+    });
 }
 
 /// A network's gateway: where its containers reach the host (`host.docker.internal` on a closed
@@ -1464,6 +1522,9 @@ impl Runtime for Docker {
             if (internal.trim() == "true") != closed {
                 bail!("network {name} exists {} a route out; a {} environment can't use it", if closed { "with" } else { "without" }, if closed { "closed" } else { "open" });
             }
+            if closed && self.isolates() {
+                judge_network(name);
+            }
             return Ok(());
         }
         let label = format!("{LABEL}={service}");
@@ -1474,8 +1535,13 @@ impl Runtime for Docker {
         // No address of the host's on it either (Docker 28's isolated gateway): its code reaches
         // none of the host's services. rolld then reaches its web instances through their
         // sandboxes' sockets ([`super::ingress`]), so only where those are.
-        if closed && self.netns && self.ingress.is_some() {
-            args.extend(["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"]);
+        let isolated = closed && self.isolates();
+        if isolated {
+            // Before it's there: a start beside this one would take it as it is.
+            if let Err(why) = isolated::server(&docker(&isolated::VERSION).await?) {
+                bail!("a closed environment needs Docker 28 or later: {why}");
+            }
+            args.extend(isolated::OPTIONS);
         }
         // An environment's (open or closed) holds its services' instances; a sandbox's own and a
         // peer's way out one container each.
@@ -1483,10 +1549,33 @@ impl Runtime for Docker {
         let environment = name.starts_with(open.strip_suffix('-').unwrap_or(&open)) || name.starts_with(shut.strip_suffix('.').unwrap_or(&shut));
         let size = if environment { super::subnets::ENVIRONMENT } else { super::subnets::SMALL };
         match create_network(&self.networks, &self.home_label, name, size, &args).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
             // Another wake made it meanwhile.
-            Err(e) if e.to_string().contains("already exists") => Ok(()),
-            Err(e) => Err(e),
+            Err(e) if e.to_string().contains("already exists") => {}
+            Err(e) => return Err(e),
+        }
+        // One made now is that, or nothing starts on it.
+        if isolated {
+            let judged = not_isolated(name).await;
+            if !matches!(judged, Ok(None)) {
+                let _ = docker(&["network", "rm", name]).await;
+            }
+            if let Some(why) = judged? {
+                bail!("a closed environment needs a network with no address of the host's on it: {why}");
+            }
+            JUDGED.lock().insert(name.to_string(), Judged::Known(None));
+        }
+        Ok(())
+    }
+
+    fn network_notice(&self, network: &str) -> Option<String> {
+        if !self.isolates() {
+            return None;
+        }
+        judge_network(network);
+        match JUDGED.lock().get(network) {
+            Some(Judged::Known(said)) => said.clone(),
+            _ => None,
         }
     }
 
@@ -1656,6 +1745,7 @@ impl Runtime for Docker {
                 };
             }
             let _ = docker(&["network", "rm", name]).await;
+            JUDGED.lock().remove(name);
             if let Some(p) = &self.egress {
                 p.drop_network(name);
             }

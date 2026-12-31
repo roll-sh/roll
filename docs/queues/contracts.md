@@ -95,9 +95,11 @@ POST   /v1/queues/vhosts                        { name, description?, default_qu
         { user, password, urls: { amqp, amqps, stream, stomp, mqtt, http, management } }; null for disabled listeners;
         behind roll cloud's edge they name the vhost's host, `<label>.mq.<region>.<domain>`, over TLS
         (amqps, mqtts, stomp+ssl, rabbitmq-stream+tls, https) and amqp and management are null)
-POST   /v1/queues/vhosts/{vhost}/credentials    { user? } → { user, password, urls }   (issue or rotate; 409 for a user with other vhosts, or one roll secrets made for a link: `roll-` and 12 letters or digits, no tags;
+       (409 if there is one of this name, also one that's being deleted; 400 for a name that begins with `vh_`)
+POST   /v1/queues/vhosts/{vhost}/credentials    { user? } → { user, password, urls }   (issue or rotate; 409 while the vhost is being deleted, for a user with other vhosts, or one roll secrets made for a link: `roll-` and 12 letters or digits, no tags;
                                                  a scoped token: reveal, and admin too with `user` or when the user exists)
-DELETE /v1/queues/vhosts/{vhost}
+DELETE /v1/queues/vhosts/{vhost}                (all that's in it, its webhooks and its tokens; and the user of the same name, if it has
+                                                 the tag `management` alone and rights on this vhost only; 409 while it's being deleted, which the management API answers with 400)
 POST   /v1/queues/vhosts/{vhost}/suspend        (scale to zero now)    POST .../wake
 
 GET    /v1/queues/vhosts/{vhost}/queues         → Queue[]

@@ -3567,6 +3567,15 @@ impl Ddl<'_, '_> {
     /// The type a command on types names: any there is, a shell, a built-in, a row or an array type too. (`type_oid` alone
     /// takes `t[]` for `t`: DROP TYPE t[] dropped t.)
     pub(super) fn type_named(&self, tn: &pb::TypeName) -> Result<u32> {
+        // (`"boolean"`, `"character varying"`, quoted: words of the grammar, which makes pg_catalog.bool of them unquoted, and no type's name.
+        // `"char"` is one, another than char.)
+        if let [name] = &names(&tn.names)[..]
+            && name != "char"
+            && crate::types::DataType::from_name(name).is_some_and(|t| t.typname() != *name)
+            && self.cat.type_by_name(None, name, self.search_path()).is_none_or(|o| o < crate::catalog::FIRST_USER_OID)
+        {
+            return Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn))));
+        }
         if let [name] = &names(&tn.names)[..]
             && let Some(first) = self.shadowing(name)
         {

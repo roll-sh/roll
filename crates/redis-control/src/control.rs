@@ -640,9 +640,17 @@ impl Control {
         self.check_window(&d, at).await?;
         let done = self.node.restore_in_place(&d.id, Until::time(at * 1000), archive, d.history_retention_s * 1000).await;
         let archive = done.map_err(|e| if e.is::<redis_server::node::ArchiveTaken>() { ControlError::Conflict(e.to_string()) } else { e.into() })?;
-        // Replicas, wherever they're served, load the restored history afresh.
-        for r in self.store.replicas(&d.id)? {
-            self.evict_replica(&r.id).await?;
+        // It's done. Replicas, wherever they're served, load the restored history afresh. One that isn't
+        // reached just now (it's moving, say) notices by itself a little later (`Follower::tail_storage`).
+        match self.store.replicas(&d.id) {
+            Ok(replicas) => {
+                for r in replicas {
+                    if let Err(e) = self.evict_replica(&r.id).await {
+                        tracing::info!(db = d.id, replica = r.id, error = %e, "a restored database's replica loads the restored history by itself");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(db = d.id, error = %e, "the replicas of a restored database weren't told"),
         }
         Ok(archive)
     }

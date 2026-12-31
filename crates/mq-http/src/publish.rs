@@ -149,7 +149,7 @@ pub(crate) async fn send_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, e
     }
     let mut pending = Vec::with_capacity(built.len());
     for (msg, id, mandatory, explicit) in built {
-        let dkey = explicit.then(|| format!("{}\u{1f}{exchange}\u{1f}{}\u{1f}{id}", vh.name, msg.routing_key));
+        let dkey = explicit.then(|| mq_core::meta::key(&[&vh.name, exchange, &msg.routing_key, &id]));
         let claim = match &dkey {
             Some(k) => match api.dedup.claim(k, api.config.dedup_window_ms) {
                 Claim::Dup(rx) => {

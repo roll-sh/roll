@@ -51,6 +51,14 @@ pub struct SnapRef {
     pub offset: u64,
     /// When it was taken (Unix ms).
     pub at_ms: i64,
+    /// The logical database that the log after it is in, where the log itself doesn't say so first (a
+    /// followed Redis primary's).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub selected: u16,
+}
+
+fn is_zero(n: &u16) -> bool {
+    *n == 0
 }
 
 /// A branch starts from its parent's state at `offset`.
@@ -104,9 +112,18 @@ pub struct Manifest {
     /// may hold newer frames.
     pub node: Option<String>,
     pub after_seq: u64,
+    /// When the database last became another state than its log leads to (Unix ms): restored in place,
+    /// or a copy of a Redis primary's ([`Shipper::replace`]). Who follows it starts over then
+    /// ([`Manifest::restored_at`]). Kept when `base` goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_ms: Option<i64>,
     /// The stored object's version when it was read (what replacing it compares against).
     #[serde(skip)]
     pub version: Option<ObjectVersion>,
+    /// The logical database that the log was in at `end` when it was read ([`restore_at`]): it names
+    /// one only when that changes, so whoever reads on from there goes on in this one.
+    #[serde(skip)]
+    pub selected: u16,
 }
 
 impl Manifest {
@@ -116,6 +133,12 @@ impl Manifest {
             Some(s) if !self.whole => Some(s.at_ms),
             _ => self.base.as_ref()?.history.as_ref()?.oldest_ms(),
         }
+    }
+
+    /// The last restore in place this history goes on from, if there was one. (A server from before
+    /// `restored_ms` leaves it out of the manifests it writes; `base` says it for a while.)
+    pub fn restored_at(&self) -> Option<i64> {
+        self.restored_ms.or_else(|| self.base.as_ref()?.restored_ms)
     }
 
     /// How many histories are nested in this one.
@@ -347,6 +370,9 @@ struct DbLog {
     /// The log the stored manifest names (`manifest.node` as last written): frames go into a
     /// segment of the current log only once this is it.
     named: Option<String>,
+    /// How often the database's state was replaced: a manifest that was on its way meanwhile doesn't
+    /// have the new one, and names no log for it ([`Shipper::replace`]).
+    replaced: u64,
 }
 
 pub struct ShipperConfig {
@@ -568,6 +594,7 @@ impl Shipper {
         }
         let stay = Arc::new(());
         let sink = Arc::new(ShipSink { shipper: self.clone(), db: db.id.clone(), stay: Arc::downgrade(&stay) });
+        let own = Arc::downgrade(&stay);
         let (feed_id, offset) = db.subscribe(sink);
         let log = self.log();
         manifest.end = offset;
@@ -595,8 +622,10 @@ impl Shipper {
                     s.kick();
                 }
             }),
+            shipper: Arc::downgrade(self),
+            stay: own,
         });
-        self.dbs.lock().insert(db.id.clone(), DbLog { manifest, durable, dirty: false, feed_id, stay, named: Some(log) });
+        self.dbs.lock().insert(db.id.clone(), DbLog { manifest, durable, dirty: false, feed_id, stay, named: Some(log), replaced: 0 });
         Ok(())
     }
 
@@ -781,7 +810,7 @@ impl Shipper {
 
     async fn store_manifest_now(self: Arc<Self>, id: String, _one: OwnedMutexGuard<()>) -> anyhow::Result<bool> {
         let id = id.as_str();
-        let (log, mut m) = {
+        let (log, mut m, replaced) = {
             let mut dbs = self.dbs.lock();
             let Some(l) = dbs.get_mut(id) else { return Ok(false) };
             // Name and number of one log ([`Shipper::flush_now`] changes both under `dbs`).
@@ -789,7 +818,7 @@ impl Shipper {
             l.manifest.node = Some(log.clone());
             l.manifest.after_seq = self.last_seq();
             l.dirty = false;
-            (log, l.manifest.clone())
+            (log, l.manifest.clone(), l.replaced)
         };
         let stored = async {
             let stored = self.cas_manifest(id, &m).await?;
@@ -805,7 +834,9 @@ impl Shipper {
             Ok(Some(v)) => {
                 if let Some(l) = self.dbs.lock().get_mut(id) {
                     l.manifest.version = Some(v);
-                    l.named = Some(log);
+                    if l.replaced == replaced {
+                        l.named = Some(log);
+                    }
                 }
                 Ok(true)
             }
@@ -862,23 +893,25 @@ impl Shipper {
         let Some(codec) = self.cfg.codec.clone() else { return Ok(None) };
         let attached = self.dbs.lock().get(&db.id).map(|l| (l.manifest.clone(), Arc::downgrade(&l.stay)));
         let Some((m, stay)) = attached else { anyhow::bail!("database {} is not attached", db.id) };
-        let (offset, raw) = {
+        let (offset, selected, replaced, raw) = {
             let eng = db.engine(0);
-            let offset = db.snapshot_point();
+            let (offset, selected) = (db.snapshot_point(), db.followed_db());
+            let replaced = self.dbs.lock().get(&db.id).map_or(0, |l| l.replaced);
             if m.snapshots.last().is_some_and(|s| s.offset == offset) {
                 return Ok(None);
             }
             let mut raw = Vec::new();
             codec.save(&eng, &mut raw)?;
-            (offset, raw)
+            (offset, selected, replaced, raw)
         };
         let at_ms = redis_engine::util::now_ms();
         let key = self.put_snapshot(&db.id, offset, raw).await?;
         // The log up to the snapshot is in storage too, so the manifest stays consistent.
         self.flush().await?;
-        let snap = SnapRef { key, offset, at_ms };
+        let snap = SnapRef { key, offset, at_ms, selected };
         // An unload ended this stay: the database that has the name now may be another state of it.
-        if !self.snapshotted(&db.id, &stay, snap.clone(), retain_ms) {
+        // Nor is this one of the state that a copy of a primary's took the place of meanwhile.
+        if !self.snapshotted(&db.id, &stay, replaced, snap.clone(), retain_ms) {
             return Ok(None);
         }
         self.store_manifest(&db.id).await?;
@@ -911,23 +944,106 @@ impl Shipper {
             codec.save(&state.engine(0), &mut raw)?;
             let at_ms = redis_engine::util::now_ms();
             let key = self.put_snapshot(source, m.end, raw).await?;
-            h = Manifest { snapshots: vec![SnapRef { key, offset: m.end, at_ms }], stream: h.stream, end: m.end, ..Default::default() };
+            h = Manifest { snapshots: vec![SnapRef { key, offset: m.end, at_ms, selected: m.selected }], stream: h.stream, end: m.end, ..Default::default() };
         }
         Ok(Box::new(h))
     }
 
     /// Record a snapshot. What no moment of the last `retain_ms` needs is dropped from the
     /// manifest ([`trim`]): the log from before the first snapshot stays until a snapshot is that
-    /// old. False: `stay` is over.
-    fn snapshotted(&self, db: &str, stay: &Weak<()>, snap: SnapRef, retain_ms: i64) -> bool {
+    /// old. False: `stay` is over, or the state it was taken of (`replaced`: [`DbLog::replaced`] then).
+    fn snapshotted(&self, db: &str, stay: &Weak<()>, replaced: u64, snap: SnapRef, retain_ms: i64) -> bool {
         let mut dbs = self.dbs.lock();
-        let Some(l) = dbs.get_mut(db).filter(|l| Arc::downgrade(&l.stay).ptr_eq(stay)) else { return false };
+        let Some(l) = dbs.get_mut(db).filter(|l| Arc::downgrade(&l.stay).ptr_eq(stay) && l.replaced == replaced) else { return false };
+        // The newest is the last: a load starts from it.
+        if l.manifest.snapshots.last().is_some_and(|s| s.offset > snap.offset) {
+            return false;
+        }
         let horizon = snap.at_ms - retain_ms;
         // Two snapshots of the same point (a periodic one racing the one on unload).
         if l.manifest.snapshots.last().is_some_and(|s| s.offset == snap.offset) {
             return true;
         }
-        let m = &mut l.manifest;
+        l.add_snapshot(db, snap, horizon);
+        true
+    }
+
+    /// The keyspace of `db` becomes `fresh`'s, a copy of a Redis primary's: all of it is stored first,
+    /// then it's swapped in, and it's a state of `db` once this is true. Until then a database that's
+    /// loaded again has its state from before, and nothing written after the swap counts as durable.
+    /// With `db`'s engine locked, `wanted` says whether it still is (nothing changed so far), and
+    /// `commit` moves the stream on and answers the position after the copy ([`Database::copied`]).
+    /// False: it isn't wanted, or `db` isn't shipped any more.
+    pub async fn replace(self: &Arc<Self>, db: &Arc<Database>, fresh: Arc<Database>, wanted: impl FnOnce(&Engine) -> bool + Send + 'static, commit: impl FnOnce() -> u64 + Send + 'static) -> anyhow::Result<bool> {
+        let Some(codec) = self.cfg.codec.clone() else { anyhow::bail!("a copy of another server needs snapshots to be stored") };
+        if !self.ships(db) {
+            return Ok(false);
+        }
+        let (at, copy) = (db.stream_offset(), fresh.clone());
+        let raw = tokio::task::spawn_blocking(move || {
+            let mut raw = Vec::new();
+            codec.save(&copy.engine(0), &mut raw).map(|()| raw)
+        })
+        .await??;
+        let key = self.put_snapshot(&db.id, at, raw).await?;
+        // A script can hold the engine for as long as it likes: nothing that other databases need is
+        // held meanwhile, nor while the data changes places.
+        let (me, own) = (self.clone(), db.clone());
+        let swapped = tokio::task::spawn_blocking(move || {
+            let swapped = {
+                let (mut dst, mut src) = (own.engine(0), fresh.engine(0));
+                if !wanted(&dst) {
+                    return Ok(false);
+                }
+                crate::repl::move_in(&mut dst, &mut src)?;
+                // (The data is the snapshot's, not the log's.)
+                dst.take_effects();
+                let stay = own.stay();
+                let mut dbs = me.dbs.lock();
+                match dbs.get_mut(&own.id).filter(|l| Arc::downgrade(&l.stay).ptr_eq(&stay)) {
+                    // Nobody serves it any more, whatever it holds.
+                    None => false,
+                    Some(l) => {
+                        let at_ms = redis_engine::util::now_ms();
+                        let offset = commit();
+                        // (No moment is given up here: the next snapshot looks which ones are too old.)
+                        l.add_snapshot(&own.id, SnapRef { key, offset, at_ms, selected: 0 }, i64::MIN);
+                        l.manifest.restored_ms = Some(at_ms);
+                        // Nothing written from here on is stored before the manifest that has the copy.
+                        l.named = None;
+                        l.replaced += 1;
+                        true
+                    }
+                }
+            };
+            // What was here before goes with it, now that nobody waits.
+            drop(fresh);
+            anyhow::Ok(swapped)
+        })
+        .await??;
+        Ok(swapped && self.store_manifest(&db.id).await?)
+    }
+
+    /// Whether this very `db` is shipped, and not another stay of the database it is.
+    fn ships(&self, db: &Database) -> bool {
+        self.dbs.lock().get(&db.id).is_some_and(|l| Arc::downgrade(&l.stay).ptr_eq(&db.stay()))
+    }
+
+    /// Whether what `db` is made of is stored, but for its log ([`Shipper::replace`]): stored now, if
+    /// that was cut off. False if it isn't shipped any more.
+    pub async fn settled(self: &Arc<Self>, db: &Database) -> anyhow::Result<bool> {
+        if !self.ships(db) {
+            return Ok(false);
+        }
+        let named = self.dbs.lock().get(&db.id).is_some_and(|l| l.named.is_some());
+        Ok(named || self.store_manifest(&db.id).await?)
+    }
+}
+
+impl DbLog {
+    /// See [`Shipper::snapshotted`].
+    fn add_snapshot(&mut self, db: &str, snap: SnapRef, horizon: i64) {
+        let m = &mut self.manifest;
         if m.snapshots.is_empty() {
             // An in-place restore from before `restored_ms` can't tell which moments it undid.
             let leads_back = |b: &Base| b.history.is_some() && (b.restored_ms.is_some() || !b.db.starts_with(&format!("{db}.")));
@@ -939,8 +1055,7 @@ impl Shipper {
             drop_before_snapshots(m);
         }
         shorten(m, MAX_DEPTH);
-        l.dirty = true;
-        true
+        self.dirty = true;
     }
 }
 
@@ -1028,9 +1143,12 @@ pub async fn fence_log(objects: &Objects, log: &str, after_seq: u64) -> anyhow::
 /// ([`fence_log`]), so the state loaded holds every write that owner ever made durable. Returns
 /// its manifest, with `end` set to the restored offset and the version [`Shipper::attach`]
 /// compares against (a database without a manifest starts empty).
+///
+/// A log with a gap is loaded up to it, and the database goes on from there. What comes after the gap
+/// stays in an archive of its own, as after a restore in place, for as long as those do.
 pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn SnapshotCodec>) -> anyhow::Result<Manifest> {
     let id = db.id.clone();
-    let mut st = Replay { applied: 0, dbsel: 0, last_ms: 0 };
+    let mut st = Replay { to_a_gap: true, ..Default::default() };
     let mut m = match read_manifest(objects, &id).await? {
         Some(m) => {
             let fence = match &m.node {
@@ -1038,8 +1156,20 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
                 None => None,
             };
             let version = m.version.clone();
+            let whole = m.clone();
             let mut m = replay(objects, &id, m, db, Until::LATEST, codec, &mut st, fence).await?;
             m.version = version;
+            if st.gap.is_some() || st.jumped {
+                let at_ms = redis_engine::util::now_ms();
+                let archive = format!("{id}.{at_ms}");
+                match st.gap {
+                    Some(gap) => tracing::error!(db = id, loaded_to = st.applied, goes_on_at = gap, archive, "a redis log has a gap: the database is loaded up to it, the rest is kept in an archive"),
+                    None => tracing::warn!(db = id, archive, "a redis log's positions had jumped: the database is loaded from its last snapshot, what was before is kept in an archive"),
+                }
+                let kept = Manifest { stream: Some(whole.stream.clone().unwrap_or_else(|| id.clone())), version: None, ..whole };
+                anyhow::ensure!(create_manifest(objects, &archive, &kept).await?, "the archive {archive} exists already; try again");
+                m.restored_ms = Some(at_ms);
+            }
             m
         }
         None => Manifest::default(),
@@ -1058,7 +1188,7 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
 /// A moment an in-place restore undid is read from that restore's archive: the database as it was
 /// then, not as the restore left it.
 pub async fn restore_at(objects: &Objects, source: &str, db: &Arc<Database>, until: Until, codec: Option<&dyn SnapshotCodec>) -> anyhow::Result<Manifest> {
-    let mut st = Replay { applied: 0, dbsel: 0, last_ms: 0 };
+    let mut st = Replay::default();
     let mut source = source.to_string();
     let mut from = read_manifest(objects, &source).await?;
     while let Some(archive) = until.time_ms.zip(from.as_ref()).and_then(|(t, m)| undone_at(m, t)).map(|b| b.db.clone()) {
@@ -1074,17 +1204,45 @@ pub async fn restore_at(objects: &Objects, source: &str, db: &Arc<Database>, unt
     };
     db.set_offset(st.applied);
     m.end = st.applied;
+    m.selected = st.dbsel;
     Ok(m)
 }
 
+#[derive(Default)]
 struct Replay {
     applied: u64,
     dbsel: u16,
     last_ms: i64,
+    /// Load up to a gap in the log rather than not at all ([`restore`]).
+    to_a_gap: bool,
+    /// Where the log goes on after one that was found.
+    gap: Option<u64>,
+    /// The log's positions had jumped down before the snapshot it was loaded from ([`renumbered`]).
+    jumped: bool,
 }
 
 /// Segments fetched ahead while replaying (cold-start latency is mostly GET round trips).
 const PREFETCH: usize = 8;
+
+/// The log's positions only go up. Where a segment ends below the one before it, and `snap` was taken
+/// after that, the segments before come after the snapshot by number only: how many of the first ones
+/// that is. They're no part of what follows it. By time, but only of one clock: the snapshot has to be of
+/// the very process that wrote the first frame after the step down.
+async fn renumbered(objects: &Objects, id: &str, m: &Manifest, snap: &SnapRef) -> anyhow::Result<usize> {
+    let Some(jump) = m.segments.windows(2).rposition(|w| w[1].end < w[0].end).map(|i| i + 1) else { return Ok(0) };
+    if m.segments[..jump].iter().all(|s| s.end <= snap.offset) || !snap.key.contains(&format!("-{}.", m.segments[jump].node)) {
+        return Ok(0);
+    }
+    let first = &m.segments[jump];
+    let key = segment_key(&first.node, first.seq);
+    let Some(data) = objects.get(&key).await? else { anyhow::bail!("segment {key} is missing") };
+    let raw = tokio::task::spawn_blocking(move || zstd::decode_all(&data[..])).await??;
+    let later = frames(&raw).find(|f| f.db == id).is_some_and(|f| f.at_ms <= snap.at_ms);
+    if later {
+        tracing::warn!(db = id, segments = jump, snapshot = snap.offset, "segments from before a jump of the log's positions are left out: the snapshot is later");
+    }
+    Ok(if later { jump } else { 0 })
+}
 
 #[allow(clippy::too_many_arguments)]
 fn replay<'a>(
@@ -1100,14 +1258,26 @@ fn replay<'a>(
     Box::pin(async move {
         let stream = m.stream.clone().unwrap_or_else(|| id.to_string());
         let id = stream.as_str();
+        let mut before = 0;
         if let Some(snap) = m.snapshots.iter().rev().find(|s| until.allows_snap(s)).cloned() {
+            before = renumbered(objects, id, &m, &snap).await?;
+            if before > 0 && st.to_a_gap {
+                // Out of the manifest as well ([`restore`] keeps it as it was): what led to the copy isn't
+                // this history's.
+                m.segments.drain(..std::mem::take(&mut before));
+                let at = m.snapshots.iter().position(|s| s.key == snap.key).unwrap_or(0);
+                m.snapshots.drain(..at);
+                m.whole = false;
+                drop_before_snapshots(&mut m);
+                st.jumped = true;
+            }
             let codec = codec.ok_or_else(|| anyhow::anyhow!("snapshot {} needs a snapshot codec", snap.key))?;
             let data = objects.get(&snap.key).await?.ok_or_else(|| anyhow::anyhow!("snapshot {} is missing", snap.key))?;
             let data = tokio::task::spawn_blocking(move || zstd::decode_all(&data[..])).await??;
             codec.load(db, &data)?;
             st.applied = snap.offset;
             st.last_ms = snap.at_ms;
-            st.dbsel = 0;
+            st.dbsel = snap.selected;
         } else if !m.snapshots.is_empty() && !m.whole {
             anyhow::bail!("{id}: the requested point is older than the retained history");
         } else if let Some(base) = m.base.clone() {
@@ -1116,12 +1286,14 @@ fn replay<'a>(
                 Some(h) => *h,
                 None => read_manifest(objects, &base.db).await?.unwrap_or_default(),
             };
+            let to_a_gap = std::mem::take(&mut st.to_a_gap);
             replay(objects, &base.db, parent, db, lim, codec, st, None).await?;
+            st.to_a_gap = to_a_gap;
             if st.applied < base.offset && until.offset.is_none_or(|o| o >= base.offset) && until.time_ms.is_none() {
                 anyhow::bail!("{id}: parent {} history ends at {} before the branch point {}", base.db, st.applied, base.offset);
             }
         }
-        let mut segs = m.segments.clone();
+        let mut segs = m.segments[before..].to_vec();
         if let Some(node) = &m.node {
             let later = later_segments(objects, node, m.after_seq, fence).await?;
             segs.extend(later.into_iter().map(|seq| SegRef { node: node.clone(), seq, end: 0 }));
@@ -1142,6 +1314,7 @@ fn replay<'a>(
             .buffered(PREFETCH);
         while let Some(r) = fetched.next().await {
             let (seg, key, raw) = r?;
+            let at = (seg.node.clone(), seg.seq);
             let mut effects = Vec::new();
             let mut found = None;
             let mut stop = false;
@@ -1149,7 +1322,16 @@ fn replay<'a>(
                 if f.db != id || f.end() <= st.applied {
                     continue;
                 }
+                // Past what this history has of the segment: it was cut at a gap.
+                if seg.end != 0 && f.start >= seg.end {
+                    break;
+                }
                 if !until.allows(&f) {
+                    stop = true;
+                    break;
+                }
+                if f.start > st.applied && st.to_a_gap {
+                    st.gap = Some(f.start);
                     stop = true;
                     break;
                 }
@@ -1168,6 +1350,14 @@ fn replay<'a>(
             }
             if !effects.is_empty() {
                 db.engine(0).apply_all(&effects);
+            }
+            if st.gap.is_some() {
+                // This segment up to the gap, if it has anything before it, and none after it.
+                let at = m.segments.iter().position(|s| s.node == at.0 && s.seq == at.1).unwrap_or(m.segments.len());
+                if let (Some(end), Some(s)) = (found, m.segments.get_mut(at)) {
+                    s.end = end;
+                }
+                m.segments.truncate(at + usize::from(found.is_some()));
             }
             if stop {
                 break;

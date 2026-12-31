@@ -2874,6 +2874,10 @@ pub fn finish(call: &AggCall, mut st: AggState, ctx: &ExecCtx) -> Result<Value> 
     }
     match st.extra.as_mut().and_then(|x| x.buffered.take()) {
         Some(Buffered::Sort(buf)) => {
+            // (Its sort is set up before a row is read, an ordered-set aggregate's with the first: a key without a collation fails then.)
+            if (buf.is_some() || call.def.kind == AggKind::Normal) && call.order_by.iter().any(|k| k.using.as_ref().is_some_and(|u| crate::sql::binder::is_indeterminate(u))) {
+                return Err(crate::sql::binder::wants_collation("string comparison"));
+            }
             if let Some(b) = buf {
                 let SortBuf { sort, keys: kcols, nonnull, .. } = *b;
                 let (mut rows, _, _) = sort.finish(ctx)?;

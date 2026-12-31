@@ -327,6 +327,14 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
 - **Version skew.** Old and new nodes run side by side during a deploy. Schema migrations are
   expand-then-contract (add now, remove a release later), internal routes accept the previous
   version's shapes, and a node refuses to start against a schema newer than it understands.
+  **Before going back past the version that gives roll queues' vhosts ids:** older nodes don't know the mark
+  of a vhost that's being deleted. One whose deletion was cut short is used on as if nothing were, and the
+  next upgrade deletes it, with its messages, after five minutes. So look for them first, and after a
+  rollback that came by itself: `SELECT key FROM mq.mq_meta WHERE kind = 'vhost' AND value->>'deleting' IS NOT NULL`
+  in the system database. One that's to go: delete it once more on the older version. One that's to stay,
+  because people have used it since: take the mark off before the upgrade, with
+  `UPDATE mq.mq_meta SET value = value - 'deleting' WHERE kind = 'vhost' AND key = '<vhost>'`. (Older nodes
+  don't read it, so they needn't hear of that.)
 - **Stopping a node** (deploy, scale-in, Spot interruption): it fails its health check, waits for
   the NLB to deregister it, hands every lease it holds to the others (each product drains:
   requests in flight finish, connections are closed gradually so clients reconnect through
@@ -560,7 +568,9 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   endpoint, branch or project), once no container, stopped ones included, is on it. A daemon only
   ever removes networks labelled with its own home, and at start removes those of its home with
   nothing on them (a daemon stopped mid-way leaves them). On Docker before 28 the network is
-  `--internal` only and the host's gateway address stays on it (a warning says so).
+  `--internal` only and the host's gateway address stays on it, and a network made there keeps it
+  after an upgrade. Computes run on it all the same; rolld's log says so once a network, and what to
+  do: upgrade Docker, stop the project's computes and remove the network, and roll makes it again.
 - **Its addresses are roll's.** Each project network is a /26 (62 addresses: a compute and its front
   per endpoint) of `ROLL_PG_COMPUTE_NETWORKS`, by default `10.251.0.0/16`, room for 1,024 projects
   on a node. Docker's default pools are shared by every network on the host and hold about 30 (a /16

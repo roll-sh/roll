@@ -439,7 +439,8 @@ pub(crate) fn switch_seen(db: &code_sql::Db, on: bool) -> code_sql::Result<()> {
             return Ok(());
         }
         let Some(off) = c.query_row("SELECT at FROM code_migrations WHERE name = ?", [SEEN_OFF], |r| r.get::<_, i64>(0)).optional()? else { return Ok(()) };
-        c.execute("UPDATE bot_turns SET untrusted = 1 WHERE started_at IS NOT NULL AND started_at * 1000 >= ? AND COALESCE(untrusted, 0) = 0", [off])?;
+        // (`started_at` is in seconds.)
+        c.execute("UPDATE bot_turns SET untrusted = 1 WHERE started_at >= ? AND COALESCE(untrusted, 0) = 0", [off / 1000])?;
         c.execute("UPDATE code_migrations SET at = ? WHERE name = ?", params![now_ms(), ENABLED])?;
         c.execute("DELETE FROM code_migrations WHERE name = ?", [SEEN_OFF])?;
         Ok(())
@@ -610,7 +611,8 @@ mod tests {
         db.execute("INSERT INTO bot_turns VALUES ('before', ?, 0)", [now - 100]).unwrap();
         super::switch_seen(&db, false).unwrap();
         super::switch_seen(&db, false).unwrap();
-        db.execute("INSERT INTO bot_turns VALUES ('while_off', ?, 0)", [now + 1]).unwrap();
+        // (By the clock as it is then: getting here may have taken more than a second.)
+        db.execute("INSERT INTO bot_turns VALUES ('while_off', ?, 0)", [code_sql::now_ms() / 1000 + 1]).unwrap();
         super::switch_seen(&db, true).unwrap();
         let rows: Vec<(String, i64)> = db.query("SELECT id, untrusted FROM bot_turns ORDER BY id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(rows, [("before".to_string(), 0), ("while_off".to_string(), 1)]);

@@ -459,3 +459,49 @@ fn the_key_is_shown_by_the_rights_of_when_detach_has_the_lock() {
     drop((a, b));
     engine.shutdown();
 }
+
+/// `vector` is trusted here, as upstream's isn't: who has CREATE on the database makes it, owns it and does all with it, as with pgcrypto.
+#[test]
+fn a_databases_owner_makes_vector() {
+    use pg_engine::engine::{Engine, EngineOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), sync: false, ..EngineOptions::default() }).unwrap();
+    let mut su = e.connect(1, "postgres", "postgres", "").unwrap();
+    su.query("CREATE ROLE owner LOGIN; CREATE ROLE other LOGIN; GRANT CREATE ON SCHEMA public TO other").unwrap();
+    su.query("CREATE DATABASE app OWNER owner").unwrap();
+    let (mut own, mut other) = (e.connect(2, "app", "owner", "").unwrap(), e.connect(3, "app", "other", "").unwrap());
+    let code = |r: Result<Vec<pg_engine::session::QueryResult>, pg_engine::error::Error>| r.err().map_or("ok", |e| e.code);
+    assert_eq!(code(other.query("CREATE EXTENSION IF NOT EXISTS vector")), "42501");
+    for q in [
+        "CREATE EXTENSION IF NOT EXISTS vector", "CREATE EXTENSION IF NOT EXISTS vector", "COMMENT ON EXTENSION vector IS 'embeddings'",
+        "CREATE TABLE items (id serial PRIMARY KEY, emb vector(3), half halfvec(3))",
+        "INSERT INTO items (emb, half) SELECT ('[' || i || ',1,2]')::vector, ('[' || i || ',1,2]')::halfvec FROM generate_series(1, 300) i",
+        "CREATE INDEX hn ON items USING hnsw (emb vector_l2_ops)", "CREATE INDEX iv ON items USING ivfflat (emb vector_cosine_ops) WITH (lists = 5)", "CREATE INDEX ha ON items USING hnsw (half halfvec_l2_ops)",
+        "SET enable_seqscan = off", "SELECT id FROM items ORDER BY emb <-> '[7,1,2]' LIMIT 3", "SELECT avg(emb) FROM items", "GRANT SELECT ON items TO other",
+    ] {
+        own.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let r = own.query("SELECT extowner::regrole::text FROM pg_extension WHERE extname = 'vector'").unwrap();
+    assert!(format!("{:?}", r[0].rows).contains("owner"));
+    let mut one = |q: &str| format!("{:?}", own.query(q).unwrap()[0].rows);
+    let members = "SELECT string_agg(DISTINCT coalesce(p.proowner, t.typowner, o.oprowner, c.opcowner)::regrole::text, ',') || ' ' || (count(*) > 200)
+        FROM pg_depend d LEFT JOIN pg_proc p ON (classid, objid) = ('pg_proc'::regclass, p.oid) LEFT JOIN pg_type t ON (classid, objid) = ('pg_type'::regclass, t.oid)
+        LEFT JOIN pg_operator o ON (classid, objid) = ('pg_operator'::regclass, o.oid) LEFT JOIN pg_opclass c ON (classid, objid) = ('pg_opclass'::regclass, c.oid)
+        WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'vector') AND d.deptype = 'e'";
+    assert!(one(members).contains("postgres true"), "{}", one(members));
+    // (Those that contrib's own control files say, and this one.)
+    let trusted = one("SELECT string_agg(DISTINCT name, ' ' ORDER BY name) FROM pg_available_extension_versions WHERE trusted");
+    assert!(
+        trusted.contains("\"btree_gin btree_gist citext cube dict_int fuzzystrmatch hstore intarray isn lo ltree pg_trgm pgcrypto plpgsql seg tablefunc tcn tsm_system_rows tsm_system_time unaccent uuid-ossp vector\""),
+        "{trusted}"
+    );
+    // What the script made is the superuser's, not the owner's to change; and nobody else has a say in the extension.
+    assert_eq!(code(own.query("ALTER FUNCTION l2_distance(vector, vector) SECURITY DEFINER")), "42501");
+    assert_eq!(code(own.query("CREATE OR REPLACE FUNCTION l2_distance(vector, vector) RETURNS float8 LANGUAGE sql AS 'SELECT 0'")), "42501");
+    assert_eq!(code(other.query("SELECT id FROM items ORDER BY emb <-> '[7,1,2]' LIMIT 3")), "ok");
+    for q in ["COMMENT ON EXTENSION vector IS 'x'", "ALTER EXTENSION vector UPDATE", "DROP EXTENSION vector CASCADE"] {
+        assert_eq!(code(other.query(q)), "42501", "{q}");
+    }
+    assert_eq!(code(own.query("DROP EXTENSION vector")), "2BP01");
+    own.query("DROP TABLE items; DROP EXTENSION vector").unwrap();
+}

@@ -26,10 +26,12 @@
 
 use anyhow::{Context, bail};
 use pg_storage::{Lsn, Objects};
-use std::collections::HashMap;
+use roll_net::isolated;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -268,6 +270,27 @@ const INIT_SCRIPT: &str = r#"#!/bin/sh
 echo "host replication all all scram-sha-256" >> "$PGDATA/pg_hba.conf"
 "#;
 
+/// Says in the log when a project's network has the host's address on it: once a network, and
+/// nobody who starts a compute waits for it. Its computes run there all the same: a database that
+/// ran on an older Docker still starts after roll's update.
+fn say_unless_isolated(network: &str) {
+    static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if !ASKED.lock().unwrap().insert(network.to_string()) {
+        return;
+    }
+    let network = network.to_string();
+    tokio::spawn(async move {
+        let (Ok(version), Ok(made)) = (docker(&isolated::VERSION).await, docker(&isolated::inspect(&network)).await) else {
+            // The next start asks again.
+            ASKED.lock().unwrap().remove(&network);
+            return;
+        };
+        if let Err(why) = isolated::judge(&version, &made) {
+            warn!(%network, "a Postgres project's network may have the host's address on it: {why}. Upgrade Docker to 28 or later and remove the network while its computes are stopped, and roll makes it again");
+        }
+    });
+}
+
 async fn docker(args: &[&str]) -> anyhow::Result<String> {
     debug!(?args, "docker");
     let out = Command::new("docker").args(args).output().await.context("running docker")?;
@@ -369,6 +392,7 @@ impl DockerDriver {
             if internal != "true" {
                 bail!("network {name} has a route out; a project's computes never join one that does");
             }
+            say_unless_isolated(&name);
             return Ok(name);
         }
         // Another network (another daemon's) can take the subnet between the look and the create.
@@ -377,7 +401,10 @@ impl DockerDriver {
             match self.create_network(&name, project_id, &subnet).await {
                 Err(e) if e.to_string().contains("overlaps") => debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
                 Err(e) if !e.to_string().contains("already exists") => return Err(e),
-                _ => return Ok(name),
+                _ => {
+                    say_unless_isolated(&name);
+                    return Ok(name);
+                }
             }
         }
         bail!("couldn't find a free subnet for {name} in {}", self.networks)
@@ -386,10 +413,10 @@ impl DockerDriver {
     async fn create_network(&self, name: &str, project_id: &str, subnet: &str) -> anyhow::Result<String> {
         let project = format!("roll.project={project_id}");
         let base = ["network", "create", "--internal", "--subnet", subnet, "--label", &self.home_label, "--label", &project];
-        let isolated = ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
-        match docker(&[&base[..], &isolated[..], &[name]].concat()).await {
+        match docker(&[&base[..], &isolated::OPTIONS, &[name]].concat()).await {
+            // (Docker 27 knows the option and not this value. What came of it is said by
+            // [`say_unless_isolated`].)
             Err(e) if e.to_string().contains("gateway mode") || e.to_string().contains("gateway_mode") => {
-                warn!(network = %name, error = %e, "Docker can't leave the host off a network (needs 28 or later): the host's gateway address stays on it");
                 docker(&[&base[..], &[name]].concat()).await
             }
             r => r,

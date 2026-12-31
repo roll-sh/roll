@@ -1724,6 +1724,15 @@ impl Engine {
         }
         self.evict_pool.clear();
     }
+
+    /// Every key goes, as with [`Engine::flush_all`], and those of `dbs` come: what was here is in `dbs`
+    /// then, for the caller to free where that holds nobody up.
+    pub fn swap_all(&mut self, dbs: &mut Vec<Db>) {
+        self.touch_all_watched(None);
+        self.clients.flushed();
+        std::mem::swap(&mut self.dbs, dbs);
+        self.evict_pool.clear();
+    }
 }
 
 pub const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
