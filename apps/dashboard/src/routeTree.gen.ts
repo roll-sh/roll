@@ -34,6 +34,7 @@ import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-image/$owner'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
+import { Route as ProductsAccessRouteImport } from './routes/products/access'
 import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
 import { Route as ProductsAppsRouteImport } from './routes/products/apps'
 import { Route as ProductsCodeRouteImport } from './routes/products/code'
@@ -258,6 +259,11 @@ const ProductsIndexRoute = ProductsIndexRouteImport.update({
 const ProductsProductRoute = ProductsProductRouteImport.update({
   id: '/products/$product',
   path: '/products/$product',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsAccessRoute = ProductsAccessRouteImport.update({
+  id: '/products/access',
+  path: '/products/access',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsAgentsRoute = ProductsAgentsRouteImport.update({
@@ -804,6 +810,7 @@ export interface FileRoutesByFullPath {
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
+  '/products/access': typeof ProductsAccessRoute
   '/products/agents': typeof ProductsAgentsRoute
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
@@ -930,6 +937,7 @@ export interface FileRoutesByTo {
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
+  '/products/access': typeof ProductsAccessRoute
   '/products/agents': typeof ProductsAgentsRoute
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
@@ -1058,6 +1066,7 @@ export interface FileRoutesById {
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
+  '/products/access': typeof ProductsAccessRoute
   '/products/agents': typeof ProductsAgentsRoute
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
@@ -1187,6 +1196,7 @@ export interface FileRouteTypes {
     | '/oauth/device'
     | '/opengraph-image/$owner'
     | '/products/$product'
+    | '/products/access'
     | '/products/agents'
     | '/products/apps'
     | '/products/code'
@@ -1313,6 +1323,7 @@ export interface FileRouteTypes {
     | '/oauth/device'
     | '/opengraph-image/$owner'
     | '/products/$product'
+    | '/products/access'
     | '/products/agents'
     | '/products/apps'
     | '/products/code'
@@ -1440,6 +1451,7 @@ export interface FileRouteTypes {
     | '/oauth/device'
     | '/opengraph-image/$owner'
     | '/products/$product'
+    | '/products/access'
     | '/products/agents'
     | '/products/apps'
     | '/products/code'
@@ -1568,6 +1580,7 @@ export interface RootRouteChildren {
   OauthDeviceRoute: typeof OauthDeviceRoute
   OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
   ProductsProductRoute: typeof ProductsProductRoute
+  ProductsAccessRoute: typeof ProductsAccessRoute
   ProductsAgentsRoute: typeof ProductsAgentsRoute
   ProductsAppsRoute: typeof ProductsAppsRoute
   ProductsCodeRoute: typeof ProductsCodeRoute
@@ -1817,6 +1830,13 @@ declare module '@tanstack/react-router' {
       path: '/products/$product'
       fullPath: '/products/$product'
       preLoaderRoute: typeof ProductsProductRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/access': {
+      id: '/products/access'
+      path: '/products/access'
+      fullPath: '/products/access'
+      preLoaderRoute: typeof ProductsAccessRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/agents': {
@@ -2649,6 +2669,7 @@ const rootRouteChildren: RootRouteChildren = {
   OauthDeviceRoute: OauthDeviceRoute,
   OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,
   ProductsProductRoute: ProductsProductRoute,
+  ProductsAccessRoute: ProductsAccessRoute,
   ProductsAgentsRoute: ProductsAgentsRoute,
   ProductsAppsRoute: ProductsAppsRoute,
   ProductsCodeRoute: ProductsCodeRoute,
