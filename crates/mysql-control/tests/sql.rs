@@ -243,7 +243,14 @@ async fn an_account_has_what_its_plan_gives() {
     for _ in 0..4 {
         c.query_drop(row).await.unwrap();
     }
-    n.mysql.control.usage.flush().await;
+    // (It goes to sleep in between here, and while it's closed nobody can say how large it is. The next time it has said so itself.)
+    let counted = async {
+        while n.mysql.control.catalog.held("usr_a").unwrap().stored_bytes < 2_000_000 {
+            n.mysql.control.usage.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), counted).await.expect("what it stores is counted");
     let no = c.query_drop(row).await.unwrap_err();
     assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1114), "{no}");
     assert_eq!(n.console(&a, "SELECT COUNT(*) FROM t").await, json!([[3000]]));
