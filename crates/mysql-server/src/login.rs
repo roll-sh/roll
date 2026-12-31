@@ -21,6 +21,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
 
+/// A login doesn't wait longer than this to hear who pays for the database.
+const PAYER_WITHIN: Duration = Duration::from_secs(1);
 /// The most a login may say: names, a password, the client's attributes (64 KB of them, of which few are kept).
 const MAX_LOGIN: usize = 80 << 10;
 /// And its second answer, which is to a nonce: it has 32 bytes.
@@ -255,7 +257,11 @@ impl<E: Engine> Node<E> {
             return Err(no(true));
         }
         let mut account = account.ok_or_else(|| no(true))?;
-        account.who = self.catalog.payer(db).await;
+        // (Many log in again at once when a node stops. Without an answer they come in all the same, and their first wake asks.)
+        account.who = match tokio::time::timeout(PAYER_WITHIN, self.payers.ask(db.to_string(), ())).await {
+            Ok(Ok(who)) => (*who).clone(),
+            _ => None,
+        };
         wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
         Ok(account)
     }

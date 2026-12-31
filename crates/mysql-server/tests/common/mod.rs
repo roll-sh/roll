@@ -414,6 +414,8 @@ pub struct Users {
     pub lookups: AtomicUsize,
     /// How often it was asked who pays.
     pub payers: AtomicUsize,
+    /// It doesn't say who pays for as long as this is so.
+    pub says_nothing: AtomicBool,
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
@@ -427,7 +429,7 @@ pub struct Users {
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -453,7 +455,12 @@ impl Catalog for Users {
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
         self.payers.fetch_add(1, Ordering::SeqCst);
         let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
-        Box::pin(async move { who })
+        Box::pin(async move {
+            while self.says_nothing.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            who
+        })
     }
 }
 
