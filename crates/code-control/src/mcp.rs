@@ -251,10 +251,11 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     if !crate::mcp_policy::policy(&m.code).known() {
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "roll couldn't check its policy for this just now; try again");
     }
-    let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller_and_token_id(bearer(&headers).as_deref()), lockdown) {
+    let mut conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller_and_token_id(bearer(&headers).as_deref()), lockdown) {
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
+    conn.from = roll_cluster::client_addr(&req);
     // A revoked (or otherwise invalid) token ends its session at once. Its headers say so: nothing of its body is read, but for what
     // lets whoever still sends it hear this.
     if bearer(&headers).is_some() && conn.revoked() {
@@ -2420,6 +2421,9 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     // approval, here or on the repo's owner, where a forward carries the mark signed.
     let mut marked = axum::http::Extensions::new();
     marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
+    if let Some(from) = &conn.from {
+        marked.insert(roll_cluster::ClientAddr(from.clone()));
+    }
     let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, &m.code.config.web_url, bound, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer)

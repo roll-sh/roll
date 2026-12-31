@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 pub const PATHS: [&str; 4] = ["CODEOWNERS", ".roll/CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
-const MAX_BYTES: usize = 3 << 20;
+pub(super) const MAX_BYTES: usize = 3 << 20;
 const MAX_RULES: usize = 5000;
 /// Owners in the whole file; a rule keeps its first one past that, so it always has an owner.
 const MAX_OWNERS: usize = 50_000;
@@ -44,11 +44,15 @@ pub struct Codeowners {
 }
 
 impl Codeowners {
+    /// The one at `path`, longer than [`MAX_BYTES`].
+    pub(super) fn too_long(path: &str) -> Codeowners {
+        Codeowners { path: Some(path.to_string()), errors: vec![format!("{path} is larger than {} MiB; ignored", MAX_BYTES >> 20)], ..Default::default() }
+    }
+
     pub fn parse(path: &str, text: &str) -> Codeowners {
         let mut out = Codeowners { path: Some(path.to_string()), ..Default::default() };
         if text.len() > MAX_BYTES {
-            out.errors.push(format!("{path} is larger than {} MiB; ignored", MAX_BYTES >> 20));
-            return out;
+            return Codeowners::too_long(path);
         }
         let mut count = 0;
         for (i, raw) in text.lines().enumerate() {

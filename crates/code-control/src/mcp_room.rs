@@ -94,11 +94,15 @@ impl std::fmt::Display for Unread {
 
 /// Whose requests count together; `None` for those of nobody roll code knows.
 pub(crate) fn account(caller: &crate::Result<Caller>) -> Option<Who> {
+    caller.as_ref().ok().and_then(who)
+}
+
+pub(crate) fn who(caller: &Caller) -> Option<Who> {
     let id = match caller {
-        Ok(Caller::Admin) => "admin".to_string(),
-        Ok(Caller::Owner { id, .. }) => format!("owner:{id}"),
-        Ok(Caller::App { id, .. }) => format!("app:{id}"),
-        Ok(Caller::Anonymous) | Err(_) => return None,
+        Caller::Admin => "admin".to_string(),
+        Caller::Owner { id, .. } => format!("owner:{id}"),
+        Caller::App { id, .. } => format!("app:{id}"),
+        Caller::Anonymous => return None,
     };
     Some(Who::new(&id, &id))
 }

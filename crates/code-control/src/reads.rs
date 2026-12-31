@@ -478,9 +478,9 @@ impl Code {
         };
         // A submodule's address, from the root's `.gitmodules` (read only when the folder has one).
         let modules = if entries.iter().any(|e| e.kind == EntryKind::Submodule) {
-            match self.store.read_file(&r.id, &cs, ".gitmodules").await? {
-                Some(f) if f.data.len() <= 256 << 10 => render::gitmodules(&String::from_utf8_lossy(&f.data)),
-                _ => HashMap::new(),
+            match self.store.read_file_within(&r.id, &cs, ".gitmodules", 256 << 10).await?.file() {
+                Some(f) => render::gitmodules(&String::from_utf8_lossy(&f.data)),
+                None => HashMap::new(),
             }
         } else {
             HashMap::new()
@@ -553,10 +553,16 @@ impl Code {
         Ok(found)
     }
 
-    pub async fn blob(&self, r: &RepoRow, rev: &str, path: &str) -> Result<(ChangesetId, code_store::FileContent)> {
+    /// A file, once there's room for it, which is known by its size before any of it is read.
+    pub(crate) async fn blob(&self, r: &RepoRow, rev: &str, path: &str, caller: &crate::Caller, ip: Option<std::net::IpAddr>) -> Result<(ChangesetId, code_store::FileContent, Option<crate::files_room::Taken>)> {
         let cs = self.resolve_rev(r, rev)?;
-        let f = self.store.read_file(&r.id, &cs, path).await?.ok_or_else(|| Error::NotFound(format!("file {path}")))?;
-        Ok((cs, f))
+        let missing = || Error::NotFound(format!("file {path}"));
+        let e = self.store.entry(&r.id, &cs, path)?.filter(|e| e.file_mode().is_some()).ok_or_else(missing)?;
+        let room = self.files.file(caller, ip, self.store.blob_size(&r.id, &e.oid)?.unwrap_or(0)).await?;
+        // (Whoever asked may go while it's read: the room is held until that's over.)
+        let (store, repo, at) = (self.store.clone(), r.id.clone(), path.to_string());
+        let (f, room) = tokio::spawn(async move { (store.read_file(&repo, &cs, &at).await, room) }).await.map_err(|e| Error::Internal(e.into()))?;
+        Ok((cs, f?.ok_or_else(missing)?, room))
     }
 
     /// The README to show at the root of `cs`, in GitHub's order: `.github/`'s, else the root's, else
