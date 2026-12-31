@@ -38,7 +38,7 @@ function Seat({ seat, playing }: { seat: number; playing: Playing }) {
           <span className="hn-ask">{ORDERS[seat].ask}</span>
           <span className="hn-rate">
             {asleep ? "Free asleep" : <>{AWAKE}/hour</>}
-            <span className={`block font-medium text-fg max-[379px]:hidden ${asleep ? "invisible" : ""}`}>
+            <span className={`block font-medium text-fg max-sm:text-[10px] max-sm:tracking-[-0.02em] max-[379px]:hidden ${asleep ? "invisible" : ""}`}>
               <span className="sm:hidden">{other.name}: {times} more</span>
               <span className="max-sm:hidden">{times} less than {other.name}</span>
             </span>
