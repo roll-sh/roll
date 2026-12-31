@@ -226,20 +226,20 @@ async fn destinations_are_validated_like_s3() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_deliveries_are_retried_in_order_then_dropped() {
-    // The store's clock is moved by hand: backoff and retention are measured on it, so neither
-    // depends on how fast the machine runs the test.
-    let offset = Arc::new(AtomicI64::new(0));
-    let clock_offset = offset.clone();
+    // The store's clock stands still but for `step`: backoff and retention are measured on it, so
+    // each step is one try, however long the machine takes for it.
+    let clock = Arc::new(AtomicI64::new(s3_store::system_clock()()));
+    let stores = clock.clone();
     let (t, server, sink) = setup_full(
-        move |c| {
-            let sys = s3_store::system_clock();
-            c.clock = Arc::new(move || sys() + clock_offset.load(Ordering::SeqCst));
-        },
+        move |c| c.clock = Arc::new(move || stores.load(Ordering::SeqCst)),
         |c| c.notify.retention = Duration::from_secs(60),
     )
     .await;
     // Past any backoff (at most 20 ms plus jitter), well within the retention.
-    let step = || offset.fetch_add(100, Ordering::SeqCst);
+    let step = async || {
+        clock.fetch_add(100, Ordering::SeqCst);
+        server.dispatch_events().await.unwrap();
+    };
     bucket(&t, "retry").await;
     let cfg = NotificationConfiguration::builder().queue_configurations(queue_config("q", "arn:roll:queues:/:orders", &["s3:ObjectCreated:*"], None, None)).build();
     t.client.put_bucket_notification_configuration().bucket("retry").notification_configuration(cfg).send().await.unwrap();
@@ -249,34 +249,24 @@ async fn failed_deliveries_are_retried_in_order_then_dropped() {
     sink.fail.store(2, Ordering::SeqCst);
     server.dispatch_events().await.unwrap();
     assert!(sink.take().is_empty(), "the first event failed, and the second waits behind it");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while t.store.events_backlog().unwrap() > 0 {
-        assert!(std::time::Instant::now() < deadline, "not delivered within 30 s");
-        step();
-        server.dispatch_events().await.unwrap();
-    }
+    step().await;
+    assert!(sink.take().is_empty(), "it failed again");
+    step().await;
     let got = sink.take();
     let sizes: Vec<i64> = got.iter().map(|(_, v)| v["Records"][0]["s3"]["object"]["size"].as_i64().unwrap()).collect();
     assert_eq!(sizes, [1, 2], "delivered after retries, in order");
-    assert!(server.notifier.stats().retried >= 2);
-    assert_eq!(server.notifier.stats().dropped, 0);
+    assert_eq!((server.notifier.stats().retried, server.notifier.stats().dropped), (2, 0));
     // A destination that never works: kept within the retention window …
     sink.fail.store(u32::MAX, Ordering::SeqCst);
     put(&t, "retry", "doomed", b"x").await;
     for _ in 0..5 {
-        step();
-        server.dispatch_events().await.unwrap();
+        step().await;
     }
-    assert_eq!(t.store.events_backlog().unwrap(), 1);
+    assert_eq!((t.store.events_backlog().unwrap(), server.notifier.stats().retried), (1, 7));
     // … then dropped once past it, and counted.
-    offset.fetch_add(61_000, Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while t.store.events_backlog().unwrap() > 0 {
-        assert!(std::time::Instant::now() < deadline, "not dropped within 30 s");
-        step();
-        server.dispatch_events().await.unwrap();
-    }
-    assert_eq!(server.notifier.stats().dropped, 1);
+    clock.fetch_add(61_000, Ordering::SeqCst);
+    step().await;
+    assert_eq!((t.store.events_backlog().unwrap(), server.notifier.stats().dropped), (0, 1));
 }
 
 /// What a webhook receiver got: headers and body of each request.
