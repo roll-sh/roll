@@ -699,3 +699,46 @@ async fn a_queue_that_is_being_opened_gets_the_policy_that_comes_meanwhile() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(n.here.queue("slow").unwrap().shared.messages(), 1);
 }
+
+/// A node of a later version has put a field into some rows that this one doesn't know. It's still there after this one has written them,
+/// and goes when what the row stands for is deleted.
+#[tokio::test(start_paused = true)]
+async fn a_rows_fields_that_a_node_does_not_know_stay() {
+    let n = Nodes::start().await;
+    let (b, meta) = (&n.b, &n.meta.all);
+    let shop = |description: &str| VHostInfo { name: "shop".into(), description: description.into(), ..Default::default() };
+    let user = |password: &str| User::new("ann", password, vec![]);
+    let may = |write: &str| Permission { configure: ".*".into(), write: write.into(), read: ".*".into() };
+    let policy = |n: i64| -> Policy { serde_json::from_value(serde_json::json!({"vhost": "shop", "name": "p", "pattern": ".*", "definition": {"max-length": n}})).unwrap() };
+    b.create_vhost(shop("first")).await.unwrap();
+    b.put_user(user("one")).await.unwrap();
+    b.set_permission("shop", "ann", may("a")).await.unwrap();
+    b.put_policy(policy(1), false).await.unwrap();
+    b.put_policy(policy(1), true).await.unwrap();
+    let of_shop = mq_core::meta::key(&["shop", "ann"]);
+    let its_policy = mq_core::meta::key(&["shop", "p"]);
+    let rows = [(kind::VHOST, "shop"), (kind::USER, "ann"), (kind::PERMISSION, &*of_shop), (kind::POLICY, &*its_policy), (kind::OPERATOR_POLICY, &*its_policy)];
+    for (kind, key) in rows {
+        let mut row = meta.get(kind, key).await.unwrap().unwrap();
+        row["later"] = kind.into();
+        meta.put(kind, key, &row).await.unwrap();
+    }
+    b.set_vhost_limits("shop", [("max-queues".to_string(), 7)].into_iter().collect()).await.unwrap();
+    let row = meta.get(kind::VHOST, "shop").await.unwrap().unwrap();
+    assert_eq!((&row["later"], &row["limits"]["max-queues"]), (&kind::VHOST.into(), &7.into()));
+    b.create_vhost(shop("second")).await.unwrap();
+    b.put_user(user("two")).await.unwrap();
+    b.set_permission("shop", "ann", may("b")).await.unwrap();
+    b.put_policy(policy(2), false).await.unwrap();
+    b.put_policy(policy(2), true).await.unwrap();
+    for (kind, key) in rows {
+        assert_eq!(meta.get(kind, key).await.unwrap().unwrap()["later"], kind, "{kind}");
+    }
+    let said = |row: Option<serde_json::Value>, field: &str| row.unwrap()[field].clone();
+    assert_eq!(said(meta.get(kind::VHOST, "shop").await.unwrap(), "description"), "second");
+    assert_eq!(said(meta.get(kind::PERMISSION, &of_shop).await.unwrap(), "write"), "b");
+    assert_eq!(said(meta.get(kind::POLICY, &its_policy).await.unwrap(), "definition")["max-length"], 2);
+    b.delete_vhost("shop").await.unwrap();
+    b.create_vhost(shop("third")).await.unwrap();
+    assert!(said(meta.get(kind::VHOST, "shop").await.unwrap(), "later").is_null(), "another vhost of that name has nothing of it");
+}
