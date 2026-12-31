@@ -593,3 +593,77 @@ fn a_gin_indexs_pages_outlive_a_clean_restart() {
     let bytes = |d: &[String]| d[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap();
     assert!(bytes(&vacuumed) >= bytes(kept.last().unwrap()), "{vacuumed:?} {kept:?}");
 }
+
+/// Whatever uses a table first after a clean restart finds its pages as they were, a command that changes its definition and a
+/// function that looks at its pages too: nothing is laid out ahead here, so each of them is the one that has the models read.
+#[test]
+fn any_first_use_after_a_restart_finds_the_pages_kept() {
+    // (The first use, and the columns' name and extra ones after it.)
+    const FIRST: &[(&str, &str)] = &[
+        ("add_column", "ALTER TABLE {t} ADD COLUMN z int"),
+        ("rename_column", "ALTER TABLE {t} RENAME COLUMN pad TO filler; ALTER TABLE {t} RENAME COLUMN filler TO pad"),
+        ("create_index", "CREATE INDEX {t}_p ON {t}(pad)"),
+        ("drop_index", "DROP INDEX {t}_k"),
+        ("fillfactor", "ALTER TABLE {t} SET (fillfactor = 90)"),
+        ("index_option", "ALTER INDEX {t}_k SET (fillfactor = 70)"),
+        ("undone", "BEGIN; ALTER TABLE {t} ADD COLUMN z int; CREATE INDEX {t}_p ON {t}(pad); ROLLBACK"),
+        ("same_transaction", "BEGIN; ALTER TABLE {t} ADD COLUMN z int; UPDATE {t} SET z = 1 WHERE id = 3; COMMIT"),
+        ("vm", "SELECT pg_truncate_visibility_map('{t}')"),
+        ("tuples", "SELECT tuple_count, dead_tuple_count, free_space FROM pgstattuple('{t}')"),
+        ("vm_summary", "SELECT * FROM pg_visibility_map_summary('{t}')"),
+        ("free_space", "SELECT sum(avail) FROM pg_freespace('{t}')"),
+        ("index_pages", "SELECT leaf_pages, empty_pages, deleted_pages, avg_leaf_density FROM pgstatindex('{t}_k')"),
+        ("clustered", "ALTER TABLE {t} SET (roll_pk_clustered = true)"),
+        ("clustered_undone", "BEGIN; ALTER TABLE {t} SET (roll_pk_clustered = true); ROLLBACK"),
+        ("comment", "COMMENT ON TABLE {t} IS 'x'"),
+        ("lock", "SELECT count(*) FROM (SELECT FROM {t} WHERE id < 40 FOR UPDATE) x"),
+        ("insert", "INSERT INTO {t} (id, k, pad) VALUES (50000, 1, 'one')"),
+    ];
+    let make = |s: &mut Session| {
+        exec(s, "CREATE EXTENSION pg_visibility; CREATE EXTENSION pgstattuple; CREATE EXTENSION pg_freespacemap");
+        for (t, _) in FIRST {
+            exec(s, &format!("CREATE TABLE {t} (id int PRIMARY KEY, k int, pad text); CREATE INDEX {t}_k ON {t}(k)"));
+            exec(s, &format!("INSERT INTO {t} SELECT g, g % 50, repeat('y', 60) FROM generate_series(1, 4000) g; DELETE FROM {t} WHERE id % 3 <> 0"));
+            s.query(&format!("VACUUM {t}")).unwrap();
+        }
+    };
+    let look = |s: &mut Session| -> Vec<(String, Vec<String>)> {
+        FIRST
+            .iter()
+            .map(|(t, first)| {
+                let mut out = Vec::new();
+                for q in first.replace("{t}", t).split("; ") {
+                    out.extend(rows(s, q));
+                }
+                let of = |c: &str| format!("SELECT {c} FROM pg_index i WHERE i.indrelid = '{t}'::regclass ORDER BY i.indexrelid::regclass::text");
+                out.extend(rows(s, &of("pg_relation_size(i.indexrelid), i.indexrelid::regclass::text")));
+                out.extend(rows(s, &format!("SELECT pg_relation_size('{t}'), pg_relation_size('{t}', 'fsm'), pg_relation_size('{t}', 'vm')")));
+                exec(s, &format!("INSERT INTO {t} (id, k, pad) SELECT 100000 + g, g % 50, repeat('y', 60) FROM generate_series(1, 150) g"));
+                out.extend(rows(s, &format!("SELECT md5(string_agg(ctid::text, ',' ORDER BY id)), min(ctid), max(ctid), pg_relation_size('{t}') FROM {t}")));
+                out.extend(rows(s, &format!("SELECT * FROM pg_visibility_map_summary('{t}')")));
+                (t.to_string(), out)
+            })
+            .collect()
+    };
+    pg_engine::lru::set_models_ahead_bytes(0);
+    let (stayed, restarted) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let eng = open(stayed.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    make(&mut s);
+    drop(s);
+    // (A session of its own looks here too: whoever connects has no insertion target.)
+    let mut s = eng.connect(2, "postgres", "postgres", "t").unwrap();
+    let want = look(&mut s);
+    {
+        let eng = open(restarted.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        make(&mut s);
+        drop(s);
+        eng.shutdown();
+    }
+    let eng = open(restarted.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    for (w, g) in want.iter().zip(look(&mut s)) {
+        assert_eq!(*w, g);
+    }
+}

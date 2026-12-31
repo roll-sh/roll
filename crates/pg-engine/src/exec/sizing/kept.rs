@@ -17,6 +17,7 @@
 use super::*;
 use crate::storage::keys::prefix_end;
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const PREFIX: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x23];
 const MARKER: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x24];
@@ -162,12 +163,17 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     }
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
-        rf.kept.clear();
+        let rf = &mut *rf;
+        for o in rf.kept.drain() {
+            rf.saved.remove(o);
+        }
         rf.kept_stored.clear();
         rf.kept_sizes.clear();
     }
     for oid in kept {
-        db.relfiles.of(oid).write().kept.insert(oid);
+        let mut rf = db.relfiles.of(oid).write();
+        rf.kept.insert(oid);
+        rf.saved.add(oid);
     }
     for oid in stored {
         db.relfiles.of(oid).write().kept_stored.insert(oid);
@@ -180,20 +186,12 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
 
 /// The table's model is laid out again or gone: what was kept for it no longer is.
 pub(super) fn forget(rf: &mut RelFiles, oid: u32) {
-    rf.kept.remove(&oid);
-    rf.building.remove(&oid);
+    // (One being laid out has one mark for both: `start`.)
+    if rf.kept.remove(&oid) | rf.building.remove(&oid) {
+        rf.saved.remove(oid);
+    }
     rf.kept_hash.remove(&oid);
     rf.kept_sizes.remove(&oid);
-}
-
-/// What `take` found for a table.
-pub(super) enum Take<'a> {
-    /// Nothing kept (or no longer valid): its models are laid out from the rows.
-    None,
-    /// The background builder (`build_in_background`) is laying them out: wait for it.
-    Wait,
-    /// Its record, while the table is marked as being laid out (`Building`).
-    Restore(Restore, Building<'a>),
 }
 
 /// A table whose kept models are being laid out: until it is dropped, others needing them
@@ -206,7 +204,9 @@ pub(super) struct Building<'a> {
 impl Drop for Building<'_> {
     fn drop(&mut self) {
         let mut rf = self.db.relfiles.of(self.oid).write();
-        rf.building.remove(&self.oid);
+        if rf.building.remove(&self.oid) {
+            rf.saved.remove(self.oid);
+        }
         if !rf.heaps.contains_key(&self.oid) {
             rf.kept_sizes.remove(&self.oid);
         }
@@ -241,21 +241,41 @@ fn record(db: &Database, cat: &Catalog, t: &Table) -> Option<(Restore, u64)> {
     Some((r, hash(&v)))
 }
 
-/// What was kept for `t` at the last clean close, when it's still valid and has every btree
-/// index in `need`. Taken once: a later layout reads the rows.
-pub(super) fn take<'a>(t: &Table, need: &[&BoundIndex], ctx: &'a ExecCtx) -> Take<'a> {
-    let db = &ctx.sess.db;
-    let Some(building) = start(db, t.oid) else {
-        return if db.relfiles.of(t.oid).read().building.contains(&t.oid) { Take::Wait } else { Take::None };
-    };
-    let Some((r, h)) = record(db, &ctx.catalog(), t) else {
-        return Take::None;
-    };
-    if need.iter().any(|b| !r.btrees.contains_key(&b.index.oid)) {
-        return Take::None;
+/// Table `oid`'s kept models laid out now, if they aren't yet, by the catalog last committed: the definition they were kept
+/// with, whatever the asking transaction has made of it (its changes go into the models, as they do into laid out ones).
+/// Nothing when it isn't kept, or its record no longer holds: its first user reads the rows (`ensure`).
+#[cold]
+pub(super) fn load(db: &Database, oid: u32) {
+    loop {
+        if let Some(building) = start(db, oid) {
+            lay_out(db, oid, building);
+            return;
+        }
+        if !db.relfiles.of(oid).read().building.contains(&oid) {
+            return;
+        }
+        db.relfiles.wait_built(oid);
     }
-    db.relfiles.of(t.oid).write().kept_hash.insert(t.oid, h);
-    Take::Restore(r, building)
+}
+
+/// Catalog `new` is about to be committed: the kept models of the tables it changes are laid out while the definition they
+/// were kept with is still the committed one.
+pub fn catalog_changes(db: &Database, new: &Catalog) {
+    if db.relfiles.saved.is_empty() {
+        return;
+    }
+    let old = db.catalog();
+    let same = |t: &Arc<Table>| {
+        new.tables.get(&t.oid).is_none_or(|n| {
+            Arc::ptr_eq(n, t) && index_oids(t).iter().all(|i| matches!((old.indexes.get(i), new.indexes.get(i)), (Some(a), Some(b)) if Arc::ptr_eq(a, b)))
+        })
+    };
+    let kept: Vec<u32> = db.relfiles.all().flat_map(|s| { let rf = s.read(); rf.kept.iter().chain(&rf.building).copied().collect::<Vec<_>>() }).collect();
+    for oid in kept {
+        if old.tables.get(&oid).is_some_and(|t| !same(t)) {
+            load(db, oid);
+        }
+    }
 }
 
 /// Kept table `t`'s sizes from its record's header (`Sizes`), while its models aren't laid
@@ -307,25 +327,65 @@ pub(super) fn laid_out(rf: &mut RelFiles, oid: u32, restored: bool) {
     }
 }
 
-/// Lay every kept table's models out in the background as the database opens, so a
-/// table's first statement usually finds them: one the builder hasn't reached yet is laid
+/// The memory the models laid out ahead may take in all databases together (`set_ahead_bytes`), and what they take.
+static AHEAD: AtomicUsize = AtomicUsize::new(256 << 20);
+static LAID_OUT: AtomicUsize = AtomicUsize::new(0);
+
+/// Bound what `build_in_background` lays out at `bytes`, for the whole process (`Profile::models_bytes`).
+pub fn set_ahead_bytes(bytes: usize) {
+    AHEAD.store(bytes, Relaxed);
+}
+
+/// A database's models that were laid out ahead are gone with it.
+pub(super) fn gone(bytes: usize) {
+    LAID_OUT.fetch_sub(bytes, Relaxed);
+}
+
+/// About the memory the models of `t` take, before they are there: by its rows (as counted by its last VACUUM or ANALYZE) and
+/// its indexes. (300,000 rows with a primary key and two more: 48 MB measured, 51 said here.)
+fn guessed_bytes(cat: &Catalog, t: &Table) -> usize {
+    let rows = cat.relstats.get(&t.oid).map_or(0.0, |s| s.tuples.max(0.0));
+    (rows * (50.0 + 40.0 * index_oids(t).len() as f64)) as usize
+}
+
+/// The kept tables in the order they are laid out: the one scanned last first, those never scanned after them, the smallest first.
+fn in_order(db: &Database, cat: &Catalog, oids: &mut [u32]) {
+    let scans = crate::exec::pgstat::last_scans(db);
+    let last = |t: &Table| index_oids(t).iter().chain([&t.oid]).filter_map(|o| scans.get(o)).max().copied();
+    oids.sort_by_cached_key(|o| cat.tables.get(o).map(|t| (std::cmp::Reverse(last(t)), guessed_bytes(cat, t), *o)));
+}
+
+/// Lay the kept tables' models out in the background as the database opens, up to a bound (`set_ahead_bytes`), so a
+/// table's first statement usually finds them: one the builder hasn't reached yet, or that didn't fit, is laid
 /// out by its first user (`ensure`), who waits only while the builder is laying out that
 /// very table. Nothing waits for the builder otherwise.
 pub fn build_in_background(db: Arc<Database>) {
-    let mut oids: Vec<u32> = db.relfiles.all().flat_map(|s| s.read().kept.iter().copied().collect::<Vec<_>>()).collect();
-    if oids.is_empty() {
+    if db.relfiles.all().all(|s| s.read().kept.is_empty()) {
         return;
     }
-    oids.sort_unstable();
-    let spawned = std::thread::Builder::new().name("roll-models".into()).spawn(move || {
-        for oid in oids {
-            if let Some(building) = start(&db, oid) {
-                lay_out(&db, oid, building);
-            }
-        }
-    });
+    let spawned = std::thread::Builder::new().name("roll-models".into()).spawn(move || build(&db, &|more| LAID_OUT.load(Relaxed) + more <= AHEAD.load(Relaxed)));
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "laying out kept models in the background failed to start");
+    }
+}
+
+/// `build_in_background`'s work: `fits` says whether a table's models of about so many bytes still do.
+fn build(db: &Database, fits: &dyn Fn(usize) -> bool) {
+    let mut oids: Vec<u32> = db.relfiles.all().flat_map(|s| s.read().kept.iter().copied().collect::<Vec<_>>()).collect();
+    let cat = db.catalog();
+    in_order(db, &cat, &mut oids);
+    for oid in oids {
+        let Some(t) = cat.tables.get(&oid) else { continue };
+        // (One that doesn't fit is passed over: a smaller one after it may.)
+        if !fits(guessed_bytes(&cat, t)) {
+            continue;
+        }
+        if let Some(building) = start(db, oid) {
+            lay_out(db, oid, building);
+            let bytes = db.relfiles.of(oid).read().model_bytes(t);
+            db.relfiles.laid_out_ahead.fetch_add(bytes, Relaxed);
+            LAID_OUT.fetch_add(bytes, Relaxed);
+        }
     }
 }
 
@@ -363,6 +423,9 @@ fn hash(b: &[u8]) -> u64 {
     h.finish()
 }
 
+/// The records' bytes `persist` commits at once.
+const WRITTEN_AT_ONCE: usize = 8 << 20;
+
 /// The database is closing cleanly: keep its tables' models for its next open.
 pub fn persist(db: &Database) {
     if let Err(e) = persist_inner(db) {
@@ -377,14 +440,25 @@ fn persist_inner(db: &Database) -> Result<()> {
     // (One compression context for every record.)
     let mut zc = zstd::bulk::Compressor::new(1).map_err(|e| crate::error::internal(format!("zstd: {e}")))?;
     let mut writes: Vec<(Vec<u8>, Option<bytes::Bytes>)> = Vec::new();
+    let mut held = 0;
     let mut keep: Vec<u32> = Vec::new();
     let mut stored: HashSet<u32> = HashSet::new();
     for shard in db.relfiles.all() {
-        let rf = shard.read();
-        // (Those still being laid out keep their records too.)
-        keep.extend(rf.kept.iter().chain(&rf.building).copied().filter(|o| cat.tables.contains_key(o)));
-        stored.extend(rf.kept_stored.iter().copied());
-        for (&oid, h) in &rf.heaps {
+        let oids: Vec<u32> = {
+            let rf = shard.read();
+            // (Those still being laid out keep their records too.)
+            keep.extend(rf.kept.iter().chain(&rf.building).copied().filter(|o| cat.tables.contains_key(o)));
+            stored.extend(rf.kept_stored.iter().copied());
+            rf.heaps.keys().copied().collect()
+        };
+        for oid in oids {
+            // (A few records at a time, not all in memory at once: none counts before the marker.)
+            if held > WRITTEN_AT_ONCE {
+                held = 0;
+                db.store.commit(std::mem::take(&mut writes), |_| Ok(()))?;
+            }
+            let rf = shard.read();
+            let Some(h) = rf.heaps.get(&oid) else { continue };
             let Some(t) = cat.tables.get(&oid) else { continue };
             let Some(node) = cat.relfilenode(oid).filter(|n| *n != 0) else { continue };
             if t.temporary || rf.untracked.contains(&oid) {
@@ -397,6 +471,7 @@ fn persist_inner(db: &Database) -> Result<()> {
             let Some(b) = encode::<true>(&rf, &cat, t, h, node, &v, &mut zc) else { continue };
             keep.push(oid);
             if !rf.kept_stored.contains(&oid) || rf.kept_hash.get(&oid) != Some(&hash(&b)) {
+                held += b.len();
                 writes.push((key(oid), Some(bytes::Bytes::from(b))));
             }
         }
@@ -768,6 +843,48 @@ mod tests {
         open(db, &[]).unwrap();
     }
 
+    /// What is laid out ahead: the table scanned last, then the others that fit, the smallest first; one that isn't is as it
+    /// was kept once a statement uses it, and a close before that keeps its record.
+    #[test]
+    fn as_many_models_as_fit_are_laid_out_ahead() {
+        let (_dir, _eng, mut s, _) = prepared();
+        s.query("CREATE TABLE small(id int PRIMARY KEY); INSERT INTO small SELECT generate_series(1, 200);
+            CREATE TABLE big(id int PRIMARY KEY, a text); INSERT INTO big SELECT g, repeat('q', 50) FROM generate_series(1, 9000) g;
+            CREATE TABLE used(id int PRIMARY KEY, a text); INSERT INTO used SELECT g, repeat('r', 50) FROM generate_series(1, 5000) g;
+            DELETE FROM big WHERE id % 7 = 0").unwrap();
+        for t in ["small", "big", "used"] {
+            s.query(&format!("VACUUM ANALYZE {t}")).unwrap();
+        }
+        let mut one = |q: &str| format!("{:?}", s.query(q).unwrap()[0].rows);
+        one("SELECT pg_stat_reset()");
+        one("SELECT count(*) FROM used");
+        one("SELECT pg_stat_force_next_flush()");
+        let shape = "SELECT pg_relation_size('big'), pg_relation_size('big_pkey'), (SELECT md5(string_agg(ctid::text, ',' ORDER BY id)) FROM big)";
+        let before = one(shape);
+        one("SELECT pg_stat_reset()");
+        one("SELECT count(*) FROM used");
+        one("SELECT pg_stat_force_next_flush()");
+        let db = s.state.db.clone();
+        let cat = db.catalog();
+        let oid = |n: &str| cat.tables.values().find(|t| t.name == n).unwrap().oid;
+        let there = |n: &str| db.relfiles.of(oid(n)).read().heaps.contains_key(&oid(n));
+        reopen_models(&db);
+        let (room, left) = (guessed_bytes(&cat, &cat.tables[&oid("used")]) + guessed_bytes(&cat, &cat.tables[&oid("small")]), AtomicUsize::new(0));
+        build(&db, &|more| {
+            let fits = left.load(Relaxed) + more <= room;
+            left.fetch_add(if fits { more } else { 0 }, Relaxed);
+            fits
+        });
+        assert_eq!((there("used"), there("small"), there("big")), (true, true, false));
+        // (Closed again before anybody used `big`.)
+        reopen_models(&db);
+        build(&db, &|_| false);
+        assert!(!there("big") && !there("used"));
+        let mut one = |q: &str| format!("{:?}", s.query(q).unwrap()[0].rows);
+        assert_eq!(one(shape), before);
+        assert!(there("big"));
+    }
+
     #[test]
     fn packed_restore_matches_row_rebuild() {
         fn run(packed: bool) -> Vec<Vec<Vec<Value>>> {
@@ -882,8 +999,7 @@ mod tests {
             assert!(planned_heap_blocks(&t, ctx)?.is_some());
             assert!(ctx.sess.db.relfiles.of(t.oid).read().kept_sizes.contains_key(&t.oid));
             let indexes = crate::sql::binder::bound_indexes(&t, ctx)?;
-            let need: Vec<_> = indexes.iter().collect();
-            assert!(matches!(take(&t, &need, ctx), Take::None));
+            load(&ctx.sess.db, t.oid);
             assert!(!ctx.sess.db.relfiles.of(t.oid).read().kept_sizes.contains_key(&t.oid));
             assert!(sizes_read(&ctx.sess.db.relfiles.of(t.oid).read(), t.oid).is_none());
             assert!(ensure(&t, &indexes, ctx)?);

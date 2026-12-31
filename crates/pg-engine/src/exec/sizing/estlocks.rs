@@ -96,7 +96,7 @@ pub fn xmax_of(table: u32, key: &[u8], xmin: u64, db: &Database) -> Option<Xmax>
 /// update's version: there is no chain past the model.)
 pub(super) fn row_locked(t: &Table, key: &[u8], mode: RowLockMode, ctx: &ExecCtx) -> Result<()> {
     let db = &ctx.sess.db;
-    if !db.relfiles.of(t.oid).read().estimated.contains_key(&t.oid) {
+    if !db.models(t.oid).read().estimated.contains_key(&t.oid) {
         return Ok(());
     }
     let Some((_, Some(bytes))) = ctx.txn.borrow().get_latest(key)? else {
@@ -106,7 +106,7 @@ pub(super) fn row_locked(t: &Table, key: &[u8], mode: RowLockMode, ctx: &ExecCtx
     let xid = ctx.txn.borrow_mut().cur_xid();
     let v = vis_of(db.xids(), t, ctx);
     let h = key_hash(key);
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let Some(est) = rf.estimated.get_mut(&t.oid) else {
         return Ok(());
     };
@@ -136,7 +136,7 @@ pub(super) fn replaced(t: &Table, key: &[u8], new: Option<&[u8]>, ctx: &ExecCtx)
         return Ok(());
     }
     let gone = {
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let RelFiles { estimated, .. } = &mut *rf;
         match estimated.get_mut(&t.oid) {
             Some(est) if !est.locks.is_empty() => est.locks.remove(&key_hash(key)),
@@ -160,7 +160,7 @@ pub(super) fn replaced(t: &Table, key: &[u8], new: Option<&[u8]>, ctx: &ExecCtx)
         return Ok(());
     }
     let l = EstLock { xmin: xid, x: carried, at: mx::EST_AT };
-    if let Some(est) = db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
+    if let Some(est) = db.models(t.oid).write().estimated.get_mut(&t.oid) {
         est.locks.insert(key_hash(new_key), l);
     }
     ctx.txn.borrow_mut().put_state(record_key(t.oid, new_key, &l), Some(record(&l)))
@@ -180,7 +180,7 @@ pub(super) fn vacuumed(t: &Table, freeze: bool, aggressive: bool, ctx: &ExecCtx)
     let mut changed: HashedMap<EstLock> = HashedMap::default();
     let mut min: Option<u32> = None;
     {
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let Some(est) = rf.estimated.get_mut(&t.oid) else {
             return Ok(None);
         };
