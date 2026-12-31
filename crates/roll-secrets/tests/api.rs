@@ -34,6 +34,8 @@ struct Fake {
     one_name: std::sync::atomic::AtomicBool,
     /// The product doesn't answer.
     down: std::sync::atomic::AtomicBool,
+    /// The node dies the next time it's asked to end a credential.
+    node_dies: std::sync::atomic::AtomicBool,
     /// Every resource it was asked to read or issue for, in order.
     asked: Mutex<Vec<String>>,
     /// Its rotation changes the password, then fails (a 5xx after the swap).
@@ -97,6 +99,7 @@ impl LinkProvider for Fake {
         Ok(Issued { expires_at: None, parts, handle: json!({ "id": id }) })
     }
     fn revoke(&self, _: &str, handle: &Value) -> roll_secrets::Result<()> {
+        assert!(!self.node_dies.swap(false, std::sync::atomic::Ordering::SeqCst), "the node dies here");
         self.live_keys.lock().unwrap().retain(|k| Some(k.as_str()) != handle["id"].as_str());
         Ok(())
     }
@@ -5445,6 +5448,37 @@ async fn a_lease_that_cant_be_read_isnt_counted_as_revoked() {
     }
 }
 
+/// A node that dies while a product ends a credential leaves it to the next one, and until then nobody takes it for ended.
+#[tokio::test]
+async fn a_credential_whose_node_died_is_ended_by_the_next() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 60 } } }))).await;
+    let a = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "app:web" }))).await;
+    let id = a["leases"][0].as_str().unwrap().to_string();
+    let (secrets, lease) = (api.secrets.clone(), id.clone());
+    api.fake.node_dies.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (p, caller) = (api.project.clone(), roll_secrets::Caller::operator());
+    tokio::task::spawn_blocking(move || secrets.revoke_lease(&p, &lease, &caller)).await.unwrap_err();
+    let state = || api.db.query_row("SELECT revoked_at, claimed_until, expires_at FROM leases WHERE id = ?", [id.as_str()], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?))).unwrap();
+    let (revoked, claimed, due) = state();
+    assert!(revoked.is_none() && claimed.is_some_and(|c| c > code_sql::now_ms()) && due <= code_sql::now_ms(), "{revoked:?} {claimed:?} {due}");
+    assert_eq!(api.fake.live_keys.lock().unwrap().len(), 1, "it still works");
+    let sweep = async || {
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap()
+    };
+    // While it may still be at it.
+    sweep().await;
+    assert!(state().0.is_none() && api.fake.live_keys.lock().unwrap().len() == 1);
+    let (s, v) = api.call(Method::DELETE, &format!("/leases/{id}"), None).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("being ended just now"), "{s} {v}");
+    let lease = id.clone();
+    api.db.write(move |c| c.execute("UPDATE leases SET claimed_until = 1 WHERE id = ?", [lease.as_str()])).unwrap();
+    sweep().await;
+    assert!(state().0.is_some() && api.fake.live_keys.lock().unwrap().is_empty(), "{:?}", state());
+}
+
 /// A credential whose product doesn't end it is tried again, less and less often: after a minute, then two, up to an hour. The
 /// project's feed hears of it once. Whoever ends it by hand doesn't wait for that, and nobody renews it.
 #[tokio::test]
@@ -7404,13 +7438,20 @@ async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
     assert_eq!(api.call(Method::PATCH, &at, Some(json!({ "token": "not-the-admin-token" }))).await.0, StatusCode::BAD_REQUEST);
     let replaced = api.ok(Method::PATCH, &at, Some(json!({ "token": "fake-admin-token-2" }))).await;
     assert_eq!(replaced["namespaces"], json!(["ci"]), "{replaced}");
-    assert!(api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await["values"]["KUBE_TOKEN"].is_string(), "its links issue with the new token");
+    let again = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await;
+    assert!(again["values"]["KUBE_TOKEN"].is_string(), "its links issue with the new token");
 
     // Ending the lease can't end the token: the audit row says so.
     api.ok(Method::DELETE, &format!("/leases/{lease_id}"), None).await;
     let listed = api.ok(Method::GET, "/kubernetes", None).await;
     let audit = api.ok(Method::GET, "/audit", None).await;
     assert!(audit.to_string().contains("works until it expires"), "{audit}");
+    // One whose account roll can't name isn't counted as ended.
+    let other = again["leases"][0].as_str().unwrap().to_string();
+    let id = other.clone();
+    api.db.write(move |c| c.execute("UPDATE leases SET handle = '{}' WHERE id = ?", [id.as_str()])).unwrap();
+    assert!(api.call(Method::DELETE, &format!("/leases/{other}"), None).await.0.is_server_error());
+    assert!(api.db.query_row("SELECT revoked_at FROM leases WHERE id = ?", [other.as_str()], |r| r.get::<_, Option<i64>>(0)).unwrap().is_none());
     for shown in [&k, &listed, &audit] {
         assert!(!shown.to_string().contains("fake-admin-token") && !shown.to_string().contains("fake-cluster-ca"), "never the admin token or the CA: {shown}");
     }
