@@ -1,18 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ArrowRight } from "lucide-react";
-import { Link } from "@/components/link";
-import { Bento } from "@/components/marketing/bento";
-import { InstallCommand, MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
-import { BOTS } from "@/components/marketing/bots";
-import { CiPrice } from "@/components/marketing/ci-price";
-import { CrewSides, Peek } from "@/components/marketing/crew-sides";
-import { DitherScape } from "@/components/marketing/dither-scape";
-import { Switcher } from "@/components/marketing/home-next/switcher";
-import { H2, WRAP } from "@/components/marketing/layout";
-import { PreviewChat } from "@/components/marketing/preview-chat";
-import { SandboxPrice } from "@/components/marketing/sandbox-price";
-import { StageHero } from "@/components/marketing/stage-hero";
-import { useMarkStateValue } from "@/components/mark-state";
+import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
+import { Home } from "@/components/marketing/home/page";
 import { pageHead } from "@/lib/head";
 import { homeOrApp, signedInHint, typedAddress } from "@/lib/public-pages";
 
@@ -28,67 +16,11 @@ export const Route = createFileRoute("/")({
         type: "website",
       },
     }),
-  component: Home,
-});
-
-function Home() {
-  return (
+  component: () => (
     <>
       <MarketingHeader />
-      <main className="flex-1">
-        <StageHero />
-        <Products />
-        <CrewSides />
-        <CiPrice />
-        <PreviewChat />
-        <SandboxPrice />
-        <Start />
-      </main>
-      <MarketingFooter showInstall={false} />
-      <Switcher on="/" />
+      <main className="flex-1"><Home /></main>
+      <MarketingFooter />
     </>
-  );
-}
-
-function Products() {
-  return (
-    <section id="products" className="relative scroll-mt-16 overflow-hidden border-t border-line">
-      <Peek bot={BOTS.zed} side="right" className="top-24" />
-      <div className={`${WRAP} py-20 sm:py-28`}>
-        <div className="mb-10 grid items-center gap-5 sm:mb-14 lg:grid-cols-2 lg:gap-16">
-          <h2 className={H2}>Go live faster with a fully serverless stack.</h2>
-          <div>
-            <p className="max-w-xl text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
-              Host your app, databases, files and background jobs in one project. An app nobody visits goes to sleep, and <strong className="font-medium text-fg">costs nothing</strong> until the next visit.
-            </p>
-            <Link href="/products" className="mt-4 inline-flex items-center gap-2 text-[14px] font-medium hover:text-accent">
-              All products <ArrowRight className="size-4" strokeWidth={1.5} />
-            </Link>
-          </div>
-        </div>
-        <Bento />
-      </div>
-    </section>
-  );
-}
-
-function Start() {
-  const state = useMarkStateValue();
-  return (
-    <section className="relative isolate overflow-hidden border-t border-line">
-      <div className={`${WRAP} flex flex-col items-center pt-20 text-center sm:pt-28`}>
-        <h2 className="text-5xl leading-none font-semibold tracking-[-0.05em] text-balance sm:text-[5rem]">Start rolling.</h2>
-        <p className="mt-5 text-[16px] text-balance text-muted sm:text-[18px]">Open the dashboard or install the CLI to deploy from your terminal.</p>
-        <div className="mt-8 flex w-full max-w-xl flex-col gap-3 sm:flex-row">
-          <Link href="/dashboard" className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-fg px-5 text-[14px] font-medium text-bg hover:opacity-85">
-            Open dashboard <ArrowRight className="size-4" strokeWidth={1.5} />
-          </Link>
-          <InstallCommand wrap />
-        </div>
-      </div>
-      <div className="relative h-[24rem] sm:h-[32rem]">
-        <DitherScape state={state} />
-      </div>
-    </section>
-  );
-}
+  ),
+});

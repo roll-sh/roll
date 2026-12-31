@@ -9,19 +9,19 @@ import { useMarkActions } from "@/components/mark-state";
 import type { Activity } from "@/lib/bot-activity";
 import { colorVars } from "@/lib/bot-color";
 import { productHref } from "@/lib/marketing";
-import { BOTS } from "./bots";
-import { Peek } from "./crew-sides";
-import { DitherShore } from "./dither-shore";
-import { useInView, useSeen } from "./in-view";
-import { H2, WRAP } from "./layout";
-import { FOCUS } from "./nav-panels";
-import "./preview-chat.css";
+import { BOTS } from "../bots";
+import { Peek } from "../peek";
+import { DitherShore } from "../dither-shore";
+import { useInView, useSeen } from "../in-view";
+import { H2, WRAP } from "../layout";
+import { FOCUS } from "../nav-panels";
+import "./preview.css";
 
 // A shop's product page with each set of the asks below done, and roll's own toolbar for a preview, both
 // taken by scripts/marketing-shots/previews.mjs. `101` is the first and the third done.
-const pages = import.meta.glob<string>("../../assets/marketing/shop/*.webp", { eager: true, import: "default" });
+const pages = import.meta.glob<string>("../../../assets/marketing/shop/*.webp", { eager: true, import: "default" });
 const page = (size: "wide" | "phone", done: readonly number[]) =>
-  pages[`../../assets/marketing/shop/${size}-${ASKS.map((_, i) => Number(done.includes(i))).join("")}.webp`];
+  pages[`../../../assets/marketing/shop/${size}-${ASKS.map((_, i) => Number(done.includes(i))).join("")}.webp`];
 
 type Box = readonly [x: number, y: number, w: number, h: number];
 
@@ -89,7 +89,7 @@ function Browser({ demo, near, paused }: { demo: Demo; near: boolean; paused: bo
         </span>
         <p className="mx-auto flex h-7 min-w-0 flex-1 items-center justify-center gap-2 rounded-lg bg-fg/[0.06] px-3 text-[12px] text-muted sm:max-w-md">
           <Lock aria-hidden className="size-3 shrink-0" strokeWidth={1.5} />
-          <span className="truncate">{demo.landed ? "shop.acme.com" : "web-pr1271-shop.preview.roll.site"}</span>
+          <span className="truncate">{demo.landed ? "web-shop.up.roll.site" : "web-pr1271-shop.preview.roll.site"}</span>
         </p>
         <RotateCw key={at} aria-hidden className={`size-3.5 shrink-0 text-muted ${done.length ? "preview-reload" : ""}`} strokeWidth={1.5} />
       </div>
@@ -142,7 +142,7 @@ function Chat({ demo, paused, ask, land, again }: { demo: Demo; paused: boolean;
         </div>
       </div>
       <div ref={log} role="log" aria-label="Messages" className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 text-[13.5px] leading-relaxed [scrollbar-width:none]">
-        <p className="text-fg/90">The new lamp page is on its preview. What should I change?</p>
+        <p className="text-fg/90">The shop has a new lamp page. What should I change before it goes live?</p>
         {asked.map((i, n) => {
           const going = working && n === asked.length - 1;
           return (
@@ -164,7 +164,7 @@ function Chat({ demo, paused, ask, land, again }: { demo: Demo; paused: boolean;
             </div>
           );
         })}
-        {landed && <p className="rise text-fg/90">Landed. It’s going live on shop.acme.com.</p>}
+        {landed && <p className="rise text-fg/90">Landed. It’s going live on web-shop.up.roll.site.</p>}
       </div>
       <div className="flex flex-col gap-1.5 border-t border-line p-3">
         {!landed && left.map((i) => (
@@ -210,7 +210,7 @@ function Watchers({ up, working, landed, paused }: { up: boolean; working: boole
  * A pull request's preview open in a browser, with the bot that's changing it beside it. It asks for
  * things by itself until someone clicks, then waits for them. Reduced motion only moves on clicks.
  */
-export function PreviewChat() {
+export function Preview() {
   const scene = useRef<HTMLDivElement>(null);
   const inView = useInView(scene);
   const near = useInView(scene, "600px");
@@ -236,15 +236,19 @@ export function PreviewChat() {
     <section id="previews" className="relative scroll-mt-16 overflow-hidden border-t border-line">
       <Peek bot={BOTS.zed} side="left" activity="writing" className="bottom-40 max-[106rem]:hidden" />
       <Peek bot={BOTS.rex} side="right" className="bottom-80 max-[106rem]:hidden" />
-      <div className={`${WRAP} py-20 sm:py-28`}>
-        <h2 className={H2}>Open the preview. Tell your bot what to change.</h2>
-        <p className="mt-5 max-w-xl text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
-          Start a preview for any pull request and use it in your browser. Your bot works on that branch, and the page updates when it pushes.
-        </p>
-        <Link href={productHref("previews")} className="mt-4 inline-flex items-center gap-2 text-[14px] font-medium hover:text-accent">
-          How previews work <ArrowRight className="size-4" strokeWidth={1.5} />
-        </Link>
-        <div ref={scene} className="preview-scene relative mt-24 sm:mt-40" style={{ "--bot": colorVars(JUNO.color).fill } as CSSProperties}>
+      <div className={`${WRAP} py-20 sm:py-24`}>
+        <div className="grid items-end gap-5 lg:grid-cols-2 lg:gap-16">
+          <h2 className={H2}>Open the preview. Tell your bot what to change.</h2>
+          <div>
+            <p className="max-w-xl text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
+              Here’s the lamp shop again, with a change that isn’t live yet. It has an address of its own, so you can try it and have your bot fix what you don’t like.
+            </p>
+            <Link href={productHref("previews")} className="mt-4 inline-flex items-center gap-2 text-[14px] font-medium hover:text-accent">
+              How previews work <ArrowRight className="size-4" strokeWidth={1.5} />
+            </Link>
+          </div>
+        </div>
+        <div ref={scene} className="preview-scene relative mt-20 sm:mt-36" style={{ "--bot": colorVars(JUNO.color).fill } as CSSProperties}>
           <DitherShore pushes={doneOf(demo).length + Number(landed)} />
           <Watchers up={seen || reduced} working={step !== null} landed={landed} paused={!inView} />
           <Browser demo={demo} near={near} paused={!inView} />

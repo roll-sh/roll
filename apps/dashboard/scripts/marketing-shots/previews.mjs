@@ -1,4 +1,4 @@
-// The home page's preview section (components/marketing/preview-chat.tsx): a shop's product page with
+// The home page's preview section (components/marketing/home/preview.tsx): a shop's product page with
 // each set of the section's three asks done, and the toolbar a preview has on it, on its own. The
 // shop is a static page that takes `?photo=home&color=fern&bundle=1`; the toolbar is roll's own,
 // `crates/roll-previews/src/feedback.js`, filled in as the preview's proxy does.
@@ -68,7 +68,7 @@ try {
       await page.waitForTimeout(400);
       await shoot(page, name);
     }
-    // Where each ask shows, in percent of the picture (`ASKS` in preview-chat.tsx).
+    // Where each ask shows, in percent of the picture (`ASKS` in home/preview.tsx).
     for (const selector of [".stage", "fieldset", "#bundle"]) {
       const box = await page.locator(selector).first().boundingBox();
       console.log(`  ${size} ${selector}: ${box && [box.x / viewport.width, box.y / viewport.height, box.width / viewport.width, box.height / viewport.height].map((n) => Math.round(n * 1000) / 10).join(", ")}`);

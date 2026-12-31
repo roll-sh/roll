@@ -1,4 +1,4 @@
-/* The home page proposal's product cards. `--u` is one unit of a card's drawing (cards/kit.tsx), whose sheet is
+/* The home page's product cards. `--u` is one unit of a card's drawing (cards/kit.tsx), whose sheet is
    as wide as its card or narrower from a tablet up. The all products page's greys (`--al-*`) are the drawings' own;
    what stands behind them has four of its own, all close to the card's ground. */
 .hc-wrap {

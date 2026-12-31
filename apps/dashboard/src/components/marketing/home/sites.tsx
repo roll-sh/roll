@@ -1,11 +1,11 @@
 import { Lock, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import blue from "../../../assets/marketing/next/front-blue.webp";
-import green from "../../../assets/marketing/next/front-green.webp";
+import blue from "../../../assets/marketing/orders/front-blue.webp";
+import green from "../../../assets/marketing/orders/front-green.webp";
 import { FOCUS } from "../nav-panels";
 import type { OrderId } from "./orders";
 
-// The three websites the bots build. They're the customers' own, so they have colours of their own (next.css).
+// The three websites the bots build. They're the customers' own, so they have colours of their own (home.css).
 
 /** A website in a browser window, at its own address. */
 export function Site({ id, address, close }: { id: OrderId; address: string; close: () => void }) {

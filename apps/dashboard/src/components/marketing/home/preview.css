@@ -1,4 +1,4 @@
-/* The preview's browser and the chat beside it (preview-chat.tsx), as two windows, with bots
+/* The preview's browser and the chat beside it (preview.tsx), as two windows, with bots
    looking over the top of the browser. */
 .preview-scene {
   display: grid;

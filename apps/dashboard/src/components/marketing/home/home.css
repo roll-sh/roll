@@ -1,4 +1,4 @@
-/* The proposal for the home page (docs in page.tsx). Its sections, in the page's order. */
+/* The home page's sections (page.tsx), in the page's order. */
 
 /* ── the first screen: what each bot would build, on the front of its box ── */
 .hn-seats {
@@ -527,7 +527,7 @@
 }
 
 /* ── the products: a card for each, its thing standing large on the card's floor ── */
-/* ── the preview: today's scene (preview-chat.css) ── */
+/* ── the preview: preview.css ── */
 
 /* ── the night: crew-sides.css, with a clock between the bots ── */
 .hn-middle {

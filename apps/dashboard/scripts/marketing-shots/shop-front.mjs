@@ -1,4 +1,4 @@
-// The photos on the lamp shop's front page (components/marketing/home-next/sites.tsx), cut out of the
+// The photos on the lamp shop's front page (components/marketing/home/sites.tsx), cut out of the
 // lamp page's pictures (previews.mjs) with the "Bestseller" label painted over with the wall around it.
 //
 //   NODE_PATH=/tmp/roll-pw/node_modules CHROME=… node apps/dashboard/scripts/marketing-shots/shop-front.mjs
@@ -39,7 +39,7 @@ try {
       return canvas.toDataURL("image/png").split(",")[1];
     }, `data:image/webp;base64,${readFileSync(asset(from)).toString("base64")}`);
     writeFileSync(`/tmp/front-${name}.png`, Buffer.from(png, "base64"));
-    execFileSync("cwebp", ["-quiet", "-q", "86", "-sharp_yuv", ...ROUND, `/tmp/front-${name}.png`, "-o", asset(`next/front-${name}`)]);
+    execFileSync("cwebp", ["-quiet", "-q", "86", "-sharp_yuv", ...ROUND, `/tmp/front-${name}.png`, "-o", asset(`orders/front-${name}`)]);
   }
 } finally {
   await browser.close();

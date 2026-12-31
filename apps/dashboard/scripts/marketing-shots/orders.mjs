@@ -1,4 +1,4 @@
-// The proposal's first screen (components/marketing/home-next/): three things somebody asks a bot for,
+// The home page's first screen (components/marketing/home/hero.tsx): three things somebody asks a bot for,
 // each built in the dashboard a step at a time, from an empty project to an address and then asleep.
 // `shots.mjs orders` renders them all, `shots.mjs orders dark-shop` or `light-quiz-4` some.
 import { ASLEEP, chatAt, CONNECT, DEPLOY, elapsed, FRAME, holdsAt, LIVE, STORIES } from "../../src/components/marketing/live-canvas/story.ts";
@@ -106,7 +106,7 @@ export const orderShots = Object.entries(STORIES).flatMap(([key, story]) => {
   const order = { ...story, url: `https://${story.address}` };
   const name = story.bot[0].toUpperCase() + story.bot.slice(1);
   return ["dark", "light"].flatMap((scheme) => Array.from({ length: 6 }, (_, at) => ({
-    name: `next/${scheme}-${key}-${at}`,
+    name: `orders/${scheme}-${key}-${at}`,
     scheme,
     path: `/dashboard/projects/${SHOP}`,
     viewport: { width: FRAME.width, height: FRAME.height },

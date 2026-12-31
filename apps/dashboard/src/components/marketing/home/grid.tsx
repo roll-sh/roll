@@ -3,7 +3,7 @@ import { lazy, Suspense } from "react";
 import { Link } from "@/components/link";
 import "../all-products/all-products.css";
 import { BOTS } from "../bots";
-import { Peek } from "../crew-sides";
+import { Peek } from "../peek";
 import { H2, WIDE, WRAP } from "../layout";
 import "./cards/cards.css";
 

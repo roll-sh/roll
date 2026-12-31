@@ -7,6 +7,7 @@ import { End } from "./end";
 import { Grid } from "./grid";
 import { Hero } from "./hero";
 import { Night } from "./night";
+import { Preview } from "./preview";
 import { Price } from "./price";
 
 beforeEach(everythingOnScreen);
@@ -79,4 +80,25 @@ test("what somebody wants built is in the line their agent gets", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Copy for your agent" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Copied" })).toBeVisible());
   expect(writeText).toHaveBeenCalledWith("Read https://roll.sh/SKILL.md and set me up on roll. Then make me a site for my dog.");
+});
+
+test("asking the bot changes the preview once it has pushed, and it lands when you say so", () => {
+  vi.useFakeTimers();
+  render(<MarkStateProvider><Preview /></MarkStateProvider>);
+  // The work goes on in steps, each set off by the one before.
+  const wait = (steps: number) => { for (let i = 0; i < steps; i++) act(() => void vi.advanceTimersByTime(2000)); };
+  const land = () => screen.getByRole("button", { name: "Approve and land" });
+  expect(land()).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Make green the default color." }));
+  expect(screen.getByText("Reading product.ts")).toBeVisible();
+  expect(screen.getByAltText(/as the pull request has it/)).toBeInTheDocument();
+  wait(3);
+  expect(screen.getByAltText(/changed: Make green the default color/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Make green the default color." })).toBeNull();
+
+  // It waits for the visitor from then on, however long that takes.
+  wait(30);
+  expect(screen.getByText("web-pr1271-shop.preview.roll.site")).toBeVisible();
+  fireEvent.click(land());
+  expect(screen.getByText("web-shop.up.roll.site")).toBeVisible();
 });

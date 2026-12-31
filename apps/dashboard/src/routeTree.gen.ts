@@ -13,7 +13,6 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
 import { Route as DownloadRouteImport } from './routes/download'
 import { Route as ExploreRouteImport } from './routes/explore'
-import { Route as NextRouteImport } from './routes/next'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
@@ -159,11 +158,6 @@ const DownloadRoute = DownloadRouteImport.update({
 const ExploreRoute = ExploreRouteImport.update({
   id: '/explore',
   path: '/explore',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const NextRoute = NextRouteImport.update({
-  id: '/next',
-  path: '/next',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SigninRoute = SigninRouteImport.update({
@@ -822,7 +816,6 @@ export interface FileRoutesByFullPath {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
-  '/next': typeof NextRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
@@ -955,7 +948,6 @@ export interface FileRoutesByTo {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
-  '/next': typeof NextRoute
   '/signin': typeof SigninRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
@@ -1088,7 +1080,6 @@ export interface FileRoutesById {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
-  '/next': typeof NextRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
@@ -1223,7 +1214,6 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
-    | '/next'
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
@@ -1356,7 +1346,6 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
-    | '/next'
     | '/signin'
     | '/dashboard/account'
     | '/dashboard/chat-link'
@@ -1488,7 +1477,6 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
-    | '/next'
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
@@ -1622,7 +1610,6 @@ export interface RootRouteChildren {
   BrandRoute: typeof BrandRoute
   DownloadRoute: typeof DownloadRoute
   ExploreRoute: typeof ExploreRoute
-  NextRoute: typeof NextRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   DashboardAccountRoute: typeof DashboardAccountRoute
@@ -1748,13 +1735,6 @@ declare module '@tanstack/react-router' {
       path: '/explore'
       fullPath: '/explore'
       preLoaderRoute: typeof ExploreRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/next': {
-      id: '/next'
-      path: '/next'
-      fullPath: '/next'
-      preLoaderRoute: typeof NextRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/signin': {
@@ -2751,7 +2731,6 @@ const rootRouteChildren: RootRouteChildren = {
   BrandRoute: BrandRoute,
   DownloadRoute: DownloadRoute,
   ExploreRoute: ExploreRoute,
-  NextRoute: NextRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   DashboardAccountRoute: DashboardAccountRoute,

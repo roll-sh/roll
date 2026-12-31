@@ -3,8 +3,8 @@ import type { Activity } from "@/lib/bot-activity";
 // Rendered by scripts/marketing-shots/orders.mjs: each thing somebody can ask for, built a step at a
 // time in the real dashboard. Where the pointer is and what a phone looks at are the live canvas's own at the
 // end of that step (live-canvas/scene.ts), in its 1512 × 756 window.
-const frames = import.meta.glob<string>("../../../assets/marketing/next/*.webp", { eager: true, import: "default" });
-export const frame = (scheme: "dark" | "light", order: OrderId, step: number) => frames[`../../../assets/marketing/next/${scheme}-${order}-${step}.webp`];
+const frames = import.meta.glob<string>("../../../assets/marketing/orders/*.webp", { eager: true, import: "default" });
+export const frame = (scheme: "dark" | "light", order: OrderId, step: number) => frames[`../../../assets/marketing/orders/${scheme}-${order}-${step}.webp`];
 
 export const VIEW = { width: 1512, height: 756 };
 

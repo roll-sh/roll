@@ -7,8 +7,8 @@
 //
 // It needs playwright-core (`npm i --prefix /tmp/roll-pw playwright-core`, or run it with
 // `npx -p playwright-core node …`) and Google Chrome. PNGs go to /tmp/roll-dash-shots, WebPs to
-// src/assets/marketing/dash-<name>.webp (cwebp). `deploy [dark-3…]` renders the home page's hero.
-// `orders [dark-shop…]` renders the proposal's (components/marketing/home-next/).
+// src/assets/marketing/dash-<name>.webp (cwebp).
+// `orders [dark-shop…]` renders the home page's first screen (components/marketing/home/hero.tsx).
 // `probe <path>` renders one page and lists what it asked for that the fixtures don't answer.
 
 import { execFileSync } from "node:child_process";
@@ -117,9 +117,6 @@ try {
     await page.screenshot({ path: join(PNG_DIR, "probe.png") });
     await ctx.close();
     for (const u of unmatched) console.log(u);
-  } else if (first === "deploy") {
-    const { deploymentShots } = await import("./deploy.mjs");
-    for (const shot of deploymentShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);
   } else if (first === "orders") {
     const { orderShots } = await import("./orders.mjs");
     for (const shot of orderShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);

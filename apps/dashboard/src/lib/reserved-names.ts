@@ -54,7 +54,6 @@ export const RESERVED_NAMES = [
   "help",
   "jobs",
   "legal",
-  "next",
   "pricing",
   "privacy",
   "products",
