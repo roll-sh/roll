@@ -98,7 +98,7 @@ pub fn seconds(v: &Value, key: &str, default: f64) -> Result<Duration, String> {
         None | Some(Value::Null) => default,
         Some(x) => x.as_f64().filter(|s| *s >= 0.0 && s.is_finite()).ok_or_else(|| format!("{key} should be a non-negative number, got {x}"))?,
     };
-    Ok(Duration::from_secs_f64(s))
+    Duration::try_from_secs_f64(s).map_err(|_| format!("{key} is too long: {s}"))
 }
 
 /// A non-negative integer, also accepted as a string.
