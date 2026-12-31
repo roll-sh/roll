@@ -786,10 +786,10 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
     if let Some(i) = beyond {
         return Err(Refused(format!("the primary has data in logical database {i}, and there are {} here", eng.dbs.len())).into());
     }
-    loaded.map_err(|e| anyhow::anyhow!("MASTER sent a bad RDB: {e}"))?;
+    loaded.map_err(|e| Refused(format!("the primary's data can't be read here: {e}")))?;
     eng.scripting
         .restore_libraries_within(&functions, redis_engine::commands::scripting::RestorePolicy::Flush, super::LIBRARY_MS, super::LIBRARIES_MS)
-        .map_err(|e| anyhow::anyhow!("MASTER sent bad functions: {e}"))?;
+        .map_err(|e| Refused(format!("the primary's function libraries can't be loaded here: {e}")))?;
     eng.take_effects();
     Ok(())
 }
