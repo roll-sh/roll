@@ -204,7 +204,7 @@ export function sceneAt(id: StoryId, step: number, t: number, theirs: boolean, n
   // ── the pointer ──
   const appAt = inWindow(at[appKey]);
   /** On the lower right of a card, clear of what it says. */
-  const on = (key: string) => { const c = inWindow(at[key]); return { x: c.x + 112 * story.view.k, y: c.y + 26 * story.view.k }; };
+  const on = (key: string) => { const c = inWindow(at[key]); return { x: c.x + 112 * story.view.k, y: c.y + 48 * story.view.k }; };
   const clicksAt = step === WRITE ? [1.7, APP_AT] : step === CONNECT ? story.pieces.slice(1).map((_, i) => restAt(i + 1)) : step === TRY || step === DEPLOY ? [ON_APP] : [];
   const clicks = clicksAt.filter((c) => t >= c).length;
   /** The piece it's at, or on its way to. */
