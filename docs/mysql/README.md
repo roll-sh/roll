@@ -605,6 +605,11 @@ up, so it ends without a word, whoever it is. And a customer in the same network
   | 96 MB, with the database's own user, who may have 8 MB more | 160,000 | 65,000 | 80,000 | 65,000 | not measured |
 
   With 32 MB, 60,000 prepared numbers, 50,000 strings as text, 40,000 prepared ones and 5,000 rows were refused with 1041.
+- **What a free account can do with its 32 MB** (31 December 2026, one client, 500 MB in one table with rows of about 160 bytes, 4 processors): it was filled
+  with INSERTs of 1 MB, and an index on 80 characters and one on a number were built on it, without a refusal. One INSERT may have 15 MB; **one
+  of 30 MB was refused and ended its connection**, and with the whole of an account's share one of 60 MB. A sort of all its rows by columns
+  without an index, and a join of the table with itself on such a column, were refused with 1114: they need more than the 1 GB of disk
+  that one statement has (a quarter of `ROLL_MYSQL_SCRATCH_MB`), whatever the plan. An UPDATE of all rows in one statement wasn't done after 150 s.
 - What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
   goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
   37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in

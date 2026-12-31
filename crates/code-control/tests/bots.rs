@@ -450,6 +450,25 @@ async fn full_access_follows_current_repos_and_rights() {
     assert_eq!(w.a.req("GET", org_access, None, t).await.1, json!([]));
 }
 
+/// With full access off on this node, a turn's row says what it was served once it's on elsewhere (a deploy has nodes of both for a
+/// while): until then it's marked when full access goes on again, whoever ran.
+#[tokio::test]
+async fn a_node_with_full_access_off_keeps_what_a_turn_reads_once_its_on_elsewhere() {
+    let w = world().await;
+    let (_, turn) = w.chat("ana", "check").await;
+    let token = w.a.code.mint_turn_token(&turn, i64::MAX).unwrap();
+    let sql = w.a.code.db.sql();
+    let reads = async || {
+        assert_eq!(w.a.req("GET", "/v1/code/repos/acme/web", None, Some(token.as_str())).await.0, StatusCode::OK);
+        sql.query_row("SELECT COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [turn.as_str()], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    sql.execute("UPDATE bot_turns SET untrusted = 0 WHERE id = ?", [turn.as_str()]).unwrap();
+    assert_eq!((reads().await, w.a.code.lowers_turns()), (0, false));
+    // (What another node does as it opens with full access on. Roll's other products ask the same of a turn's grant.)
+    sql.execute("DELETE FROM code_migrations WHERE name = 'bots_full_access_seen_off'", ()).unwrap();
+    assert_eq!((reads().await, w.a.code.lowers_turns()), (1, true));
+}
+
 /// §4.1: a token named `agent:<x>` is a bot's: made only when the bot exists (400 `no_bot`),
 /// following it when it's renamed, and gone with it.
 #[tokio::test]
@@ -1772,6 +1791,11 @@ async fn a_full_access_turn_keeps_and_reads_its_persons_profile_and_stays_full_a
     let create = json!({ "id": "own-1", "command": { "type": "thread.create", "project": project, "provider": "claude", "runtime_mode": "full_access" } });
     let (s, v) = w.a.req("POST", &format!("/v1/code/agents/ana/machines/{}/commands", home.machine), Some(create), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "still full access: {v}");
+    // A node of the fleet opened with it off: nothing more starts in it here.
+    sql.execute("INSERT INTO code_migrations (name, at) VALUES ('bots_full_access_seen_off', ?)", [code_control::db::now_ms()]).unwrap();
+    let create = json!({ "id": "own-2", "command": { "type": "thread.create", "project": project, "provider": "claude", "runtime_mode": "full_access" } });
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/ana/machines/{}/commands", home.machine), Some(create), Some(&token)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
 }
 
 /// Full access only on a provider whose own web tools its daemon turns off (Claude, Codex): a bot
@@ -2933,6 +2957,162 @@ async fn a_turns_token_starts_with_what_its_turn_holds() {
     done(&w, &home, &session, &token, 2).await;
     let (_, comments) = w.a.req("GET", &format!("/v1/code/work/{id}/comments"), None, A).await;
     assert!(!comments.to_string().contains("# hi") && !comments.to_string().contains("here it is"), "{comments}");
+}
+
+/// A routine that a bot's turn makes or changes once it read an outsider's text waits for its person's yes, however and whenever the
+/// turn read it, and its runs start with that; so does one that another bot makes at its word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_made_after_outside_text_asks_however_it_was_read() {
+    for full in [true, false] {
+        let w = world_in(common::app_with(|c| {
+            c.admin_token = A.map(String::from);
+            c.bots_full_access = full;
+        })).await;
+        w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+        let home = Home::start(&w, &w.a.serve().await).await;
+        w.teammate("mate", &home).await;
+        w.admin("ana", true);
+        assert_eq!(w.a.req("PATCH", "/v1/code/repos/acme/web", Some(json!({ "visibility": "public" })), A).await.0, StatusCode::OK);
+        let (_, item) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "flaky", "body": "It fails at night." })), A).await;
+        let item = item["id"].as_str().unwrap().to_string();
+        let sql = w.a.code.db.sql();
+        sql.execute("UPDATE work_items SET outside = 1 WHERE id = ?", [item.as_str()]).unwrap();
+        // Somebody else's public repo, and work from outside on a branch of acme/web that git serves.
+        w.a.req("POST", "/v1/code/owners", Some(json!({ "name": "stranger", "kind": "org" })), A).await;
+        w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "stranger", "name": "lib", "visibility": "public" })), A).await;
+        let (s, v) = w.a.req("POST", "/v1/code/repos/stranger/lib/land", Some(json!({ "message": "i", "files": { "README.md": { "content": "a library" } } })), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, web) = w.a.req("GET", "/v1/code/repos/acme/web", None, A).await;
+        let web = web["id"].as_str().unwrap().to_string();
+        w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "look at the flaky one", "key": "s1" }))).await;
+        let (_, _, token) = home.start_of("rev", 1).await;
+        let t = Some(token.as_str());
+        let path = "/v1/code/agents/acme/bots/rev/schedules";
+        let body = |m: &str| json!({ "message": m, "cron": "0 3 * * *" });
+        let (s, own) = w.a.req("POST", path, Some(body("Before it read anything.")), t).await;
+        assert_eq!((s, own["enabled"].as_bool()), (StatusCode::CREATED, Some(true)), "{own}");
+        let own = own["id"].as_str().unwrap().to_string();
+        sql.execute("UPDATE bots SET allow = '[\"acme/rev\"]' WHERE handle = 'mate'", ()).unwrap();
+        let git = || {
+            let r = axum::http::Request::get("/git/acme/web.git/info/refs?service=git-upload-pack").header("authorization", format!("Bearer {token}")).body(axum::body::Body::empty()).unwrap();
+            w.a.send(r)
+        };
+        for way in ["nothing", "own files", "own git", "rest", "mcp", "mcp, an hour ago", "stranger's file", "stranger's file by mcp", "git with a fork's work", "archive of a fork's work", "another bot's chat by rest", "another bot's chat, started fresh", "exchanges by rest", "events"] {
+            sql.execute("UPDATE bot_turns SET read_outside = NULL, untrusted = 0", ()).unwrap();
+            sql.execute("DELETE FROM mcp_flow_marks", ()).unwrap();
+            let get = async |p: &str| {
+                let (s, v) = w.a.req("GET", p, None, t).await;
+                assert_eq!(s, StatusCode::OK, "{way}: {v}");
+            };
+            match way {
+                "nothing" => {}
+                "own files" => get("/v1/code/repos/acme/web").await,
+                "own git" => assert_eq!(git().await.status(), StatusCode::OK),
+                "rest" => get(&format!("/v1/code/work/{item}")).await,
+                "mcp" | "mcp, an hour ago" => assert_eq!(mcp_call(&w.a, &token, "get_work", json!({ "work": item })).await["isError"], false),
+                "stranger's file" => get("/v1/code/repos/stranger/lib").await,
+                "stranger's file by mcp" => assert_eq!(mcp_call(&w.a, &token, "read_file", json!({ "repo": "stranger/lib", "path": "README.md" })).await["isError"], false),
+                "git with a fork's work" => {
+                    let (s, v) = w.a.req("POST", "/v1/code/repos/acme/web/land", Some(json!({ "ref": "from-a-fork", "message": "f", "files": { "f.txt": { "content": "from outside" } } })), A).await;
+                    assert_eq!(s, StatusCode::OK, "{v}");
+                    let at = w.a.code.store.refs(&web).unwrap().into_iter().find(|r| r.name == "refs/heads/from-a-fork").unwrap().changeset;
+                    sql.execute("INSERT INTO outside_changesets (repo_id, changeset) VALUES (?, ?)", [web.as_str(), code_control::cs_id(&at).as_str()]).unwrap();
+                    assert_eq!(git().await.status(), StatusCode::OK);
+                }
+                "archive of a fork's work" => {
+                    let r = axum::http::Request::get("/v1/code/repos/acme/web/archive/from-a-fork.zip").header("authorization", format!("Bearer {token}")).body(axum::body::Body::empty()).unwrap();
+                    assert_eq!(w.a.send(r).await.status(), StatusCode::OK);
+                }
+                "another bot's chat by rest" => get("/v1/code/agents/acme/bots/mate/chat").await,
+                "another bot's chat, started fresh" => {
+                    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots/mate/chat/fresh", None, t).await;
+                    assert_eq!(s, StatusCode::OK, "{way}: {v}");
+                }
+                "exchanges by rest" => get("/v1/code/agents/acme/bots/rev/exchanges").await,
+                _ => {
+                    let r = axum::http::Request::get("/v1/code/repos/acme/web/events").header("authorization", format!("Bearer {token}")).body(axum::body::Body::empty()).unwrap();
+                    let r = w.a.send(r).await;
+                    assert_eq!((r.status(), r.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream")), (StatusCode::OK, true));
+                }
+            }
+            if way == "mcp, an hour ago" {
+                sql.execute("UPDATE mcp_flow_marks SET untrusted_at = untrusted_at - 3660000 WHERE untrusted_at IS NOT NULL", ()).unwrap();
+            }
+            let clean = ["nothing", "own files", "own git"].contains(&way);
+            let (s, r) = w.a.req("POST", path, Some(body(&format!("After: {way}"))), t).await;
+            assert_eq!(s, StatusCode::CREATED, "{way}: {r}");
+            let id = r["id"].as_str().unwrap().to_string();
+            let kept: i64 = sql.query_row("SELECT COUNT(*) FROM mcp_flow_kept WHERE id = ? AND untrusted_what IS NOT NULL", [id.as_str()], |r| r.get(0)).unwrap();
+            assert_eq!((r["enabled"].as_bool(), kept), (Some(clean), i64::from(!clean)), "full access {full}, {way}: {r}");
+            assert!(w.as_person("ana", "DELETE", &format!("{path}/{id}"), None).await.0.is_success());
+            let (s, r) = w.a.req("PATCH", &format!("{path}/{own}"), Some(json!({ "message": format!("Changed after: {way}") })), t).await;
+            assert_eq!(s, StatusCode::OK, "{way}: {r}");
+            assert_eq!(r["enabled"].as_bool(), Some(clean), "full access {full}, changed after {way}: {r}");
+            assert_eq!(w.as_person("ana", "PATCH", &format!("{path}/{own}"), Some(json!({ "confirm": true }))).await.0, StatusCode::OK);
+        }
+        // Another bot in the same exchange has it too, and so has what it makes.
+        sql.execute("UPDATE bot_turns SET read_outside = NULL, untrusted = 0", ()).unwrap();
+        sql.execute("DELETE FROM mcp_flow_marks", ()).unwrap();
+        w.a.req("GET", &format!("/v1/code/work/{item}"), None, t).await;
+        let (s, x) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/exchanges", Some(json!({ "to": "mate", "mode": "tell", "message": "Make a routine of it." })), t).await;
+        assert!(s.is_success(), "{x}");
+        let (_, _, theirs) = home.start_of("mate", 1).await;
+        let (s, r) = w.a.req("POST", "/v1/code/agents/acme/bots/mate/schedules", Some(body("As rev said.")), Some(&theirs)).await;
+        assert_eq!((s, r["enabled"].as_bool()), (StatusCode::CREATED, Some(false)), "full access {full}: {r}");
+    }
+}
+
+/// What a chat read goes on with it, turn after turn, until it's started fresh: its routines ask till then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_made_in_a_chat_that_read_outside_text_asks_until_it_starts_fresh() {
+    for (full, lapsed) in [(true, true), (false, true), (true, false), (false, false)] {
+        let w = world_in(common::app_with(|c| {
+            c.admin_token = A.map(String::from);
+            c.bots_full_access = full;
+        })).await;
+        w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+        let home = Home::start(&w, &w.a.serve().await).await;
+        w.admin("ana", true);
+        w.a.req("PATCH", "/v1/code/repos/acme/web", Some(json!({ "visibility": "public" })), A).await;
+        let (_, item) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "flaky", "body": "It fails at night." })), A).await;
+        let item = item["id"].as_str().unwrap().to_string();
+        let sql = w.a.code.db.sql();
+        sql.execute("UPDATE work_items SET outside = 1 WHERE id = ?", [item.as_str()]).unwrap();
+        let path = "/v1/code/agents/acme/bots/rev/schedules";
+        for n in 1..=5usize {
+            if n == 4 {
+                assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/fresh", None).await.0, StatusCode::OK);
+            }
+            let (chat, turn) = w.say("ana", &format!("turn {n}"), &format!("k{n}")).await;
+            let (_, thread, _, _, token) = started(&home.nth("bot.start", n).await);
+            // (Every hour-long mark has lapsed by the next turn, or all of it is within the hour.)
+            if lapsed {
+                sql.execute("DELETE FROM mcp_flow_marks", ()).unwrap();
+                sql.execute("DELETE FROM mcp_flow_handed", ()).unwrap();
+            }
+            if n == 1 && !lapsed {
+                assert_eq!(mcp_call(&w.a, &token, "get_work", json!({ "work": item })).await["isError"], false);
+            } else if n == 1 {
+                assert_eq!(w.a.req("GET", &format!("/v1/code/work/{item}"), None, Some(&token)).await.0, StatusCode::OK);
+            }
+            let (s, r) = w.a.req("POST", path, Some(json!({ "message": format!("Turn {n}'s"), "cron": "0 3 * * *" })), Some(&token)).await;
+            assert_eq!(s, StatusCode::CREATED, "{r}");
+            let row: i64 = sql.query_row("SELECT COALESCE(untrusted, -1) FROM bot_turns WHERE id = ?", [turn.as_str()], |r| r.get(0)).unwrap();
+            // (With full access on a later turn starts with a general mark, for its hour: it asks, and doesn't say that a fresh start ends it.)
+            let general = full && !lapsed && n == 5;
+            assert_eq!(r["enabled"].as_bool(), Some(n >= 4 && !general), "full {full}, lapsed {lapsed}, turn {n}: {r}");
+            let asks = r["asked"][0]["body"].as_str().unwrap_or("");
+            assert_eq!((asks.contains("until you start fresh"), asks.contains("gone on for some turns")), (n < 4, general), "{r}");
+            if !full {
+                // (By route only the note is set then.)
+                assert_eq!(row, i64::from(n < 4 && !lapsed), "lapsed {lapsed}, turn {n}");
+            }
+            assert!(w.as_person("ana", "DELETE", &format!("{path}/{}", r["id"].as_str().unwrap()), None).await.0.is_success());
+            assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "ok" })).await, StatusCode::NO_CONTENT);
+            home.finish(&thread.unwrap_or_else(|| format!("thr_bot{n}")), n as u32, "completed");
+            w.turn_until("ana", &turn, "done", |t| t["state"] == "done").await;
+        }
+    }
 }
 
 /// One `tools/call` of roll code's MCP server with `token`, in a session of its own: its result.
@@ -5616,6 +5796,19 @@ impl World {
         self.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
     }
 
+    /// Once no run of routine `id` is going: it's heard of on the stream before its run is over, and one that's due meanwhile is skipped.
+    async fn between_runs(&self, id: &str) {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let going = || -> i64 {
+            let sql = self.a.code.db.sql();
+            sql.query_row("SELECT COUNT(*) FROM automation_runs WHERE automation_id = ? AND status IN ('queued', 'running', 'waiting')", [format!("aut_{id}")], |r| r.get(0)).unwrap()
+        };
+        while going() > 0 {
+            assert!(tokio::time::Instant::now() < deadline, "a run of {id} goes on");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// acme/rev's routine `id` as Ana lists it, once `f` holds.
     async fn routine_until(&self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -5676,6 +5869,7 @@ async fn service_failing_skips_a_healthy_night() {
     assert_eq!(live["only_if"]["service"].as_str(), Some("svc_web"), "{live}");
     assert!(home.sent("bot.start").is_empty(), "no model on a healthy night");
     apps.attention.lock().unwrap().push("deploy_failed");
+    w.between_runs(&id).await;
     w.fire(&id);
     let (_, start) = home.nth("bot.start", 1).await;
     let Command::BotStart { prompt, .. } = &start else { panic!("{start:?}") };

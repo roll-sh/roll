@@ -39,23 +39,28 @@ pub struct Mail {
 /// What `s` is told of `product`. `page`: where it can do something about it.
 fn mail(product: &str, s: &Standing, page: &str) -> Mail {
     let stops = size(s.stops_at_bytes);
+    let helps = if s.plan.is_some() { ", delete a database for good, or change the plan" } else { ", or delete a database for good" };
     let (subject, then) = match s.stops_from_ms {
         _ if s.all_bytes < s.stops_at_bytes => ("your databases are close to their limit", format!("At {stops} nothing can be written to them any more.")),
         Some(ms) => {
             let from = date(ms.div_euclid(DAY_MS));
-            ("your databases store too much for the new plan", format!("Your plan was a larger one before. From {from} (UTC) on nothing can be written to them any more, unless they store less than {stops} by then."))
+            let (subject, was) = match s.plan {
+                Some(_) => ("your databases store too much for the new plan", "Your plan was a larger one before"),
+                None => ("your databases store more than they may", "They could store more before"),
+            };
+            (subject, format!("{was}. From {from} (UTC) on nothing can be written to them any more, unless they store less than {stops} by then."))
         }
         None => ("your databases can't be written any more", format!("That is more than the {stops} at which nothing can be written to them. Reading goes on, and nothing is deleted.")),
     };
     Mail {
         subject: format!("roll {product}: {subject}"),
         text: format!(
-            "Your databases in roll {product} store {} with their history and the deleted ones that can still be brought back. From {} on, the {} plan makes no new database or branch.\n\n\
+            "Your databases in roll {product} store {} with their history and the deleted ones that can still be brought back. From {} on, {} no new database or branch.\n\n\
              {then}\n\n\
-             What helps at once: keep a shorter history (in a database's settings), delete a database for good, or change the plan. It also ends by itself, as history gets old and deleted databases go.\n\n\
+             What helps at once: keep a shorter history (in a database's settings){helps}. It also ends by itself, as history gets old and deleted databases go.\n\n\
              {page}\n\n\
              You hear of this once in seven days at most, for as long as it is so.\n",
-            size(s.all_bytes), size(s.max_all_bytes), s.plan,
+            size(s.all_bytes), size(s.max_all_bytes), s.plan.as_ref().map_or("you can make".into(), |plan| format!("the {plan} plan makes")),
         ),
     }
 }
@@ -139,7 +144,7 @@ mod tests {
     fn a_mail_says_what_happens_and_when() {
         const MB: i64 = 1 << 20;
         let s = |all_bytes, stops_from_ms| Standing {
-            plan: "free".into(), databases: 1, max_databases: 100, stored_bytes: 0, max_stored_bytes: 500 * MB, all_bytes, max_all_bytes: 1500 * MB, stops_at_bytes: 3000 * MB, stops_from_ms,
+            plan: Some("free".into()), databases: 1, max_databases: 100, stored_bytes: 0, max_stored_bytes: 500 * MB, all_bytes, max_all_bytes: 1500 * MB, stops_at_bytes: 3000 * MB, stops_from_ms,
         };
         let m = |s| mail("sqlite", &s, "https://roll.example/dashboard/sqlite");
         let close = m(s(1600 * MB, None));
@@ -148,5 +153,11 @@ mod tests {
         let smaller = m(s(4000 * MB, Some(1_798_761_600_000)));
         assert!(smaller.text.contains("From 2027-01-01 (UTC) on nothing can be written") && smaller.text.contains("unless they store less than 2.9 GB"), "{smaller:?}");
         assert!(m(s(3000 * MB, None)).text.contains("Reading goes on, and nothing is deleted"));
+        assert!(close.text.contains("the free plan makes no new database") && close.text.contains("or change the plan"), "{close:?}");
+        // Where there are no plans nobody hears of one.
+        for s in [s(1600 * MB, None), s(3000 * MB, None), s(4000 * MB, Some(1_798_761_600_000))] {
+            let m = m(Standing { plan: None, ..s });
+            assert!(!format!("{m:?}").contains("plan") && m.text.contains("you can make no new database"), "{m:?}");
+        }
     }
 }
