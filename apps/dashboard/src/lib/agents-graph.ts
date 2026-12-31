@@ -11,7 +11,8 @@ import { colorToken, machineTint, projectColor } from "./agents-identity";
 
 /**
  * `pin`: a card pinned onto a canvas view (`lib/agents-views.ts` adds them; `deriveGraph` never does).
- * `fold`: a project's quiet threads folded into one card (`foldQuiet`). `group`: a status header
+ * `fold`: a project's quiet threads folded into one card (`foldQuiet`), or the sandboxes with
+ * nothing on them (`foldMachines`). `group`: a status header
  * inside a project's space (`groupByStatus`). `access`: a way the machines reach models (an
  * endpoint, the gateway, the org's pool; `lib/agents-access.ts` adds them, `deriveGraph` never does).
  */
@@ -435,6 +436,28 @@ export function foldQuiet(graph: Graph, opts: FoldOptions): Folds {
   const edges = graph.edges.filter((e) => !drop.has(e.to));
   for (const f of add) edges.push({ from: f.parent!, to: f.key, busy: false, dashed: false, tint: f.tint });
   return { graph: { roots: graph.roots, nodes, edges }, folded };
+}
+
+/** The card of the sandboxes with nothing on them (`foldMachines`). */
+export const FOLDED_MACHINES = keyOf.fold("machines");
+
+/**
+ * The sandboxes agents rent to build and test on, as one card last among the machines (their list
+ * is the Machines page): 45 of them buried the few with a project or a bot. `bare`: whether a
+ * machine has nothing on it, which doesn't change as it sleeps and wakes, so neither does the
+ * canvas. Below `least` of them each keeps its card.
+ */
+export function foldMachines(graph: Graph, bare: (machine: MachineId) => boolean, least: number): { graph: Graph; machines: readonly MachineId[] } {
+  const only = graph.roots.filter((k) => {
+    const n = graph.nodes.get(k)!;
+    return n.kind === "machine" && n.children.every((c) => graph.nodes.get(c)?.kind === "terminal") && bare(n.id);
+  });
+  if (only.length < least) return { graph, machines: [] };
+  const drop = new Set<string>();
+  for (const k of only) dropTree(graph, k, drop);
+  const nodes = new Map([...graph.nodes].filter(([k]) => !drop.has(k)));
+  nodes.set(FOLDED_MACHINES, { key: FOLDED_MACHINES, kind: "fold", id: "machines", machine: "", parent: null, children: [], busy: false, relation: null });
+  return { graph: { roots: [...graph.roots.filter((k) => !drop.has(k)), FOLDED_MACHINES], nodes, edges: graph.edges.filter((e) => !drop.has(e.from) && !drop.has(e.to)) }, machines: only.map((k) => k.slice(2)) };
 }
 
 /** Where a thread stands, for grouping a project's threads (in this order). */
