@@ -1,7 +1,6 @@
-import { Database, KeyRound, Rocket, Search, Waves, type LucideIcon } from "lucide-react";
+import { Database, Rocket, Search, Waves, type LucideIcon } from "lucide-react";
 import postgres from "@/assets/marketing/dash-postgres.webp";
 import search from "@/assets/marketing/dash-search.webp";
-import secrets from "@/assets/marketing/dash-secrets.webp";
 import service from "@/assets/marketing/dash-service.webp";
 import streams from "@/assets/marketing/dash-streams.webp";
 
@@ -68,18 +67,6 @@ export const SHOTS = {
     ],
     alt: "A web app on roll: a day of requests, its instances, its deployments with a button to roll back, and the month's spend",
   },
-  secrets: {
-    src: secrets,
-    ...size,
-    label: "Secrets",
-    icon: KeyRound,
-    beats: [
-      { title: "One table, every environment", body: "A project's keys across development, staging and production, and who uses each." },
-      { title: "Linked, not pasted", body: "These values come from the project's own database, cache, stream, bucket and search, so a rotation reaches every place that uses them.", focus: [244, 248, 738, 188] },
-      { title: "Drift, caught", body: "A key that's missing from an environment says so in its row.", focus: [262, 742, 718, 38] },
-    ],
-    alt: "roll secrets for a project: its keys across development, staging and production, with the one that links to its database open",
-  },
   search: {
     src: search,
     ...size,
@@ -102,7 +89,6 @@ const FOR: Partial<Record<string, ShotName>> = {
   search: "search",
   streams: "streams",
   apps: "service",
-  secrets: "secrets",
 };
 
 export const shotFor = (slug: string): ShotName | undefined => FOR[slug];

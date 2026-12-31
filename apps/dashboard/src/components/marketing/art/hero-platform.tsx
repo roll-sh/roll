@@ -1,96 +1,9 @@
-import { Bot, Box, Database, GitMerge, HardDrive, KeyRound, Laptop, Rocket, Route, Server, ShieldCheck, User, Waves, Workflow, Zap, type LucideIcon } from "lucide-react";
+import { Bot, Box, Database, GitMerge, KeyRound, Laptop, Rocket, Route, Server, ShieldCheck, User, Waves, Workflow, type LucideIcon } from "lucide-react";
 import { Art, Beacon, Chip, Cross, Glyph, T, Tile, flow, pulse } from "./kit";
 
 /** The pictures on the platform products' own pages (see hero-data.tsx for the rules). */
 const W = 560;
 const H = 400;
-
-const KEYS: { key: string; version: string; from?: LucideIcon }[] = [
-  { key: "DATABASE_URL", version: "v15", from: Database },
-  { key: "REDIS_URL", version: "v3", from: Zap },
-  { key: "S3_BUCKET", version: "v1", from: HardDrive },
-  { key: "STRIPE_KEY", version: "v14" },
-];
-const READERS = ["roll run -- npm start", "GitHub Actions", "Kubernetes"];
-const ENVIRONMENTS = [
-  { name: "development", x: 120, w: 96 },
-  { name: "staging", x: 224, w: 70 },
-  { name: "production", x: 302, w: 90 },
-];
-
-/** Secrets: keys linked to the resources their values come from, read by whatever runs your code; one just rotated. */
-export function SecretsHero() {
-  return (
-    <Art w={W} h={H}>
-      <g transform="translate(0 44)">
-        <T x={16} y={30} tone="faint" size={8.5}>
-          resources
-        </T>
-        <T x={120} y={30} tone="faint" size={8.5}>
-          keys
-        </T>
-        <T x={544} y={30} tone="faint" anchor="end" size={8.5}>
-          read by
-        </T>
-        {KEYS.map((k, i) => {
-          const y = 44 + i * 54;
-          const rotated = i === 0;
-          return (
-            <g key={k.key}>
-              {k.from ? (
-                <>
-                  <path d={`M56,${y + 15} H120`} className={rotated ? "stroke-accent" : "stroke-subtle"} strokeDasharray="3 4" {...flow(rotated ? 1 : 1.8 + i * 0.3, 7)} />
-                  <Tile cx={38} cy={y + 15} s={36} icon={k.from} line={rotated ? "stroke-subtle" : "stroke-line-2"} ink={rotated ? "text-fg" : "text-muted"} />
-                </>
-              ) : (
-                <T x={16} y={y + 19} tone="faint" size={8.5}>
-                  typed in
-                </T>
-              )}
-              <rect x={120} y={y} width={190} height={30} rx={8} className={rotated ? "fill-panel stroke-subtle" : "fill-panel stroke-line-2"} />
-              <T x={134} y={y + 19} tone={rotated ? "fg" : "muted"} size={9.5}>
-                {k.key}
-              </T>
-              <T x={298} y={y + 19} tone={rotated ? "accent" : "faint"} anchor="end" size={8.5}>
-                {k.version}
-              </T>
-              <path d={`M310,${y + 15} H352`} className="stroke-line-2" />
-            </g>
-          );
-        })}
-        <T x={134} y={90} tone="accent" size={8.5}>
-          password rotated: every reader gets v15
-        </T>
-        <path d="M352,59 V221" className="stroke-line-2" />
-        {READERS.map((r, i) => {
-          const y = 71 + i * 54;
-          return (
-            <g key={r}>
-              <path d={`M352,${y + 15} H392`} className="stroke-subtle" strokeDasharray="3 4" {...flow(1.4 + i * 0.3, 7)} />
-              <Chip x={392} y={y} w={152} h={30} tone={i === 0 ? "fg" : "muted"} line={i === 0 ? "stroke-subtle" : "stroke-line-2"} size={9}>
-                {r}
-              </Chip>
-            </g>
-          );
-        })}
-        <Beacon cx={120} cy={59} r={2.6} />
-
-        <path d="M16,264 H544" className="stroke-line" />
-        <T x={16} y={303} tone="faint" size={8.5}>
-          per environment
-        </T>
-        {ENVIRONMENTS.map((e, i) => (
-          <Chip key={e.name} x={e.x} y={288} w={e.w} h={24} tone={i === 2 ? "fg" : "muted"} line={i === 2 ? "stroke-subtle" : "stroke-line-2"} size={9}>
-            {e.name}
-          </Chip>
-        ))}
-        <T x={544} y={303} tone="faint" anchor="end" size={8.5}>
-          nothing written to disk
-        </T>
-      </g>
-    </Art>
-  );
-}
 
 const CALLERS: { icon: LucideIcon; name: string; note: string; y: number }[] = [
   { icon: User, name: "a person", note: "signed in", y: 78 },

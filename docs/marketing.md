@@ -19,8 +19,9 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
-- A product page: seven sections, each with its own composition (see "The product pages"). Agents
-  and Code have pages of their own (see "The agents page" and "The code page").
+- A product page: seven sections, each with its own composition (see "The product pages"). Agents,
+  Code and Secrets have pages of their own (see "The agents page", "The code page" and "The secrets
+  page").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -257,6 +258,30 @@ too. Its headline is main, built of blocks, and the bots throw their changes on 
 - It shares `ticker.ts`, `head.ts`, `live-bot.tsx` and `palette.ts` with the agents page.
 - The commit ids are real ones (`commit-id.ts`). What the commands print is copied from `roll-cli`:
   change both together.
+
+## The secrets page
+
+`/products/secrets` (`routes/products/secrets.tsx`, `components/marketing/secrets-page/`) is a chat
+in which Sam asks for the .env, and what you do instead of sending it:
+
+| Scene | What you do | What it says |
+| --- | --- | --- |
+| the chat (`chat.tsx`) | send the file, then black out every copy | a file that's sent is everywhere |
+| the names (`names.tsx`) | hold Mara, Jonas or Ines | what an admin, a developer and a viewer may see |
+| one key (`once.tsx`) | change it once | everything that uses it gets the new one |
+| Rex (`rex.tsx`) | give the key to the checkout or a stranger's issue | a bot's app gets the key, the bot doesn't |
+| the log (`record.tsx`) | cross a line out | the audit log shows an edited line |
+| the chat again (`answer.tsx`) | send a command | `roll run` |
+
+- It follows the theme with the site's own tokens. Rex is its only colour, and red only the stamps that
+  say no. What it adds are tokens on `.sc-page` (`secrets-page.css`), and every class starts with `sc-`.
+- What's hidden is under a marker (`--sc-bar`): black in light mode, and on black a grey that still shows.
+- What you open and change on the page is in its log.
+- Each scene plays once by itself if nobody touches it (`script.ts`). Under reduced motion every scene
+  is at its end at once.
+- Every key is made up and matches no provider's format.
+- Placeholders swapped on the way out aren't on the page: they need closed networks, which are off on
+  roll.sh.
 
 ## Screenshots and the tour
 

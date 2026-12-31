@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { AppsHero, PreviewsHero } from "./hero-build";
 import { NosqlHero, PostgresHero, RedisHero, SearchHero, StorageHero } from "./hero-data";
 import { QueuesHero, StreamsHero, TasksHero } from "./hero-messaging";
-import { AccessHero, GatewayHero, SecretsHero } from "./hero-platform";
+import { AccessHero, GatewayHero } from "./hero-platform";
 
 /** Each product's picture on its own page. A product without one shows its card's drawing instead. */
 export const HERO: Partial<Record<string, () => ReactNode>> = {
@@ -16,7 +16,6 @@ export const HERO: Partial<Record<string, () => ReactNode>> = {
   tasks: TasksHero,
   apps: AppsHero,
   previews: PreviewsHero,
-  secrets: SecretsHero,
   access: AccessHero,
   gateway: GatewayHero,
 };

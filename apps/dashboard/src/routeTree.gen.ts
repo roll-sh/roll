@@ -36,6 +36,7 @@ import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
 import { Route as ProductsCodeRouteImport } from './routes/products/code'
+import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
 import { Route as V2IndexRouteImport } from './routes/v2/index'
@@ -261,6 +262,11 @@ const ProductsAgentsRoute = ProductsAgentsRouteImport.update({
 const ProductsCodeRoute = ProductsCodeRouteImport.update({
   id: '/products/code',
   path: '/products/code',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsSecretsRoute = ProductsSecretsRouteImport.update({
+  id: '/products/secrets',
+  path: '/products/secrets',
   getParentRoute: () => rootRouteImport,
 } as any)
 const RequestTokenRoute = RequestTokenRouteImport.update({
@@ -764,6 +770,7 @@ export interface FileRoutesByFullPath {
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/secrets': typeof ProductsSecretsRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -883,6 +890,7 @@ export interface FileRoutesByTo {
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/secrets': typeof ProductsSecretsRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -1004,6 +1012,7 @@ export interface FileRoutesById {
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/secrets': typeof ProductsSecretsRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
@@ -1126,6 +1135,7 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/products/agents'
     | '/products/code'
+    | '/products/secrets'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1245,6 +1255,7 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/products/agents'
     | '/products/code'
+    | '/products/secrets'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1365,6 +1376,7 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/products/agents'
     | '/products/code'
+    | '/products/secrets'
     | '/request/$token'
     | '/share/$id'
     | '/v2/$'
@@ -1486,6 +1498,7 @@ export interface RootRouteChildren {
   ProductsProductRoute: typeof ProductsProductRoute
   ProductsAgentsRoute: typeof ProductsAgentsRoute
   ProductsCodeRoute: typeof ProductsCodeRoute
+  ProductsSecretsRoute: typeof ProductsSecretsRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
   V2SplatRoute: typeof V2SplatRoute
@@ -1740,6 +1753,13 @@ declare module '@tanstack/react-router' {
       path: '/products/code'
       fullPath: '/products/code'
       preLoaderRoute: typeof ProductsCodeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/secrets': {
+      id: '/products/secrets'
+      path: '/products/secrets'
+      fullPath: '/products/secrets'
+      preLoaderRoute: typeof ProductsSecretsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/request/$token': {
@@ -2511,6 +2531,7 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsProductRoute: ProductsProductRoute,
   ProductsAgentsRoute: ProductsAgentsRoute,
   ProductsCodeRoute: ProductsCodeRoute,
+  ProductsSecretsRoute: ProductsSecretsRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,
   V2SplatRoute: V2SplatRoute,

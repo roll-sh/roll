@@ -316,40 +316,6 @@ postgres = "prj_…"     # the Postgres project to branch
 redis = "rdb_…"        # the Redis database to branch`,
     },
   ],
-  // docs/secrets.md and docs/secrets/platforms.md.
-  secrets: [
-    {
-      label: "roll run",
-      lang: "sh",
-      code: `roll secrets set STRIPE_KEY=sk_live_••• LOG_LEVEL=debug
-
-roll run -- npm run dev
-roll run -e production --watch -- ./server`,
-    },
-    {
-      label: "TypeScript",
-      lang: "ts",
-      code: `import { createClient } from "@roll/secrets";
-
-const secrets = createClient({ api: process.env.ROLL_API_URL!, token: process.env.ROLL_TOKEN! });
-
-const { values } = await secrets.values("staging");
-const stop = secrets.watch("staging", { onChange: (v) => reconfigure(v.values) });`,
-    },
-    {
-      label: "GitHub Actions",
-      lang: "yaml",
-      code: `permissions:
-  id-token: write
-steps:
-  - uses: roll-sh/roll/sdk/github-action@main
-    with:
-      api-url: https://roll.example.com
-      identity: idn_…
-      environment: staging
-  - run: make test`,
-    },
-  ],
   // docs/permissions.md and docs/mcp.md.
   access: [
     {
