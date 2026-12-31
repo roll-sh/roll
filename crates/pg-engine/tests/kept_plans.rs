@@ -43,6 +43,43 @@ fn kept_plans_follow_values_sizes_and_ddl() {
     assert_eq!(one(&mut s, "SELECT v FROM t WHERE id = 8"), Some(Value::Int4(-35)));
 }
 
+/// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
+/// one that comes in between keeps its own.
+#[test]
+fn texts_that_never_come_again_keep_no_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE t (id int, b varchar)").unwrap();
+    let mut n = 0;
+    // How many of `k` queries ran a kept plan, and how many plans were made meanwhile.
+    let mut run = |k: usize, text: &dyn Fn(usize) -> String| {
+        let (used, made) = (s.kept_plan_uses(), s.kept_plans_made());
+        for i in 0..k {
+            n += 1;
+            s.query(&format!("INSERT INTO t VALUES ({n}, '{}')", text(i))).unwrap();
+        }
+        (s.kept_plan_uses() - used, s.kept_plans_made() - made)
+    };
+    for round in 0..4 {
+        let (used, made) = run(300, &|_| "same".into());
+        assert!(used >= 285 && made <= 2, "one text, round {round}: {used} used, {made} made");
+        let (used, made) = run(600, &|i| format!("text {round} {i}"));
+        assert!(used == 0 && made < 20, "texts that differ, round {round}: {used} used, {made} made");
+        let (used, made) = run(600, &|i| if i % 2 == 0 { "same".into() } else { format!("other {round} {i}") });
+        assert!(used >= 285 && made < 20, "in turn, round {round}: {used} used, {made} made");
+    }
+    for k in [2, 3, 4] {
+        run(600, &|i| format!("before {k} {i}"));
+        let (used, _) = run(2400, &|i| format!("of {k}: {}", i % k));
+        assert!(used > 900, "{k} texts in turn: {used} used");
+    }
+    assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE b = 'same'"), Some(Value::Int8(4 * 600)));
+    // (A LIMIT's number is no parameter either.)
+    let was = s.kept_plans_made();
+    (1..=600).for_each(|i| drop(s.query(&format!("SELECT b FROM t WHERE id = 5 LIMIT {i}")).unwrap()));
+    assert!(s.kept_plans_made() - was < 20, "a LIMIT: {} plans made", s.kept_plans_made() - was);
+}
+
 /// One extended-protocol round (Parse, Bind, Execute, Sync) of `sql` with text parameters
 /// (None: null), named `name` ("": unnamed): the first column of its first row, or the tag.
 fn ext(s: &mut pg_engine::session::Session, name: &str, sql: &str, params: &[Option<&str>]) -> Result<String, String> {
