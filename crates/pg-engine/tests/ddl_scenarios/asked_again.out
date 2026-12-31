@@ -8873,7 +8873,7 @@ s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHE
 s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id > t.k) OR t.id < 0
   s1 <- Seq Scan on t ;   Filter: (EXISTS(SubPlan 1) OR (id < 0)) ;   SubPlan 1 ;     ->  Seq Scan on onoff o ;           Filter: ((id > t.k) AND hs(id))
 F187
-== a recursion that a recheck starts gives its first rows alone
+== a recursion that a DELETE's recheck starts gives its first rows alone
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; ANALYZE t, onoff
   s0 <- ok
 s1: BEGIN
@@ -8881,6 +8881,45 @@ s1: BEGIN
 s1: UPDATE t SET amount = 7 WHERE id = 3
   s1 <- ok
 s2: DELETE FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 1 RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1 ; 2 ; 3 ; 4 ; 5
+F10
+== a recursion that an UPDATE's first recheck starts runs whole, one that a later one starts doesn't
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; ANALYZE t
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET amount = 7 WHERE id IN (3, 4)
+  s1 <- ok
+s2: UPDATE t SET note = 'whole' WHERE amount = id * 10 OR id = 3 AND (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 6 OR id = 4 AND (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 1 RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1 ; 2 ; 3 ; 4 ; 5
+F200= t|1|1|10|whole ; t|2|2|20|whole ; t|3|3|7|whole ; t|4|4|7|whole ; t|5|5|50|whole
+== a recursion that a FOR UPDATE's first recheck starts runs whole
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; ANALYZE t
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET amount = 7 WHERE id = 3
+  s1 <- ok
+s2: SELECT id FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 6 FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1 ; 2 ; 3 ; 4 ; 5
+F201= t|1|1|10|was ; t|2|2|20|was ; t|3|3|7|was ; t|4|4|40|was ; t|5|5|50|was
+== a recursion that a DELETE's recheck starts for a BEFORE trigger runs whole
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN old; END'; CREATE TRIGGER a BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep(); ANALYZE t
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET amount = 7 WHERE id = 3
+  s1 <- ok
+s2: DELETE FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 6 RETURNING id
   s2 waits
 s1: COMMIT
   s1 <- ok
@@ -8915,7 +8954,7 @@ s2: DELETE FROM t USING src s WHERE t.id = s.id AND (WITH RECURSIVE w(n) AS (SEL
 s1: COMMIT
   s1 <- ok
   s2 <- 1 ; 2 ; 3 ; 4
-F200= t|5|5|50|was
+F202= t|5|5|50|was
 == (x, true) IN is read as far as the match
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
   s0 <- ok
@@ -8928,7 +8967,7 @@ s2: DELETE FROM t WHERE (id, true) IN (SELECT o.id, hs(o.id) FROM onoff o) OR id
 s1: COMMIT
   s1 <- ok
   s2 <- 1 ; 2 ; 3
-F201= t|4|4|40|was ; t|5|5|50|was
+F203= t|4|4|40|was ; t|5|5|50|was
 == < ANY is read as far as the match
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
   s0 <- ok
@@ -8941,7 +8980,7 @@ s2: DELETE FROM t WHERE k < ANY (SELECT o.id FROM onoff o WHERE hs(o.id)) RETURN
 s1: COMMIT
   s1 <- ok
   s2 <- 1 ; 2
-F202= t|3|3|30|was ; t|4|4|40|was ; t|5|5|50|was
+F204= t|3|3|30|was ; t|4|4|40|was ; t|5|5|50|was
 == (x, true) IN: the plan
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
   s0 <- ok

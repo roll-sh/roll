@@ -12079,7 +12079,7 @@ impl CteState {
         // (Read on by a recheck, it is the statement's all the same.)
         if ctx.rechecks_now() {
             // (Not one that was read before, for whatever row.)
-            let was = ctx.by_recheck.replace(!self.asked);
+            let was = ctx.by_recheck.replace(!self.asked && ctx.begun_over());
             let r = ctx.as_statement(|| self.next(ctx));
             ctx.by_recheck.set(was);
             return r;
@@ -12301,8 +12301,8 @@ struct RecursiveNode {
     gates: super::Gates,
     /// Under EXPLAIN ANALYZE: its two tuplestores as PostgreSQL's would hold them.
     acct: Option<Box<RecursiveAcct>>,
-    /// It was started by a recheck of a row and never read before (`ExecCtx::by_recheck`): 18.6 gives the rows of the first term alone then. Not known
-    /// before it starts.
+    /// It was started by a recheck and never read before (`ExecCtx::by_recheck`): its recursive term reads the working table of the statement's own, which
+    /// is empty, so 18.6 gives the rows of the first term alone. Not known before it starts.
     first_alone: Option<bool>,
 }
 

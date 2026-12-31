@@ -108,6 +108,8 @@ pub struct Recheck<'p> {
     pub asked: &'p Asked,
     pub source: &'p Plan,
     pub sys: bool,
+    /// `ExecCtx::begin_recheck`'s.
+    pub twice: bool,
 }
 
 impl Recheck<'_> {
@@ -117,7 +119,7 @@ impl Recheck<'_> {
     pub fn newer(&self, src: &mut Row, target: (&Table, Option<&[Option<usize>]>, &[u8]), bytes: &bytes::Bytes, ctx: &ExecCtx) -> Result<Option<Row>> {
         let read = self.asked.quals.iter().any(|q| finds(q) || with_by_row(q)).then(|| src.clone());
         let by_row = read.as_ref().filter(|_| self.asked.quals.iter().any(with_by_row)).map(|r| Rc::new(r.clone()));
-        begin(self.asked.secure.iter().chain(&self.asked.quals), src, ctx)?;
+        begin(self.asked.secure.iter().chain(&self.asked.quals), src, self.twice, ctx)?;
         let alike = reads_alike(self.source);
         let fresh = put_newer(src, 0, self.sys, target, bytes, ctx)?;
         // (A policy is asked of the row as it is now, and so is a WITH in it.)
@@ -154,7 +156,7 @@ impl Recheck<'_> {
 
 /// A row is to be asked again: the InitPlans of its conditions `quals` have their values first, if they aren't there yet, the statement's
 /// (EvalPlanQualStart copies the parent's, and has it make them).
-pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, ctx: &ExecCtx) -> Result<()> {
+pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, twice: bool, ctx: &ExecCtx) -> Result<()> {
     if !ctx.makes_init_plans() {
         let mut init = Vec::new();
         quals.for_each(|q| {
@@ -173,7 +175,7 @@ pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, ctx: &
             ctx.eval_subquery(s, row)?;
         }
     }
-    ctx.begin_recheck();
+    ctx.begin_recheck(twice);
     Ok(())
 }
 
@@ -788,7 +790,7 @@ fn partners_stand(plan: &Plan, tests: &[Test], ctx: &ExecCtx) -> Result<bool> {
 pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
     let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::plan_volatile_deep(plan) && !crate::sql::paths::locks_rows(plan);
     let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() else {
-        begin(level_exprs(plan).iter(), row, ctx)?;
+        begin(level_exprs(plan).iter(), row, false, ctx)?;
         let changed = tests.clone();
         let now = ctx.in_recheck(reads_alike(plan) && !secured(plan), || run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
         return Ok(match now {
@@ -805,7 +807,7 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
     let same = |r: &Row| Ok((0..row.len()).all(|c| col(r, c) == row[c]));
     let Some(found) = run(&joined, marks.tests(&read, |_| Test::Reads), ctx, same)? else { return Ok(None) };
     let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, &found));
-    begin(level_exprs(plan).iter(), row, ctx)?;
+    begin(level_exprs(plan).iter(), row, false, ctx)?;
     let now = ctx.in_recheck(reads_alike(plan) && !secured(plan), || run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true)))?;
     Ok(now.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()))
 }

@@ -829,7 +829,7 @@ pub struct ExecCtx<'a> {
     none_joined: Cell<bool>,
     /// A data-modifying WITH's statement runs (`in_with`).
     in_with: Cell<bool>,
-    /// A recheck reads a WITH now that nothing had read before.
+    /// A recheck begun over reads a WITH now that nothing had read before.
     by_recheck: Cell<bool>,
     /// The ANY / ALL sub-selects read a row at a time (`rows_in_turn`), by id; None for one that isn't.
     in_turn: RefCell<HashMap<usize, Option<Rc<RefCell<InTurn>>>>>,
@@ -1268,6 +1268,8 @@ pub struct Run {
     asked_again: HashMap<usize, Rc<Vec<Row>>>,
     /// The rechecks begun, of one row each (there too).
     begun: u32,
+    /// The one that runs was begun over what one had left (there too: `ExecCtx::begun_over`).
+    begun_over: bool,
     ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
     cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
@@ -1808,9 +1810,19 @@ impl<'a> ExecCtx<'a> {
         self.in_with.get()
     }
 
-    /// Another row is to be asked again.
-    pub fn begin_recheck(&self) {
-        self.rechecks.borrow_mut().get_or_insert_default().begun += 1;
+    /// Another row is to be asked again. `twice`: PostgreSQL begins it twice, as ExecDelete does before it locks the row's newest version and in
+    /// EvalPlanQual.
+    pub fn begin_recheck(&self, twice: bool) {
+        let mut rechecks = self.rechecks.borrow_mut();
+        let r = rechecks.get_or_insert_default();
+        r.begun += 1;
+        r.begun_over = twice || r.begun > 1;
+    }
+
+    /// Whether EvalPlanQualBegin found the recheck's state there and copied the statement's parameters into it once more, a recursion's own state among
+    /// them (`RecursiveUnion.wtParam`): one that no recheck has read reads the statement's working table then.
+    fn begun_over(&self) -> bool {
+        self.rechecks.borrow().as_ref().is_some_and(|r| r.begun_over)
     }
 
     /// `f` in state `to`. In a sub-plan's, what sub-plans keep is the rechecks' own; `rechecks` holds the other one.
