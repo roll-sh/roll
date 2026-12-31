@@ -4635,6 +4635,11 @@ impl Store {
         Ok(self.db.query_row("SELECT upload FROM deployments WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten())
     }
 
+    /// Environments with something queued: `(service, env)`.
+    pub fn queued_environments(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.db.query("SELECT DISTINCT service, env FROM deployments WHERE status = 'queued'", params![], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
     /// Uploads no build will read again (the deployment is past building, or never will build):
     /// `(service, deployment, key)`, by deployment, from the one after `after`.
     pub fn spent_uploads(&self, after: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
