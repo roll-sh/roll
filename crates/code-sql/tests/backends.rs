@@ -681,3 +681,42 @@ fn text_with_a_nul_is_the_callers_mistake() {
         });
     }
 }
+
+/// Postgres refuses a text that is too long for an index it's in, which SQLite takes: the caller's mistake too, for a write. Nobody has
+/// such an id, so looking for one finds nothing. What a calculation can't hold is no caller's as far as anybody can tell.
+#[test]
+fn a_name_too_long_for_an_index_is_the_callers_mistake() {
+    // (It doesn't pack, or a longer one would fit.)
+    let mut x = 1u64;
+    let long: String = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        char::from(b'!' + (x >> 57) as u8 % 90)
+    })
+    .take(6000)
+    .collect();
+    for f in each("long") {
+        let db = &f.db;
+        db.ensure_schema(SCHEMA).unwrap();
+        assert_eq!(db.query_row("SELECT v FROM kv WHERE k = ?", [&long], |r| r.get::<_, i64>(0)).optional().unwrap(), None);
+        let insert = |k: &str| db.write(|c| c.execute("INSERT INTO kv (k, v) VALUES (?, 1)", [k]));
+        insert(&long[..2000]).unwrap();
+        // One that isn't in an index has any length.
+        db.execute("INSERT INTO log (what) VALUES (?)", [&long]).unwrap();
+        if db.backend() == Backend::Sqlite {
+            insert(&long).unwrap();
+            continue;
+        }
+        let e = insert(&long).unwrap_err();
+        assert!(e.callers_mistake().is_some_and(|why| why.contains("too long")) && !e.is_unavailable(), "{e}");
+        // One that the database made isn't what anybody sent, whatever that was.
+        let made = "INSERT INTO kv (k, v) SELECT string_agg(md5(CAST(i AS TEXT)), ''), ? FROM generate_series(1, 200) AS i";
+        for e in [db.execute(made, [1i64]).unwrap_err(), db.write(|c| c.execute_many(made, [[1i64]])).unwrap_err()] {
+            assert!(e.callers_mistake().is_none() && e.code() == Some("54000"), "{e}");
+        }
+        // Several statements at once.
+        let e = db.write(|c| c.execute_pipeline(&[("INSERT INTO log (what) VALUES (?)", vec![vec![ValueRef::Text("fine")]]), ("INSERT INTO kv (k, v) VALUES (?, 1)", vec![vec![ValueRef::Text(&long)]])])).unwrap_err();
+        assert!(e.callers_mistake().is_some(), "{e}");
+        let e = db.query_row("SELECT 9223372036854775807 + ?", [1i64], |r| r.get::<_, i64>(0)).unwrap_err();
+        assert!(e.callers_mistake().is_none(), "{e}");
+    }
+}
