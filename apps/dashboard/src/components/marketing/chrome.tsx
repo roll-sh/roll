@@ -41,8 +41,9 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
  *   goes from a trigger into its menu and out the other end; Escape closes it and gives the
  *   focus back.
  * - Below `lg` the menus are one sheet under the bar.
+ * - `night` is for a page that's dark in both themes: the bar and its menus are too.
  */
-export function MarketingHeader() {
+export function MarketingHeader({ night = false }: { night?: boolean }) {
   const stars = useOwnStars();
   const inside = useSignedInHere();
   const { state } = useMarkState();
@@ -171,7 +172,7 @@ export function MarketingHeader() {
         onPointerEnter={stay}
         onPointerLeave={(e) => e.pointerType === "mouse" && leave()}
         onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && close()}
-        className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ${surface}`}
+        className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ${surface} ${night ? "night" : ""}`}
       >
         <div data-titlebar="page" className={`${WRAP} flex h-16 items-center`}>
           <Link href="/" aria-label="roll home" className={`-ml-1 shrink-0 rounded-md p-1 ${FOCUS}`} onPointerEnter={leave}>
@@ -275,12 +276,14 @@ export function MarketingHeader() {
       </header>
 
       {/* The page steps back while a menu is open; a click on it closes the menu. */}
-      <div
-        aria-hidden
-        onClick={close}
-        className={`fixed inset-0 z-40 hidden bg-bg/60 transition-opacity duration-200 motion-reduce:transition-none lg:block ${open ? "opacity-100" : "pointer-events-none opacity-0"}`}
-      />
-      <MobileSheet open={sheet} id="nav-sheet" stars={stars} onNavigate={() => setSheet(false)} />
+      <div className={night ? "night contents" : "contents"}>
+        <div
+          aria-hidden
+          onClick={close}
+          className={`fixed inset-0 z-40 hidden bg-bg/60 transition-opacity duration-200 motion-reduce:transition-none lg:block ${open ? "opacity-100" : "pointer-events-none opacity-0"}`}
+        />
+        <MobileSheet open={sheet} id="nav-sheet" stars={stars} onNavigate={() => setSheet(false)} />
+      </div>
     </>
   );
 }

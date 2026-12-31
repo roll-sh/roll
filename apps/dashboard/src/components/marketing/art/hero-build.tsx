@@ -1,4 +1,4 @@
-import { Box, Database, GitPullRequest, HardDrive, Laptop, Rocket, Server, Zap, type LucideIcon } from "lucide-react";
+import { Database, GitPullRequest, HardDrive, Rocket, Zap, type LucideIcon } from "lucide-react";
 import { Art, Beacon, Check, Chip, Cross, Dither, Glyph, T, Tile, flow, pulse } from "./kit";
 
 /** The pictures on the build-and-run products' own pages (see hero-data.tsx for the rules). */
@@ -193,88 +193,6 @@ export function CodeHero() {
         </Chip>
         <T x={544} y={258} tone="faint" anchor="end" size={8.5}>
           fast-forward, commit ids intact
-        </T>
-      </g>
-    </Art>
-  );
-}
-
-const MACHINES: { icon: LucideIcon; name: string; y: number }[] = [
-  { icon: Laptop, name: "laptop", y: 78 },
-  { icon: Server, name: "build box", y: 204 },
-  { icon: Box, name: "sandbox", y: 318 },
-];
-const THREADS = [
-  { y: 30, from: 78, agent: "Claude Code", state: "working", bar: 96 },
-  { y: 86, from: 78, agent: "Codex", state: "waiting", bar: 70 },
-  { y: 156, from: 204, agent: "Claude Code", state: "working", bar: 84 },
-  { y: 212, from: 204, agent: "Codex", state: "done", bar: 104 },
-  { y: 298, from: 318, agent: "ACP agent", state: "working", bar: 76 },
-] as const;
-
-/** Agents: your machines, the threads running on each, one that delegated, and the one waiting for a yes. */
-export function AgentsHero() {
-  return (
-    <Art w={W} h={H}>
-      <g transform="translate(0 22)">
-        {MACHINES.map((m) => (
-          <g key={m.name}>
-            <Tile cx={38} cy={m.y} s={44} icon={m.icon} line="stroke-subtle" ink="text-fg" />
-            <T x={16} y={m.y + 38} tone="faint" size={8.5}>
-              {m.name}
-            </T>
-          </g>
-        ))}
-        {THREADS.map((t, i) => {
-          const waiting = t.state === "waiting";
-          const cy = t.y + 20;
-          return (
-            <g key={t.y}>
-              <path
-                d={`M60,${t.from} C104,${t.from} 100,${cy} 144,${cy}`}
-                className={waiting ? "stroke-accent/70" : "stroke-subtle"}
-                strokeDasharray={t.state === "done" ? undefined : "3 4"}
-                {...(t.state === "done" ? {} : flow(1.5 + i * 0.25, 7))}
-              />
-              <rect x={144} y={t.y} width={214} height={40} rx={10} className={waiting ? "fill-panel stroke-accent/70" : "fill-panel stroke-line-2"} />
-              <T x={172} y={t.y + 17} tone={waiting ? "fg" : "muted"} size={9.5}>
-                {t.agent}
-              </T>
-              <rect x={172} y={t.y + 25} width={t.bar} height={3} rx={1.5} className="fill-line-2" />
-              <T x={346} y={t.y + 24} tone={waiting ? "accent" : "faint"} anchor="end" size={8.5}>
-                {waiting ? "needs you" : t.state}
-              </T>
-              {waiting ? (
-                <Beacon cx={158} cy={cy} r={2.8} />
-              ) : t.state === "done" ? (
-                <Check cx={158} cy={cy} s={2.8} className="stroke-muted" />
-              ) : (
-                <circle cx={158} cy={cy} r={2.8} className="fill-muted" {...pulse(1.8, i * 0.4)} />
-              )}
-            </g>
-          );
-        })}
-
-        <path d="M358,106 H392" className="stroke-accent/70" />
-        <rect x={392} y={70} width={152} height={72} rx={10} className="fill-panel stroke-subtle" />
-        <T x={406} y={92} tone="fg" size={9.5}>
-          Run the migration?
-        </T>
-        <Chip x={406} y={106} w={62} h={22} tone="fg" line="stroke-accent" size={8.5}>
-          Approve
-        </Chip>
-        <Chip x={474} y={106} w={48} h={22} tone="muted" size={8.5}>
-          Deny
-        </Chip>
-
-        <path d="M358,176 C378,176 376,186 396,186" className="stroke-subtle" strokeDasharray="3 4" {...flow(1.6, 7)} />
-        <rect x={396} y={166} width={148} height={40} rx={10} strokeDasharray="4 3" className="fill-panel stroke-line-2" />
-        <circle cx={410} cy={186} r={2.8} className="fill-muted" {...pulse(1.8, 0.6)} />
-        <T x={424} y={183} tone="muted" size={9.5}>
-          Codex
-        </T>
-        <T x={424} y={197} tone="faint" size={8.5}>
-          delegated: write tests
         </T>
       </g>
     </Art>

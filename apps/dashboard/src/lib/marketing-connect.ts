@@ -350,15 +350,6 @@ roll code watch acme/web                # one line per landing`,
 id=$(roll code work claim acme/web --agent a7)`,
     },
   ],
-  // docs/code/agents.md.
-  agents: [
-    {
-      label: "roll agent",
-      lang: "sh",
-      code: `roll agent login     # a device login; this machine gets a name
-roll agent up        # offers the providers installed here to roll`,
-    },
-  ],
   // docs/secrets.md and docs/secrets/platforms.md.
   secrets: [
     {

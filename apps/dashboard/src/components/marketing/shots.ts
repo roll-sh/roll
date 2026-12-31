@@ -143,7 +143,6 @@ const FOR: Partial<Record<string, ShotName>> = {
   streams: "streams",
   apps: "service",
   code: "code",
-  agents: "agents",
   secrets: "secrets",
 };
 

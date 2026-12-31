@@ -129,7 +129,7 @@ export interface Product {
   facts?: Fact[];
   /** Where the facts were measured, and how. */
   factsNote?: string;
-  visual?: "branch" | "zero" | "queue" | "agents" | "stream";
+  visual?: "branch" | "zero" | "queue" | "stream";
   /** What isn't there yet, said plainly. */
   status?: string;
 }
@@ -597,7 +597,6 @@ export const PRODUCTS: Product[] = [
       },
     ],
     dashboard: "/dashboard/agents",
-    visual: "agents",
   },
   {
     slug: "secrets",
