@@ -280,7 +280,7 @@ async fn a_deleted_bucket_says_who_is_limited_to_its_name() {
 
     // A token hears their names if it may list keys, which one for some buckets may not.
     let rule = |resources: Value| json!([{ "product": "storage", "resources": resources, "actions": { "read": "allow", "delete": "allow" } }]);
-    for (resources, by) in [(json!(["photos"]), json!({ "keys": [], "roles": [], "others": 4 })), (json!("*"), gone["named_by"].clone())] {
+    for (resources, by) in [(json!([{ "id": "photos" }]), json!({ "keys": [], "roles": [], "others": 4 })), (json!("*"), gone["named_by"].clone())] {
         t.bucket("photos").await;
         let api = as_scope(&t, rule(resources.clone()), None).await;
         let r = t.http.delete(format!("{api}/v1/storage/buckets/photos")).send().await.unwrap();
