@@ -2513,7 +2513,13 @@ fn link_headers(mut r: Response) -> Response {
     r
 }
 
-async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
+async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, req: Request) -> R {
+    // The hook first, then what was sent to it.
+    apps.hook_live(&id, &env, &token).await?;
+    let b = match <Bytes as axum::extract::FromRequest<()>>::from_request(req, &()).await {
+        Ok(b) => b,
+        Err(e) => return Ok(e.into_response()),
+    };
     // A repository's webhook: JSON, or GitHub's default form encoding (`payload=<JSON>`), and
     // the event its platform names. Anything else is a plain deploy.
     let event = ["x-github-event", "x-gitlab-event", "x-event-key"].iter().find_map(|h| headers.get(*h)).and_then(|v| v.to_str().ok()).map(str::to_string);

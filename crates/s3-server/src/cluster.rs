@@ -1074,9 +1074,6 @@ impl StorageNode {
                     return Err(if asked { Lost::Unheard(e) } else { Lost::Unasked(e) });
                 }
                 _ => {
-                    if resp.status() == StatusCode::LOOP_DETECTED {
-                        self.cluster.forget_now(KEY);
-                    }
                     // (An owner that is unavailable hasn't taken it, or not for sure.)
                     asked = true;
                     self.pause(unavailable_for(&resp).unwrap_or(Duration::from_millis(100)))

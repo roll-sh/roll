@@ -92,8 +92,8 @@
 .ad-asks input:focus { border-color: var(--accent); }
 .ad-asks input::placeholder { color: var(--subtle); }
 
-.ad-tiles { display: grid; grid-template-columns: repeat(var(--columns), 1fr); gap: 4px; }
-.ad-field .ad-tiles button { flex-direction: column; gap: 9px; height: 78px; border-radius: 10px; font-size: 13px; color: var(--soft); white-space: nowrap; }
+.ad-tiles { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 4px; }
+.ad-field .ad-tiles button { flex-direction: column; gap: 9px; height: 78px; padding: 0; border-radius: 10px; font-size: 13px; color: var(--soft); white-space: nowrap; }
 .ad-pick:not([data-cursor]):hover { background: color-mix(in oklab, var(--fg) 4%, transparent); }
 .ad-field .ad-tiles button:hover { background: color-mix(in oklab, var(--fg) 4%, transparent); }
 .ad-field .ad-tiles button[data-cursor] { background: color-mix(in oklab, var(--fg) 7%, transparent); color: var(--fg); }

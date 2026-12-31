@@ -9,9 +9,10 @@ import type { RepoPick } from "@/lib/project-repos";
 import { TEMPLATES, type Template } from "@/lib/templates";
 import { ago } from "@/lib/time";
 import type { ResourceKind } from "@/lib/workspace-api";
-import { KIND_LABEL, resourceKey, type Like, type ResourceView } from "@/lib/workspace-resources";
+import { CREATABLE, KIND_LABEL, resourceKey, type Like, type ResourceView } from "@/lib/workspace-resources";
 import type { CardKind } from "../../resource/page";
 import { read, type Given } from "../../resource/pasted";
+import { few } from "../settings/words";
 
 /** What the field looks through, when that isn't everything. `code`: what an app is made from; `repo`: a repository's own card. */
 export type Scope = "code" | "repo" | "mcp" | "more";
@@ -77,9 +78,10 @@ export function unique(name: string, taken: ReadonlySet<string>) {
 }
 
 /** In the order they're reached for. */
-export type Tile = Exclude<ResourceKind, "service"> | "secrets" | "function";
-export const TILES: readonly Tile[] = ["postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "ci", "mcp_upstream"];
+export type Tile = ResourceKind | "secrets" | "function";
+export const TILES: readonly Tile[] = ["service", "postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "ci", "mcp_upstream"];
 const said: Record<Tile, [title: string, sub: string, words: string]> = {
+  service: ["App", "Your code, on a URL", "app"],
   postgres: ["Postgres", "Database", "postgresql database sql pg db relational"],
   redis: ["Redis", "Cache", "valkey cache database db key value"],
   sqlite: ["SQLite", "Small databases", "sqlite libsql turso d1 database sql db file edge"],
@@ -100,7 +102,7 @@ const said: Record<Tile, [title: string, sub: string, words: string]> = {
 export function tileItem(tile: Tile, asks: boolean): Item {
   const ask = asks && tile === "secrets";
   const [title, sub, words] = said[tile];
-  const scope = tile === "repo" ? "repo" : tile === "mcp_upstream" ? "mcp" : undefined;
+  const scope = tile === "service" ? "code" : tile === "repo" ? "repo" : tile === "mcp_upstream" ? "mcp" : undefined;
   return {
     id: "new:" + tile,
     kind: tile === "function" ? "service" : tile,
@@ -155,8 +157,10 @@ export const ownCode: readonly Item[] = [
   { id: "own:folder", kind: "service", icon: "folder", title: "A folder", sub: "From this computer", words: "directory upload local", act: "Choose", does: { type: "folder" } },
 ];
 /** What stands under the kinds as well, for whoever types it. */
-const aFile: Item = { id: "own:file", kind: "service", icon: "file", title: "Compose or .env file", sub: "From this computer", words: "env dotenv docker docker-compose yml yaml", act: "Choose", does: { type: "choose" } };
-const starter: Item = { id: "starter", kind: "repo", title: "A new app from a starter", sub: "Makes its repository too", words: "starter template new hono express fastapi", act: "Choose", does: { type: "sheet", sheet: "starter" } };
+export const aFile: Item = { id: "own:file", kind: "service", icon: "file", title: "Compose or .env file", sub: "From this computer", words: "env dotenv docker docker-compose yml yaml", act: "Choose", does: { type: "choose" } };
+export const starter: Item = { id: "starter", kind: "repo", title: "A new app from a starter", sub: "Makes its repository too", words: "starter template new hono express fastapi", act: "Choose", does: { type: "sheet", sheet: "starter" } };
+/** The way to those that are ready to run, from where an app's code is asked for. */
+export const templatesItem = (ready: readonly Template[]): Item => ({ id: "own:templates", kind: "service", logo: templateItem(ready[0]).logo, title: "Something ready to run", sub: few(ready.map((t) => t.name), 2), act: "Choose", does: { type: "look", scope: "more" } });
 const serverItem = (s: KnownServer): Item => ({ id: "server:" + s.id, kind: "mcp_upstream", logo: mcpLogo(s.url), title: s.name, sub: s.about, words: "mcp server", act: s.client === "auto" ? "Add" : "Set up", does: { type: "server", server: s } });
 
 /** Any other: its form asks for the address, and for a key or a sign-in where it wants one. */
@@ -301,7 +305,8 @@ export function find(typed: string, { tiles, asks, takes, own, code, templates, 
   if (!text) return [];
   const [, first = "", called = ""] = /^(\S+)\s+(.+)$/.exec(text) ?? [];
   const like = (kind: ResourceKind): Like | undefined => (kind === "postgres" ? versionIn(called, versions) : kind === "nosql" && /^(scylla|cass)/.test(first || text) ? { dialect: (first || text)[0] === "s" ? "scylla" : "cassandra" } : undefined);
-  const kinds = tiles.map((t) => tileItem(t, asks)).map((k): Item => (k.does.type === "make" ? { ...k, does: { ...k.does, like: like(k.does.kind) } } : k));
+  // An app is found as their own code, by all that people call one.
+  const kinds = tiles.filter((t) => t !== "service").map((t) => tileItem(t, asks)).map((k): Item => (k.does.type === "make" ? { ...k, does: { ...k.does, like: like(k.does.kind) } } : k));
   const named = called
     ? kinds.flatMap((k): Item[] => {
         if (k.does.type !== "make" || score(k, first) < 2) return [];
@@ -343,12 +348,15 @@ const UNRELEASED: ReadonlySet<Tile> = new Set<Tile>(["sqlite", "mysql"]);
 export function absent(typed: string, off: ReadonlySet<ResourceKind> = new Set()): string | undefined {
   const [word] = typed.trim().toLowerCase().split(/[\s:]/);
   if (word.length < 3) return;
-  const tile = TILES.find((t) => off.has(t as ResourceKind) && !UNRELEASED.has(t) && score(tileItem(t, false), word) >= 2);
+  const tile = TILES.find((t) => t !== "service" && off.has(t as ResourceKind) && !UNRELEASED.has(t) && score(tileItem(t, false), word) >= 2);
   return tile ? said[tile][0] : off.has("service") && (appWords.includes(word) || /^(functions?|templates?|docker|images?)$/.test(word)) ? "apps" : undefined;
 }
 
-/** Said of what people look for here and this rolld doesn't run. */
-export const notYet = (names: readonly string[]) => (names.length ? `${names.join(" and ").replace(/^./, (c) => c.toUpperCase())} ${names.length > 1 || names[0] === "apps" ? "aren't" : "isn't"} available here yet.` : undefined);
+/** The kinds whose product is only open to roll's own admins for now, as the tiles call them. */
+export const closedTo = (refused: ReadonlySet<ResourceKind> = new Set()) => CREATABLE.filter((k) => refused.has(k) && !UNRELEASED.has(k)).map((k) => (k === "service" ? "apps" : said[k][0]));
+
+/** Said of what people look for here and can't have. */
+export const notYet = (names: readonly string[]) => (names.length ? `${few(names, names.length).replace(/^./, (c) => c.toUpperCase())} ${names.length > 1 || names[0] === "apps" ? "aren't" : "isn't"} available here yet.` : undefined);
 
 /** What there is besides: what's been made and is on no canvas, and what's ready to run. */
 export const more = ({ loose, templates, ready = TEMPLATES, starters }: Pick<Things, "loose" | "templates" | "ready" | "starters">): Item[] => [...(templates ? [...ready.map(templateItem), ...(starters ? [starter] : [])].map((i) => ({ ...i, under: "Ready to run" })) : []), ...loose.map((v) => ({ ...looseItem(v), hint: undefined, under: "In no project" }))];

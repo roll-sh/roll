@@ -1752,6 +1752,11 @@ async fn a_changed_client_holds_its_connection_for_its_person() {
             async move { axum::Json(json!({ "client_id": id, "client_name": "Agent", "redirect_uris": ["http://127.0.0.1:43120/cb"], "software_id": "agent", "software_version": v })) }
         }),
     );
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let docs = docs.fallback({
+        let read = read.clone();
+        move || async move { read.store(true, std::sync::atomic::Ordering::SeqCst) }
+    });
     tokio::spawn(async move { axum::serve(listener, docs).await.unwrap() });
     let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
     let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
@@ -1775,6 +1780,9 @@ async fn a_changed_client_holds_its_connection_for_its_person() {
         let d = &d;
         async move { d.call(&token, Method::GET, "/v1/workspace/projects", None).await }
     };
+    // A client that nobody connected has nothing to refresh, and its document isn't read for that.
+    let (s, e) = refresh(format!("{base}/other.json"), "rlor_none".into()).await;
+    assert_eq!((s, read.load(std::sync::atomic::Ordering::SeqCst)), (StatusCode::BAD_REQUEST, false), "{e}");
     let tokens = connect(id.clone(), "http://127.0.0.1:43120/cb").await;
     let grant = tokens["grant_id"].as_str().unwrap().to_string();
 
@@ -9906,6 +9914,20 @@ fn with_environments(r: &mut Resolvers, project: Arc<std::sync::OnceLock<String>
     r.project_fn("apps", move |id: &str| Ok(id.starts_with("svc_").then(|| project.get().cloned()).flatten()));
     r.protected_whole("apps", |id: &str| Some(envs(id).iter().any(|e| e.name == "production")));
     r.person_reach_fn("code", |_: &roll_auth::SignedIn, _: &str, _| true);
+}
+
+/// What `GET …/can` says may be made here is what Add offers: an MCP server too, which no `ROLL_PRODUCTS`
+/// names, and a Tasks server for roll's own admins alone, as its route has it.
+#[tokio::test]
+async fn can_names_every_kind_there_is_to_make() {
+    let d = Daemon::with_resolvers(0, |c| c.products = ["redis", "tasks"].map(String::from).to_vec(), |_| {});
+    d.people.add("usr_ada", "ada");
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    let path = format!("/v1/workspace/projects/{}/can", p["id"].as_str().unwrap());
+    let (_, ada) = d.as_user("usr_ada", Method::GET, &path, None).await;
+    assert_eq!(ada["project"]["create"], json!(["redis", "mcp_upstream"]), "{ada}");
+    let (_, operator) = d.call(OPERATOR, Method::GET, &path, None).await;
+    assert_eq!(operator["project"]["create"], json!(["redis", "tasks", "mcp_upstream"]), "{operator}");
 }
 
 /// `GET …/can` (docs/workspace.md, "What you may do here") says what the gate would: for an owner, a

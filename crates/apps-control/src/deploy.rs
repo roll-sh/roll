@@ -3442,6 +3442,16 @@ impl Apps {
         }
     }
 
+    /// Whoever asked for a deployment wakes its environment's worker once it's written. Gone by then (their connection broke),
+    /// nobody did: each minute, the service's owner wakes those that have something queued.
+    pub async fn wake_queued(self: &Arc<Self>) {
+        for (service, env) in self.db(|s| s.queued_environments()).await.unwrap_or_default() {
+            if self.owns(&service) {
+                self.kick(&service, &env);
+            }
+        }
+    }
+
     /// Uploads of owned services that no build will read: of deploys that ended (canceled,
     /// replaced or failed, their environment removed) with nobody left who built from them. Each
     /// minute, on the service's owner; a deleted service's go with it.
@@ -3912,6 +3922,7 @@ impl Apps {
             }
             if n.is_multiple_of(60) {
                 self.sweep_uploads().await;
+                self.wake_queued().await;
                 for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
                     self.judge_alerts(&l).await;
                     self.note_new_errors(&l).await;
