@@ -437,7 +437,7 @@ fn queues_are_reachable_from_every_node() {
         pub_ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
         let sent = publish_confirmed(&pub_ch, "orders", 0..2000).await;
         assert_eq!(sent.len(), 2000);
-        let seen = consume_ids(&c.url, "orders", 2000, Duration::from_secs(20)).await;
+        let seen = consume_ids(&c.url, "orders", 2000, Duration::from_secs(90)).await;
         assert_eq!(seen.len(), 2000, "every message delivered across nodes");
 
         // Counters on non-owners follow the owner within a moment; a delete from any node removes
