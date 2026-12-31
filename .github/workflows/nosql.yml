@@ -20,9 +20,35 @@ env:
   SEAWEEDFS_IMAGE: chrislusf/seaweedfs:4.50@sha256:c2658820e763294a9e9de7b36c81e59b879e3459148351aee4e31a126ca64860
 
 jobs:
+  # What `scripts/test-nosql.sh --force --unit` runs, in parts side by side, each on a machine of its
+  # own: in one job it doesn't end within an hour without a cache. A check added there goes here too.
   unit:
+    name: unit (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: build
+            run: cargo build $CRATES -p rolld -p roll-cli
+          - part: clippy
+            run: |
+              cargo clippy $CRATES --all-targets --all-features -- -D warnings
+              cargo clippy -p rolld -p roll-cli --all-targets -- -D warnings
+          - part: crates
+            run: cargo test $CRATES --all-features
+          - part: cli
+            run: cargo test -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+          - part: rolld
+            run: cargo test -p rolld --test nosql
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Without a cache the longest part takes about half of this.
+    timeout-minutes: 60
+    env:
+      CRATES: >-
+        -p nosql-types -p nosql-proto -p nosql-cql -p nosql-storage -p nosql-engine -p nosql-alternator
+        -p nosql-server -p nosql-control -p nosql-sstable-import
+      # Nothing the build makes is run, so it does without what only a backtrace needs.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.part == 'build' && '0' || 'line-tables-only' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -30,9 +56,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.part }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: scripts/test-nosql.sh --force --unit
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - run: ${{ matrix.run }}
 
   references:
     # The packed host binaries and the image must use the same libc.
@@ -95,9 +124,25 @@ jobs:
             target/nosql-conformance/*.txt
             target/nosql-conformance/out/*.log
 
+  # Storage, branches, restore, the servers, the control plane, rolld and the CLI on S3.
   s3:
+    name: s3 (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: crates
+            run: |
+              cargo test -p nosql-storage
+              cargo test -p nosql-server --test node --test rest --test http --test alternator --test drivers
+              cargo test -p nosql-alternator --tests
+              cargo test -p nosql-control --tests
+          - part: cli
+            run: cargo test -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+          - part: rolld
+            run: cargo test -p rolld --test nosql
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       AWS_ACCESS_KEY_ID: roll
       AWS_SECRET_ACCESS_KEY: roll
@@ -109,6 +154,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.part }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: S3 object store (SeaweedFS)
@@ -116,11 +162,6 @@ jobs:
           docker run -d --name seaweed -p 8333:8333 "$SEAWEEDFS_IMAGE" server -s3
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && break; sleep 1; done
           docker exec seaweed sh -c 'echo "s3.bucket.create -name roll-e2e" | weed shell'
-      - name: Storage, branches, restore, the servers, the control plane and rolld on S3
-        run: |
-          cargo test -p nosql-storage
-          cargo test -p nosql-server --test node --test rest --test http --test alternator --test drivers
-          cargo test -p nosql-alternator --tests
-          cargo test -p nosql-control --tests
-          cargo test -p rolld --test nosql
-          cargo test -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - run: ${{ matrix.run }}

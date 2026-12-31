@@ -25,9 +25,30 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
+  # What `scripts/test-search.sh --force --unit` runs, in parts side by side, each on a machine of its
+  # own: in one job it doesn't end within an hour without a cache. A check added there goes here too.
   unit:
+    name: unit (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: build
+            run: cargo build $CRATES -p rolld -p roll-cli
+          - part: clippy
+            run: cargo clippy $CRATES -p rolld -p roll-cli --all-targets -- -D warnings
+          - part: crates
+            run: cargo test $CRATES
+          - part: rolld
+            run: cargo test -p rolld --bins --test node --test auth
+          - part: cli
+            run: cargo test -p roll-cli --bins --test search
     runs-on: ubuntu-latest
+    # Without a cache the longest part takes about half of this.
     timeout-minutes: 60
+    env:
+      # Nothing the build makes is run, so it does without what only a backtrace needs.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.part == 'build' && '0' || 'line-tables-only' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -36,11 +57,28 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Building rolld takes more than the runner's memory: without this it is ended (exit 143).
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - name: The crates of search
+        run: echo "CRATES=$(printf -- '-p %s ' $(basename -a crates/search-*/ crates/roll-otlp crates/roll-net))" >> "$GITHUB_ENV"
+      - run: ${{ matrix.run }}
+
+  # The dashboard's search helpers and the Playground's Chat, the last of the script's `--unit`.
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-web
         with:
           filter: dashboard...
-      - run: scripts/test-search.sh --force --unit
+      - run: >-
+          pnpm --filter dashboard exec vitest run src/lib/search-console.test.ts src/lib/search-docs.test.ts
+          src/lib/search-playground.test.ts src/lib/search-audit.test.ts src/lib/search-chat.test.ts
+          src/components/search/playground-chat.test.tsx
 
   yaml:
     runs-on: ubuntu-latest
@@ -165,7 +203,7 @@ jobs:
   # the Actions tab.
   report:
     if: failure() && github.event_name == 'schedule'
-    needs: [unit, yaml, differential, clients, s3]
+    needs: [unit, web, yaml, differential, clients, s3]
     runs-on: ubuntu-latest
     permissions:
       issues: write
