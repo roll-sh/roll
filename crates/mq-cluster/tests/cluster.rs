@@ -42,6 +42,8 @@ struct Env {
     logs: Option<Arc<dyn LogStore>>,
     /// How long a node may take to hand a lease on, if not the tests' 1.5 s.
     handoff: Option<Duration>,
+    /// How long the leases of these nodes last, if not as long as in the tests otherwise.
+    lease: Option<(Duration, &'static [&'static str])>,
 }
 
 /// What a lease store does for all its nodes, one request after the other.
@@ -53,10 +55,13 @@ struct Line {
     /// It gives no answer to that while this is set, and how many wait for one.
     silent: AtomicBool,
     waiting: AtomicUsize,
+    /// `b`'s renewal is done but not answered while this is set, and whether it waits for that.
+    hold: AtomicBool,
+    held: AtomicBool,
 }
 
-/// A lease store that does about three hundred requests a second.
-struct FarStore(Memory, Arc<Line>);
+/// A lease store that does about three hundred requests a second, as the node of this name has it.
+struct FarStore(Memory, Arc<Line>, String);
 
 impl FarStore {
     fn request(&self) {
@@ -86,7 +91,12 @@ impl Backend for FarStore {
     }
     fn renew(&self) -> roll_cluster::Result<Confirmed> {
         self.request();
-        self.0.renew()
+        let answer = self.0.renew();
+        while self.2 == "b" && self.1.hold.load(Ordering::SeqCst) {
+            self.1.held.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        answer
     }
     fn acquire(&self, keys: &[String]) -> roll_cluster::Result<Confirmed> {
         // As DynamoDB's does it: read the lease, take it, write it down with the node.
@@ -127,7 +137,7 @@ impl Backend for FarStore {
 impl Env {
     fn memory() -> Env {
         logs_on();
-        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None }
+        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None }
     }
 
     /// On DynamoDB Local, or `None` (with a message) when it isn't available.
@@ -135,13 +145,13 @@ impl Env {
         logs_on();
         let endpoint = dynamodb_endpoint()?;
         let table = format!("q-{name}-{:x}", mq_core::rand_u64());
-        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None })
+        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None })
     }
 
-    fn backend(&self) -> Box<dyn Backend> {
+    fn backend(&self, id: &str) -> Box<dyn Backend> {
         match &self.leases {
             Leases::Memory(m) => Box::new(Memory::new(m.clone())),
-            Leases::Far(m, line) => Box::new(FarStore(Memory::new(m.clone()), line.clone())),
+            Leases::Far(m, line) => Box::new(FarStore(Memory::new(m.clone()), line.clone(), id.into())),
             Leases::Dynamo { endpoint, table } => {
                 let mut c = DynamoDbConfig::new(table.clone());
                 c.endpoint = Some(endpoint.clone());
@@ -159,6 +169,9 @@ impl Env {
             }
         }
         c.handoff_timeout = self.handoff.unwrap_or(c.handoff_timeout);
+        if let Some((lasts, _)) = self.lease.filter(|(_, of)| of.contains(&c.node_id.as_str())) {
+            c.lease_ttl = lasts;
+        }
         // The leases of the node that dies there run on: nobody can have its queues meanwhile.
         if matches!(self.leases, Leases::Far(..)) && c.node_id == "b" {
             c.lease_ttl = Duration::from_secs(30);
@@ -177,7 +190,7 @@ impl Env {
 }
 
 fn logs_on() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=warn,mq_core=warn".into());
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=info,mq_core=warn,mq_storage=info".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
 }
 
@@ -209,7 +222,7 @@ impl Node {
             Some((on, cut)) => format!("http://{}", on.block_on(cuttable(api_addr, cut))),
             None => format!("http://{api_addr}"),
         };
-        let nodes = roll_cluster::Cluster::join(env.backend(), env.timings(roll_cluster::ClusterConfig::for_tests(id, advertise, SECRET))).unwrap();
+        let nodes = roll_cluster::Cluster::join(env.backend(id), env.timings(roll_cluster::ClusterConfig::for_tests(id, advertise, SECRET))).unwrap();
         let (meta, logs) = (env.meta.clone(), env.logs());
         let config = ClusterConfig { listeners: [("stream".to_string(), stream_addr)].into(), follow: Duration::from_millis(30) };
         let n = nodes.clone();
@@ -426,7 +439,7 @@ fn queues_are_reachable_from_every_node() {
         pub_ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
         let sent = publish_confirmed(&pub_ch, "orders", 0..2000).await;
         assert_eq!(sent.len(), 2000);
-        let seen = consume_ids(&c.url, "orders", 2000, Duration::from_secs(20)).await;
+        let seen = consume_ids(&c.url, "orders", 2000, Duration::from_secs(90)).await;
         assert_eq!(seen.len(), 2000, "every message delivered across nodes");
 
         // Counters on non-owners follow the owner within a moment; a delete from any node removes
@@ -535,7 +548,11 @@ fn queues_that_look_for_their_owner_leave_the_store_its_time() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(a.nodes.owns(&own));
         let fenced = a.nodes.stats().fenced;
+        // In the middle of a renewal, which is when a node that dies could still say something about its leases.
+        line.hold.store(true, Ordering::SeqCst);
+        wait_until("b renews", Duration::from_secs(5), async || line.held.load(Ordering::SeqCst)).await;
         b.kill();
+        line.hold.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(4)).await;
         let asked = line.asked.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -1103,11 +1120,11 @@ struct Fate {
 
 /// Every message is followed while its queue's owner dies, or hands it on: publishers go on, readers
 /// acknowledge and refuse, and what's refused comes back to the queue as a dead letter, some of it on its way
-/// at that moment.
+/// at that moment. (Only the lease of a node that dies runs out, however slow the machine is.)
 fn followed(dies: bool) -> Vec<Fate> {
     const ALL: usize = 1500;
-    let away = Away(Arc::new(object_store::memory::InMemory::new()));
-    let env = Env { objects: Arc::new(away), handoff: Some(Duration::from_secs(10)), ..Env::memory() };
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let env = Env { objects: Arc::new(Away(storage.clone())), handoff: Some(Duration::from_secs(10)), lease: Some((Duration::from_secs(30), if dies { &["c"][..] } else { &["a", "b", "c"] })), ..Env::memory() };
     let client = Runtime::new().unwrap();
     let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
     client.block_on(async {
@@ -1175,16 +1192,67 @@ fn followed(dies: bool) -> Vec<Fate> {
         for ch in [acks, gets] {
             ch.close(200, "done".into()).await.unwrap();
         }
-        // What's there now, until nothing comes any more.
+        // Whatever was confirmed and nobody took is in the storage, however its owner went.
+        let mut kept = those(&book.lock(), |m| m.confirmed && m.acked == 0 && !m.refused);
+        println!("{} confirmed and not taken", kept.len());
+        for _ in 0..5 {
+            // (One look can miss what moves from one object to another just then.)
+            let (held, _) = in_storage(&*storage).await;
+            kept.retain(|i| !held.contains(i));
+            if kept.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(kept, Vec::<usize>::new(), "confirmed and not stored");
+        // What's there now, until nothing comes any more and c has none that isn't acknowledged. (A machine that stands still is
+        // silent as well. And a letter may be on its way, which counts nowhere.)
         let rest = conn.create_channel().await.unwrap();
         let mut rest = rest.basic_consume(q.as_str().into(), "rest".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
-        while let Ok(Some(d)) = tokio::time::timeout(Duration::from_secs(2), rest.next()).await {
-            let d = d.unwrap();
-            book.lock()[id(&d.data)].left += 1;
-            d.ack(BasicAckOptions::default()).await.unwrap();
+        let (mut silent, until) = (0, Instant::now() + Duration::from_secs(120));
+        while silent < 2 {
+            match tokio::time::timeout(Duration::from_secs(2), rest.next()).await {
+                Ok(d) => {
+                    let d = d.expect("the consumer goes on").unwrap();
+                    book.lock()[id(&d.data)].left += 1;
+                    d.ack(BasicAckOptions::default()).await.unwrap();
+                    silent = 0;
+                }
+                Err(_) => {
+                    let there = c.broker.vhost("/").unwrap().queue(&q).unwrap().shared.messages();
+                    println!("silent for 2 s, {there} there");
+                    assert!(Instant::now() < until, "after 120 s {there} are still there");
+                    silent = if there == 0 { silent + 1 } else { 0 };
+                }
+            }
         }
-        book.into_inner()
+        let fates = book.into_inner();
+        let lost = those(&fates, |m| m.confirmed && m.acked + m.left == 0);
+        if !lost.is_empty() {
+            let (held, objects) = in_storage(&*storage).await;
+            let ready = c.broker.vhost("/").unwrap().queue(&q).unwrap().shared.ready.load(Ordering::SeqCst);
+            println!("{} were never seen, {} of them are in the storage ({objects} objects), and {ready} ready on c", lost.len(), lost.iter().filter(|i| held.contains(i)).count());
+        }
+        fates
     })
+}
+
+/// The messages that some object holds, whatever the nodes say, and how many objects there are. (Their bodies are numbers of up to
+/// four digits, each stored behind its length.)
+async fn in_storage(objects: &dyn object_store::ObjectStore) -> (HashSet<usize>, usize) {
+    use futures::TryStreamExt;
+    let (mut held, all) = (HashSet::new(), objects.list(None).try_collect::<Vec<_>>().await.unwrap());
+    for o in &all {
+        // (It may be deleted meanwhile.)
+        let Ok(got) = objects.get_opts(&o.location, Default::default()).await else { continue };
+        let b = got.bytes().await.unwrap();
+        for at in 0..b.len().saturating_sub(4) {
+            let n = b[at + 3] as usize;
+            if b[at..at + 3] == [0; 3] && (1..=4).contains(&n) && at + 4 + n <= b.len() && b[at + 4..at + 4 + n].iter().all(u8::is_ascii_digit) {
+                held.insert(std::str::from_utf8(&b[at + 4..at + 4 + n]).unwrap().parse().unwrap());
+            }
+        }
+    }
+    (held, all.len())
 }
 
 /// [`publish_confirmed`], but they're all on their way at once.

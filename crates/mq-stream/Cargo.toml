@@ -22,6 +22,7 @@ tracing.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 futures.workspace = true
 lapin.workspace = true
 rabbitmq-stream-client.workspace = true
