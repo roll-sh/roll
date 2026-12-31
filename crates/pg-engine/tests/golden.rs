@@ -15,7 +15,7 @@ mod common;
 
 use common::pgclient::PgClient;
 use common::{
-    engine_fcall, engine_query, open_store, parse_fcall, render, set_raw_order,
+    Event, engine_fcall, engine_query, open_store, parse_fcall, render, set_raw_order,
     statements, wants_raw_order,
 };
 use std::path::{Path, PathBuf};
@@ -113,6 +113,8 @@ fn run_engine(path: &Path) -> String {
         };
         out.push_str(&render(&stmt, &ev));
     }
+    // (The engine's own marks in names never show.)
+    assert!(!out.contains('\0'), "{}: a NUL in the output", path.display());
     out
 }
 
@@ -301,7 +303,31 @@ fn golden_wire() {
     }
 }
 
+/// What the server has besides the files' databases: roles, databases and tablespaces, which the next file on it
+/// would list.
+fn shared_objects(admin: &mut PgClient) -> Vec<String> {
+    const LIST: &str = "SELECT 'role ' || rolname FROM pg_roles WHERE rolname !~ '^pg_' AND rolname <> 'postgres' UNION ALL SELECT 'tablespace ' || spcname FROM pg_tablespace WHERE oid >= 16384
+        UNION ALL SELECT 'database ' || datname FROM pg_database WHERE oid >= 16384 ORDER BY 1";
+    let r = admin.simple_query(LIST).unwrap();
+    let rows = r.iter().filter_map(|e| match e {
+        Event::Result { rows, .. } => Some(rows),
+        _ => None,
+    });
+    rows.flatten().filter_map(|r| r[0].clone()).collect()
+}
+
+/// `run_file`, and that the file drops the roles, databases and tablespaces it makes.
 fn run_wire(addr: &str, path: &Path) -> String {
+    let mut admin = PgClient::connect(addr, "postgres", "pw", "postgres").expect("connect to the engine");
+    let before = shared_objects(&mut admin);
+    let mut out = run_file(addr, path);
+    for x in shared_objects(&mut admin).iter().filter(|x| !before.contains(x)) {
+        out.push_str(&format!("(LEFT BEHIND by this file, which has to drop it: {x})\n"));
+    }
+    out
+}
+
+fn run_file(addr: &str, path: &Path) -> String {
     let db = db_name(path);
     let src = std::fs::read_to_string(path).unwrap();
     {

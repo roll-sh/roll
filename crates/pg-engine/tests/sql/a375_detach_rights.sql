@@ -1,0 +1,20 @@
+-- DETACH of a partition that rows refer to shows their key to who may read it: SELECT on each of its columns, or on the table. (Who may not: tests/object_rights.rs.)
+create role a375dq_o; create role a375dq_x;
+create table a375dq (a int, b int, primary key (a, b)) partition by list (a);
+create table a375dq1 partition of a375dq for values in (1); create table a375dq2 partition of a375dq for values in (2); create table a375dq3 partition of a375dq for values in (3);
+create table a375dq_f (id int, a int, b int, note text, foreign key (a, b) references a375dq) partition by list (id);
+create table a375dq_f1 partition of a375dq_f default;
+insert into a375dq values (1, 10), (2, 20), (3, 30); insert into a375dq_f values (1, 1, 10, 'secret');
+alter table a375dq owner to a375dq_o; alter table a375dq1 owner to a375dq_o; alter table a375dq2 owner to a375dq_o; alter table a375dq3 owner to a375dq_o;
+create function a375dq_d(p text) returns text language plpgsql as $$ declare d text; begin execute 'alter table a375dq detach partition ' || p; return 'detached'; exception when others then get stacked diagnostics d = pg_exception_detail; return concat_ws(' | ', sqlstate, sqlerrm, d); end $$;
+grant select (a) on a375dq_f to a375dq_o; grant select (b) on a375dq_f to a375dq_o; set role a375dq_o;
+select a375dq_d('a375dq1');
+begin; select a375dq_d('a375dq2'); rollback;
+reset role; revoke all on a375dq_f from a375dq_o; revoke select (a, b, note) on a375dq_f from a375dq_o; grant select on a375dq_f to a375dq_x; grant a375dq_x to a375dq_o; set role a375dq_o;
+select a375dq_d('a375dq1');
+select a375dq_d('a375dq2');
+reset role; create policy a375dq_y on a375dq_f using (note = 'secret'); alter table a375dq_f enable row level security; set role a375dq_o;
+select a375dq_d('a375dq1');
+reset role;
+drop table a375dq, a375dq_f, a375dq2 cascade; drop function a375dq_d;
+drop role a375dq_o, a375dq_x;

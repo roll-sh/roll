@@ -4,9 +4,13 @@
 //! transaction's data, so DDL is transactional.
 
 pub mod acl;
+pub mod defs;
+pub mod old_collations;
+pub mod old_defs;
 pub mod btsim;
 pub mod comments;
 pub mod depend;
+mod domains;
 pub mod ginsim;
 pub mod gistsim;
 pub mod hashidx;
@@ -18,9 +22,12 @@ pub mod persist;
 pub mod stored_ix;
 pub mod stat_views;
 pub mod pmap;
+pub(crate) mod seal;
 pub mod relindex;
 pub mod reldir;
+pub mod report;
 pub mod pglz;
+pub mod planepoch;
 pub mod identify;
 pub mod names;
 pub mod onwrite;
@@ -46,7 +53,7 @@ use crate::{bail, err};
 pub use partition::{PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum};
 pub use shared::{SubRel, Subscription, Tablespace};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub const PG_CATALOG_OID: u32 = 11;
@@ -76,9 +83,8 @@ pub struct Column {
     pub name: String,
     pub ty: DataType,
     pub not_null: bool,
-    /// Default expression as SQL text (re-parsed when used).
     #[serde(default, skip_serializing_if = "compact::none")]
-    pub default: Option<String>,
+    pub default: Option<Def>,
     #[serde(default, skip_serializing_if = "compact::none")]
     pub identity: Option<Identity>,
     /// Sequence backing a serial/identity column.
@@ -86,7 +92,7 @@ pub struct Column {
     pub seq: Option<u32>,
     /// `GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]`
     #[serde(default, skip_serializing_if = "compact::none")]
-    pub generated: Option<String>,
+    pub generated: Option<Def>,
     /// The generated column is VIRTUAL (computed when read). Its value is still kept in the
     /// row, but nothing outside reads it from there.
     #[serde(default, skip_serializing_if = "compact::falsy")]
@@ -159,6 +165,85 @@ impl Column {
     /// attndims.
     pub fn attndims(&self) -> i16 {
         self.ndims.unwrap_or(if self.ty.is_array() { 1 } else { 0 })
+    }
+}
+
+/// A stored definition: its SQL, and what every name in it means (`binder::decisions`). It is made by
+/// `session::ddl::stored` only, and bound by its table, never by a search path.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredDef")]
+pub struct Def {
+    pub sql: String,
+    /// (An older build's have none until their database is upgraded: `old_defs`.)
+    pub uses: Arc<crate::sql::binder::decisions::Decisions>,
+}
+
+fn no_decisions(d: &Arc<crate::sql::binder::decisions::Decisions>) -> bool {
+    d.version == 0
+}
+
+/// As it is read: older builds stored the SQL alone.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredDef {
+    Text(String),
+    Def { sql: String, uses: Arc<crate::sql::binder::decisions::Decisions> },
+}
+
+impl From<StoredDef> for Def {
+    fn from(d: StoredDef) -> Def {
+        match d {
+            StoredDef::Text(sql) => Def { sql, uses: Default::default() },
+            StoredDef::Def { sql, uses } => Def { sql, uses },
+        }
+    }
+}
+
+impl Def {
+    /// One of the engine's own.
+    pub fn engine(sql: impl Into<String>) -> Def {
+        Def { sql: sql.into(), uses: Arc::new(crate::sql::binder::decisions::Decisions::engine()) }
+    }
+
+    /// The name of the operator an exclusion constraint's is.
+    pub fn operator(&self) -> String {
+        use crate::sql::binder::ast;
+        match self.look_expr().ok().as_ref().and_then(|l| l.kind()) {
+            Some(pg_query::NodeEnum::AExpr(a)) => ast::names(&a.name).pop().unwrap_or_default(),
+            _ => self.sql.clone(),
+        }
+    }
+
+    /// Whether both say the same (two CHECKs, to be merged).
+    pub fn same_as(&self, other: &Def) -> bool {
+        self.sql == other.sql && self.uses.same_as(&other.uses)
+    }
+
+    /// Not stored yet: no expression, so nothing can take it for one (`Ddl::store_at` makes it).
+    pub fn is_unstored(&self) -> bool {
+        self.sql.is_empty()
+    }
+
+    /// To look for a name that may stand in it.
+    pub fn text(&self) -> &str {
+        &self.sql
+    }
+
+    pub fn has_table(&self) -> bool {
+        self.uses.is_made()
+    }
+
+    /// How its names are found (`Binder::bind_def`, `Binder::with_mode`).
+    pub(crate) fn mode(&self) -> crate::sql::binder::decisions::Mode {
+        crate::sql::binder::decisions::Mode::of(&self.uses)
+    }
+}
+
+/// `Def::same_as` of two that there may be.
+pub fn same_defs(a: &Option<Def>, b: &Option<Def>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same_as(b),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -241,7 +326,7 @@ pub enum ConstraintKind {
         index: u32,
     },
     Check {
-        expr: String,
+        expr: Def,
         no_inherit: bool,
     },
     ForeignKey {
@@ -261,7 +346,8 @@ pub enum ConstraintKind {
     /// EXCLUDE: one operator per key column of the index.
     Exclusion {
         index: u32,
-        ops: Vec<String>,
+        /// Each key's operator, as the comparison `a = b` of two of its values.
+        ops: Vec<Def>,
     },
 }
 
@@ -310,12 +396,6 @@ pub struct Constraint {
     /// set (confdelsetcols; empty: all of them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub del_set_cols: Vec<usize>,
-    /// A check constraint's `ROW(...)::composite` expressions: the composite type's column
-    /// types when the constraint was made (what the RowExpr Postgres stores has its
-    /// arguments coerced to), by type oid. Using the expression after the type's columns
-    /// changed fails, as it does there.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub row_types: Vec<(u32, Vec<DataType>)>,
     /// Made as a partition's copy of its parent's (index-backed or foreign key) constraint,
     /// rather than defined on its own and attached: connoinherit false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -344,7 +424,6 @@ impl Constraint {
             ri_check: 0,
             period: None,
             del_set_cols: Vec::new(),
-            row_types: Vec::new(),
             from_parent: false,
         }
     }
@@ -390,8 +469,19 @@ impl Constraint {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum IndexKey {
     Column(usize),
-    /// An expression over the table's columns, as SQL text.
-    Expr(String),
+    /// An expression over the table's columns.
+    Expr(Def),
+}
+
+impl IndexKey {
+    /// Whether both are the same column, or say the same. (`==` also compares what a definition knows of its
+    /// table, a partition's columns in another order than its parent's.)
+    pub fn same_as(&self, other: &IndexKey) -> bool {
+        match (self, other) {
+            (IndexKey::Expr(a), IndexKey::Expr(b)) => a.same_as(b),
+            (a, b) => a == b,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -436,7 +526,7 @@ pub struct Index {
     pub nulls_not_distinct: bool,
     /// Partial index predicate (SQL).
     #[serde(default, skip_serializing_if = "compact::none")]
-    pub predicate: Option<String>,
+    pub predicate: Option<Def>,
     pub method: String,
     pub valid: bool,
     /// WITH (storage parameters), as `name=value`.
@@ -890,19 +980,19 @@ pub fn pk_clustered_option(options: &[String]) -> bool {
 impl Table {
 
     /// The check constraints that are enforced.
-    pub fn enforced_checks(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub fn enforced_checks(&self) -> impl Iterator<Item = (&str, &Def)> {
         self.constraints
             .iter()
             .filter(|c| c.enforced)
             .filter_map(|c| match &c.kind {
-                ConstraintKind::Check { expr, .. } => Some((c.name.as_str(), expr.as_str())),
+                ConstraintKind::Check { expr, .. } => Some((c.name.as_str(), expr)),
                 _ => None,
             })
     }
 
-    pub fn checks(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub fn checks(&self) -> impl Iterator<Item = (&str, &Def)> {
         self.constraints.iter().filter_map(|c| match &c.kind {
-            ConstraintKind::Check { expr, .. } => Some((c.name.as_str(), expr.as_str())),
+            ConstraintKind::Check { expr, .. } => Some((c.name.as_str(), expr)),
             _ => None,
         })
     }
@@ -915,7 +1005,7 @@ pub struct ViewDef {
     pub name: String,
     pub owner: u32,
     /// The defining query, as SQL text.
-    pub query: String,
+    pub query: Def,
     pub columns: Vec<(String, DataType)>,
     pub materialized: bool,
     pub check_option: Option<String>,
@@ -923,9 +1013,9 @@ pub struct ViewDef {
     /// visible by name.
     #[serde(default)]
     pub storage: Option<Arc<Table>>,
-    /// Relations the query reads (for DROP / ALTER dependency checks).
-    #[serde(default)]
-    pub deps: Vec<u32>,
+    /// What the query reads, as builds before names format 2 kept it (`old_defs`; now `reads`).
+    #[serde(default, rename = "deps", skip_serializing)]
+    pub old_deps: Vec<u32>,
     /// The row type's oid; 0 until the view is stored.
     #[serde(default)]
     pub rowtype: u32,
@@ -949,7 +1039,7 @@ pub struct ViewDef {
     pub collations: Vec<Option<String>>,
     /// Per column: ALTER VIEW ... ALTER COLUMN ... SET DEFAULT's expression (SQL).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub defaults: Vec<Option<String>>,
+    pub defaults: Vec<Option<Def>>,
     /// Per column: the pg_attrdef oid of its default (0: none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_oids: Vec<u32>,
@@ -963,6 +1053,16 @@ pub struct ViewDef {
 }
 
 impl ViewDef {
+    /// Whether the query itself names this relation or function.
+    pub fn reads(&self, oid: u32) -> bool {
+        self.query.uses.users().any(|(_, o)| o == oid)
+    }
+
+    /// Its columns' defaults: the column, the pg_attrdef oid, the definition.
+    pub fn column_defaults(&self) -> impl Iterator<Item = (usize, u32, &Def)> {
+        self.defaults.iter().enumerate().filter_map(|(i, d)| Some((i, self.default_oids.get(i).copied().unwrap_or(0), d.as_ref()?)))
+    }
+
     /// The view's row shape as a table (for its triggers' OLD / NEW).
     pub fn as_table(&self) -> Arc<Table> {
         Arc::new(Table {
@@ -1162,6 +1262,18 @@ pub const ESTIMATORS: &[(u32, &str)] = &[
     (3686, "tsmatchsel"),
 ];
 
+/// Why something of a build before is looked at again; the least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Doubt {
+    /// A function that isn't built in computes it, which may read a literal otherwise now. Only what is seen counts: one
+    /// that fails (it finds its helpers by a session's path, say) tells nothing, and all stays as it was.
+    Called,
+    /// Its expressions, or its predicate, are over values under a collation that may have been another.
+    Beside,
+    /// Its own key is, or a literal in it could have been another value in the sessions that wrote the rows.
+    Own,
+}
+
 /// CREATE OPERATOR (pg_operator). A shell operator (made by naming it as another operator's
 /// commutator or negator) has no function yet.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1195,8 +1307,8 @@ pub struct StatExt {
     pub table: u32,
     /// Plain column keys (column indexes), ascending.
     pub columns: Vec<usize>,
-    /// Expressions, as SQL over the table's columns.
-    pub exprs: Vec<String>,
+    /// Expressions over the table's columns.
+    pub exprs: Vec<Def>,
     /// Kinds named in the statement ('d' ndistinct, 'f' dependencies, 'm' mcv); empty: all.
     pub kinds: Vec<char>,
     /// ALTER STATISTICS ... SET STATISTICS (None: the default).
@@ -1303,7 +1415,7 @@ impl EnumType {
 
     /// The enum as a column / value type.
     pub fn data_type(&self) -> DataType {
-        DataType::Enum(self.oid, Arc::from(self.name.as_str()), self.array_oid)
+        DataType::Enum(self.oid, self.name.as_str().into(), self.array_oid)
     }
 
     /// Label `i`'s pg_enum oid.
@@ -1389,7 +1501,8 @@ pub struct RangeDef {
     pub subdiff: Option<String>,
     pub canonical: Option<String>,
     pub collation: u32,
-    /// The collation's definition when it isn't a built-in one (`RangeType::coll_def`).
+    /// The collation's definition when it isn't a built-in one, or "C"'s, for a type by a class in the order of the bytes (made since
+    /// a371-119; one from before goes on in its collation's order, as its indexes are): `RangeType::coll_def`.
     #[serde(default)]
     pub coll_def: Option<crate::types::collation::CollationDef>,
     /// The constructor functions' names: the type names at creation (renames keep them).
@@ -1589,6 +1702,13 @@ impl CompositeType {
     }
 }
 
+impl Domain {
+    /// The domain, or the array of one, it is declared over (typbasetype), which `base` doesn't say.
+    pub fn over(&self) -> Option<u32> {
+        self.parent.or(self.base_domain)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Domain {
     pub oid: u32,
@@ -1596,8 +1716,11 @@ pub struct Domain {
     pub name: String,
     pub base: DataType,
     pub not_null: bool,
-    pub default: Option<String>,
-    pub checks: Vec<(String, String)>,
+    pub default: Option<Def>,
+    /// pg_type.typdefault: the default as it printed when it was made (a rename since doesn't show).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_text: Option<String>,
+    pub checks: Vec<(String, Def)>,
     #[serde(default = "bootstrap_owner")]
     pub owner: u32,
     /// The NOT NULL constraint's name (`<domain>_not_null` unless named).
@@ -1662,7 +1785,7 @@ pub struct Function {
     pub strict: bool,
     /// Per input argument: its DEFAULT expression.
     #[serde(default)]
-    pub defaults: Vec<Option<String>>,
+    pub defaults: Vec<Option<Def>>,
     /// OUT / TABLE columns (names and types) for functions returning rows.
     #[serde(default)]
     pub out_cols: Vec<(String, DataType)>,
@@ -1708,6 +1831,9 @@ pub struct Function {
     /// A SQL-standard body (prosqlbody): 'r' `RETURN expr`, 'a' `BEGIN ATOMIC ... END`.
     #[serde(default)]
     pub sql_body: Option<char>,
+    /// What the names in a SQL-standard body mean, as `Def::uses`.
+    #[serde(default, skip_serializing_if = "no_decisions")]
+    pub uses: Arc<crate::sql::binder::decisions::Decisions>,
     /// The statements of a `BEGIN ATOMIC` body that are `RETURN expr` (kept as `SELECT expr`).
     #[serde(default)]
     pub atomic_returns: Vec<usize>,
@@ -1723,6 +1849,9 @@ pub struct Function {
     /// TRANSFORM FOR TYPE ... (protrftypes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trftypes: Vec<u32>,
+    /// Where `body` starts in the SQL-standard body it is a statement of, by itself: `uses` goes by places there.
+    #[serde(skip)]
+    pub body_at: usize,
 }
 
 fn parallel_unsafe() -> char {
@@ -1836,11 +1965,13 @@ impl Function {
             ret_domain: None,
             out_domains: Vec::new(),
             sql_body: None,
+            uses: Default::default(),
             atomic_returns: Vec::new(),
             probin: None,
             support: 0,
             window: false,
             trftypes: Vec::new(),
+            body_at: 0,
         }))
     }
 
@@ -1902,7 +2033,7 @@ pub struct Role {
 
 /// What catalog format 3 leaves out of a stored object (`persist`): a field at its default
 /// value, which reading gives it back (`#[serde(default)]`). `full` stores every field, as
-/// format 2 and older builds read them (`roll-engine --downgrade-catalog`).
+/// format 2 and older builds read them (`Engine::downgrade_catalogs_for_test`).
 pub mod compact {
     use std::cell::Cell;
 
@@ -2010,8 +2141,8 @@ pub struct Policy {
     /// Roles it applies to; 0 is PUBLIC.
     pub roles: Vec<u32>,
     /// USING and WITH CHECK, as SQL over the table's columns.
-    pub qual: Option<String>,
-    pub with_check: Option<String>,
+    pub qual: Option<Def>,
+    pub with_check: Option<Def>,
 }
 
 /// A rewrite rule (CREATE RULE) on INSERT / UPDATE / DELETE; a view's `_RETURN` rule is its
@@ -2027,10 +2158,10 @@ pub struct Rule {
     /// pg_rewrite.ev_enabled: 'O' origin, 'D' disabled, 'R' replica, 'A' always.
     pub enabled: char,
     pub instead: bool,
-    /// The WHERE condition, as SQL over OLD / NEW.
-    pub qual: Option<String>,
-    /// The actions, as SQL statements (none: NOTHING).
-    pub actions: Vec<String>,
+    /// The WHERE condition, over OLD / NEW.
+    pub qual: Option<Def>,
+    /// The actions, statements over OLD / NEW (none: NOTHING).
+    pub actions: Vec<Def>,
 }
 
 /// An event trigger (CREATE EVENT TRIGGER).
@@ -2060,7 +2191,7 @@ pub struct Trigger {
     /// UPDATE OF columns (indexes into the table's columns).
     pub columns: Vec<usize>,
     /// WHEN condition, as SQL over OLD / NEW.
-    pub when: Option<String>,
+    pub when: Option<Def>,
     pub args: Vec<String>,
     /// 'O' enabled, 'D' disabled (ALTER TABLE ... DISABLE TRIGGER).
     pub enabled: char,
@@ -2149,6 +2280,27 @@ pub struct Catalog {
     /// values). Opening a database of an older one re-keys those tables' rows.
     #[serde(default)]
     pub storage_format: u32,
+    /// How stored definitions name users' objects (`old_defs::NAMES_FORMAT`; 0: some by their
+    /// bare name). Opening a database of an older one gives them their schemas.
+    #[serde(default)]
+    pub names_format: u32,
+    /// Whether the upgrade to this build's index key format is begun, and not ended (catalog format 6 said
+    /// so, before there was a 7).
+    #[serde(default)]
+    pub index_keys_begun: bool,
+    /// The index key format that upgrade is to (0: not said, a build before began it).
+    #[serde(default)]
+    pub index_keys_for: u32,
+    /// The indexes, partitioned tables and CHECKs the upgrade of the names has still to be followed by a rebuild of, or a
+    /// look at, and why (`old_collations::in_doubt`, `old_defs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recollated: BTreeMap<u32, Doubt>,
+    /// What the upgrade has to tell, until it has (`report`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrade_report: Vec<report::Item>,
+    /// The tables whose rows a restored dump would refuse, as the upgrade found (`dml::restored`): who dumps one tries again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsaved: BTreeSet<u32>,
     /// The format the catalog was stored in (`persist::CATALOG_FORMAT`; 0: one JSON value),
     /// as loaded: the header record writes its own.
     #[serde(default, skip_serializing)]
@@ -2412,6 +2564,10 @@ pub struct Catalog {
     /// (`freeze`).
     #[serde(skip)]
     lookups: Lookups,
+    /// Which changes since another catalog its plans may pass over (`planepoch`): the version of
+    /// the first one of the epoch.
+    #[serde(skip)]
+    pub plan_epoch: u64,
     /// A view of a catalog leaving out partitions pending detach (`detach_view`); None for
     /// the catalog itself.
     #[serde(skip)]
@@ -2448,6 +2604,8 @@ struct Lookups {
     user_types: std::sync::OnceLock<HashMap<u32, (u32, String, bool)>>,
     /// Partitions pending detach: (parent, partition).
     detach_pending: std::sync::OnceLock<Vec<(u32, u32)>>,
+    /// The versions of the views of it (`detach_view`): its version, what each leaves out, `routing_full`.
+    views: parking_lot::Mutex<Vec<(u64, Vec<(u32, u32)>, bool, u64)>>,
     /// `renamed_toasts`'s answer.
     renamed_toasts: std::sync::OnceLock<Vec<(String, u32)>>,
     /// (Role, schema): the role has USAGE on it through roles it is a member of (`names::may_use`).
@@ -2544,6 +2702,12 @@ pub const PREDEFINED_ROLES: &[(u32, &str)] = &[
     (6392, "pg_signal_autovacuum_worker"),
 ];
 
+/// Whether pg_catalog has a function (or aggregate) `name` whose arguments `is` takes.
+fn builtin_function_args(name: &str, is: impl Fn(&[DataType]) -> bool) -> bool {
+    let funcs = crate::sql::func::registry().funcs.get(name).into_iter().flatten().any(|d| is(&d.args));
+    funcs || crate::exec::agg::agg_registry().sigs(name).iter().any(|d| is(&d.args))
+}
+
 impl Catalog {
     /// A fresh database: pg_catalog, information_schema, public, and the bootstrap role.
     pub fn bootstrap(owner_name: &str) -> Catalog {
@@ -2551,6 +2715,12 @@ impl Catalog {
             next_oid: FIRST_USER_OID,
             index_key_format: crate::storage::keys::INDEX_KEY_FORMAT,
             storage_format: crate::storage::keys::STORAGE_FORMAT,
+            names_format: old_defs::NAMES_FORMAT,
+            index_keys_begun: false,
+            index_keys_for: 0,
+            recollated: BTreeMap::new(),
+            upgrade_report: Vec::new(),
+            unsaved: BTreeSet::new(),
             catalog_format: persist::CATALOG_FORMAT,
             ..Default::default()
         };
@@ -2673,10 +2843,11 @@ impl Catalog {
                 name: name.into(),
                 base,
                 not_null: false,
-                default: default.map(String::from),
+                default: default.map(Def::engine),
+                default_text: None,
                 checks: check
                     .iter()
-                    .map(|c| (c.0.to_string(), c.1.to_string()))
+                    .map(|c| (c.0.to_string(), Def::engine(c.1)))
                     .collect(),
                 owner: BOOTSTRAP_SUPERUSER_OID,
                 not_null_name: None,
@@ -2711,6 +2882,9 @@ impl Catalog {
         if self.schemas.contains_key(&INFORMATION_SCHEMA_OID) {
             self.add_information_schema_domains();
         }
+        // ALTER DEFAULT PRIVILEGES FOR ROLE PUBLIC was accepted once. Nothing is made by PUBLIC, so it did nothing, but pg_dump stops at it, and no
+        // statement names it any more.
+        self.default_acls.retain(|d| d.role != 0);
     }
 
     /// Rebuild name lookups (after deserialising a catalog stored before format 4, which
@@ -3129,6 +3303,7 @@ impl Catalog {
     }
 
     pub fn relation_in(&self, schema: u32, name: &str) -> Option<Relation> {
+        seal::by_name("relation", name);
         let (kind, oid) = self.names.get(&(schema, name.to_string()))?;
         Some(match kind {
             RelKind::Table => Relation::Table(self.tables.get(oid)?.clone()),
@@ -3187,8 +3362,17 @@ impl Catalog {
         }
     }
 
+    /// The table, view, sequence or index with this oid.
+    pub fn relation_by_oid(&self, oid: u32) -> Option<Relation> {
+        (self.tables.get(&oid).map(|t| Relation::Table(t.clone())))
+            .or_else(|| self.views.get(&oid).map(|v| Relation::View(v.clone())))
+            .or_else(|| self.sequences.get(&oid).map(|s| Relation::Sequence(s.clone())))
+            .or_else(|| self.indexes.get(&oid).map(|i| Relation::Index(i.clone())))
+    }
+
     /// Search path as schema OIDs: pg_catalog first unless listed explicitly.
     pub fn effective_path(&self, search_path: &[String]) -> Vec<u32> {
+        seal::by_name("the search path", "");
         let mut out = Vec::new();
         if !search_path.iter().any(|s| s == "pg_catalog") {
             out.push(PG_CATALOG_OID);
@@ -3199,6 +3383,39 @@ impl Catalog {
             }
         }
         out
+    }
+
+    /// The owner of user-defined type `oid`.
+    pub fn type_owner(&self, oid: u32) -> Option<u32> {
+        let range = || self.ranges.values().find(|r| r.oid == oid || r.multi_oid == oid).map(|r| r.owner);
+        (self.base_types.get(&oid).map(|b| b.owner))
+            .or_else(|| self.enums.get(&oid).map(|e| e.owner))
+            .or_else(|| self.domains.get(&oid).map(|d| d.owner))
+            .or_else(|| self.composites.get(&oid).map(|c| c.owner))
+            .or_else(|| self.tables.values().find(|t| t.rowtype == oid).map(|t| t.owner))
+            .or_else(range)
+    }
+
+    /// The schemas with a user's object of the kind `ask` is about and this name.
+    pub(crate) fn schemas_with(&self, ask: &crate::sql::binder::decisions::Ask, name: &str) -> std::collections::BTreeSet<u32> {
+        use crate::sql::binder::decisions::Ask;
+        match ask {
+            Ask::Routine { .. } => self.functions_named(name).map(|f| f.schema).collect(),
+            Ask::Operator { .. } => self.operators.values().filter(|o| o.name == name && !seal::hidden(o.oid)).map(|o| o.schema).collect(),
+            Ask::Collation { .. } => self.collations.values().filter(|c| c.name == name).map(|c| c.namespace).collect(),
+            Ask::Relation { .. } => self.schemas.values().map(|s| s.oid).filter(|s| self.name_taken(*s, name)).collect(),
+            _ => self.schemas.values().map(|s| s.oid).filter(|s| self.type_by_typname(*s, name).is_some()).collect(),
+        }
+    }
+
+    /// The schema of user-defined type `oid`.
+    pub fn type_schema(&self, oid: u32) -> Option<u32> {
+        let range = || self.ranges.values().find(|r| r.oid == oid || r.multi_oid == oid).map(|r| r.schema);
+        (self.base_types.get(&oid).map(|b| b.ty.schema))
+            .or_else(|| self.enums.get(&oid).map(|e| e.schema))
+            .or_else(|| self.domains.get(&oid).map(|d| d.schema))
+            .or_else(|| self.composites.get(&oid).map(|c| c.schema))
+            .or_else(range)
     }
 
     /// The path functions and operators are looked up in: the temporary schema never is
@@ -3258,6 +3475,12 @@ impl Catalog {
 
     /// An operator's name as `regoper` shows it: qualified unless its schema is searched.
     pub fn operator_name(&self, o: &Operator, search_path: &[String]) -> String {
+        let _open = seal::seal(false);
+        let builtin = |o: &Operator| {
+            let r = crate::sql::func::registry();
+            let ops = if o.left.is_some() { r.binops.get(o.name.as_str()) } else { r.prefix.get(o.name.as_str()) };
+            ops.into_iter().flatten().any(|d| d.args.iter().eq(o.left.iter().chain([&o.right])))
+        };
         let visible = self
             .effective_path(search_path)
             .iter()
@@ -3268,7 +3491,7 @@ impl Catalog {
                         && x.left.is_some() == o.left.is_some()
                         && x.right.same_base(&o.right)
                         && x.left.as_ref().map(|t| t.oid()) == o.left.as_ref().map(|t| t.oid())
-                })
+                }) || **sc == PG_CATALOG_OID && builtin(o)
             })
             .copied();
         if visible == Some(o.schema) {
@@ -3322,13 +3545,14 @@ impl Catalog {
     /// level, then holds a vector's iterator rather than the index's nested ones.)
     #[inline(never)]
     pub fn functions_named<'a>(&'a self, name: &str) -> std::vec::IntoIter<&'a Arc<Function>> {
+        seal::by_name("function", name);
         let ix = self.functions.ix();
         #[cfg(debug_assertions)]
         {
             let scan: Vec<u32> = self.functions.values().filter(|f| f.name == name).map(|f| f.oid).collect();
             debug_assert_eq!(ix.named(name).collect::<Vec<_>>(), scan, "functions named {name}");
         }
-        let found: Vec<&'a Arc<Function>> = ix.named(name).filter_map(|o| self.functions.get(&o)).collect();
+        let found: Vec<&'a Arc<Function>> = ix.named(name).filter(|o| !seal::hidden(*o)).filter_map(|o| self.functions.get(&o)).collect();
         found.into_iter()
     }
 
@@ -3427,6 +3651,7 @@ impl Catalog {
 
     /// The user type named `typname` in `schema` (an array type by its typname too).
     pub fn type_by_typname(&self, schema: u32, typname: &str) -> Option<u32> {
+        seal::by_name("type", typname);
         let mut found = None;
         self.for_each_user_type(&mut |o, a, s, n| {
             if found.is_some() || s != schema {
@@ -3507,6 +3732,7 @@ impl Catalog {
         name: &str,
         search_path: &[String],
     ) -> Option<u32> {
+        seal::by_name("type", name);
         if !self.array_names.values().any(|n| n == name) {
             return None;
         }
@@ -3887,6 +4113,20 @@ impl Catalog {
             .map(|d| (d, true))
     }
 
+    /// The collation, by name, domain `oid` gives its values (information_schema's text domains "C": `system::domain_collation`).
+    /// None: not a domain, or the values keep what they derive.
+    pub fn domain_collation(&self, oid: u32) -> Option<String> {
+        let d = self.domains.get(&oid)?;
+        let own = || (d.schema == INFORMATION_SCHEMA_OID && system::type_collation(&d.base) != 0).then(|| "C".to_string());
+        d.collation.clone().or_else(own).filter(|c| c != "default")
+    }
+
+    /// The collation, by name, a value of domain type `oid`, or of an array of one, has when nothing it is made of says
+    /// (typcollation; None: the base type's own).
+    pub fn typcollation(&self, oid: u32) -> Option<String> {
+        self.domain_collation(self.domain_type(oid)?.0.oid)
+    }
+
     /// The array-of-domain type a domain is declared over (through domains over domains).
     pub fn domain_array_base(&self, d: &Domain) -> Option<u32> {
         let mut cur = d;
@@ -3907,14 +4147,15 @@ impl Catalog {
     }
 
     /// A domain's constraints in the order they are checked: NOT NULL (its own or an
-    /// ancestor's), then the CHECKs of each level by name, ancestors first.
-    pub fn domain_constraints(&self, d: &Domain) -> (bool, Vec<(String, String)>) {
+    /// ancestor's), then the CHECKs of each level by name, ancestors first; each with what its own domain is over, as it is
+    /// bound (`Place::Domain`).
+    pub fn domain_constraints(&self, d: &Domain) -> (bool, Vec<(String, Def, Option<u32>)>) {
         let mut not_null = false;
         let mut levels = Vec::new();
         let mut cur = Some(d);
         while let Some(x) = cur {
             not_null |= x.not_null;
-            let mut checks = x.checks.clone();
+            let mut checks: Vec<_> = x.checks.iter().map(|(name, c)| (name.clone(), c.clone(), x.over())).collect();
             checks.sort_by(|a, b| a.0.cmp(&b.0));
             levels.push(checks);
             cur = x.parent.and_then(|p| self.domains.get(&p)).map(|p| &**p);
@@ -3932,6 +4173,17 @@ impl Catalog {
             cur = x.parent.and_then(|p| self.domains.get(&p)).map(|p| &**p);
         }
         false
+    }
+
+    /// Whether `oid` is a composite type, or a table's or view's row type, whose fields are of the engine's own types, or of such a
+    /// composite type: none of a domain, nor of a type that can have a user's comparison.
+    pub fn of_built_in_types(&self, oid: u32) -> bool {
+        let built_in = |t: &DataType| t.oid() < FIRST_USER_OID || self.of_built_in_types(t.oid());
+        if let Some(t) = self.composites.get(&oid) {
+            return !self.composite_domains.contains_key(&oid) && t.fields.iter().all(|f| built_in(&f.1));
+        }
+        let Some((rel, false)) = self.rowtype_rel(oid) else { return false };
+        self.tables.get(&rel).is_some_and(|t| t.live_columns().all(|(_, c)| c.domain.is_none() && built_in(&c.ty)))
     }
 
     /// A type as format_type_be shows it (a domain, or an array of one, when `domain` is
@@ -4311,6 +4563,7 @@ impl Catalog {
         name: &str,
         search_path: &names::SearchPath,
     ) -> Result<Option<(Arc<Table>, bool)>> {
+        seal::by_name("relation", name);
         let path = search_path.schemas_for(self, schema)?;
         // (Rare: only names no other relation has get here.)
         Ok(self
@@ -4398,7 +4651,8 @@ impl Catalog {
 
     /// This catalog without the partitions `omitted` ((parent, partition) pairs) in their
     /// parents: what a query whose snapshot sees their detach marks plans with. Its version
-    /// is a new one (caches keyed by the version tell it from the catalog itself).
+    /// is a new one (caches keyed by the version tell it from the catalog itself), and the same
+    /// whenever it is made: what waits for the catalog to stand still compares versions.
     pub fn detach_view(self: &Arc<Self>, omitted: Vec<(u32, u32)>, routing_full: bool) -> Catalog {
         let mut c = (**self).clone();
         for (p, child) in &omitted {
@@ -4411,7 +4665,16 @@ impl Catalog {
             omitted,
             routing_full,
         }));
-        c.bump();
+        let mut made = self.lookups.views.lock();
+        let v = &c.view.as_ref().expect("a view").omitted;
+        match made.iter().find(|m| m.0 == self.version && m.1 == *v && m.2 == routing_full).map(|m| m.3) {
+            Some(version) => (c.version, c.plan_epoch) = (version, version),
+            None => {
+                let v = v.clone();
+                c.bump();
+                made.push((self.version, v, routing_full, c.version));
+            }
+        }
         c
     }
 
@@ -4443,8 +4706,8 @@ impl Catalog {
     /// left out too (ExecSetupPartitionTupleRouting includes detached partitions there).
     pub fn routing_partitions(&self, oid: u32) -> Vec<u32> {
         match &self.view {
-            Some(v) if v.routing_full => v.full.partitions(oid),
-            _ => self.partitions(oid),
+            Some(v) if v.routing_full => v.full.partitions_in_order(oid),
+            _ => self.partitions_in_order(oid),
         }
     }
 
@@ -4460,6 +4723,16 @@ impl Catalog {
             }
             m
         }))
+    }
+
+    /// The table or view trigger `x`'s WHEN condition is written over: of a partition's copy, the partitioned table the
+    /// trigger was made on, whose row OLD and NEW are in it (CloneRowTriggersToPartition's map_partition_varattnos).
+    pub fn when_table(&self, x: &Trigger) -> Option<Arc<Table>> {
+        let (mut table, mut up) = (x.table, x.parent);
+        while let Some(p) = self.triggers.get(&up) {
+            (table, up) = (p.table, p.parent);
+        }
+        self.tables.get(&table).cloned().or_else(|| self.views.get(&table).map(|v| v.as_table()))
     }
 
     /// The table or view whose row type (false) or its array type (true) `oid` is.
@@ -4573,8 +4846,8 @@ impl Catalog {
                     Some(o)
                         if o.def_oid != 0
                             && !o.dropped
-                            && o.default == c.default
-                            && o.generated == c.generated =>
+                            && same_defs(&o.default, &c.default)
+                            && same_defs(&o.generated, &c.generated) =>
                     {
                         o.def_oid
                     }
@@ -4618,8 +4891,16 @@ impl Catalog {
 
     /// A table and all its descendants, breadth-first with each level in oid order (Postgres's
     /// find_all_inheritors), each once.
-    /// A partitioned table's partitions in bound order.
+    /// A partitioned table's partitions in bound order. No function is called for it: those of a key that a user's function
+    /// compares are in the order of the values themselves (`partitions_in_order` asks it).
     pub fn partitions(&self, oid: u32) -> Vec<u32> {
+        let _looking = crate::sql::binder::look();
+        self.partitions_in_order(oid)
+    }
+
+    /// `partitions` for a query, whose plan or rows may depend on the order: a comparison function of the key's is called, as
+    /// whoever runs the query.
+    pub fn partitions_in_order(&self, oid: u32) -> Vec<u32> {
         let mut parts: Vec<(u32, &PartBound)> = self
             .children(oid)
             .iter()
@@ -4640,16 +4921,22 @@ impl Catalog {
     }
 
     /// The tables a scan of `oid` reads, in plan order: inheritance children breadth-first,
-    /// partitions depth-first in bound order (Postgres's expand_inherited_rtentry).
-    pub fn expansion(&self, oid: u32) -> Vec<u32> {
+    /// partitions depth-first in bound order (Postgres's expand_inherited_rtentry). By `partitions_in_order`: for a query.
+    pub fn expansion_in_order(&self, oid: u32) -> Vec<u32> {
         if !self.tables.get(&oid).is_some_and(|t| t.partkey.is_some()) {
             return self.inheritors(oid);
         }
         let mut out = vec![oid];
-        for p in self.partitions(oid) {
-            out.extend(self.expansion(p));
+        for p in self.partitions_in_order(oid) {
+            out.extend(self.expansion_in_order(p));
         }
         out
+    }
+
+    /// `expansion_in_order` by `partitions`: no function is called.
+    pub fn expansion(&self, oid: u32) -> Vec<u32> {
+        let _looking = crate::sql::binder::look();
+        self.expansion_in_order(oid)
     }
 
     /// The partition-key ancestors of a partition, nearest first.
@@ -4898,6 +5185,7 @@ impl Catalog {
         name: &str,
         search_path: &[String],
     ) -> Option<u32> {
+        seal::by_name("type", name);
         let schemas = match schema {
             Some(s) => vec![s],
             None => self.effective_path(search_path),
@@ -4952,6 +5240,7 @@ impl Catalog {
     /// A function's name as `generate_function_name` shows it: unqualified if the search path
     /// finds this function first among those with its name and argument types.
     pub fn function_name(&self, f: &Function, search_path: &[String]) -> String {
+        let _open = seal::seal(false);
         let same = |g: &Function| {
             g.name == f.name
                 && g.args.len() == f.args.len()
@@ -4962,7 +5251,10 @@ impl Catalog {
             .effective_path(search_path)
             .into_iter()
             .filter(|s| !self.schema_name(*s).starts_with("pg_temp"))
-            .find(|s| self.functions_named(&f.name).any(|g| g.schema == *s && same(g)));
+            .find(|s| {
+                self.functions_named(&f.name).any(|g| g.schema == *s && same(g))
+                    || *s == PG_CATALOG_OID && builtin_function_args(&f.name, |a| a.iter().eq(f.args.iter().map(|a| &a.1)))
+            });
         if first == Some(f.schema) {
             quote_ident(&f.name)
         } else {
@@ -4974,6 +5266,7 @@ impl Catalog {
     }
 
     pub fn qualified_name(&self, schema: u32, name: &str, search_path: &[String]) -> String {
+        let _open = seal::seal(false);
         // Unqualified if the name resolves to this object through the path.
         let visible = self.effective_path(search_path).into_iter().find(|s| {
             self.names.contains_key(&(*s, name.to_string()))
@@ -5057,6 +5350,7 @@ impl Catalog {
             match LAST.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
                     self.version = next;
+                    self.plan_epoch = next;
                     return;
                 }
                 Err(c) => cur = c,
@@ -5275,6 +5569,7 @@ pub fn truncate_ident(s: &str) -> String {
 
 /// Quote an identifier if needed (quote_ident).
 pub fn quote_ident(s: &str) -> String {
+    debug_assert!(crate::types::collation::identity_oid(s).is_none(), "an identity printed as a name (types::collation::shown)");
     let simple = !s.is_empty()
         && s.chars()
             .next()

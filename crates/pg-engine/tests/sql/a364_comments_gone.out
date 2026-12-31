@@ -1,0 +1,274 @@
+> CREATE SCHEMA cm
+-- CREATE SCHEMA
+
+> SET search_path = cm
+-- SET
+
+> CREATE FUNCTION tgf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION left_() RETURNS SETOF text LANGUAGE sql AS $$ SELECT description FROM pg_description WHERE description LIKE 'zz%' ORDER BY 1 $$
+-- CREATE FUNCTION
+
+> CREATE PROCEDURE mk() LANGUAGE plpgsql AS $$ BEGIN
+> CREATE TABLE f (a int PRIMARY KEY); CREATE TABLE t (a int, d int, e serial, CONSTRAINT c CHECK (a > 0), CONSTRAINT u UNIQUE (d), CONSTRAINT k FOREIGN KEY (d) REFERENCES f, CONSTRAINT nn NOT NULL a, CONSTRAINT x EXCLUDE USING btree (e WITH =));
+> CREATE INDEX ix ON t (a, d); CREATE STATISTICS st ON a, d FROM t; CREATE TRIGGER tr BEFORE INSERT OR UPDATE OF d ON t FOR EACH ROW EXECUTE FUNCTION tgf(); CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING; CREATE POLICY po ON t USING (d > 0); CREATE VIEW v AS SELECT d FROM t;
+> CREATE DOMAIN dm AS int CONSTRAINT dc CHECK (VALUE > 0) CONSTRAINT dn NOT NULL;
+> COMMENT ON CONSTRAINT c ON t IS 'zz c'; COMMENT ON CONSTRAINT u ON t IS 'zz u'; COMMENT ON CONSTRAINT k ON t IS 'zz k'; COMMENT ON CONSTRAINT nn ON t IS 'zz nn'; COMMENT ON CONSTRAINT x ON t IS 'zz x'; COMMENT ON INDEX u IS 'zz index u'; COMMENT ON INDEX ix IS 'zz ix'; COMMENT ON STATISTICS st IS 'zz st'; COMMENT ON TRIGGER tr ON t IS 'zz tr'; COMMENT ON RULE ru ON t IS 'zz ru'; COMMENT ON POLICY po ON t IS 'zz po'; COMMENT ON VIEW v IS 'zz v'; COMMENT ON COLUMN v.d IS 'zz v.d'; COMMENT ON COLUMN t.d IS 'zz t.d'; COMMENT ON SEQUENCE t_e_seq IS 'zz seq'; COMMENT ON TABLE t IS 'zz t';
+> COMMENT ON CONSTRAINT dc ON DOMAIN dm IS 'zz dc'; COMMENT ON CONSTRAINT dn ON DOMAIN dm IS 'zz dn'; COMMENT ON DOMAIN dm IS 'zz dm'; COMMENT ON TABLE f IS 'zz f'; END $$
+-- CREATE PROCEDURE
+
+> CREATE PROCEDURE rm() LANGUAGE sql AS 'DROP TABLE IF EXISTS t, f CASCADE; DROP DOMAIN IF EXISTS dm CASCADE'
+-- CREATE PROCEDURE
+
+> SET client_min_messages = warning
+-- SET
+
+> CALL mk()
+-- CALL
+
+> CALL rm()
+-- CALL
+
+> SELECT 'drop all' AS after, * FROM left_()
+after:text | left_:text
+-- SELECT 0
+
+> CALL mk()
+-- CALL
+
+> ALTER TABLE t DROP COLUMN d CASCADE
+-- ALTER TABLE
+
+> SELECT 'drop column d' AS after, * FROM left_()
+after:text | left_:text
+drop column d | zz c
+drop column d | zz dc
+drop column d | zz dm
+drop column d | zz dn
+drop column d | zz f
+drop column d | zz nn
+drop column d | zz ru
+drop column d | zz seq
+drop column d | zz t
+drop column d | zz x
+-- SELECT 10
+
+> CALL rm()
+-- CALL
+
+> DELETE FROM pg_description WHERE description LIKE 'zz%'
+-- DELETE 0
+
+> CALL mk()
+-- CALL
+
+> ALTER TABLE t DROP CONSTRAINT c, DROP CONSTRAINT u, DROP CONSTRAINT k, DROP CONSTRAINT x, ALTER a DROP NOT NULL
+-- ALTER TABLE
+
+> SELECT 'drop constraints' AS after, * FROM left_()
+after:text | left_:text
+drop constraints | zz dc
+drop constraints | zz dm
+drop constraints | zz dn
+drop constraints | zz f
+drop constraints | zz ix
+drop constraints | zz po
+drop constraints | zz ru
+drop constraints | zz seq
+drop constraints | zz st
+drop constraints | zz t
+drop constraints | zz t.d
+drop constraints | zz tr
+drop constraints | zz v
+drop constraints | zz v.d
+-- SELECT 14
+
+> CALL rm()
+-- CALL
+
+> DELETE FROM pg_description WHERE description LIKE 'zz%'
+-- DELETE 0
+
+> CALL mk()
+-- CALL
+
+> DROP TABLE f CASCADE
+-- DROP TABLE
+
+> ALTER DOMAIN dm DROP CONSTRAINT dc
+-- ALTER DOMAIN
+
+> ALTER DOMAIN dm DROP NOT NULL
+-- ALTER DOMAIN
+
+> SELECT 'drop f, domain' AS after, * FROM left_()
+after:text | left_:text
+drop f, domain | zz c
+drop f, domain | zz dm
+drop f, domain | zz index u
+drop f, domain | zz ix
+drop f, domain | zz nn
+drop f, domain | zz po
+drop f, domain | zz ru
+drop f, domain | zz seq
+drop f, domain | zz st
+drop f, domain | zz t
+drop f, domain | zz t.d
+drop f, domain | zz tr
+drop f, domain | zz u
+drop f, domain | zz v
+drop f, domain | zz v.d
+drop f, domain | zz x
+-- SELECT 16
+
+> CALL rm()
+-- CALL
+
+> DELETE FROM pg_description WHERE description LIKE 'zz%'
+-- DELETE 0
+
+> CALL mk()
+-- CALL
+
+> ALTER TABLE t DROP COLUMN e
+-- ALTER TABLE
+
+> DROP VIEW v
+-- DROP VIEW
+
+> DROP POLICY po ON t
+-- DROP POLICY
+
+> DROP TRIGGER tr ON t
+-- DROP TRIGGER
+
+> ALTER TABLE t ALTER d TYPE bigint, ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT 'types' AS after, * FROM left_()
+after:text | left_:text
+types | zz c
+types | zz dc
+types | zz dm
+types | zz dn
+types | zz f
+types | zz index u
+types | zz ix
+types | zz k
+types | zz nn
+types | zz ru
+types | zz st
+types | zz t
+types | zz t.d
+types | zz u
+-- SELECT 14
+
+> CALL rm()
+-- CALL
+
+> DELETE FROM pg_description WHERE description LIKE 'zz%'
+-- DELETE 0
+
+> CALL mk()
+-- CALL
+
+> DROP POLICY po ON t
+-- DROP POLICY
+
+> DROP TRIGGER tr ON t
+-- DROP TRIGGER
+
+> DROP RULE ru ON t
+-- DROP RULE
+
+> DROP STATISTICS st
+-- DROP STATISTICS
+
+> DROP INDEX ix
+-- DROP INDEX
+
+> DROP VIEW v
+-- DROP VIEW
+
+> ALTER TABLE t DROP CONSTRAINT k, ADD CONSTRAINT k FOREIGN KEY (d) REFERENCES f
+-- ALTER TABLE
+
+> SELECT 'one by one' AS after, * FROM left_()
+after:text | left_:text
+one by one | zz c
+one by one | zz dc
+one by one | zz dm
+one by one | zz dn
+one by one | zz f
+one by one | zz index u
+one by one | zz nn
+one by one | zz seq
+one by one | zz t
+one by one | zz t.d
+one by one | zz u
+one by one | zz x
+-- SELECT 12
+
+> CALL rm()
+-- CALL
+
+> DELETE FROM pg_description WHERE description LIKE 'zz%'
+-- DELETE 0
+
+> CREATE SCHEMA cmq
+-- CREATE SCHEMA
+
+> SET search_path = cmq, cm
+-- SET
+
+> CALL mk()
+-- CALL
+
+> SET search_path = cm
+-- SET
+
+> DROP SCHEMA cmq CASCADE
+-- DROP SCHEMA
+
+> SELECT 'schema' AS after, * FROM left_()
+after:text | left_:text
+-- SELECT 0
+
+> DELETE FROM pg_description WHERE description LIKE 'zz%'
+-- DELETE 0
+
+> CREATE TABLE p (a int, b int, CONSTRAINT pc CHECK (a > 0)) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> COMMENT ON CONSTRAINT pc ON p IS 'zz pc'
+-- COMMENT
+
+> COMMENT ON CONSTRAINT pc ON p1 IS 'zz p1 pc'
+-- COMMENT
+
+> ALTER TABLE p DROP CONSTRAINT pc
+-- ALTER TABLE
+
+> SELECT 'partitioned' AS after, * FROM left_()
+after:text | left_:text
+-- SELECT 0
+
+> RESET client_min_messages
+-- RESET
+
+> RESET search_path
+-- RESET
+
+> DROP SCHEMA cm CASCADE
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to function cm.tgf()
+DETAIL: drop cascades to function cm.left_()
+DETAIL: drop cascades to function cm.mk()
+DETAIL: drop cascades to function cm.rm()
+DETAIL: drop cascades to table cm.p
+-- DROP SCHEMA
+

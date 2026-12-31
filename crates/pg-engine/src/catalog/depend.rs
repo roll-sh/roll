@@ -5,7 +5,8 @@
 use super::system::{SysTable, domain_constraint_oid, type_oid};
 use super::{Catalog, ConstraintKind, IndexKey, PUBLIC_OID, Table, quote_ident};
 use crate::exec::ExecCtx;
-use crate::sql::binder::{Binder, Clause};
+use crate::sql::binder::Binder;
+use crate::sql::binder::place::Place;
 use crate::sql::expr::Expr;
 use crate::types::{DataType, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +90,17 @@ pub fn temporary_objects(cat: &Catalog, of: impl Fn(i32) -> bool) -> Vec<Addr> {
     out
 }
 
+/// Whether default privileges `d` were set for the temporary schema of a slot `of` picks (ALTER DEFAULT PRIVILEGES IN SCHEMA
+/// pg_temp_3): they go with what is in it.
+pub fn temporary_default(cat: &Catalog, d: &super::acl::DefaultAcl, of: impl Fn(i32) -> bool) -> bool {
+    d.schema != 0 && cat.schemas.get(&d.schema).and_then(|s| temporary_slot(&s.name)).is_some_and(of)
+}
+
+/// Whether the temporary schemas of the slots `of` picks have nothing in them, nor anything set for them.
+pub fn temporary_empty(cat: &Catalog, of: impl Fn(i32) -> bool + Copy) -> bool {
+    temporary_objects(cat, of).is_empty() && !cat.default_acls.iter().any(|d| temporary_default(cat, d, of))
+}
+
 /// The proc array slots that have a temporary schema.
 pub fn temporary_slots(cat: &Catalog) -> Vec<i32> {
     cat.schemas.values().filter_map(|s| temporary_slot(&s.name)).collect()
@@ -105,7 +117,8 @@ fn types_and_others(cat: &Catalog, schemas: &BTreeSet<u32>) -> Vec<Addr> {
     out.extend(cat.enums.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
     out.extend(cat.domains.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
     out.extend(cat.composites.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
-    out.extend(cat.ranges.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
+    // (Its multirange may be in another schema: the range goes with that one, as it goes with the range.)
+    out.extend(cat.ranges.values().filter(|x| here(x.schema) || here(cat.multirange_schema(x))).map(|x| (TYPE, x.oid, 0)));
     out.extend(cat.base_types.values().filter(|x| here(x.ty.schema)).map(|x| (TYPE, x.oid(), 0)));
     out.extend(cat.operators.values().filter(|x| here(x.schema)).map(|x| (OPERATOR, x.oid, 0)));
     out.extend(cat.opclasses.values().filter(|x| here(x.schema)).map(|x| (OPCLASS, x.oid, 0)));
@@ -148,7 +161,7 @@ fn pinned((class, oid, _): Addr) -> bool {
 }
 
 /// A user type `t` stands for (`domain` when declared as one).
-fn user_type(cat: &Catalog, t: &DataType, domain: Option<u32>) -> Option<u32> {
+pub(crate) fn user_type(cat: &Catalog, t: &DataType, domain: Option<u32>) -> Option<u32> {
     let oid = domain.unwrap_or_else(|| type_oid(cat, t));
     let known = USER_TYPES.with(|u| u.borrow().as_ref().map(|s| s.contains(&oid)));
     match known {
@@ -258,12 +271,14 @@ fn expr_refs(cat: &Catalog, e: &Expr, table: Option<u32>, out: &mut Vec<Addr>) {
     });
 }
 
-/// A binder collecting dependencies, as parse analysis sees the expression.
+/// A binder collecting dependencies, as parse analysis sees the expression: a definition's own, also beside one that
+/// nobody can tell the meaning of (`old_defs`).
 fn dep_binder<'a, 'b>(ctx: &'b ExecCtx<'a>, cat: &Arc<Catalog>) -> Binder<'a, 'b> {
     let mut b = Binder::of_bound(ctx, Vec::new());
     b.cat = cat.clone();
     b.deparse = true;
     b.deps = Some(Vec::new());
+    b.following = true;
     b
 }
 
@@ -274,6 +289,7 @@ pub fn view_rowtype_cols(
     cat: &Arc<Catalog>,
     v: &super::ViewDef,
 ) -> Vec<(u32, i16, String, DataType)> {
+    let _looking = crate::sql::binder::look();
     let mut b = dep_binder(ctx, cat);
     if b.bind_view_query(v).is_err() {
         return Vec::new();
@@ -335,32 +351,19 @@ fn dedupe(refs: &mut Vec<Addr>) {
     });
 }
 
-/// The objects an expression over `t`'s row refers to (unbindable: none).
-fn table_expr_refs(
-    ctx: &ExecCtx,
-    cat: &Arc<Catalog>,
-    t: &Arc<Table>,
-    sql: &str,
-    clause: Clause,
-    coerce: Option<(&DataType, Option<u32>)>,
-) -> Vec<Addr> {
+/// The objects a definition refers to where it stands (unbindable: none).
+fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> Vec<Addr> {
+    let _looking = crate::sql::binder::look();
     let mut out = Vec::new();
     let mut b = dep_binder(ctx, cat);
-    let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
+    let Ok(mut e) = b.bind_own_def_at(place, d) else {
         return out;
     };
-    let Ok(mut e) = b.bind_over_table(t, &node, clause) else {
+    let Some(t) = place.table() else {
+        expr_refs(cat, &e, None, &mut out);
+        binder_refs(cat, &b, &mut out);
         return out;
     };
-    if let Some((ty, domain)) = coerce {
-        match b.coerce_assign(e, ty, "") {
-            Ok(x) => e = x,
-            Err(_) => return out,
-        }
-        if let Some(d) = domain {
-            out.push((TYPE, d, 0));
-        }
-    }
     // A whole-row reference to the table (`t.*`) is a reference to the relation itself
     // (find_expr_references: a Var of attno 0), not to its columns or row type.
     let mut whole = false;
@@ -387,6 +390,60 @@ fn table_expr_refs(
     binder_refs(cat, &b, &mut out);
     dedupe(&mut out);
     out
+}
+
+/// The attribute numbers a CHECK of `t` reads, in the order it does (StoreRelCheck's conkey: 0 a whole
+/// row, negative a system column). None: it can't be told, which isn't to say that it reads none.
+pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Option<Vec<i16>> {
+    const WHOLE: usize = usize::MAX;
+    let e = crate::sql::binder::only_looking(|| {
+        let mut b = Binder::new(ctx, Vec::new());
+        b.deparse = true;
+        b.bind_def_at(Place::Check(t), d)
+    });
+    let e = e.ok()?;
+    // (A field of it, `secret(t)` too, is the column.)
+    let fields: Vec<usize> = t.live_columns().map(|(i, _)| i).collect();
+    let e = e.transform(&mut |x| {
+        Ok(match x {
+            x if crate::sql::binder::is_whole_row(&x) => Expr::Col(WHOLE, x.ty()),
+            Expr::Field(r, k, ty) if matches!(*r, Expr::Col(WHOLE, _)) && k < fields.len() => Expr::Col(fields[k], ty),
+            x => x,
+        })
+    });
+    let mut out = Vec::new();
+    e.ok()?.walk(&mut |x| {
+        let Expr::Col(i, _) = x else { return };
+        let n = match i.checked_sub(t.columns.len()) {
+            _ if *i == WHOLE => 0,
+            None => *i as i16 + 1,
+            Some(sys) => crate::exec::scan::SYS_COLS.get(sys).map_or(0, |(name, _)| system_attnum(name)),
+        };
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    });
+    Some(out)
+}
+
+/// A system column's attribute number.
+fn system_attnum(name: &str) -> i16 {
+    match name {
+        "ctid" => -1,
+        "xmin" => -2,
+        "cmin" => -3,
+        "xmax" => -4,
+        "cmax" => -5,
+        _ => -6,
+    }
+}
+
+/// The name of attribute `n` of `t`, a system column's too.
+pub fn attribute_name(t: &Table, n: i16) -> Option<String> {
+    if n < 0 {
+        return crate::exec::scan::SYS_COLS.iter().find(|(name, _)| system_attnum(name) == n).map(|(name, _)| name.to_string());
+    }
+    t.columns.get((n as usize).checked_sub(1)?).map(|c| c.name.clone())
 }
 
 struct Out {
@@ -573,7 +630,10 @@ fn entity_of(cat: &Catalog, (class, oid, _): Addr) -> Option<Entity> {
             }
         }
         CONSTRAINT => Entity::Table(cat.tables.ix().con_owner.get(&oid)?.keys().next()?),
-        ATTRDEF => Entity::Table(cat.tables.ix().def_owner.get(&oid)?.keys().next()?),
+        ATTRDEF => match cat.tables.ix().def_owner.get(&oid).and_then(|c| c.keys().next()) {
+            Some(t) => Entity::Table(t),
+            None => Entity::View(cat.views.values().find(|v| v.default_oids.contains(&oid))?.oid),
+        },
         TRIGGER if cat.triggers.contains_key(&oid) => Entity::Trigger(oid),
         // (An internal trigger: its rows are its foreign key table's.)
         TRIGGER => Entity::Always,
@@ -609,7 +669,7 @@ fn function_types(f: &super::Function) -> impl Iterator<Item = &DataType> {
 
 /// The stored texts `derived_depends` binds of a function (defaults, a SQL-standard body).
 fn function_texts(f: &super::Function) -> Vec<&str> {
-    let mut out: Vec<&str> = f.defaults.iter().flatten().map(String::as_str).collect();
+    let mut out: Vec<&str> = f.defaults.iter().flatten().map(super::Def::text).collect();
     if f.sql_body.is_some() {
         out.push(&f.body);
     }
@@ -750,6 +810,19 @@ impl Wanted {
         let rowtypes = std::mem::take(&mut self.rowtypes);
         let holds = |t: &DataType| rowtypes.iter().any(|r| *r != 0 && type_holds(t, *r));
         if rowtypes.iter().any(|r| *r != 0) {
+            // The tables and views with a column that holds one: a text reads a field of it by their names (`(h.c).x`,
+            // `unnest(h.arr) k .. k.x`), their own expressions by none. (`row_users` has those that hold it deeper, too.)
+            for r in rowtypes.iter().filter(|r| **r != 0) {
+                for t in cat.tables.ix().row_users.get(r).into_iter().flat_map(|c| c.keys()) {
+                    self.words.extend(cat.tables.get(&t).map(|t| t.name.clone()));
+                    self.with_attached(cat, t);
+                }
+                for v in cat.views.ix().row_users.get(r).into_iter().flat_map(|c| c.keys()) {
+                    self.words.extend(cat.views.get(&v).map(|v| v.name.clone()));
+                    self.with_attached(cat, v);
+                }
+            }
+            self.words.extend(cat.composites.values().filter(|c| c.fields.iter().any(|(_, t)| holds(t))).map(|c| c.name.clone()));
             // Functions taking or returning the row types: named in the texts using them.
             for f in cat.functions.values() {
                 if function_types(f).any(holds) {
@@ -759,6 +832,7 @@ impl Wanted {
             }
             for d in cat.domains.values() {
                 if holds(&d.base) {
+                    self.words.push(d.name.clone());
                     self.entities.push(Entity::Domain(d.oid));
                 }
             }
@@ -786,33 +860,33 @@ impl Wanted {
             }
         }
         for d in cat.domains.values() {
-            if d.default.as_deref().is_some_and(named) || d.checks.iter().any(|(_, c)| named(c)) {
+            if d.default.iter().chain(d.checks.iter().map(|(_, c)| c)).any(|c| named(&c.sql)) {
                 self.entities.push(Entity::Domain(d.oid));
             }
         }
         for tg in cat.triggers.values() {
-            if tg.when.as_deref().is_some_and(named) {
+            if tg.when.as_ref().is_some_and(|d| named(&d.sql)) {
                 self.entities.push(Entity::Trigger(tg.oid));
             }
         }
         for r in cat.rules.values() {
-            if r.qual.as_deref().is_some_and(named) || r.actions.iter().any(|a| named(a)) {
+            if r.qual.iter().chain(&r.actions).any(|d| named(&d.sql)) {
                 self.entities.push(Entity::Rule(r.oid));
             }
         }
         for p in cat.policies.values() {
-            if p.qual.as_deref().is_some_and(named) || p.with_check.as_deref().is_some_and(named) {
+            if p.qual.iter().chain(&p.with_check).any(|d| named(&d.sql)) {
                 self.entities.push(Entity::Policy(p.oid));
             }
         }
         for s in cat.statistics.values() {
-            if s.exprs.iter().any(|e| named(e)) {
+            if s.exprs.iter().any(|e| named(&e.sql)) {
                 self.entities.push(Entity::Statistics(s.oid));
             }
         }
         for p in cat.publications.values() {
             for r in &p.rels {
-                if r.qual.as_deref().is_some_and(named) {
+                if r.qual.as_ref().is_some_and(|d| named(&d.sql)) {
                     self.entities.push(Entity::PubRel(r.oid));
                 }
             }
@@ -928,14 +1002,8 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
             None => out.ty(cat, me, &d.base, None, 'n'),
         }
         if let Some(def) = &d.default {
-            let mut b = dep_binder(ctx, cat);
-            if let Ok(e) = crate::sql::binder::ast::parse_expr(def).and_then(|n| b.bind_expr(&n)) {
-                let mut refs = Vec::new();
-                expr_refs(cat, &e, None, &mut refs);
-                binder_refs(cat, &b, &mut refs);
-                for r in refs {
-                    out.add(me, r, 'n');
-                }
+            for r in def_refs(ctx, cat, Place::Default(&d.base, &d.name), def) {
+                out.add(me, r, 'n');
             }
         }
         out.add((TYPE, d.array_oid, 0), me, 'i');
@@ -945,16 +1013,8 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         for (i, (_, sql)) in d.checks.iter().enumerate() {
             let con = (CONSTRAINT, domain_constraint_oid(d, i), 0);
             out.add(con, me, 'a');
-            let mut b = dep_binder(ctx, cat);
-            if let Ok(e) = crate::sql::binder::ast::parse_expr(sql)
-                .and_then(|n| b.bind_domain_check(&n, &d.base))
-            {
-                let mut refs = Vec::new();
-                expr_refs(cat, &e, None, &mut refs);
-                binder_refs(cat, &b, &mut refs);
-                for r in refs {
-                    out.add(con, r, 'n');
-                }
+            for r in def_refs(ctx, cat, Place::Domain(&d.base, d.over()), sql) {
+                out.add(con, r, 'n');
             }
         }
     }
@@ -1007,6 +1067,8 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         );
         // (RangeCreate: the subtype's operator class.)
         out.add(me, (OPCLASS, r.subtype_opc, 0), 'n');
+        // (And its subtype_diff function: pg_dump writes the type behind it.)
+        out.add(me, (PROC, r.subdiff_function(cat).unwrap_or(0), 0), 'n');
         out.add((TYPE, r.array_oid, 0), me, 'i');
         out.add(multi, (NAMESPACE, cat.multirange_schema(r), 0), 'n');
         out.add(multi, me, 'i');
@@ -1023,7 +1085,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
                 let f = (PROC, f, 0);
                 out.add(f, (NAMESPACE, r.schema, 0), 'n');
                 if args == 2 {
-                    out.ty(cat, f, &r.subtype, None, 'n');
+                    out.ty(cat, f, &r.subtype, r.subtype_domain, 'n');
                 } else if args == 1 {
                     out.ty(
                         cat,
@@ -1139,7 +1201,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         for c in &ix.columns {
             if let IndexKey::Expr(e) = &c.key {
                 refs.extend(
-                    table_expr_refs(ctx, cat, &t, e, Clause::IndexExpr, None)
+                    def_refs(ctx, cat, Place::Key(&t), e)
                         .into_iter()
                         .filter(|r| !refs.contains(r))
                         .collect::<Vec<_>>(),
@@ -1148,7 +1210,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         }
         if let Some(p) = &ix.predicate {
             refs.extend(
-                table_expr_refs(ctx, cat, &t, p, Clause::IndexExpr, None)
+                def_refs(ctx, cat, Place::Predicate(&t), p)
                     .into_iter()
                     .filter(|r| !refs.contains(r))
                     .collect::<Vec<_>>(),
@@ -1182,12 +1244,20 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
                 'n',
             );
         }
+        for (i, oid, d) in v.column_defaults() {
+            let def = (ATTRDEF, oid, 0);
+            out.add(def, (REL, v.oid, i as i32 + 1), 'a');
+            let (name, ty) = &v.columns[i];
+            for r in def_refs(ctx, cat, Place::Default(ty, name), d) {
+                out.add(def, r, 'n');
+            }
+        }
         let rule = (REWRITE, v.rule_oid(), 0);
         let mut b = dep_binder(ctx, cat);
         if b.bind_view_query(v).is_ok() {
             // Only what the query names itself, not what the views it reads do.
-            b.perms.rels.retain(|p| v.deps.contains(&p.oid));
-            b.perms.funcs.retain(|f| v.deps.contains(f));
+            b.perms.rels.retain(|p| v.reads(p.oid));
+            b.perms.funcs.retain(|f| v.reads(*f));
             let mut refs = Vec::new();
             binder_refs(cat, &b, &mut refs);
             dedupe(&mut refs);
@@ -1268,7 +1338,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         // NEW aren't resolved to the table.)
         if let (Some(w), Some(t), 0) = (&tg.when, cat.tables.get(&tg.table), tg.parent) {
             let mut b = dep_binder(ctx, cat);
-            if let Ok(e) = b.bind_trigger_when(t, w) {
+            if let Ok(e) = b.bind_own_def_at(Place::When(t), w) {
                 let n = t.columns.len();
                 // (A whole-row `OLD.*` depends on no column: its columns are counted out.)
                 let mut uses: std::collections::BTreeMap<usize, i64> = Default::default();
@@ -1307,8 +1377,8 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         };
         // (CreatePolicy records USING's and WITH CHECK's references apart: each list is
         // deduplicated, not the two together.)
-        for sql in [&p.qual, &p.with_check].into_iter().flatten() {
-            for r in table_expr_refs(ctx, cat, t, sql, Clause::Policy, None) {
+        for d in [&p.qual, &p.with_check].into_iter().flatten() {
+            for r in def_refs(ctx, cat, Place::Policy(t), d) {
                 out.add(me, r, 'n');
             }
         }
@@ -1323,7 +1393,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         }
         if let Some(t) = cat.tables.get(&s.table) {
             for e in &s.exprs {
-                let refs = table_expr_refs(ctx, cat, t, e, Clause::IndexExpr, None);
+                let refs = def_refs(ctx, cat, Place::Key(t), e);
                 out.rel_expr(me, t.oid, &refs, 'n', 'a', false);
             }
         }
@@ -1346,7 +1416,7 @@ fn publication_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>,
             out.add(me, (PUBLICATION, p.oid, 0), 'a');
             out.add(me, (REL, r.rel, 0), 'a');
             if let (Some(q), Some(t)) = (&r.qual, cat.tables.get(&r.rel)) {
-                let refs = table_expr_refs(ctx, cat, t, q, Clause::Where, None);
+                let refs = def_refs(ctx, cat, Place::Predicate(t), q);
                 out.rel_expr(me, t.oid, &refs, 'n', 'n', false);
             }
             for a in r.cols.iter().flatten() {
@@ -1385,6 +1455,13 @@ fn rule_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, r: &super::Rule, out: &mut Ou
                     if !refs.contains(&a) {
                         refs.push(a);
                     }
+                }
+            }
+            // (`ROW(new.*)`: each of the columns, a Var of the action's tree.)
+            for &(rel, attnum) in b.refs.iter().flat_map(|l| &l.starred).filter(|s| s.0 == rule.table && s.1 > 0) {
+                let a = (REL, rel, i32::from(attnum));
+                if !refs.contains(&a) {
+                    refs.push(a);
                 }
             }
         }
@@ -1545,7 +1622,7 @@ fn collation_depends(cat: &Catalog, scope: Option<&Scope>, out: &mut Out) {
     }
     let user = |name: &Option<String>| -> Option<u32> {
         let n = name.as_deref()?;
-        cat.collations.values().find(|d| d.name == n).map(|d| d.oid)
+        crate::types::collation::def_by_name(cat, n).map(|d| d.oid).filter(|o| cat.collations.contains_key(o))
     };
     for t in pick(&cat.tables, scope.map(|s| &s.tables)) {
         for (i, c) in t.live_columns() {
@@ -1644,11 +1721,7 @@ fn ts_depends(cat: &Catalog, out: &mut Out) {
 /// What the default or generation expression of `t`'s column `i` depends on.
 pub fn default_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, i: usize) -> Vec<Addr> {
     let c = &t.columns[i];
-    let clause = if c.generated.is_some() { Clause::Generated } else { Clause::Default };
-    match c.default.as_ref().or(c.generated.as_ref()) {
-        Some(sql) => table_expr_refs(ctx, cat, t, sql, clause, Some((&c.ty, c.domain))),
-        None => Vec::new(),
-    }
+    (c.default.as_ref().or(c.generated.as_ref())).map_or_else(Vec::new, |d| def_refs(ctx, cat, Place::column(t, i), d))
 }
 
 fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Out) {
@@ -1681,7 +1754,7 @@ fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Ou
             match (&k.col, &k.expr) {
                 (Some(i), _) => out.add((REL, t.oid, *i as i32 + 1), me, 'i'),
                 (None, Some(e)) => {
-                    let refs = table_expr_refs(ctx, cat, t, e, Clause::IndexExpr, None);
+                    let refs = def_refs(ctx, cat, Place::Key(t), e);
                     out.rel_expr(me, t.oid, &refs, 'n', 'i', true);
                 }
                 _ => {}
@@ -1698,13 +1771,11 @@ fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Ou
             (REL, t.oid, i as i32 + 1),
             if c.generated.is_some() { 'i' } else { 'a' },
         );
-        let clause = if c.generated.is_some() {
-            Clause::Generated
-        } else {
-            Clause::Default
-        };
-        for r in table_expr_refs(ctx, cat, t, sql, clause, Some((&c.ty, c.domain))) {
+        for r in def_refs(ctx, cat, Place::column(t, i), sql) {
             out.add(def, r, 'n');
+        }
+        if let Some(d) = c.domain {
+            out.add(def, (TYPE, d, 0), 'n');
         }
     }
     for con in &t.constraints {
@@ -1715,7 +1786,7 @@ fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Ou
                 out.add(me_con, (REL, t.oid, *column as i32 + 1), 'a')
             }
             ConstraintKind::Check { expr, .. } => {
-                let refs = table_expr_refs(ctx, cat, t, expr, Clause::Check, None);
+                let refs = def_refs(ctx, cat, Place::Check(t), expr);
                 let own: Vec<Addr> = refs
                     .iter()
                     .copied()
@@ -1735,6 +1806,18 @@ fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Ou
             ConstraintKind::PrimaryKey { index }
             | ConstraintKind::Unique { index }
             | ConstraintKind::Exclusion { index, .. } => {
+                if let (ConstraintKind::Exclusion { ops, .. }, Some(ix)) = (&con.kind, cat.indexes.get(index)) {
+                    for (op, c) in ops.iter().zip(&ix.columns) {
+                        let ty = match &c.key {
+                            IndexKey::Column(i) => t.columns.get(*i).map(|c| c.ty.clone()),
+                            // (Of this catalog, which may be the one before the statement's.)
+                            IndexKey::Expr(e) => dep_binder(ctx, cat).bind_own_def_at(Place::Key(t), e).ok().map(|e| e.ty()),
+                        };
+                        for r in ty.map(|ty| def_refs(ctx, cat, Place::Exclude(&ty), op)).unwrap_or_default() {
+                            out.add(me_con, r, 'n');
+                        }
+                    }
+                }
                 if let Some(ix) = cat.indexes.get(index) {
                     for c in &ix.columns {
                         if let IndexKey::Column(i) = c.key {
@@ -1858,11 +1941,9 @@ fn function_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &Arc<super::Function>,
         }
     }
     let mut refs = Vec::new();
-    for d in f.defaults.iter().flatten() {
-        let mut b = dep_binder(ctx, cat);
-        if let Ok(e) = crate::sql::binder::ast::parse_expr(d).and_then(|n| b.bind_expr(&n)) {
-            expr_refs(cat, &e, None, &mut refs);
-            binder_refs(cat, &b, &mut refs);
+    for (i, d) in f.defaults.iter().enumerate() {
+        if let Some(d) = d {
+            refs.extend(def_refs(ctx, cat, Place::arg(f, i), d));
         }
     }
     refs.extend(sql_body_refs(ctx, cat, f));
@@ -1874,6 +1955,7 @@ fn function_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &Arc<super::Function>,
 
 /// What a SQL-standard function body's statements use.
 pub fn sql_body_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &super::Function) -> Vec<Addr> {
+    let _looking = crate::sql::binder::look();
     let mut refs = Vec::new();
     if f.sql_body.is_none() {
         return refs;
@@ -1890,12 +1972,13 @@ pub fn sql_body_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &super::Function) -> 
                 .to_string();
             let one = super::Function {
                 body: text,
+                body_at: crate::sql::parse::stmt_offset(&f.body, raw),
                 config: Vec::new(),
                 security_definer: false,
                 ..f.clone()
             };
             let mut b = dep_binder(ctx, cat);
-            if b.bind_user_body(&one, &args).is_ok() {
+            if b.bind_own_body(&one, &args).is_ok() {
                 binder_refs(cat, &b, &mut refs);
             }
         }
@@ -1985,7 +2068,7 @@ pub fn procedure_description(cat: &Catalog, oid: u32, sp: &[String]) -> Option<S
     for r in cat.ranges.values() {
         if let Some(i) = r.fn_oids.iter().take(5).position(|o| *o == oid) {
             let rt = DataType::Range(r.range_type());
-            let st = cat.format_type(&r.subtype, None, sp);
+            let st = cat.format_type(&r.subtype, r.subtype_domain, sp);
             let args = match i {
                 0 => format!("{st},{st}"),
                 1 => format!("{st},{st},text"),
@@ -2140,6 +2223,9 @@ pub fn describe(cat: &Catalog, sp: &[String], (class, oid, sub): Addr) -> Option
             None
         }
         ATTRDEF => {
+            if let Some((v, (i, ..))) = cat.views.values().find_map(|v| Some((v, v.column_defaults().find(|d| d.1 == oid)?))) {
+                return Some(format!("default value for column {} of {}", v.columns[i].0, relation_description(cat, v.oid, sp)?));
+            }
             let owners = cat.tables.ix().def_owner.get(&oid);
             for t in owners.into_iter().flat_map(|c| c.keys()).filter_map(|t| cat.tables.get(&t)) {
                 for (_, c) in t.live_columns() {

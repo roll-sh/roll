@@ -120,7 +120,7 @@ fn nothing_of_a_sessions_settings_keeps_its_temporary_rows() {
     }
 }
 
-/// The session's end waits for whoever reads its table, whatever its role's lock_timeout is.
+/// The session's end waits for whoever has a lock on its table, whatever its role's lock_timeout is.
 #[test]
 fn a_lock_on_a_temporary_table_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,7 +137,7 @@ fn a_lock_on_a_temporary_table_is_waited_for() {
     };
     let ended = std::thread::Builder::new().stack_size(64 << 20).spawn(session).unwrap();
     let schema = is_made.recv().unwrap();
-    run(&mut admin, &format!("BEGIN; SELECT count(*) FROM {schema}.secret"));
+    run(&mut admin, &format!("BEGIN; LOCK TABLE {schema}.secret IN ACCESS SHARE MODE"));
     go.send(()).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert!(!ended.is_finished());
@@ -183,7 +183,7 @@ fn a_crashed_servers_temporary_objects_are_nobodys() {
     };
     drop(e);
     let e = open(crashed.path());
-    // (Sessions come until each slot was had twice; the one that reads the table is of another slot.)
+    // (Sessions come until each slot was had twice; the one that locks the table is of another slot.)
     let find = |e: &Arc<Engine>, pid: i32| {
         let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
         for name in ["secret", "pg_temp.secret"] {
@@ -197,7 +197,7 @@ fn a_crashed_servers_temporary_objects_are_nobodys() {
         s
     };
     let mut reader = find(&e, 1);
-    run(&mut reader, &format!("BEGIN; SELECT count(*) FROM {slot}.secret"));
+    run(&mut reader, &format!("BEGIN; LOCK TABLE {slot}.secret IN ACCESS SHARE MODE"));
     for pid in 2..230 {
         let mut s = find(&e, pid);
         if pid % 40 == 0 {
@@ -254,6 +254,41 @@ fn a_clients_end_does_not_keep_its_sessions_temporary_objects() {
     drop(t);
     assert!(pg_engine::exec::client_end().is_some());
     pg_engine::exec::set_client_end(None);
+    assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}
+
+/// What a killed server left, with a prepared transaction's lock on it: the database's last session tries to remove it, and
+/// doesn't wait for the lock, which may stay for days.
+#[test]
+fn the_last_sessions_end_does_not_wait_for_what_others_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let crashed = tempfile::tempdir().unwrap();
+    let open = |dir: &std::path::Path| {
+        Engine::open(EngineOptions { data_dir: dir.to_path_buf(), sync: false, max_prepared_transactions: 5, ..EngineOptions::default() }).unwrap()
+    };
+    let e = open(dir.path());
+    {
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TYPE pg_temp.y AS ENUM ('a'); CREATE TABLE shop (a int, b pg_temp.y); CREATE TEMP TABLE free (a int)");
+        let mut other = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut other, "BEGIN; SELECT a FROM shop; PREPARE TRANSACTION 'p'; CHECKPOINT");
+        copy_dir(dir.path(), crashed.path());
+        run(&mut other, "ROLLBACK PREPARED 'p'");
+    }
+    drop(e);
+    let e = open(crashed.path());
+    let (tell, told) = std::sync::mpsc::channel();
+    let engine = e.clone();
+    std::thread::spawn(move || {
+        drop(engine.connect(1, "postgres", "postgres", "t").unwrap());
+        tell.send(())
+    });
+    told.recv_timeout(Duration::from_secs(20)).expect("the session's end waits for the prepared transaction");
+    let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+    assert!(column(&mut s, LEFT).contains(&"type y".to_string()));
+    run(&mut s, "ROLLBACK PREPARED 'p'");
+    drop(s);
+    let mut s = e.connect(3, "postgres", "postgres", "t").unwrap();
     assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
 }
 
@@ -338,4 +373,247 @@ fn the_last_sessions_end_takes_nothing_of_one_that_begins() {
     assert!(threads.into_iter().map(|t| t.join().unwrap()).sum::<i32>() > 30);
     let mut s = e.connect(9_999_999, "postgres", "postgres", "t").unwrap();
     assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}
+
+/// What 18.6 lets a superuser do with another session's temporary relations: drop, lock and rename them and look at their
+/// definitions, but not read or change them, nor make anything of its own depend on their rows.
+#[test]
+fn another_sessions_temporary_tables_are_not_read_or_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let (mut s, mut other) = (e.connect(1, "postgres", "postgres", "t").unwrap(), e.connect(2, "postgres", "postgres", "t").unwrap());
+    run(
+        &mut s,
+        "CREATE TABLE par (i int); INSERT INTO par VALUES (0); CREATE FUNCTION same(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1'; CREATE TABLE plain (i int); \
+         CREATE TEMP TABLE mine (i int); INSERT INTO mine VALUES (5); CREATE TEMP TABLE mypart (i int) PARTITION BY RANGE (i)",
+    );
+    run(
+        &mut other,
+        "CREATE TEMP TABLE rows (i int PRIMARY KEY); INSERT INTO rows VALUES (1), (2); CREATE INDEX rows_i ON rows (i); \
+         CREATE TEMP TABLE none (i int); CREATE TEMP TABLE kid () INHERITS (par); INSERT INTO kid VALUES (1); \
+         CREATE TEMP SEQUENCE sq; SELECT nextval('sq'); CREATE TEMP VIEW v AS SELECT i FROM rows; CREATE TEMP VIEW guarded WITH (security_barrier) AS SELECT i FROM rows; \
+         CREATE TEMP TABLE parted (i int) PARTITION BY RANGE (i); CREATE TYPE pg_temp.co AS (i int); \
+         CREATE TEMP TABLE pp (i int) PARTITION BY RANGE (i); CREATE TEMP TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (9); INSERT INTO pp VALUES (1)",
+    );
+    let schema = column(&mut other, "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()").remove(0);
+    let refused: [(&str, &[&str]); 14] = [
+        (
+            "0A000: cannot access temporary tables of other sessions",
+            &[
+                "SELECT * FROM T.rows",
+                "SELECT i FROM T.rows WHERE i = 1",
+                "SELECT * FROM T.none",
+                "SELECT * FROM T.v",
+                "SELECT (SELECT count(*) FROM T.rows)",
+                "SELECT * FROM par LEFT JOIN T.none USING (i)",
+                "SELECT * FROM T.rows WHERE false",
+                "SELECT * FROM T.v WHERE false",
+                "SELECT * FROM T.guarded",
+                "SELECT * FROM T.guarded LIMIT 0",
+                "SELECT * FROM (SELECT * FROM T.none UNION ALL SELECT 1) u LIMIT 1",
+                "SELECT i FROM par WHERE i = 9 OR EXISTS (SELECT FROM T.none)",
+                "SELECT CASE i WHEN 9 THEN 0 ELSE (SELECT i FROM T.none) END FROM par",
+                "SELECT count(*) FROM T.none",
+                "SELECT * FROM T.none WHERE i = 1",
+                "SELECT * FROM T.none WHERE i = 1 AND now() > '2000-01-01'",
+                "SELECT max(i) FROM T.none",
+                "SELECT par.i, n.i FROM par, LATERAL (SELECT i FROM T.none WHERE none.i = par.i) n",
+                "WITH w AS MATERIALIZED (SELECT * FROM T.none) SELECT count(*) FROM w",
+                "INSERT INTO T.none SELECT i FROM par",
+                "INSERT INTO T.pp VALUES (2)",
+                "MERGE INTO T.none n USING par ON false WHEN NOT MATCHED THEN INSERT VALUES (par.i)",
+                "DO $$ DECLARE x int; BEGIN x := (SELECT i FROM T.none LIMIT 1); END $$",
+                "DO $$ DECLARE x int; BEGIN IF EXISTS (SELECT FROM T.none) THEN NULL; END IF; END $$",
+                "DO $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM T.none LOOP NULL; END LOOP; END $$",
+                "DO $$ BEGIN EXECUTE 'SELECT (SELECT i FROM T.none)'; END $$",
+                "SELECT * FROM T.rows FOR UPDATE",
+                "SELECT * FROM T.sq",
+                "SELECT nextval('T.sq')",
+                "SELECT setval('T.sq', 9)",
+                "INSERT INTO T.none VALUES (1)",
+                "INSERT INTO T.rows VALUES (1) ON CONFLICT DO NOTHING",
+                "INSERT INTO plain SELECT i FROM T.rows",
+                "INSERT INTO plain VALUES (nextval('T.sq'))",
+                "UPDATE T.rows SET i = 9",
+                "UPDATE par SET i = 1 FROM T.rows r WHERE r.i = par.i",
+                "DELETE FROM T.none",
+                "MERGE INTO T.rows r USING (VALUES (1)) x(a) ON i = a WHEN MATCHED THEN DELETE",
+                "INSERT INTO T.rows SELECT max(i) FROM T.rows",
+                "INSERT INTO T.rows SELECT i FROM T.rows ORDER BY i LIMIT 1",
+                "INSERT INTO T.none SELECT i FROM T.none",
+                "UPDATE T.none SET i = 9",
+                "EXPLAIN SELECT * FROM T.rows",
+                "CREATE TEMP TABLE c AS SELECT * FROM T.rows",
+                "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM T.rows",
+                "DO $$ BEGIN PERFORM * FROM T.rows; END $$",
+                "ALTER SEQUENCE T.sq RESTART",
+            ],
+        ),
+        ("XX000: temporary relation from another session found as partition", &[
+                "SELECT * FROM T.pp",
+                "SELECT count(*) FROM T.pp WHERE i = 1",
+                "SELECT * FROM T.pp LIMIT 0",
+                "SELECT par.i FROM par JOIN T.pp USING (i)",
+                "INSERT INTO T.pp SELECT i FROM T.pp",
+                "INSERT INTO plain SELECT i FROM T.pp",
+                "UPDATE T.pp SET i = 2",
+                "DELETE FROM T.pp",
+                "MERGE INTO T.pp USING par ON pp.i = par.i WHEN MATCHED THEN DELETE",
+            ]),
+        ("23514: no partition of relation \"pp\" found for row", &["INSERT INTO T.pp VALUES (300)"]),
+        ("0A000: cannot truncate temporary tables of other sessions", &["TRUNCATE T.rows"]),
+        ("0A000: cannot cluster temporary tables of other sessions", &["CLUSTER T.rows USING rows_i"]),
+        ("0A000: cannot reindex temporary tables of other sessions", &["REINDEX TABLE T.rows", "REINDEX INDEX T.rows_i"]),
+        ("0A000: cannot create indexes on temporary tables of other sessions", &["CREATE INDEX ON T.none (i)"]),
+        (
+            "0A000: cannot alter temporary tables of other sessions",
+            &[
+                "ALTER TABLE T.rows ADD COLUMN z int DEFAULT 1",
+                "ALTER TABLE T.none ALTER COLUMN i TYPE bigint",
+                "ALTER TABLE T.rows DISABLE TRIGGER ALL",
+                "ALTER TABLE T.none OWNER TO CURRENT_USER",
+                "ALTER VIEW T.v ALTER COLUMN i SET DEFAULT 5",
+                "ALTER INDEX T.rows_i SET (fillfactor = 50)",
+                "ALTER SEQUENCE T.sq OWNER TO CURRENT_USER",
+                "ALTER TYPE T.co ADD ATTRIBUTE j int",
+                "ALTER TABLE par ADD COLUMN z int",
+            ],
+        ),
+        (
+            "42809: cannot inherit from temporary relation of another session",
+            &["CREATE TEMP TABLE c () INHERITS (T.none)", "ALTER TABLE mine INHERIT T.none"],
+        ),
+        (
+            "42809: cannot create as partition of temporary relation of another session",
+            &["CREATE TEMP TABLE c PARTITION OF T.parted FOR VALUES FROM (1) TO (2)"],
+        ),
+        (
+            "42809: cannot attach temporary relation of another session as partition",
+            &["ALTER TABLE mypart ATTACH PARTITION T.none FOR VALUES FROM (1) TO (2)"],
+        ),
+        (
+            "42P16: constraints on temporary tables must involve temporary tables of this session",
+            &["CREATE TEMP TABLE c (i int REFERENCES T.rows)", "ALTER TABLE mine ADD FOREIGN KEY (i) REFERENCES T.rows"],
+        ),
+        ("55000: currval of sequence \"sq\" is not yet defined in this session", &["SELECT currval('T.sq')"]),
+        ("42P16: cannot create relations in temporary schemas of other sessions", &["CREATE TABLE T.c (i int)"]),
+    ];
+    let here = |q: &str| q.replace("T.", &format!("{schema}."));
+    let mut wrong = Vec::new();
+    for (why, statements) in refused {
+        for q in statements {
+            let out = ask(&mut s, &here(q));
+            if !out.contains(&format!("ERROR {why}")) {
+                wrong.push(out);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.concat());
+    // A statement that doesn't come to a row of theirs isn't refused (where planning has no index to look into).
+    for q in [
+        "SELECT * FROM T.parted",
+        "SELECT * FROM ONLY T.pp",
+        "SELECT * FROM T.pp WHERE false",
+        "SELECT * FROM T.pp WHERE i = 50",
+        "SELECT * FROM T.pp WHERE i IS NULL",
+        "WITH w AS (SELECT * FROM T.pp) SELECT 1",
+        "UPDATE T.pp SET i = 1 WHERE i = 50",
+        "DELETE FROM T.pp WHERE false",
+        "DELETE FROM ONLY T.pp",
+        "INSERT INTO T.pp SELECT i FROM par WHERE i > 50",
+        "MERGE INTO T.none USING (SELECT 1 AS i WHERE false) x ON none.i = x.i WHEN MATCHED THEN DELETE",
+        "MERGE INTO T.none USING par ON false WHEN NOT MATCHED THEN DO NOTHING",
+        "SELECT * FROM T.none WHERE false",
+        "SELECT * FROM T.none LIMIT 0",
+        "WITH w AS (SELECT * FROM T.rows) SELECT 1",
+        "SELECT 1 WHERE EXISTS (SELECT FROM T.none) AND false",
+        "SELECT * FROM T.none WHERE now() < '2000-01-01'",
+        "SELECT * FROM T.none WHERE EXISTS (SELECT FROM par WHERE i = 9) AND i = 1",
+        "SELECT * FROM T.none WHERE 1 IN (SELECT 2 WHERE false)",
+        "UPDATE T.none SET i = 1 WHERE current_user = 'nobody'",
+        "SELECT * FROM T.pp WHERE i = 40 + same(10)",
+        "SELECT i, (SELECT n.i FROM T.none n WHERE n.i = par.i AND par.i < 0 LIMIT 1) FROM par",
+        "SELECT * FROM par, LATERAL (SELECT n.i FROM T.none n WHERE par.i > 50 OFFSET 0) x",
+        "SELECT coalesce(1, (SELECT i FROM T.rows LIMIT 1))",
+        "SELECT true OR EXISTS (SELECT FROM T.rows)",
+        "SELECT coalesce(1, (SELECT i FROM T.v LIMIT 1))",
+        "SELECT * FROM (SELECT * FROM T.rows OFFSET 0) x WHERE false",
+        "SELECT * FROM (SELECT i, count(*) FROM T.rows GROUP BY i) x WHERE false",
+        "SELECT * FROM T.guarded WHERE false",
+        "SELECT * FROM (SELECT i FROM T.rows UNION SELECT 1) x WHERE false",
+        "SELECT * FROM (SELECT i FROM T.rows EXCEPT SELECT 1 ORDER BY 1) x WHERE false",
+        "SELECT * FROM (SELECT i FROM T.rows UNION ALL SELECT 1 LIMIT 3) x WHERE false",
+        "SELECT CASE i WHEN 0 THEN 0 ELSE (SELECT i FROM T.none) END FROM par",
+        "SELECT i FROM par WHERE i = 0 OR EXISTS (SELECT FROM T.none)",
+        "SELECT * FROM (SELECT 1 UNION ALL SELECT * FROM T.none) u LIMIT 1",
+        "EXPLAIN SELECT * FROM T.none",
+        "EXPLAIN INSERT INTO T.rows VALUES (1)",
+        "INSERT INTO T.rows SELECT i FROM par WHERE i > 50",
+        "INSERT INTO plain SELECT i FROM T.none WHERE false",
+        "UPDATE T.none SET i = 1 WHERE false",
+        "DELETE FROM T.none WHERE false",
+        "DO $$ DECLARE x int; BEGIN x := CASE WHEN true THEN 1 ELSE (SELECT i FROM T.none) END; END $$",
+    ] {
+        let out = ask(&mut s, &here(q));
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    // Its statement triggers fire then, as for any write of no rows.
+    run(&mut other, "CREATE TABLE fired (n serial, w text); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fired (w) VALUES (tg_op || ' ' || tg_when); RETURN NULL; END $$; \
+         CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON none FOR EACH STATEMENT EXECUTE FUNCTION tf(); CREATE TRIGGER a AFTER INSERT OR UPDATE OR DELETE ON none FOR EACH STATEMENT EXECUTE FUNCTION tf()");
+    for (q, op) in [("INSERT INTO T.none SELECT 1 WHERE false", "INSERT"), ("UPDATE T.none SET i = 1 WHERE false", "UPDATE"), ("DELETE FROM T.none WHERE false", "DELETE")] {
+        run(&mut s, "TRUNCATE fired");
+        run(&mut s, &here(q));
+        assert_eq!(column(&mut s, "SELECT string_agg(w, ', ' ORDER BY n) FROM fired"), [format!("{op} BEFORE, {op} AFTER")]);
+    }
+    run(&mut s, &here("BEGIN; DECLARE c SCROLL CURSOR FOR SELECT i FROM T.none WHERE now() < '2000-01-01'; FETCH LAST FROM c; COMMIT"));
+    // One that a row trigger drops isn't stored.
+    run(&mut other, "DROP TRIGGER a ON none; DROP TRIGGER b ON none; CREATE TRIGGER r BEFORE INSERT ON none FOR EACH ROW EXECUTE FUNCTION tf()");
+    run(&mut s, &here("INSERT INTO T.none VALUES (1)"));
+    run(&mut other, "DROP TRIGGER r ON none; DROP TABLE fired");
+    assert_eq!(
+        column(&mut s, &here("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM T.none LIMIT 0")),
+        ["Limit (actual rows=0.00 loops=1)", "  ->  Seq Scan on \"none\" (never executed)"]
+    );
+    run(&mut s, "CREATE TABLE keyed (i int PRIMARY KEY); INSERT INTO keyed SELECT generate_series(1, 1000); VACUUM ANALYZE keyed");
+    let looked = column(&mut s, &here("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT i FROM keyed WHERE i = 7 AND (i > 0 OR EXISTS (SELECT FROM T.none))"));
+    assert!(looked.iter().any(|l| l.trim() == "Index Searches: 1"), "{looked:?}");
+    // Rights are asked first, except of a table that planning looks into an index of.
+    run(&mut s, "CREATE ROLE looker");
+    run(&mut other, &format!("GRANT USAGE ON SCHEMA {schema} TO looker"));
+    run(&mut s, "SET ROLE looker");
+    for q in ["SELECT * FROM T.v", "UPDATE T.v SET i = 1", "SELECT 1 FROM T.rows, T.v"] {
+        let out = ask(&mut s, &here(q));
+        assert!(out.contains("ERROR 42501: permission denied for view v"), "{out}");
+    }
+    for q in ["SELECT * FROM T.none", "SELECT * FROM ONLY T.pp", "WITH w AS (SELECT * FROM T.rows) INSERT INTO T.rows VALUES (1)", "INSERT INTO T.rows VALUES (1) ON CONFLICT (i) DO UPDATE SET i = 2 RETURNING i", "INSERT INTO T.none VALUES (1)", "INSERT INTO T.rows VALUES (1)", "UPDATE T.none SET i = 1", "DELETE FROM T.none", "INSERT INTO T.rows SELECT 1 WHERE false"] {
+        let out = ask(&mut s, &here(q));
+        assert!(out.contains("ERROR 42501: permission denied for table"), "{out}");
+    }
+    for q in ["SELECT * FROM T.rows", "DELETE FROM T.rows WHERE false", "MERGE INTO T.rows USING par ON rows.i = par.i WHEN NOT MATCHED THEN INSERT VALUES (1)"] {
+        let out = ask(&mut s, &here(q));
+        assert!(out.contains("ERROR 0A000: cannot access"), "{out}");
+    }
+    run(&mut s, "RESET ROLE");
+    run(&mut s, &here("PREPARE p AS SELECT count(*) FROM T.rows"));
+    assert!(ask(&mut s, "EXECUTE p").contains("ERROR 0A000: cannot access"));
+    assert_eq!(column(&mut s, &here("SELECT coalesce(pg_sequence_last_value('T.sq'), -1)")), ["-1"]);
+    // What they are is anybody's to see, and the superuser's to drop. A table's rows without the others' children's.
+    run(
+        &mut s,
+        &here(
+            "BEGIN; LOCK TABLE T.rows; COMMIT; ANALYZE T.none; COMMENT ON TABLE T.rows IS 'x'; CREATE TABLE lk (LIKE T.rows INCLUDING ALL); \
+             ALTER TABLE T.none RENAME TO none2; DROP TABLE T.none2; SELECT pg_relation_size('T.rows'), pg_get_viewdef('T.v'::regclass)",
+        ),
+    );
+    assert_eq!(column(&mut s, "SELECT * FROM par"), ["0"]);
+    assert_eq!(column(&mut s, "SELECT i FROM mine"), ["5"], "its own are read");
+    assert_eq!(column(&mut s, "SELECT count(*) FROM pg_sequences"), ["0"]);
+    // Nothing was changed, and its own session does all of it.
+    assert_eq!(column(&mut other, "SELECT i FROM rows ORDER BY i"), ["1", "2"]);
+    assert_eq!(column(&mut other, "SELECT nextval('sq')"), ["2"]);
+    run(
+        &mut other,
+        "ALTER TABLE rows ADD COLUMN z int DEFAULT 1; UPDATE rows SET i = i + 5; REINDEX TABLE rows; TRUNCATE rows; \
+         ALTER SEQUENCE sq RESTART; CREATE TEMP TABLE c () INHERITS (rows); ALTER TYPE pg_temp.co ADD ATTRIBUTE j int",
+    );
 }

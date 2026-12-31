@@ -1,0 +1,61 @@
+-- a cast to an array is the same cast only with the same element length or precision (ArrayCoerceExpr's resulttypmod)
+create table ca(k text[], n numeric[], t timestamp[], i int); insert into ca values ('{ab}', '{1.42}', '{2020-01-01 10:00:00.4}', 0), ('{a}', '{1.4}', '{2020-01-01 10:00:00}', 1);
+select k::varchar(1)[], k::varchar[], k::varchar(2)[] from ca order by i;
+select min((k::varchar(1)[])[1]), max((k::varchar[])[1]) from ca;
+select k::varchar[] from ca group by k::varchar[], k::varchar(1)[] order by 1;
+select i from ca where k::varchar(1)[] = '{a}' and k::varchar[] = '{ab}';
+select i from ca where k::varchar(1)[] = '{a}' and k::varchar(2)[] = '{ab}';
+select i from ca where n::numeric(5,1)[] = '{1.4}' and n::numeric[] = '{1.42}';
+select i from ca where t::timestamp(0)[] = '{2020-01-01 10:00:00}' and t::timestamp[] = '{2020-01-01 10:00:00.4}';
+select i from ca where k::varchar(1)[] <> k::varchar[];
+create index ca_k on ca((k::varchar(1)[])); set enable_seqscan = off;
+explain (costs off) select i from ca where k::varchar[] = '{ab}';
+select i from ca where k::varchar[] = '{ab}';
+select i from ca where k::varchar(1)[] = '{a}' order by i;
+reset enable_seqscan;
+create table cu(k text[]); create unique index on cu((k::varchar(1)[])); insert into cu values ('{ab}') on conflict ((k::varchar[])) do nothing; insert into cu values ('{ab}'), ('{ac}') on conflict ((k::varchar(1)[])) do nothing returning k;
+create table cp(k text[], i int) partition by list ((k::varchar(1)[])); create table cp1 partition of cp for values in ('{a}'); create table cpd partition of cp default; insert into cp values ('{ab}', 0), ('{a}', 1), ('{b}', 2);
+select i from cp where k::varchar[] = '{ab}';
+explain (costs off) select i from cp where k::varchar(1)[] = '{a}';
+select i from cp where k::varchar(1)[] = '{a}' order by i;
+create table cc(k text[] check (k::varchar(1)[] = '{a}')); insert into cc values ('{ab}'), ('{a}');
+set constraint_exclusion = on; select k from cc where k::varchar[] = '{ab}'; reset constraint_exclusion;
+-- equalities of no btree family compare sizes: two constants needn't conflict
+create table cg(b box, c circle, s lseg, p path); insert into cg values ('(0,0),(1,1)', '<(0,0),1>', '[(0,0),(1,1)]', '[(0,0),(1,1)]');
+select b from cg where b = '(0,0),(1,1)'::box and b = '(0,0),(2,0.5)'::box;
+select c from cg where c = '<(5,5),1>'::circle and c = '<(0,0),1>'::circle;
+select p from cg where p = '[(0,0),(1,1)]'::path and p = '[(5,5),(6,7)]'::path;
+update cg set b = b where b = '(0,0),(1,1)'::box and b = '(0,0),(2,0.5)'::box returning b;
+-- IN takes the operator for its left side's own type
+create table cf(k float4, n numeric, i int); insert into cf values (1.1, 1.1, 0), (2, 2, 1);
+select i from cf where k::numeric in ('1.1'::float4, '2'::float4) order by i;
+select i from cf where n in ('1.1'::float4, '2'::float4) order by i;
+select i from cf where n not in ('1.1'::float4, '2'::float4) order by i;
+select i from cf where i in ('1.1'::float4, '1'::float4) order by i;
+select 1.1::numeric in ('1.1'::float4, '2'::float4), 16777217 in ('16777216'::float4, '2'::float4);
+explain (costs off) select i from cf where n in ('1.1'::float4, '2'::float4);
+-- pruning through casts that keep every value
+create table n1(k numeric(5,2)) partition by list (k); create table n11 partition of n1 for values in (1); create table n12 partition of n1 for values in (2);
+explain (costs off) select * from n1 where k::numeric(8,2) = 1;
+explain (costs off) select * from n1 where k::numeric(6,3) = 1;
+create table n2(k time) partition by list (k); create table n21 partition of n2 for values in ('10:00'); create table n22 partition of n2 for values in ('11:00');
+explain (costs off) select * from n2 where k::time(6) = '10:00';
+explain (costs off) select * from n2 where k::time(0) = '10:00';
+create table n3(k interval) partition by list (k); create table n31 partition of n3 for values in ('1 day'); create table n32 partition of n3 for values in ('2 days');
+explain (costs off) select * from n3 where k::interval(6) = '1 day';
+create table n4(k varbit(3)) partition by list (k); create table n41 partition of n4 for values in (b'101'); create table n42 partition of n4 for values in (b'11');
+explain (costs off) select * from n4 where k::varbit(5) = b'101';
+explain (costs off) select * from n4 where k::varbit(2) = b'10';
+create table n5(k cidr) partition by list (k); create table n51 partition of n5 for values in ('10.0.0.0/8'); create table n52 partition of n5 for values in ('11.0.0.0/8');
+explain (costs off) select * from n5 where k::inet = '10.0.0.0/8';
+drop table ca, cu, cp, cc, cg, cf, n1, n2, n3, n4, n5;
+-- an index over a cast that computes nothing is one over the column
+create table rl(v varchar, i int); insert into rl select 'v' || g % 500, g from generate_series(1, 5000) g; create index rl_t on rl((v::text)); vacuum analyze rl;
+explain (costs off) select i from rl where v = 'v7' and i < 1500;
+select i from rl where v = 'v7' and i < 1500 order by i;
+explain (costs off) select i from rl where v in ('v7', 'v8');
+explain (costs off) select v from rl where v::text = 'v7';
+explain (costs off) select v from rl order by v limit 2;
+select v from rl order by v desc limit 2;
+explain (costs off) select max(v::text) from rl;
+drop table rl;

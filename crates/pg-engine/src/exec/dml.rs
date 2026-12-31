@@ -22,7 +22,7 @@ use crate::txn::{DeferredFk, Taken};
 use crate::txn::locks::{LockMode, RowLockMode, WaitPolicy};
 use crate::types::text::format_value;
 use crate::types::{DataType, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 thread_local! {
@@ -209,6 +209,16 @@ pub fn check_row(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()>
     check_row_rls(rules, &rules.rls_checks, row, ctx)
 }
 
+/// `row` as `exprs` read it: with the system columns behind it (`sys`) when one of them does.
+fn with_sys<'a, 'e>(exprs: impl Iterator<Item = &'e Expr>, row: &'a [Value], sys: impl FnOnce() -> Result<[Value; super::scan::NUM_SYS_COLS]>) -> Result<std::borrow::Cow<'a, [Value]>> {
+    let mut wide = false;
+    exprs.for_each(|e| e.walk(&mut |x| wide |= matches!(x, Expr::Col(i, _) if *i >= row.len())));
+    Ok(match wide {
+        true => row.iter().cloned().chain(sys()?).collect::<Vec<_>>().into(),
+        false => row.into(),
+    })
+}
+
 /// Row-level security WITH CHECK options (ExecWithCheckOptions): NULL fails too.
 pub fn check_rls(
     checks: &[crate::sql::plan::RlsCheck],
@@ -219,30 +229,18 @@ pub fn check_rls(
     // A policy reading the new row's system columns (Postgres's slot for it has no TID yet:
     // ctid is (InvalidBlockNumber,0). It is a datum's tuple: where a stored one has xmin and xmax, that has its
     // length, as a varlena's header, and its typmod, -1.)
-    let mut wide = false;
+    let row = with_sys(checks.iter().map(|c| &c.expr), row, || {
+        Ok([
+            Value::Tid(u32::MAX, 0),
+            Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
+            Value::Oid(0),
+            Value::Oid(u32::MAX),
+            Value::Oid(0),
+            Value::Oid(t.oid),
+        ])
+    })?;
     for c in checks {
-        c.expr.walk(&mut |x| wide |= matches!(x, crate::sql::expr::Expr::Col(i, _) if *i >= row.len()));
-    }
-    let ext: Vec<Value>;
-    let row = if wide {
-        ext = row
-            .iter()
-            .cloned()
-            .chain([
-                Value::Tid(u32::MAX, 0),
-                Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
-                Value::Oid(0),
-                Value::Oid(u32::MAX),
-                Value::Oid(0),
-                Value::Oid(t.oid),
-            ])
-            .collect();
-        &ext[..]
-    } else {
-        row
-    };
-    for c in checks {
-        if !eval_bool(&c.expr, row, ctx)? {
+        if !eval_bool(&c.expr, &row, ctx)? {
             let using = if c.conflict {
                 " (USING expression)"
             } else {
@@ -313,7 +311,10 @@ fn check_row_except(
         if let Some(d) = d
             && !checked.contains(&i)
         {
-            d.check(&row[i], ctx)?;
+            match rules.late_domains.iter().any(|x| x.0 == i) {
+                true => crate::sql::binder::domain_now(rules, i, ctx)?.map_or(Ok(()), |d| d.check(&row[i], ctx))?,
+                false => d.check(&row[i], ctx)?,
+            }
         }
     }
     // (A foreign table's constraints are the remote server's to enforce: ExecConstraints
@@ -339,7 +340,8 @@ fn check_row_except(
             .column(&c.name));
         }
     }
-    for (name, expr) in &rules.checks {
+    let now = rules.checks_anew.then(|| crate::sql::binder::checks_now(rules, ctx)).transpose()?;
+    for (name, expr) in now.as_deref().unwrap_or(&rules.checks) {
         // CHECK passes on NULL (unknown).
         if eval(expr, row, ctx)? == Value::Bool(false) {
             return Err(with_failing_row(
@@ -362,7 +364,7 @@ fn check_row_except(
     // ExecInsert / ExecUpdate's WCO_VIEW_CHECK: `store_inserted`, `update_row_rls`. A
     // foreign table's row is checked here, before the server writes it.)
     if t.foreign.is_some() {
-        return check_view_options(rules, row, ctx);
+        return check_view_options(rules, row, (t.oid, &[]), ctx);
     }
     Ok(())
 }
@@ -394,9 +396,27 @@ fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx:
 
 /// WITH CHECK OPTION of the views written through (on a row an INSTEAD OF trigger of the
 /// view under them returned, too). They fail on NULL too.
-pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+/// `at`: the table the row went into, and its key there (none for a foreign table's or a view's), whose system
+/// columns are the ones a condition reads.
+pub fn check_view_options(rules: &TableRules, row: &[Value], at: (u32, &[u8]), ctx: &ExecCtx) -> Result<()> {
+    if rules.view_checks.is_empty() {
+        return Ok(());
+    }
+    let read = with_sys(rules.view_checks.iter().map(|(_, e)| e), row, || {
+        let xid = ctx.txn.borrow_mut().cur_xid();
+        let mut sys = super::scan::sys_values(at.1, xid, 0, at.0);
+        sys[0] = match tid_at(at.1, ctx)? {
+            Some(tid) => tid,
+            // (A foreign table's, as RETURNING has it.)
+            None if ctx.catalog().table(at.0).is_some_and(|t| t.is_foreign()) => {
+                crate::ext::postgres_fdw::modify::last_ctid().unwrap_or(Value::Tid(u32::MAX, 0))
+            }
+            None => Value::Null,
+        };
+        Ok(sys)
+    })?;
     for (view, expr) in &rules.view_checks {
-        if !eval_bool(expr, row, ctx)? {
+        if !eval_bool(expr, &read, ctx)? {
             return Err(with_failing_row(
             Error::new(
                 code::WITH_CHECK_OPTION_VIOLATION,
@@ -593,6 +613,7 @@ fn lock_router(routing: &PartRouting, s: &PartRouter, planned: bool, ctx: &ExecC
         txn.lock_relation(s.table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| s.table.name.clone())?;
         routing.over >= txn.locked_at()
     };
+    ctx.sess.uses_too(s.table.oid);
     let now = match (current, planned) {
         (true, true) => None,
         (true, false) => Some(s.clone()),
@@ -734,6 +755,8 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
         txn.lock_relation(table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| table.name.clone())?;
         routing.over >= txn.locked_at()
     };
+    // (Open until the statement ends, as in ExecInitPartitionInfo: no DDL on it by a function that the statement calls.)
+    ctx.sess.uses_too(table.oid);
     if current || ctx.routes_now.borrow().as_ref().is_some_and(|n| n.leaves.contains_key(&(routing.id, i))) {
         return Ok(());
     }
@@ -1201,6 +1224,180 @@ pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> R
     Ok(n)
 }
 
+/// Whether a stored row of `t` breaks its CHECK `d`, with the values it has.
+pub(crate) fn breaks_check(t: &Arc<Table>, d: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
+    if hold_no_row(std::iter::once(t), ctx)? || t.foreign.is_some() {
+        return Ok(false);
+    }
+    use crate::sql::binder::place::Place;
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    let check = b.bind_def_at(Place::Check(t), d)?;
+    // (A virtual column's value is in the row too, as who wrote it computed it. It is what it says now.)
+    let mut computed = Vec::new();
+    for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| c.virtual_gen && !c.dropped) {
+        if let Some(d) = &c.generated {
+            computed.push((i, b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)?));
+        }
+    }
+    let start = index_prefix(t.oid, 0);
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let mut row = decode_table_row(t, &r?.1)?;
+        for (i, e) in &computed {
+            row[*i] = crate::sql::expr::eval(e, &row, ctx)?;
+        }
+        if crate::sql::expr::eval(&check, &row, ctx)? == Value::Bool(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a dump's restore would find in the rows of a table (`restored`).
+#[derive(Default)]
+pub(crate) struct Restored {
+    /// The constraints a row breaks, by their oids, and how: it is refused, or the constraint raises.
+    pub broken: BTreeMap<u32, Option<Error>>,
+    /// Those that couldn't be tried, for they name what isn't found without a session's search_path.
+    pub unread: BTreeMap<u32, Error>,
+    /// The generated column that a row can't be given again, and why: no text of a dump brings the row back.
+    pub lost: Option<(String, Error)>,
+}
+
+/// Whether `e` says that a name isn't found which another search_path may find: one with its schema (`a.gone`, `s.f(integer)`) is
+/// nowhere, and a schema that isn't there isn't on any.
+pub(crate) fn finds_no_name(e: &Error) -> bool {
+    let with_schema = |m: &str| {
+        let name = m.split(['"', ' ']).find(|w| w.contains('.')).unwrap_or_default();
+        name.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+    };
+    matches!(e.code, code::UNDEFINED_TABLE | code::UNDEFINED_FUNCTION | code::UNDEFINED_COLUMN | code::UNDEFINED_OBJECT) && !with_schema(&e.message)
+}
+
+/// Whether `e` says something of the server's state, not of what is computed (`Engine::passing`).
+fn of_the_server(e: &Error) -> bool {
+    (matches!(&e.code[..2], "53" | "57" | "58" | "40") || e.code == code::LOCK_NOT_AVAILABLE) && e.context.is_none()
+}
+
+/// The generated columns of `t`, the stored ones first, with what computes each now.
+fn computed_now(t: &Arc<Table>, ctx: &ExecCtx) -> Vec<(usize, Result<Expr>)> {
+    use crate::sql::binder::place::Place;
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    let mut of: Vec<usize> = (0..t.columns.len()).filter(|i| !t.columns[*i].dropped && t.columns[*i].generated.is_some()).collect();
+    of.sort_by_key(|i| t.columns[*i].virtual_gen);
+    let mut bind = |i: usize| {
+        let c = &t.columns[i];
+        let d = c.generated.as_ref().ok_or_else(|| crate::error::internal("a generated column"))?;
+        b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)
+    };
+    of.into_iter().map(|i| (i, bind(i))).collect()
+}
+
+/// Every row of `t` as a dump's restore writes it, its generated columns computed anew, against the constraints `look` (CHECK and
+/// NOT NULL) as they are taken now. As the table's owner, whose functions they call.
+pub(crate) fn restored(t: &Arc<Table>, look: &[&crate::catalog::Constraint], ctx: &ExecCtx) -> Result<Restored> {
+    use crate::catalog::ConstraintKind;
+    use crate::sql::binder::place::Place;
+    let mut out = Restored::default();
+    if hold_no_row(std::iter::once(t), ctx)? || t.foreign.is_some() {
+        return Ok(out);
+    }
+    let computed = computed_now(t, ctx);
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    let mut checks = Vec::new();
+    for c in look {
+        match &c.kind {
+            ConstraintKind::Check { expr, .. } => checks.push((c.oid, None, b.bind_def_at(Place::Check(t), expr))),
+            ConstraintKind::NotNull { column } => checks.push((c.oid, Some(*column), Ok(Expr::Const(Value::Null, DataType::Bool)))),
+            _ => {}
+        }
+    }
+    let not_null = |i: usize| t.columns[i].domain.and_then(|d| ctx.catalog().domains.get(&d).cloned()).is_some_and(|d| ctx.catalog().domain_constraints(&d).0);
+    let start = index_prefix(t.oid, 0);
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let mut row = decode_table_row(t, &r?.1)?;
+        let mut raises: BTreeMap<usize, Error> = BTreeMap::new();
+        for (i, e) in &computed {
+            let c = &t.columns[*i];
+            match e.as_ref().map_err(Clone::clone).and_then(|e| crate::sql::expr::eval(e, &row, ctx)) {
+                Ok(Value::Null) if !c.virtual_gen && not_null(*i) => {
+                    out.lost.get_or_insert_with(|| (c.name.clone(), Error::new(code::NOT_NULL_VIOLATION, "its domain does not allow null values")));
+                }
+                Ok(v) => row[*i] = v,
+                Err(e) if of_the_server(&e) => return Err(e),
+                Err(e) if c.virtual_gen => {
+                    raises.insert(*i, e);
+                }
+                // (With the value it has: another search_path may find the name.)
+                Err(e) if finds_no_name(&e) => {}
+                Err(e) => {
+                    out.lost.get_or_insert_with(|| (c.name.clone(), e));
+                }
+            }
+        }
+        for (oid, column, check) in &checks {
+            if out.broken.contains_key(oid) {
+                continue;
+            }
+            let found = match (column, check) {
+                (Some(i), _) => raises.get(i).cloned().map_or(Ok(row[*i].is_null()), Err),
+                (None, Err(e)) => Err(e.clone()),
+                (None, Ok(e)) => match e.columns().iter().find_map(|i| raises.get(i)) {
+                    Some(e) => Err(e.clone()),
+                    None => crate::sql::expr::eval(e, &row, ctx).map(|v| v == Value::Bool(false)),
+                },
+            };
+            match found {
+                Ok(false) => {}
+                Ok(true) => drop(out.broken.insert(*oid, None)),
+                Err(e) if of_the_server(&e) => return Err(e),
+                Err(e) if finds_no_name(&e) => drop(out.unread.entry(*oid).or_insert(e)),
+                Err(e) => drop(out.broken.insert(*oid, Some(e))),
+            }
+        }
+        if out.lost.is_some() && out.broken.len() == checks.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a stored value of domain `d` breaks its CHECK `check`, those of generated columns computed anew: as `restored`, as the
+/// domain's owner.
+pub(crate) fn breaks_domain_check(d: &crate::catalog::Domain, check: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
+    let cat = ctx.catalog();
+    // (Those inside arrays, composites and ranges too, where an ALTER DOMAIN doesn't look.)
+    let saved = cat.views.values().filter(|v| v.materialized).filter_map(|v| cat.index_table(v.oid));
+    let mut columns = Vec::new();
+    for t in cat.tables.values().cloned().chain(saved).filter(|t| t.foreign.is_none()) {
+        for (i, c) in t.live_columns().filter(|(_, c)| !c.virtual_gen) {
+            columns.extend(cat.within(&c.ty, c.domain, d.oid, 0).map(|w| (t.clone(), i, w)));
+        }
+    }
+    let check = crate::sql::binder::Binder::new(ctx, Vec::new()).bind_def_at(crate::sql::binder::place::Place::Domain(&d.base, d.over()), check)?;
+    for (t, i, within) in &columns {
+        let anew = computed_now(t, ctx).into_iter().find(|x| x.0 == *i).and_then(|x| x.1.ok());
+        let start = index_prefix(t.oid, 0);
+        let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+        for r in rows {
+            ctx.check()?;
+            let row = decode_table_row(t, &r?.1)?;
+            // (One that can't be computed is the table's to tell.)
+            let value = match &anew {
+                Some(e) => crate::sql::expr::eval(e, &row, ctx).unwrap_or_else(|_| row[*i].clone()),
+                None => row[*i].clone(),
+            };
+            if within.any(&value, &mut |v| Ok(crate::sql::expr::eval(&check, std::slice::from_ref(v), ctx)? == Value::Bool(false)))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether none of `tables` has a row, as far as can be told: not of a foreign one.
 pub(crate) fn hold_no_row<'t>(mut tables: impl Iterator<Item = &'t Arc<Table>>, ctx: &ExecCtx) -> Result<bool> {
     let any = |t: &Arc<Table>| -> Result<bool> {
@@ -1612,11 +1809,12 @@ pub fn exclusion_conflict(
         let (b, o) = row_tid(t, dkey, ctx);
         Some(format!("while checking exclusion constraint on tuple ({b},{o}) in relation \"{}\"", t.name))
     };
-    let by_value = bix.index.id != 0
-        && match by_class {
-            Some(by) => by.first().is_some_and(Option::is_none),
-            None => bix.constraint.as_ref().is_some_and(|c| c.leading_eq),
-        };
+    // How many leading columns tell by themselves which rows can conflict (`IndexConstraint::by_values`).
+    let by_values = match by_class {
+        Some(by) if bix.index.id != 0 => by.iter().take_while(|c| c.is_none()).count(),
+        Some(_) => 0,
+        None => bix.constraint.as_ref().map_or(0, |c| c.by_values),
+    };
     'retry: loop {
         ctx.check()?;
         // Others' entries in progress (their rows aren't readable yet), taken before the
@@ -1633,49 +1831,24 @@ pub fn exclusion_conflict(
         // decides which Postgres meets first; it reports the same conflict, after waiting
         // for the others when they come first), unless a transaction in progress is
         // deleting or updating it: then what that one does decides.
-        let rows: Vec<(Vec<u8>, bytes::Bytes)> = if by_value {
-            let prefix = index_value_prefix(t, &bix.index, &vals[..1], &bix.colls);
-            let dkeys: Vec<Vec<u8>> = ctx
-                .txn
-                .borrow()
-                .scan_latest(&prefix, &prefix_end(&prefix))
-                .map(|e| e.map(|(_, d)| d.to_vec()))
-                .collect::<Result<_>>()?;
-            let mut rows = Vec::with_capacity(dkeys.len());
-            for dkey in dkeys {
-                if let Some((_, Some(bytes))) = ctx.txn.borrow().get_latest(&dkey)? {
-                    rows.push((dkey, bytes));
-                }
-            }
-            rows
-        } else {
-            // The rows the index's search structure places near ours (`search`), else
-            // every row.
-            let conds: Vec<(usize, &str, Value)> = ops
-                .iter()
-                .enumerate()
-                .filter_map(|(i, op)| match op {
-                    crate::sql::expr::Expr::Call(def, args, _) if args.len() == 2 => Some((i, def.name, vals[i].clone())),
-                    _ => None,
-                })
-                .collect();
-            let near = if by_class.is_some() { None } else { super::search::candidates(t, bix, &conds, None, ctx)? };
-            match near {
-                Some(super::search::Found::Keys(dkeys) | super::search::Found::Exact(dkeys)) => {
-                    let mut rows = Vec::with_capacity(dkeys.len());
-                    for dkey in dkeys {
-                        if let Some((_, Some(bytes))) = ctx.txn.borrow().get_latest(&dkey)? {
-                            rows.push((dkey, bytes));
-                        }
-                    }
-                    rows
-                }
-                _ => {
-                    let start = index_prefix(t.oid, 0);
-                    ctx.txn.borrow().scan_latest(&start, &prefix_end(&start)).collect::<Result<_>>()?
-                }
+        let keys = match near_keys(t, bix, by_values, ops, vals, ctx)? {
+            Some(keys) => keys.into_iter().map(|k| (k, None)).collect::<Vec<_>>(),
+            // (Nothing tells: every row.)
+            None => {
+                let start = index_prefix(t.oid, 0);
+                ctx.txn.borrow().scan_latest(&start, &prefix_end(&start)).map(|r| r.map(|(k, v)| (k, Some(v)))).collect::<Result<_>>()?
             }
         };
+        let mut rows = Vec::with_capacity(keys.len());
+        for (dkey, row) in keys {
+            let row = match row {
+                Some(row) => Some(row),
+                None => ctx.txn.borrow().get_latest(&dkey)?.and_then(|(_, v)| v),
+            };
+            if let Some(row) = row {
+                rows.push((dkey, row));
+            }
+        }
         let mut modified = None;
         for (dkey, bytes) in rows {
             ctx.check()?;
@@ -1736,6 +1909,116 @@ pub fn exclusion_conflict(
         }
         return Ok(None);
     }
+}
+
+/// The data keys of the rows (committed ones and ours) an exclusion constraint's row of key values
+/// `vals` can conflict with, and maybe more: by the index's entries of its values in the leading `=`
+/// columns, or by the search structure where it has none or where many rows share them and another
+/// column may tell those apart. None: nothing tells, every row may.
+fn near_keys(t: &Table, bix: &BoundIndex, by_values: usize, ops: &[Expr], vals: &[Value], ctx: &ExecCtx) -> Result<Option<Vec<Vec<u8>>>> {
+    let prefix = index_value_prefix(t, &bix.index, &vals[..by_values], &bix.colls);
+    let end = prefix_end(&prefix);
+    // (Reading a few hundred rows costs less than a structure's first making, which reads the table;
+    // where there is one, or in a transaction that writes many rows, a few are many.)
+    let all = index_prefix(t.oid, bix.index.id);
+    let bulk = || ctx.txn.borrow().own_cut(&all, &prefix_end(&all), 128, false).is_some();
+    let many = if super::search::has_structure(&ctx.sess.db, t.oid, bix.index.oid) || bulk() { 16 } else { 256 };
+    let entries = |most: usize| -> Result<Vec<Vec<u8>>> {
+        let scan = ctx.txn.borrow().scan_latest(&prefix, &end);
+        scan.take(most).map(|e| e.map(|(_, d)| d.to_vec())).collect()
+    };
+    if by_values == vals.len() {
+        return entries(usize::MAX).map(Some);
+    }
+    if by_values > 0
+        // (A scan copies all of the transaction's own entries in its range: not to count them.)
+        && ctx.txn.borrow().own_cut(&prefix, &end, many, false).is_none()
+    {
+        let few = entries(many)?;
+        if few.len() < many {
+            return Ok(Some(few));
+        }
+    }
+    let mut conds = super::search::Conds::new();
+    for (i, op) in ops.iter().enumerate() {
+        // (One a user made is there as its function's body, whose operator (`abs($1) = abs($2)`) says
+        // nothing of the values.)
+        match bix.constraint.as_ref().is_some_and(|c| c.told_by_name(i)) {
+            true => conds.add(i, op, |_| Ok(vals[i].clone()))?,
+            false => conds.leave_out(),
+        }
+    }
+    match super::search::candidates(t, bix, &conds, None, ctx)? {
+        Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => Ok(Some(keys)),
+        _ if by_values > 0 => entries(usize::MAX).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The first of `rows` (the key values of a table's rows, none with a NULL) that conflicts with another
+/// under index `bix`'s exclusion constraint, and that one: all of them checked against each other.
+/// Rows are grouped by the `=` columns whose equal values have one key (`keyed`, `equality_keys`), and
+/// in a big group those looked at that a structure of all rows places near each other.
+pub fn first_conflict(bix: &BoundIndex, keyed: &[Option<Option<crate::storage::keys::KeyColl>>], rows: &[Vec<Value>], ctx: &ExecCtx) -> Result<Option<(usize, usize)>> {
+    const MANY: usize = 64;
+    let Some((con, ops)) = bix.constraint.as_ref().and_then(|c| Some((c, c.exclusion.as_ref()?))) else { return Ok(None) };
+    let same: Vec<(usize, Option<&crate::storage::keys::KeyColl>)> =
+        keyed.iter().enumerate().filter(|(i, _)| con.equals(*i)).filter_map(|(i, k)| Some((i, k.as_ref()?.as_ref()))).collect();
+    let mut groups: std::collections::HashMap<Vec<u8>, (u32, Vec<u32>)> = Default::default();
+    let mut of = Vec::with_capacity(rows.len());
+    for (i, vals) in rows.iter().enumerate() {
+        ctx.check()?;
+        let mut k = Vec::new();
+        for (c, coll) in &same {
+            encode_index_value(&mut k, &vals[*c], false, false, *coll);
+        }
+        let n = groups.len() as u32;
+        let g = groups.entry(k).or_insert_with(|| (n, Vec::new()));
+        g.1.push(i as u32);
+        of.push(g.0);
+    }
+    let mut members = vec![Vec::new(); groups.len()];
+    groups.into_values().for_each(|(n, g)| members[n as usize] = g);
+    let near = match same.len() < ops.len() && members.iter().any(|g| g.len() > MANY) {
+        true => super::search::Placed::of(bix, rows, ctx)?,
+        false => None,
+    };
+    let mut found = Vec::new();
+    for (i, vals) in rows.iter().enumerate() {
+        let group = &members[of[i] as usize];
+        if group.len() < 2 {
+            continue;
+        }
+        let mut among = group;
+        if let Some(near) = near.as_ref().filter(|_| group.len() > MANY) {
+            let mut conds = super::search::Conds::new();
+            for (c, op) in ops.iter().enumerate() {
+                match con.told_by_name(c) {
+                    true => conds.add(c, op, |_| Ok(vals[c].clone()))?,
+                    false => conds.leave_out(),
+                }
+            }
+            if near.search(&conds, &mut found) {
+                among = &found;
+            }
+        }
+        for &j in among {
+            ctx.check()?;
+            if j as usize == i || of[j as usize] != of[i] {
+                continue;
+            }
+            let mut pair = vals.clone();
+            pair.extend(rows[j as usize].iter().cloned());
+            let mut all = true;
+            for op in ops {
+                all = all && eval(op, &pair, ctx)? == Value::Bool(true);
+            }
+            if all {
+                return Ok(Some((i, j as usize)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// ExecWithoutOverlapsNotEmpty: the range part of a WITHOUT OVERLAPS key can't be empty
@@ -2261,6 +2544,7 @@ impl RiCon {
                 if old[*p].is_null() {
                     return true;
                 }
+                let _coll = period_coll(&self.child, *p, ctx);
                 return !same(scalar, old, new)
                     || !period_within(&new[*p], &period_ranges(&old[*p]));
             }
@@ -2480,7 +2764,6 @@ fn child_violation_of(
 /// ri_ReportViolation's check: the key's values are shown only to a user who may read them
 /// (not under row-level security; SELECT on the table or on each key column).
 pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
-    let cat = ctx.catalog();
     if t.rls
         && crate::sql::binder::Binder::new(ctx, Vec::new())
             .rls_enabled(t)
@@ -2488,6 +2771,38 @@ pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> boo
     {
         return false;
     }
+    may_select(t, columns, ctx)
+}
+
+/// `ri_key_visible` for the key of `row`, which a user under row-level security sees too if the policies on `t` let them see the row.
+/// What isn't plain to say (a policy with a sub-select, one that fails) counts as hidden.
+pub(crate) fn ri_row_visible(t: &Arc<Table>, columns: &[usize], row: &Row, ctx: &ExecCtx) -> bool {
+    if !may_select(t, columns, ctx) {
+        return false;
+    }
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    if matches!(b.rls_enabled(t), Ok(false)) {
+        return true;
+    }
+    let plain = |e: &Expr| {
+        let mut plain = true;
+        e.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_)));
+        plain
+    };
+    // (`row` has no system columns: a policy that reads one, by a virtual column too, has nothing true to go by.)
+    if b.policies_read_sys(t) || b.virtual_reads_tableoid(t) {
+        return false;
+    }
+    match b.rls_using(t, 'r', None, None) {
+        // (A policy's function that they may not run ends their own SELECT. After the sub-selects, whose tables aren't locked here.)
+        Ok(Some(quals)) => quals.iter().all(plain) && b.check_perms().is_ok() && quals.iter().all(|q| crate::sql::expr::eval_bool(q, row, ctx).unwrap_or(false)),
+        _ => false,
+    }
+}
+
+/// SELECT on the table or on each key column.
+fn may_select(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
+    let cat = ctx.catalog();
     let me = ctx.current_user();
     let db_owner = ctx.db_owner();
     cat.is_superuser(me)
@@ -2517,6 +2832,12 @@ fn period_type(ty: &DataType) -> Option<Arc<crate::types::range::RangeType>> {
         DataType::Range(r) | DataType::Multirange(r) => Some(r.clone()),
         _ => None,
     }
+}
+
+/// While it lives, bounds compare as those of period column `col` of `t` do (its range type's
+/// collation): held around every comparison of periods below.
+fn period_coll(t: &Table, col: usize, ctx: &ExecCtx) -> crate::types::range::CollGuard<'static> {
+    crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &t.columns[col].ty))
 }
 
 /// `a && b` for ranges or multiranges.
@@ -2573,7 +2894,7 @@ fn period_agg(
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
-    let _coll = crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &parent.columns[*cols.last().unwrap_or(&0)].ty));
+    let _coll = period_coll(parent, *cols.last().unwrap_or(&0), ctx);
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
@@ -2631,6 +2952,7 @@ pub fn check_fk_period(
     }
     let period = &vals[vals.len() - 1];
     let covered = {
+        let _coll = period_coll(parent, ref_columns[vals.len() - 1], ctx);
         let _owner = ri::as_owner(Asked(0, Query::Check), parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
         period_agg(parent, ref_columns, &vals, &column_types(t, columns), period, ctx)?.is_some_and(|agg| period_within(period, &agg))
     };
@@ -2638,6 +2960,36 @@ pub fn check_fk_period(
         return Err(child_violation_of(t, columns, conname, parent, &vals, ctx));
     }
     Ok(())
+}
+
+/// Whether a row of `ft` with `vals` in the columns of its foreign key `con` refers to a row of `part`, a partition of the table the
+/// key refers to (`con`: what it has for that partition). Not for one with PERIOD.
+pub(crate) fn refers_into(part: &Arc<Table>, ft: &Table, con: &crate::catalog::Constraint, vals: &[Value], ctx: &ExecCtx) -> Result<bool> {
+    let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind else { return Ok(false) };
+    if vals.iter().any(Value::is_null) {
+        return Ok(false);
+    }
+    find_parent_tree(part, ref_columns, vals, &column_types(ft, columns), false, ctx)
+}
+
+/// One of `refs`, rows of `ft`, that refers to one of `rows` of `part` by foreign key `con` with PERIOD (as `refers_into`):
+/// the periods overlap, the rest is equal.
+pub(crate) fn refers_to_period(part: &Table, rows: &[Row], ft: &Table, refs: &[Row], con: &crate::catalog::Constraint, ctx: &ExecCtx) -> Result<Option<Row>> {
+    let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind else { return Ok(None) };
+    let n = columns.len() - 1;
+    let (from, nondet) = (column_types(part, &ref_columns[..n]), ri_colls(ft, &columns[..n], ctx));
+    let _coll = period_coll(part, ref_columns[n], ctx);
+    for r in rows {
+        ctx.txn.borrow().check_cancel()?;
+        let vals: Vec<Value> = ref_columns.iter().map(|c| r[*c].clone()).collect();
+        for f in refs {
+            let p = &f[columns[n]];
+            if !p.is_null() && has_key_under(nondet.as_deref(), ft, &columns[..n], &vals[..n], &from, f, ctx)? && period_overlaps(&vals[n], p) {
+                return Ok(Some(f.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// ri_restrict (NO ACTION) for a foreign key using PERIOD, after a referenced row with key
@@ -2667,7 +3019,7 @@ fn fk_parent_period(
     let Some(rt) = period_type(&t.columns[ref_columns[n - 1]].ty) else {
         return Ok(());
     };
-    let _coll = crate::types::range::under(crate::types::collation::for_type(&cat, &t.columns[ref_columns[n - 1]].ty));
+    let _coll = period_coll(t, ref_columns[n - 1], ctx);
     let old_period = &oldvals[n - 1];
     let from = column_types(t, ref_columns);
     let mut replacement = None;
@@ -2832,7 +3184,7 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
             return Ok(fk_leaves(parent, cols, ctx).into_iter().filter(|(l, _)| cat.expansion(at.oid).contains(&l.oid)).collect());
         };
         let types: Vec<DataType> = part.cols.iter().map(|k| k.ty.clone()).collect();
-        let parts: Vec<Arc<Table>> = cat.partitions(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
+        let parts: Vec<Arc<Table>> = cat.partitions_in_order(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
         let found = {
             let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(&cat, &at));
             crate::catalog::partition::compared(Ok(crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)))?
@@ -3529,11 +3881,6 @@ fn fk_parent_action(
                             continue;
                         }
                     }
-                    let keys = ctx.with_catalog(|cat| super::scan::any_key_column(&leaf, cat, |i| crow.get(i) != nrow.get(i)));
-                    super::sizing::note_update_keys(keys);
-                    if keys {
-                        super::scan::lock_row_key(&leaf, &dkey, ctx)?;
-                    }
                     if let Some(routing) = &routing {
                         for (i, g) in rules.generated.iter().enumerate() {
                             if let Some(e) = g {
@@ -3875,7 +4222,7 @@ fn generated_value(rules: &TableRules, i: usize, e: &crate::sql::expr::Expr, row
     match eval(e, row, ctx) {
         Ok(v) => Ok(v),
         Err(err) => match rules.table.columns.get(i) {
-            Some(c) if c.virtual_gen && !c.not_null && !rules.checks.iter().any(|(_, x)| x.columns().contains(&i)) => {
+            Some(c) if c.virtual_gen && !c.not_null && !rules.checks_anew && !rules.checks.iter().any(|(_, x)| x.columns().contains(&i)) => {
                 Ok(Value::Null)
             }
             _ => Err(err),
@@ -4003,10 +4350,20 @@ pub fn update_row_rls(
     if t.foreign.is_none() {
         check_partition(rules, &new, ctx)?;
     }
-    check_row_rls(rules, rls, &new, ctx)?;
+    let kept: Vec<usize> = rules.untouched.iter().copied().filter(|&i| same_image(old.get(i), new.get(i))).collect();
+    check_row_except(rules, RowRls::of(rls), &new, &kept, ctx)?;
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
+    }
+    // heap_update: changing a key column takes the row FOR UPDATE (what FOR KEY SHARE lockers,
+    // foreign key checks among them, conflict with), whatever statement changes it: a MERGE, an
+    // ON CONFLICT, a BEFORE trigger, a generated column computed anew.
+    let keys = ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| old.get(i) != new.get(i)));
+    // (What the heap model's xmax for it says: HEAP_KEYS_UPDATED.)
+    super::sizing::note_update_keys(keys);
+    if keys {
+        super::scan::lock_row_key(t, dkey, ctx)?;
     }
     ssi_change(t, &rules.indexes, dkey, old, Some(&new), ctx)?;
     // heap_update sets the old version's xmax: writers of its unique keys wait for us now.
@@ -4132,6 +4489,7 @@ pub fn update_row_rls(
         }
     }
     let xid = ctx.txn.borrow_mut().cur_xid();
+    let stored_at = if rules.view_checks.is_empty() { Vec::new() } else { new_key.clone() };
     {
         // (A row kept under its key keeps its unchanged out-of-line values.)
         let txn = &mut ctx.txn.borrow_mut();
@@ -4142,7 +4500,7 @@ pub fn update_row_rls(
         }
     }
     crate::repl::log::update(t, old, &new, ctx)?;
-    check_view_options(rules, &new, ctx)?;
+    check_view_options(rules, &new, (t.oid, &stored_at), ctx)?;
     Ok(new)
 }
 
@@ -4293,7 +4651,7 @@ fn prepare_insert(
         return Ok(Err(
             match trigger::instead(&rules.triggers, t, tt::INSERT, None, Some(row), ctx)? {
                 Some(r) => {
-                    check_view_options(rules, &r, ctx)?;
+                    check_view_options(rules, &r, (t.oid, &[]), ctx)?;
                     Inserted::Stored(r, Vec::new())
                 }
                 None => Inserted::Skipped,
@@ -4382,6 +4740,9 @@ pub fn insert_prepared(
     ctx: &ExecCtx,
 ) -> Result<Inserted> {
     let t = &rules.table;
+    if super::others::barred(t, ctx) {
+        return Err(crate::sql::binder::perms::others_temporary("access"));
+    }
     // A postgres_fdw foreign table: the row goes to the remote server.
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         crate::ext::postgres_fdw::modify::check_routed_capture()?;
@@ -4409,7 +4770,7 @@ pub fn insert_prepared(
             });
         }
         // (The views' check options, on the row as stored there: ExecWithCheckOptions.)
-        check_view_options(rules, &row, ctx)?;
+        check_view_options(rules, &row, (t.oid, &[]), ctx)?;
         return Ok(Inserted::Stored(row, Vec::new()));
     }
     // Others' index expressions over our in-progress row (check_exclusion_or_unique_
@@ -4806,7 +5167,7 @@ fn store_inserted(
             key: dkey.clone(),
         });
     }
-    check_view_options(rules, &row, ctx)?;
+    check_view_options(rules, &row, (t.oid, &dkey), ctx)?;
     Ok((row, dkey))
 }
 
@@ -4921,7 +5282,7 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         && !rules.table.columns.iter().any(|c| c.virtual_gen)
         && rules.domain_checks.iter().all(Option::is_none)
         && rules.defaults.iter().flatten().all(expression)
-        && rules.checks.iter().all(|(_, e)| expression(e))
+        && !rules.checks_anew && rules.checks.iter().all(|(_, e)| expression(e))
         && rules.indexes.iter().all(|b| {
             b.index.method == "btree" && !index_has_exprs(b)
                 && b.index.columns.iter().all(|c| c.opclass < FIRST_USER_OID)
@@ -5530,6 +5891,7 @@ impl InsertNode {
             && rules.view_checks.is_empty()
             && rules.part_check.is_none()
             && rules.table.foreign.is_none()
+            && !super::others::barred(&rules.table, ctx)
             && rules.generated.iter().all(Option::is_none);
         let multi = copied.is_some_and(|c| c.multi);
         if multi {
@@ -5690,7 +6052,7 @@ impl InsertNode {
                     self.last_table = leaf_of(&routing, leaf, ctx).rules.table.oid;
                     self.virtual_slot = same_layout(&leaf_of(&routing, leaf, ctx));
                     // The views written through check the row as the root's.
-                    check_view_options(&self.plan.rules, &row, ctx)?;
+                    check_view_options(&self.plan.rules, &row, (self.last_table, &key), ctx)?;
                     if trigger::has_transition(&self.plan.rules.triggers, tt::INSERT) {
                         self.after.push(AfterRow {
                             event: tt::INSERT | trigger::CAPTURE,
@@ -6295,7 +6657,7 @@ impl InsertNode {
                         let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
                         // (The views written through check the row as the root's.)
                         if !self.plan.rules.view_checks.is_empty() {
-                            check_view_options(&self.plan.rules, &from_leaf(l, &stored), ctx)?;
+                            check_view_options(&self.plan.rules, &from_leaf(l, &stored), (t.oid, &stored_key(t, &stored, &c.existing)), ctx)?;
                         }
                         stored
                     }
@@ -6995,7 +7357,7 @@ pub(super) fn move_row(
     else {
         return Ok(None);
     };
-    check_view_options(rules, &as_mine(&stored), ctx)?;
+    check_view_options(rules, &as_mine(&stored), (leaf_of(routing, leaf, ctx).rules.table.oid, &key), ctx)?;
     // Foreign keys referencing the partitioned table act on the move as an UPDATE of it
     // (ExecCrossPartitionUpdateForeignKey).
     if trigger::any(&rules.triggers, true, false, tt::UPDATE, ctx) {
@@ -7180,7 +7542,7 @@ impl Node for UpdateNode {
                 else {
                     continue;
                 };
-                check_view_options(rules, &stored, ctx)?;
+                check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 ctx.processed.set(ctx.processed.get() + 1);
                 if self.plan.returning.is_empty() {
                     continue;
@@ -7271,14 +7633,6 @@ impl Node for UpdateNode {
                 SelfModified::No => {}
                 SelfModified::ByThis => continue,
                 SelfModified::ByLater => return Err(triggered_change("updated")),
-            }
-            // heap_update: changing a key column takes the row FOR UPDATE (what FOR KEY
-            // SHARE lockers, foreign key checks among them, conflict with).
-            let keys = ctx.with_catalog(|cat| crate::exec::scan::any_key_column(&t, cat, |i| old.get(i) != new.get(i)));
-            // (What the heap model's xmax for it says: HEAP_KEYS_UPDATED.)
-            super::sizing::note_update_keys(keys);
-            if keys {
-                super::scan::lock_row_key(&t, &dkey, ctx)?;
             }
             // A row leaving its partition moves through the partitioned table updated. (Not
             // a foreign partition's: the remote server updates it in place, ExecForeignUpdate.)
@@ -7373,7 +7727,7 @@ impl Node for UpdateNode {
                     .with_old_new(&t, self.plan.old_new.as_ref(), &exprs);
                 let _back = crate::ext::postgres_fdw::modify::with_back(back);
                 let stored = crate::ext::postgres_fdw::modify::with_set_cols(set_cols, || update_row(rules, &dkey, &old, new, ctx))?;
-                check_view_options(rules, &stored, ctx)?;
+                check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 stored
             } else {
                 update_row(rules, &dkey, &old, new, ctx)?

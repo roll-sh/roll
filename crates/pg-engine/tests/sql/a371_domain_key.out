@@ -1,0 +1,109 @@
+> create collation dkc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create domain dkd as text collate dkc
+-- CREATE DOMAIN
+
+> create domain dkn as text collate dkc check (value <> 'none')
+-- CREATE DOMAIN
+
+> create domain dkp as text
+-- CREATE DOMAIN
+
+> create domain dko as dkd
+-- CREATE DOMAIN
+
+> create table dk(k text, n int)
+-- CREATE TABLE
+
+> insert into dk values ('a', 1), ('B', 2), ('c', 3)
+-- INSERT 0 3
+
+> create unique index dki on dk ((k::dkd))
+-- CREATE INDEX
+
+> create unique index dkni on dk ((k::dkn))
+-- CREATE INDEX
+
+> create index dkpi on dk ((k::dkp))
+-- CREATE INDEX
+
+> create index dkoi on dk ((lower(k::dko)))
+-- CREATE INDEX
+
+> create index dkci on dk (((k::dkd) collate "C"))
+-- CREATE INDEX
+
+> insert into dk values ('A', 4)
+ERROR 23505: duplicate key value violates unique constraint "dki"
+DETAIL: Key ((k::dkd))=(A) already exists.
+OBJECTS: schema=public table=dk constraint=dki
+
+> insert into dk values ('C', 5) on conflict ((k::dkd)) do update set n = dk.n + excluded.n returning *
+k:text | n:int4
+c | 8
+-- INSERT 0 1
+
+> insert into dk select 'x' || g, g from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> analyze dk
+-- ANALYZE
+
+> select * from dk where k::dkd = 'X5'
+k:text | n:int4
+x5 | 5
+-- SELECT 1
+
+> select * from dk where k::dkn = 'X5'
+k:text | n:int4
+x5 | 5
+-- SELECT 1
+
+> select * from dk where k::dkp = 'X5'
+k:text | n:int4
+-- SELECT 0
+
+> select * from dk where lower(k::dko) = 'X5'
+k:text | n:int4
+x5 | 5
+-- SELECT 1
+
+> select k from dk order by k::dkd limit 4
+k:text
+a
+B
+c
+x1
+-- SELECT 4
+
+> explain (costs off) select * from dk where k::dkn = 'X5'
+QUERY PLAN:text
+Index Scan using dkni on dk
+  Index Cond: (((k)::dkn)::text = 'X5'::text)
+-- EXPLAIN
+
+> explain (costs off) select k from dk order by k::dkd limit 4
+QUERY PLAN:text
+Limit
+  ->  Index Scan using dki on dk
+-- EXPLAIN
+
+> drop table dk
+-- DROP TABLE
+
+> drop domain dko
+-- DROP DOMAIN
+
+> drop domain dkd
+-- DROP DOMAIN
+
+> drop domain dkn
+-- DROP DOMAIN
+
+> drop domain dkp
+-- DROP DOMAIN
+
+> drop collation dkc
+-- DROP COLLATION
+

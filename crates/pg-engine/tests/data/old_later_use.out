@@ -1,0 +1,32 @@
+> set search_path = ol
+
+> set enable_seqscan = off
+
+> select count(*) from i where f(id::bigint) = 1
+300
+> select count(*) from i where f(id::bigint) * 1000 + id = 1007
+1
+> select count(*) from i where f(id::bigint) = 1 and id between 5 and 7
+3
+> select count(*) from ib where b(id) = 1
+300
+> select count(*) from io where (id::bigint === id::bigint) = 1
+300
+> select count(*) from p where f(id::bigint) = 1
+1
+> insert into i values (7)
+ERROR: duplicate key value violates unique constraint "i2"
+> insert into i values (301)
+
+> reset enable_seqscan
+
+> select count(*) from p
+1
+> select indexrelid::regclass::text, indisvalid from pg_index where indrelid in ('i'::regclass, 'ib'::regclass, 'io'::regclass) order by 1
+i1|t
+i2|t
+i3|t
+ib1|t
+io1|t
+> update g set id = id returning w
+1

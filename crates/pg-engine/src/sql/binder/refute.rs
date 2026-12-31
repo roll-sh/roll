@@ -77,7 +77,19 @@ fn refutes(r: &Expr, c: &Expr) -> bool {
     }
     match (comparison(r), comparison(c)) {
         (Some((rx, rop, rv)), Some((cx, cop, cv))) if same_operand(rx, cx) => {
-            disjoint(rop, rv, cop, cv)
+            // (Strings a nondeterministic collation compares may be equal by it and not by their bytes, and a made type's by its operator:
+            // nothing is proved of those.)
+            let by_bytes = |e: &Expr| match e {
+                Expr::Call(d, args, _) => {
+                    d.coll.as_ref().is_none_or(|c| c.deterministic) && args.iter().all(|a| !matches!(a, Expr::Const(Value::Text(_), t) if !t.is_string()))
+                }
+                _ => false,
+            };
+            let text = |v: &Value| matches!(v, Value::Text(_));
+            if (text(rv) || text(cv)) && !(by_bytes(r) && by_bytes(c)) {
+                return false;
+            }
+            disjoint(rop, rv, cop, cv, blank_padded(r) || blank_padded(c))
         }
         _ => false,
     }
@@ -170,7 +182,7 @@ pub(crate) fn same_operand(a: &Expr, b: &Expr) -> bool {
     let strip = |e: &Expr| -> Option<usize> {
         match e {
             Expr::Col(i, _) => Some(*i),
-            Expr::Cast(inner, from, to, _) if numeric(from) && numeric(to) => match &**inner {
+            Expr::Cast(inner, from, to, _) if numeric(from) && numeric(to) && from.cast_keeps(to) => match &**inner {
                 Expr::Col(i, _) => Some(*i),
                 _ => None,
             },
@@ -218,8 +230,21 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
-/// Whether no value satisfies both `x rop rv` and `x cop cv`.
-fn disjoint(rop: &str, rv: &Value, cop: &str, cv: &Value) -> bool {
+/// Whether clause `e` compares bpchars, whose trailing spaces don't count.
+pub(crate) fn blank_padded(e: &Expr) -> bool {
+    matches!(e, Expr::Call(_, args, _) if args.iter().any(|a| matches!(a.ty(), DataType::Bpchar(_))))
+}
+
+/// Whether two constants of one kind are equal (None: not known). `blank`: as bpchars.
+pub(crate) fn const_equal(a: &Value, b: &Value, blank: bool) -> Option<bool> {
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) if blank => Some(crate::types::text::bpchar_trim(x) == crate::types::text::bpchar_trim(y)),
+        _ => Some(a.cmp_total(b) == Ordering::Equal),
+    }
+}
+
+/// Whether no value satisfies both `x rop rv` and `x cop cv`. `blank`: they compare bpchars.
+fn disjoint(rop: &str, rv: &Value, cop: &str, cv: &Value, blank: bool) -> bool {
     if rv.is_null() || cv.is_null() {
         return false;
     }
@@ -230,7 +255,7 @@ fn disjoint(rop: &str, rv: &Value, cop: &str, cv: &Value) -> bool {
             None if std::mem::discriminant(rv) == std::mem::discriminant(cv)
                 && matches!(rv, Value::Text(_) | Value::Uuid(_) | Value::Bytea(_)) =>
             {
-                Some(rv.cmp_total(cv) == Ordering::Equal)
+                const_equal(rv, cv, blank)
             }
             None => None,
         }

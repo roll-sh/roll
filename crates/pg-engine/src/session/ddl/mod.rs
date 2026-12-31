@@ -24,7 +24,7 @@ mod analyze;
 mod domain;
 mod basetype;
 mod opclass;
-mod operator;
+pub(crate) mod operator;
 mod policy;
 mod rights;
 mod rule;
@@ -43,7 +43,7 @@ mod publication;
 mod subscription;
 mod tblspc;
 pub(crate) mod temp;
-mod stored;
+pub(crate) mod stored;
 #[cfg(test)]
 mod stored_tests;
 mod tsearch;
@@ -55,6 +55,7 @@ mod vacreport;
 mod parbuild;
 mod idxprogress;
 mod reindexcc;
+pub(crate) mod ri_oids;
 
 pub(crate) use stored::mentions;
 pub(crate) use table::rowid_sequence;
@@ -161,6 +162,11 @@ pub(crate) fn prevent_in_block(what: &str) -> Result<()> {
 /// Run one DDL (or other utility) statement; returns the command tag.
 /// `sql` is the statement's text, for positions inside function bodies ("" when unknown).
 pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
+    execute_typed(ctx, node, sql, &[])
+}
+
+/// `execute` of an EXECUTE ... USING: the context's parameters have these types.
+pub fn execute_typed(ctx: &ExecCtx, node: &NodeEnum, sql: &str, params: &[crate::types::DataType]) -> Result<String> {
     crate::session::maintain::check_utility(ctx.sess, node)?;
     match node {
         NodeEnum::NotifyStmt(s) => {
@@ -205,6 +211,7 @@ pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
         apply_rewrite_views(ctx, None)?;
     }
     let mut d = Ddl::new(ctx, sql);
+    d.params = params.to_vec();
     // REINDEX rebuilds before its per-table commit. CLUSTER and REFRESH
     // rebuild as the relation owner. VACUUM FULL rebuilds in index order.
     let am_before = match node {
@@ -281,22 +288,16 @@ pub fn ctas_rel_exists(ctx: &ExecCtx, s: &pb::CreateTableAsStmt) -> Result<bool>
     let Some(rv) = s.into.as_ref().and_then(|i| i.rel.as_ref()) else {
         return Ok(false);
     };
-    let mut d = Ddl::new(ctx, "");
-    let (schema, name) = d.create_target(rv)?;
-    if !d.cat.name_taken(schema, &name) {
-        return Ok(false);
+    let d = Ddl::new(ctx, "");
+    // (The query was analyzed before: what is wrong with it comes first.)
+    if let Some(q) = s.query.as_deref().filter(|q| !matches!(inner(q), Some(NodeEnum::ExecuteStmt(_))))
+        && !matches!(ctx.unheard(|| d.target_exists(rv, true)), Ok(false))
+    {
+        let mut b = d.query_binder();
+        b.unplanned = true;
+        b.bind_statement(q).map(drop).or_else(|e| if e.code == code::UNDEFINED_PARAMETER { Ok(()) } else { Err(e) })?;
     }
-    if !s.if_not_exists {
-        return Err(Error::new(
-            code::DUPLICATE_TABLE,
-            format!("relation \"{name}\" already exists"),
-        ));
-    }
-    d.notice_code(
-        code::DUPLICATE_TABLE,
-        format!("relation \"{name}\" already exists, skipping"),
-    );
-    Ok(true)
+    d.target_exists(rv, s.if_not_exists)
 }
 
 /// PROC_IN_SAFE_IC for the transaction that took it (a concurrent build's on plain columns), or
@@ -366,6 +367,9 @@ pub(crate) struct Ddl<'c, 'a> {
     /// commit's merge then found changed here and dropped there ("could not serialize access
     /// due to concurrent schema change"), on DDL of unrelated objects (grouped regress).
     synced: Arc<Catalog>,
+    /// The schemas names are looked up in: the statement's, worked out again as `refresh_catalog` takes in what others
+    /// committed (a schema closed or opened to the caller while a lock was waited for).
+    path: crate::catalog::names::LivePath,
     pub sql: &'c str,
     /// The types of `$n` in the statement (CREATE TABLE AS EXECUTE: the prepared one's).
     pub params: Vec<crate::types::DataType>,
@@ -388,9 +392,15 @@ pub(crate) struct Ddl<'c, 'a> {
     pub seq_oids: std::collections::VecDeque<u32>,
     /// ALTER TABLE ONLY: subcommands don't recurse to inheriting children.
     pub only: bool,
+    /// The ALTER TABLE whose passes run now.
+    passes: Option<table::Passes>,
+    /// A table that an ALTER TABLE has given to another owner without rewriting it, and the owner it had while its indexes' pass ran.
+    owner_before: Option<(u32, u32)>,
     /// Tables the ALTER TABLE rewrites into a new heap, which happens at its end
     /// (ATRewriteTables).
     pub rewrites: Vec<u32>,
+    /// The columns that ALTER COLUMN TYPE gave other types, by table.
+    pub retyped: Vec<table::Retyped>,
     /// Why each table in `rewrites` is rewritten (AT_REWRITE_* bits, for table_rewrite
     /// event triggers).
     pub rewrite_why: Vec<(u32, i32)>,
@@ -406,15 +416,21 @@ pub(crate) struct Ddl<'c, 'a> {
     /// work-queue order: the constraints (owner table, oid) in changedConstraintOids order,
     /// and the plain indexes.
     pub type_rebuilds: Vec<table::TypeRebuild>,
-    /// The invalid indexes among them, by table: made anew, they are built (at the end).
+    /// The indexes among them that don't keep their file, by table: an invalid one is built (at the
+    /// end), and an exclusion constraint's rows are checked again.
     pub type_built: Vec<(u32, u32)>,
     /// Extended statistics ALTER COLUMN TYPE re-creates (in the last pass).
-    pub stat_rebuilds: Vec<u32>,
+    /// (Each with its expressions as they printed under the old types.)
+    pub stat_rebuilds: Vec<(u32, Vec<String>)>,
+    /// Definitions elsewhere that read a field of the row type an ALTER .. TYPE changes, as they printed before.
+    pub(super) row_readers: Vec<(stored::RowReader, String)>,
+    /// The CHECKs among them (table, constraint), whose rows are looked at again.
+    pub(super) checks_again: Vec<(u32, u32)>,
     /// CREATE FOREIGN TABLE: what the table `create_table` makes is (taken by it).
     pub creating_foreign: Option<crate::catalog::ForeignTableDef>,
     /// CREATE TABLE: generated columns whose expressions are checked once every column
     /// exists (column name, expression as written).
-    pub defer_generated: Option<Vec<(String, Option<pb::Node>)>>,
+    pub defer_generated: Option<Vec<(String, pb::Node)>>,
     /// CREATE TABLE: column defaults, cooked once the relation exists (cookDefault in
     /// AddRelationNewConstraints): (column, expression as written, its type).
     pub defer_defaults: Option<Vec<(String, pb::Node, crate::types::DataType)>>,
@@ -425,10 +441,15 @@ pub(crate) struct Ddl<'c, 'a> {
     /// statement found it, which every USING reads, and the conversions (column, over that
     /// row) made in its one rewrite at the end (ATRewriteTable).
     pub combined_types: Option<(Arc<crate::catalog::Table>, Vec<(usize, crate::sql::expr::Expr)>)>,
+    /// ALTER COLUMN TYPE: the definitions that use the columns, as they printed under the old
+    /// types, stored anew once the new ones are all in place (`Ddl::store_reprints`).
+    pub(super) reprints: Vec<(stored::Reprint, String)>,
     /// ATTACH PARTITION matching the partition's indexes to its parent's
     /// (AttachPartitionEnsureIndexes): an invalid one isn't taken. (CREATE INDEX on the
     /// parent takes it, and is invalid itself then.)
     pub attaching: bool,
+    /// ATTACH PARTITION clones the foreign keys: the rows of the table are new to them.
+    pub attaching_rows: bool,
     /// The oldest row xmin at or past the table's frozen xid that VACUUM's measure of it saw:
     /// (table, that frozen xid, the xmin; u64::MAX: none), so `advance_frozen_xid` doesn't
     /// read the table again; with a TOAST table, the same of the rows with values stored out
@@ -450,25 +471,33 @@ macro_rules! moved {
             lock_nowait: std::mem::take(&mut $from.lock_nowait),
             cat: std::mem::take(&mut $from.cat),
             synced: $from.synced.clone(),
+            path: $ctx.live_path(),
             params: std::mem::take(&mut $from.params),
             param_domains: std::mem::take(&mut $from.param_domains),
             typed_cascade: std::mem::take(&mut $from.typed_cascade),
             altering_attributes: std::mem::take(&mut $from.altering_attributes),
             seq_oids: std::mem::take(&mut $from.seq_oids),
             only: std::mem::take(&mut $from.only),
+            passes: std::mem::take(&mut $from.passes),
+            owner_before: std::mem::take(&mut $from.owner_before),
             rewrites: std::mem::take(&mut $from.rewrites),
+            retyped: std::mem::take(&mut $from.retyped),
             rewrite_why: std::mem::take(&mut $from.rewrite_why),
             laid_out: std::mem::take(&mut $from.laid_out),
             laid_out_rows: std::mem::take(&mut $from.laid_out_rows),
             type_rebuilds: std::mem::take(&mut $from.type_rebuilds),
             type_built: std::mem::take(&mut $from.type_built),
             stat_rebuilds: std::mem::take(&mut $from.stat_rebuilds),
+            row_readers: std::mem::take(&mut $from.row_readers),
+            checks_again: std::mem::take(&mut $from.checks_again),
             creating_foreign: std::mem::take(&mut $from.creating_foreign),
             defer_generated: std::mem::take(&mut $from.defer_generated),
             defer_defaults: std::mem::take(&mut $from.defer_defaults),
             merge_notices: std::mem::take(&mut $from.merge_notices),
             combined_types: std::mem::take(&mut $from.combined_types),
+            reprints: std::mem::take(&mut $from.reprints),
             attaching: std::mem::take(&mut $from.attaching),
+            attaching_rows: std::mem::take(&mut $from.attaching_rows),
             measured_xmin: std::mem::take(&mut $from.measured_xmin),
             vacuumed: std::mem::take(&mut $from.vacuumed),
             targrows: std::mem::take(&mut $from.targrows),
@@ -483,18 +512,24 @@ impl<'c, 'a> Ddl<'c, 'a> {
             ctx,
             cat: (*synced).clone(),
             synced,
+            path: ctx.live_path(),
             sql,
             typed_cascade: false,
             altering_attributes: None,
             seq_oids: Default::default(),
             only: false,
+            passes: None,
+            owner_before: None,
             rewrites: Vec::new(),
+            retyped: Vec::new(),
             rewrite_why: Vec::new(),
             laid_out: Vec::new(),
             laid_out_rows: Vec::new(),
             type_rebuilds: Vec::new(),
             type_built: Vec::new(),
             stat_rebuilds: Vec::new(),
+            row_readers: Vec::new(),
+            checks_again: Vec::new(),
             params: Vec::new(),
             param_domains: Vec::new(),
             creating_foreign: None,
@@ -502,7 +537,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
             defer_defaults: None,
             merge_notices: Vec::new(),
             combined_types: None,
+            reprints: Vec::new(),
             attaching: false,
+            attaching_rows: false,
             lock_nowait: false,
             measured_xmin: Default::default(),
             vacuumed: None,
@@ -1039,24 +1076,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 add(TYPE_CLASS, r.subtype_domain.unwrap_or_else(|| ty(&r.subtype)));
             }
         }
-        // The functions and relations (a sequence, by its name's regclass) a new default calls.
-        // (A constant, and a serial column's own sequence made with it, refer to nothing.)
-        let mut cat = None;
-        for (_, was, t) in before.tables.changes(&self.cat.tables) {
-            let Some(t) = t.filter(|t| !t.temporary) else { continue };
-            for (i, c) in t.live_columns() {
-                let sql = c.default.as_ref().or(c.generated.as_ref());
-                let old = was.and_then(|w| w.columns.get(i)).and_then(|c| c.default.as_ref().or(c.generated.as_ref()));
-                if sql == old || !sql.is_some_and(|s| s.contains('(')) || was.is_none() && c.seq.is_some() {
-                    continue;
-                }
-                let cat = cat.get_or_insert_with(|| Arc::new(self.cat.clone()));
-                for (class, o, _) in crate::catalog::depend::default_refs(self.ctx, cat, t, i) {
-                    if class == PROC_CLASS || class == crate::catalog::depend::REL && before.relation_place(o).is_some() {
-                        add(class, o);
-                    }
-                }
-            }
+        for (class, oid) in crate::catalog::defs::new_references(&before, &self.cat) {
+            add(class, oid);
         }
         for (_, was, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
@@ -1093,8 +1114,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
             .into_iter()
             .filter_map(|(class, o)| if class == TYPE_CLASS { type_behind(&before, o).map(|t| (class, t)) } else { Some((class, o)) })
             .collect();
-        let mut seen = std::collections::HashSet::new();
-        refs.retain(|r| seen.insert(*r));
+        // (Nor is what else it makes.)
+        refs.retain(|(class, o)| *class != crate::catalog::depend::REL || before.relation_place(*o).is_some() || before.composite_of_rel(*o).is_some());
         // (But a new table's row type: its array type's dependency on it locks it.)
         let mut made: Vec<(u32, u32)> = Vec::new();
         for (oid, _, t) in before.tables.changes(&self.cat.tables) {
@@ -1107,6 +1128,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
         for &(class, oid) in &made {
             self.lock_object(class, oid, crate::txn::locks::LockMode::AccessShare)?;
         }
+        // (One order for every command: by class, then oid.)
+        refs.sort_unstable();
+        refs.dedup();
         for (class, oid) in refs {
             if class == crate::catalog::depend::REL {
                 self.lock_relation_oid(oid, table::lockmode::ACCESS_SHARE)?;
@@ -1118,13 +1142,23 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 NAMESPACE_CLASS => c.schemas.contains_key(&oid),
                 TYPE_CLASS => type_behind(c, oid).is_some(),
                 PROC_CLASS => c.functions.contains_key(&oid),
+                crate::catalog::depend::OPERATOR => c.operators.contains_key(&oid),
+                crate::catalog::depend::COLLATION => c.collations.contains_key(&oid),
+                crate::catalog::depend::OPCLASS => c.opclasses.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
-                crate::catalog::depend::REL => c.relation_place(oid).is_some(),
+                crate::catalog::depend::REL => c.relation_place(oid).is_some() || c.composite_of_rel(oid).is_some(),
                 _ => true,
             };
             if class == ROLE_CLASS {
                 self.check_role(&before, oid)?;
                 continue;
+            }
+            // (A composite type others changed since this command read its columns: what it stores knows the old ones.)
+            if let (Some(was), Some(is)) = (self.synced.composite_of_rel(oid), now.composite_of_rel(oid))
+                && class == crate::catalog::depend::REL
+                && was.fields != is.fields
+            {
+                return Err(crate::txn::catmerge::conflict());
             }
             // (Dropped by another transaction since this command read it, before or while its lock was
             // waited for. One this command makes isn't in `synced` yet.)
@@ -1138,6 +1172,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
                             TYPE_CLASS => "type",
                             PROC_CLASS => "function",
                             crate::catalog::depend::REL => "relation",
+                            crate::catalog::depend::OPERATOR => "operator",
+                            crate::catalog::depend::COLLATION => "collation",
+                            crate::catalog::depend::OPCLASS => "operator class",
                             _ => "foreign-data wrapper",
                         }
                     ),
@@ -1284,15 +1321,42 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.store(TxnState::set_catalog_inplace)
     }
 
+    /// The comments on constraints, indexes and columns that are gone, with their table or domain or alone, go (deleteOneObject's
+    /// DeleteComments).
+    fn drop_lost_comments(&mut self, before: &Catalog) {
+        if self.cat.comments.is_empty() {
+            return;
+        }
+        let (mut gone, mut columns): (Vec<u32>, Vec<(u32, i32)>) = Default::default();
+        for (oid, was, now) in before.tables.changes(&self.cat.tables) {
+            if let (Some(was), Some(now)) = (was, now) {
+                let dropped = was.columns.iter().zip(&now.columns).enumerate().filter(|(_, (a, b))| b.dropped && !a.dropped);
+                columns.extend(dropped.map(|(i, _)| (oid, i as i32 + 1)));
+            }
+            let cons = |t: Option<&Arc<Table>>| t.map_or_else(Vec::new, |t| t.constraints.iter().map(|c| c.oid).collect());
+            let now: Vec<u32> = cons(now);
+            gone.extend(cons(was).into_iter().filter(|c| !now.contains(c)));
+        }
+        gone.extend(before.indexes.changes(&self.cat.indexes).into_iter().filter(|c| c.2.is_none()).map(|c| c.0));
+        for (oid, was) in &before.domains {
+            let now = self.cat.domains.get(oid);
+            if !now.is_some_and(|now| Arc::ptr_eq(was, now)) {
+                gone.extend(was.con_oids.iter().map(|c| c.1).filter(|c| !now.is_some_and(|now| now.con_oids.iter().any(|x| x.1 == *c))));
+            }
+        }
+        gone.into_iter().for_each(|o| self.cat.drop_comments(o));
+        columns.into_iter().for_each(|(o, sub)| self.cat.drop_comment(o, sub));
+    }
+
     fn prepare_save(&mut self) -> Result<()> {
         extension::prune_members(&mut self.cat);
         let before = self.synced.clone();
-        self.qualify_new_exprs(&before)?;
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
         self.prune_acls(&before);
         self.prune_colstats();
         self.keep_had_triggers(&before);
+        self.drop_lost_comments(&before);
         self.stamp_frozen_xids(&before);
         // A changed foreign-data wrapper or server row goes last in its catalog's heap.
         {
@@ -1620,16 +1684,33 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.ctx.notice(e);
     }
 
+    /// Whether the statement was given no values, and so has no parameters: `CREATE VIEW v AS SELECT $1`.
+    fn no_params(&self) -> bool {
+        self.params.is_empty() && self.ctx.params.is_empty()
+    }
+
     /// A binder over the catalog being edited.
     fn binder(&self) -> Binder<'c, 'a> {
         let mut b = Binder::new(self.ctx, self.params.clone());
         b.cat = Arc::new(self.cat.clone());
         b.param_domains = self.param_domains.clone();
+        b.no_params = self.no_params();
+        b.path = Some((*self.path).clone());
         b
     }
 
+    /// `binder` for the query the command itself has: it sees the variables of the function the command runs in.
+    fn query_binder(&self) -> Binder<'c, 'a> {
+        self.binder().of_caller()
+    }
+
+    /// `binder`, for what only looks at a definition (`only_looking`).
+    fn looking<R>(&self, f: impl FnOnce(&mut Binder<'c, 'a>) -> R) -> R {
+        crate::sql::binder::only_looking(|| f(&mut self.binder()))
+    }
+
     fn search_path(&self) -> &crate::catalog::names::SearchPath {
-        &self.ctx.search_path
+        &self.path
     }
 
     /// does_not_exist_skipping for an object on a relation (DROP TRIGGER / POLICY / RULE IF
@@ -1704,6 +1785,26 @@ impl<'c, 'a> Ddl<'c, 'a> {
             return Ok(t.oid);
         }
         self.cat.creation_schema(self.search_path())
+    }
+
+    /// CreateTableAsRelExists: whether CREATE TABLE AS's target is there already; an error, or a notice `if_not_exists`. (Nobody's
+    /// right to make one is asked yet.)
+    fn target_exists(&self, rv: &pb::RangeVar, if_not_exists: bool) -> Result<bool> {
+        let schema = match rv.schemaname.as_str() {
+            _ if rv.relpersistence == "t" => self.cat.schema_unchecked("pg_temp").map(|s| s.oid),
+            "pg_temp" => self.cat.schema_unchecked("pg_temp").map(|s| s.oid),
+            "" => Some(self.cat.creation_schema(self.search_path())?),
+            named => Some(self.schema_named(named)?),
+        };
+        let name = crate::catalog::truncate_ident(&rv.relname);
+        if !schema.is_some_and(|s| self.cat.name_taken(s, &name)) {
+            return Ok(false);
+        }
+        if !if_not_exists {
+            return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
+        }
+        self.notice_code(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping"));
+        Ok(true)
     }
 
     /// Schema and name for a new relation. Temporary relations go to the session's schema.
@@ -1812,12 +1913,20 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// it runs, both. (`f` has a context made inside the operation. The command's own resolves names by the caller's
     /// search_path: the body of an owner's SQL function bound there called what the caller has under its names.)
     fn as_owner<R>(&mut self, owner: u32, f: impl for<'x> FnOnce(&mut Ddl<'x, 'x>) -> R) -> R {
+        let _owner = AsOwner::new(self.ctx.sess, owner);
+        self.afresh(f)
+    }
+
+    /// Runs `f` in a context made now, which sees what the command saved so far; as whoever runs the command.
+    fn afresh<R>(&mut self, f: impl for<'x> FnOnce(&mut Ddl<'x, 'x>) -> R) -> R {
         let caller = self.ctx;
-        let _owner = AsOwner::new(caller.sess, owner);
         let ctx = caller.resynced();
+        // (An owner's operation has a path of its own, the caller's is this command's again after it.)
+        let (path, was) = (self.path.clone(), self.synced.version);
         let mut d = moved!(self, &ctx, self.sql);
         let r = f(&mut d);
         *self = moved!(d, caller, self.sql);
+        self.path = if self.synced.version == was { path } else { path.over(&self.synced) };
         ctx.take_input_notices();
         caller.notices.borrow_mut().append(&mut ctx.notices.borrow_mut());
         if ctx.processed.get() != 0 {
@@ -1856,6 +1965,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut last: Option<u32> = None;
         loop {
+            // (In the path as it is after the wait: `refresh_catalog`.)
             let found = self.lookup(rv)?;
             if let Some(oid) = last {
                 if let Some(r) = found.as_ref().filter(|r| r.oid() == oid) {
@@ -2061,12 +2171,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(n)
     }
 
-    /// A table's rows with its partitions' (over its columns).
-    fn tree_rows(&self, t: &Table) -> Result<Vec<Row>> {
-        self.tree_rows_at(t, false)
-    }
-
-    /// `tree_rows`, or (`latest`) over the newest committed rows (`table_rows_at`).
+    /// A table's rows with its partitions' (over its columns); `latest`: the newest committed ones (`table_rows_at`).
     fn tree_rows_at(&self, t: &Table, latest: bool) -> Result<Vec<Row>> {
         if t.partkey.is_none() {
             return Ok(self.table_rows_at(t, latest)?.into_iter().map(|(_, r)| r).collect());

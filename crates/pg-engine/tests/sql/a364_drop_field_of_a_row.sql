@@ -1,0 +1,51 @@
+-- a column that something reads as a field of the table's row, which another relation has: DROP COLUMN is refused, or takes that along
+CREATE TABLE fa (u int, w text, x int);
+CREATE TABLE fh (id int, arr fa[]);
+CREATE TABLE fl (i int);
+CREATE TABLE flg (r text);
+CREATE POLICY fp ON fl USING (EXISTS (SELECT FROM fh, unnest(fh.arr) k WHERE k.x = 2));
+ALTER TABLE fa DROP COLUMN x;
+DROP POLICY fp ON fl;
+CREATE RULE fr AS ON INSERT TO fl DO ALSO INSERT INTO flg SELECT k.x::text FROM fh, unnest(fh.arr) k;
+ALTER TABLE fa DROP COLUMN x;
+DROP RULE fr ON fl;
+CREATE VIEW fv AS SELECT (fh.arr[1]).x FROM fh;
+ALTER TABLE fa DROP COLUMN x;
+DROP VIEW fv;
+CREATE FUNCTION ff() RETURNS SETOF int BEGIN ATOMIC SELECT k.x FROM fh, unnest(fh.arr) k; END;
+ALTER TABLE fa DROP COLUMN x;
+DROP FUNCTION ff();
+-- through a view of that relation, a type and a domain that hold the row
+CREATE VIEW fw AS SELECT arr FROM fh;
+CREATE VIEW fv AS SELECT k.x FROM fw, unnest(fw.arr) k;
+ALTER TABLE fa DROP COLUMN x;
+DROP VIEW fv;
+DROP VIEW fw;
+CREATE TYPE fc AS (n int, a fa);
+CREATE VIEW fv AS SELECT ((NULL::fc).a).x;
+ALTER TABLE fa DROP COLUMN x;
+DROP VIEW fv;
+CREATE TABLE fh2 (c fc, CONSTRAINT fk CHECK (((c).a).x > 0));
+ALTER TABLE fa DROP COLUMN x;
+DROP TABLE fh2;
+DROP TYPE fc;
+CREATE DOMAIN fd AS fa;
+CREATE VIEW fv AS SELECT (NULL::fd).x;
+ALTER TABLE fa DROP COLUMN x;
+DROP VIEW fv;
+DROP DOMAIN fd;
+-- the relation's own expressions, which name it nowhere
+CREATE INDEX fi ON fh (((arr[1]).x));
+ALTER TABLE fa DROP COLUMN x;
+DROP INDEX fi;
+ALTER TABLE fh ADD CONSTRAINT fk CHECK ((arr[1]).x > 0), ADD g int GENERATED ALWAYS AS ((arr[1]).x) STORED;
+ALTER TABLE fa DROP COLUMN x;
+ALTER TABLE fh DROP CONSTRAINT fk, DROP g;
+-- one that reads another field stays, and CASCADE takes the others
+CREATE VIEW fv AS SELECT k.w FROM fh, unnest(fh.arr) k;
+CREATE VIEW fv2 AS SELECT k.x FROM fh, unnest(fh.arr) k;
+CREATE VIEW fv3 AS SELECT * FROM fv2;
+ALTER TABLE fa DROP COLUMN x CASCADE;
+SELECT relname FROM pg_class WHERE relname ~ '^fv' ORDER BY 1;
+SELECT * FROM fv;
+DROP TABLE fa, fh, fl, flg CASCADE;

@@ -299,11 +299,9 @@ struct Gen<'a> {
 fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(x, _) | Expr::Collate(x, _, _) => strip(x),
-        Expr::Cast(x, from, to, false)
-            if from.is_string() && to.is_string() && !matches!(to, DataType::Bpchar(_)) =>
-        {
-            strip(x)
-        }
+        // (A domain without constraints: eval_const_expressions leaves a RelabelType.)
+        Expr::CoerceToDomain(x, d) if !d.not_null && !d.array && d.checks.is_empty() && d.base.is_none() && d.fields.is_empty() => strip(x),
+        Expr::Cast(x, from, to, false) if from.is_string() && from.cast_keeps(to) => strip(x),
         // (int4 and oid are binary coercible: `(x::oid)::integer` is two RelabelTypes over
         // the int4 `x`.)
         Expr::Cast(x, DataType::Oid, DataType::Int4, _)
@@ -346,7 +344,8 @@ fn key_match(operand: &Expr, key: &Expr) -> bool {
     }
     match o {
         Expr::Cast(inner, from, to, _) => {
-            strip(inner).same_as(k) && family(from).is_some() && family(from) == family(to)
+            let kin = family(from).is_some() && family(from) == family(to) || from.oid() == to.oid() || matches!((from, to), (DataType::Cidr, DataType::Inet));
+            strip(inner).same_as(k) && kin && from.cast_keeps(to)
         }
         _ => false,
     }
@@ -379,12 +378,13 @@ fn comparable(v: &Value, key_ty: &DataType) -> bool {
     }
 }
 
-/// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike.
+/// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike. One a user's function orders the key under too:
+/// where that isn't by bytes nothing is pruned.
 fn coll_matches(clause: Option<&std::sync::Arc<crate::types::collation::Collation>>, key: Option<&std::sync::Arc<crate::types::collation::Collation>>) -> bool {
     let norm = |c: Option<&std::sync::Arc<crate::types::collation::Collation>>| {
         c.and_then(|c| c.order_oid())
     };
-    norm(clause) == norm(key)
+    norm(clause) == norm(key) && key.is_none_or(|k| k.under.is_none() || k.under_order == norm(clause))
 }
 
 impl Gen<'_> {
@@ -615,6 +615,32 @@ impl Gen<'_> {
         key_coll.as_deref().unwrap_or("default") == name
     }
 
+    /// What `strat`, the place of the operator `def` in the type's own order, is in the order of key column `k`'s operator class.
+    /// None: it isn't an operator of that class, and prunes nothing.
+    fn class_strat(&self, k: usize, def: &crate::sql::func::FuncDef, strat: Strat, key_ty: &DataType, other_ty: &DataType) -> Option<Strat> {
+        let Some(Some(ops)) = self.l.ops.get(k) else { return Some(strat) };
+        if def.oid >= crate::catalog::FIRST_USER_OID || (*other_ty != DataType::Unknown && other_ty.without_typmod() != key_ty.without_typmod()) {
+            return None;
+        }
+        let name = match strat {
+            Strat::Lt => "<",
+            Strat::Le => "<=",
+            Strat::Ge => ">=",
+            Strat::Gt => ">",
+            // (`<>` is matched by its negator.)
+            _ => "=",
+        };
+        match (ops.iter().find(|(o, _)| o == name)?.1, strat) {
+            (3, Strat::Invalid) => Some(Strat::Invalid),
+            (1, _) => Some(Strat::Lt),
+            (2, _) => Some(Strat::Le),
+            (3, _) => Some(Strat::Eq),
+            (4, _) => Some(Strat::Ge),
+            (5, _) => Some(Strat::Gt),
+            _ => None,
+        }
+    }
+
     /// match_clause_to_partition_key.
     fn match_clause(&mut self, clause: &Expr, k: usize) -> Match {
         if self.l.old_order {
@@ -671,6 +697,9 @@ impl Gen<'_> {
                 {
                     return Match::Unmatched;
                 }
+                let Some(strat) = self.class_strat(k, def, strat, &key_ty, &val.ty()) else {
+                    return Match::Unmatched;
+                };
                 // `<>` only for list partitioning (its negator is the equality).
                 let is_ne = strat == Strat::Invalid;
                 if is_ne && self.l.strategy != PartStrategy::List {
@@ -688,6 +717,7 @@ impl Gen<'_> {
                         return Match::Unsupported;
                     }
                 } else if other_ty.without_typmod() != key_ty.without_typmod()
+                    && !matches!((&key_ty, &other_ty), (DataType::Cidr, DataType::Inet))
                     && other_ty != DataType::Unknown
                 {
                     return Match::Unmatched;
@@ -1225,7 +1255,7 @@ fn matching_hash(bi: &BoundInfo, l: &PartLevel, values: &[Value], nullkeys: u32)
                 };
                 let arg = std::mem::replace(v, Value::Null);
                 match crate::session::current::with_current(|ctx| {
-                    crate::catalog::partition::hashed(crate::sql::expr::eval(call, &[arg], ctx))
+                    crate::catalog::partition::hashed(crate::sql::expr::eval_now(call, &[arg], ctx))
                 }) {
                     Some(Some(h)) => *v = h,
                     _ => {
@@ -1511,10 +1541,14 @@ pub fn const_conflict(quals: &[Expr]) -> bool {
             _ => None,
         }
     }
-    let mut seen: Vec<(&Expr, &Value, Option<&str>)> = Vec::new();
+    let mut seen: Vec<(&Expr, &Value, Option<&str>, bool)> = Vec::new();
     for q in quals {
         let Expr::Call(def, args, _) = q else { continue };
         if def.name != "=" || args.len() != 2 || def.coll.as_ref().is_some_and(|c| !c.deterministic) {
+            continue;
+        }
+        // (No btree family's equality, no class: these compare areas, lengths or numbers of points.)
+        if matches!(args[0].ty(), DataType::GBox | DataType::Circle | DataType::Path | DataType::Lseg | DataType::Line | DataType::Polygon | DataType::Point) {
             continue;
         }
         let coll = named(&args[0]).or_else(|| named(&args[1]));
@@ -1526,16 +1560,17 @@ pub fn const_conflict(quals: &[Expr]) -> bool {
         if v.is_null() || x.is_volatile() || x.columns().is_empty() {
             continue;
         }
-        for (y, w, c) in &seen {
+        let blank = super::refute::blank_padded(q);
+        for (y, w, c, padded) in &seen {
             if y.same_as(x)
                 && *c == coll
                 && std::mem::discriminant(*w) == std::mem::discriminant(v)
-                && w.cmp_total(v) != Ordering::Equal
+                && super::refute::const_equal(w, v, blank || *padded) == Some(false)
             {
                 return true;
             }
         }
-        seen.push((x, v, coll));
+        seen.push((x, v, coll, blank));
     }
     false
 }

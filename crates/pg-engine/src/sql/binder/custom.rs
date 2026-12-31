@@ -16,7 +16,7 @@ use super::{Analyzed, BoundQuery};
 use crate::sql::paths::ScanChoice;
 use crate::error::Result;
 use crate::exec::ExecCtx;
-use crate::sql::expr::{Expr, eval};
+use crate::sql::expr::{Expr, eval_now};
 use crate::sql::plan::{Plan, ScanPlan};
 use crate::types::{DataType, Value};
 
@@ -122,7 +122,9 @@ fn base_scan_mut(p: &mut Plan) -> Option<&mut Box<ScanPlan>> {
     }
 }
 
-/// What `Analyzed::bind_values` gives.
+/// What `Analyzed::bind_values` gives. (One at a time, on its way to its caller: a box for the plan would be an allocation
+/// more for each execution.)
+#[allow(clippy::large_enum_variant)]
 pub enum Custom {
     /// The custom plan (or the error planning it).
     Plan(Result<super::BoundQuery>),
@@ -261,6 +263,7 @@ impl Analyzed {
             param_domains: Vec::new(),
             gathers: (plan.clone(), crate::exec::parallel_part::of_explain(&plan, Vec::new(), ctx).into()).into(),
             found: Default::default(),
+            reads: Default::default(),
             cost: (plan.clone(), total).into(),
             procs: kept.procs.clone(),
             plan,
@@ -363,7 +366,7 @@ impl Subst<'_, '_> {
                         return Err(Bail::Never);
                     }
                     let call = Expr::Call(def.clone(), args, ty.clone());
-                    match eval(&call, &[], self.ctx) {
+                    match eval_now(&call, &[], self.ctx) {
                         Ok(v) if !v.is_null() => Expr::Const(v, ty.clone()),
                         _ => return Err(Bail::Rebind),
                     }
@@ -411,7 +414,7 @@ pub fn estimate_casts(plan: &Plan, ctx: &ExecCtx) -> Result<()> {
         };
         for x in operands {
             if !reads_row(x) && stale(x) {
-                eval(x, &[], ctx)?;
+                eval_now(x, &[], ctx)?;
             }
         }
         Ok(())

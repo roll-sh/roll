@@ -1,0 +1,231 @@
+> CREATE SCHEMA a365_pw
+-- CREATE SCHEMA
+
+> SET search_path = a365_pw
+-- SET
+
+> CREATE TABLE pa (k int, v int) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE pa1 PARTITION OF pa FOR VALUES FROM (0) TO (4)
+-- CREATE TABLE
+
+> CREATE TABLE pa2 PARTITION OF pa FOR VALUES FROM (4) TO (99)
+-- CREATE TABLE
+
+> CREATE TABLE pb (k int, v int) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE pb1 PARTITION OF pb FOR VALUES FROM (0) TO (4)
+-- CREATE TABLE
+
+> CREATE TABLE pb2 PARTITION OF pb FOR VALUES FROM (4) TO (99)
+-- CREATE TABLE
+
+> CREATE TABLE pd (k int, v int) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE pd1 PARTITION OF pd FOR VALUES FROM (0) TO (4)
+-- CREATE TABLE
+
+> CREATE TABLE pd2 PARTITION OF pd FOR VALUES FROM (4) TO (99)
+-- CREATE TABLE
+
+> CREATE TABLE pd3 PARTITION OF pd DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE pg (k int, v int) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE pg1 PARTITION OF pg FOR VALUES FROM (0) TO (4)
+-- CREATE TABLE
+
+> CREATE TABLE pg2 PARTITION OF pg FOR VALUES FROM (99) TO (200)
+-- CREATE TABLE
+
+> INSERT INTO pa SELECT g, g % 3 FROM generate_series(1, 7) g
+-- INSERT 0 7
+
+> INSERT INTO pb SELECT g, g FROM generate_series(1, 7) g
+-- INSERT 0 7
+
+> INSERT INTO pd SELECT g, g % 4 FROM generate_series(1, 5) g
+-- INSERT 0 5
+
+> INSERT INTO pd VALUES (NULL, 1), (100, 2)
+-- INSERT 0 2
+
+> INSERT INTO pg VALUES (1, 1), (2, 2), (3, 0), (100, 1), (150, 0)
+-- INSERT 0 5
+
+> CREATE VIEW v1 AS SELECT x.k, y.v, x.v + y.v AS w FROM pb x LEFT JOIN pa y USING (k)
+-- CREATE VIEW
+
+> CREATE VIEW v2 AS SELECT x.k, y.v, coalesce(y.v, 1) AS w FROM pb x LEFT JOIN pa y USING (k)
+-- CREATE VIEW
+
+> CREATE VIEW v3 AS SELECT x.k, y.v, 1 AS w FROM pb x JOIN pa y USING (k) WHERE x.v < 7
+-- CREATE VIEW
+
+> CREATE TABLE z (k int)
+-- CREATE TABLE
+
+> INSERT INTO z SELECT generate_series(0, 8)
+-- INSERT 0 9
+
+> INSERT INTO z VALUES (100)
+-- INSERT 0 1
+
+> ANALYZE pa, pb, pd, pg, z
+-- ANALYZE
+
+> SET enable_partitionwise_join = on
+-- SET
+
+> SELECT count(*) FROM pb x LEFT JOIN v1 y ON x.k = y.k WHERE y.v = 0
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pb x LEFT JOIN v2 y ON x.k = y.k WHERE y.v = 0
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pb x LEFT JOIN v3 y ON x.k = y.k WHERE y.v = 0
+count:int8
+2
+-- SELECT 1
+
+> SELECT x.k, y.v FROM pb x LEFT JOIN v1 y ON x.k = y.k WHERE y.v = 0 ORDER BY 1
+k:int4 | v:int4
+3 | 0
+6 | 0
+-- SELECT 2
+
+> SELECT x.k, y.w FROM pb x LEFT JOIN v1 y ON x.k = y.k WHERE y.v = 0 ORDER BY 1
+k:int4 | w:int4
+3 | 3
+6 | 6
+-- SELECT 2
+
+> SELECT x.k FROM pb x LEFT JOIN v1 y ON x.k = y.k LEFT JOIN v3 u ON x.k = u.k WHERE y.v > 0 AND u.v < 2 ORDER BY 1
+k:int4
+1
+4
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT x.k FROM pb x LEFT JOIN v1 y ON x.k = y.k WHERE y.v = 0
+QUERY PLAN:text
+Append
+  ->  Nested Loop
+        Join Filter: (x_4.k = y_1.k)
+        ->  Nested Loop
+              Join Filter: (x_2.k = y_1.k)
+              ->  Seq Scan on pa1 y_1
+                    Filter: (v = 0)
+              ->  Seq Scan on pb1 x_2
+        ->  Seq Scan on pb1 x_4
+  ->  Nested Loop
+        Join Filter: (x_5.k = y_2.k)
+        ->  Nested Loop
+              Join Filter: (x_3.k = y_2.k)
+              ->  Seq Scan on pa2 y_2
+                    Filter: (v = 0)
+              ->  Seq Scan on pb2 x_3
+        ->  Seq Scan on pb2 x_5
+-- EXPLAIN
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM z WHERE k IN (SELECT x.k FROM pb x LEFT JOIN v1 y ON x.k = y.k WHERE y.v = 0) RETURNING k
+k:int4
+3
+6
+-- DELETE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM pd t RIGHT JOIN (pd x LEFT JOIN pa y USING (k)) ON t.k = x.k
+count:int8
+7
+-- SELECT 1
+
+> SELECT x.k, t.k, y.k FROM pd t RIGHT JOIN (pd x LEFT JOIN pa y USING (k)) ON t.k = x.k ORDER BY 1, 2, 3
+k:int4 | k:int4 | k:int4
+1 | 1 | 1
+2 | 2 | 2
+3 | 3 | 3
+4 | 4 | 4
+5 | 5 | 5
+100 | 100 | NULL
+NULL | NULL | NULL
+-- SELECT 7
+
+> SELECT count(*), count(y.k), count(u.k), count(t.k) FROM pd t RIGHT JOIN (pd u RIGHT JOIN (pd x LEFT JOIN pa y USING (k)) ON u.k = x.k) ON t.k = x.k
+count:int8 | count:int8 | count:int8 | count:int8
+7 | 5 | 6 | 6
+-- SELECT 1
+
+> SELECT count(*), count(y.k), count(g.k) FROM pa y RIGHT JOIN (pg g RIGHT JOIN pd x ON g.k = x.k) ON y.k = x.k
+count:int8 | count:int8 | count:int8
+7 | 5 | 4
+-- SELECT 1
+
+> SELECT count(*) FROM pa y RIGHT JOIN (pg g RIGHT JOIN pd x ON g.k = x.k) ON y.k = x.k WHERE y.k IS NOT NULL
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM pd w WHERE EXISTS (SELECT FROM pa y RIGHT JOIN pd x USING (k) WHERE x.k = w.k AND coalesce(y.v, 5) > 0)
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM pd w WHERE NOT EXISTS (SELECT FROM pa y RIGHT JOIN pd x USING (k) WHERE x.k = w.k AND coalesce(y.v, 5) > 0)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*), count(x.k) FROM (SELECT * FROM pd x WHERE EXISTS (SELECT FROM pa y WHERE y.k = x.k)) x RIGHT JOIN pd w ON x.k = w.k
+count:int8 | count:int8
+7 | 5
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM z WHERE k IN (SELECT x.k FROM pd t RIGHT JOIN (pd x LEFT JOIN pa y USING (k)) ON t.k = x.k) RETURNING k
+k:int4
+1
+100
+2
+3
+4
+5
+-- DELETE 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), count(g.k) FROM pa x JOIN pb y USING (k) LEFT JOIN pg g USING (k)
+count:int8 | count:int8
+7 | 3
+-- SELECT 1
+
+> SELECT count(*) FROM pg g JOIN pd x USING (k) JOIN pd y USING (k)
+count:int8
+4
+-- SELECT 1
+
+> RESET enable_partitionwise_join
+-- RESET
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_pw CASCADE
+-- DROP SCHEMA
+

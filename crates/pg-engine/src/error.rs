@@ -301,7 +301,7 @@ impl Error {
             uncertain_ts: 0,
         }))
     }
-    fn objects_mut(&mut self) -> &mut Objects {
+    pub(crate) fn objects_mut(&mut self) -> &mut Objects {
         self.objects.get_or_insert_with(Default::default)
     }
     /// The source function Postgres reports raising it (the ROUTINE field).

@@ -1,13 +1,14 @@
 //! Sorts that come out exactly as Postgres's quicksort's (`pgsort`) would, done faster:
 //! when every sort key's values encode as bytes that order as `compare_values` orders them
-//! (no USING operator; integers, floats, numerics, dates and times, booleans, text compared
-//! as its bytes), the rows are sorted by those bytes with Rust's sort. That gives the
+//! (no USING operator but an ICU collation's `<`; integers, floats, numerics, dates and times, booleans, text compared
+//! as its bytes or by its ICU sort key), the rows are sorted by those bytes with Rust's sort. That gives the
 //! quicksort's order whenever no two rows with equal keys differ (how equal, identical rows
 //! are arranged can't be seen), which is checked after sorting; when some do, Postgres's
 //! sort runs from the rows as they were, comparing their bytes (the same comparisons'
 //! outcomes as comparing the values: the same order).
 
 use super::Row;
+use crate::error::Result;
 use crate::sql::plan::SortKey;
 use crate::types::Value;
 use std::cmp::Ordering;
@@ -50,6 +51,35 @@ fn encode_bpchar(v: &Value, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
         }
     }
 }
+
+/// The ICU collation key `k` sorts strings under, when that is all its operator does.
+fn sort_collation(k: &SortKey) -> Option<&crate::types::collation::Collation> {
+    k.using.as_ref().filter(|lt| lt.name == "<")?.coll.as_deref().filter(|c| c.sorts_by_key())
+}
+
+/// `encode` of a string under `c`: its sort key, then (where strings `c` finds equal differ) the string itself, as `Collation::cmp`
+/// tells them apart.
+fn encode_collated(v: &Value, c: &crate::types::collation::Collation, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
+    let Value::Text(s) = v else { return encode(v, desc, nulls_first, out) };
+    out.push(1);
+    let start = out.len();
+    c.index_key(s, &mut |part| {
+        out.extend_from_slice(part);
+        out.push(0);
+    });
+    if desc {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}
+
+/// The least rows sorted by ICU sort keys, how long their strings may be on average, and the most bytes of keys held beside
+/// the rows: past that they are compared instead. (Comparing stops where two strings differ, a sort key is made of all of one:
+/// from about COLLATED_LONG bytes on that costs more.)
+const COLLATED_MIN: usize = 8;
+const COLLATED_LONG: usize = 50;
+const COLLATED_MAX: usize = 64 << 20;
 
 /// Append `v`'s order-preserving bytes (ascending; inverted for DESC; NULLs placed as
 /// `compare_values` places them whatever the direction).
@@ -581,13 +611,14 @@ fn same_row(a: &[Value], b: &[Value]) -> bool {
 /// With `bound`, only the first `bound` places are wanted (they come first). None: sort
 /// as Postgres does.
 pub fn order<'a>(
+    interrupt: &dyn Fn() -> Result<()>,
     n: usize,
     keys: &[SortKey],
     key: impl Fn(usize, usize) -> &'a Value,
     row: impl Fn(usize) -> &'a [Value],
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
-    order_with(n, keys, key, |a, b| same_row(row(a), row(b)), bound)
+) -> Result<Option<Vec<usize>>> {
+    order_with(interrupt, n, keys, key, |a, b| same_row(row(a), row(b)), bound)
 }
 
 /// The bytes of a single text column are the entire row, so ties
@@ -631,63 +662,90 @@ pub(super) fn text_datums<'a>(
 }
 
 /// `order`, with `same(i, j)` telling whether items i and j are the same in every way (so
-/// their order can't be seen); it may say no for items that are.
+/// their order can't be seen); it may say no for items that are. `interrupt` is asked now and then while ICU sort keys are made
+/// (CHECK_FOR_INTERRUPTS): its error is the sort's.
 pub fn order_with<'a>(
+    interrupt: &dyn Fn() -> Result<()>,
     n: usize,
     keys: &[SortKey],
     key: impl Fn(usize, usize) -> &'a Value,
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
+) -> Result<Option<Vec<usize>>> {
     // (A bpchar key's values encoded without trailing spaces: a copy of its own, the usual one
     // as it was.)
     if keys.iter().any(|k| k.expr.is_bpchar()) {
-        return order_bpchar(n, keys, key, same, bound);
+        return order_bpchar(interrupt, n, keys, key, same, bound);
     }
-    order_as::<false>(n, keys, key, same, bound)
+    order_as::<false>(interrupt, n, keys, key, same, bound)
 }
 
 /// `order_with` where a key is of type bpchar (a char(n)'s sort is no rare one: not cold).
 #[inline(never)]
 fn order_bpchar<'a>(
+    interrupt: &dyn Fn() -> Result<()>,
     n: usize,
     keys: &[SortKey],
     key: impl Fn(usize, usize) -> &'a Value,
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
-    order_as::<true>(n, keys, key, same, bound)
+) -> Result<Option<Vec<usize>>> {
+    order_as::<true>(interrupt, n, keys, key, same, bound)
 }
 
 /// `order_with`; `BPCHAR`: some key is of type bpchar (`encode_bpchar` for its values).
 #[inline(always)]
 fn order_as<'a, const BPCHAR: bool>(
+    interrupt: &dyn Fn() -> Result<()>,
     n: usize,
     keys: &[SortKey],
     key: impl Fn(usize, usize) -> &'a Value,
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
-    if n < 2 || n > u32::MAX as usize || keys.is_empty() || keys.iter().any(|k| k.using.is_some()) {
-        return None;
+) -> Result<Option<Vec<usize>>> {
+    if n < 2 || n > u32::MAX as usize || keys.is_empty() {
+        return Ok(None);
     }
+    // (None but where a key has an operator.)
+    let mut colls: Vec<Option<&crate::types::collation::Collation>> = Vec::new();
+    if keys.iter().any(|k| k.using.is_some()) {
+        if n < COLLATED_MIN || keys.iter().any(|k| k.using.is_some() && sort_collation(k).is_none()) {
+            return Ok(None);
+        }
+        colls = keys.iter().map(sort_collation).collect();
+        // (A look at a few rows first: long strings aren't read twice over.)
+        let few = n.min(64);
+        let bytes = |k: usize| (0..few).map(|i| if let Value::Text(s) = key(i * (n / few), k) { s.len() } else { 0 }).sum::<usize>();
+        if (0..keys.len()).any(|k| colls[k].is_some() && bytes(k) > few * COLLATED_LONG * 2) {
+            return Ok(None);
+        }
+    }
+    let coll = |k: usize| colls.get(k).copied().flatten();
     // Every key's non-NULL values of one class that encodes; where the class is of fixed
     // widths, its values' widest (`fixed`: None once a key's isn't), and whether it has NULLs.
     let mut fixed: Option<Vec<(u32, bool)>> = Some(Vec::with_capacity(keys.len()));
     for k in 0..keys.len() {
         let mut c: Option<Class> = None;
         let mut nulls = false;
+        let mut long = 0;
         for i in 0..n {
             let v = key(i, k);
             if v.is_null() {
                 nulls = true;
                 continue;
             }
-            let vc = class(v)?;
-            if c.is_some_and(|c| c != vc) {
-                return None;
+            let Some(vc) = class(v) else { return Ok(None) };
+            if c.is_some_and(|c| c != vc) || vc != Class::Text && coll(k).is_some() {
+                return Ok(None);
             }
             c = Some(vc);
+            if let (Value::Text(s), Some(_)) = (v, coll(k)) {
+                long += s.len();
+            }
+        }
+        // (A key and the string after it: about twice the string.)
+        if long > (n * COLLATED_LONG).min(COLLATED_MAX / 2) {
+            return Ok(None);
         }
         let width = match c {
             // (NULL in every item: its marker alone.)
@@ -712,16 +770,24 @@ fn order_as<'a, const BPCHAR: bool>(
     // through their indexes.)
     if let Some((fields, total)) = fixed.as_deref().and_then(packing) {
         let packed = |i: usize| pack(i, keys, &fields, &key);
-        return Some(match total <= 8 {
+        return Ok(Some(match total <= 8 {
             true => order_packed((0..n).map(|i| packed(i) as u64).collect(), same, bound),
             false => order_packed((0..n).map(packed).collect::<Vec<u128>>(), same, bound),
-        });
+        }));
     }
     let mut buf: Vec<u8> = Vec::with_capacity(n * 10 * keys.len());
     let mut ends: Vec<usize> = Vec::with_capacity(n);
     for i in 0..n {
+        if !colls.is_empty() && i % 256 == 0 {
+            interrupt()?;
+        }
         for (k, sk) in keys.iter().enumerate() {
-            if BPCHAR && sk.expr.is_bpchar() {
+            if let Some(c) = coll(k) {
+                encode_collated(key(i, k), c, sk.desc, sk.nulls_first, &mut buf);
+                if buf.len() > COLLATED_MAX {
+                    return Ok(None);
+                }
+            } else if BPCHAR && sk.expr.is_bpchar() {
                 encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
             } else {
                 encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
@@ -739,7 +805,7 @@ fn order_as<'a, const BPCHAR: bool>(
     let want = match bound {
         Some(b) if b < n => {
             if b == 0 {
-                return Some(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             idx.select_nth_unstable_by(b, by);
             // (A tie across the cut: which of the tied rows are kept can be seen.)
@@ -761,14 +827,14 @@ fn order_as<'a, const BPCHAR: bool>(
     if let Some(want) = want
         && !ties(&idx, want)
     {
-        return Some(idx.into_iter().map(|i| i as usize).collect());
+        return Ok(Some(idx.into_iter().map(|i| i as usize).collect()));
     }
     // Rows with equal keys that differ: Postgres's sort, from the rows' order, comparing
     // their bytes.
     let mut f = |a: &u32, b: &u32| Ok(bytes(*a).cmp(bytes(*b)));
     let mut cmp = super::pgsort::Cmp::new(&mut f);
     let sorted = super::pgsort::tuplesort((0..n as u32).collect(), bound, &mut cmp);
-    Some(sorted.into_iter().map(|i| i as usize).collect())
+    Ok(Some(sorted.into_iter().map(|i| i as usize).collect()))
 }
 
 /// `rows` put in `order` (a permutation, or its first places).
@@ -1043,7 +1109,7 @@ mod tests {
             vec![Value::Int4(2), Value::text("x")],
         ];
         // Equal keys, the same rows: sorted here.
-        let o = order(3, &[key(false)], |i, _| &rows[i][0], |i| &rows[i], None).unwrap();
+        let o = order(&|| Ok(()), 3, &[key(false)], |i, _| &rows[i][0], |i| &rows[i], None).unwrap().unwrap();
         assert_eq!(o[0], 1);
         // Equal keys, different rows: Postgres's order (its sort over the bytes, which is
         // its sort over the values).
@@ -1061,12 +1127,12 @@ mod tests {
         for (desc, bound) in [(false, None), (true, Some(1)), (true, Some(2)), (false, Some(2))] {
             let k = [key(desc)];
             assert_eq!(
-                order(3, &k, |i, _| &rows2[i][0], |i| &rows2[i], bound).unwrap(),
+                order(&|| Ok(()), 3, &k, |i, _| &rows2[i][0], |i| &rows2[i], bound).unwrap().unwrap(),
                 pg(&k, &rows2, bound),
                 "desc={desc} bound={bound:?}"
             );
         }
-        let o = order(3, &[key(false)], |i, _| &rows2[i][0], |i| &rows2[i], Some(1)).unwrap();
+        let o = order(&|| Ok(()), 3, &[key(false)], |i, _| &rows2[i][0], |i| &rows2[i], Some(1)).unwrap().unwrap();
         assert_eq!(o, vec![1]);
     }
 }

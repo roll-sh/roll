@@ -87,6 +87,42 @@ impl PartialEq for SearchPath {
     }
 }
 
+/// The path of a command that waits for locks: worked out again as it takes in what others committed meanwhile, who may have
+/// closed one of its schemas to the caller, or opened one (recomputeNamespacePath).
+#[derive(Clone, Debug)]
+pub struct LivePath {
+    /// The schemas the setting names; of a path that isn't the session's, those that were open.
+    raw: RawPath,
+    now: SearchPath,
+}
+
+impl LivePath {
+    /// `path`, that of a statement over `cat`; `set`: the session's search_path.
+    pub fn new(path: &SearchPath, set: RawPath, cat: &Catalog) -> LivePath {
+        let whole = match path.asker {
+            Asker::Role { role, db_owner } => SearchPath::of_role(&set, cat, role, db_owner) == *path,
+            Asker::Engine => false,
+        };
+        LivePath { raw: if whole { set } else { path.schemas.clone() }, now: path.clone() }
+    }
+
+    /// The path as the rights are in `cat`.
+    pub fn over(&self, cat: &Catalog) -> LivePath {
+        let now = match self.now.asker {
+            Asker::Role { role, db_owner } => SearchPath::of_role(&self.raw, cat, role, db_owner),
+            Asker::Engine => self.now.clone(),
+        };
+        LivePath { raw: self.raw.clone(), now }
+    }
+}
+
+impl std::ops::Deref for LivePath {
+    type Target = SearchPath;
+    fn deref(&self) -> &SearchPath {
+        &self.now
+    }
+}
+
 impl SearchPath {
     /// A path for names the engine wrote itself: nobody's rights are asked.
     pub fn engine(schemas: impl Into<RawPath>) -> SearchPath {
@@ -117,6 +153,7 @@ impl SearchPath {
     /// LookupExplicitNamespace: the schema a qualified name names, if there is one; an error when the asker
     /// has no USAGE on it.
     pub fn namespace(&self, cat: &Catalog, schema: &str) -> Result<Option<u32>> {
+        super::seal::by_name("schema", schema);
         let Some(sc) = cat.schema_unchecked(schema) else {
             return Ok(None);
         };
@@ -504,7 +541,19 @@ impl NameResolver for NamesAt {
     }
 
     fn oper_display(&self, oid: u32, with_args: bool) -> Option<String> {
-        let o = self.catalog.operators.get(&oid)?;
+        let Some(o) = self.catalog.operators.get(&oid) else {
+            // A built-in, its name hidden by a user's.
+            let b = crate::sql::func::operator_by_oid(oid)?;
+            let users = |o: &&Arc<super::Operator>| o.name == b.name && o.left == b.left && o.right == b.right;
+            let path = self.catalog.effective_path(&self.search_path);
+            let at = |s: u32| path.iter().position(|x| *x == s);
+            let hidden = self.catalog.operators.values().filter(users).any(|o| at(o.schema).is_some_and(|i| at(super::PG_CATALOG_OID).is_none_or(|p| i < p)));
+            if !hidden {
+                return None;
+            }
+            let left = b.left.as_ref().map_or_else(|| "NONE".into(), DataType::display);
+            return Some(if with_args { format!("pg_catalog.{}({left},{})", b.name, b.right.display()) } else { format!("pg_catalog.{}", b.name) });
+        };
         Some(if with_args {
             self.catalog.operator_signature(o, &self.search_path)
         } else {
@@ -746,6 +795,22 @@ impl NameResolver for NamesAt {
             && self.procedure_oid(&sig).ok() != Some(oid)
         {
             return Some(format!("information_schema.{sig}"));
+        }
+        // (FunctionIsVisible: a user's function with its arguments may come first.)
+        if !self.catalog.functions.contains_key(&oid)
+            && let Some((name, args)) = sig.split_once('(')
+            && !name.contains('.')
+        {
+            let path = self.catalog.routine_path(&self.search_path);
+            let first = path.iter().find(|s| {
+                **s == super::PG_CATALOG_OID
+                    || self.catalog.functions_named(name).any(|f| {
+                        f.schema == **s && self.catalog.param_type_names(f, &self.search_path).join(",") == args.trim_end_matches(')')
+                    })
+            });
+            if first.is_some_and(|s| *s != super::PG_CATALOG_OID) {
+                return Some(format!("pg_catalog.{sig}"));
+            }
         }
         Some(sig)
     }

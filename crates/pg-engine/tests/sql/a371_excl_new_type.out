@@ -1,0 +1,247 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create extension pg_trgm
+-- CREATE EXTENSION
+
+> create schema o
+-- CREATE SCHEMA
+
+> create table a(id int, x citext, y citext)
+-- CREATE TABLE
+
+> insert into a values (1, 'a', 'a'), (2, 'A ', 'b')
+-- INSERT 0 2
+
+> alter table a add constraint ax exclude using btree (x with =)
+-- ALTER TABLE
+
+> alter table a add constraint ay exclude using btree (id with =, y citext_ops with =)
+-- ALTER TABLE
+
+> alter table a alter x type text
+-- ALTER TABLE
+
+> alter table a alter y type varchar(9), alter id type bigint
+-- ALTER TABLE
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass order by 1
+conname:name | pg_get_constraintdef:text
+ax | EXCLUDE USING btree (x WITH =)
+ay | EXCLUDE USING btree (id WITH =, y WITH =)
+-- SELECT 2
+
+> insert into a values (3, 'A', 'c')
+-- INSERT 0 1
+
+> insert into a values (4, 'a', 'd')
+ERROR 23P01: conflicting key value violates exclusion constraint "ax"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=a constraint=ax
+
+> insert into a values (1, 'z', 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "ay"
+DETAIL: Key (id, y)=(1, a) conflicts with existing key (id, y)=(1, a).
+OBJECTS: schema=public table=a constraint=ay
+
+> alter table a alter x type citext
+ERROR 23P01: could not create exclusion constraint "ax"
+DETAIL: Key (x)=(a) conflicts with key (x)=(A).
+OBJECTS: schema=public table=a constraint=ax
+
+> delete from a where id = 3
+-- DELETE 1
+
+> alter table a alter x type citext
+-- ALTER TABLE
+
+> insert into a values (5, 'A', 'e')
+ERROR 23P01: conflicting key value violates exclusion constraint "ax"
+DETAIL: Key (x)=(A) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=a constraint=ax
+
+> alter table a drop constraint ay
+-- ALTER TABLE
+
+> alter table a alter x type text
+-- ALTER TABLE
+
+> alter table a add unique (x)
+-- ALTER TABLE
+
+> alter table a alter x type citext
+-- ALTER TABLE
+
+> create table b(x text, v varchar, c char(5), i int)
+-- CREATE TABLE
+
+> alter table b add constraint bp exclude using btree (x text_pattern_ops with =)
+-- ALTER TABLE
+
+> alter table b alter x type citext
+ERROR 42809: operator =(citext,citext) is not a member of operator family "text_pattern_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table b alter x type varchar
+-- ALTER TABLE
+
+> alter table b drop constraint bp
+-- ALTER TABLE
+
+> alter table b add constraint bg exclude using gist (x with =)
+-- ALTER TABLE
+
+> alter table b alter x type citext
+ERROR 42809: operator =(citext,citext) is not a member of operator family "gist_text_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table b drop constraint bg
+-- ALTER TABLE
+
+> alter table b add constraint bt exclude using gist (x gist_trgm_ops with =)
+-- ALTER TABLE
+
+> alter table b alter x type citext
+ERROR 42809: operator =(citext,citext) is not a member of operator family "gist_trgm_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table b drop constraint bt
+-- ALTER TABLE
+
+> alter table b add constraint bv exclude using btree (v varchar_ops with =)
+-- ALTER TABLE
+
+> alter table b alter v type citext
+ERROR 42809: operator =(citext,citext) is not a member of operator family "text_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table b drop constraint bv
+-- ALTER TABLE
+
+> alter table b add constraint bc exclude using btree (c bpchar_pattern_ops with =)
+-- ALTER TABLE
+
+> alter table b alter c type text
+ERROR 42809: operator =(text,text) is not a member of operator family "bpchar_pattern_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table b alter c type char(9)
+-- ALTER TABLE
+
+> alter table b add constraint bi exclude using gist (i with <>)
+-- ALTER TABLE
+
+> alter table b alter i type bigint
+-- ALTER TABLE
+
+> alter table b alter i type numeric
+-- ALTER TABLE
+
+> alter table b alter i type text
+-- ALTER TABLE
+
+> create function o.lt(int,int) returns bool language sql immutable as 'select abs($1)<abs($2)'
+-- CREATE FUNCTION
+
+> create function o.eq(int,int) returns bool language sql immutable as 'select abs($1)=abs($2)'
+-- CREATE FUNCTION
+
+> create function o.cmp(int,int) returns int language sql immutable as 'select btint4cmp(abs($1),abs($2))'
+-- CREATE FUNCTION
+
+> create operator o.= (leftarg=int,rightarg=int,function=o.eq,commutator=operator(o.=))
+-- CREATE OPERATOR
+
+> create operator class o.ab for type int using btree as operator 3 o.=, function 1 o.cmp(int,int)
+-- CREATE OPERATOR CLASS
+
+> create table c(i int, exclude using btree (i o.ab with operator(o.=)))
+-- CREATE TABLE
+
+> alter table c alter i type bigint
+ERROR 42804: operator class "o.ab" does not accept data type bigint
+
+> alter table c alter i type int
+-- ALTER TABLE
+
+> set search_path = o, pg_catalog, public
+-- SET
+
+> alter table c alter i type bigint
+ERROR 42804: operator class "ab" does not accept data type bigint
+
+> alter table c alter i type int
+-- ALTER TABLE
+
+> reset search_path
+-- RESET
+
+> insert into c values (5)
+-- INSERT 0 1
+
+> insert into c values (-5)
+ERROR 23P01: conflicting key value violates exclusion constraint "c_i_excl"
+DETAIL: Key (i)=(-5) conflicts with existing key (i)=(5).
+OBJECTS: schema=public table=c constraint=c_i_excl
+
+> create table p(id int, x citext, exclude using btree (id with =, x with =)) partition by list (id)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1)
+-- CREATE TABLE
+
+> insert into p values (1, 'a'), (1, 'b')
+-- INSERT 0 2
+
+> alter table p alter x type text
+-- ALTER TABLE
+
+> insert into p values (1, 'A')
+-- INSERT 0 1
+
+> insert into p values (1, 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "p1_id_x_excl"
+DETAIL: Key (id, x)=(1, a) conflicts with existing key (id, x)=(1, a).
+OBJECTS: schema=public table=p1 constraint=p1_id_x_excl
+
+> create table w(x text, r int4range, primary key (x, r without overlaps))
+-- CREATE TABLE
+
+> insert into w values ('a', '[1,5)')
+-- INSERT 0 1
+
+> alter table w alter x type varchar
+-- ALTER TABLE
+
+> alter table w alter r type int8range using int8range(lower(r), upper(r))
+-- ALTER TABLE
+
+> insert into w values ('a', '[4,6)')
+ERROR 23P01: conflicting key value violates exclusion constraint "w_pkey"
+DETAIL: Key (x, r)=(a, [4,6)) conflicts with existing key (x, r)=(a, [1,5)).
+OBJECTS: schema=public table=w constraint=w_pkey
+
+> drop table a, b, c, p, w
+-- DROP TABLE
+
+> drop schema o cascade
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to function o.lt(integer,integer)
+DETAIL: drop cascades to function o.eq(integer,integer)
+DETAIL: drop cascades to function o.cmp(integer,integer)
+DETAIL: drop cascades to operator o.=(integer,integer)
+DETAIL: drop cascades to operator family o.ab for access method btree
+-- DROP SCHEMA
+
+> drop extension citext
+-- DROP EXTENSION
+
+> drop extension btree_gist
+-- DROP EXTENSION
+
+> drop extension pg_trgm
+-- DROP EXTENSION
+

@@ -28,7 +28,7 @@ struct Entry {
     /// Positions (in `as_rel`) of the published columns.
     cols: Vec<usize>,
     /// Row filters per action (empty: none; any publication without one: none).
-    filters: [Vec<String>; 3],
+    filters: [Vec<crate::catalog::Def>; 3],
     /// The child's column positions in `as_rel` (by name).
     map: Option<Vec<Option<usize>>>,
 }
@@ -182,7 +182,7 @@ impl PgOutput {
             }
         };
         let (mut ins, mut upd, mut del, mut trunc) = (false, false, false, false);
-        let mut filters: [Vec<String>; 3] = Default::default();
+        let mut filters: [Vec<crate::catalog::Def>; 3] = Default::default();
         let mut unfiltered = [false; 3];
         let mut cols: Option<Option<Vec<i16>>> = None;
         let mut gencols = 'n';
@@ -357,7 +357,7 @@ impl PgOutput {
         Ok(())
     }
 
-    fn passes(c: &mut Ctx, filters: &[String], rel: &RelDesc, row: &[Value]) -> Result<bool> {
+    fn passes(c: &mut Ctx, filters: &[crate::catalog::Def], rel: &RelDesc, row: &[Value]) -> Result<bool> {
         if filters.is_empty() {
             return Ok(true);
         }
@@ -798,6 +798,20 @@ impl Plugin for PgOutput {
     fn stream_truncate(&mut self, c: &mut Ctx, t: &TxnInfo, rels: &[Arc<RelDesc>], cascade: bool, restart: bool) -> Result<()> {
         self.do_truncate(c, t, rels, cascade, restart)
     }
+}
+
+/// A publication's row filter over a row (pgoutput_row_filter_exec_expr): the stored expression,
+/// which names what it uses whatever the session's search path finds. NULL is false.
+pub(super) fn row_passes(ctx: &crate::exec::ExecCtx, rel: &RelDesc, qual: &crate::catalog::Def, row: &[Value]) -> Result<bool> {
+    let cols: Vec<crate::sql::plan::OutCol> = (rel.cols.iter().enumerate())
+        .map(|(i, c)| {
+            let name = if c.dropped { format!("........pg.dropped.{}........", i + 1) } else { c.name.clone() };
+            crate::sql::plan::OutCol::new(name, c.ty.clone())
+        })
+        .collect();
+    let row: Vec<Value> = (0..cols.len()).map(|i| row.get(i).cloned().unwrap_or(Value::Null)).collect();
+    let e = crate::sql::binder::Binder::new(ctx, Vec::new()).bind_row_filter(&rel.name, &cols, qual)?;
+    Ok(crate::sql::expr::eval(&e, &row, ctx)? == Value::Bool(true))
 }
 
 #[cfg(test)]

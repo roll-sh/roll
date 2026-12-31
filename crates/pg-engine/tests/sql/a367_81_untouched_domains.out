@@ -1,0 +1,124 @@
+> create domain d as int
+-- CREATE DOMAIN
+
+> create table t(k d, e int, g d generated always as (e) stored)
+-- CREATE TABLE
+
+> insert into t values (-1, 1)
+-- INSERT 0 1
+
+> create table u(id int primary key, k d, e int)
+-- CREATE TABLE
+
+> insert into u values (1, -1, 1)
+-- INSERT 0 1
+
+> create table p(k d, e int) partition by list (e)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1, 2, 3)
+-- CREATE TABLE
+
+> insert into p values (-1, 1)
+-- INSERT 0 1
+
+> create table b(k d, e int)
+-- CREATE TABLE
+
+> create table c(x int) inherits (b)
+-- CREATE TABLE
+
+> insert into c values (-1, 1, 1)
+-- INSERT 0 1
+
+> alter domain d add constraint c check (value > 0) not valid
+-- ALTER DOMAIN
+
+> update t set e = 2
+-- UPDATE 1
+
+> update t set e = -3
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> update t set k = -2
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> update t set k = null
+-- UPDATE 1
+
+> update t set k = 5
+-- UPDATE 1
+
+> update u set e = 2
+-- UPDATE 1
+
+> insert into u(id, e) values (1, 2) on conflict (id) do update set e = 7
+-- INSERT 0 1
+
+> insert into u(id, e) values (1, 2) on conflict (id) do update set k = -excluded.id
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> merge into u using (values (1)) v(x) on id = x when matched then update set e = 4
+-- MERGE 1
+
+> merge into u using (values (1)) v(x) on id = x when matched then update set k = -4
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> update p set e = 2
+-- UPDATE 1
+
+> update p set k = -e
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> update b set e = 2
+-- UPDATE 1
+
+> update b set k = -e
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> insert into u values (2, -1, 1)
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> insert into t(e) values (-1)
+ERROR 23514: value for domain d violates check constraint "c"
+OBJECTS: schema=public datatype=d constraint=c
+
+> create function tr() returns trigger language plpgsql as 'begin new.e := new.e + 1; return new; end'
+-- CREATE FUNCTION
+
+> create trigger tr before update on u for each row execute function tr()
+-- CREATE TRIGGER
+
+> update u set e = 1
+-- UPDATE 1
+
+> update u set (e, id) = (select 5, 2)
+-- UPDATE 1
+
+> select * from t
+k:int4 | e:int4 | g:int4
+5 | 2 | 2
+-- SELECT 1
+
+> select * from u
+id:int4 | k:int4 | e:int4
+2 | -1 | 6
+-- SELECT 1
+
+> select * from p
+k:int4 | e:int4
+-1 | 2
+-- SELECT 1
+
+> select * from b
+k:int4 | e:int4
+-1 | 2
+-- SELECT 1
+

@@ -1,0 +1,32 @@
+-- A VALUES column whose rows have two collations of their own has none: of a set operation the other query's decides, and what compares it alone fails.
+CREATE DATABASE locale_v2c TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C';
+\c locale_v2c
+CREATE DOMAIN dc AS text COLLATE "C";
+CREATE DOMAIN du AS text COLLATE "en-US-x-icu";
+CREATE TABLE t(n text, c text COLLATE "C", m name);
+INSERT INTO t VALUES ('a', 'a', 'a'), ('B', 'B', 'B');
+VALUES ('a'::dc::text), ('B'::du::text) UNION SELECT n FROM t ORDER BY 1;
+VALUES ('a'::dc::text), ('B'::du::text) UNION SELECT c FROM t ORDER BY 1;
+SELECT c FROM t EXCEPT VALUES ('a'::dc::text), ('x'::du::text);
+SELECT n FROM t INTERSECT ALL VALUES ('a'::dc::text), ('x'::du::text);
+SELECT string_agg(z, ' ') FROM (VALUES ('b'::name), ('A'::du) UNION SELECT c FROM t ORDER BY 1) s(z);
+SELECT string_agg(z, ' ') FROM (VALUES ('a'::dc::text), ((ARRAY['B'::du::text])[1]) UNION ALL SELECT n FROM t ORDER BY 1) s(z);
+SELECT string_agg(z, ' ') FROM (VALUES ('a'::dc::text), ((ARRAY['B'::du::text])[1]) UNION ALL SELECT c FROM t ORDER BY 1) s(z);
+VALUES ('B'::name::text, 'a'::du::text), (('Zz'::name || 'q'), (ARRAY['B'::name::text])[1]) UNION ALL SELECT n, n COLLATE "en-US-x-icu" FROM t ORDER BY 1, 2;
+SELECT z, count(*) FROM (VALUES ('a'::dc::text), ((ARRAY['B'::du::text])[1]) UNION ALL SELECT n FROM t) s(z) GROUP BY z ORDER BY z;
+VALUES (1, 'a'::dc::text), (2, 'B'::du::text) EXCEPT SELECT 2, n FROM t;
+SELECT array_agg(attcollation::regcollation) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0;
+CREATE VIEW v AS VALUES ('a'::dc::text), ('B'::du::text) UNION SELECT c FROM t;
+SELECT attcollation::regcollation FROM pg_attribute WHERE attrelid = 'v'::regclass;
+SELECT * FROM v ORDER BY 1;
+VALUES ('a'::dc::text), ('B'::du::text);
+VALUES ('a'::dc::text), ('B'::du::text) ORDER BY 1;
+SELECT max(z) FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z);
+SELECT z < 'b' FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z);
+SELECT pg_collation_for(z) FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z);
+CREATE VIEW w AS VALUES ('a'::dc::text), ('B'::du::text);
+CREATE TABLE w AS VALUES ('a'::dc::text), ('B'::du::text);
+SELECT z || 'x' FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z);
+SELECT * FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z) JOIN t ON t.c = s.z;
+SELECT * FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z) WHERE z IN (SELECT n FROM t);
+SELECT n FROM t WHERE n IN (VALUES ('a'::dc::text), ('B'::du::text)) ORDER BY n;

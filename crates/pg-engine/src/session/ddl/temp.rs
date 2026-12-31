@@ -9,7 +9,7 @@
 
 use super::objects::Deletion;
 use super::{Ddl, table::lockmode};
-use crate::catalog::depend::{Addr, REL, temporary_objects};
+use crate::catalog::depend::{Addr, REL, TYPE, temporary_default, temporary_objects};
 use crate::error::Result;
 use crate::exec::ExecCtx;
 use std::collections::BTreeSet;
@@ -74,12 +74,20 @@ pub(crate) fn drop_temporary(ctx: &ExecCtx, what: &TempDrop) -> Result<()> {
         d.refresh_catalog()?;
         d.cat.unview();
     };
-    if roots.is_empty() {
-        return Ok(());
+    // The default privileges somebody set for the schema depend on it: a later session's tables there had them.
+    let mut set = false;
+    if let TempDrop::Slots(slots) = what {
+        let theirs: BTreeSet<u32> =
+            d.cat.default_acls.iter().filter(|a| temporary_default(&d.cat, a, |s| slots.contains(&s))).map(|a| a.oid).collect();
+        set = !theirs.is_empty();
+        d.cat.default_acls.retain(|a| !theirs.contains(&a.oid));
     }
-    // (XACT_FLAGS_ACCESSEDTEMPNAMESPACE, by their relation_open: such a transaction can't be prepared. A type or a function
-    // alone doesn't count, in PostgreSQL either.)
-    if roots.iter().any(|r| r.0 == REL) {
+    if roots.is_empty() {
+        return if set { d.save() } else { Ok(()) };
+    }
+    // (XACT_FLAGS_ACCESSEDTEMPNAMESPACE, by their relation_open: such a transaction can't be prepared. A composite type has
+    // a relation. Another type or a function alone doesn't count, in PostgreSQL either.)
+    if roots.iter().any(|r| r.0 == REL || (r.0 == TYPE && d.cat.composites.contains_key(&r.1))) {
         ctx.sess.temp_used.set(true);
     }
     let am_before = d.am_index_storage();

@@ -1,0 +1,267 @@
+> create function f(int) returns setof int language sql as 'select $1'
+-- CREATE FUNCTION
+
+> create type ct as (p int, q text)
+-- CREATE TYPE
+
+> create function g() returns setof ct language sql as 'select 1, $$x$$::text'
+-- CREATE FUNCTION
+
+> create function r(int) returns setof record language sql as 'select $1, $1 + 1'
+-- CREATE FUNCTION
+
+> create function o(int, out n int) returns setof int language sql as 'select $1'
+-- CREATE FUNCTION
+
+> create domain dt as int
+-- CREATE DOMAIN
+
+> create table t(a int)
+-- CREATE TABLE
+
+> insert into t values (4), (5)
+-- INSERT 0 2
+
+> alter table t enable row level security
+-- ALTER TABLE
+
+> create view v1 as select * from f(1)
+-- CREATE VIEW
+
+> create view v2 as select f.f, f.* from f(1)
+ERROR 42701: column "f" specified more than once
+
+> create view v3 as select g.p, g::text as whole, q from g()
+-- CREATE VIEW
+
+> create view v4 as select t.a, f from t, f(t.a)
+-- CREATE VIEW
+
+> create view v5 as select * from f(3) with ordinality
+-- CREATE VIEW
+
+> create view v6 as select f, generate_series, p, q from rows from (f(1), generate_series(1, 2), g())
+-- CREATE VIEW
+
+> create view v7 as select generate_series, f, ordinality from rows from (generate_series(1, 2), f(1)) with ordinality
+-- CREATE VIEW
+
+> create view v8 as select a, r.b from r(1) as (a int, b int)
+-- CREATE VIEW
+
+> create view v9 as select x.f from (select f.f from f(7)) x where exists (select from f(x.f) where f.f = x.f)
+-- CREATE VIEW
+
+> create view v11 as select dt from cast('5' as dt)
+-- CREATE VIEW
+
+> create view v12 as select n, o.n as m from o(6)
+-- CREATE VIEW
+
+> create view v13 as select x.f from f(1) x(f), f(2) y
+-- CREATE VIEW
+
+> create view v14 as with w as (select f from f(8)) select w.f from w left join f(8) on f.f = w.f
+-- CREATE VIEW
+
+> create function b1() returns setof int begin atomic select f.f from f(9); end
+-- CREATE FUNCTION
+
+> create policy p1 on t using (a in (select f from f(4)))
+-- CREATE POLICY
+
+> create rule r1 as on insert to t do also update t set a = f.f from f(11) where t.a = f.f
+-- CREATE RULE
+
+> alter function f(int) rename to f2
+-- ALTER FUNCTION
+
+> alter function g() rename to g2
+-- ALTER FUNCTION
+
+> alter function r(int) rename to r2
+-- ALTER FUNCTION
+
+> alter function o(int) rename to o2
+-- ALTER FUNCTION
+
+> alter domain dt rename to dt2
+-- ALTER DOMAIN
+
+> select * from v1
+f:int4
+1
+-- SELECT 1
+
+> select * from v2
+ERROR 42P01: relation "v2" does not exist (at 15)
+
+> select * from v3
+p:int4 | whole:text | q:text
+1 | (1,x) | x
+-- SELECT 1
+
+> select * from v4 order by 1
+a:int4 | f:int4
+4 | 4
+5 | 5
+-- SELECT 2
+
+> select * from v5
+f:int4 | ordinality:int8
+3 | 1
+-- SELECT 1
+
+> select * from v6 order by 2
+f:int4 | generate_series:int4 | p:int4 | q:text
+1 | 1 | 1 | x
+NULL | 2 | NULL | NULL
+-- SELECT 2
+
+> select * from v7
+generate_series:int4 | f:int4 | ordinality:int8
+1 | 1 | 1
+2 | NULL | 2
+-- SELECT 2
+
+> select * from v8
+a:int4 | b:int4
+1 | 2
+-- SELECT 1
+
+> select * from v9
+f:int4
+7
+-- SELECT 1
+
+> select * from v11
+dt:int4
+5
+-- SELECT 1
+
+> select * from v12
+n:int4 | m:int4
+6 | 6
+-- SELECT 1
+
+> select * from v13
+f:int4
+1
+-- SELECT 1
+
+> select * from v14
+f:int4
+8
+-- SELECT 1
+
+> select b1()
+b1:int4
+9
+-- SELECT 1
+
+> select viewname, definition from pg_views where schemaname = 'public' order by length(viewname), viewname
+viewname:name | definition:text
+v1 |  SELECT f
+   FROM f2(1) f(f);
+v3 |  SELECT p,
+    (g.*)::text AS whole,
+    q
+   FROM g2() g(p, q);
+v4 |  SELECT t.a,
+    f.f
+   FROM t,
+    LATERAL f2(t.a) f(f);
+v5 |  SELECT f,
+    ordinality
+   FROM f2(3) WITH ORDINALITY f(f, ordinality);
+v6 |  SELECT f,
+    generate_series,
+    p,
+    q
+   FROM ROWS FROM(f2(1), generate_series(1, 2), g2()) f(f, generate_series, p, q);
+v7 |  SELECT generate_series,
+    f,
+    ordinality
+   FROM ROWS FROM(generate_series(1, 2), f2(1)) WITH ORDINALITY generate_series(generate_series, f, ordinality);
+v8 |  SELECT a,
+    b
+   FROM r2(1) r(a integer, b integer);
+v9 |  SELECT f
+   FROM ( SELECT f.f
+           FROM f2(7) f(f)) x
+  WHERE (EXISTS ( SELECT
+           FROM f2(x.f) f(f)
+          WHERE (f.f = x.f)));
+v11 |  SELECT dt
+   FROM CAST((5)::dt2 AS dt2) dt(dt);
+v12 |  SELECT n,
+    n AS m
+   FROM o2(6) o(n);
+v13 |  SELECT x.f
+   FROM f2(1) x(f),
+    f2(2) y(y);
+v14 |  WITH w AS (
+         SELECT f_1.f
+           FROM f2(8) f_1(f)
+        )
+ SELECT w.f
+   FROM (w
+     LEFT JOIN f2(8) f(f) ON ((f.f = w.f)));
+-- SELECT 12
+
+> select pg_get_functiondef('b1'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b1()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT f.f
+    FROM f2(9) f(f);
+END
+
+-- SELECT 1
+
+> select polname, pg_get_expr(polqual, polrelid) from pg_policy
+polname:name | pg_get_expr:text
+p1 | (a IN ( SELECT f.f
+   FROM f2(4) f(f)))
+-- SELECT 1
+
+> select definition from pg_rules where tablename = 't'
+definition:text
+CREATE RULE r1 AS
+    ON INSERT TO public.t DO  UPDATE t SET a = f.f
+   FROM f2(11) f(f)
+  WHERE (t.a = f.f);
+-- SELECT 1
+
+> insert into t values (11)
+-- INSERT 0 1
+
+> alter function f2(int) rename to f3
+-- ALTER FUNCTION
+
+> alter function f3(int) rename to f
+-- ALTER FUNCTION
+
+> create schema s2
+-- CREATE SCHEMA
+
+> alter function f(int) set schema s2
+-- ALTER FUNCTION
+
+> select * from v2
+ERROR 42P01: relation "v2" does not exist (at 15)
+
+> select pg_get_viewdef('v1')
+pg_get_viewdef:text
+ SELECT f
+   FROM s2.f(1) f(f);
+-- SELECT 1
+
+> drop function g2() cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view v3
+DETAIL: drop cascades to view v6
+-- DROP FUNCTION
+

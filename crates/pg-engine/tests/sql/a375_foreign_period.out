@@ -1,0 +1,149 @@
+> create extension if not exists btree_gist
+-- CREATE EXTENSION
+
+> create foreign data wrapper a375fp_w
+-- CREATE FOREIGN DATA WRAPPER
+
+> create server a375fp_s foreign data wrapper a375fp_w
+-- CREATE SERVER
+
+> create table a375fp (id int not null, d daterange not null) partition by list (id)
+-- CREATE TABLE
+
+> create table a375fp1 partition of a375fp for values in (1)
+-- CREATE TABLE
+
+> create foreign table a375fp2 partition of a375fp for values in (2) server a375fp_s
+-- CREATE FOREIGN TABLE
+
+> alter table a375fp add constraint u unique (id, d without overlaps)
+ERROR 42809: cannot create unique index on partitioned table "a375fp"
+DETAIL: Table "a375fp" contains partitions that are foreign tables.
+
+> alter table a375fp add constraint p primary key (id, d without overlaps)
+ERROR 42809: cannot create unique index on partitioned table "a375fp"
+DETAIL: Table "a375fp" contains partitions that are foreign tables.
+
+> alter table a375fp add constraint u unique (id, d)
+ERROR 42809: cannot create unique index on partitioned table "a375fp"
+DETAIL: Table "a375fp" contains partitions that are foreign tables.
+
+> begin
+-- BEGIN
+
+> alter table only a375fp add constraint u unique (id, d without overlaps)
+-- ALTER TABLE
+
+> alter table only a375fp add constraint p primary key (id, d without overlaps)
+-- ALTER TABLE
+
+> rollback
+-- ROLLBACK
+
+> alter table a375fp add constraint x exclude using gist (id with =, d with &&)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, contype, conperiod from pg_constraint where conrelid::regclass::text like 'a375fp%' and contype <> 'n' order by 1, 2
+conrelid:regclass | conname:name | contype:char | conperiod:bool
+a375fp | x | x | f
+a375fp1 | a375fp1_id_d_excl | x | f
+-- SELECT 2
+
+> alter table a375fp drop constraint x
+-- ALTER TABLE
+
+> create table a375fq (id int not null, d daterange not null) partition by list (id)
+-- CREATE TABLE
+
+> create table a375fq1 partition of a375fq for values in (1, 2) partition by list (id)
+-- CREATE TABLE
+
+> create foreign table a375fq1a partition of a375fq1 for values in (1) server a375fp_s
+-- CREATE FOREIGN TABLE
+
+> alter table a375fq add constraint u unique (id, d without overlaps)
+ERROR 42809: cannot create unique index on partitioned table "a375fq1"
+DETAIL: Table "a375fq1" contains partitions that are foreign tables.
+
+> alter table a375fq add constraint p primary key (id, d without overlaps)
+ERROR 42809: cannot create unique index on partitioned table "a375fq1"
+DETAIL: Table "a375fq1" contains partitions that are foreign tables.
+
+> alter table a375fq add constraint x exclude using gist (id with =, d with &&)
+-- ALTER TABLE
+
+> drop table a375fq
+-- DROP TABLE
+
+> create table a375fr (id int, d daterange, constraint u unique (id, d without overlaps)) partition by list (id)
+-- CREATE TABLE
+
+> create foreign table a375fr1 partition of a375fr for values in (1) server a375fp_s
+ERROR 42809: cannot create foreign partition of partitioned table "a375fr"
+DETAIL: Table "a375fr" contains indexes that are unique.
+
+> create foreign table a375fr2 (id int, d daterange) server a375fp_s
+-- CREATE FOREIGN TABLE
+
+> alter table a375fr attach partition a375fr2 for values in (2)
+ERROR 42809: cannot attach foreign table "a375fr2" as partition of partitioned table "a375fr"
+DETAIL: Partitioned table "a375fr" contains unique indexes.
+
+> create table a375fr3 partition of a375fr for values in (3) partition by list (id)
+-- CREATE TABLE
+
+> create foreign table a375fr3a partition of a375fr3 for values in (3) server a375fp_s
+ERROR 42809: cannot create foreign partition of partitioned table "a375fr3"
+DETAIL: Table "a375fr3" contains indexes that are unique.
+
+> create table a375fr4 (id int, d daterange) partition by list (id)
+-- CREATE TABLE
+
+> create foreign table a375fr4a partition of a375fr4 for values in (4) server a375fp_s
+-- CREATE FOREIGN TABLE
+
+> alter table a375fr attach partition a375fr4 for values in (4)
+ERROR 42809: cannot create unique index on partitioned table "a375fr4"
+DETAIL: Table "a375fr4" contains partitions that are foreign tables.
+
+> alter table a375fr drop constraint u
+-- ALTER TABLE
+
+> alter table a375fr add primary key (id, d without overlaps)
+-- ALTER TABLE
+
+> create foreign table a375fr1 partition of a375fr for values in (1) server a375fp_s
+ERROR 42809: cannot create foreign partition of partitioned table "a375fr"
+DETAIL: Table "a375fr" contains indexes that are unique.
+
+> alter table a375fr2 alter id set not null, alter d set not null
+-- ALTER TABLE
+
+> alter table a375fr attach partition a375fr2 for values in (2)
+ERROR 42809: cannot attach foreign table "a375fr2" as partition of partitioned table "a375fr"
+DETAIL: Partitioned table "a375fr" contains unique indexes.
+
+> drop table a375fr
+-- DROP TABLE
+
+> create table a375fs (id int, d daterange, constraint x exclude using gist (id with =, d with &&)) partition by list (id)
+-- CREATE TABLE
+
+> create foreign table a375fs1 partition of a375fs for values in (1) server a375fp_s
+-- CREATE FOREIGN TABLE
+
+> alter table a375fs attach partition a375fr2 for values in (2)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, contype, conperiod from pg_constraint where conrelid::regclass::text like 'a375f%' and contype <> 'n' order by 1, 2
+conrelid:regclass | conname:name | contype:char | conperiod:bool
+a375fs | x | x | f
+-- SELECT 1
+
+> drop table a375fs, a375fp, a375fr4
+-- DROP TABLE
+
+> drop foreign data wrapper a375fp_w cascade
+NOTICE 00000: drop cascades to server a375fp_s
+-- DROP FOREIGN DATA WRAPPER
+

@@ -5,6 +5,7 @@ use super::Binder;
 use crate::catalog::acl::{self, ObjKind};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
+use crate::session::state::Use;
 use crate::sql::plan::Plan;
 use crate::txn::locks::{LockMode, WaitPolicy};
 use std::collections::BTreeSet;
@@ -39,6 +40,9 @@ pub struct Perms {
     /// (rellockmode: AccessShare to read, RowShare to lock rows, RowExclusive to change),
     /// then the members its plan scans and their indexes (the planner's and executor's).
     pub locks: Vec<(u32, LockMode)>,
+    /// Those of `locks` that it only reads and its plan doesn't: a join that was removed, a part that is never true, the
+    /// parent of the partitions that are read. They are locked, not open (`open`).
+    pub unread: Vec<u32>,
     /// How many of `locks` the statement names (taken before it is analyzed; a wait for
     /// them can change what it means); the rest the planner and executor take.
     pub named_locks: usize,
@@ -48,56 +52,124 @@ pub struct Perms {
     /// The strength of its first row mark and the query level that has it, outermost first
     /// (the planner's finalrowmarks).
     pub row_mark: Option<(usize, &'static str)>,
+    /// It reads or changes a temporary relation, maybe another session's (`check_temporary`).
+    pub temporary: bool,
+    /// Of the temporary tables, those that planning looks at to scan them (`planned_temporary`), and whether it is for a sub-select in an
+    /// expression, or one in FROM that isn't merged into the query above, which isn't planned if it is folded away or nothing is read of it.
+    pub scanned: Vec<(u32, bool)>,
+    /// Then, the tables that the plan scans, unless a condition on one calls an SQL function: PostgreSQL, which merges that into the
+    /// condition, may know by it that no row is asked for.
+    pub scans: Vec<u32>,
     /// A data-modifying WITH query (`hasModifyingCTE`).
     pub modifying_cte: bool,
     /// The version of the catalog it was bound over. A statement may run by it only if that is no
     /// older than the transaction's last lock (`current`). (Raised if a plan is found to fit a newer
     /// one as it is: `lock`.)
     pub over: Over,
+    /// Of the functions it calls whose statements it holds the plans of (`Plan::Context::folds`).
+    pub folds: Vec<std::sync::Arc<crate::sql::plan::Folds>>,
 }
 
 /// A catalog version (see `Perms::over`).
 #[derive(Debug, Default)]
 pub struct Over(std::sync::atomic::AtomicU64);
 
-impl Clone for Over {
-    fn clone(&self) -> Over {
-        Over::from(self.get())
+/// A catalog as a statement is bound over it: its version, and whether the transaction had changes of its own in it
+/// (`TxnState::bound`). Versions only grow, whoever makes them; but one with changes of the transaction's own is taken back
+/// by a ROLLBACK or ROLLBACK TO (`Undone`), and is higher than what is read then.
+#[derive(Debug, Clone, Copy)]
+pub struct Bound {
+    pub version: u64,
+    pub own: bool,
+}
+
+/// The catalog versions that a session's transactions made and that were taken back: by ROLLBACK, ROLLBACK TO, a COMMIT that
+/// failed, or a PREPARE TRANSACTION, whose changes are others' from then on. Only what is bound over a version with a
+/// transaction's own changes (`Bound::own`) is looked up here: others' commits get versions in between.
+#[derive(Debug, Default)]
+pub struct Undone {
+    any: std::sync::atomic::AtomicBool,
+    /// Above the first, up to the second.
+    ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+}
+
+impl Undone {
+    /// More than this aren't told apart: the oldest become one, with what lies between. (A plan as old as that is bound again.)
+    const MOST: usize = 64;
+
+    pub fn add(&self, above: u64, upto: u64) {
+        let mut r = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        // (Back to an earlier savepoint, or the transaction's start: with what was taken back since.)
+        r.retain(|x| x.0 < above || x.1 > upto);
+        r.push((above, upto));
+        if r.len() > Self::MOST {
+            let first = r.remove(0);
+            r[0].0 = r[0].0.min(first.0);
+            r[0].1 = r[0].1.max(first.1);
+        }
+        self.any.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn has(&self, version: u64) -> bool {
+        self.any.load(std::sync::atomic::Ordering::Relaxed)
+            && self.ranges.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(above, upto)| above < version && version <= upto)
     }
 }
 
-impl From<u64> for Over {
-    fn from(v: u64) -> Over {
-        Over(v.into())
+impl Clone for Over {
+    fn clone(&self) -> Over {
+        Over(self.0.load(std::sync::atomic::Ordering::Relaxed).into())
+    }
+}
+
+impl From<Bound> for Over {
+    fn from(b: Bound) -> Over {
+        Over(Self::pack(b).into())
     }
 }
 
 impl Over {
-    fn get(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    fn pack(b: Bound) -> u64 {
+        b.version << 1 | b.own as u64
     }
-    fn raise(&self, v: u64) {
-        self.0.fetch_max(v, std::sync::atomic::Ordering::Relaxed);
+    fn get(&self) -> Bound {
+        let v = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        Bound { version: v >> 1, own: v & 1 != 0 }
+    }
+    /// It stands over `b` too. (Several sessions may say so of a plan they share, of committed versions: the newest stays.)
+    fn set(&self, b: Bound) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match b.own || self.get().own {
+            true => self.0.store(Self::pack(b), Relaxed),
+            false => _ = self.0.fetch_max(Self::pack(b), Relaxed),
+        }
     }
 }
 
 impl Perms {
-    /// Of a statement bound over the catalog of version `over`.
-    pub fn new(over: u64) -> Perms {
+    /// Of a statement bound over the catalog `over`.
+    pub fn new(over: Bound) -> Perms {
         Perms { over: over.into(), ..Default::default() }
     }
 
-    /// It was bound over the catalog of version `v` with a command's own changes, which has none.
-    pub fn bound_over(&self, v: u64) {
-        self.over.raise(v);
+    /// It was bound over catalog `b` with a command's own changes, which have no version; or it stays, over `b`, as it is.
+    pub fn bound_over(&self, b: Bound) {
+        self.over.set(b);
     }
 
     /// Whether what the statement was bound to is what its locks found: it was bound over the catalog
-    /// of the transaction's last lock, or a later one. (What another session commits after that
-    /// changes no relation the transaction has locked.)
+    /// of the transaction's last lock, or a later one, that wasn't taken back since. (What another session commits
+    /// after that changes no relation the transaction has locked: it never makes a statement stale, nor does the
+    /// transaction's own catalog following it, which gives that a new version.)
     #[inline]
     pub fn current(&self, ctx: &ExecCtx) -> bool {
-        self.over.get() >= ctx.txn.borrow().locked_at()
+        let (over, txn) = (self.over.get(), ctx.txn.borrow());
+        over.version >= txn.locked_at() && !(over.own && txn.undone.has(over.version))
+    }
+
+    /// Whether planning a function's statement in it failed: the statement is bound again to run again.
+    pub fn bind_again(&self) -> bool {
+        self.folds.iter().any(|f| f.bind_again())
     }
 
     /// Whether it changes a relation's rows.
@@ -124,6 +196,11 @@ impl Perms {
 
     /// What `other` needs, too.
     pub fn add(&mut self, other: &Perms) {
+        self.unread.retain(|o| other.unread.contains(o) || !other.locks.iter().any(|l| l.0 == *o));
+        self.unread.extend(other.unread.iter().filter(|o| !self.locks.iter().any(|l| l.0 == **o)));
+        self.temporary |= other.temporary;
+        self.scanned.extend(&other.scanned);
+        self.scans.extend(&other.scans);
         for r in &other.rels {
             match self.rels.iter_mut().find(|p| p.oid == r.oid && p.as_user == r.as_user) {
                 Some(p) => {
@@ -143,6 +220,7 @@ impl Perms {
         for (oid, mode) in &other.locks {
             self.note_lock(*oid, *mode);
         }
+        self.folds.extend(other.folds.iter().cloned());
     }
 
     /// Note relation `oid` is locked in `mode` (the stronger, when it already is).
@@ -183,6 +261,17 @@ impl Perms {
             let mode = if top == Some(LockMode::RowShare) { mode.max(LockMode::RowShare) } else { mode };
             way.into_iter().rev().for_each(|oid| self.note_lock(oid, mode));
         }
+        // (Mostly each is in the plan itself; the sub-selects are looked at if one isn't.)
+        let only_read = |l: &&(u32, LockMode)| l.1 <= LockMode::RowShare && cat.table(l.0).is_some();
+        let mut read = Vec::new();
+        plan_reads(plan, false, &mut read);
+        if self.locks.iter().filter(only_read).any(|l| !read.contains(&l.0)) {
+            plan_reads(plan, true, &mut read);
+        }
+        self.unread = self.locks.iter().filter(only_read).map(|l| l.0).filter(|o| !read.contains(o)).collect();
+        if self.temporary {
+            sure_scans(plan, &mut self.scans);
+        }
         let tables: Vec<(u32, LockMode)> = self.locks.clone();
         for (oid, mode) in tables {
             if let Some(t) = cat.table(oid) {
@@ -192,6 +281,66 @@ impl Perms {
             }
         }
     }
+}
+
+impl Perms {
+    /// The relations the statement has open while it runs, and what it does with them. (What it changes always is, also where its plan has none of it: DDL on
+    /// that is what leaves wrong rows.)
+    pub fn open(&self) -> impl Iterator<Item = (u32, Use)> + '_ {
+        let does = |m: LockMode| if m >= LockMode::RowExclusive { Use::Writes } else { Use::Reads };
+        self.locks.iter().filter(|l| !self.unread.contains(&l.0)).map(move |l| (l.0, does(l.1)))
+    }
+}
+
+/// The relations `plan` reads or changes, with those of its expressions' sub-selects (`subs`). Not what a function's own
+/// statement does, which says so itself as it runs.
+pub(crate) fn plan_reads(plan: &Plan, subs: bool, out: &mut Vec<u32>) {
+    match plan {
+        Plan::Scan(s) => out.push(s.table.oid),
+        Plan::Insert(i) => out.push(i.rules.table.oid),
+        Plan::Update(u) => out.extend(u.members.iter().map(|m| m.rules.table.oid).chain([u.rules.table.oid])),
+        Plan::Delete(d) => out.extend(d.members.iter().map(|m| m.table.oid).chain([d.table.oid])),
+        Plan::Merge(m) => out.extend(m.members.iter().map(|x| x.rules.table.oid).chain([m.rules.table.oid])),
+        Plan::Context { perms: Some(_), .. } => return,
+        _ => {}
+    }
+    if subs {
+        let mut exprs = Vec::new();
+        crate::sql::explain::node_exprs(plan, &mut exprs);
+        for e in exprs {
+            e.walk(&mut |x| {
+                if let crate::sql::expr::Expr::Subquery(s) = x {
+                    plan_reads(&s.plan, true, out);
+                }
+            });
+        }
+    }
+    crate::sql::explain::plan_children(plan).into_iter().for_each(|p| plan_reads(p, subs, out));
+}
+
+/// What `Perms::scans` has of `plan`.
+fn sure_scans(plan: &Plan, out: &mut Vec<u32>) {
+    let calls = |e: &crate::sql::expr::Expr| {
+        let mut found = false;
+        e.walk(&mut |x| found |= matches!(x, crate::sql::expr::Expr::Subquery(s) if s.func.is_some()));
+        found
+    };
+    match plan {
+        Plan::Scan(s) if !s.filter.as_ref().is_some_and(calls) => out.push(s.table.oid),
+        Plan::Filter { pred, .. } if calls(pred) => return,
+        Plan::Context { perms: Some(_), .. } => return,
+        _ => {}
+    }
+    let mut exprs = Vec::new();
+    crate::sql::explain::node_exprs(plan, &mut exprs);
+    for e in exprs {
+        e.walk(&mut |x| {
+            if let crate::sql::expr::Expr::Subquery(s) = x {
+                sure_scans(&s.plan, out);
+            }
+        });
+    }
+    crate::sql::explain::plan_children(plan).into_iter().for_each(|p| sure_scans(p, out));
 }
 
 /// `plan_locks` of the sub-selects in a plan's expressions. (Not of what a function's own statement
@@ -302,6 +451,9 @@ impl Binder<'_, '_> {
         if self.cat.table(oid).is_some_and(|t| t.temporary) {
             self.ctx.sess.temp_used.set(true);
             self.ctx.sess.temp_ever.set(true);
+            self.perms.temporary = true;
+        } else if self.cat.sequences.get(&oid).is_some_and(|s| self.cat.schema_name(s.schema).starts_with("pg_temp")) {
+            self.perms.temporary = true;
         }
         let as_user = self.check_as;
         match self
@@ -346,6 +498,19 @@ impl Binder<'_, '_> {
             }
             None => false,
         });
+    }
+
+    /// The statement's plan scans `t`, a table of its FROM list or one whose rows it changes.
+    pub(crate) fn scans(&mut self, t: &crate::catalog::Table) {
+        if t.temporary {
+            self.perms.scanned.push((t.oid, false));
+        }
+    }
+
+    /// What was bound since there were `from` of `Perms::scanned` is a query of its own: a sub-select in an expression, or one in FROM that isn't
+    /// merged into the query above.
+    pub(crate) fn scans_apart(&mut self, from: usize) {
+        self.perms.scanned.iter_mut().skip(from).for_each(|t| t.1 = true);
     }
 
     /// `require_rel` of the target.
@@ -553,10 +718,39 @@ pub fn check_row_security(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
 /// new is the last, whatever others commit meanwhile. (Parse analysis and planning lock each relation
 /// before they read it; a plan made earlier is checked once AcquireExecutorLocks has its locks.)
 pub fn locked<T>(ctx: &ExecCtx, mut made: T, perms: impl Fn(&T) -> &Perms, mut again: impl FnMut(&ExecCtx) -> Result<T>) -> Result<T> {
+    let mut rounds = Rounds::default();
     while !lock(perms(&made), ctx)? {
+        rounds.again(ctx)?;
         made = if ctx.names_stale() { again(&ctx.resynced())? } else { again(ctx)? };
     }
     Ok(made)
+}
+
+/// How often a statement was bound again because its locks found another catalog than it was bound over. **Every loop
+/// around `lock` counts its rounds by one.**
+#[derive(Default)]
+pub struct Rounds {
+    over: Option<u64>,
+    n: u32,
+}
+
+impl Rounds {
+    /// Over one catalog this many are enough to know that no binding fits it.
+    const MOST: u32 = 8;
+
+    /// One more. A cancel, a timeout or the end of the session ends it here: the locks may be held already, so that nothing
+    /// waits where that is looked for. True: it is the second over the same catalog, where one is enough; what is kept for the
+    /// statement was taken for bound over it, and has to go.
+    pub fn again(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        ctx.txn.borrow().check_cancel()?;
+        let now = Some(ctx.catalog_version());
+        self.n = if std::mem::replace(&mut self.over, now) == now { self.n + 1 } else { 1 };
+        match self.n {
+            1 => Ok(false),
+            n if n <= Self::MOST => Ok(true),
+            _ => Err(crate::error::internal("a statement bound again and again over the same catalog")),
+        }
+    }
 }
 
 /// `locked`'s step: lock the relations of a statement. False: it is to be bound again.
@@ -580,8 +774,8 @@ pub fn lock(perms: &Perms, ctx: &ExecCtx) -> Result<bool> {
     // Members of an inheritance tree are found before they are locked: one that another session took
     // out of it meanwhile, or dropped, is still the statement's (`recheck_child`).
     let now = ctx.catalog();
-    if perms.over.get() == planned.version && members_left(&planned, &now, perms) {
-        perms.over.raise(now.version);
+    if perms.over.get().version == planned.version && members_left(&planned, &now, perms) {
+        perms.over.set(ctx.bound(now.version));
         return Ok(true);
     }
     Ok(false)
@@ -665,6 +859,7 @@ fn stale(perms: &Perms) -> Result<()> {
 
 /// ExecCheckPermissions, of a statement whose relations are locked (`locked`).
 pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
+    ctx.sess.uses(perms.open());
     if perms.is_empty() {
         return Ok(());
     }
@@ -687,9 +882,51 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     }
     // (The catalog by reference: a count every session's statements write, three times
     // a statement with the user and the database owner.)
+    if perms.temporary {
+        ctx.with_catalog(|cat| planned_temporary(perms, cat, ctx))?;
+    }
     ctx.with_catalog(|cat| check_privileges(perms, cat, ctx))?;
+    if perms.temporary {
+        ctx.with_catalog(|cat| check_temporary(perms, cat, ctx))?;
+    }
     ctx.closed_asked.borrow_mut().extend(perms.closed());
     check_xact_read_only(perms, ctx)
+}
+
+/// Another session's temporary relations aren't read or written, whoever asks: Postgres keeps their rows in that
+/// session's local buffers (ReadBufferExtended). A table's are refused as the statement comes to them (`exec::others`).
+fn check_temporary(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
+    if perms.rels.iter().any(|p| cat.sequences.get(&p.oid).is_some_and(|s| ctx.sess.others_temp(cat, s.schema))) {
+        return Err(others_temporary("access"));
+    }
+    if perms.rels.iter().any(|p| cat.tables.get(&p.oid).is_some_and(|t| ctx.sess.others_temp(cat, t.schema))) {
+        ctx.sess.others_named.set(true);
+    }
+    Ok(())
+}
+
+/// And what planning finds of them before the caller's rights are asked, but for those on views (they are asked as a view is expanded): a
+/// partition that is left to be scanned (expand_partitioned_rtentry), the root of each btree index of a table that is (get_relation_info).
+fn planned_temporary(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
+    let theirs = |o: &u32| cat.tables.get(o).filter(|t| ctx.sess.others_temp(cat, t.schema));
+    let of_a_scan = |t: &crate::catalog::Table| perms.scanned.iter().any(|o| cat.inheritors(o.0).contains(&t.oid));
+    let named = |t: &crate::catalog::Table| perms.rels.iter().any(|p| p.oid == t.oid);
+    let partition = perms.scans.iter().filter_map(theirs).any(|t| t.partbound.is_some() && !named(t) && of_a_scan(t));
+    let btree = |t: &crate::catalog::Table| {
+        t.partkey.is_none() && t.pkey_index.iter().chain(&t.indexes).any(|i| cat.indexes.get(i).is_some_and(|i| i.method == "btree"))
+    };
+    let index = perms.scanned.iter().filter(|o| !(o.1 && perms.unread.contains(&o.0))).filter_map(|o| theirs(&o.0)).any(|t| btree(t));
+    if !partition && !index {
+        return Ok(());
+    }
+    let views = Perms { rels: perms.rels.iter().filter(|p| cat.views.contains_key(&p.oid)).cloned().collect(), ..Default::default() };
+    check_privileges(&views, cat, ctx)?;
+    Err(if partition { crate::error::internal("temporary relation from another session found as partition") } else { others_temporary("access") })
+}
+
+/// What a session is told that would `act` on another's temporary table.
+pub(crate) fn others_temporary(act: &str) -> Error {
+    Error::new(code::FEATURE_NOT_SUPPORTED, format!("cannot {act} temporary tables of other sessions"))
 }
 
 /// `check`'s privileges of the relations and functions, over `cat`.

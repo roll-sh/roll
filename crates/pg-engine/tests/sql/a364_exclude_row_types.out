@@ -1,0 +1,72 @@
+> CREATE TYPE xct AS (x int, y text)
+-- CREATE TYPE
+
+> CREATE TABLE xe (z text, EXCLUDE USING btree (((row(1, z)::xct).y) WITH =))
+-- CREATE TABLE
+
+> INSERT INTO xe VALUES ('10'), ('11')
+-- INSERT 0 2
+
+> ALTER TYPE xct ALTER ATTRIBUTE y TYPE varchar(1)
+ERROR 23P01: could not create exclusion constraint "xe_y_excl"
+DETAIL: Key (((ROW(1, z::character varying(1))::public.xct).y))=(1) conflicts with key (((ROW(1, z::character varying(1))::public.xct).y))=(1).
+OBJECTS: schema=public table=xe constraint=xe_y_excl
+
+> INSERT INTO xe VALUES ('10')
+ERROR 23P01: conflicting key value violates exclusion constraint "xe_y_excl"
+DETAIL: Key (((ROW(1, z)::xct).y))=(10) conflicts with existing key (((ROW(1, z)::xct).y))=(10).
+OBJECTS: schema=public table=xe constraint=xe_y_excl
+
+> SELECT z FROM xe ORDER BY z
+z:text
+10
+11
+-- SELECT 2
+
+> DELETE FROM xe WHERE z = '11'
+-- DELETE 1
+
+> ALTER TYPE xct ALTER ATTRIBUTE y TYPE varchar(1)
+-- ALTER TYPE
+
+> INSERT INTO xe VALUES ('12')
+ERROR 23P01: conflicting key value violates exclusion constraint "xe_y_excl"
+DETAIL: Key (((ROW(1, z::character varying(1))::xct).y))=(1) conflicts with existing key (((ROW(1, z::character varying(1))::xct).y))=(1).
+OBJECTS: schema=public table=xe constraint=xe_y_excl
+
+> INSERT INTO xe VALUES ('2')
+-- INSERT 0 1
+
+> SELECT z FROM xe ORDER BY z
+z:text
+10
+2
+-- SELECT 2
+
+> CREATE TABLE xw (a int, z text, EXCLUDE USING btree (((row(1, z)::xct).y) WITH =) WHERE (a > 0))
+-- CREATE TABLE
+
+> INSERT INTO xw VALUES (1, 'a'), (0, 'a'), (2, 'b')
+-- INSERT 0 3
+
+> ALTER TYPE xct ALTER ATTRIBUTE y TYPE char(1)
+-- ALTER TYPE
+
+> INSERT INTO xw VALUES (3, 'b')
+ERROR 23P01: conflicting key value violates exclusion constraint "xw_y_excl"
+DETAIL: Key (((ROW(1, z::character varying(1)::character(1))::xct).y))=(b) conflicts with existing key (((ROW(1, z::character varying(1)::character(1))::xct).y))=(b).
+OBJECTS: schema=public table=xw constraint=xw_y_excl
+
+> SELECT * FROM xw ORDER BY a
+a:int4 | z:text
+0 | a
+1 | a
+2 | b
+-- SELECT 3
+
+> DROP TABLE xe, xw
+-- DROP TABLE
+
+> DROP TYPE xct
+-- DROP TYPE
+

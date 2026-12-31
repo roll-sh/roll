@@ -753,3 +753,134 @@ fn query_each_streams_rows_to_a_callback() {
         assert_eq!(shape, want);
     });
 }
+
+/// A search structure holds no more than its limit (4 MB here), however few rows and long strings
+/// make it, as it is built and as commits add to it; the searches then read the rows.
+#[test]
+fn a_search_structure_keeps_to_its_limit() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = engine_session(open_store(dir.path()), "b");
+        // (No other test of this file reads a table by a structure of more.)
+        pg_engine::exec::search::BUDGET_FOR_TEST.store(4 << 20, std::sync::atomic::Ordering::Relaxed);
+        let mut held = Vec::new();
+        for (index, find) in [("gin (a)", "a @> ARRAY['short7']"), ("gin (j)", "j ? 'short7'"), ("gin (j jsonb_path_ops)", "j @> '{\"short7\": 1}'")] {
+            for late in [false, true] {
+                run(&mut s, "CREATE TABLE t (id int, a text[], j jsonb)");
+                let few = "INSERT INTO t SELECT g, ARRAY['short' || g], jsonb_build_object('short' || g, 1) FROM generate_series(1, 9) g";
+                let long = "INSERT INTO t SELECT g, ARRAY[g || repeat('x', 100000)], jsonb_build_object(g || repeat('x', 100000), 1) FROM generate_series(10, 60) g";
+                run(&mut s, few);
+                let out = run(&mut s, &format!("CREATE INDEX i ON t USING {index}; SET enable_seqscan = off"));
+                assert!(!out.contains("ERROR"), "{out}");
+                let oids = run(&mut s, "SELECT 't'::regclass::oid::int8, 'i'::regclass::oid::int8");
+                let oids: Vec<u32> = oids.lines().nth(2).unwrap().split(" | ").map(|o| o.parse().unwrap()).collect();
+                let find = format!("SELECT id FROM t WHERE {find}");
+                if late {
+                    assert!(run(&mut s, &find).contains("\n7\n-- SELECT 1"));
+                    assert!(pg_engine::exec::search::has_structure_for_test(&s.state.db, oids[0], oids[1]), "{index}");
+                }
+                run(&mut s, long);
+                assert!(run(&mut s, &find).contains("\n7\n-- SELECT 1"), "{index}");
+                if pg_engine::exec::search::has_structure_for_test(&s.state.db, oids[0], oids[1]) {
+                    held.push((index, late));
+                }
+                run(&mut s, "DROP TABLE t");
+            }
+        }
+        assert!(held.is_empty(), "{held:?}");
+    });
+}
+
+/// ATTACH PARTITION of a table, by a function that a statement writing the table calls, is refused (on purpose not as 18.6, which takes it, and where the table had
+/// an index already its statement goes on without the new one: 2 of 5 rows in it): the rows were neither in the parent's indexes nor asked
+/// whether they belong in the partition.
+#[test]
+fn a_table_isnt_attached_under_a_writer() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE FUNCTION f(q text, v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF v = 3 THEN EXECUTE q; END IF; RETURN v; END $$").unwrap();
+        let attach = "'ALTER TABLE p ATTACH PARTITION s FOR VALUES FROM (0) TO (9)'";
+        for (s1, by) in [("s", ""), ("s1", " PARTITION BY RANGE (k); CREATE TABLE s1 PARTITION OF s DEFAULT")] {
+            for what in ["INSERT INTO {s1} SELECT f({q}, g) FROM generate_series(1, 5) g", "INSERT INTO s SELECT f({q}, g) FROM generate_series(1, 5) g", "UPDATE s SET k = f({q}, k) + 100", "DELETE FROM s WHERE f({q}, k) > 2"] {
+                s.query(&format!("DROP TABLE IF EXISTS p, s; CREATE TABLE p (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE s (k int NOT NULL){by}")).unwrap();
+                if !what.starts_with("INSERT") {
+                    s.query("INSERT INTO s SELECT generate_series(1, 5)").unwrap();
+                }
+                let sql = what.replace("{s1}", s1).replace("{q}", attach);
+                assert_eq!(s.query(&sql).unwrap_err().code, "55006", "{sql}");
+                // (A BEFORE trigger comes with rows still to be written. AFTER ones: golden a375_ddl_routed.)
+                if s1 == "s" && what.starts_with("INSERT") {
+                    s.query(&format!("CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM f({attach}, new.k); RETURN new; END $$; CREATE TRIGGER t BEFORE INSERT ON s FOR EACH ROW EXECUTE FUNCTION bt()")).unwrap();
+                    assert_eq!(s.query("INSERT INTO s SELECT generate_series(1, 5)").unwrap_err().code, "55006", "BEFORE trigger, {sql}");
+                    s.query("DROP TRIGGER t ON s; DROP FUNCTION bt").unwrap();
+                }
+                // (Who only reads it is in nobody's way.)
+                s.query(&format!("DELETE FROM s; INSERT INTO s SELECT generate_series(1, 5); SELECT f({attach}, k) FROM s")).unwrap();
+                assert_eq!(s.query("INSERT INTO p VALUES (5)").unwrap_err().code, "23505", "{sql}");
+            }
+        }
+        drop(s);
+        e.shutdown();
+    });
+}
+
+/// A partition isn't attached or made while a statement writes the default one directly, or a table below that: rows that belong in the
+/// new one stayed in the default one, and a search by the key didn't find them. (On purpose not as
+/// 18.6: it refuses the first such row, 23514, where there was no other partition yet, and else puts them there too.)
+#[test]
+fn a_partition_isnt_made_under_a_writer_of_the_default_one() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE FUNCTION f(q text, v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF v = 3 THEN EXECUTE q; END IF; RETURN v; END $$").unwrap();
+        for (below, leaf) in [("", "d"), (" PARTITION BY LIST (z); CREATE TABLE d1 PARTITION OF d DEFAULT", "d1")] {
+            for ddl in ["ALTER TABLE p ATTACH PARTITION n FOR VALUES FROM (0) TO (4)", "CREATE TABLE n2 PARTITION OF p FOR VALUES FROM (0) TO (4)"] {
+                for what in ["INSERT INTO {t} SELECT 6 - f('{q}', g), g FROM generate_series(1, 5) g", "UPDATE {t} SET k = 16 - f('{q}', k - 10)", "DELETE FROM {t} WHERE f('{q}', k - 10) > 9"] {
+                    for t in ["d", leaf] {
+                        s.query(&format!("DROP TABLE IF EXISTS p, n; CREATE TABLE p (k int NOT NULL, z int) PARTITION BY RANGE (k); CREATE TABLE d PARTITION OF p DEFAULT{below}; CREATE TABLE n (k int NOT NULL, z int)")).unwrap();
+                        if !what.starts_with("INSERT") {
+                            s.query("INSERT INTO p SELECT g, g FROM generate_series(11, 15) g").unwrap();
+                        }
+                        let sql = what.replace("{t}", t).replace("{q}", ddl);
+                        assert_eq!(s.query(&sql).unwrap_err().code, "55006", "{sql}");
+                    }
+                }
+                // (Not in the way: who only reads it, who writes another partition, an AFTER trigger.)
+                s.query(&format!("TRUNCATE p; INSERT INTO p SELECT g, g FROM generate_series(11, 15) g; BEGIN; SELECT f('{ddl}', k - 10) FROM d; ROLLBACK")).unwrap();
+                s.query(&format!("CREATE TABLE o PARTITION OF p FOR VALUES FROM (50) TO (60); BEGIN; INSERT INTO o SELECT 50 + f('{ddl}', g) FROM generate_series(1, 5) g; ROLLBACK")).unwrap();
+                s.query(&format!("CREATE OR REPLACE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM f('{ddl}', 3); RETURN NULL; END $$; CREATE TRIGGER t AFTER INSERT ON d FOR EACH STATEMENT EXECUTE FUNCTION tf(); INSERT INTO d VALUES (20, 1)")).unwrap();
+                s.query("INSERT INTO p VALUES (2, 2)").unwrap();
+                assert!(s.query("INSERT INTO d VALUES (2, 2)").is_err_and(|e| e.code == "23514"), "{ddl}");
+            }
+        }
+        drop(s);
+        e.shutdown();
+    });
+}
+
+/// ALTER TABLE parent ADD UNIQUE, PRIMARY KEY or EXCLUDE, by a function that a statement writing a partition calls, is refused (18.6
+/// takes the first and the last): that statement goes on without the new index, which had the first row of five, and duplicates came in.
+#[test]
+fn a_constraint_with_an_index_isnt_added_under_a_writer() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE FUNCTION f(q text, v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF v = 2 THEN EXECUTE q; END IF; RETURN v; END $$").unwrap();
+        for con in ["UNIQUE (k)", "PRIMARY KEY (k)", "EXCLUDE USING btree (k WITH =)"] {
+            for into in ["p1", "p"] {
+                s.query("DROP TABLE IF EXISTS p; CREATE TABLE p (k int NOT NULL) PARTITION BY RANGE (k); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9)").unwrap();
+                let sql = format!("INSERT INTO {into} SELECT f('ALTER TABLE p ADD CONSTRAINT u {con}', g) FROM generate_series(1, 5) g");
+                assert_eq!(s.query(&sql).unwrap_err().code, "55006", "{con}, into {into}");
+                // (Nobody writes it now.)
+                s.query(&format!("INSERT INTO p SELECT generate_series(1, 5); ALTER TABLE p ADD CONSTRAINT u {con}")).unwrap();
+                assert!(s.query("INSERT INTO p1 VALUES (5)").is_err(), "{con}, into {into}: 5 again");
+            }
+        }
+        drop(s);
+        e.shutdown();
+    });
+}

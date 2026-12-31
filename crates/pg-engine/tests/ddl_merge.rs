@@ -743,7 +743,7 @@ fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
         Event::Error(f) | Event::Notice(f) => Some(f.message),
         Event::Result { .. } => None,
     }).collect();
-    assert_eq!(said, ["entries: z0 of z: function nope(integer) does not exist"]);
+    assert_eq!(said, ["entries: public.z0 of public.z: function nope(integer) does not exist"]);
     drop((c, c2));
     engine.shutdown();
 }
@@ -1037,6 +1037,9 @@ fn temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say() {
         "CREATE TEMP SEQUENCE x; CREATE PROCEDURE pg_temp.p() LANGUAGE sql AS 'SELECT 1'; CREATE AGGREGATE pg_temp.a(int) (sfunc = int4pl, stype = int)",
         "CREATE TYPE pg_temp.e AS ENUM ('a'); CREATE DOMAIN pg_temp.x AS pg_temp.e; CREATE DOMAIN pg_temp.x1 AS pg_temp.x; CREATE TYPE pg_temp.c AS (a pg_temp.x1)",
         "CREATE TYPE pg_temp.x AS RANGE (subtype = int)",
+        // (A multirange alone there: its range, which isn't, goes with it, and the columns of both.)
+        "CREATE TYPE public.x AS RANGE (subtype = int, multirange_type_name = pg_temp.xm)",
+        "CREATE TYPE public.x AS RANGE (subtype = int, multirange_type_name = pg_temp.xm); CREATE TABLE permc(a int, b pg_temp.xm, c public.x)",
         "CREATE TYPE pg_temp.x",
         "CREATE TYPE pg_temp.x; CREATE FUNCTION pg_temp.xi(cstring) RETURNS pg_temp.x LANGUAGE internal STRICT IMMUTABLE AS 'int4in'; CREATE FUNCTION pg_temp.xo(pg_temp.x) RETURNS cstring LANGUAGE internal STRICT IMMUTABLE AS 'int4out'; CREATE TYPE pg_temp.x (input = pg_temp.xi, output = pg_temp.xo, like = int4)",
         "CREATE OPERATOR pg_temp.### (function = int4pl, leftarg = int, rightarg = int)",
@@ -1091,6 +1094,22 @@ fn temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say() {
     assert_eq!(ask(&mut b, "SELECT (SELECT count(*) FROM perm), (SELECT count(*) FROM x)"), "1|1", "the whole string is undone");
     run(&mut b, "BEGIN READ ONLY; DISCARD TEMP; COMMIT");
     assert_eq!(ask(&mut b, "SELECT to_regclass('pg_temp.x')"), "NULL");
+    // Default privileges set for the schema, with or without anything in it.
+    for (left, end) in [("", true), ("", false), ("CREATE TEMP TABLE x(a int)", true), ("CREATE TEMP TABLE x(a int)", false)] {
+        run(&mut b, "CREATE TEMP TABLE x(a int)");
+        let schema = ask(&mut b, "SELECT pg_my_temp_schema()::regnamespace");
+        run(&mut b, "DISCARD TEMP");
+        run(&mut b, &format!("ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO PUBLIC; {left}"));
+        assert_eq!(ask(&mut b, "SELECT count(*) FROM pg_default_acl"), "1");
+        if end {
+            let pid = ask(&mut b, "SELECT pg_backend_pid()");
+            drop(std::mem::replace(&mut b, srv.connect("postgres")));
+            ended(&mut c, &pid);
+        } else {
+            run(&mut b, "DISCARD TEMP");
+        }
+        assert_eq!(ask(&mut c, "SELECT count(*) FROM pg_default_acl"), "0", "{left:?}, the session's end: {end}");
+    }
     // (A read-only transaction still is one afterwards.)
     assert!(ask(&mut b, "BEGIN READ ONLY; DISCARD TEMP; INSERT INTO perm VALUES (3, 3)").contains("ERR 25006"));
     drop((b, c));
@@ -1155,8 +1174,8 @@ fn commit_and_prepare_beside_temporary_tables() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, srv) = open(dir.path());
     let mut c = srv.connect("postgres");
-    for make in ["TABLE x(a int)", "VIEW x AS SELECT 1 a", "SEQUENCE x"] {
-        run(&mut c, &format!("CREATE TEMP {make}"));
+    for make in ["TEMP TABLE x(a int)", "TEMP VIEW x AS SELECT 1 a", "TEMP SEQUENCE x", "TYPE pg_temp.x AS (a int)"] {
+        run(&mut c, &format!("CREATE {make}"));
         run(&mut c, "BEGIN; DISCARD TEMP");
         assert!(ask(&mut c, "PREPARE TRANSACTION 'p'").contains("ERR 0A000 cannot PREPARE a transaction that has operated on temporary objects"), "{make}");
         run(&mut c, "DISCARD TEMP");
@@ -1174,4 +1193,112 @@ fn commit_and_prepare_beside_temporary_tables() {
     assert_eq!(ask(&mut c, "SELECT (SELECT count(*) FROM kept), (SELECT count(*) FROM dl), to_regclass('pg_temp.od')"), "2|0|NULL");
     drop(c);
     engine.shutdown();
+}
+
+/// Two sessions change a table of the same name, each its own in a schema of its own, with a definition of every kind over it: neither
+/// changes anything of the other's. (A rule that had the word was stored anew by any rename: 40001 for the other.)
+#[test]
+fn changes_of_tables_that_share_only_a_name_go_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_engine, srv) = open(dir.path());
+    let mut both = [srv.connect("postgres"), srv.connect("postgres")];
+    for (c, s) in both.iter_mut().zip(["one", "two"]) {
+        for sql in [
+            &format!("create schema {s}") as &str,
+            &format!("set search_path = {s}"),
+            "create table t(a int primary key, b text default length('t')::text, check (a > 0)); create table u(a int); create table p(a int)",
+            "create view v as select a, b from t",
+            "alter view v alter a set default length('t')",
+            "create rule r as on delete to u do also delete from t where a = old.a",
+            "create policy p on p using (exists (select from t where t.a = p.a))",
+            "create statistics st on (a + 1), (b || 't') from t",
+            "create domain d as text default 't' check (value <> 't')",
+            "create index on t ((b || 't')) where a > 1",
+            "create function f() returns bigint begin atomic select count(*) from t; end",
+            "create function tg() returns trigger language plpgsql as 'begin return new; end'",
+            "create trigger tr before insert on t for each row when (new.b <> 't') execute function tg()",
+        ] {
+            run(c, sql);
+        }
+    }
+    for change in [
+        ["alter table t rename to t9", "alter table t9 rename to t"],
+        ["alter table t rename a to a9", "alter table t rename a9 to a"],
+        ["alter function f() rename to t", "alter function t() rename to f"],
+        ["create rule r2 as on insert to u do also nothing", "drop rule r2 on u"],
+    ] {
+        for sql in change {
+            for c in &mut both {
+                run(c, "begin");
+                run(c, sql);
+            }
+            for c in &mut both {
+                run(c, "commit");
+            }
+        }
+    }
+    for c in &mut both {
+        run(c, "insert into t values (1, 'x'); insert into u values (1); delete from u");
+        run(c, "do $$ begin if exists (select from t) then raise 'the rule left the row'; end if; end $$");
+    }
+}
+
+/// While ALTER TABLE .. DETACH PARTITION .. CONCURRENTLY waits for an old reader, statements read a catalog without the partition, made
+/// for them. Each one made was of a new version: a command that looks again until the catalog stands still never ended where sessions
+/// had begun over different catalogs. DROP did that by calling itself, until the thread's stack was full and the server gone.
+#[test]
+fn ddl_beside_a_pending_detach_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    run(&mut ctl, "CREATE TABLE pd (k int) PARTITION BY LIST (k); CREATE TABLE pd1 PARTITION OF pd FOR VALUES IN (1); CREATE TABLE pd2 PARTITION OF pd FOR VALUES IN (2)");
+    let mut reader = srv.connect("postgres");
+    run(&mut reader, "BEGIN; SELECT * FROM pd");
+    let mut detaches = srv.connect("postgres");
+    let detach = std::thread::spawn(move || ask(&mut detaches, "ALTER TABLE pd DETACH PARTITION pd1 CONCURRENTLY"));
+    let begun = Instant::now();
+    while ask(&mut ctl, "SELECT count(*) FROM pg_inherits WHERE inhdetachpending") != "1" {
+        assert!(begun.elapsed() < Duration::from_secs(20), "the detach isn't pending");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // (Each in a transaction of its own, with a catalog of its own then, and all drop at once.)
+    let together = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (mut c, together) = (srv.connect("postgres"), &together);
+            s.spawn(move || {
+                run(&mut c, "BEGIN");
+                for _ in 0..20 {
+                    run(&mut c, &format!("CREATE SCHEMA s{i}"));
+                    for t in 0..5 {
+                        run(&mut c, &format!("CREATE TABLE s{i}.a{t} (x int); CREATE VIEW s{i}.v{t} AS SELECT x FROM s{i}.a{t}"));
+                    }
+                    together.wait();
+                    run(&mut c, &format!("DROP SCHEMA s{i} CASCADE"));
+                }
+                run(&mut c, "COMMIT");
+            });
+        }
+    });
+    run(&mut reader, "COMMIT");
+    assert_eq!(detach.join().unwrap(), "");
+    assert_eq!(ask(&mut ctl, "SELECT (SELECT count(*) FROM pg_namespace WHERE nspname ~ '^s[0-9]'), (SELECT count(*) FROM pg_inherits)"), "0|1");
+}
+
+/// What that hung on, for the sessions above meet only sometimes: a catalog without the same partitions has the same version
+/// each time it is made, and no other has it.
+#[test]
+fn a_catalog_without_the_same_partitions_has_the_same_version() {
+    let mut base = pg_engine::catalog::Catalog::bootstrap("postgres");
+    base.freeze();
+    let base = std::sync::Arc::new(base);
+    let made = |cat: &std::sync::Arc<pg_engine::catalog::Catalog>, omitted: &[(u32, u32)], full| cat.detach_view(omitted.to_vec(), full).version;
+    let mut other = (*base).clone();
+    other.bump();
+    let other = std::sync::Arc::new(other);
+    let each = || [made(&base, &[(1, 2)], false), made(&base, &[(1, 2)], true), made(&base, &[(1, 2), (1, 3)], false), made(&other, &[(1, 2)], false)];
+    let first = each();
+    assert_eq!(first, each());
+    let versions: std::collections::HashSet<u64> = first.into_iter().chain([base.version, other.version]).collect();
+    assert_eq!(versions.len(), 6);
 }

@@ -41,6 +41,19 @@ impl OutCol {
         }
     }
 
+    /// Its collation's oid (0: a type without one, or none derived).
+    pub fn collation_oid(&self, cat: &crate::catalog::Catalog) -> u32 {
+        use crate::sql::binder::Coll;
+        let types = crate::catalog::system::type_collation(&self.ty);
+        let named = match &self.collation {
+            _ if types == 0 => return 0,
+            Some(Coll::Implicit(c) | Coll::Explicit(c, _)) => Some(c.clone()),
+            Some(Coll::None | Coll::Conflict(..)) => return 0,
+            None => crate::sql::binder::declared_collation(cat, self.table, self.attnum),
+        };
+        named.map_or(types, |n| crate::catalog::system::collation_oid_in(cat, &n).unwrap_or(types))
+    }
+
     /// The type oid clients see.
     pub fn type_oid(&self) -> u32 {
         self.domain_array.unwrap_or_else(|| self.ty.oid())
@@ -487,9 +500,9 @@ pub struct JoinMeta {
     /// The columns (of the join's row) that ON conditions pushed down into the nullable
     /// side read: the join's own clause still involves them (make_outerjoininfo).
     pub pushed: Vec<usize>,
-    /// A merge join's key directions (descending, nulls first), per hash key: its inputs'
-    /// order (empty: ascending).
-    pub merge_dirs: Vec<(bool, bool)>,
+    /// A merge join's key directions (descending, nulls first), per hash key, with the `<` they are sorted by when it isn't
+    /// the keys' own: its inputs' order (empty: ascending).
+    pub merge_dirs: Vec<(bool, bool, Option<Arc<FuncDef>>)>,
     /// `FROM f(...)` of a PL function (the join of an empty row and its call): EXPLAIN
     /// shows it as the one Function Scan Postgres runs.
     pub from_call: Option<Arc<FromCall>>,
@@ -816,11 +829,14 @@ pub struct PartLevel {
     pub siblings: Vec<crate::catalog::PartBound>,
     /// The key's collations (`catalog::partition::key_collations`).
     pub colls: Vec<Option<Arc<crate::types::collation::Collation>>>,
+    /// `Catalog::partition_class_operators` of each key column.
+    pub ops: Vec<Option<Vec<(String, i16)>>>,
     /// `catalog::partition::unhashable`.
     pub unhashable: Vec<(usize, String)>,
     /// Its partitions are in the order builds before gave the key, not in the key type's
     /// (`Catalog::partition_old_order`): no comparison prunes them, they aren't in the key's
-    /// order one after the other, and equal keys may be in two of them.
+    /// order one after the other, and equal keys may be in two of them. So is a key whose order only a user's function
+    /// tells, where none may run (`binder::only_looking`).
     pub old_order: bool,
     /// When a hash key column's operator class has a made support function: the key as
     /// clauses name it (before hashing), for pruning.
@@ -862,7 +878,7 @@ pub enum PartTarget {
 }
 
 /// A partitioned insert target: the routing tree and the leaf partitions.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PartRouting {
     pub router: PartRouter,
     /// The leaf partitions as they were when the statement was bound. The statement locks one when it
@@ -876,6 +892,14 @@ pub struct PartRouting {
     pub extra: LeafExtra,
     /// Names it among a statement's routings.
     pub id: u64,
+}
+
+/// (Without its name and its catalog's version, which each binding gives anew: plans are compared by this text.)
+impl std::fmt::Debug for PartRouting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let PartRouting { router, planned, check, extra, over: _, id: _ } = self;
+        f.debug_struct("PartRouting").field("router", router).field("planned", planned).field("check", check).field("extra", extra).finish()
+    }
 }
 
 /// What a statement adds to a leaf's own rules.
@@ -992,6 +1016,26 @@ pub struct UserAgg {
     pub trans_fn: u32,
     pub trans_cost: f64,
     pub final_cost: f64,
+}
+
+impl UserAgg {
+    /// One that runs as the built-in aggregate its functions are.
+    pub fn as_builtin() -> UserAgg {
+        UserAgg {
+            trans: Expr::Const(crate::types::Value::Null, DataType::Text),
+            trans_strict: false,
+            final_: None,
+            final_strict: false,
+            init: None,
+            moving: None,
+            inverse: None,
+            combine: None,
+            internal: true,
+            trans_fn: 0,
+            trans_cost: 0.0,
+            final_cost: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1238,10 +1282,18 @@ pub struct TableRules {
     pub table: Arc<Table>,
     /// Default per column (None = NULL).
     pub defaults: Vec<Option<Expr>>,
+    /// The columns whose default can't be bound, and why: only a statement that uses it fails (`needs`).
+    pub late: Vec<(usize, crate::error::Error)>,
+    /// The columns whose domain's CHECK can't be bound: fails the first value of one, and a statement whose plan coerces to it.
+    pub late_domains: Vec<(usize, crate::error::Error)>,
+    /// The columns of domains that no UPDATE of the statement sets (`assigned`): a value they keep isn't checked again.
+    pub untouched: Vec<usize>,
     /// Generated (stored) column expressions over the row.
     pub generated: Vec<Option<Expr>>,
     /// CHECK constraints: (name, expr over the row).
     pub checks: Vec<(String, Expr)>,
+    /// They say only which there are: each execution binds them itself (`binder::dml::checks_now`).
+    pub checks_anew: bool,
     /// Indexes with bound key expressions / predicates.
     pub indexes: Vec<BoundIndex>,
     /// The unique and exclusion indexes an index key upgrade couldn't rebuild
@@ -1264,6 +1316,25 @@ pub struct TableRules {
 }
 
 impl TableRules {
+    /// An error if the default of column `i`, which a statement uses, can't be bound (and none is in its place).
+    pub fn needs(&self, i: usize) -> crate::error::Result<()> {
+        match self.late.iter().find(|x| x.0 == i) {
+            Some((_, e)) if self.defaults[i].as_ref().is_some_and(crate::sql::expr::is_raising) => Err(e.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    /// An UPDATE that assigns the columns of which `set` says so: only those are coerced to their domains (18.6 has the
+    /// coercion in the target list). A value of another may break its domain, by a CHECK that is NOT VALID.
+    /// (And a generated column that reads one, which is computed again: ExecInitGenerated. All, if a trigger may set others.)
+    pub fn assigned(&mut self, set: impl Fn(usize) -> bool) {
+        use crate::catalog::trigger_type as tt;
+        const BEFORE_UPDATE: i16 = tt::ROW as i16 | tt::BEFORE as i16 | tt::UPDATE as i16;
+        let fired = self.triggers.iter().any(|t| t.trig.tgtype as i16 & BEFORE_UPDATE == BEFORE_UPDATE);
+        let again = |i: usize| self.generated[i].as_ref().is_some_and(|e| fired || e.columns().iter().any(|&c| set(c)));
+        self.untouched = (0..self.domain_checks.len()).filter(|&i| self.domain_checks[i].is_some() && !set(i) && !again(i)).collect();
+    }
+
     /// Only its generated columns' domains are checked as a row is stored: COPY checks the others' as
     /// it reads them.
     pub fn keep_generated_domains(&mut self) {
@@ -1355,10 +1426,28 @@ pub struct IndexConstraint {
     /// EXCLUDE: per key column, `new op existing` over the new key values followed by the
     /// existing row's.
     pub exclusion: Option<Vec<Expr>>,
+    /// Those operators' names, and whether each is pg_catalog's: what its name says holds then.
+    pub ops: Vec<(String, bool)>,
     /// The first exclusion operator is `=`: only rows sharing the first key value can conflict.
     pub leading_eq: bool,
+    /// How many of its first operators are `=` on columns whose equal values have one key in the
+    /// entries the index keeps: only rows with entries of those values can conflict. 0: the search
+    /// structure is asked, or every row read.
+    pub by_values: usize,
     /// A primary key or unique constraint WITHOUT OVERLAPS: its last key can't be empty.
     pub without_overlaps: bool,
+}
+
+impl IndexConstraint {
+    /// Whether key column `i`'s operator does what one of its name does to values of a type of PostgreSQL's.
+    pub fn told_by_name(&self, i: usize) -> bool {
+        self.ops.get(i).is_some_and(|o| o.1)
+    }
+
+    /// Whether key column `i`'s operator is an `=`, whoever's.
+    pub fn equals(&self, i: usize) -> bool {
+        self.ops.get(i).is_some_and(|o| o.0 == "=")
+    }
 }
 
 /// RETURNING old / new: the row RETURNING sees is padded to `width`, then the old row and the
@@ -1728,6 +1817,73 @@ pub struct DummyInfo {
     pub kept_cols: Vec<(usize, Expr)>,
 }
 
+/// What failed to fold in a function's statement as it was bound, with the errors (`Plan::Context::folds`), for the plans of its
+/// calls. PostgreSQL makes those with the calls: only the first has just been made.
+#[derive(Debug)]
+pub struct Folds {
+    failed: Vec<(Expr, crate::error::Error)>,
+    seen: std::sync::atomic::AtomicU8,
+}
+
+impl Folds {
+    /// No call has been planned yet: the failures are its own.
+    const NEW: u8 = 0;
+    /// A custom plan took them; its generic plan is to be made.
+    const TAKEN: u8 = 1;
+    /// The generic plan was made: it stays as it is.
+    const PLANNED: u8 = 2;
+    /// Making it failed, so there is none: the statement is to be bound again before it runs again.
+    const NONE: u8 = 3;
+
+    pub fn new(failed: Vec<(Expr, crate::error::Error)>) -> Folds {
+        Folds { failed, seen: Self::NEW.into() }
+    }
+
+    /// Of a statement whose constants fail when a row comes to them, not as its generic plan is made.
+    pub fn when_reached() -> Folds {
+        Folds { failed: Vec::new(), seen: Self::PLANNED.into() }
+    }
+
+    /// The failures a custom plan of a call has seen already.
+    pub fn for_custom(&self) -> Vec<(Expr, crate::error::Error)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.seen.compare_exchange(Self::NEW, Self::TAKEN, Relaxed, Relaxed) {
+            Ok(_) => self.failed.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The error of making the generic plan `plan`: that of the first failure still in it.
+    pub fn of_generic(&self, plan: &Arc<Plan>, ctx: &crate::exec::ExecCtx) -> Option<crate::error::Error> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let error = |failed: &[(Expr, crate::error::Error)]| crate::sql::binder::planning_error(plan, failed, ctx);
+        let (e, made) = match self.seen.load(Relaxed) {
+            Self::PLANNED => return None,
+            Self::NEW => {
+                let e = error(&self.failed);
+                let made = e.is_none();
+                (e, made)
+            }
+            // (Planned later than it was bound: what they read may have changed. One that doesn't fail now is a constant of
+            // the plan once that is bound again.)
+            _ => {
+                let again = |x: &Expr| crate::sql::expr::eval(x, &[], ctx).err();
+                let failed: Vec<_> = self.failed.iter().filter_map(|(x, _)| Some((x.clone(), again(x)?))).collect();
+                let made = failed.len() == self.failed.len();
+                let e = error(&failed);
+                (e.clone(), made && e.is_none())
+            }
+        };
+        self.seen.store(if made { Self::PLANNED } else { Self::NONE }, Relaxed);
+        e
+    }
+
+    /// Whether the plan it is in isn't to be run again.
+    pub fn bind_again(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::Relaxed) == Self::NONE
+    }
+}
+
 /// A SQL function call's statement bound with its calling statement (`Plan::Context`),
 /// which functions.c plans per call through the plan cache: custom plans bind the body
 /// again with the arguments as constants, wrapped as the call's place wraps it.
@@ -1753,6 +1909,13 @@ pub enum SqlFnPlace {
     /// A FROM item's call with a column definition list or ordinality: the columns as
     /// defined (`record`: by the list).
     FromCols { cols: Vec<OutCol>, record: bool },
+}
+
+/// Whether two set operations compare their columns alike (`Plan::SetOp::nondet`): only then is a UNION inside a UNION one with it
+/// (plan_union_children asks for the same colCollations). Under another collation the inner one makes rows one that the outer doesn't.
+pub fn same_nondet(a: &[Option<String>], b: &[Option<String>]) -> bool {
+    let of = |x: &[Option<String>], i: usize| x.get(i).cloned().flatten();
+    (0..a.len().max(b.len())).all(|i| of(a, i) == of(b, i))
 }
 
 /// What a call that runs its function (`Plan::PlCall`) gives for a composite result: its
@@ -1884,6 +2047,9 @@ pub enum Plan {
         custom: Option<Arc<SqlFnCustom>>,
         /// A SECURITY DEFINER function's owner: the session's user while it runs, for all it calls too.
         definer: Option<u32>,
+        /// The constants of `input` that failed to fold as it was bound, with their errors (`Binder::fold_err`): the first still
+        /// in it fails the call, as its planning (`binder::planning_error`).
+        folds: Option<Arc<Folds>>,
     },
     Filter {
         input: Arc<Plan>,
@@ -1939,7 +2105,8 @@ pub enum Plan {
         /// list, its Agg grouping on the semi join's operands only).
         hashed: bool,
         /// Without `on`: per output column, the nondeterministic collation it compares under
-        /// (empty when none does), as `SetOp`'s: rows it finds equal are duplicates.
+        /// (empty when none does), as `SetOp`'s: rows it finds equal are duplicates. Another
+        /// where the input's column has a nondeterministic one it doesn't compare by.
         nondet: Vec<Option<String>>,
     },
     SetOp {
@@ -1948,7 +2115,8 @@ pub enum Plan {
         left: Arc<Plan>,
         right: Arc<Plan>,
         /// Per output column, the nondeterministic collation it compares under (empty when
-        /// none does): rows it finds equal are duplicates.
+        /// none does): rows it finds equal are duplicates. Another collation where an arm's column has a nondeterministic one of
+        /// its own and the operation doesn't compare by that.
         nondet: Vec<Option<String>>,
         /// The FROM subquery it is (its alias and column names), for EXPLAIN's Subquery
         /// Scan.

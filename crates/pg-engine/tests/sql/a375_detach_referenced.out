@@ -1,0 +1,242 @@
+> create extension if not exists btree_gist
+-- CREATE EXTENSION
+
+> create collation a375dr_nc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table a375dr_t (id text collate a375dr_nc primary key) partition by list (id)
+-- CREATE TABLE
+
+> create table a375dr_t1 partition of a375dr_t default
+-- CREATE TABLE
+
+> create table a375dr_tf (id text collate a375dr_nc references a375dr_t)
+-- CREATE TABLE
+
+> insert into a375dr_t values ('A'), ('b')
+-- INSERT 0 2
+
+> insert into a375dr_tf values ('a'), (null)
+-- INSERT 0 2
+
+> alter table a375dr_t detach partition a375dr_t1
+ERROR 23503: removing partition "a375dr_t1" violates foreign key constraint "a375dr_tf_id_fkey_1"
+DETAIL: Key (id)=(a) is still referenced from table "a375dr_tf".
+OBJECTS: schema=public table=a375dr_tf constraint=a375dr_tf_id_fkey_1
+
+> delete from a375dr_tf where id is not null
+-- DELETE 1
+
+> alter table a375dr_t detach partition a375dr_t1
+-- ALTER TABLE
+
+> create table a375dr_c (id char(5) primary key) partition by range (id)
+-- CREATE TABLE
+
+> create table a375dr_c1 partition of a375dr_c default
+-- CREATE TABLE
+
+> create table a375dr_cf (id char(9) references a375dr_c)
+-- CREATE TABLE
+
+> insert into a375dr_c values ('1')
+-- INSERT 0 1
+
+> insert into a375dr_cf values ('1')
+-- INSERT 0 1
+
+> alter table a375dr_c detach partition a375dr_c1
+ERROR 23503: removing partition "a375dr_c1" violates foreign key constraint "a375dr_cf_id_fkey_1"
+DETAIL: Key (id)=(1        ) is still referenced from table "a375dr_cf".
+OBJECTS: schema=public table=a375dr_cf constraint=a375dr_cf_id_fkey_1
+
+> create table a375dr_i (a int, b numeric, primary key (a, b)) partition by list (a)
+-- CREATE TABLE
+
+> create table a375dr_i1 partition of a375dr_i for values in (1) partition by range (b)
+-- CREATE TABLE
+
+> create table a375dr_i1a partition of a375dr_i1 for values from (0) to (5)
+-- CREATE TABLE
+
+> create table a375dr_i1b partition of a375dr_i1 for values from (5) to (9)
+-- CREATE TABLE
+
+> create table a375dr_i2 partition of a375dr_i for values in (2)
+-- CREATE TABLE
+
+> create table a375dr_if (x int, b int, a bigint, foreign key (a, b) references a375dr_i) partition by range (x)
+-- CREATE TABLE
+
+> create table a375dr_if1 (a bigint, x int, b int)
+-- CREATE TABLE
+
+> alter table a375dr_if attach partition a375dr_if1 for values from (0) to (9)
+-- ALTER TABLE
+
+> insert into a375dr_i values (1, 1.0), (1, 7.00), (2, 1)
+-- INSERT 0 3
+
+> insert into a375dr_if values (1, 7, 1), (2, null, 2)
+-- INSERT 0 2
+
+> alter table a375dr_i detach partition a375dr_i2
+-- ALTER TABLE
+
+> alter table a375dr_i1 detach partition a375dr_i1a
+-- ALTER TABLE
+
+> alter table a375dr_i1 detach partition a375dr_i1b
+ERROR 23503: removing partition "a375dr_i1b" violates foreign key constraint "a375dr_if_a_b_fkey_3"
+DETAIL: Key (a, b)=(1, 7) is still referenced from table "a375dr_if".
+OBJECTS: schema=public table=a375dr_if constraint=a375dr_if_a_b_fkey_3
+
+> alter table a375dr_i detach partition a375dr_i1
+ERROR 23503: removing partition "a375dr_i1" violates foreign key constraint "a375dr_if_a_b_fkey_1"
+DETAIL: Key (a, b)=(1, 7) is still referenced from table "a375dr_if".
+OBJECTS: schema=public table=a375dr_if constraint=a375dr_if_a_b_fkey_1
+
+> begin
+-- BEGIN
+
+> delete from a375dr_if
+-- DELETE 2
+
+> alter table a375dr_i detach partition a375dr_i1
+-- ALTER TABLE
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into a375dr_if values (3, 7, 1)
+-- INSERT 0 1
+
+> alter table a375dr_i detach partition a375dr_i1
+ERROR 23503: removing partition "a375dr_i1" violates foreign key constraint "a375dr_if_a_b_fkey_1"
+DETAIL: Key (a, b)=(1, 7) is still referenced from table "a375dr_if".
+OBJECTS: schema=public table=a375dr_if constraint=a375dr_if_a_b_fkey_1
+
+> rollback
+-- ROLLBACK
+
+> create table a375dr_p (id int, d daterange, primary key (id, d without overlaps)) partition by list (id)
+-- CREATE TABLE
+
+> create table a375dr_p1 partition of a375dr_p for values in (1)
+-- CREATE TABLE
+
+> create table a375dr_p2 partition of a375dr_p for values in (2)
+-- CREATE TABLE
+
+> create table a375dr_pf (id int, d daterange, foreign key (id, period d) references a375dr_p (id, period d))
+-- CREATE TABLE
+
+> insert into a375dr_p values (1, '[2026-01-01,2026-02-01)'), (1, '[2026-02-01,2026-03-01)'), (2, '[2026-01-01,2026-02-01)')
+-- INSERT 0 3
+
+> insert into a375dr_pf values (2, null)
+-- INSERT 0 1
+
+> insert into a375dr_pf values (1, '[2026-01-05,2026-01-08)')
+-- INSERT 0 1
+
+> alter table a375dr_p detach partition a375dr_p1
+ERROR 23503: removing partition "a375dr_p1" violates foreign key constraint "a375dr_pf_id_d_fkey_1"
+DETAIL: Key (id, d)=(1, [2026-01-05,2026-01-08)) is still referenced from table "a375dr_pf".
+OBJECTS: schema=public table=a375dr_pf constraint=a375dr_pf_id_d_fkey_1
+
+> update a375dr_pf set d = '[2026-01-15,2026-02-15)' where id = 1
+-- UPDATE 1
+
+> alter table a375dr_p detach partition a375dr_p1
+ERROR 23503: removing partition "a375dr_p1" violates foreign key constraint "a375dr_pf_id_d_fkey_1"
+DETAIL: Key (id, d)=(1, [2026-01-15,2026-02-15)) is still referenced from table "a375dr_pf".
+OBJECTS: schema=public table=a375dr_pf constraint=a375dr_pf_id_d_fkey_1
+
+> update a375dr_pf set d = '[2026-01-01,2026-02-01)' where id = 1
+-- UPDATE 1
+
+> alter table a375dr_p detach partition a375dr_p1
+ERROR 23503: removing partition "a375dr_p1" violates foreign key constraint "a375dr_pf_id_d_fkey_1"
+DETAIL: Key (id, d)=(1, [2026-01-01,2026-02-01)) is still referenced from table "a375dr_pf".
+OBJECTS: schema=public table=a375dr_pf constraint=a375dr_pf_id_d_fkey_1
+
+> alter table a375dr_p detach partition a375dr_p2
+-- ALTER TABLE
+
+> delete from a375dr_pf
+-- DELETE 2
+
+> alter table a375dr_p detach partition a375dr_p1
+-- ALTER TABLE
+
+> create table a375dr_v (id int primary key) partition by list (id)
+-- CREATE TABLE
+
+> create table a375dr_v1 partition of a375dr_v for values in (1)
+-- CREATE TABLE
+
+> create table a375dr_v2 partition of a375dr_v for values in (2)
+-- CREATE TABLE
+
+> create table a375dr_vf (id int)
+-- CREATE TABLE
+
+> insert into a375dr_v values (1), (2)
+-- INSERT 0 2
+
+> insert into a375dr_vf values (1)
+-- INSERT 0 1
+
+> alter table a375dr_vf add constraint vf foreign key (id) references a375dr_v not valid
+-- ALTER TABLE
+
+> alter table a375dr_v detach partition a375dr_v1
+ERROR 23503: removing partition "a375dr_v1" violates foreign key constraint "vf_1"
+DETAIL: Key (id)=(1) is still referenced from table "a375dr_vf".
+OBJECTS: schema=public table=a375dr_vf constraint=vf_1
+
+> alter table a375dr_vf drop constraint vf, add constraint ve foreign key (id) references a375dr_v not enforced
+-- ALTER TABLE
+
+> alter table a375dr_v detach partition a375dr_v1
+ERROR 23503: removing partition "a375dr_v1" violates foreign key constraint "ve_1"
+DETAIL: Key (id)=(1) is still referenced from table "a375dr_vf".
+OBJECTS: schema=public table=a375dr_vf constraint=ve_1
+
+> create table a375dr_s (id int primary key, up int references a375dr_s) partition by range (id)
+-- CREATE TABLE
+
+> create table a375dr_s1 partition of a375dr_s for values from (0) to (10)
+-- CREATE TABLE
+
+> create table a375dr_s2 partition of a375dr_s for values from (10) to (20)
+-- CREATE TABLE
+
+> insert into a375dr_s values (1, null), (11, 1), (12, 12)
+-- INSERT 0 3
+
+> alter table a375dr_s detach partition a375dr_s1
+ERROR 23503: removing partition "a375dr_s1" violates foreign key constraint "a375dr_s_up_fkey_1"
+DETAIL: Key (up)=(1) is still referenced from table "a375dr_s".
+OBJECTS: schema=public table=a375dr_s constraint=a375dr_s_up_fkey_1
+
+> delete from a375dr_s where id = 11
+-- DELETE 1
+
+> alter table a375dr_s detach partition a375dr_s1
+-- ALTER TABLE
+
+> drop table a375dr_t, a375dr_t1, a375dr_tf, a375dr_c, a375dr_cf, a375dr_i, a375dr_if, a375dr_i2, a375dr_p, a375dr_p1, a375dr_p2, a375dr_pf, a375dr_s, a375dr_s1, a375dr_v, a375dr_vf
+-- DROP TABLE
+
+> drop table if exists a375dr_v1
+NOTICE 00000: table "a375dr_v1" does not exist, skipping
+-- DROP TABLE
+
+> drop collation a375dr_nc
+-- DROP COLLATION
+

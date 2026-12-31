@@ -1178,6 +1178,7 @@ impl Ddl<'_, '_> {
         // (A lazy VACUUM doesn't compute index expressions; when modelling the indexes
         // would, and that fails, the heap isn't modelled.)
         if vacuum && let Some(mut v) = crate::exec::sizing::vacuum(t, self.ctx).ok().flatten() {
+            let all = v.report.heap.scanned >= v.report.heap.rel_pages;
             self.vacuumed = Some((t.oid, std::mem::take(&mut v.report), v.toast.take()));
             // The modelled heap, vacuumed: indexes it cleaned up are measured too.
             self.cat.had_triggers.remove(&t.oid);
@@ -1190,6 +1191,13 @@ impl Ddl<'_, '_> {
                     allfrozen: 0,
                 },
             );
+            // (ginvacuumcleanup counts its pages each time, the heap's tuples when all were seen.)
+            let gin: Vec<u32> = t.indexes.iter().filter(|i| all && self.cat.indexes.get(i).is_some_and(|ix| ix.method == "gin" && !ix.not_ready)).copied().collect();
+            for oid in gin {
+                if let Some(n) = crate::exec::sizing::fork_blocks(oid, crate::exec::sizing::Fork::Main, self.ctx)? {
+                    v.indexes.push((oid, n.min(i32::MAX as u64) as i32, v.tuples));
+                }
+            }
             for (oid, pages, tuples) in v.indexes {
                 self.cat.relstats.insert(
                     oid,
@@ -1429,6 +1437,7 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_rel_priv(t.oid, crate::catalog::acl::MAINTAIN, false)?;
+        self.not_others(t.schema, "cluster")?;
         let t = self.lock_to_rewrite(t.oid)?;
         let ix = if s.indexname.is_empty() {
             self.clustered_index(&t).ok_or_else(|| {
@@ -1604,6 +1613,7 @@ impl Ddl<'_, '_> {
 
     /// Rewrite a table in the order of one of its indexes, which becomes its clustered one.
     fn cluster_rel(&mut self, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
+        self.not_in_use(t.oid, "CLUSTER", &t.name)?;
         self.as_owner(t.owner, |d| d.cluster_rel_inner(t, ix, verbose))?;
         // (finish_heap_swap's reindex_relation opens the table again with ShareLock: a lock
         // the transaction holds besides its AccessExclusiveLock, pg_locks shows it.)
@@ -2257,7 +2267,8 @@ impl Ddl<'_, '_> {
                     && bix.index.method == "btree"
                     && crate::exec::sizing::within_model(t.oid, db))
                     .then(Vec::new);
-                let own = (modelled.is_none() && !heap_modelled)
+                // (A GIN index over its model's limit too: `ginsim::MODEL_BYTES`.)
+                let own = (modelled.is_none() && (!heap_modelled || bix.index.method == "gin"))
                     .then(|| super::am_measure::AmMeasure::of(&bix, &types, mwm_kb))
                     .flatten();
                 let big = (modelled.is_none() && own.is_none() && crate::exec::sizing::is_estimated(t.oid, db))
@@ -2372,7 +2383,9 @@ impl Ddl<'_, '_> {
                     }
                     ix.tuples += 1;
                     if let Some(own) = &mut ix.own {
-                        own.row(&vals, $tid);
+                        // (A modelled heap's rows aren't packed here: a place for each as they come.)
+                        let tid = if heap_modelled { ((ix.tuples / 64) as u32, (ix.tuples % 64) as u16 + 1) } else { $tid };
+                        own.row(&vals, tid, &|| self.ctx.check_now())?;
                     } else if let Some(keys) = &mut ix.btree_keys {
                         keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &$row, self.ctx), $dkey.to_vec()));
                     } else if let Some(big) = &mut ix.big {
@@ -2380,7 +2393,12 @@ impl Ddl<'_, '_> {
                     } else if ix.modelled.is_none() {
                         let sort = super::table::key_bytes(&vals);
                         vals.extend(ix.bix.index.include.iter().map(|&i| $row[i].clone()));
-                        ix.keys.push(measure_key(&sort, relsize::index_tuple(&ix.types, &vals, &text)));
+                        let size = relsize::index_tuple(&ix.types, &vals, &text);
+                        // (A long value was compressed for it.)
+                        if sort.len() > 1 << 14 {
+                            self.ctx.check_now()?;
+                        }
+                        ix.keys.push(measure_key(&sort, size));
                     }
                 }
             };
@@ -2670,7 +2688,7 @@ impl Ddl<'_, '_> {
                 .and_then(|keys| crate::exec::sizing::btree_build_blocks(t, &ix.bix, keys, db));
             let pages = match (ix.modelled.or(built), ix.own.take()) {
                 (Some(n), _) => n as i32,
-                (None, Some(own)) => own.pages(live as u32),
+                (None, Some(own)) => own.pages(live as u32, &|| self.ctx.check_now())?,
                 (None, None) => match ix.big.take().map(|b| b.pages(t, &ix.bix, self.ctx)) {
                     Some(n) => n.min(i32::MAX as u64) as i32,
                     None => {

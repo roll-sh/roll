@@ -1,0 +1,646 @@
+> create schema case_c
+-- CREATE SCHEMA
+
+> set search_path = case_c
+-- SET
+
+> create collation cc1 (provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table cca(x text, z text collate cc1, i int, za text[] collate cc1)
+-- CREATE TABLE
+
+> insert into cca select v,v,o,array[v] from unnest(array['a','A','b','B','é']) with ordinality q(v,o)
+-- INSERT 0 5
+
+> create domain dz as text collate cc1
+-- CREATE DOMAIN
+
+> create type tz as (z text collate cc1, i int)
+-- CREATE TYPE
+
+> select i from cca where nullif(z, 'A') is null order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where nullif('A', z) is null order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where z in ('A','q') order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where z not in ('A','q') order by i
+i:int4
+3
+4
+5
+-- SELECT 3
+
+> select i from cca where z = any(array['A','q']) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where z <> all(array['A','q']) order by i
+i:int4
+3
+4
+5
+-- SELECT 3
+
+> select i from cca where (z, 1) = ('A', 1) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where (z, i) < ('B', 3) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where row(z,1) is distinct from row('A'::text,1) order by i
+i:int4
+3
+4
+5
+-- SELECT 3
+
+> select i from cca where z between 'A' and 'a' order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where z is not distinct from 'A' order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i, greatest(z,'A'), least('A', z) from cca order by i
+i:int4 | greatest:text | least:text
+1 | a | A
+2 | A | A
+3 | b | A
+4 | B | A
+5 | é | A
+-- SELECT 5
+
+> select i from cca where za = array['A'] order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where za @> array['A'] order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where 'A' = any(za) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select array_position(za, 'A') from cca order by i
+array_position:int4
+1
+1
+NULL
+NULL
+NULL
+-- SELECT 5
+
+> select array_remove(za, 'A') from cca order by i
+array_remove:text[]
+{}
+{}
+{b}
+{B}
+{é}
+-- SELECT 5
+
+> select array_positions(za, 'A') from cca order by i
+array_positions:int4[]
+{1}
+{1}
+{}
+{}
+{}
+-- SELECT 5
+
+> select array_replace(za, 'A', 'q') from cca order by i
+array_replace:text[]
+{q}
+{q}
+{b}
+{B}
+{é}
+-- SELECT 5
+
+> select i from cca where z = (select 'A') order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where z in (select 'A') order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where z in (values ('A'),('q')) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where 'A' in (select z from cca b where b.i = cca.i) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i from cca where exists (select from (values ('A')) v(q) where v.q = cca.z) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i, case when z = 'A' then 1 end, case z when 'q' then 0 when 'A' then 1 end, case (z || '') when 'A' then 1 end, case x::dz when 'A' then 1 end, case x when 'A'::dz then 1 end from cca order by i
+i:int4 | case:int4 | case:int4 | case:int4 | case:int4 | case:int4
+1 | 1 | 1 | 1 | 1 | 1
+2 | 1 | 1 | 1 | 1 | 1
+3 | NULL | NULL | NULL | NULL | NULL
+4 | NULL | NULL | NULL | NULL | NULL
+5 | NULL | NULL | NULL | NULL | NULL
+-- SELECT 5
+
+> select i, case row(z,i) when row('A'::text,i) then 1 end from cca order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i, case za when array['A'] then 1 end from cca order by i
+i:int4 | case:int4
+1 | 1
+2 | 1
+3 | NULL
+4 | NULL
+5 | NULL
+-- SELECT 5
+
+> select i, case (row(z,i)::tz).z when 'A' then 1 end, case row(z,i)::tz when row('A',i)::tz then 1 end from cca order by i
+i:int4 | case:int4 | case:int4
+1 | 1 | 1
+2 | 1 | 1
+3 | NULL | NULL
+4 | NULL | NULL
+5 | NULL | NULL
+-- SELECT 5
+
+> select z from cca union select 'A' order by 1
+z:text
+a
+b
+é
+-- SELECT 3
+
+> select count(distinct z), count(distinct x) from cca
+count:int8 | count:int8
+3 | 5
+-- SELECT 1
+
+> select z from cca except select 'A' order by 1
+z:text
+b
+é
+-- SELECT 2
+
+> select z from cca intersect select 'A'
+z:text
+A
+-- SELECT 1
+
+> select distinct on (z) z from cca order by z, i
+z:text
+a
+b
+é
+-- SELECT 3
+
+> select string_agg(x, ',' order by z, i) from cca
+string_agg:text
+a,A,b,B,é
+-- SELECT 1
+
+> select z, count(*) from cca group by z order by z
+z:text | count:int8
+a | 2
+b | 2
+é | 1
+-- SELECT 3
+
+> select z, count(*) from cca group by rollup(z) order by z
+z:text | count:int8
+a | 2
+b | 2
+é | 1
+NULL | 5
+-- SELECT 4
+
+> select rank() over (partition by z order by i), i from cca order by i
+rank:int8 | i:int4
+1 | 1
+2 | 2
+1 | 3
+2 | 4
+1 | 5
+-- SELECT 5
+
+> select i, dense_rank() over (order by z) from cca order by i
+i:int4 | dense_rank:int8
+1 | 1
+2 | 1
+3 | 2
+4 | 2
+5 | 3
+-- SELECT 5
+
+> select i, lag(z) over (order by z, i) = z from cca order by i
+i:int4 | ?column?:bool
+1 | NULL
+2 | t
+3 | f
+4 | t
+5 | f
+-- SELECT 5
+
+> select mode() within group (order by z) from cca
+mode:text
+a
+-- SELECT 1
+
+> select dense_rank('B') within group (order by z) from cca
+dense_rank:int8
+2
+-- SELECT 1
+
+> select percentile_disc(0.5) within group (order by z) from cca
+percentile_disc:text
+b
+-- SELECT 1
+
+> select max(z), min(z) from cca where i < 3
+max:text | min:text
+A | A
+-- SELECT 1
+
+> select x from cca where starts_with(z,'A')
+ERROR 0A000: nondeterministic collations are not supported for substring searches
+
+> select replace(z,'A','q'), strpos(z,'A'), split_part(z || '-', 'A', 1) from cca order by i
+replace:text | strpos:int4 | split_part:text
+q | 1 | 
+q | 1 | 
+b | 0 | b-
+B | 0 | B-
+é | 0 | é-
+-- SELECT 5
+
+> select i from cca where z like 'A' order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select z similar to 'A' from cca order by i
+ERROR 0A000: nondeterministic collations are not supported for regular expressions
+
+> select cca.i, b.i from cca join cca b using (z) order by 1, 2
+i:int4 | i:int4
+1 | 1
+1 | 2
+2 | 1
+2 | 2
+3 | 3
+3 | 4
+4 | 3
+4 | 4
+5 | 5
+-- SELECT 9
+
+> select cca.i, b.i from cca full join cca b on cca.z = b.z order by 1, 2
+i:int4 | i:int4
+1 | 1
+1 | 2
+2 | 1
+2 | 2
+3 | 3
+3 | 4
+4 | 3
+4 | 4
+5 | 5
+-- SELECT 9
+
+> select row(z,i) = row('A'::text collate cc1, i) from cca order by i
+?column?:bool
+t
+t
+f
+f
+f
+-- SELECT 5
+
+> select width_bucket('A', array['a','B']::text[] collate cc1)
+width_bucket:int4
+1
+-- SELECT 1
+
+> create function pc(text) returns int language plpgsql as $$begin case $1 when 'A' then return 1; else return 0; end case; end$$
+-- CREATE FUNCTION
+
+> select pc(z), pc(x), pc(x collate cc1) from cca order by i
+pc:int4 | pc:int4 | pc:int4
+1 | 0 | 1
+1 | 1 | 1
+0 | 0 | 0
+0 | 0 | 0
+0 | 0 | 0
+-- SELECT 5
+
+> create function pd(v dz) returns int language plpgsql as $$declare d text collate cc1 := v; begin case d when 'A' then return 1; else return 0; end case; end$$
+-- CREATE FUNCTION
+
+> select pd(x) from cca order by i
+pd:int4
+1
+1
+0
+0
+0
+-- SELECT 5
+
+> create function sc(text) returns int language sql as $$select case $1 when 'A' then 1 else 0 end$$
+-- CREATE FUNCTION
+
+> select sc(z), sc(x), sc(x collate cc1) from cca order by i
+sc:int4 | sc:int4 | sc:int4
+1 | 0 | 1
+1 | 1 | 1
+0 | 0 | 0
+0 | 0 | 0
+0 | 0 | 0
+-- SELECT 5
+
+> create index on cca((case z when 'A' then 1 end))
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> select i from cca where (case z when 'A' then 1 end) = 1 order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> prepare p(text) as select i from cca where case z when $1 then true end order by i
+-- PREPARE
+
+> execute p('A')
+i:int4
+1
+2
+-- SELECT 2
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> execute p('A')
+i:int4
+1
+2
+-- SELECT 2
+
+> create view ccv as select i, case z when 'A' then 1 end c from cca
+-- CREATE VIEW
+
+> select pg_get_viewdef('ccv')
+pg_get_viewdef:text
+ SELECT i,
+        CASE z
+            WHEN 'A'::text THEN 1
+            ELSE NULL::integer
+        END AS c
+   FROM cca;
+-- SELECT 1
+
+> select * from ccv order by i
+i:int4 | c:int4
+1 | 1
+2 | 1
+3 | NULL
+4 | NULL
+5 | NULL
+-- SELECT 5
+
+> explain (costs off, verbose) select case z when 'A' then 1 end from cca
+QUERY PLAN:text
+Seq Scan on case_c.cca
+  Disabled: true
+  Output: CASE z WHEN 'A'::text THEN 1 ELSE NULL::integer END
+-- EXPLAIN
+
+> merge into cca using (values ('A')) s(k) on cca.z = s.k when matched then update set x = 'm'
+-- MERGE 2
+
+> select x from cca order by i
+x:text
+m
+m
+b
+B
+é
+-- SELECT 5
+
+> create collation up (provider=icu,locale='und-u-kf-upper')
+-- CREATE COLLATION
+
+> create collation ci (provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table a(x text, z text collate ci, u text collate up, w text collate "C", y text collate "de-x-icu")
+-- CREATE TABLE
+
+> insert into a select v,v,v,v,v from (values ('a'),('A'),('b'),('B'),('_a'),('é'),('z'),('Z'),('aB'),('Ab')) q(v)
+-- INSERT 0 10
+
+> create table b as table a
+-- SELECT 10
+
+> analyze a
+-- ANALYZE
+
+> analyze b
+-- ANALYZE
+
+> select x, case z when 'A' then 'yes' else 'no' end, case z when 'a' then 1 when 'B' then 2 end, case x collate ci when 'A' then 'y' end, case x when 'A' collate ci then 'y' end from a order by x
+x:text | case:text | case:int4 | case:text | case:text
+A | yes | 1 | y | y
+Ab | no | NULL | NULL | NULL
+B | no | 2 | NULL | NULL
+Z | no | NULL | NULL | NULL
+_a | no | NULL | NULL | NULL
+a | yes | 1 | y | y
+aB | no | NULL | NULL | NULL
+b | no | 2 | NULL | NULL
+z | no | NULL | NULL | NULL
+é | no | NULL | NULL | NULL
+-- SELECT 10
+
+> select collation for (case a.z when 'q' then 'b' else a.u end), collation for (case a.z when 'q' then 'b' end), collation for (case a.x when 'q' then a.z end), collation for (case when a.z = 'q' then a.u end) from a limit 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+up | "default" | ci | up
+-- SELECT 1
+
+> select min(case z when 'q' then 'b' else u end), max(case z when 'q' then 'b' else w end) from a
+min:text | max:text
+_a | é
+-- SELECT 1
+
+> select case z when 'q' then 'b' else u end k from a order by 1
+k:text
+_a
+A
+a
+Ab
+aB
+B
+b
+é
+Z
+z
+-- SELECT 10
+
+> select case z when 'q' then 'b' else x end k, count(*) from a group by 1 order by 1
+k:text | count:int8
+A | 1
+Ab | 1
+B | 1
+Z | 1
+_a | 1
+a | 1
+aB | 1
+b | 1
+z | 1
+é | 1
+-- SELECT 10
+
+> select case x collate "C" when 'a' collate "de-x-icu" then 1 end from a
+case:int4
+1
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+-- SELECT 10
+
+> select case (x collate "C") || (x collate "de-x-icu") when 'a' then 1 end from a
+ERROR 42P21: collation mismatch between explicit collations "C" and "de-x-icu" (at 35)
+
+> select case x collate "C" when 'a' then x collate "de-x-icu" end from a order by 1 limit 1
+case:text
+a
+-- SELECT 1
+
+> select case w when u then 1 end from a
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create view cv as select case z when 'q' then 'b' else u end k from a
+-- CREATE VIEW
+
+> select k from cv order by k limit 3
+k:text
+_a
+A
+a
+-- SELECT 3
+
+> select attcollation::regcollation from pg_attribute where attrelid = 'cv'::regclass and attnum = 1
+attcollation:4191
+up
+-- SELECT 1
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select string_agg(k, ' ') from (select b.x k from a, b where (case a.z when 'q' then 'b' else a.x end) = b.x order by b.x) q
+string_agg:text
+A Ab B Z _a a aB b z é
+-- SELECT 1
+
+> select string_agg(k, ' ') from (select b.u k from a, b where (case a.z when 'q' then 'b' else a.u end) = b.u order by b.u) q
+string_agg:text
+_a A a Ab aB B b é Z z
+-- SELECT 1
+
+> select string_agg(k, ' ') from (select b.u k from a, b where (case a.w when 'q' then 'b' else a.u end) = b.u order by b.u) q
+string_agg:text
+_a A a Ab aB B b é Z z
+-- SELECT 1
+
+> select string_agg(k, ' ') from (select b.w k from a, b where (case a.u when 'q' then 'b' else a.w end) = b.w order by b.w) q
+string_agg:text
+A Ab B Z _a a aB b z é
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema case_c cascade
+-- DROP SCHEMA
+
+> reset search_path
+-- RESET
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_nestloop
+-- RESET
+
+> reset enable_seqscan
+-- RESET
+
+> reset plan_cache_mode
+-- RESET
+
+> reset client_min_messages
+-- RESET
+
+> deallocate p
+-- DEALLOCATE
+

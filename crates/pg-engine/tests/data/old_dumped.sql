@@ -1,0 +1,26 @@
+-- tests/data/old_dumped.tar.gz: made by the build of b30449cf09 (catalog format 6): tables whose rows a dump's restore would refuse by what stands a step away from them: a function that can't be told, one that was replaced, a generated column computed otherwise now. (`old_defs.rs`)
+create schema a; create schema b; create collation a.gone (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create collation a.two (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create collation b.two (provider = icu, locale = 'und');
+create function told(text) returns boolean immutable language sql begin atomic select $1 <> 'q' collate a.gone; end;
+create table calls(v text check (told(v)), d boolean default told('x')); insert into calls(v, d) values ('x', true);
+create domain dcalls as text check (told(value)); create table calls_dom(v dcalls); insert into calls_dom values ('x');
+create table calls_stored(v text, g boolean generated always as (told(v)) stored); insert into calls_stored values ('x');
+create table calls_key(v text) partition by list (told(v)); create table calls_key1 partition of calls_key default; insert into calls_key values ('x');
+create view seen as select 'q' = 'Q' collate a.gone as c, 1 as n; create function reads_view() returns bigint stable language sql begin atomic select count(*) from seen; end;
+create function f(numeric) returns int immutable language sql as 'select 1 / ($1::int + 5)'; create function fw(int) returns int immutable language sql begin atomic select f($1); end;
+create table raises(a int, constraint k check (fw(a) < 9)); insert into raises values (1);
+create function neg(numeric) returns int immutable language sql as 'select $1::int'; create domain small as int check (value <> 5);
+create table anew(a int, g int not null generated always as (neg(a)) stored, constraint k check (g < 0 or a < 2), constraint fine check (a < 100)); insert into anew values (1);
+create table anew_dom(a int, g small generated always as (neg(a)) stored); insert into anew_dom values (1);
+create table virt(v text, g boolean not null generated always as (v = 'x' collate a.gone) virtual, constraint k check (g is not null), constraint fine check (v <> '')); insert into virt values ('X');
+create function same(text) returns boolean immutable language sql begin atomic select $1 = 'x' collate b.two; end; create domain dsame as text check (same(value)); create table changed_dom(v dsame); insert into changed_dom values ('X');
+create function says(text) returns boolean immutable language sql as 'select $1 = ''x'' collate b.two'; create table in_a_string(v text, constraint k check (says(v))); insert into in_a_string values ('X');
+create table holds(a int, g int generated always as (neg(a) * 0) stored, constraint k check (g = 0 and says('x'))); insert into holds values (3);
+create function f(int) returns int immutable language sql as 'select 1'; insert into raises values (-5); create function neg(int) returns int immutable language sql as 'select -$1'; insert into anew values (5); insert into anew_dom values (5);
+create table div(a int, g int generated always as (f(a::numeric)) stored); insert into div values (1);
+create function names(text) returns boolean immutable language sql as 'select $1 = ''x'' collate a.gone'; create table names_gone(v text, constraint k check (names(v))); insert into names_gone values ('X');
+create function sd(float8, float8) returns float8 immutable language sql begin atomic select case when 'q' = 'Q' collate a.gone then $1 - $2 else $1 - $2 end; end; create type spans as range (subtype = float8, subtype_diff = sd); create table spans_of(r spans); insert into spans_of values ('[1,2)');
+create domain folded as text collate a.two; create function coded(int) returns folded immutable language plpgsql as 'begin return case when $1 = 1 then ''X'' else ''x'' end; end'; create function decoded(int) returns boolean immutable language plpgsql as 'begin return public.coded($1) <> ''x''; end';
+create table coded_check(a int, constraint k check (coded(a) <> 'x')); insert into coded_check values (1); create table coded_through(a int, constraint k check (decoded(a))); insert into coded_through values (1);
+create table coded_gen(a int, g boolean generated always as (coded(a) = 'x') stored, constraint k check (not g)); insert into coded_gen values (1); create table coded_fine(a int, constraint k check (coded(a) <> 'y')); insert into coded_fine values (1), (2);
+create table coded_key(a int) partition by list ((coded(a) = 'x')); create table coded_key_f partition of coded_key for values in (false); create table coded_key_t partition of coded_key for values in (true); insert into coded_key values (1), (2);
+alter collation a.gone rename to here;

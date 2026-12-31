@@ -1,0 +1,88 @@
+# A stored definition and what its names mean are one thing, beside other sessions' DDL: a transaction that ran DDL goes on with
+# definitions others changed, two changes of one definition don't mix, and what a new one refers to is locked against a DROP.
+S: CREATE TABLE t(a int, b int, CONSTRAINT c CHECK (a < 100)); CREATE TABLE lst(x int); INSERT INTO lst VALUES (1),(2); CREATE SCHEMA o; GRANT ALL ON t, lst TO rvo; GRANT USAGE ON SCHEMA o TO rvo
+S: CREATE FUNCTION f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 < 10'; CREATE FUNCTION o.f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'; CREATE OPERATOR === (function = int4eq, leftarg = int, rightarg = int)
+S: CREATE POLICY p ON t USING (a IN (SELECT x FROM lst)); ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE VIEW v AS SELECT x, f(x) AS y FROM lst; INSERT INTO t VALUES (1,1),(3,3)
+F: SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY 1
+F: SELECT polname, pg_get_expr(polqual, polrelid) FROM pg_policy ORDER BY 1
+F: SELECT pg_get_viewdef('v')
+== a pinned transaction reads the definitions as others left them
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: ALTER TABLE lst RENAME COLUMN x TO y; ALTER TABLE lst RENAME TO lst2; ALTER FUNCTION f(int) RENAME TO g; CREATE FUNCTION f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'; CREATE TABLE lst(x int); INSERT INTO lst VALUES (3)
+s2: SELECT * FROM v ORDER BY 1
+s2: SET LOCAL ROLE rvo
+s2: SELECT * FROM t
+s2: RESET ROLE
+s1: ALTER TABLE t ADD CONSTRAINT d CHECK (g(a))
+s2: INSERT INTO t VALUES (50,50)
+s2: ROLLBACK
+== both change the table, one its definitions
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: COMMENT ON TABLE t IS 'c'
+s1: ALTER TABLE lst RENAME TO lst2; ALTER POLICY p ON t USING (a IN (SELECT x FROM lst2 WHERE f(x)))
+s2: ALTER TABLE t ADD c int
+s2: ALTER TABLE t ADD CONSTRAINT d CHECK (f(a))
+s2: COMMIT
+== what a CHECK calls is dropped meanwhile
+s1: BEGIN
+s1: ALTER TABLE t ADD CONSTRAINT d CHECK (f(a) AND a === a)
+s2: DROP FUNCTION f(int) CASCADE
+s1: COMMIT
+== what a policy calls
+s1: BEGIN
+s1: CREATE POLICY q ON t USING (o.f(b))
+s2: DROP FUNCTION o.f(int)
+s1: COMMIT
+== what an index and a trigger's condition call
+s1: BEGIN
+s1: CREATE INDEX ON t ((o.f(b))) WHERE b === 1
+s2: DROP OPERATOR === (int, int)
+s1: COMMIT
+== what a view and a rule read
+s1: BEGIN
+s1: CREATE VIEW w AS SELECT o.f(1); CREATE RULE r AS ON INSERT TO lst DO ALSO SELECT o.f(2)
+s2: DROP FUNCTION o.f(int)
+s1: COMMIT
+== dropped first
+s1: BEGIN
+s1: DROP FUNCTION o.f(int)
+s2: ALTER TABLE t ADD CONSTRAINT d CHECK (o.f(a))
+s1: COMMIT
+== ALTER TYPE first
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct; INSERT INTO tt VALUES (1,2)
+s2: BEGIN
+s2: ALTER TYPE ct RENAME ATTRIBUTE b TO bb CASCADE
+s1: CREATE VIEW w AS SELECT tt.a, NULL::ct AS n FROM tt
+s2: COMMIT
+s1: SELECT pg_get_viewdef('w')
+s1: DROP VIEW w
+s1: DROP TYPE ct CASCADE
+== a CHECK over the type, and its DROP
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct
+s1: BEGIN
+s1: ALTER TABLE t ADD CONSTRAINT d CHECK ((ROW(a,b)::ct).a < 50)
+s2: DROP TYPE ct CASCADE
+s3: ALTER TYPE ct RENAME ATTRIBUTE a TO aa CASCADE
+s1: COMMIT
+s1: DROP TABLE IF EXISTS tt
+s1: DROP TYPE IF EXISTS ct CASCADE
+== a view that names a type's attribute, beside an ALTER TYPE that waits for a typed table it reads: a deadlock
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct; INSERT INTO tt VALUES (1,2)
+s1: BEGIN
+s1: SELECT * FROM tt
+s2: ALTER TYPE ct DROP ATTRIBUTE b CASCADE
+s1: +CREATE VIEW w AS SELECT (ROW(1,2)::ct).b FROM tt
+s1: ROLLBACK
+s1: SELECT * FROM tt
+s1: DROP TYPE ct CASCADE
+== the view reads the typed table alone
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct; INSERT INTO tt VALUES (1,2)
+s1: BEGIN
+s1: SELECT * FROM tt
+s2: ALTER TYPE ct DROP ATTRIBUTE b CASCADE
+s1: CREATE VIEW w AS SELECT a, b FROM tt
+s1: COMMIT
+s1: SELECT * FROM w
+s1: DROP TYPE ct CASCADE

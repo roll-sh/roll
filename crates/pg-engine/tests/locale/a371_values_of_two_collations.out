@@ -1,0 +1,150 @@
+> CREATE DATABASE locale_v2c TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_v2c
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN du AS text COLLATE "en-US-x-icu"
+-- CREATE DOMAIN
+
+> CREATE TABLE t(n text, c text COLLATE "C", m name)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES ('a', 'a', 'a'), ('B', 'B', 'B')
+-- INSERT 0 2
+
+> VALUES ('a'::dc::text), ('B'::du::text) UNION SELECT n FROM t ORDER BY 1
+column1:text
+a
+B
+-- SELECT 2
+
+> VALUES ('a'::dc::text), ('B'::du::text) UNION SELECT c FROM t ORDER BY 1
+column1:text
+B
+a
+-- SELECT 2
+
+> SELECT c FROM t EXCEPT VALUES ('a'::dc::text), ('x'::du::text)
+c:text
+B
+-- SELECT 1
+
+> SELECT n FROM t INTERSECT ALL VALUES ('a'::dc::text), ('x'::du::text)
+n:text
+a
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (VALUES ('b'::name), ('A'::du) UNION SELECT c FROM t ORDER BY 1) s(z)
+string_agg:text
+A B a b
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (VALUES ('a'::dc::text), ((ARRAY['B'::du::text])[1]) UNION ALL SELECT n FROM t ORDER BY 1) s(z)
+string_agg:text
+a a B B
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (VALUES ('a'::dc::text), ((ARRAY['B'::du::text])[1]) UNION ALL SELECT c FROM t ORDER BY 1) s(z)
+string_agg:text
+B B a a
+-- SELECT 1
+
+> VALUES ('B'::name::text, 'a'::du::text), (('Zz'::name || 'q'), (ARRAY['B'::name::text])[1]) UNION ALL SELECT n, n COLLATE "en-US-x-icu" FROM t ORDER BY 1, 2
+column1:text | column2:text
+B | a
+B | B
+Zzq | B
+a | a
+-- SELECT 4
+
+> SELECT z, count(*) FROM (VALUES ('a'::dc::text), ((ARRAY['B'::du::text])[1]) UNION ALL SELECT n FROM t) s(z) GROUP BY z ORDER BY z
+z:text | count:int8
+a | 2
+B | 2
+-- SELECT 2
+
+> VALUES (1, 'a'::dc::text), (2, 'B'::du::text) EXCEPT SELECT 2, n FROM t
+column1:int4 | column2:text
+1 | a
+-- SELECT 1
+
+> SELECT array_agg(attcollation::regcollation) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0
+array_agg:4192
+{"\"default\"","\"C\"","\"C\""}
+-- SELECT 1
+
+> CREATE VIEW v AS VALUES ('a'::dc::text), ('B'::du::text) UNION SELECT c FROM t
+-- CREATE VIEW
+
+> SELECT attcollation::regcollation FROM pg_attribute WHERE attrelid = 'v'::regclass
+attcollation:4191
+"C"
+-- SELECT 1
+
+> SELECT * FROM v ORDER BY 1
+column1:text
+B
+a
+-- SELECT 2
+
+> VALUES ('a'::dc::text), ('B'::du::text)
+column1:text
+B
+a
+-- SELECT 2
+
+> VALUES ('a'::dc::text), ('B'::du::text) ORDER BY 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT max(z) FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT z < 'b' FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z)
+?column?:bool
+f
+t
+-- SELECT 2
+
+> SELECT pg_collation_for(z) FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z)
+pg_collation_for:text
+NULL
+NULL
+-- SELECT 2
+
+> CREATE VIEW w AS VALUES ('a'::dc::text), ('B'::du::text)
+ERROR 42P22: could not determine which collation to use for view column "column1"
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE w AS VALUES ('a'::dc::text), ('B'::du::text)
+ERROR 42P22: no collation was derived for column "column1" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT z || 'x' FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z)
+?column?:text
+Bx
+ax
+-- SELECT 2
+
+> SELECT * FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z) JOIN t ON t.c = s.z
+z:text | n:text | c:text | m:name
+B | B | B | B
+a | a | a | a
+-- SELECT 2
+
+> SELECT * FROM (VALUES ('a'::dc::text), ('B'::du::text)) s(z) WHERE z IN (SELECT n FROM t)
+z:text
+B
+a
+-- SELECT 2
+
+> SELECT n FROM t WHERE n IN (VALUES ('a'::dc::text), ('B'::du::text)) ORDER BY n
+n:text
+a
+B
+-- SELECT 2
+
