@@ -7,7 +7,7 @@
 //! those literals as parameters (the generic binding), and its later queries run that plan
 //! with their values, skipping binding and planning.
 //!
-//! The literals made parameters are only (`candidates`; a string only as a value of a column of type text, `text_literals`): in WHERE or a join's ON, a value
+//! The literals made parameters are only (`candidates`; a string only as a value of a column of a plain type, `string_literals`: read as that type before the plan is used, and one that can't be read goes the usual way, which says so): in WHERE or a join's ON, a value
 //! compared by `=` with a column whose estimate is the same for every value
 //! (`value_free_column`), and so for each column the conditions make equal to it, every
 //! conjunct being such a comparison, `column = column` or `column IS [NOT] NULL` (which read
@@ -33,6 +33,7 @@ use crate::sql::binder::{Analyzed, Binder, BoundQuery};
 use crate::sql::binder::custom::Custom;
 use crate::sql::expr::Expr;
 use crate::sql::literals::{EndRead, LitKind, Scan, SizeRead, Template, uncounted};
+use crate::types::text::FormatCtx;
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
 use pg_query::protobuf::{self as pb, Node};
@@ -154,12 +155,23 @@ impl LitStmt {
         }
     }
 
-    /// `value`, a string's as the text a column of type text takes it for (`text_literals`).
-    fn param_value(&self, k: u32, neg: bool) -> Option<(Value, DataType)> {
-        match crate::sql::literals::lit_val(&self.text, &self.scan.lits[k as usize], neg) {
-            pb::a_const::Val::Sval(s) => Some((Value::Text(s.sval.into()), DataType::Text)),
-            _ => self.value(k, neg),
+    /// `value`; a string's read as a `ty` (`string_literals`), as the binder reads an untyped literal: the type's input, then its
+    /// length. None for one the type doesn't take.
+    fn param_value(&self, k: u32, neg: bool, ty: &DataType, fmt: &mut dyn FnMut() -> FormatCtx) -> Option<(Value, DataType)> {
+        let pb::a_const::Val::Sval(s) = crate::sql::literals::lit_val(&self.text, &self.scan.lits[k as usize], neg) else { return self.value(k, neg) };
+        if *ty == DataType::Text {
+            return Some((Value::Text(s.sval.into()), DataType::Text));
         }
+        let fmt = fmt();
+        let base = match ty {
+            DataType::Interval(_) => ty.clone(),
+            _ => ty.without_typmod(),
+        };
+        let mut v = crate::types::text::parse_value_ex(&s.sval, &base, &fmt, false).ok()?;
+        if base != *ty {
+            v = crate::types::cast::cast_value(v, &base, ty, &fmt, false).ok()?;
+        }
+        Some((v, ty.clone()))
     }
 }
 
@@ -359,6 +371,13 @@ impl Session {
         true
     }
 
+    /// How this session's next statement reads its literals (`ExecCtx::fmt`, without the catalog's names).
+    fn literal_fmt(&self) -> FormatCtx {
+        let mut fmt = self.state.settings.borrow().format_ctx();
+        fmt.clock = crate::types::datetime::Clock { now: self.txn_time };
+        fmt
+    }
+
     /// How many queries ran with a plan kept for their template.
     pub fn kept_plan_uses(&self) -> u64 {
         self.lit_plans.uses
@@ -388,7 +407,7 @@ impl Session {
         let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
         let mut vals = Vec::with_capacity(k.params.len());
         for (i, neg, ty) in &k.params {
-            let (v, t) = l.param_value(*i, *neg)?;
+            let (v, t) = l.param_value(*i, *neg, ty, &mut || self.literal_fmt())?;
             if t != *ty {
                 return None;
             }
@@ -576,14 +595,15 @@ impl Session {
     fn lit_make(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery) -> Option<Kept> {
         let (cat, tables) = planned_tables(self, planned)?;
         let cands = candidates(stmt, &cat, &tables)?;
-        let texts = text_literals(stmt, &tables);
+        let texts = string_literals(stmt, &tables);
         // (Without them where a string matters to the plan after all.)
         let with = if texts.is_empty() { None } else { self.lit_make_with(l, stmt, planned, &cands, &texts) };
         with.or_else(|| self.lit_make_with(l, stmt, planned, &cands, &[]))
     }
 
     /// `lit_make` with the literals `cands` as parameters, a string only where `texts` has it too.
-    fn lit_make_with(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery, cands: &[Slot], texts: &[i32]) -> Option<Kept> {
+    fn lit_make_with(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery, cands: &[Slot], texts: &[(i32, DataType)]) -> Option<Kept> {
+        let fmt = self.literal_fmt();
         // The statement with the candidate literals' A_Consts made parameters.
         let mut generic = stmt.clone();
         let (mut j, mut ok) = (0, true);
@@ -597,7 +617,10 @@ impl Session {
                 let slot = l.tpl.consts.get(j).copied().flatten();
                 j += 1;
                 let Some((k, neg)) = slot else { return };
-                let value = cands.contains(&Slot::Const(c.location)).then(|| if texts.contains(&c.location) { l.param_value(k, neg) } else { l.value(k, neg) }).flatten();
+                let value = cands.contains(&Slot::Const(c.location)).then(|| match texts.iter().find(|t| t.0 == c.location) {
+                    Some((_, ty)) => l.param_value(k, neg, ty, &mut || fmt.clone()),
+                    None => l.value(k, neg),
+                }).flatten();
                 let Some((v, ty)) = value else {
                     kept_const[k as usize] = true;
                     return;
@@ -1493,18 +1516,27 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, tables: &[Arc<Table>]) -> Optio
     Some(out)
 }
 
-/// The strings (their A_Consts' locations) a statement of one table stores in a column of type text or compares with one: the
-/// column takes them as they are, whatever they say.
-fn text_literals(stmt: &Node, tables: &[Arc<Table>]) -> Vec<i32> {
+/// The string literals of `stmt` that a column of a plain type takes: stored in it (an INSERT's row, an UPDATE's SET), as its type with
+/// its length; compared with it by "=", as the type that is compared. (Where that isn't what the binder makes of one, `same_plan` says so.)
+fn string_literals(stmt: &Node, tables: &[Arc<Table>]) -> Vec<(i32, DataType)> {
     let [t] = tables else { return Vec::new() };
     let string = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(NodeEnum::AConst(c)) if matches!(c.val, Some(pb::a_const::Val::Sval(_))) => Some(c.location),
         _ => None,
     };
-    let text = |name: &str| t.columns.iter().any(|c| !c.dropped && c.name == name && c.ty == DataType::Text);
-    let column = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
-        Some(NodeEnum::ColumnRef(r)) => r.fields.last().and_then(crate::sql::binder::ast::sval).is_some_and(text),
-        _ => false,
+    // (What a type's input reads by the text, the settings and the clock alone. A domain's checks are the usual way's.)
+    let plain = |ty: &DataType| {
+        use DataType::*;
+        matches!(ty, Text | Varchar(_) | Bpchar(_) | Bool | Int2 | Int4 | Int8 | Float4 | Float8 | Numeric(_) | Date | Time(_) | Timetz(_) | Timestamp(_)
+            | Timestamptz(_) | Interval(_) | Uuid | Json | Jsonb | Bytea | Inet | Cidr | Macaddr | Macaddr8)
+    };
+    let typed = |name: &str| t.columns.iter().find(|c| !c.dropped && c.name == name && (c.ty == DataType::Text || c.domain.is_none() && plain(&c.ty))).map(|c| c.ty.clone());
+    let compared = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+        Some(NodeEnum::ColumnRef(r)) => r.fields.last().and_then(crate::sql::binder::ast::sval).and_then(typed).map(|ty| match ty {
+            DataType::Varchar(_) => DataType::Text,
+            ty => ty.without_typmod(),
+        }),
+        _ => None,
     };
     let mut out = Vec::new();
     match &stmt.node {
@@ -1515,14 +1547,12 @@ fn text_literals(stmt: &Node, tables: &[Arc<Table>]) -> Vec<i32> {
                 [] => t.columns.iter().filter(|c| !c.dropped).map(|c| c.name.as_str()).collect(),
                 cols => cols.iter().map(|c| if let Some(NodeEnum::ResTarget(r)) = &c.node { r.name.as_str() } else { "" }).collect(),
             };
-            out.extend(row.items.iter().zip(all).filter(|(_, c)| text(c)).filter_map(|(v, _)| string(Some(v))));
+            out.extend(row.items.iter().zip(all).filter_map(|(v, c)| Some((string(Some(v))?, typed(c)?))));
         }
         Some(NodeEnum::UpdateStmt(u)) => {
             for r in &u.target_list {
-                if let Some(NodeEnum::ResTarget(r)) = &r.node
-                    && text(&r.name)
-                {
-                    out.extend(string(r.val.as_deref()));
+                if let Some(NodeEnum::ResTarget(r)) = &r.node {
+                    out.extend(string(r.val.as_deref()).zip(typed(&r.name)));
                 }
             }
         }
@@ -1533,7 +1563,7 @@ fn text_literals(stmt: &Node, tables: &[Arc<Table>]) -> Vec<i32> {
             && op_name(e) == Some("=")
         {
             let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
-            out.extend(string(r).filter(|_| column(l)).or_else(|| string(l).filter(|_| column(r))));
+            out.extend(string(r).zip(compared(l)).or_else(|| string(l).zip(compared(r))));
         }
         false
     });

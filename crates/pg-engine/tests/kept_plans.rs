@@ -67,13 +67,65 @@ fn kept_plans_serve_any_text() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE d = '2026-12-08' AND c = 'ab8' AND b = 'd8'"), Some(Value::Int8(1)));
 }
 
+/// A string for a column of any plain type too: it is read as that type first, with its length, under the settings and at the time of
+/// its own statement. One the type refuses is refused as it always was, and the plan is still there after it.
+#[test]
+fn kept_plans_serve_strings_of_other_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    let day = |i: i32| format!("2026-01-{:02}", 1 + i % 28);
+    type Make = fn(i32) -> String;
+    // (Type, a value by number, one it refuses and what it says.)
+    let kinds: [(&str, Make, &str, &str); 9] = [
+        ("varchar", |i| format!("x{i} "), "", ""),
+        ("varchar(6)", |i| format!("x{i}"), "toolong", "22001"),
+        ("char(6)", |i| format!("x{i}"), "toolong", "22001"),
+        ("date", |i| format!("{}-02-03", 2000 + i), "2026-02-30", "22008"),
+        ("timestamptz(0)", |i| format!("2026-01-02 03:00:{:02}.4+00", i % 60), "soon", "22007"),
+        ("uuid", |i| format!("00000000-0000-0000-0000-{i:012}"), "0-0", "22P02"),
+        ("numeric(6,2)", |i| format!("{i}.004"), "10000", "22003"),
+        ("jsonb", |i| format!("{{\"a\": {i}}}"), "{a}", "22P02"),
+        ("boolean", |i| ["yes", "off"][i as usize % 2].into(), "maybe", "22P02"),
+    ];
+    for (n, (ty, make, bad, says)) in kinds.iter().enumerate() {
+        s.query(&format!("CREATE TABLE k{n} (id int PRIMARY KEY, v {ty}); CREATE TABLE r{n} (LIKE k{n})")).unwrap();
+        let before = s.kept_plan_uses();
+        for i in 0..40 {
+            s.query(&format!("INSERT INTO k{n} VALUES ({i}, '{}')", make(i))).unwrap();
+            s.query(&format!("UPDATE k{n} SET v = '{}' WHERE id = {}", make(i + 1), i / 2)).unwrap();
+            if i == 20 && !bad.is_empty() {
+                for q in [format!("INSERT INTO k{n} VALUES (99, '{bad}')"), format!("UPDATE k{n} SET v = '{bad}' WHERE id = 1")] {
+                    assert_eq!(s.query(&q).unwrap_err().code, *says, "{ty}: {q}");
+                }
+            }
+        }
+        let used = s.kept_plan_uses() - before;
+        assert!(used > 65, "{ty}: used {used} times");
+        // (The same through a cast that was written, which no plan is kept for.)
+        for i in 0..40 {
+            let last = if 2 * i + 1 < 40 { 2 * i + 2 } else { i };
+            s.query(&format!("INSERT INTO r{n} SELECT {i}, CAST(CAST('{}' AS text) AS {ty})", make(last))).unwrap();
+        }
+        assert_eq!(one(&mut s, &format!("SELECT count(*) FROM k{n} JOIN r{n} USING (id) WHERE k{n}.v::text = r{n}.v::text")), Some(Value::Int8(40)), "{ty}");
+    }
+    // The settings and the clock of each statement.
+    s.query("CREATE TABLE c (id int, at timestamptz, d date)").unwrap();
+    for i in 0..20 {
+        s.query(&format!("INSERT INTO c VALUES ({i}, 'now', '{}')", day(i))).unwrap();
+    }
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT at) FROM c"), Some(Value::Int8(20)));
+    s.query("SET datestyle = 'sql, dmy'; INSERT INTO c VALUES (50, 'now', '2/1/2026')").unwrap();
+    assert_eq!(one(&mut s, "SELECT count(*) FROM c WHERE id = 50 AND d = make_date(2026, 1, 2)"), Some(Value::Int8(1)));
+}
+
 /// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
 /// one that comes in between keeps its own.
 #[test]
 fn texts_that_never_come_again_keep_no_plans() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = engine_session(open_store(dir.path()), "kept");
-    s.query("CREATE TABLE t (id int, b varchar)").unwrap();
+    // (A string for a domain is a constant of the plan.)
+    s.query("CREATE DOMAIN d AS varchar; CREATE TABLE t (id int, b d)").unwrap();
     let mut n = 0;
     // How many of `k` queries ran a kept plan, and how many plans were made meanwhile.
     let mut run = |k: usize, text: &dyn Fn(usize) -> String| {

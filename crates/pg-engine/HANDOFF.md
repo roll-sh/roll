@@ -51710,3 +51710,7 @@ A WITH RECURSIVE that only the check after a wait reads is computed whole. Postg
 After a wait, an IN over a function in FROM that takes the row's own column, `v IN (SELECT a FROM f(t.k) a)`, is worked out for the row as it is now. PostgreSQL 18.6 goes by the function's earlier rows, and so changes a row that no longer meets the condition; written as an EXISTS, over VALUES or a table, or as a plain comparison, it leaves the row as we do. With the function in the select list (`IN (SELECT f(t.k))`) ours still goes by the earlier rows.
 
 `ddl_scenarios/<file>.known` has the scenarios that ours answers otherwise than 18.6, with our answer: a scenario there fails when it gives a third answer, and when it gives 18.6's without being taken out.
+
+**A string for a column of any plain type is a parameter of a kept plan** (`litplan::string_literals`, a364, 2027-01-01; text columns only before). It is read as the column's type, with its length, before the plan is used (`LitStmt::param_value`: the
+binder's own steps, `parse_value_ex` then `cast_value`), under the statement's settings and clock. One that can't be read has no kept plan: the usual way says what is wrong, where and in which order. `same_plan` still compares with the statement's own
+plan before one is kept. Not for arrays, enums, ranges, composites, reg* types and domains (but over text). Test: `kept_plans_serve_strings_of_other_types`.
