@@ -4,10 +4,10 @@ import { MarkStateProvider } from "@/components/mark-state";
 import { PRODUCTS, productHref } from "@/lib/marketing";
 import { everythingOnScreen } from "../plain/on-screen";
 import { End } from "./end";
-import { Grid } from "./grid";
 import { Hero } from "./hero";
 import { Night } from "./night";
 import { Price } from "./price";
+import { Shop } from "./shop/shop";
 
 beforeEach(everythingOnScreen);
 afterEach(() => {
@@ -35,12 +35,23 @@ test("what somebody picks is built, opened to play with, and asleep once it's cl
   expect(screen.getByRole("group", { name: "web-bakery.up.roll.site" })).toBeVisible();
 });
 
-test("every product has a card, and the ones customers can't have yet say so", () => {
-  render(<Grid />);
+test("people come and the shop grows, they go and it falls asleep, and every product is on it", () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  render(<Shop />);
+  // A frame is never longer than a twentieth of a second.
+  const seconds = (n: number) => act(() => void vi.advanceTimersByTime(n * 1000));
+  const door = screen.getByRole("slider", { name: "People in the shop" });
+  fireEvent.change(door, { target: { value: "300" } });
+  seconds(6);
+  expect(screen.getByText("6 copies of your app")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Send them home" }));
+  expect(door).toHaveValue("0");
+  seconds(14);
+  expect(screen.getByText("Asleep until the next visit")).toBeVisible();
   for (const p of PRODUCTS) {
-    const card = screen.getByRole("link", { name: new RegExp(`^${p.name}`) });
-    expect(card).toHaveAttribute("href", productHref(p.slug));
-    expect(within(card).queryByText("not yet") !== null).toBe(!!p.status);
+    const link = screen.getByRole("link", { name: new RegExp(`^${p.name}`) });
+    expect(link).toHaveAttribute("href", productHref(p.slug));
+    expect(within(link).queryByText("not yet") !== null).toBe(!!p.status);
   }
 });
 
