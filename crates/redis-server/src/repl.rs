@@ -98,6 +98,10 @@ impl Backlog {
         b
     }
 
+    pub(crate) fn sink_id(&self) -> u64 {
+        self.sink.load(Ordering::Relaxed)
+    }
+
     /// Free the database's backlog (`freeReplicationBacklog`).
     pub fn detach(db: &Database) {
         if let Some(b) = db.backlog.lock().take() {
@@ -410,7 +414,35 @@ pub struct Follower {
     /// Following a Redis primary: `applied` is a replication offset, and the stream position
     /// moves with it as the primary's bytes are re-published.
     pub redis: std::sync::atomic::AtomicBool,
+    /// The logical database that its primary's log was in where its state ends ([`persist::Manifest::selected`];
+    /// a Redis primary's stream: it names one only when that changes, also across a partial resync).
+    selected: std::sync::atomic::AtomicU16,
+    /// The restore in place of its primary that its state comes from ([`persist::Manifest::restored_at`]; 0: none).
+    restored: std::sync::atomic::AtomicI64,
+    /// How many links to a Redis primary there were: what one that ended began is no longer wanted.
+    links: AtomicU64,
+    /// Why the primary's data isn't taken (INFO says so).
+    pub refused: Mutex<Option<String>>,
 }
+
+/// Moves the keyspace and function libraries of `src` into `dst`, whose own keyspace is in `src` then. An
+/// error leaves both as they are.
+pub(crate) fn move_in(dst: &mut redis_engine::Engine, src: &mut redis_engine::Engine) -> anyhow::Result<()> {
+    let libraries: Vec<Vec<u8>> = src.scripting.library_codes().iter().map(|c| c.to_vec()).collect();
+    dst.scripting
+        .restore_libraries_within(&libraries, redis_engine::commands::scripting::RestorePolicy::Flush, LIBRARY_MS, LIBRARIES_MS)
+        .map_err(|e| anyhow::anyhow!("the primary's functions: {e}"))?;
+    let have = dst.scripting.libraries().len();
+    if have < libraries.len() {
+        tracing::error!(have, of = libraries.len(), "function libraries of a primary are missing: their code took too long this time");
+    }
+    dst.swap_all(&mut src.dbs);
+    Ok(())
+}
+
+/// How long a function library of a primary's may take to load, as with FUNCTION LOAD, and all of them.
+const LIBRARY_MS: u64 = 500;
+const LIBRARIES_MS: u64 = 10_000;
 
 impl Follower {
     pub fn new(db: Arc<Database>) -> Arc<Self> {
@@ -433,7 +465,17 @@ impl Follower {
             stop: Notify::new(),
             codec,
             redis: Default::default(),
+            selected: Default::default(),
+            restored: Default::default(),
+            links: Default::default(),
+            refused: Default::default(),
         })
+    }
+
+    /// Its state was loaded from `m`, its primary's history ([`persist::restore_at`]): it goes on from there.
+    pub fn started_from(&self, m: &persist::Manifest) {
+        self.selected.store(m.selected, Ordering::SeqCst);
+        self.restored.store(m.restored_at().unwrap_or(0), Ordering::SeqCst);
     }
 
     /// The link's state as ROLE shows it.
@@ -514,16 +556,12 @@ impl Follower {
     /// Restore from object storage, discarding local state (the backlog no longer has our offset).
     async fn resync(&self, objects: &Objects, primary_db: &str) -> anyhow::Result<()> {
         let fresh = Database::new(primary_db, Default::default(), 1);
-        let m = persist::restore(objects, &fresh, self.codec.as_deref()).await?;
-        // Move the restored keyspace into our database.
-        {
-            let mut src = fresh.engine(0);
-            let mut dst = self.db.engine(0);
-            dst.flush_all();
-            std::mem::swap(&mut dst.dbs, &mut src.dbs);
-        }
+        // Reading only: the primary goes on writing its log.
+        let m = persist::restore_at(objects, primary_db, &fresh, persist::Until::LATEST, self.codec.as_deref()).await?;
+        move_in(&mut self.db.engine(0), &mut fresh.engine(0))?;
         self.applied.store(m.end, Ordering::SeqCst);
         self.db.set_offset(m.end);
+        self.started_from(&m);
         Ok(())
     }
 
@@ -613,7 +651,7 @@ impl Follower {
     /// it is quiet (each poll is a GET and a LIST).
     pub async fn tail_storage(self: Arc<Self>, objects: Objects, primary_db: String, interval: Duration) {
         let mut seen: HashMap<(String, u64), ()> = HashMap::new();
-        let mut dbsel = 0u16;
+        let mut dbsel = self.selected.load(Ordering::SeqCst);
         let mut wait = interval;
         loop {
             let stopped = self.stop.notified();
@@ -632,9 +670,18 @@ impl Follower {
     async fn tail_once(&self, objects: &Objects, id: &str, seen: &mut HashMap<(String, u64), ()>, dbsel: &mut u16) -> anyhow::Result<()> {
         let Some(raw) = objects.get(&persist::manifest_key(id)).await? else { return Ok(()) };
         let m: persist::Manifest = serde_json::from_slice(&raw)?;
+        if m.restored_at().is_some_and(|at| at != self.restored.load(Ordering::SeqCst)) {
+            // The primary was restored in place: what was applied since that moment is undone, and
+            // offsets count along another history.
+            self.resync(objects, id).await?;
+            seen.clear();
+            *dbsel = self.selected.load(Ordering::SeqCst);
+            return Ok(());
+        }
         if m.snapshots.first().is_some_and(|s| s.offset > self.applied()) {
             // The log we'd need is gone (behind the oldest snapshot): start over.
             self.resync(objects, id).await?;
+            *dbsel = self.selected.load(Ordering::SeqCst);
             return Ok(());
         }
         let applied = self.applied();
