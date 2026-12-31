@@ -10129,3 +10129,40 @@ async fn canvas_elsewhere(d: &Daemon, cluster: &str) {
     let (_, p) = d.call(OPERATOR, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "elsewhere" }))).await;
     WorkspaceResolver(d.workspace.clone()).place(p["id"].as_str().unwrap(), "search", cluster).unwrap();
 }
+
+/// An approved request runs whatever its body is: the gate decodes only what decides something.
+#[tokio::test]
+async fn an_approved_request_runs_with_any_body() {
+    let d = Daemon::new(50);
+    let (asker, _) = d.token(json!([{ "product": "code", "resources": "*", "actions": { "write": "ask" } }]), json!({})).await;
+    let path = "/v1/code/repos/acme/web/work";
+    for body in [&b"\x89PNG\r\n\x1a\n\0\xff"[..], b"[1, 2]", b"{\"title\": \"It\"}", b""] {
+        let sent = |headers: Vec<(&'static str, String)>| {
+            let d = &d;
+            let asker = &asker;
+            async move { d.raw(asker, Method::POST, path, Body::from(body), &headers.iter().map(|(n, v)| (*n, v.as_str())).collect::<Vec<_>>(), None).await }
+        };
+        let (s, pending) = sent(Vec::new()).await;
+        let id = pending["approval"].as_str().unwrap_or_else(|| panic!("{s} {pending}")).to_string();
+        let (s, e) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
+        assert_eq!(s, StatusCode::OK, "{e}");
+        let (s, out) = sent(vec![("x-roll-approval", id)]).await;
+        assert_eq!(s, StatusCode::OK, "{body:?}: {out}");
+    }
+}
+
+/// A token without any rule for a database is told what its request needs, and of one whose body wasn't read, nothing.
+#[tokio::test]
+async fn a_refusal_names_what_the_body_needs() {
+    let d = Daemon::new(50);
+    let (other, _) = d.token(json!([{ "product": "postgres", "resources": [{ "id": "pa" }], "actions": { "read": "allow" } }]), json!({})).await;
+    let path = "/v1/endpoints/ep_pb/query";
+    let (s, e) = d.call(&other, Method::POST, path, Some(json!({ "sql": "select 1", "read_only": true }))).await;
+    assert_eq!((s, &e["needs"]["action"]), (StatusCode::FORBIDDEN, &json!("read")), "{e}");
+    let long = json!({ "sql": "x".repeat(10_000), "read_only": true });
+    // An agent's client asks its person for what's missing, so it's told whatever the length.
+    let (s, e) = d.tool_call(&other, "postgres_query", false, Method::POST, path, long.clone()).await;
+    assert_eq!((s, &e["needs"]["action"]), (StatusCode::FORBIDDEN, &json!("read")), "{e}");
+    let (s, e) = d.call(&other, Method::POST, path, Some(long)).await;
+    assert_eq!((s, &e["code"], &e["needs"], &e["widen"]), (StatusCode::FORBIDDEN, &json!("forbidden"), &Value::Null, &Value::Null), "{e}");
+}

@@ -1455,6 +1455,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
     // Its stdio servers run on roll apps, as services of their projects.
     let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
+    logs::watch_bodies(&access);
     let gateway = access::mcp_gateway(&access, args.deployment_key(), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));

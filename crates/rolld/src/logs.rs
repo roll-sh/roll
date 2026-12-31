@@ -762,9 +762,48 @@ impl GatewayMetrics {
     }
 }
 
+// ---- the gate's metrics ----
+
+/// Publishes how many requests' bodies this node's gate didn't read in the last minute (JSON logs only): `GateBodiesTooLarge`, and
+/// `GateBodiesBusy` where as much was being read already. Never whose they were. A minute without one writes no line.
+pub fn watch_bodies(access: &Arc<roll_access::Access>) {
+    if !json_on() {
+        return;
+    }
+    let access = Arc::downgrade(access);
+    tokio::spawn(async move {
+        let mut last = roll_access::body::Refusals::default();
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        loop {
+            tick.tick().await;
+            let Some(now) = access.upgrade().map(|a| a.bodies_refused()) else { return };
+            if now != last {
+                write_line(line("INFO", "metrics", "gate", gate_fields(now.too_large - last.too_large, now.busy - last.busy)));
+                last = now;
+            }
+        }
+    });
+}
+
+fn gate_fields(too_large: u64, busy: u64) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("service".into(), SERVICE.into());
+    f.insert("GateBodiesTooLarge".into(), too_large.into());
+    f.insert("GateBodiesBusy".into(), busy.into());
+    f.insert("_aws".into(), emf(&[("GateBodiesTooLarge", "Count"), ("GateBodiesBusy", "Count")], &[&["service"]]));
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gates_line_has_its_metrics() {
+        let f = gate_fields(2, 1);
+        check_emf(&f);
+        assert_eq!((&f["GateBodiesTooLarge"], &f["GateBodiesBusy"]), (&json!(2), &json!(1)));
+    }
 
     /// Every metric and dimension an EMF record declares is a top-level field of the right type,
     /// in the namespace the stack's alarms read.
