@@ -12,8 +12,8 @@ const { run } = require("./index.js");
 
 const SHA = "a".repeat(40);
 
-/** rolld with one service of `kind` whose deployment goes through `statuses`; GitHub's comments. */
-function fake(kind, statuses) {
+/** rolld with one service of `kind` whose deployment goes through `statuses`, with no room for the first `busy` uploads; GitHub's comments. */
+function fake(kind, statuses, busy = 0) {
   const seen = { deploys: [], comments: [], logs: 0 };
   let polls = 0;
   const fetchFn = async (url, init = {}) => {
@@ -45,6 +45,7 @@ function fake(kind, statuses) {
     if (method === "GET" && u.pathname === "/v1/apps/services/svc_web") return json(200, { id: "svc_web", source: { kind } });
     if (method === "POST" && u.pathname === `${env}/deploys`) {
       seen.deploys.push({ headers: h, body: init.body });
+      if (seen.deploys.length <= busy) return new Response("{}", { status: 503, headers: { "retry-after": "5" } });
       return json(202, { id: "dep_1", status: "queued" });
     }
     if (method === "GET" && u.pathname === `${env}/deploys/dep_1`) return json(200, { id: "dep_1", status: statuses[Math.min(polls++, statuses.length - 1)] });
@@ -111,9 +112,10 @@ test("an upload service sends the checkout's committed files, and a failure keep
   git("commit", "-qm", "the site");
   fs.writeFileSync(path.join(repo, "web", "secret.env"), "TOKEN=kept-out");
   fs.writeFileSync(path.join(repo, "web", "untracked.txt"), "UNTRACKED-BYTES");
-  const { fetchFn, seen } = fake("upload", ["failed"]);
+  const { fetchFn, seen } = fake("upload", ["failed"], 1);
   await assert.rejects(run({ ...j.env, INPUT_PATH: path.join(repo, "web") }, j.out, fetchFn, childProcess.execFileSync, noSleep), /dep_1 failed \(its log is in roll/);
-  const sent = seen.deploys[0];
+  const [refused, sent] = seen.deploys;
+  assert.equal(refused.headers["idempotency-key"], sent.headers["idempotency-key"], "sent again as the same deploy");
   assert.equal(sent.headers["content-type"], "application/gzip");
   assert.equal(decodeURIComponent(sent.headers["x-roll-message"]), "the site");
   const names = zlib.gunzipSync(sent.body).toString("latin1");
