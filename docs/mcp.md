@@ -3640,6 +3640,10 @@ https://roll.sh/oauth/authorize?client_id=https://acme.com&redirect_uri=https://
 
 - Streamable HTTP, JSON-RPC 2.0, protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`,
   `2025-03-26` and `2024-11-05`: a dual-era server, as 2026-07-28's compatibility matrix puts it.
+  A batch (the handshake revisions) has at most 100 messages and runs in its order until its answers
+  take 32 MiB together. Each request after that is answered with error `-32000`, its `data`
+  `{"code": "batch_full", "ran": false}`: it did nothing, so send it again in another batch.
+  Everything before the first of those ran.
 - **2026-07-28, the stateless core** (`roll_mcp::modern`): a request whose `_meta` names
   `io.modelcontextprotocol/protocolVersion` is served on its own, with no `initialize` and no
   session; what the client offers (`clientCapabilities`, `clientInfo`, for the audit log) comes

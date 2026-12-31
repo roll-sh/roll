@@ -108,7 +108,8 @@ fn products() -> Router {
         }))
         // An endpoint, in roll's own words.
         .route("/v1/endpoints/{endpoint}", axum::routing::get(|axum::extract::Path(endpoint): axum::extract::Path<String>| async move {
-            axum::Json(json!({ "id": endpoint, "state": "running", "min_cu": 0.25, "max_cu": 1.0 }))
+            let state = if endpoint == "ep_long" { "x".repeat(9 << 20) } else { "running".to_string() };
+            axum::Json(json!({ "id": endpoint, "state": state, "min_cu": 0.25, "max_cu": 1.0 }))
         }))
         // A row a stranger stored (as Postgres's `/query` answers it): an instruction, and a closing
         // tag of the boundary it comes back in.
@@ -785,6 +786,28 @@ impl roll_access::sinks::SinkTransport for TestSealer {
     fn post(&self, _: String, _: Vec<(String, String)>, _: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+}
+
+/// A batch goes on until its answers take what one may: what comes after that doesn't run, and says so.
+#[tokio::test]
+async fn a_batch_ends_once_its_answers_are_large_together() {
+    let d = Daemon::new();
+    let token = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;
+    let batch = |endpoint: &str| Value::Array((0..8).map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "postgres_get_endpoint", "arguments": { "endpoint": endpoint } } })).collect());
+    let ran = async |endpoint: &str| {
+        let (s, _, out) = d.http(&token, Method::POST, "/v1/mcp", Some(batch(endpoint))).await;
+        let out = out.as_array().unwrap().clone();
+        assert_eq!((s, out.len()), (StatusCode::OK, 8));
+        assert!(out.iter().enumerate().all(|(n, a)| a["id"] == n), "each has its own answer");
+        let ran = out.iter().take_while(|a| a["result"]["isError"] == false).count();
+        assert!(out[ran..].iter().all(|a| a["error"]["data"] == json!({ "code": "batch_full", "ran": false })), "{}", out[ran]["error"]);
+        ran
+    };
+    assert_eq!(ran("ep_1").await, 8);
+    let some = ran("ep_long").await;
+    assert!((1..=4).contains(&some), "{some} of 9 MiB or more each");
+    // What they had goes back with the answer.
+    assert_eq!(ran("ep_1").await, 8);
 }
 
 /// MCP tasks (2026-07-28's extension): a call that waits for a person answers at once with a task

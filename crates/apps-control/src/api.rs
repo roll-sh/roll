@@ -3072,11 +3072,10 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     let (cols, rows) = (q.cols.unwrap_or(80).clamp(10, 1000), q.rows.unwrap_or(24).clamp(2, 500));
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
+    let end = apps.end_for(&ext, opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             apps.bridge_shell(socket, target, slot, (cols, rows), end).await;
-            drop(hold);
         })
         .into_response())
 }
@@ -3133,14 +3132,14 @@ async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q):
     let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
     // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    let (gone, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
+    let over = apps.end_for(&ext, opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             let instance = target.instance.clone();
             // Opened now, ended below: a session cut short (the node going) still left a trail.
             apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
-            let end = apps.clone().bridge_exec(socket, target, gone).await;
-            drop((slot, mine, hold));
+            let end = apps.clone().bridge_exec(socket, target, over).await;
+            drop((slot, mine));
             let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
             apps.audit("exec.session", &id, &env, who, detail).await;
         })
@@ -3197,11 +3196,10 @@ async fn tunnel(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
     let lease = apps.tunnel_target(&id, &env).await?;
     apps.audit("tunnel.opened", &id, &env, actor(&ext), json!({ "port": q.port })).await;
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
+    let end = apps.end_for(&ext, opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             apps.bridge_tunnel(socket, lease, slot, q.port, end).await;
-            drop(hold);
         })
         .into_response())
 }

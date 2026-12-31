@@ -270,7 +270,7 @@ impl Engine {
                 g.settle();
             }
             let was = size_of(&store).unwrap_or_default();
-            let db = self.over(id, &payer, store)?;
+            let db = self.over(id, &payer, store, was - d.size_bytes)?;
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
@@ -292,8 +292,9 @@ impl Engine {
         Ok((asked?, lease, tenant))
     }
 
-    /// SQL for database `id` over its open `store`. Its process starts with the first request.
-    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
+    /// SQL for database `id` over its open `store`, which has `grown` since the catalog counted it. Its process starts with the first
+    /// request.
+    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db, grown: i64) -> Result<Arc<Db>> {
         let who = who(id, payer);
         let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
@@ -301,7 +302,7 @@ impl Engine {
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
         if let Some(c) = self.control.get().and_then(Weak::upgrade) {
-            tell(&db, c.room(&payer.account));
+            tell(&db, c.room(&payer.account).after(grown));
         }
         Ok(db)
     }
@@ -326,7 +327,8 @@ impl Engine {
                 // It is used again.
                 continue;
             }
-            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone()).ok() };
+            let grown = || Some(size_of(db.store())? - self.control.get()?.upgrade()?.catalog.live(&id).ok()?.size_bytes);
+            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone(), grown().unwrap_or(0)).ok() };
             if let Some(next) = next {
                 (o.db, o.asked) = (next.clone(), Arc::default());
                 let asked = o.asked.clone();
@@ -383,7 +385,7 @@ impl Engine {
 
 /// What a database may do from now on.
 fn tell(db: &Db, room: Room) {
-    db.may_grow(room.grows);
+    db.may_grow(room.left);
     db.may_write(room.writes);
 }
 

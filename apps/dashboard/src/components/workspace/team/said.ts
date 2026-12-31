@@ -36,6 +36,7 @@ const plain: Record<string, string | ((d: Record<string, unknown>) => string)> =
   "exec.session": "Used a shell in it",
   "console.opened": "Opened a shell in it",
   "tunnel.opened": "Connected to it from their computer",
+  "access.ended": (d) => `Their access ended while they had ${({ shell: "a shell", command: "a command", tunnel: "a connection", terminal: "a shell" })[String(d.what)] ?? "something"} open`,
   "files.read": "Opened its files",
   "files.written": "Changed its files",
   "fetch.sent": "Sent it a request",

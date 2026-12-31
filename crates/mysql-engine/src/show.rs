@@ -3,6 +3,7 @@
 use crate::api::{Column, Sink};
 use crate::catalog::{DefaultValue, IndexKind, Relation, Table};
 use crate::error::from_store;
+use crate::kept::Kept;
 use crate::names::{Mode, Name};
 use crate::session::{Session, unknown_database};
 use crate::statement::{apart, int_column, text_column};
@@ -206,12 +207,26 @@ impl Session {
             Show::Grants { .. } | Show::CreateUser(_) | Show::Privileges => Box::pin(self.show_accounts(s, more, sink)).await,
             Show::ProcessList { full } => {
                 self.me.state("init");
-                let rows = crate::info::process_rows(&self.processes(), if *full { usize::MAX } else { 100 });
+                // It is what somebody finds out with who has all of the memory: so it gets in, but no crowd of them does. What is on its way to the
+                // client isn't asked for either as long as it's short: parts of a few rows, and of each long text less while there is little room.
+                let room = self.killer.room(&self.engine);
+                let is_short = room.as_ref().is_some_and(|r| r.hold().is_short());
+                let (at_once, chars) = match (full, is_short) {
+                    (false, _) => (32, 100),
+                    (true, false) => (1, usize::MAX),
+                    (true, true) => (1, FULL_WHEN_SHORT),
+                };
+                let (engine, all) = (self.engine.clone(), self.engine.processes.brief(&self.login, self.rights.has_one_of("PROCESS")));
+                let size = all.iter().map(crate::Process::size).sum();
+                let gets_in = self.engine.processes.list();
+                let mut kept = if gets_in.is_some() { Kept::new(room) } else { Kept::of(&self.engine, &self.killer) };
+                if gets_in.is_some() { kept.is(size) } else { kept.set(size)? }
+                let parts = all.chunks(at_once).map(|some| some.iter().filter_map(|p| engine.processes.now(p)).map(|p| crate::info::process_row(&p, chars)).collect::<Vec<_>>());
                 self.warnings.push(Level::Warning, 1287, crate::info::OLD_PROCESSLIST);
                 let mut columns = [("Id", 0), ("User", 32), ("Host", 261), ("db", 64), ("Command", 16), ("Time", 0), ("State", 64), ("Info", 1024)]
                     .map(|(n, w)| if w == 0 { int_column(n) } else { text_column(n, w) });
                 nullable(&mut columns, &["db", "State", "Info"]);
-                self.table(&columns, rows, more, sink).await
+                self.table_of(&columns, parts, more, sink).await
             }
             Show::Triggers { schema, filter, .. } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
@@ -349,6 +364,9 @@ impl Session {
         }
     }
 }
+
+/// SHOW FULL PROCESSLIST shows so many characters of each statement while the memory is short.
+const FULL_WHEN_SHORT: usize = 4 << 10;
 
 /// SHOW REPLICA STATUS'.
 const REPLICA: &str = "Replica_IO_State 14, Source_Host 256, Source_User 97, Source_Port, Connect_Retry, Source_Log_File 512, Read_Source_Log_Pos, Relay_Log_File 512, \

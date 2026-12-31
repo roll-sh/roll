@@ -17,6 +17,7 @@ pub fn from_store(e: kv_store::Error) -> Error {
         E::NotCommitted(_) | E::Behind => Error::new(1041, e.to_string()),
         E::TooLarge(_) => Error::new(1197, e.to_string()),
         E::NoRoom => Error::new(1021, e.to_string()),
+        E::Full => is_full(""),
         // The transaction was idle for too long.
         E::Ended(_) => Error::new(4031, "The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior."),
         E::Finished => Error::new(1105, e.to_string()),
@@ -29,6 +30,16 @@ pub fn from_store(e: kv_store::Error) -> Error {
             Error::new(1030, STORAGE)
         }
     }
+}
+
+/// The database may not get any larger ([`crate::Engine::may_grow`]).
+pub fn is_full(table: &str) -> Error {
+    Error::new(1114, format!("The table '{table}' is full"))
+}
+
+/// The same from the store, which knows no names, of a statement that writes `table`.
+pub fn full_of(table: &str) -> impl Fn(Error) -> Error + '_ {
+    move |e| if e.code == 1114 && e.message == is_full("").message { is_full(table) } else { e }
 }
 
 /// Of a COMMIT. One that was killed while it waited says that nothing is left of its transaction: whoever sent it again would hear

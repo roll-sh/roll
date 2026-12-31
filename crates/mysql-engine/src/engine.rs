@@ -7,7 +7,7 @@ use crate::kept::Room;
 use crate::processes::{Processes, Sleepers};
 use crate::status::Status;
 use crate::catalog::store::Catalog;
-use crate::error::from_store;
+use crate::error::{from_store, is_full};
 use crate::exec::work::Work;
 use crate::names::Names;
 use crate::session::Session;
@@ -116,11 +116,13 @@ impl Engine {
         self.db.meter(f)
     }
 
-    /// Whether statements may make the database larger, from now on: they may until this says otherwise. While they
-    /// may not, INSERT, REPLACE, UPDATE, LOAD DATA, CREATE TABLE … SELECT and an ALTER that writes rows or entries
-    /// are error 1114. Reading goes on, and so does all that makes room. Nothing of it is stored.
-    pub fn may_grow(&self, yes: bool) {
-        self.full.store(!yes, std::sync::atomic::Ordering::Relaxed);
+    /// By how many bytes statements may make the database larger from now on; `None`, and until this is called: by any. Beyond that
+    /// INSERT, REPLACE, UPDATE, LOAD DATA, CREATE TABLE … SELECT and an ALTER that writes rows or entries are error 1114: with
+    /// none left before they begin, and else where they get there, undone. Reading goes on, and so does all that makes room.
+    /// Nothing of it is stored.
+    pub fn may_grow(&self, by: Option<u64>) {
+        self.full.store(by == Some(0), std::sync::atomic::Ordering::Relaxed);
+        self.db.may_grow(by);
     }
 
     /// Whether statements may write at all, from now on: they may until this says otherwise. While they may not, all that
@@ -141,7 +143,7 @@ impl Engine {
 
     /// 1114 for a statement that would write more of this table.
     pub(crate) fn has_room(&self, table: &str) -> Result<()> {
-        if self.full.load(std::sync::atomic::Ordering::Relaxed) { Err(Error::new(1114, format!("The table '{table}' is full"))) } else { Ok(()) }
+        if self.full.load(std::sync::atomic::Ordering::Relaxed) { Err(is_full(table)) } else { Ok(()) }
     }
 
     /// What an earlier life of the engine left behind goes, beside the first session's work.
