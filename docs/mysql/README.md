@@ -70,11 +70,22 @@ What `mysql-control` decides:
     - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
     - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
       (`idle_grace`).
+    - **Error 1053 then means: look before you send it again.** "The database moved to another server. A change that wasn't
+      acknowledged may be stored or not": the statement was ended while its change was on its way to storage, so it may be there.
+      It happens when a move doesn't get through at first, because somebody is in the middle of something, and a statement still
+      runs when the 10 seconds are over. New commands begin until 8 of them have passed, so one that begins late and takes more
+      than 2 seconds can be hit; small ones take milliseconds. The connection ends with this error, and a new one gets to the
+      database at its new place.
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
+  - That meets clients that came by a node that stays, too. After a move a connection follows its database only at its next command,
+    and by way of the old node. So when the old node stops, such a connection ends with it: an idle one between two commands, within
+    2 seconds of the last database's leaving, and one that is in use like those that pass through. Nothing that was stored is left
+    without its answer by that. The client connects again and is served by the next owner. (Drivers' pools do that by themselves,
+    if they look at a connection before they use it, or try once more.)
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
     client has been silent for 3 seconds, or after three tenths of the 10 seconds at the next pause between two commands (of 50 ms
     at first, then of 10). After half of them nothing new is passed on: a client that never pauses loses its connection with a
