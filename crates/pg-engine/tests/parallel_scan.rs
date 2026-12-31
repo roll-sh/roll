@@ -2547,7 +2547,8 @@ fn sparse_bitmap_sums_over_hash_join() {
 }
 
 /// The batches of a sparse bitmap's rows look at the deadline (and a cancel) after each part: a
-/// few rows with many matches each would otherwise run to their end.
+/// few rows with many matches each would otherwise run to their end. (Rows far apart: those side
+/// by side are read from the first to the last, not each by its key.)
 #[test]
 fn sparse_bitmap_join_times_out() {
     on_session_thread(|| {
@@ -2557,7 +2558,7 @@ fn sparse_bitmap_join_times_out() {
         let engine = open_tenth(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
         s.query(
-            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i, i % 5, 1.25 FROM generate_series(1, 100000) i; \
+            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i::int8 * 7919 % 100000, i % 5, 1.25 FROM generate_series(1, 100000) i; \
              CREATE INDEX t_d ON t (d); CREATE TABLE f (k int, n numeric(8,2)); INSERT INTO f SELECT i % 5, i FROM generate_series(1, 20) i",
         ).unwrap();
         s.query("VACUUM (ANALYZE) t").unwrap();

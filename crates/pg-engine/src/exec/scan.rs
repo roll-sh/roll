@@ -7991,9 +7991,11 @@ impl ScanNode {
         // serial path's, and threads wouldn't pay; a reordered one too. So does any aggregating
         // scan with workers off
         // (`serial`), modelled or not.
-        // (A sparse bitmap's few rows by key: threads wouldn't pay.)
+        // (A sparse bitmap's few rows by key: threads wouldn't pay. Nor for the pages from a denser
+        // one's first row to its last, the only ones read, where they are few.)
         let picked = if computed.any_order { self.sparse_keys(ctx) } else { None };
-        let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES) || picked.as_ref().is_some_and(|k| k.len() < SPARSE_WORKERS_KEYS);
+        let reach = if reordered || est_ordered { 1.0 } else { self.bitmap_reach(ctx).map_or(1.0, |r| r.1) };
+        let inline = serial || rows_only || self.nblocks.is_some_and(|n| f64::from(n) * reach < f64::from(INLINE_MAX_PAGES)) || picked.as_ref().is_some_and(|k| k.len() < SPARSE_WORKERS_KEYS);
         // (Decided over the range's size before the scan begins: one that declines here may
         // never be read.)
         let table_rows = index_prefix(self.plan.table.oid, 0);
@@ -8085,6 +8087,12 @@ impl ScanNode {
                 .map(|f| super::parscan::Source::Fill(Box::new(f)))
                 .collect()
         } else {
+            // (A bitmap's rows as stored: from its first key to its last. An UPDATE's rows moved to
+            // their places in heap order need the rows they come before.)
+            let (start, end) = match self.keyset.as_deref().filter(|_| displaced.is_none()).and_then(super::parscan::KeySet::reach) {
+                Some((first, last)) => (start.max(first), end.min(last)),
+                None => (start, end),
+            };
             let lo = txn.scan_snap(&start, &end, &snap).raw().next().transpose()?.map(|(k, _)| k);
             let hi = txn.scan_rev(&start, &end, Some(&*snap)).next().transpose()?.map(|(k, _)| k);
             let (Some(lo), Some(hi)) = (lo, hi) else {
@@ -8468,12 +8476,21 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
-    /// The keys of an exact bitmap under 1/32 of its table's rows (`dense_bitmap_scan`):
-    /// fetched by key, where a denser one's rows are picked out of a scan of the table.
+    /// The keys of an exact bitmap under 1/32 of the rows from its first to its last
+    /// (`bitmap_reach`; `dense_bitmap_scan`): fetched by key, where a denser one's rows are
+    /// picked out of a scan of those.
     fn sparse_keys(&self, ctx: &ExecCtx) -> Option<Arc<[Vec<u8>]>> {
         let k = self.keyset.as_ref()?;
+        ((k.len() as f64) * 32.0 < self.bitmap_reach(ctx)?.0).then(|| k.data_keys().into())
+    }
+
+    /// The rows from a bitmap's first key to its last, all of the table's where that isn't known, and
+    /// the part of the table they are.
+    fn bitmap_reach(&self, ctx: &ExecCtx) -> Option<(f64, f64)> {
+        let k = self.keyset.as_ref()?;
         let tuples = ctx.catalog().relstats.get(&self.plan.table.oid).map_or(-1.0, |r| r.tuples);
-        ((k.len() as f64) * 32.0 < tuples).then(|| k.data_keys().into())
+        let rows = k.span().map_or(tuples, |n| tuples.min(n as f64));
+        (tuples > 0.0).then_some((rows, rows / tuples))
     }
 
     /// Both a whole prefix join and an exact aggregate can consume
