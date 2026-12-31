@@ -5831,9 +5831,9 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     fixed 16 MB outside it; `memory_load`'s `statement_templates_hold_what_they_count`
     checks their accounting with the parse trees),
     `--memory-budget-mb` (both, 3 : 1; and the size models laid out as a database opens, up to
-    the whole of it: `kept::build_in_background`). Not under a byte bound yet: size models once
-    used (per table, up to 400,000 rows: agent 113; about 50 MB for 300,000 rows with three
-    indexes, never let go), generated catalog rows (32 per database: agent 115), hot
+    the whole of it: `kept::build_in_background`). Size models once used stay while the process
+    has memory for them ("Size models let go where memory is short"). Not under a byte bound yet:
+    generated catalog rows (32 per database: agent 115), hot
     ranges (64 x 1 MB per database), memtables (8 MB per database), a transaction's buffered
     writes (64 MB, then spilled).
   - Numbers (BENCH.md "Memory under load", cold engine per size): 100 sessions peak 3,172 MB
@@ -51814,3 +51814,42 @@ it. `RUST_LOG=pg_engine::kept_rules=debug` says why a table's aren't kept: 173 o
 the 5,451 tables that the golden scripts make, most of them for a sub-select or a function's call with a plan of its own (58), a user's IMMUTABLE function
 called with constants in a default or a generated column (41; in a CHECK it is kept), or the clock, a setting or a size read while binding (30). What they take: some 10 KB a table, about
 650 KB more in a session that keeps 64 tables, which is the most it keeps (`MAX_TABLES`); that counts on a server with many idle sessions. Not in it: COPY, DDL, the partitions rows are routed to.
+
+## Size models let go where memory is short (agent 375, 2026-12-31)
+
+A table's size model (up to 400,000 row versions) takes about 45 MB for 300,000 rows with three indexes, and once used it stayed. About 40 such tables in use killed a 2 GB server.
+Now single btree leaves go into a temporary file and come back one by one, and whole tables are packed where that isn't enough. Nothing is lost by either, so no answer depends on it.
+
+- **When** (`exec/sizing/packed.rs`): by the memory the server really has in use (`configuration::memory_used`: the cgroup's anonymous, shared and kernel memory from memory.stat, else the process's own pages) beside
+  what it may use (`server_memory`). Past 78 % leaves go until it is 73 %; past 85 % whole tables. What fits stays: 20 tables at 1.33 GB of 2 GB lose nothing. `--memory-budget-mb` has no say in it.
+- **What** (`to_go`): all leaves of tables unused for 10 s, then leaves nobody looked at since the last pass, then any; the table used longest ago first, of several the largest, those under 1 MB never by leaves.
+  Whole tables last: packing whole tables that were unused for 10 s first gave 7 statements/s with 60 tables, since once it is slow every table is unused for 10 s.
+- **Leaves** (`catalog/btsim/cell.rs`): `BPage::items` is a `LeafCell`. `Deref` reads the leaf back, `DerefMut` also gives up its place in the file. One only looked at is let go again without a write. Passes over all leaves (the close's
+  record, packing) use `look`, which keeps nothing. The file has no name (unlinked once open), so nothing of it outlives the process.
+- **Whole tables** (`catalog/pack.rs`, `packed.rs`): zstd files, 0600, in the spill directory's `models`; gone at the close, at the next opening after a kill, and when the table changes.
+- **The models' memory** (`catalog/modelmem.rs`) is the C library's, not mimalloc's. mimalloc gives a page back only through the thread that took it: with four idle sessions 2,339 MB stayed in use of which 506 were models. `give_back` is malloc_trim.
+- **Before a table is laid out** `room_for` makes room for it, one table at a time then: four sessions that each needed another table went past the limit together.
+- **Failures:** a full disk leaves models in memory. A leaf that can't be read back (three tries, its hash compared) fails the statement with an internal error and marks the table (`Saved::damaged`); its next use lays it out from the rows, as after a
+  crash. A packed table that can't be read back is laid out from its rows at once.
+- **The file's size:** a place given up is taken by the next leaf that fits, before the file grows, so it holds at most as many places as there were leaves out at once, each at most a leaf's size compressed.
+- **The close** drops each table's models once their record is made. With 100 tables it was killed at 1.55 GB before that.
+- **It says so:** once a minute at most, when 256 MB or more came back within it: `this database needs more memory: N MB of its tables' layouts were read back from disk in the last minute`.
+- The kernel (6.12) kills a process in a memory-limited cgroup that writes many file pages while its own memory is far below the limit, PostgreSQL too. Reading memory.stat each time and `sync_file_range` after leaves were written ended that here.
+
+Measured in 2 GB without swap, four sessions for 60 s (half selects by key, 30 % updates, inserts, 300 rows by an index), tables of 300,000 rows with three indexes used evenly, each run followed by PostgreSQL 18.6's with
+the same limit, on four CPU threads of a shared server, an ordinary optimised build, single runs (`~/.cache/a375/qm/mix3.py`; bytes with a checkpoint at the end):
+
+| Tables | Statements/s, p99 | To disk, a statement | PostgreSQL 18.6 | Before |
+|---|---|---|---|---|
+| 20 | 3,638, 11 ms (nothing let go, 1.38 GB) | 0.1 kB | 8,617, 3 ms, 15.7 kB | ran, killed as it closed |
+| 40 | 4,495, 7 ms | 3.0 kB | 5,108, 6 ms, 19.3 kB | killed |
+| 60 | 2,955, 8 ms | 7.0 kB | 1,802, 28 ms, 21.8 kB | killed as it opened |
+| 60, only selects by key | 14,328, under 1 ms | nothing once the tables are loaded | not run | |
+
+- With 20 and 40 tables the statement that reads 300 rows by an index makes the difference (5 ms against 1.5 where nothing is let go, two thirds of the time): the bitmap heap scan, not this.
+- Leaves are compressed in the file (zstd 1) and written without their dead space: 14.6 kB a statement without, 7.0 with.
+- The first use of a table after opening takes up to 2 s where all are wanted at once: they are laid out whole, one at a time.
+- A close with 100 tables: 59 and 70 s, 1.75 GB at most. Killed at four points on its way, no row was missing by the table or an index, and no file was left (`close.py`).
+- Where memory isn't short it costs no measurable CPU (`ins.py`).
+Tests: `packed.rs` (`what_goes_first`, `packed_models_answer_as_models_do`, `leaves_lost_fail_one_statement`, `models_packed_under_the_sessions_using_them`, `packed_models_files`), `cell.rs`, `modelmem.rs`. In builds with assertions `ROLL_PACK_MODELS=1` packs
+every table after each statement and `ROLL_PACK_MODELS=leaves` puts every leaf out: golden, wire, twophase and models_kept pass with them.

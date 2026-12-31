@@ -6,7 +6,9 @@
 use super::heapsim::{BLCKSZ, ITEM_ID, PAGE_HEADER, Tid, get_varint as get, maxalign, put_varint as put};
 use std::cmp::Ordering;
 
+pub(crate) mod cell;
 mod leaf;
+use cell::{LeafCell, LeafFile};
 use leaf::Leaf;
 
 /// BTPageOpaqueData, MAXALIGNed.
@@ -486,7 +488,7 @@ fn first_above(items: &Leaf, lo: &[u8], nkey: usize) -> usize {
 #[derive(Clone, Debug, Default)]
 struct BPage {
     leaf: bool,
-    items: Leaf,
+    items: LeafCell,
     inner: Vec<(Pivot, u32)>,
     high: Option<Pivot>,
     right: Option<u32>,
@@ -632,6 +634,8 @@ pub struct Btree {
     /// Deleted pages not in the free space map at the last VACUUM's scan of the index
     /// (the metapage's btm_last_cleanup_num_delpages).
     pending_delpages: u32,
+    /// Where `let_leaves_go` goes on.
+    hand: u32,
 }
 
 /// A queue's index (rows inserted at one end, deleted at the other: `DELETE ... WHERE id =
@@ -715,6 +719,7 @@ impl Btree {
             safexids: Default::default(),
             fsm: None,
             pending_delpages: 0,
+            hand: 0,
         }
     }
 
@@ -734,7 +739,7 @@ impl Btree {
     pub fn bytes(&self) -> usize {
         let mut n = self.pages.capacity() * size_of::<Option<BPage>>();
         for p in self.pages.iter().flatten() {
-            n += p.items.bytes() + p.inner.capacity() * size_of::<(Pivot, u32)>();
+            n += p.items.bytes_here() + p.inner.capacity() * size_of::<(Pivot, u32)>();
             n += p.inner.iter().filter_map(|(pv, _)| pv.key.as_ref()).map(|k| k.as_bytes().len()).sum::<usize>();
         }
         n
@@ -742,6 +747,25 @@ impl Btree {
 
     pub fn nblocks(&self) -> u32 {
         self.pages.len() as u32
+    }
+
+    /// Put leaves of table `table` that nobody has looked at since this last passed them (`any`: or any) into `file`, until they were
+    /// `want` bytes or `steps` pages were seen: the memory freed.
+    pub(crate) fn let_leaves_go(&mut self, file: &std::sync::Arc<LeafFile>, table: u32, any: bool, want: usize, steps: usize) -> usize {
+        let mut freed = 0;
+        for _ in 0..steps.min(self.pages.len()) {
+            self.hand = if self.hand as usize + 1 < self.pages.len() { self.hand + 1 } else { 0 };
+            if let Some(p) = &mut self.pages[self.hand as usize]
+                && p.leaf
+                && (p.items.cool() || any)
+            {
+                freed += p.items.let_go(file, table);
+                if freed >= want {
+                    break;
+                }
+            }
+        }
+        freed
     }
 
     /// pgstatindex's walk over the pages after the metapage: (root block, internal pages,
@@ -1379,7 +1403,7 @@ impl Btree {
         out.plain();
         let p = self.page(blk);
         p.used = used;
-        p.items = out;
+        p.items = out.into();
     }
 
     /// _bt_split on a leaf, then the downlink into the parent.
@@ -1530,7 +1554,7 @@ impl Btree {
         let right = BPage {
             leaf: true,
             used: right_used,
-            items: right_items,
+            items: right_items.into(),
             inner: Vec::new(),
             high: old_high,
             right: old_right,
@@ -1538,7 +1562,7 @@ impl Btree {
         let rblk = self.alloc(right);
         let left = self.page(blk);
         left.used = left_used;
-        left.items = left_items;
+        left.items = left_items.into();
         left.high = Some(high.clone());
         left.right = Some(rblk);
         self.insert_parent(blk, rblk, high, stack);
@@ -1550,7 +1574,7 @@ impl Btree {
             // The root split: a new root above.
             let root = BPage {
                 leaf: false,
-                items: Leaf::default(),
+                items: LeafCell::default(),
                 used: MINUS_INF + pivot.size,
                 inner: vec![(Pivot::minus_inf(), left), (pivot, right)],
                 high: None,
@@ -1603,7 +1627,7 @@ impl Btree {
         let old_right = old.right;
         let rpage = BPage {
             leaf: false,
-            items: Leaf::default(),
+            items: LeafCell::default(),
             used: right_items.iter().map(|i| i.0.size).sum(),
             inner: right_items,
             high: old_high,
@@ -2913,7 +2937,9 @@ impl Btree {
                 continue;
             };
             let flags = 1 | (p.leaf as u64) << 1 | (p.right.is_some() as u64) << 2 | (p.high.is_some() as u64) << 3;
-            let plain = p.items.image().filter(|_| packed && p.leaf);
+            let mut tmp = None;
+            let items = p.items.look(&mut tmp);
+            let plain = items.image().filter(|_| packed && p.leaf);
             put(out, flags | (plain.is_some() as u64) << 5);
             if let Some(r) = p.right {
                 put(out, r as u64);
@@ -2930,14 +2956,14 @@ impl Btree {
                 }
                 continue;
             }
-            put(out, p.items.len() as u64);
+            put(out, items.len() as u64);
             if let Some((stride, bytes)) = plain {
                 put(out, stride as u64);
                 out.extend_from_slice(bytes);
                 continue;
             }
             let mut prev: &[u8] = &[];
-            for it in p.items.iter() {
+            for it in items.iter() {
                 let tids = it.tids;
                 // (Bit 2: an explicit size follows. Sizes are always derived now.)
                 put(out, it.dead as u64);
@@ -2995,7 +3021,7 @@ impl Btree {
                     return None;
                 }
                 let stride = get(b)? as usize;
-                p.items = Leaf::from_image(stride, take(b, stride.checked_mul(m)?)?)?;
+                p.items = Leaf::from_image(stride, take(b, stride.checked_mul(m)?)?)?.into();
             } else if !leaf {
                 for _ in 0..m {
                     let pv = get_pivot(b)?;
@@ -3065,6 +3091,47 @@ impl Btree {
 
 // (A model holds one per entry / version.)
 const _: () = assert!(size_of::<Item>() == 32);
+
+use super::pack::{In, Out, Pack, pack_struct};
+
+impl Pack for Key {
+    fn pack(&self, w: &mut Out) {
+        let b = self.as_bytes();
+        b.len().pack(w);
+        w.bytes(b);
+    }
+    fn unpack(r: &mut In) -> std::io::Result<Key> {
+        Key::from_bytes(&Vec::<u8>::unpack(r)?).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+    }
+}
+
+pack_struct!(Pivot { key, prefix, natts, tid, size });
+pack_struct!(BPage { leaf, items, inner, high, right, used });
+pack_struct!(BtreeOpts { nkey, unique, nulls_not_distinct, dedup, fillfactor });
+
+impl Pack for Btree {
+    fn pack(&self, w: &mut Out) {
+        let Btree { opts, pages, root, tuples, sizes: _, last_leaf, head, safexids, fsm, pending_delpages, hand: _ } = self;
+        (opts.pack(w), pages.pack(w), root.pack(w), tuples.pack(w), last_leaf.pack(w));
+        (head.0.load(std::sync::atomic::Ordering::Relaxed).pack(w), safexids.pack(w), fsm.pack(w), pending_delpages.pack(w));
+    }
+
+    fn unpack(r: &mut In) -> std::io::Result<Btree> {
+        Ok(Btree {
+            opts: Pack::unpack(r)?,
+            pages: Pack::unpack(r)?,
+            root: Pack::unpack(r)?,
+            tuples: Pack::unpack(r)?,
+            sizes: Default::default(),
+            last_leaf: Pack::unpack(r)?,
+            head: DeadHead(std::sync::atomic::AtomicU64::new(Pack::unpack(r)?)),
+            safexids: Pack::unpack(r)?,
+            fsm: Pack::unpack(r)?,
+            pending_delpages: Pack::unpack(r)?,
+            hand: 0,
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {

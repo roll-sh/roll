@@ -11,7 +11,8 @@ pub struct Profile {
     pub cache_bytes: usize,
     /// Parse trees, statement templates and PL/pgSQL compiles.
     pub plan_cache_bytes: usize,
-    /// The size models laid out ahead of their first use as databases open.
+    /// The size models laid out ahead of their first use as databases open. Once used they stay while the process has memory for
+    /// them (`sizing::packed`).
     pub models_bytes: usize,
     /// Close a database this long after its last session ends (`Duration::MAX`: never).
     pub idle_close: Duration,
@@ -48,9 +49,9 @@ static GIVEN: AtomicU64 = AtomicU64::new(0);
 
 /// What the starter gives this process, from its environment and `--memory-budget-mb`; before anything asks `server_memory`.
 ///
-/// roll's servers run many engines in one cgroup, each a process of its own. They look at each one's own pages and end it over its
-/// size, which they say in `ROLL_ENGINE_MEMORY_MB`. Those that don't say it yet (they set `ROLL_ENGINE_REMOTE`) give an eighth of it
-/// as the budget. For anybody else the budget is the caches' alone.
+/// roll's servers run many engines in one cgroup, each a process of its own. They look at each one's own pages (`own_pages`, the same
+/// sum) and end it over its size, which they say in `ROLL_ENGINE_MEMORY_MB`. Those that don't say it yet (they set
+/// `ROLL_ENGINE_REMOTE`) give an eighth of it as the budget. For anybody else the budget is the caches' alone.
 pub fn set_given_memory(budget_mb: Option<usize>) {
     let said = std::env::var("ROLL_ENGINE_MEMORY_MB").ok();
     let remote = std::env::var_os("ROLL_ENGINE_REMOTE").is_some_and(|v| !v.is_empty());
@@ -118,6 +119,34 @@ pub fn node_memory() -> (u64, Option<std::path::PathBuf>) {
     (limit, whose)
 }
 
+/// `server_memory`, and what counts against it now and can't be had back by dropping file pages (0: not known). Where the starter gave
+/// the process its memory, that is its own pages, as the starter counts. With a cgroup's limit it is what the kernel says of the group
+/// (other processes in it, and files in memory, too).
+///
+/// (Reading the group's statistics also brings them up to date. Without that the kernel (6.12) decided on old ones, and killed
+/// processes that wrote many temporary files with half of the limit in use, PostgreSQL as well.)
+pub fn memory_and_used() -> (u64, usize) {
+    let (node, whose) = node_memory();
+    let (memory, given) = least(GIVEN.load(Relaxed), node);
+    let group = || group_memory(&std::fs::read_to_string(whose?.join("memory.stat")).ok()?);
+    (memory, if given { None } else { group() }.unwrap_or_else(own_pages))
+}
+
+/// The memory this process holds of its own (what it maps of files isn't). 0: not known.
+pub fn own_pages() -> usize {
+    let Ok(s) = std::fs::read_to_string("/proc/self/statm") else { return 0 };
+    let mut n = s.split_whitespace().skip(1).map_while(|n| n.parse::<usize>().ok());
+    let (resident, shared) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+    // SAFETY: only reads a constant of the system.
+    resident.saturating_sub(shared) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize
+}
+
+/// A memory.stat's anonymous and shared pages, and the kernel's own memory but what it can drop.
+fn group_memory(stat: &str) -> Option<usize> {
+    let of = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<usize>().ok());
+    Some(of("anon")? + of("shmem").unwrap_or(0) + of("kernel").unwrap_or(0).saturating_sub(of("slab_reclaimable").unwrap_or(0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,7 +167,7 @@ mod tests {
             );
         }
         assert_eq!(Profile::new(1 << 40).plan_cache_bytes, 1 << 30);
-        assert!(server_memory() > 0);
+        assert!(server_memory() > 0 && memory_and_used().1 > 0);
     }
 
     /// What roll's servers say goes first, then what they give as the budget; an engine anybody else starts goes by its server. Never
@@ -153,5 +182,14 @@ mod tests {
             assert_eq!(given_memory(said, true, None), None);
         }
         assert_eq!((least(0, 9), least(5, 9), least(9, 9), least(20, 9)), ((9, false), (5, true), (9, false), (9, false)));
+        assert!(own_pages() > 0);
+    }
+
+    #[test]
+    fn a_groups_memory() {
+        let stat = "anon 1000\nfile 5000\nkernel 300\nkernel_stack 20\nshmem 40\nfile_dirty 70\nslab_reclaimable 200\nslab 250\n";
+        assert_eq!(group_memory(stat), Some(1140));
+        assert_eq!(group_memory("anon 7\n"), Some(7));
+        assert_eq!(group_memory("file 7\n"), None);
     }
 }

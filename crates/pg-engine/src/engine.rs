@@ -1986,6 +1986,7 @@ impl Engine {
                 }
                 self.keep_models(&db);
             }
+            crate::exec::sizing::packed::closed(&db);
             match db.store.close() {
                 Ok(()) => info!(database = %db.name, "closed idle database"),
                 Err(e) => warn!(database = %db.name, error = %e, "closing idle database failed"),
@@ -3877,6 +3878,7 @@ impl Engine {
                     self.keep_models(&db);
                 }
             }
+            crate::exec::sizing::packed::closed(&db);
             if let Err(e) = db.store.close() {
                 warn!(database = %db.name, error = %e, "close failed");
             }

@@ -51,7 +51,22 @@ pub type Tid = (u32, u16);
 /// page counts the planner reads change (a heap's main, fsm and vm forks; a btree's pages
 /// and height), retired when the model goes. A clone is a model of its own: a fresh one.
 #[derive(Debug, Default)]
-pub struct SizeGen(std::sync::Arc<std::sync::atomic::AtomicU64>);
+pub struct SizeGen(std::sync::Arc<SizeCell>);
+
+#[derive(Debug, Default)]
+struct SizeCell {
+    generation: std::sync::atomic::AtomicU64,
+    /// The turn the model was last used in (`SizeWatch::touch`).
+    turn: std::sync::atomic::AtomicU32,
+}
+
+/// Turns the models' use is told apart by: one passes when models are laid out, and about each second (`sizing::packed::make_room`).
+static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// The turn that is over now: what was used in it or later isn't packed.
+pub fn next_turn() -> u32 {
+    TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Clone for SizeGen {
     fn clone(&self) -> SizeGen {
@@ -61,27 +76,32 @@ impl Clone for SizeGen {
 
 impl Drop for SizeGen {
     fn drop(&mut self) {
-        self.0.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        self.0.generation.store(u64::MAX, std::sync::atomic::Ordering::Release);
     }
 }
 
 impl SizeGen {
     pub fn bump(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.0.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub fn watch(&self) -> SizeWatch {
         SizeWatch {
-            seen: self.0.load(std::sync::atomic::Ordering::Acquire),
+            seen: self.0.generation.load(std::sync::atomic::Ordering::Acquire),
             cell: self.0.clone(),
         }
+    }
+
+    /// The turn the model was last used in.
+    pub fn last_turn(&self) -> u32 {
+        self.0.turn.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 /// What a model's sizes were when it was taken (`SizeGen::watch`).
 #[derive(Clone, Debug)]
 pub struct SizeWatch {
-    cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cell: std::sync::Arc<SizeCell>,
     seen: u64,
 }
 
@@ -89,12 +109,20 @@ impl SizeWatch {
     /// Whether the relation's planner-visible sizes are still what they were (one atomic
     /// load, no lock). False after any change, and once the model is gone.
     pub fn holds(&self) -> bool {
-        self.cell.load(std::sync::atomic::Ordering::Acquire) == self.seen
+        self.cell.generation.load(std::sync::atomic::Ordering::Acquire) == self.seen
     }
     /// Whether the model is still there (not dropped, replaced or detached), whatever its
     /// sizes did since.
     pub fn alive(&self) -> bool {
-        self.cell.load(std::sync::atomic::Ordering::Acquire) != u64::MAX
+        self.cell.generation.load(std::sync::atomic::Ordering::Acquire) != u64::MAX
+    }
+    /// A statement uses the model now.
+    pub fn touch(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = TURN.load(Relaxed);
+        if self.cell.turn.load(Relaxed) != now {
+            self.cell.turn.store(now, Relaxed);
+        }
     }
 }
 
@@ -3445,6 +3473,78 @@ pub fn rewritten(fillfactor: usize, rows: Vec<(Vec<u8>, usize)>) -> (Heap, Vec<T
 
 // (A model holds one per entry / version.)
 const _: () = assert!(size_of::<Lp>() == 32);
+
+use super::pack::{In, Out, Pack, pack_struct};
+
+pack_struct!(Tup { xmin, xmax, cid, row, prev_off, next, len, heap_only, flags });
+pack_struct!(Page { lps, used, full, prune_xid, all_visible, free_lps, new, settle_at, queued });
+pack_struct!(FsmPage { nodes, next });
+pack_struct!(Fsm { blocks, pages });
+
+impl Heap {
+    /// All that decides where rows go, part by part (tests).
+    #[cfg(test)]
+    pub fn describe(&self) -> Vec<(&'static str, String)> {
+        let sorted = |m: Vec<String>| { let mut m = m; m.sort(); m.join(" ") };
+        let mut v: Vec<(&'static str, String)> = vec![
+            ("targets", sorted(self.targets.iter().map(|x| format!("{x:?}")).collect())),
+            ("fsm", format!("{} {}", self.fsm.blocks, sorted(self.fsm.pages.iter().map(|(b, p)| format!("{b}:{}:{:?}", p.next, p.nodes.iter().enumerate().filter(|n| *n.1 != 0).collect::<Vec<_>>())).collect()))),
+            ("rest", format!("{:?}", (self.vm_blocks, self.fillfactor, self.versions, self.unstamped, self.disordered, &self.last_placed, self.size_sig, &self.left, self.writes, self.visible_pages.n))),
+            ("pending", sorted(self.pending.iter().map(|x| format!("{x:?}")).collect())),
+            ("deleted", sorted(self.deleted.iter().map(|x| format!("{x:?}")).collect())),
+            ("far_prev", sorted(self.far_prev.iter().map(|x| format!("{x:?}")).collect())),
+        ];
+        v.extend(self.pages.iter().enumerate().map(|(i, p)| ("page", format!("{i}: {p:?}"))));
+        v
+    }
+
+    /// Whether nothing but the shard's lock holds on to it (no scan has a page pinned), so that it can be packed.
+    pub fn loose(&self) -> bool {
+        self.pins.is_empty()
+    }
+}
+
+/// (What others watch it by is its own: `sizes`, `hints`, the visibility changes; and an answer it can give again, `displaced`.)
+impl Pack for Heap {
+    fn pack(&self, w: &mut Out) {
+        let Heap {
+            pages, visible_pages, hints: _, keys, targets, fsm, vm_blocks, fillfactor, versions, pending, pins, unstamped, disordered,
+            last_placed, deleted, far_prev, sizes: _, size_sig, left, writes, displaced: _,
+        } = self;
+        (pages.pack(w), visible_pages.n.pack(w), keys.pack(w), targets.pack(w), fsm.pack(w), vm_blocks.pack(w), fillfactor.pack(w));
+        (versions.pack(w), pending.pack(w), pins.pack(w), unstamped.pack(w), disordered.pack(w), last_placed.pack(w), deleted.pack(w));
+        (far_prev.pack(w), size_sig.pack(w), left.pack(w), writes.pack(w));
+    }
+
+    fn unpack(r: &mut In) -> std::io::Result<Heap> {
+        let mut h = Heap {
+            pages: Pack::unpack(r)?,
+            visible_pages: VisPages { n: Pack::unpack(r)?, changes: Default::default() },
+            hints: Default::default(),
+            keys: Pack::unpack(r)?,
+            targets: Pack::unpack(r)?,
+            fsm: Pack::unpack(r)?,
+            vm_blocks: Pack::unpack(r)?,
+            fillfactor: Pack::unpack(r)?,
+            versions: Pack::unpack(r)?,
+            pending: Pack::unpack(r)?,
+            pins: Pack::unpack(r)?,
+            unstamped: Pack::unpack(r)?,
+            disordered: Pack::unpack(r)?,
+            last_placed: Pack::unpack(r)?,
+            deleted: Pack::unpack(r)?,
+            far_prev: Pack::unpack(r)?,
+            sizes: Default::default(),
+            size_sig: Pack::unpack(r)?,
+            left: Pack::unpack(r)?,
+            writes: Pack::unpack(r)?,
+            displaced: Default::default(),
+        };
+        // (All of them: hints that cover a page say of every page before it that there is nothing to prune.)
+        h.publish_pages();
+        Ok(h)
+    }
+}
 
 #[cfg(test)]
 mod tests {

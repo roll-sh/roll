@@ -32,6 +32,7 @@ pub mod estlocks;
 mod estpages;
 pub mod gistlog;
 pub mod kept;
+pub mod packed;
 
 /// Tables with more row versions than this aren't modelled (their sizes are estimated).
 /// Packed line pointers (`heapsim::lps`) and leaf buffers (`btsim::leaf`) make a modelled
@@ -130,9 +131,11 @@ pub struct Models {
     pages: parking_lot::RwLock<estpages::Record>,
     /// Bytes of the models `kept::build_in_background` laid out for this database.
     laid_out_ahead: std::sync::atomic::AtomicUsize,
+    /// The file single leaves are in while memory is short (`packed::leaves_go`).
+    leaves: parking_lot::Mutex<Option<std::sync::Arc<crate::catalog::btsim::cell::LeafFile>>>,
     /// Held while a kept table is measured (`kept::pages_of`): one at a time, as each is laid out for a moment.
     measuring: parking_lot::Mutex<()>,
-    /// The tables kept and not laid out yet, or being laid out (`RelFiles::kept`, `building`): what `Database::models` asks.
+    /// The tables kept and not laid out yet, or being laid out (`RelFiles::kept`, `building`), or packed: what `Database::models` asks.
     saved: std::sync::Arc<Saved>,
 }
 
@@ -150,11 +153,13 @@ const SHARDS: usize = 64;
 struct Saved {
     groups: Box<[std::sync::atomic::AtomicU32]>,
     tables: parking_lot::RwLock<FastSet<u32>>,
+    /// Those of them whose models can't be read back (`packed::damaged`).
+    damaged: parking_lot::Mutex<FastSet<u32>>,
 }
 
 impl Default for Saved {
     fn default() -> Saved {
-        Saved { groups: (0..1024).map(|_| Default::default()).collect(), tables: Default::default() }
+        Saved { groups: (0..1024).map(|_| Default::default()).collect(), tables: Default::default(), damaged: Default::default() }
     }
 }
 
@@ -198,23 +203,91 @@ impl Default for Models {
             pages: Default::default(),
             laid_out_ahead: Default::default(),
             measuring: Default::default(),
+            leaves: Default::default(),
             saved,
         }
     }
 }
 
 impl crate::txn::Database {
-    /// The shard with table `table`'s models, those kept at the last clean close laid out first: every way to a model that
-    /// reads or changes it. (Only what asks for a kept table's sizes, or for an estimate, which none has, goes past this.)
-    pub fn models(&self, table: u32) -> &parking_lot::RwLock<RelFiles> {
-        if self.relfiles.saved.has(table) {
-            kept::load(self, table);
+    /// The lock of the shard with table `table`'s models, those kept at the last clean close or packed since laid out first: every
+    /// way to a model that reads or changes it. (Only what asks for such a table's sizes, or for an estimate, which none has, goes
+    /// past this.)
+    pub fn models(&self, table: u32) -> ModelLock<'_> {
+        if packed::fetched() {
+            packed::make_room(None);
         }
-        self.relfiles.of(table)
+        ModelLock { db: self, table }
+    }
+}
+
+/// `Database::models`: a shard's lock which, once held, has the table's models laid out if there are any. (They may be packed
+/// at any time while nobody holds it: what one reads and then changes by it is under one lock, or looked up again.)
+pub struct ModelLock<'a> {
+    db: &'a crate::txn::Database,
+    table: u32,
+}
+
+impl<'a> ModelLock<'a> {
+    fn shard(&self) -> &'a parking_lot::RwLock<RelFiles> {
+        self.db.relfiles.of(self.table)
+    }
+
+    fn away(&self) -> bool {
+        self.db.relfiles.saved.has(self.table)
+    }
+
+    pub fn read(&self) -> parking_lot::RwLockReadGuard<'a, RelFiles> {
+        loop {
+            if self.away() {
+                kept::load(self.db, self.table);
+            }
+            let g = self.shard().read();
+            if !self.away() {
+                return g;
+            }
+        }
+    }
+
+    pub fn write(&self) -> parking_lot::RwLockWriteGuard<'a, RelFiles> {
+        loop {
+            if self.away() {
+                kept::load(self.db, self.table);
+            }
+            let mut g = self.shard().write();
+            if !self.away() {
+                g.changes(self.table);
+                return g;
+            }
+        }
+    }
+
+    /// None: somebody has the lock.
+    pub fn try_read(&self) -> Option<parking_lot::RwLockReadGuard<'a, RelFiles>> {
+        if self.away() {
+            kept::load(self.db, self.table);
+        }
+        self.shard().try_read().filter(|_| !self.away())
+    }
+
+    pub fn try_write(&self) -> Option<parking_lot::RwLockWriteGuard<'a, RelFiles>> {
+        if self.away() {
+            kept::load(self.db, self.table);
+        }
+        let mut g = self.shard().try_write().filter(|_| !self.away())?;
+        g.changes(self.table);
+        Some(g)
     }
 }
 
 impl RelFiles {
+    /// Table `table`'s models are about to be changed: the file they came from isn't theirs any more.
+    fn changes(&mut self, table: u32) {
+        if !self.clean.is_empty() {
+            self.clean.remove(&table);
+        }
+    }
+
     /// About the memory table `t`'s models take: its heap's, its out-of-line values' and its btrees'.
     fn model_bytes(&self, t: &Table) -> usize {
         let toast = self.toast.get(&t.oid).map_or(0, |x| x.rows.iter().map(|(k, v)| k.len() + v.len() * size_of::<Ext>() + 48).sum());
@@ -276,13 +349,17 @@ impl Models {
         self.shards.iter()
     }
 
-    /// Wait until table `table`'s kept models are no longer being laid out.
+    /// Wait until table `table`'s models are no longer being laid out, or packed.
     fn wait_built(&self, table: u32) {
-        while self.of(table).read().building.contains(&table) {
+        let busy = || {
+            let rf = self.of(table).read();
+            rf.building.contains(&table) || rf.packed.get(&table).is_some_and(packed::Packed::moving)
+        };
+        while busy() {
             let mut g = self.built.0.lock();
             // (Checked again under the mutex the builder signals under; and a timeout, as
             // `kept::forget` clears the mark without a signal.)
-            if self.of(table).read().building.contains(&table) {
+            if busy() {
                 self.built.1.wait_for(&mut g, std::time::Duration::from_millis(20));
             }
         }
@@ -335,8 +412,12 @@ pub struct RelFiles {
     kept: HashSet<u32>,
     /// Kept tables whose models are being laid out (`kept::Building`).
     building: HashSet<u32>,
-    /// `Models::saved`, for `kept` and `building`.
+    /// `Models::saved`, for `kept`, `building` and `packed`.
     saved: std::sync::Arc<Saved>,
+    /// Tables whose models are packed (`packed`), or on their way there or back.
+    packed: HashMap<u32, packed::Packed>,
+    /// The files of models laid out again and only read since: whoever takes the lock to change them removes theirs (`ModelLock`).
+    clean: HashMap<u32, packed::PackedBytes>,
     /// Tables with a kept record in the store.
     kept_stored: HashSet<u32>,
     /// The kept records loaded, by table (a hash: what the close needn't write again).
@@ -2427,11 +2508,15 @@ thread_local! {
 fn known_modelled(db: &Database, t: u32, indexes: &[BoundIndex]) -> bool {
     MODELLED.with(|m| {
         m.borrow().get(&(db.instance, t)).is_some_and(|(heap, btrees)| {
-            heap.alive()
+            let there = heap.alive()
                 && indexes
                     .iter()
                     .filter(|b| b.index.method == "btree")
-                    .all(|b| btrees.iter().any(|(o, w)| *o == b.index.oid && w.alive()))
+                    .all(|b| btrees.iter().any(|(o, w)| *o == b.index.oid && w.alive()));
+            if there {
+                heap.touch();
+            }
+            there
         })
     })
 }
@@ -2540,15 +2625,21 @@ impl StoredEntries {
 /// Make sure the table's heap and btree indexes are modelled, laying out those that
 /// aren't from the rows there now. False when the table is too big to model.
 fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
-    let db = &ctx.sess.db;
-    if known_modelled(db, t.oid, indexes) {
+    if known_modelled(&ctx.sess.db, t.oid, indexes) {
         return Ok(true);
     }
-    // (First used since its database last closed cleanly: the models that close kept, without reading the rows. An index
-    // made since is added to them below.)
-    let _ = db.models(t.oid);
+    let modelled = lay_out(t, indexes, ctx)?;
+    packed::make_room(Some((ctx.sess.db.instance, t.oid)));
+    Ok(modelled)
+}
+
+fn lay_out(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
+    let db = &ctx.sess.db;
+    // (First used since its database last closed cleanly, or since it was packed: those models, without reading the rows. An
+    // index made since is added to them below.)
+    drop(db.models(t.oid).read());
     let wanted = || -> Option<(bool, Vec<&BoundIndex>)> {
-        let rf = db.relfiles.of(t.oid).read();
+        let rf = db.models(t.oid).read();
         if rf.untracked.contains(&t.oid) {
             return None;
         }
@@ -2564,12 +2655,14 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
                 .iter()
                 .filter_map(|b| Some((b.index.oid, rf.btrees.get(&b.index.oid)?.sizes.watch())))
                 .collect();
+            let heap = h.sizes.watch();
+            heap.touch();
             MODELLED.with(|m| {
                 let mut m = m.borrow_mut();
                 if m.len() >= 4096 {
                     m.retain(|_, (h, _)| h.alive());
                 }
-                m.insert((db.instance, t.oid), (h.sizes.watch(), btrees));
+                m.insert((db.instance, t.oid), (heap, btrees));
             });
         }
         Some((heap.is_none(), missing))
@@ -2590,13 +2683,13 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     // A table first touched since its database opened that its last VACUUM or ANALYZE found
     // too big to model: its size is the pages they counted, without reading it again (the
     // planner reads only pg_class and pg_statistic, as Postgres's does).
-    let cold = heap_missing && !db.relfiles.of(t.oid).read().dropped.contains(&t.oid);
+    let cold = heap_missing && !db.models(t.oid).read().dropped.contains(&t.oid);
     // One whose estimate its records keep (`estkeep`): as it was before the restart or the
     // crash, its versions' places and its btrees' leaves too.
     if cold && let Some((mut est, btrees, saved)) = estkeep::restore(t, ctx) {
         estlocks::loaded(db, t.oid, &mut est);
         est.prune_pages = db.relfiles.pages.read().pending(t.oid).count();
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         db.relfiles.note_untracked(t.oid);
         rf.untracked.insert(t.oid);
         forget(&mut rf, t);
@@ -2627,6 +2720,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         set_estimated(db, t, Some(EstHeap { pages, ..Default::default() }));
         return Ok(false);
     }
+    let _room = heap_missing.then(|| packed::room_for(db, t.oid));
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     // Each row decoded as it is read, its layout and index keys taken, then dropped: the
@@ -2749,12 +2843,12 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     if !heap_missing {
         crate::engine::hold_at(|| format!("index models {}", t.name));
     }
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     // (The heap there was, for which only indexes were missing, dropped while the rows were read:
     // another session's TRUNCATE, rewrite or rollback. Laid out again, from the start.)
     if !heap_missing && !rf.heaps.contains_key(&t.oid) {
         drop(rf);
-        return ensure(t, indexes, ctx);
+        return lay_out(t, indexes, ctx);
     }
     let rf = &mut *rf;
     if heap_missing && exts.iter().any(|(_, e)| !e.is_empty()) {
@@ -2793,6 +2887,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         // (After the shape: its versions as they were, then their kept xmax.)
         apply_xmaxes(&mut h, xmaxes);
         rf.heaps.insert(t.oid, h);
+        packed::LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         rebuild_toast(rf, t, exts);
     }
     let heap = &rf.heaps[&t.oid];
@@ -2851,7 +2946,7 @@ fn untrack(db: &Database, t: &Table, est: Option<EstHeap>) {
 
 /// Returns the estimate's pages.
 fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let mut est = est
         .or_else(|| rf.heaps.get(&t.oid).map(EstHeap::from_heap))
         .unwrap_or_default();
@@ -6429,6 +6524,9 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
     }
     rf.est_btrees.remove(o);
     rf.toast.remove(o);
+    // (An index of a table whose models are packed.)
+    rf.packed.values_mut().for_each(|p| p.drop_index(*o));
+    rf.clean.clear();
     rf.hash_est.remove(o);
     rf.gin_built.remove(o);
     rf.gist_logs.remove(o);
@@ -6440,7 +6538,7 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
 /// PostgreSQL's backends drop their SMgrRelation's smgr_targblock when they take the
 /// invalidation.
 pub fn invalidated(table: u32, db: &Database) {
-    let mut rf = db.relfiles.of(table).write();
+    let mut rf = db.models(table).write();
     if let Some(h) = rf.heaps.get_mut(&table) {
         h.invalidate();
     } else if let Some(e) = rf.estimated.get_mut(&table) {
@@ -6452,7 +6550,7 @@ pub fn invalidated(table: u32, db: &Database) {
 /// command's end; or its transaction's end, an abort's): this session's insertion target is
 /// forgotten; the others keep theirs until the change commits.
 pub fn forget_own_target(table: u32, db: &Database) {
-    let mut rf = db.relfiles.of(table).write();
+    let mut rf = db.models(table).write();
     if let Some(h) = rf.heaps.get_mut(&table) {
         h.forget_target();
     } else if let Some(e) = rf.estimated.get_mut(&table)

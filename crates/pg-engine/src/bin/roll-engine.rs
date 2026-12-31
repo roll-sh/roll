@@ -306,6 +306,7 @@ fn main() -> anyhow::Result<()> {
     let data_dir = a.data.clone();
     pg_engine::lru::set_plan_cache_bytes(profile.plan_cache_bytes);
     pg_engine::lru::set_models_ahead_bytes(profile.models_bytes);
+    pg_engine::lru::set_process_memory(pg_engine::configuration::server_memory() as usize);
     let defaults = pg_engine::storage::Reclaim::default();
     pg_engine::storage::set_reclaim(
         a.reclaim_dead_percent.unwrap_or(defaults.dead_percent),

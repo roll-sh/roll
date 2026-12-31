@@ -5494,6 +5494,7 @@ name = "pg-engine"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "allocator-api2",
  "anyhow",
  "base64 0.22.1",
  "bigdecimal",
