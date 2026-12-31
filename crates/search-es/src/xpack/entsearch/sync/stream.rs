@@ -31,10 +31,11 @@
 //!   job stops, completed, once it has caught up, read [`JOB_RECORDS`] records (or the node's
 //!   `max_docs_per_sync`) or run [`JOB_SLICE`], and the next job goes on from its cursor.
 //! - **Cost.** Its schedule never wakes a sleeping cluster by itself ([`super::next_due`]), and a
-//!   running sync never counts as the cluster's use: past the cluster's idle timeout it stops after
-//!   its page ([`super::Syncs::yield_streams`]) and the cluster sleeps. A job that found nothing new
-//!   leaves no job record and runs no refresh. A link that keeps failing is tried again later and
-//!   later (one job record a streak: [`super::backoff_streak`]).
+//!   sync never counts as the cluster's use, from its start on ([`super::Syncs::only_streams`]):
+//!   past the cluster's idle timeout it stops after its page ([`super::Syncs::yield_streams`]) and
+//!   the cluster sleeps. A job that found nothing new leaves no job record and runs no refresh. A
+//!   link that keeps failing is tried again later and later (one job record a streak:
+//!   [`super::backoff_streak`]).
 //! - **Waking.** As the cluster unloads, roll's control plane keeps each linked connector's
 //!   [`Wake`] (its link, cursor and schedule) in its catalog; when the schedule fires its job-wake
 //!   sweep asks roll streams where the topic's partitions end, opening none, and wakes the cluster
@@ -307,10 +308,6 @@ pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::
         return Err(Stop::Failed("the connector's stream or topic changed since it was linked: link it again through roll's API".into()));
     }
     let Some(streams) = cluster.config.streams.clone() else { return Err(Stop::Failed("roll streams aren't reachable from this node".into())) };
-    // A stream sync is no use of the cluster: it doesn't keep it awake (`Syncs::only_streams`).
-    let syncs = &cluster.xpack.connector_syncs;
-    syncs.streams.lock().insert(cid.to_string());
-    syncs.yielding.store(false, std::sync::atomic::Ordering::SeqCst);
     let start = match values.text("start").as_deref() {
         Some("latest") => Start::Latest,
         _ => Start::Earliest,
