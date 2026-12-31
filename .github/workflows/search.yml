@@ -59,7 +59,8 @@ jobs:
         with:
           key: ${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Building rolld takes more than the runner's memory: without this it is ended (exit 143).
+      # code-control, apps-control, roll-previews and search-control compile at the same time for rolld:
+      # about 17 GB, which fills the runner's 16 GB and nearly all of its own 3 GB of swap.
       - name: Swap
         run: scripts/ci-swap.sh
       - name: The crates of search
