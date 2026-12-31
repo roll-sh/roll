@@ -263,7 +263,7 @@ export interface Bucket {
   created_at: number;
   parent: { id: string; name: string; at: number } | null;
   branches: string[];
-  /** Of its own account: they keep it from being deleted. Not in a list of buckets, nor for an IAM user. */
+  /** Of its own account: they keep it from being deleted. Not in a list of buckets, nor for an IAM user who may not list them. */
   access_points?: AccessPoint[];
   objects: number;
   bytes: number;

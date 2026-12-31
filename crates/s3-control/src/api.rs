@@ -194,11 +194,11 @@ async fn create_bucket(State(c): State<AppState>, Acct(a): Acct, JsonBody(r): Js
     Ok(Json(c.bucket_view(&b)))
 }
 
-async fn show_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, Path(name): Path<String>) -> ApiResult<Value> {
+async fn show_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, lists: Option<axum::Extension<crate::console::ListsAccessPoints>>, Path(name): Path<String>) -> ApiResult<Value> {
     let b = c.bucket_in(&a, &name)?;
     let mut v = c.bucket_view(&b);
     // (An IAM user may see the bucket and not its access points.)
-    if user.is_none() {
+    if user.is_none() || lists.is_some() {
         v["access_points"] = json!(c.store.attached(&b.account_id, &b.name)?);
     }
     Ok(Json(v))

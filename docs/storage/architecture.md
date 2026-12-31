@@ -1559,7 +1559,8 @@ GET    /v1/storage/sends[?after=]                → { sends: [{ kind: "logging"
 Bucket = { id, name, region, public, recover_days, created_at,
            parent: { id, name, at } | null, branches: [string],
            access_points?: [{ name, object_lambda: [string] /* those built on it */ }]
-                           /* of its own account; only in GET /buckets/{name}, and not for an IAM user */,
+                           /* of its own account; only in GET /buckets/{name}, for an IAM user
+                              only with s3:ListAccessPoints */,
            objects, bytes, trash_bytes, cors: CorsRule[], lifecycle: LifecycleRule[],
            tags: Record<string,string>, website: Website | null,
            versioning: "Enabled" | "Suspended" | null,
