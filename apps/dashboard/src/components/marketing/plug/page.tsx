@@ -37,7 +37,7 @@ function OffFor({ since }: { since: number }) {
  * more thing a Redis does that you can try (docs/marketing.md, "The Redis page"). The header and
  * the footer come in from the route, since they go dark too.
  */
-export function RedisPlug({ header, children, footer }: { header?: ReactNode; children?: ReactNode; footer?: ReactNode }) {
+export function RedisPlug({ header, footer }: { header?: ReactNode; footer?: ReactNode }) {
   const [keys] = useState(() => new Keys());
   const root = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
@@ -129,7 +129,6 @@ export function RedisPlug({ header, children, footer }: { header?: ReactNode; ch
           <Second keys={keys} />
           <Line />
           <End keys={keys} />
-          {children}
         </main>
         {footer}
       </div>

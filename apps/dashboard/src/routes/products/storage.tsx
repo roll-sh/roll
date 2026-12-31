@@ -1,6 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
-import { ProductRelated } from "@/components/marketing/product-page";
 import { StorageDesk } from "@/components/marketing/storage-page/page";
 import { pageHead } from "@/lib/head";
 import { productBySlug } from "@/lib/marketing";
@@ -22,7 +21,6 @@ function StoragePage() {
       <MarketingHeader />
       <main className="flex-1">
         <StorageDesk start={p.dashboard ?? "/dashboard"} />
-        <ProductRelated p={p} />
       </main>
       <MarketingFooter />
     </>

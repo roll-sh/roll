@@ -1,10 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useRef } from "react";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
-import { ProductRelated } from "@/components/marketing/product-page";
 import { DayHeader, TasksDay } from "@/components/marketing/tasks-day/page";
 import { pageHead } from "@/lib/head";
-import { productBySlug } from "@/lib/marketing";
 
 /** The tasks page has a page of its own, as the agents page does. */
 export const Route = createFileRoute("/products/tasks")({
@@ -25,7 +23,6 @@ function TasksPage() {
       </DayHeader>
       <main className="flex-1">
         <TasksDay header={header} />
-        <ProductRelated p={productBySlug("tasks")!} />
       </main>
       <MarketingFooter showInstall={false} />
     </>

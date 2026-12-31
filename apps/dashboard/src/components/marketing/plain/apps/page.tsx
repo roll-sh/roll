@@ -1,5 +1,4 @@
 import { productBySlug } from "@/lib/marketing";
-import { ProductRelated } from "../../product-page";
 import { Look, Opening, PlainPage } from "../kit";
 import { Folder } from "./folder";
 import { Name } from "./name";
@@ -19,7 +18,6 @@ export function AppsPage() {
       <Folder />
       <Traffic />
       <Look at="middle" shot="service" title="Who came, and what you put online." />
-      <ProductRelated p={productBySlug("apps")!} />
       <Name />
     </PlainPage>
   );

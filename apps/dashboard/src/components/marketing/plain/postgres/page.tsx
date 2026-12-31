@@ -1,5 +1,4 @@
 import { productBySlug } from "@/lib/marketing";
-import { ProductRelated } from "../../product-page";
 import { Ending, Heads, Look, Opening, PlainPage } from "../kit";
 import { Connect } from "./connect";
 import { Loose } from "./loose";
@@ -21,7 +20,6 @@ export function PostgresPage() {
       <Week />
       <Look shot="postgres" title="See how busy it is, and every copy of it." />
       <Connect />
-      <ProductRelated p={p} />
       <Ending title={"Go on. It’s\u00a0only a\u00a0copy."}>
         <Heads />
       </Ending>
