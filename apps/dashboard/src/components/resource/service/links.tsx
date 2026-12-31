@@ -58,7 +58,7 @@ export function useLinks(of: Vars) {
     setBusy(false);
   };
   const unlink = async (l: Link) => {
-    const what = l.kind === "service" ? "" : " The login it made for this service ends too.";
+    const what = l.kind === "service" ? "" : " The login it made for this app ends too.";
     if (!(await confirmAction(`Unlink ${named(l)}? ${service} runs without ${l.vars.length ? some(l.vars) : "what it gives"} from its next deploy.${what}`, { action: "Unlink", danger: true }))) return;
     await run(async () => (await appsApi.unlink(id, l.kind, l.ref), `${named(l)} isn't linked any more`), `Couldn't unlink ${named(l)}`);
   };

@@ -2420,12 +2420,36 @@ pub struct DeployRef {
     pub id: String,
     pub revision: Option<String>,
     pub created_at: i64,
+    #[serde(skip)]
+    pub made: Option<MadeWith>,
+}
+
+/// What a deployment's build found its app is made with, of its plan: a list or a canvas card
+/// shows its logo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MadeWith {
+    pub provider: String,
+    #[serde(default)]
+    pub framework: Option<String>,
+}
+
+impl MadeWith {
+    /// From a deployment's plan as it's stored. None without one, or one that doesn't say.
+    pub fn read(plan: Option<&str>) -> Option<MadeWith> {
+        serde_json::from_str(plan?).ok()
+    }
+
+    pub fn of(d: &Deployment) -> Option<MadeWith> {
+        MadeWith::deserialize(d.plan.as_ref()?).ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LatestRef {
     pub id: String,
     pub status: DeployStatus,
+    #[serde(skip)]
+    pub made: Option<MadeWith>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2435,6 +2459,9 @@ pub struct EnvironmentSummary {
     pub url: Option<String>,
     pub active: Option<DeployRef>,
     pub latest: Option<LatestRef>,
+    /// What its build found it's made with: what runs, else its newest deployment's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<MadeWith>,
     /// What wants its owner's eye, for a list or a canvas card (Render's, Railway's): a crash loop,
     /// the project capped by its spend limit, maintenance, its latest deploy failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]

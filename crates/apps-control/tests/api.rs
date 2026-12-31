@@ -1707,6 +1707,12 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
     assert_eq!(d1["status"], "active", "{d1}");
     assert_eq!(d1["revision"], "a1a1a1a1a1a1");
     assert_eq!(d1["plan"]["provider"], "node", "{d1}");
+    // A list and one environment say what it's made with, for its logo, and nothing else of the plan.
+    let made = json!({"provider": "node", "framework": d1["plan"]["framework"]});
+    let (_, list) = call(&w.api, "GET", &format!("/v1/apps/services?project={}", w.project), None).await;
+    assert!(list.as_array().unwrap().iter().any(|s| s["id"] == id.as_str() && s["environments"][0]["plan"] == made), "{list}");
+    let (_, one) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(one["plan"], made, "{one}");
     let steps: Vec<&str> = d1["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
     assert_eq!(steps, ["build", "rollout", "live"], "{d1}");
     // Its build's steps, read from BuildKit's lines: how long each took, which its cache answered.

@@ -115,7 +115,7 @@ export function SourcePicker({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={walkArrows}>
-      <MakeHead title="New service" sub={sub} onClose={onClose} />
+      <MakeHead title="New app" sub={sub} onClose={onClose} />
       <SearchField ref={input} value={q} onChange={setQ} onEnter={first} placeholder="Find a repository, or paste a Git URL or an image" label="Find a repository, or paste a Git URL or an image" />
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5 [scrollbar-width:none]">
         {url && <PickRow mark={<RepoMark host="git" />} title={<span className="font-medium">Deploy this Git URL</span>} sub={url} onClick={() => onGit(url)} />}

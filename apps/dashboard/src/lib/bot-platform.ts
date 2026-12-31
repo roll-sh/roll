@@ -78,7 +78,7 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
   const danger = p.action === "delete" || p.action === "reveal" || /\b(delete|reveal)\b/.test(p.call?.covers ?? "");
   const base = { name: p.resource, apart: false, to: null, project: null, environment: p.environment ?? null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, reveals: false, danger };
   const lend = LEND.exec(summary);
-  if (lend) return { ...base, verb: "Lend", thing: thing(lend[1]), name: lend[2], to: `to service ${lend[3]}`, hidden: true };
+  if (lend) return { ...base, verb: "Lend", thing: thing(lend[1]), name: lend[2], to: `to app ${lend[3]}`, hidden: true };
   const bot = /^@(\S+) asks to:/.exec(r.title)?.[1];
   const what = thing(p.product);
   const does = p.call?.does;

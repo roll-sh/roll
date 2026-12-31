@@ -16,7 +16,11 @@ name: release-desktop
 # without both. The credentials are secrets of the environment `desktop-release`, which only
 # `desktop-v*` tags may use: CSC_LINK (the certificate, a base64 .p12) and CSC_KEY_PASSWORD, and an
 # App Store Connect key, APPLE_API_KEY_P8 (the file's text), APPLE_API_KEY_ID and APPLE_API_ISSUER.
-# The Windows installer isn't signed yet.
+#
+# The Windows app, the CLI in it, its uninstaller and its installers are signed in Azure Artifact
+# Signing (the account `mindroot`, its certificate profile `roll-desktop`), where the key stays. Nothing
+# secret is kept for it: Azure takes GitHub's own token, and only from that environment on a
+# `desktop-v*` tag. The environment's variables AZURE_CLIENT_ID and AZURE_TENANT_ID name who signs.
 #
 # A pull request that touches the app packages everything, unsigned, and publishes nothing: its
 # installers are the run's artifacts.
@@ -47,11 +51,16 @@ jobs:
           - { os: win, runner: windows-latest }
           - { os: linux, runner: ubuntu-22.04 }
     runs-on: ${{ matrix.runner }}
-    environment: ${{ github.event_name == 'push' && matrix.os == 'mac' && 'desktop-release' || '' }}
+    environment: ${{ github.event_name == 'push' && matrix.os != 'linux' && 'desktop-release' || '' }}
     permissions:
       contents: read
       attestations: read
+      # What Azure signs the Windows app for. Outside the environment it opens nothing.
+      id-token: write
     timeout-minutes: 60
+    env:
+      # The name on the Windows certificate.
+      PUBLISHER: Mindroot Ltd
     defaults:
       run:
         shell: bash
@@ -87,7 +96,7 @@ jobs:
         if: matrix.os == 'linux'
         run: sudo apt-get update -q && sudo apt-get install -qy rpm libarchive-tools
       - name: Package
-        if: matrix.os != 'mac' || github.event_name != 'push'
+        if: matrix.os == 'linux' || github.event_name != 'push'
         working-directory: apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -110,6 +119,41 @@ jobs:
           (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY")
           unset APPLE_API_KEY_P8
           pnpm exec electron-builder --mac --x64 --arm64 --publish never
+      - name: Sign in to Azure
+        if: matrix.os == 'win' && github.event_name == 'push'
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      # The publisher's name goes in the app too: its updater refuses an installer signed by anyone else.
+      - name: Package and sign
+        if: matrix.os == 'win' && github.event_name == 'push'
+        working-directory: apps/desktop
+        run: |
+          pnpm exec electron-builder --win --x64 --arm64 --publish never \
+            -c.forceCodeSigning=true \
+            -c.win.azureSignOptions.publisherName="$PUBLISHER" \
+            -c.win.azureSignOptions.endpoint=https://eus.codesigning.azure.net/ \
+            -c.win.azureSignOptions.codeSigningAccountName=mindroot \
+            -c.win.azureSignOptions.certificateProfileName=roll-desktop
+      - name: Windows knows who made it
+        if: matrix.os == 'win' && github.event_name == 'push'
+        working-directory: apps/desktop/release
+        shell: pwsh
+        run: |
+          $files = @(Get-Item roll-*.exe) + @(Get-ChildItem win-unpacked, win-arm64-unpacked -Recurse -Filter *.exe)
+          if ($files.Count -lt 6) { throw "only $($files.Count) programs to check" }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature $file.FullName
+            $name = if ($signature.SignerCertificate) { $signature.SignerCertificate.GetNameInfo('SimpleName', $false) }
+            "$($signature.Status)  $name  $($file.Name)"
+            # Without a timestamp it would stop being valid with the certificate, which lasts three days.
+            if ($signature.Status -ne 'Valid' -or $name -ne $env:PUBLISHER -or -not $signature.TimeStamperCertificate) {
+              throw "$($file.FullName): $($signature.StatusMessage)"
+            }
+          }
+          if (-not (Select-String -SimpleMatch $env:PUBLISHER win-unpacked/resources/app-update.yml)) { throw 'app-update.yml names no publisher' }
       - name: A Mac would open it
         if: matrix.os == 'mac' && github.event_name == 'push'
         working-directory: apps/desktop/release
