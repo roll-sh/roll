@@ -24,9 +24,11 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: '0'
 
+# No job here keeps a build cache: all end in time without one, and GitHub's room for caches is the
+# merge gate's (ci.yml).
 jobs:
   # What `scripts/test-search.sh --force --unit` runs, in parts side by side, each on a machine of its
-  # own: in one job it doesn't end within an hour without a cache. A check added there goes here too.
+  # own: in one job it doesn't end within an hour. A check added there goes here too.
   # The tests go on after a red one (`--no-fail-fast`), so that it hides no other.
   unit:
     name: unit (${{ matrix.part }})
@@ -45,7 +47,7 @@ jobs:
           - part: cli
             run: cargo test --no-fail-fast -p roll-cli --bins --test search
     runs-on: ubuntu-latest
-    # Without a cache the longest part takes about half of this.
+    # The longest part takes about half of this.
     timeout-minutes: 60
     env:
       # Nothing the build makes is run, so it does without what only a backtrace needs.
@@ -56,10 +58,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST }}
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # code-control, apps-control, roll-previews and search-control compile at the same time for rolld:
       # about 17 GB, which fills the runner's 16 GB and nearly all of its own 3 GB of swap.
       - name: Swap
@@ -90,15 +88,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Elasticsearch's rest-resources zip is downloaded at test time into target/ (never
       # committed: it isn't Apache-licensed); OpenSearch's suite is a sparse clone.
       - name: YAML REST suites against search-dev
         run: |
-          # A cached target/ may hold an old report; a run that fails early must not reuse it.
-          rm -f target/search-yaml/roll.json target/search-yaml/roll-opensearch.json
           ROLL_JOBS=4 scripts/search-yaml-suites.sh roll --max-failures 1000000 || true
           ROLL_JOBS=4 scripts/search-yaml-suites.sh roll-os --max-failures 1000000 || true
       - name: Pass counts at or above docs/search/compatibility.md
@@ -130,9 +123,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Elasticsearch 9.5.5
         run: |
           docker run -d --name roll-search-es-ref -m 3g -p 127.0.0.1:9200:9200 \
@@ -164,9 +154,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Client matrix
         run: tests/search/clients/run.sh
       - uses: actions/upload-artifact@v4
@@ -190,9 +177,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: S3 object store (SeaweedFS)
         run: |
           docker run -d --name seaweed -p 8333:8333 chrislusf/seaweedfs server -s3
