@@ -447,6 +447,7 @@ impl Session {
     fn lit_bind(&mut self, generic: &Node, types: Vec<DataType>, path: &crate::catalog::names::RawPath) -> (Option<Bound>, Vec<SizeRead>) {
         let (bound, reads) = crate::sql::literals::recording(|| {
             self.with_ctx_path(&[], Some(path.clone()), |ctx| {
+                let _own = ctx.own_planning();
                 let (bq, unplanned) = analyzed_bound(Binder::new(ctx, types).analyze_statement(generic)?, ctx)?;
                 Ok(Bound { bq, unplanned })
             })
@@ -457,7 +458,10 @@ impl Session {
     /// `u`'s statement planned again, and what the planner read.
     fn lit_replan(&mut self, u: &Analyzed, path: &crate::catalog::names::RawPath) -> (Option<BoundQuery>, Vec<SizeRead>) {
         let (bound, reads) =
-            crate::sql::literals::recording(|| self.with_ctx_path(&[], Some(path.clone()), |ctx| u.plan(ctx)));
+            crate::sql::literals::recording(|| self.with_ctx_path(&[], Some(path.clone()), |ctx| {
+                let _own = ctx.own_planning();
+                u.plan(ctx)
+            }));
         let mut bound = bound.ok().filter(|_| !reads.contains(&SizeRead::Data));
         if let Some(bq) = &mut bound {
             bq.procs.ends = reads.iter().any(|r| matches!(r, SizeRead::End(_)));
