@@ -123,6 +123,10 @@ async fn json_access_lines_have_the_route_and_no_secrets() {
     assert_eq!((a["method"].as_str(), a["status"].as_u64(), a["product"].as_str(), a["level"].as_str()), (Some("GET"), Some(status as u64), Some("code"), Some("INFO")));
     assert!(a["duration_ms"].is_number() && a["ttfb_ms"].is_number() && a["bytes"].is_u64(), "{a}");
     assert_eq!(a["_aws"]["CloudWatchMetrics"][0]["Namespace"], "RollCloud");
+    // And how late its runtime was while it stopped, once.
+    let stopped: Vec<Value> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["msg"] == "stopped").collect();
+    assert_eq!(stopped.len(), 1, "{lines:#?}");
+    assert!(["RuntimeLate", "late_over_50_ms", "stop_ms"].iter().all(|n| stopped[0][*n].is_u64()) && stopped[0]["_aws"].is_object(), "{}", stopped[0]);
 }
 
 /// A mock OpenAI embeddings server on a free loopback port: every request's `Authorization`.

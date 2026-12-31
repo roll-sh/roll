@@ -16,6 +16,8 @@
 //!
 //! The cluster's lease counters ([`roll_cluster::Stats`]) go out every minute, and once more
 //! after a drain, as `Handoffs`, `HandoffFailures`, `LeaseTakeovers` and `LeasesFenced`.
+//!
+//! A process that was asked to stop says at its end how late its runtime was meanwhile (`RuntimeLate`).
 
 use axum::body::Body;
 use axum::extract::{MatchedPath, Request};
@@ -27,8 +29,8 @@ use http_body::{Frame, SizeHint};
 use serde_json::{Map, Value, json};
 use std::io::Write as _;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
@@ -561,6 +563,85 @@ impl ClusterMetrics {
         };
         write_line(line("INFO", "metrics", "cluster", Self::fields(self.cluster.node_id(), d)));
     }
+}
+
+// ---- a stop ----
+
+/// How late rolld's runtime is while the process stops: a task sleeps [`Stop::NAP`] again and again, and whatever it was late,
+/// all that waited on the runtime was too. Something that blocks its workers shows here, and so does a machine that has too much to
+/// do. A process that isn't asked to stop has none of this.
+struct Stop {
+    node: String,
+    began: Instant,
+    seen: Mutex<Seen>,
+}
+
+struct Seen {
+    /// When the task is to wake up next.
+    due: Instant,
+    most: Duration,
+    /// How often it was more than [`Stop::LATE`].
+    often: u32,
+    said: bool,
+}
+
+static STOP: OnceLock<Stop> = OnceLock::new();
+
+impl Stop {
+    const NAP: Duration = Duration::from_millis(5);
+    const LATE: Duration = Duration::from_millis(50);
+}
+
+impl Seen {
+    fn wakes(&mut self, now: Instant) {
+        let late = now.saturating_duration_since(self.due);
+        self.most = self.most.max(late);
+        self.often += u32::from(late > Stop::LATE);
+        self.due = now + Stop::NAP;
+    }
+}
+
+/// This process was asked to stop.
+pub fn stop_begins(node: &str) {
+    let began = Instant::now();
+    let seen = Mutex::new(Seen { due: began + Stop::NAP, most: Duration::ZERO, often: 0, said: false });
+    if STOP.set(Stop { node: node.into(), began, seen }).is_err() {
+        return;
+    }
+    tokio::spawn(async {
+        let stop = STOP.get().expect("it was set");
+        loop {
+            tokio::time::sleep(Stop::NAP).await;
+            stop.seen.lock().unwrap_or_else(|e| e.into_inner()).wakes(Instant::now());
+        }
+    });
+}
+
+/// The process ends, by itself or because its time is over: one line, if it was asked to stop.
+pub fn stop_ends() {
+    let Some(stop) = STOP.get() else { return };
+    let (most, often) = {
+        let mut seen = stop.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut seen.said, true) {
+            return;
+        }
+        // (The task may be late just now.)
+        seen.wakes(Instant::now());
+        (seen.most.as_millis() as u64, seen.often)
+    };
+    let took = stop.began.elapsed().as_millis() as u64;
+    if !json_on() {
+        tracing::info!(runtime_late_ms = most, late_over_50_ms = often, stop_ms = took, "stopped");
+        return;
+    }
+    let mut f = Map::new();
+    f.insert("node".into(), stop.node.as_str().into());
+    f.insert("service".into(), SERVICE.into());
+    f.insert("RuntimeLate".into(), most.into());
+    f.insert("late_over_50_ms".into(), often.into());
+    f.insert("stop_ms".into(), took.into());
+    f.insert("_aws".into(), emf(&[("RuntimeLate", "Milliseconds")], &[&["service"]]));
+    write_line(line("INFO", "metrics", "stopped", f));
 }
 
 // ---- roll secrets' metrics ----
