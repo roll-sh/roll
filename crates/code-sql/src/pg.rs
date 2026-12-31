@@ -9,7 +9,7 @@ use crate::{Error, Isolation, PgOptions, Result, ValueRef, translate};
 use bytes::{BufMut, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -242,6 +242,30 @@ pub struct Opened {
     pub handed: u64,
     /// How long they took to log in, all together. (Not the wait for a place.)
     pub took: Duration,
+    /// So often somebody had to wait for a connection, as the pool had none idle: for a place, a login or one that comes back.
+    pub waits: u64,
+    /// How long, all together.
+    pub waited: Duration,
+}
+
+impl Opened {
+    /// What came since `was`.
+    pub fn since(self, was: Opened) -> Opened {
+        Opened { connections: self.connections - was.connections, in_place: self.in_place - was.in_place, handed: self.handed - was.handed, took: self.took - was.took, waits: self.waits - was.waits, waited: self.waited - was.waited }
+    }
+}
+
+impl std::ops::AddAssign for Opened {
+    fn add_assign(&mut self, more: Opened) {
+        *self = Opened { connections: self.connections + more.connections, in_place: self.in_place + more.in_place, handed: self.handed + more.handed, took: self.took + more.took, waits: self.waits + more.waits, waited: self.waited + more.waited };
+    }
+}
+
+/// The longest that somebody waited for a connection of each pool since this was asked last.
+static LONGEST: Mutex<BTreeMap<Arc<str>, Duration>> = Mutex::new(BTreeMap::new());
+
+pub fn longest_waits() -> BTreeMap<Arc<str>, Duration> {
+    std::mem::take(&mut *LONGEST.lock())
 }
 
 static OPENED: Mutex<BTreeMap<Arc<str>, Opened>> = Mutex::new(BTreeMap::new());
@@ -433,6 +457,23 @@ impl Pool {
     }
 
     fn get(&self) -> Result<Lease<'_>> {
+        let (began, mut waits) = (Instant::now(), false);
+        let got = self.get_one(&mut waits);
+        if waits {
+            let waited = began.elapsed();
+            self.inner.counts(|o| {
+                o.waits += 1;
+                o.waited += waited;
+            });
+            let mut longest = LONGEST.lock();
+            let its = longest.entry(self.inner.schema.clone()).or_default();
+            *its = waited.max(*its);
+        }
+        got
+    }
+
+    /// `waits`: none was idle.
+    fn get_one(&self, waits: &mut bool) -> Result<Lease<'_>> {
         let inner = &*self.inner;
         let most = waits_for(inner.opts.acquire_timeout);
         let turn = turn(most)?;
@@ -446,6 +487,7 @@ impl Pool {
                 }
                 st.open -= 1;
             }
+            *waits = true;
             if st.open < inner.opts.max_connections.max(1) {
                 st.open += 1;
                 let generation = st.generation;
@@ -1119,6 +1161,70 @@ struct Capacity {
     membership: Option<Arc<Cap>>,
     limit: usize,
     open: usize,
+    /// Who waits for a place. Only the first takes one: otherwise it would be chance who does, and one could wait for as long as others
+    /// come.
+    line: VecDeque<Waits>,
+    /// How many ever stood in it.
+    tickets: u64,
+    /// Connections that came back while somebody had waited for longer than [`PATIENT`]: the first in line's, and in no pool.
+    given: Vec<PgConn>,
+    /// How many connections came back while somebody waited.
+    back: u64,
+}
+
+/// For so long a pool that is asked without a break keeps its connections, whoever waits for one.
+const PATIENT: Duration = Duration::from_millis(100);
+
+struct Waits {
+    ticket: u64,
+    /// Before all that aren't.
+    ahead: bool,
+    /// From then on what comes back is theirs, whichever pool's it was.
+    due: Instant,
+}
+
+/// Where in a [`Cap`]'s line somebody begins to wait.
+#[derive(Clone, Copy, PartialEq)]
+enum Stands {
+    Last,
+    /// They were first already, and the connection that was closed for them leaves its place.
+    Again,
+    /// They have a connection that others wait for, and give it back once they got this one too: before all others, and at once.
+    HasOne,
+}
+
+impl Capacity {
+    fn new(limit: usize) -> Capacity {
+        Capacity { membership: None, limit: limit.max(1), open: 0, line: VecDeque::new(), tickets: 0, given: Vec::new(), back: 0 }
+    }
+
+    fn is_first(&self, me: &InLine) -> bool {
+        self.line.front().is_some_and(|w| w.ticket == me.ticket)
+    }
+
+    /// Whether somebody has waited for so long that the next one that comes back is theirs.
+    fn is_due(&self) -> bool {
+        let now = Instant::now();
+        self.line.iter().filter(|w| w.due <= now).count() > self.given.len()
+    }
+}
+
+/// A place in a [`Cap`]'s line, until it's dropped.
+struct InLine<'a> {
+    cap: &'a Cap,
+    ticket: u64,
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cap.state.lock();
+        state.line.retain(|w| w.ticket != self.ticket);
+        // Nobody is there to take them any more. (They close once the lock is free: that gives their places back.)
+        let nobodys = if state.line.is_empty() { std::mem::take(&mut state.given) } else { Vec::new() };
+        drop(state);
+        self.cap.freed.notify_all();
+        drop(nobodys);
+    }
 }
 
 struct Cap {
@@ -1228,7 +1334,7 @@ impl ConnectionLimit {
 
 impl Cap {
     fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(Capacity { membership: None, limit: limit.max(1), open: 0 }), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
+        Arc::new(Self { state: Mutex::new(Capacity::new(limit)), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
     }
 
     // Only the Postgres membership backend takes this slot. Register before
@@ -1272,43 +1378,61 @@ impl Cap {
         oldest.and_then(|(_, p)| p.give_idle())
     }
 
+    fn stand(&self, how: Stands) -> InLine<'_> {
+        let mut state = self.state.lock();
+        state.tickets += 1;
+        let (ticket, ahead) = (state.tickets, how != Stands::Last);
+        let at = if ahead { state.line.iter().take_while(|w| w.ahead).count() } else { state.line.len() };
+        let due = Instant::now() + if how == Stands::HasOne { Duration::ZERO } else { PATIENT };
+        state.line.insert(at, Waits { ticket, ahead, due });
+        InLine { cap: self, ticket }
+    }
+
     /// `server`: it isn't waited for while that is away. `login`: whoever asks can also use a connection that logged in so. `closed`: when
     /// one was closed for them already.
     fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>, login: Option<&Arc<Login>>, mut closed: Option<Instant>) -> Result<Place> {
         let deadline = Instant::now() + timeout;
         let mut wonders: Option<Wonders> = server.map(|s| s.wonders());
+        let me = self.stand(match closed {
+            Some(_) => Stands::Again,
+            None if HAS.with_borrow(|has| !has.is_empty()) => Stands::HasOne,
+            None => Stands::Last,
+        });
         loop {
             if let (Some(s), Some(w)) = (server, &mut wonders) {
                 s.here()?;
                 s.wonder(w);
             }
-            let too_many = {
+            // It takes a moment until the socket of one that was closed for them is gone: no second one is closed for the same caller
+            // meanwhile, and what comes back is left to the next.
+            let closes = closed.is_some_and(|at| at.elapsed() <= CLOSES_WITHIN);
+            let (first, too_many, given, back) = {
                 let mut state = self.state.lock();
-                if state.open < state.limit {
+                let first = state.is_first(&me);
+                let given = if first && !closes { state.given.pop() } else { None };
+                if first && given.is_none() && state.open < state.limit {
                     state.open += 1;
                     return Ok(Place::New(Slot(self.clone()), closed.is_some()));
                 }
-                state.open > state.limit
+                (first, state.open > state.limit, given, state.back)
             };
             // Full: take another pool's idle connection, or close it. No lock held: closing one gives its
-            // slot back, and a pool dropped here closes all of its own. It takes a moment until the
-            // socket has closed: no second one is closed for the same caller meanwhile.
-            if closed.is_none_or(|at| at.elapsed() > CLOSES_WITHIN) {
-                match self.longest_idle() {
+            // slot back, and a pool dropped here closes all of its own.
+            if first && !closes {
+                match given.or_else(|| self.longest_idle()) {
                     Some(c) if !too_many && login.is_some_and(|l| c.may_go_to(l)) => return Ok(Place::Idle(Box::new(c))),
                     other => closed = other.is_some().then(Instant::now),
                 }
             }
             let mut state = self.state.lock();
-            if state.open < state.limit {
+            if state.is_first(&me) && (!first || state.open < state.limit || !closes && (state.back != back || !state.given.is_empty())) {
                 continue;
             }
             let now = Instant::now();
             if now >= deadline {
                 return Err(Error::PoolTimeout(timeout));
             }
-            // Woken when a slot frees or a connection goes idle; and look again now and then,
-            // in case one went idle while nothing was waiting.
+            // Woken when a slot frees, a connection comes back or somebody leaves the line; and look again now and then.
             let retry = if closed.is_some() { Duration::from_millis(5) } else { LOOK_UP };
             self.freed.wait_until(&mut state, deadline.min(now + retry));
         }
@@ -1420,12 +1544,22 @@ impl Drop for Lease<'_> {
             st.open -= 1;
         } else {
             c.idle_since.set(Instant::now());
-            st.idle.push(c);
+            c.broken.set(c.generation < st.generation);
+            // (Never the other way round: a pool's lock is taken before the cap's.)
+            let due = self.pool.cap.as_ref().map(|cap| cap.state.lock()).filter(|state| state.is_due());
+            match due {
+                Some(mut state) => {
+                    st.open -= 1;
+                    state.given.push(c);
+                }
+                None => st.idle.push(c),
+            }
         }
         drop(st);
         self.pool.freed.notify_one();
-        // Another pool under the same cap may be waiting to close an idle connection.
+        // Another pool under the same cap may be waiting for it.
         if let Some(cap) = &self.pool.cap {
+            cap.state.lock().back += 1;
             cap.freed.notify_all();
         }
     }
