@@ -2217,7 +2217,7 @@ impl<'a> ExecCtx<'a> {
             // (Read as far as its kind needs, as ExecSetParamPlan does: an EXISTS initplan
             // stops at its first row. Every use of one subquery is of its one kind, so it
             // always asks for as many.)
-            let rows = Rc::new(collect(&s.plan, self, limit)?);
+            let rows = Rc::new(self.count_call(s, || collect(&s.plan, self, limit))?);
             self.subq_cache.borrow_mut().insert(s.id, rows.clone());
             return Ok(rows);
         }
@@ -2413,14 +2413,27 @@ impl<'a> ExecCtx<'a> {
             crate::sql::binder::may_compute_now()?;
         }
         if s.params.is_empty() {
-            return collect(&s.plan, self, limit);
+            return self.count_call(s, || collect(&s.plan, self, limit));
         }
         widths::passed_as_named(&s.plan, &s.params, self);
         let mut params = Vec::with_capacity(s.params.len());
         for p in &s.params {
             params.push(eval(p, row, self)?);
         }
-        self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit))
+        // (A STRICT function isn't called with a NULL among its arguments, all of them computed first: ExecEvalFuncExprStrict.)
+        if s.call.as_ref().is_some_and(|c| c.def.strict && params.iter().take(c.nargs).any(Value::is_null)) {
+            return Ok(Vec::new());
+        }
+        self.count_call(s, || self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit)))
+    }
+
+    /// `run`, which runs the statement of `s`; a SQL function's is counted by pg_stat_statements, one level down.
+    fn count_call(&self, s: &Subquery, run: impl FnOnce() -> Result<Vec<Row>>) -> Result<Vec<Row>> {
+        let Some((text, vars)) = s.call.as_ref().and_then(|c| c.pgss.as_ref()) else { return run() };
+        let started = std::time::Instant::now();
+        let rows = run()?;
+        crate::ext::pg_stat_statements::nested(self.sess, text, vars, rows.len() as u64, started.elapsed());
+        Ok(rows)
     }
 
     /// `collect` of a correlated SubPlan's plan under the outer row pushed now, through the
@@ -2566,7 +2579,9 @@ impl<'a> ExecCtx<'a> {
                     _ => None,
                 })
                 .collect();
-            if let Some(params) = params.filter(|p| p.len() == nkeys) {
+            // (A function's call computes every argument, one its statement doesn't read too.)
+            let all = |p: &Vec<usize>| s.call.is_none() || (0..s.params.len()).all(|i| p.contains(&i));
+            if let Some(params) = params.filter(|p| p.len() == nkeys && all(p)) {
                 let mut rows: HashMap<Vec<Value>, Vec<Row>> = HashMap::default();
                 for r in collect(&Arc::new(plan), self, None)? {
                     if r[..nkeys].iter().any(Value::is_null) {
@@ -2612,15 +2627,7 @@ impl<'a> ExecCtx<'a> {
                             h.rows.get(&key).cloned().unwrap_or_default()
                         })
                     }
-                    None => {
-                        let started = std::time::Instant::now();
-                        let rows = self.subquery_rows(s, row, Some(2))?;
-                        // pg_stat_statements: a SQL function's statement ran, one level down.
-                        if let Some((text, vars)) = s.call.as_ref().and_then(|c| c.pgss.as_ref()) {
-                            crate::ext::pg_stat_statements::nested(self.sess, text, vars, rows.len() as u64, started.elapsed());
-                        }
-                        rows
-                    }
+                    None => self.subquery_rows(s, row, Some(2))?,
                 };
                 if rows.len() > 1 {
                     return Err(Error::new(

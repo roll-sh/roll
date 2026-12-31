@@ -19328,24 +19328,6 @@ fn show_calls(e: Expr) -> Expr {
         return Expr::NullIf(Box::new(show_calls(l.clone())), Box::new(show_calls(r.clone())), def, ty);
     }
     match e {
-        Expr::Case {
-            operand: None,
-            whens,
-            else_: Some(el),
-            ty,
-        } if whens.len() == 1
-            && matches!(whens[0].1, Expr::Const(Value::Null, _))
-            && matches!(&*el, Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| {
-                let nulls: Vec<Expr> = s.params[..c.nargs.min(s.params.len())]
-                    .iter()
-                    .map(|p| Expr::IsNull(Box::new(p.clone()), false))
-                    .collect();
-                format!("{:?}", whens[0].0) == format!("{:?}", Expr::Or(nulls))
-            })) =>
-        {
-            let _ = ty;
-            show_calls(*el)
-        }
         Expr::Subquery(s) if s.call.is_some() => {
             let c = s.call.clone().unwrap();
             let args: Vec<Expr> = s

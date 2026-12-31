@@ -95,6 +95,7 @@ pub enum Joined {
 /// (`inline`) its body put in place of it.
 #[derive(Debug)]
 pub struct FnShow {
+    /// (A STRICT one's call is NULL where one of its arguments, each computed once, is: `ExecCtx::run_with_params`.)
     pub def: Arc<FuncDef>,
     pub nargs: usize,
     pub inline: bool,
@@ -1072,15 +1073,6 @@ impl Expr {
     /// Whether something in it may give a value for a NULL (contain_nonstrict_functions), of an expression as it is planned.
     fn answers_null(&self) -> bool {
         match self {
-            // (The call of a user's STRICT function: a CASE that leaves it out where an argument is NULL.)
-            Expr::Case { operand: None, whens, else_: Some(call), .. }
-                if let ([(Expr::Or(nulls), Expr::Const(Value::Null, _))], Expr::Subquery(s)) = (whens.as_slice(), &**call)
-                    && s.func.is_some()
-                    && s.call.as_ref().is_none_or(|c| c.def.strict)
-                    && nulls.iter().all(|n| matches!(n, Expr::IsNull(_, false))) =>
-            {
-                s.params.iter().any(Expr::answers_null)
-            }
             Expr::Call(d, ..) if !d.strict => true,
             Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| !c.def.strict) => true,
             Expr::ArrayOp { op, .. } if !op.strict => true,

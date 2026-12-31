@@ -3585,14 +3585,6 @@ impl<'b, 'a> Binder<'b, 'a> {
                 return self.user_fn_domain(&sq.call.as_ref()?.def);
             }
             Expr::Subquery(sq) => return self.sub_domains.get(&sq.id).copied(),
-            // A STRICT one: NULL for NULL arguments.
-            Expr::Case { whens, else_: Some(e), .. }
-                if whens.len() == 1
-                    && matches!(&whens[0], (Expr::Or(_), Expr::Const(Value::Null, _)))
-                    && matches!(&**e, Expr::Subquery(sq) if sq.call.is_some()) =>
-            {
-                return self.declared_domain_at(e, depth);
-            }
             Expr::Case { whens, else_, .. } => {
                 // (A missing ELSE is a NULL of unknown type: no common domain.)
                 let else_ = else_.as_deref()?;

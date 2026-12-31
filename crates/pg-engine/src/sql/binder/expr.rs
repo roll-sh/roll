@@ -10131,10 +10131,6 @@ impl Binder<'_, '_> {
         let plan = Arc::new(self.sql_fn_plan(&fdef, at, plan, Some((crate::sql::plan::SqlFnPlace::Scalar, &coerced))));
         let nargs = coerced.len();
         let mut params = coerced;
-        let args_null: Vec<Expr> = params
-            .iter()
-            .map(|p| Expr::IsNull(Box::new(p.clone()), false))
-            .collect();
         if params.is_empty() && fdef.volatility == 'v' {
             // A volatile call runs every time, not once per statement like an uncorrelated subquery.
             params.push(Expr::Const(Value::Null, DataType::Int4));
@@ -10249,17 +10245,6 @@ impl Binder<'_, '_> {
                         Err(err) => self.fold_failed(&sub, err)?,
                     },
                 }
-            }
-        }
-        if fdef.strict {
-            // STRICT: NULL in → NULL out without running the body.
-            if !args_null.is_empty() {
-                return Ok(Expr::Case {
-                    operand: None,
-                    whens: vec![(Expr::Or(args_null), Expr::Const(Value::Null, ret.clone()))],
-                    else_: Some(Box::new(sub)),
-                    ty: ret,
-                });
             }
         }
         Ok(sub)
