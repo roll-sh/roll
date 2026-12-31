@@ -1928,8 +1928,8 @@ impl Postgres {
                 let signer = signer.clone();
                 Box::pin(async move {
                     let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
-                    let io = roll_edge::splice::connect(&to.node, &signer, &hop).await?;
-                    Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                    let (io, says) = roll_edge::splice::connect_asking(&to.node, &signer, &hop).await?;
+                    Ok(pg_control::cluster::Reached { io: Box::new(io), says })
                 })
             }),
         )

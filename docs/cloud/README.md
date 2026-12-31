@@ -271,7 +271,8 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   copies both ways. A node waits a bounded time for the owner: 1 s for the connection, 5 s for
   the hop. Until then nothing of the client's was sent, so the product asks again who the owner
   is, for about a lease, and then closes the connection; after the first byte it is never sent
-  to another. A connection that was passed on ends once the owner's node is gone
+  to another. (Postgres' owner says first whether it takes a connection, `pg_proxy::passed`: until a compute may have had
+  the client's start, it can go to the next.) A connection that was passed on ends once the owner's node is gone
   (`roll_cluster::Cluster::attach`: no member, and no answer from it, 9 to 14 s after it died),
   and the client comes back. However many wait for an owner, a node asks the lease store for it once at
   a time and each answer holds for a tenth of a second or a little longer (`Cluster::route_async`). The owner hands the stream to the handler its product registered:
