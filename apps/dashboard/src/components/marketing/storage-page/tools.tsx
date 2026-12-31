@@ -56,7 +56,7 @@ export function Tools({ start }: { start: string }) {
             ))}
           </div>
           <Link href={start} className="st-go">
-            Create a bucket
+            Get started
           </Link>
         </div>
         <div className="st-tools-r">

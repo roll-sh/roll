@@ -323,6 +323,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
+    status: "You can’t make a bucket on roll.sh yet: we’re trying it out ourselves first.",
     dashboard: "/dashboard",
   },
   {
@@ -433,6 +434,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
+    status: "You can’t use Tasks on roll.sh yet: we’re trying it out ourselves first.",
     dashboard: "/dashboard",
   },
   {

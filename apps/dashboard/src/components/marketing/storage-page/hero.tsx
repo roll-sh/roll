@@ -6,7 +6,7 @@ import { useStage } from "./use-stage";
 const ARROWS: Record<string, [number, number] | undefined> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
 /** The first screen: a desk covered in files, the headline lying on it, and Juno in the bin. */
-export function Hero({ start }: { start: string }) {
+export function Hero({ start, note }: { start: string; note?: string }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const files = useRef<HTMLDivElement>(null);
   const [said, setSaid] = useState<string | null>(null);
@@ -68,9 +68,12 @@ export function Hero({ start }: { start: string }) {
         ))}
       </div>
       <div className="st-slip">
-        <p>roll keeps every file you delete or overwrite for seven days. It speaks Amazon S3’s API, so your tools stay the same.</p>
+        <div>
+          <p>roll keeps every file you delete or overwrite for seven days. It speaks Amazon S3’s API, so your tools stay the same.</p>
+          {note && <p className="st-note">{note}</p>}
+        </div>
         <Link href={start} className="st-go">
-          Create a bucket
+          Get started
         </Link>
         <p className="st-say" aria-live="polite">
           {said ?? (

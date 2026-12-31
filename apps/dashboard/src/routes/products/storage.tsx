@@ -20,7 +20,7 @@ function StoragePage() {
     <>
       <MarketingHeader />
       <main className="flex-1">
-        <StorageDesk start={p.dashboard ?? "/dashboard"} />
+        <StorageDesk start={p.dashboard ?? "/dashboard"} note={p.status} />
       </main>
       <MarketingFooter />
     </>

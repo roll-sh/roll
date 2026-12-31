@@ -1,8 +1,9 @@
 import { File, Folder as FolderIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Logo } from "@/lib/logos";
 import { BOTS } from "../../bots";
 import { LiveBot } from "../../building/live-bot";
+import { still } from "../../building/ticker";
 import { useByItself, useScript } from "../../secrets-page/script";
 import { Logos, MAIN, Part } from "../kit";
 
@@ -51,6 +52,11 @@ export function Folder() {
     run();
   };
   useByItself(scene, 1000, run);
+  // Nothing plays by itself under reduced motion: it stands there done.
+  useEffect(() => {
+    if (still()) run();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const live = step === LAST;
 
   return (

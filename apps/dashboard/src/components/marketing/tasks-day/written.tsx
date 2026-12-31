@@ -1,4 +1,5 @@
 import { Link } from "@/components/link";
+import { productBySlug } from "@/lib/marketing";
 import type { Day } from "./day";
 import { command, hhmm } from "./job";
 
@@ -76,6 +77,7 @@ export function Written({ day, zone }: { day: Day | null; zone: string }) {
         <Link href="/dashboard" className="td-go">
           Get started
         </Link>
+        {productBySlug("tasks")?.status && <p>{productBySlug("tasks")?.status}</p>}
         <p>Now and then a call arrives twice, so your code should be able to handle a repeat.</p>
         <p>
           The commands go to your own Tasks server: its address in <code>ROLL_TASKS_URL</code> and an API key in <code>ROLL_TASKS_TOKEN</code>.
