@@ -1208,3 +1208,215 @@ async fn a_pushed_stream_is_delivered_by_the_node_that_takes_the_service_over() 
     }
     drop(dead);
 }
+
+/// A product that gives each link a key of its own, and may be away, or not answer, when one is to be ended.
+#[derive(Default)]
+struct Keys {
+    made: std::sync::atomic::AtomicUsize,
+    alive: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+    away: std::sync::atomic::AtomicBool,
+    silent: std::sync::atomic::AtomicBool,
+    /// Done with what the next link is given, before it's given.
+    first: parking_lot::Mutex<Option<First>>,
+}
+
+type First = Box<dyn FnOnce(&apps_control::integrations::Minted) + Send>;
+
+#[async_trait::async_trait]
+impl Resources for Keys {
+    async fn link_vars(&self, _: apps_control::model::LinkKind, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(vec![("ELASTICSEARCH_URL".into(), "https://logs.search.roll.test".into())])
+    }
+    async fn link(&self, _: apps_control::model::LinkKind, _: &str, _: &str, _: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
+        let key = format!("key-{}", self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        self.alive.lock().insert(key.clone());
+        let minted = apps_control::integrations::Minted { vars: vec![("ELASTICSEARCH_API_KEY".into(), format!("{key}-secret"))], kept: key };
+        if let Some(first) = self.first.lock().take() {
+            first(&minted);
+        }
+        Ok(Some(minted))
+    }
+    async fn unlink(&self, _: apps_control::model::LinkKind, _: &str, kept: &str) -> anyhow::Result<()> {
+        if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        anyhow::ensure!(!self.away.load(std::sync::atomic::Ordering::SeqCst), "the product is away");
+        self.alive.lock().remove(kept);
+        Ok(())
+    }
+}
+
+impl Keys {
+    fn alive(&self) -> Vec<String> {
+        self.alive.lock().iter().cloned().collect()
+    }
+}
+
+/// Fleet, product, service id and the path of its link, which is made.
+async fn linked(nodes: usize) -> (Fleet, Arc<Keys>, String, String) {
+    let keys = Arc::new(Keys::default());
+    let mut f = fleet_on(0, None).await;
+    f.resources = Some(keys.clone());
+    for i in 0..nodes {
+        f.join(&format!("n{i}")).await;
+    }
+    let (st, svc) = call(&f.nodes[0].api, "POST", "/v1/apps/services", Some(json!({ "project": f.project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/apps/services/{id}/links/search/logs");
+    let (st, l) = call(&f.nodes[0].api, "PUT", &path, Some(json!({}))).await;
+    assert_eq!((st, keys.alive()), (StatusCode::OK, vec!["key-0".to_string()]), "{l}");
+    (f, keys, id, path)
+}
+
+const HOUR: i64 = 3_600_000;
+
+/// Unlinked while the product is away, and linked again meanwhile: the old key ends once the product is back, though the node
+/// that had the service is gone and nobody calls it, and the new one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlinked_key_ends_once_its_product_is_back_and_the_new_one_stays() {
+    let (mut f, keys, id, path) = linked(2).await;
+    keys.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(call(&f.nodes[0].api, "DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&f.nodes[0].api, "PUT", &path, Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(keys.alive(), ["key-0", "key-1"]);
+    let key = apps_control::lease_key(&id);
+    let owner = f.nodes.iter().position(|n| n.apps.deps.cluster.owns(&key)).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    keys.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    let left = &f.nodes[0];
+    for _ in 0..400 {
+        left.apps.revoke_pass(code_sql::now_ms() + 2 * HOUR).await;
+        if keys.alive().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(keys.alive(), ["key-1"]);
+    assert!(!left.apps.deps.cluster.owns(&key), "nobody had to take the service for it");
+}
+
+/// The service is deleted for good while the product is away: its project hears after an hour, once, and the key ends later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_services_key_ends_too_and_its_project_hears() {
+    let (f, keys, id, _) = linked(1).await;
+    let got = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+    let g = got.clone();
+    let router = axum::Router::new().route("/hook", axum::routing::post(move |axum::Json(b): axum::Json<Value>| async move { g.lock().push(b) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let n = &f.nodes[0];
+    let (st, t) = call(&n.api, "POST", &format!("/v1/apps/projects/{}/notifications", f.project), Some(json!({ "url": format!("http://{at}/hook"), "events": ["link.revoke_failed"] }))).await;
+    assert!(st.is_success(), "{t}");
+    keys.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(call(&n.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(call(&n.api, "GET", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NOT_FOUND);
+    let now = code_sql::now_ms();
+    for h in 1..=3 {
+        n.apps.revoke_pass(now + 2 * h * HOUR).await;
+    }
+    assert_eq!(keys.alive(), ["key-0"]);
+    for _ in 0..400 {
+        if !got.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let said = got.lock().clone();
+    assert_eq!(said.len(), 1, "once: {said:?}");
+    assert!(said[0].to_string().contains(&id) && said[0].to_string().contains("search logs") && !said[0].to_string().contains("key-0"), "which, and never the key: {}", said[0]);
+    keys.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    n.apps.revoke_pass(now + 9 * HOUR).await;
+    assert!(keys.alive().is_empty());
+}
+
+/// Whoever unlinks goes away while the product doesn't answer: nobody else tries just then, and it ends minutes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlink_nobody_waits_for_is_finished() {
+    let (f, keys, id, path) = linked(1).await;
+    keys.silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (api, p) = (f.nodes[0].api.clone(), path.clone());
+    let asked = tokio::spawn(async move { call(&api, "DELETE", &p, None).await });
+    let links = format!("/v1/apps/services/{id}/links");
+    for _ in 0..400 {
+        if call(&f.nodes[0].api, "GET", &links, None).await.1 == json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!asked.is_finished());
+    asked.abort();
+    keys.silent.store(false, std::sync::atomic::Ordering::SeqCst);
+    let now = code_sql::now_ms();
+    f.nodes[0].apps.revoke_pass(now).await;
+    assert_eq!(keys.alive(), ["key-0"], "it's claimed");
+    f.nodes[0].apps.revoke_pass(now + 301_000).await;
+    assert!(keys.alive().is_empty());
+}
+
+/// A service goes to another owner while the product is away: who gets it hears nothing of what its old owner used, and the
+/// old owner does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_services_old_key_is_its_old_owners_to_hear_of() {
+    let (f, keys, id, _) = linked(1).await;
+    let n = &f.nodes[0];
+    let theirs = f.ws.create("usr_bob", "theirs", "", None).unwrap().id;
+    let got = Arc::new(parking_lot::Mutex::new(Vec::<(String, Value)>::new()));
+    let g = got.clone();
+    let router = axum::Router::new().route("/{to}", axum::routing::post(move |axum::extract::Path(to): axum::extract::Path<String>, axum::Json(b): axum::Json<Value>| async move { g.lock().push((to, b)) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    for (p, to) in [(&f.project, "old"), (&theirs, "new")] {
+        let (st, t) = call(&n.api, "POST", &format!("/v1/apps/projects/{p}/notifications"), Some(json!({ "url": format!("http://{at}/{to}"), "events": ["link.revoke_failed"] }))).await;
+        assert!(st.is_success(), "{t}");
+    }
+    keys.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, t) = call(&n.api, "POST", &format!("/v1/apps/services/{id}/transfer"), Some(json!({ "project": theirs }))).await;
+    let (st, moved) = call(&n.api, "POST", &format!("/v1/apps/transfers/{}/accept", t["id"].as_str().unwrap_or_else(|| panic!("{t}"))), None).await;
+    assert_eq!(st, StatusCode::OK, "{moved}");
+    let now = code_sql::now_ms();
+    for h in 1..=2 {
+        n.apps.revoke_pass(now + 2 * h * HOUR).await;
+    }
+    for _ in 0..400 {
+        if !got.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(got.lock().iter().map(|(to, _)| to.as_str()).collect::<Vec<_>>(), ["old"], "{:?}", got.lock());
+    let (_, act) = call(&n.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    assert!(!act.to_string().contains("revoke_failed"), "{act}");
+    keys.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    n.apps.revoke_pass(now + 9 * HOUR).await;
+    assert!(keys.alive().is_empty());
+}
+
+/// The write that gives a link its new key is done, and its answer is lost: the caller is told of an error, the key the link has
+/// now stays, and the one it had ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_the_link_took_stays_though_the_write_failed_unlink_nobody() {
+    let (f, keys, id, path) = linked(1).await;
+    let s = Store::new(f.db.clone(), Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
+    let sid = id.clone();
+    *keys.first.lock() = Some(Box::new(move |new| {
+        s.swap_link_minted(&sid, apps_control::model::LinkKind::Search, "logs", "key-0", new, "{}").unwrap();
+    }));
+    let n = &f.nodes[0];
+    let (st, e) = call(&n.api, "PUT", &path, Some(json!({ "indices": ["a"], "access": "read" }))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    n.apps.revoke_pass(code_sql::now_ms() + HOUR).await;
+    assert_eq!(keys.alive(), ["key-1"]);
+    // One that no link took goes.
+    let (st, l) = call(&n.api, "PUT", &path, Some(json!({ "indices": ["a"], "access": "read" }))).await;
+    assert_eq!((st, keys.alive()), (StatusCode::OK, vec!["key-2".to_string()]), "{l}");
+}
