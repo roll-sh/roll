@@ -516,7 +516,7 @@ async fn a_deletion_the_metadata_does_not_answer_is_not_confirmed() {
 /// What `mq-cluster` does with the feed: it goes on reading while changes are applied.
 fn take(n: &mut Nodes, changes: Vec<Change>) {
     n.from = changes.last().map_or(n.from, |c| c.version);
-    n.b.take_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect());
+    n.b.take_changes(changes);
 }
 
 async fn new(n: &Nodes) -> Vec<Change> {

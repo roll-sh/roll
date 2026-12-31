@@ -2687,7 +2687,7 @@ fn a_delayed_message_finds_what_its_sender_had_bound() {
     let env = Env::memory();
     let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
     let a = Node::start(&env, "a");
-    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None }, "b");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None }, "b");
     let client = Runtime::new().unwrap();
     client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2716,7 +2716,7 @@ fn a_delayed_exchange_declared_again_keeps_its_own_messages_only() {
     let env = Env::memory();
     let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
     let a = Node::start(&env, "a");
-    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None }, "b");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None }, "b");
     let client = Runtime::new().unwrap();
     client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2744,7 +2744,7 @@ fn a_deleted_delayed_exchange_takes_nothing_from_the_next() {
     let env = Env::memory();
     let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(false).0));
     let mut a = Node::start(&env, "a");
-    let b = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None }, "b");
+    let b = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None }, "b");
     let client = Runtime::new().unwrap();
     let x = client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2789,7 +2789,7 @@ fn what_an_older_version_stored_for_a_delayed_exchange_is_kept() {
     // It tidies its logs up at once, not after minutes.
     let group = mq_storage::GroupConfig { flush_after: Duration::from_millis(50), ..Default::default() };
     let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig { group: Some(group), ..mq_storage::ExpressConfig::new(env.objects.clone(), "logs") });
-    let mut a = Node::start(&Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None }, "a");
+    let mut a = Node::start(&Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None }, "a");
     let client = Runtime::new().unwrap();
     client.block_on(async {
         let vh = slash(&a);
@@ -2849,7 +2849,7 @@ fn a_node_that_opens_too_late_takes_nothing_from_the_next_exchange() {
     let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(true).0));
     let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
     let mut a = Node::start(&env, "a");
-    let b = Node::start(&Env { logs: Some(slow.clone()), meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None }, "b");
+    let b = Node::start(&Env { logs: Some(slow.clone()), meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None }, "b");
     let client = Runtime::new().unwrap();
     let x = client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2895,7 +2895,7 @@ fn a_node_that_opens_too_late_takes_nothing_from_the_next_exchange() {
 fn a_delayed_exchange_deleted_while_handed_on_leaves_nothing() {
     let env = Env { handoff: Some(Duration::from_secs(5)), ..Env::memory() };
     let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(false).0));
-    let a = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: env.handoff }, "a");
+    let a = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: env.handoff, lease: env.lease }, "a");
     let b = Node::start(&env, "b");
     let client = Runtime::new().unwrap();
     client.block_on(async {
@@ -3032,7 +3032,7 @@ fn what_a_dead_node_held_is_not_the_next_exchanges() {
     // It tidies its logs up at once, not after minutes.
     let group = mq_storage::GroupConfig { flush_after: Duration::from_millis(50), ..Default::default() };
     let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig { group: Some(group), ..mq_storage::ExpressConfig::new(env.objects.clone(), "logs") });
-    let tidy = Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None };
+    let tidy = Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None };
     let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&tidy, "b"), Node::start(&env, "c"));
     let client = Runtime::new().unwrap();
     client.block_on(async {
