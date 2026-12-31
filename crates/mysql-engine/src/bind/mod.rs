@@ -166,12 +166,16 @@ struct GoesInto {
     at_once: bool,
 }
 
-/// Where an expression is in WHERE.
+/// Where an expression is in a condition.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Stands {
-    /// In another expression, or not in WHERE at all.
+    /// In another expression, or in no condition at all: whether it's false or unknown makes a difference there.
     #[default]
     Within,
+    /// A part of the condition where it makes none: beside OR, in HAVING, in the ON of a LEFT JOIN, before IS TRUE, as the condition of IF.
+    Part,
+    /// The same with a NOT before it.
+    Turned,
     /// It is all of WHERE, or a part of its AND.
     Itself,
     /// The same with a NOT before it.
@@ -183,6 +187,8 @@ impl Stands {
     fn turned(self) -> Stands {
         match self {
             Stands::Within => Stands::Within,
+            Stands::Part => Stands::Turned,
+            Stands::Turned => Stands::Part,
             Stands::Itself => Stands::Not,
             Stands::Not => Stands::Itself,
         }
