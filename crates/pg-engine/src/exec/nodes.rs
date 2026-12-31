@@ -868,7 +868,16 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
             // plan has no Sort, and its rows go up as the grouping makes them.)
             if super::pghash::sort_elided(plan, ctx) {
-                let node = open_need(input, need.map(<[bool]>::to_vec), ctx)?;
+                // (By a collation too, which `output_order` doesn't say: a Sort bounded by a LIMIT would leave its ties in another order than they come in.)
+                let collated = keys.iter().all(|k| !k.desc && !k.nulls_first) && same_orders(input, keys, ctx);
+                let read = match collated {
+                    true => nd::add(need.map(<[bool]>::to_vec), nd::keys(keys)),
+                    false => need.map(<[bool]>::to_vec),
+                };
+                let node = open_need(input, read, ctx)?;
+                if collated {
+                    return Ok(super::widths::in_order(node, "an ORDER BY", keys));
+                }
                 let in_order = node.output_order(ctx).is_some_and(|o| {
                     keys.len() <= o.len()
                         && keys.iter().zip(&o).all(|(k, &(c, desc, nf))| {
@@ -10007,7 +10016,7 @@ impl By {
 /// compares under (`merge_dirs`), a window's by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort
 /// out because of its input's order asks this first.
 fn same_orders(p: &Arc<Plan>, keys: &[SortKey], ctx: &ExecCtx) -> bool {
-    runs_sorted(p, ctx) && keys.iter().all(|k| order_of(p, &k.expr, false, &own_order, ctx).is_some_and(|o| o.same(&By::using(k.using.as_ref()))))
+    runs_sorted(p, &keys.iter().map(|k| KeyBelow { e: Some(k.expr.clone()), desc: k.desc, nulls_first: k.nulls_first }).collect::<Vec<_>>(), ctx) && keys.iter().all(|k| order_of(p, &k.expr, false, &own_order, ctx).is_some_and(|o| o.same(&By::using(k.using.as_ref()))))
 }
 
 /// The order of `e` over the rows of `p`, a node that names no key of its own for it: its column's (a DISTINCT, a grouping, a window
@@ -10035,27 +10044,77 @@ fn note_below_limit(limit: &Arc<Plan>, input: &Arc<Plan>, ctx: &ExecCtx) {
     }
 }
 
-/// Whether no DISTINCT or GROUP BY that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
-/// be (with sorts and hashed grouping both disabled, sorted there and hashed here).
-fn runs_sorted(p: &Arc<Plan>, ctx: &ExecCtx) -> bool {
+/// A sort key of a node above as an expression over the rows of one below it (None: not of its columns).
+#[derive(Clone)]
+struct KeyBelow {
+    e: Option<Expr>,
+    desc: bool,
+    nulls_first: bool,
+}
+
+impl KeyBelow {
+    fn is_col(&self, c: usize) -> bool {
+        matches!(self.e.as_ref().map(Expr::uncollated), Some(Expr::Col(i, _)) if *i == c)
+    }
+
+    fn all(keys: &[KeyBelow], f: impl Fn(&Expr) -> Option<Expr>) -> Vec<KeyBelow> {
+        keys.iter().map(|k| KeyBelow { e: k.e.as_ref().and_then(&f), ..*k }).collect()
+    }
+}
+
+/// Whether what gives `p` its order, as it runs, sorts by `keys` one after the other: a DISTINCT, a GROUP BY or a set operation may be hashed,
+/// which is decided for it alone, whatever the plan above took it to be (with sorts and hashed grouping both disabled, sorted there and hashed
+/// here), and a plan tells columns by their names, which two constants can share.
+fn runs_sorted(p: &Arc<Plan>, keys: &[KeyBelow], ctx: &ExecCtx) -> bool {
     match &**p {
-        Plan::Distinct { on: None, .. } => super::pghash::distinct_order(p, ctx).is_some(),
+        // (None named: a Unique over an input in some order already.)
+        Plan::Distinct { on: None, input, .. } => match super::pghash::distinct_order(p, ctx) {
+            Some(cols) if cols.is_empty() => runs_sorted(input, keys, ctx),
+            Some(cols) => keys.len() <= cols.len() && keys.iter().zip(&cols).all(|(k, c)| k.is_col(*c)),
+            None => false,
+        },
         // (With a DISTINCT or ordered aggregate it sorts its groups in any case: `AggNode::group_order`.)
         Plan::Agg { groups, sets: None, aggs, .. } => {
-            groups.is_empty() || aggs.iter().any(|a| a.distinct || !a.order_by.is_empty()) || super::pghash::agg_estimate(p, ctx).sorted.is_some()
+            groups.is_empty()
+                || aggs.iter().any(|a| a.distinct || !a.order_by.is_empty())
+                || super::pghash::agg_estimate(p, ctx)
+                    .sorted
+                    .as_ref()
+                    .is_some_and(|by| keys.iter().zip(by).all(|(k, &(c, desc, nulls_first))| k.is_col(c) && (k.desc, k.nulls_first) == (desc, nulls_first)))
         }
         Plan::Agg { sets: Some(_), .. } => false,
+        Plan::SetOp { kind, all, .. } => {
+            !(*all && *kind == SetOpKind::Union)
+                && super::pghash::setop_order(p, ctx)
+                    .is_some_and(|o| keys.len() <= o.cols.len() && keys.iter().zip(&o.cols).all(|(k, c)| k.is_col(*c) && !k.desc && !k.nulls_first))
+        }
+        // (Of a column its ORDER BY doesn't name nothing is known, whatever order its input has it in: a Sort bounded by a LIMIT leaves ties as they fall.)
+        Plan::Sort { keys: by, .. } => {
+            let same = |k: &KeyBelow, b: &SortKey| {
+                k.e.as_ref().is_some_and(|e| b.expr.uncollated().same_as(e.uncollated())) && (k.desc, k.nulls_first) == (b.desc, b.nulls_first)
+            };
+            keys.len() <= by.len() && keys.iter().zip(by).all(|(k, b)| same(k, b))
+        }
+        Plan::CteScan { id, .. } => {
+            let cte = ctx.cte_plans.borrow().get(id).cloned();
+            cte.is_none_or(|c| runs_sorted(c.plan(), keys, ctx))
+        }
+        Plan::With { body, .. } => runs_sorted(body, keys, ctx),
         // (Asked before the LIMIT's node is opened, which says so then: the first estimate asked for is the one it runs by.)
         Plan::Limit { input, .. } => {
             note_below_limit(p, input, ctx);
-            runs_sorted(input, ctx)
+            runs_sorted(input, keys, ctx)
         }
-        Plan::Project { input, .. }
-        | Plan::Filter { input, .. }
-        | Plan::Barrier { input, .. }
-        | Plan::Context { input, .. }
-        | Plan::LockRows { input, .. }
-        | Plan::Join { left: input, .. } => runs_sorted(input, ctx),
+        Plan::Project { input, exprs } => runs_sorted(input, &KeyBelow::all(keys, |e| super::agg::through_projection(e.uncollated(), exprs)), ctx),
+        Plan::Join { left, nleft, hash, .. } => {
+            // (A column of the inner side by the outer's that it equals, as `order_of` has it.)
+            let outer = |e: &Expr| match e.columns().iter().all(|c| c < nleft) {
+                true => Some(e.clone()),
+                false => hash.as_ref().and_then(|(l, r)| Some(l[r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e.uncollated()))?].clone())),
+            };
+            runs_sorted(left, &KeyBelow::all(keys, outer), ctx)
+        }
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Context { input, .. } | Plan::LockRows { input, .. } => runs_sorted(input, keys, ctx),
         _ => true,
     }
 }

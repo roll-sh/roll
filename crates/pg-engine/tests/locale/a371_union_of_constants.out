@@ -1,0 +1,531 @@
+> CREATE DATABASE locale_uoc TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_uoc
+
+> CREATE TABLE t(k int, n text, c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, x, x FROM unnest(ARRAY['b', 'A', 'a', 'B', '_', 'Z']) WITH ORDINALITY z(x, g)
+-- INSERT 0 6
+
+> SELECT 'zz'::name::text z UNION SELECT n FROM t ORDER BY 1
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT n z FROM t UNION SELECT 'zz'::name::text ORDER BY z
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name::text z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name::text z UNION ALL SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name::text z EXCEPT SELECT 'q' UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t EXCEPT SELECT 'A'::name::text ORDER BY 1 DESC) s
+string_agg:text
+b a _ Z B
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t INTERSECT (SELECT 'a'::name::text UNION SELECT 'B' UNION SELECT '_') ORDER BY 1) s
+string_agg:text
+B _ a
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM ((SELECT 'zz'::name::text z LIMIT 1) UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (SELECT 'zz'::name::text z, k FROM t OFFSET 0) q UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT ('zz' COLLATE "C") z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz' z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+_ a A b B Z zz
+-- SELECT 1
+
+> SELECT z, count(*) OVER (ORDER BY z) FROM (SELECT 'zz'::name::text z UNION SELECT n FROM t) s ORDER BY z
+z:text | count:int8
+A | 1
+B | 2
+Z | 3
+_ | 4
+a | 5
+b | 6
+zz | 7
+-- SELECT 7
+
+> SELECT max(z), min(z), string_agg(z, ' ' ORDER BY z) FROM (SELECT 'zz'::name::text z UNION SELECT n FROM t) s
+max:text | min:text | string_agg:text
+zz | A | A B Z _ a b zz
+-- SELECT 1
+
+> SELECT 'zz'::name::text z UNION SELECT c FROM t ORDER BY 1 LIMIT 3
+z:text
+A
+B
+Z
+-- SELECT 3
+
+> SELECT 'zz'::name::text z UNION SELECT n COLLATE "en-US-x-icu" FROM t ORDER BY 1
+z:text
+_
+a
+A
+b
+B
+Z
+zz
+-- SELECT 7
+
+> CREATE VIEW v AS SELECT 'zz'::name::text z UNION SELECT n FROM t
+-- CREATE VIEW
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM v ORDER BY z) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT attcollation::regcollation FROM pg_attribute WHERE attrelid = 'v'::regclass AND attnum = 1
+attcollation:4191
+"C"
+-- SELECT 1
+
+> PREPARE p(text) AS SELECT $1::name::text z UNION SELECT n FROM t ORDER BY 1
+-- PREPARE
+
+> EXECUTE p('zz')
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT z FROM v ORDER BY z OFFSET 4
+z:text
+a
+b
+zz
+-- SELECT 3
+
+> SELECT z FROM v WHERE z > 'A' ORDER BY z LIMIT 4
+z:text
+B
+Z
+_
+a
+-- SELECT 4
+
+> SELECT DISTINCT ON (z) z FROM v ORDER BY z
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT DISTINCT ON (z > 'B') z FROM v ORDER BY z > 'B', z
+z:text
+A
+Z
+-- SELECT 2
+
+> WITH RECURSIVE r(z, i) AS (SELECT 'zz'::name::text, 0 UNION SELECT n, k FROM t, r WHERE i = 0) SELECT z FROM r ORDER BY z
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> WITH RECURSIVE r(z) AS (SELECT n FROM t WHERE k = 1 UNION SELECT 'A'::name::text || z FROM r WHERE length(z) < 3) SELECT z FROM r ORDER BY z
+ERROR 42P21: recursive query "r" column 1 has collation "default" in non-recursive term but collation "C" overall (at 32)
+HINT: Use the COLLATE clause to set the collation of the non-recursive term.
+
+> CREATE FUNCTION fn(name) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::text'
+-- CREATE FUNCTION
+
+> SELECT string_agg(z, ' ') FROM (SELECT ('zz'::name)::varchar z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name || '' z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t UNION SELECT fn('zz') ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t UNION SELECT n FROM t UNION SELECT 'zz'::name::text ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM ((SELECT n z FROM t UNION SELECT 'zz'::name::text) EXCEPT SELECT 'q' ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM ((SELECT n z FROM t UNION ALL SELECT 'zz'::name::text) UNION SELECT 'q' ORDER BY 1) s
+string_agg:text
+A B Z _ a b q zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (VALUES ('zz'::name::text)) s(z) UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT max('zz'::name::text) z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT DISTINCT 'zz'::name::text z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (SELECT 'zz'::name::text z GROUP BY 1) q UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z || k, ' ') FROM (SELECT 'zz'::name::text z, k FROM t WHERE k = 1 UNION SELECT n, k FROM t ORDER BY 1, 2) s
+string_agg:text
+A2 B4 Z6 _5 a3 b1 zz1
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT DISTINCT z FROM (VALUES ('zz'::name::text), ('a'), ('B')) s(z) ORDER BY z) s
+string_agg:text
+B a zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (VALUES ('zz'::name::text), ('a'), ('B')) s(z) GROUP BY z ORDER BY z) s
+string_agg:text
+B a zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (SELECT DISTINCT z FROM v) s ORDER BY z OFFSET 2) s
+string_agg:text
+Z _ a b zz
+-- SELECT 1
+
+> SELECT a.z, b.n FROM v a JOIN t b ON a.z = b.n ORDER BY a.z
+z:text | n:text
+A | A
+B | B
+Z | Z
+_ | _
+a | a
+b | b
+-- SELECT 6
+
+> CREATE FUNCTION nf(text) RETURNS name LANGUAGE sql IMMUTABLE AS 'SELECT $1::name'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION np(text) RETURNS name LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1::name; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fc() RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT 'zz'::name::text$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fo(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1 LIMIT 1'
+-- CREATE FUNCTION
+
+> SELECT pg_collation_for(nf('_x')::text), pg_collation_for(np('_x')::text), pg_collation_for(nf(nf('_x')::text)::text), pg_collation_for(nf('_x')), pg_collation_for(fc()), pg_collation_for(fo('zz'::name::text)), pg_collation_for('_x'::name::text)
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"default" | "default" | "default" | "default" | "default" | "C" | "C"
+-- SELECT 1
+
+> SELECT pg_collation_for(nf('_x')::text), pg_collation_for(np('_x')::text), pg_collation_for(nf(nf('_x')::text)::text), pg_collation_for(nf('_x')), pg_collation_for(fc()), pg_collation_for(fo('zz'::name::text)), pg_collation_for('_x'::name::text)
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"default" | "default" | "default" | "default" | "default" | "C" | "C"
+-- SELECT 1
+
+> SELECT pg_collation_for(nf('_x')::text), pg_collation_for(np('_x')::text), pg_collation_for(nf(nf('_x')::text)::text), pg_collation_for(nf('_x')), pg_collation_for(fc()), pg_collation_for(fo('zz'::name::text)), pg_collation_for('_x'::name::text)
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"default" | "default" | "default" | "default" | "default" | "C" | "C"
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT nf('zz')::text z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+_ a A b B Z zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT nf('zz')::text z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+_ a A b B Z zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT fc() z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+_ a A b B Z zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT fo('zz'::name::text) z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> (SELECT upper('B'::name::text) z0, nf('_x')::text z1, (SELECT 'Zz'::name::text) z2 UNION SELECT c::varchar, c, c FROM t ORDER BY 1 LIMIT 5) EXCEPT ALL SELECT n, c, n FROM t
+z0:text | z1:text | z2:text
+B | _x | Zz
+-- SELECT 1
+
+> (SELECT upper('B'::name::text) z0, nf('_x')::text z1, (SELECT 'Zz'::name::text) z2 UNION SELECT c::varchar, c, c FROM t ORDER BY 1 LIMIT 5) EXCEPT ALL SELECT n, c, n FROM t
+z0:text | z1:text | z2:text
+B | _x | Zz
+-- SELECT 1
+
+> (SELECT upper('B'::name::text) z0, nf('_x')::text z1, (SELECT 'Zz'::name::text) z2 UNION SELECT c::varchar, c, c FROM t ORDER BY 1 LIMIT 5) EXCEPT ALL SELECT n, c, n FROM t
+z0:text | z1:text | z2:text
+B | _x | Zz
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE so(k int, n text, c text COLLATE "C", b bpchar(4), nm name, w varchar(5))
+-- CREATE TABLE
+
+> INSERT INTO so SELECT g, x, x, x, x, x FROM (SELECT g, (ARRAY['A','a','B','_','Zz','zZ','e','E','a_','f','b'])[1 + g % 11] x FROM generate_series(0, 29) g) s
+-- INSERT 0 30
+
+> ANALYZE so
+-- ANALYZE
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT 'B'::text, ('_x' COLLATE ci) UNION SELECT nm::text, c FROM so ORDER BY 1 LIMIT 5) EXCEPT ALL SELECT nm::text, (n COLLATE "C") FROM so) s(x, y)
+count:int8 | string_agg:text
+1 | B|_x
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM (SELECT nm::text, (n COLLATE "C") FROM so INTERSECT ALL (SELECT (SELECT 'B'::name::text), ('_x' COLLATE ci) UNION SELECT nm::text, c FROM so ORDER BY 1 LIMIT 5)) s(x, y)
+count:int8 | string_agg:text
+4 | A|A B|B E|E Zz|Zz
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT b, n FROM so UNION SELECT c, lower(n) FROM so ORDER BY 1 OFFSET 0) EXCEPT ALL SELECT n, (n COLLATE "C") FROM so) s(x, y)
+count:int8 | string_agg:text
+5 | A|a B|b E|e Zz|zz zZ|zz
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT 'B'::name::text, 'B'::text UNION SELECT c::varchar, b FROM so ORDER BY 2 OFFSET 0) EXCEPT ALL SELECT b, n FROM so) s(x, y)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT 'B'::name::text, 'B'::text UNION SELECT w, lower(n) FROM so ORDER BY 1 OFFSET 0) EXCEPT SELECT b, (n COLLATE "C") FROM so) s(x, y)
+count:int8 | string_agg:text
+5 | A|a B|b E|e Zz|zz zZ|zz
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT upper('B'::name::text), '_x' UNION SELECT b, w FROM so ORDER BY 1 OFFSET 0) EXCEPT ALL SELECT b, (n COLLATE "C") FROM so) s(x, y)
+count:int8 | string_agg:text
+1 | B|_x
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT DISTINCT nm::text, n FROM so ORDER BY 1 OFFSET 0) EXCEPT ALL SELECT nm::text, (n COLLATE "C") FROM so WHERE k > 9) s(x, y)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT nm::text, n FROM so UNION SELECT nm::text, lower(n) FROM so ORDER BY 1 OFFSET 0) INTERSECT ALL SELECT nm::text, (n COLLATE "C") FROM so) s(x, y)
+count:int8 | string_agg:text
+11 | A|A B|B E|E Zz|Zz _|_ a|a a_|a_ b|b e|e f|f zZ|zZ
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT nm::text, n FROM so EXCEPT ALL SELECT nm::text, n FROM so WHERE k < 12) INTERSECT ALL SELECT nm::text, (n COLLATE "C") FROM so WHERE k > 9) s(x, y)
+count:int8 | string_agg:text
+18 | A|A B|B B|B E|E E|E Zz|Zz Zz|Zz _|_ _|_ a|a a|a a_|a_ b|b e|e e|e f|f zZ|zZ zZ|zZ
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT nm::text, n FROM so GROUP BY nm, n ORDER BY 1 OFFSET 0) EXCEPT ALL SELECT nm::text, (n COLLATE "C") FROM so) s(x, y)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y::text COLLATE "C") FROM ((SELECT 'B'::text, 7 UNION SELECT n, k % 2 FROM so ORDER BY 1 LIMIT 6) EXCEPT SELECT n, k % 2 FROM so) s(x, y)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y::text COLLATE "C") FROM ((SELECT n, k % 3 FROM so UNION SELECT n, k % 2 FROM so ORDER BY 2 LIMIT 20) EXCEPT ALL SELECT n, k % 3 FROM so) s(x, y)
+count:int8 | string_agg:text
+2 | a_|0 f|1
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y::text COLLATE "C") FROM (WITH q AS MATERIALIZED (SELECT 'B'::text, 7 UNION SELECT n, k % 2 FROM so ORDER BY 1 LIMIT 6) SELECT * FROM q EXCEPT SELECT n, k % 2 FROM so) s(x, y)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y::text COLLATE "C") FROM ((SELECT DISTINCT n, k % 2 FROM so ORDER BY 1 LIMIT 9) EXCEPT ALL SELECT n, k % 2 FROM so) s(x, y)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT 'B'::text, ('_x' COLLATE "C") UNION SELECT n COLLATE ci, n FROM so ORDER BY 1 LIMIT 5) INTERSECT SELECT n COLLATE ci, n COLLATE ci FROM so) s(x, y)
+count:int8 | string_agg:text
+4 | A|A B|B _|_ a_|a_
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT np('_x')::text, 'a'::text UNION SELECT n, 'a' FROM so ORDER BY 1) UNION SELECT n COLLATE ci, 'a' FROM so) s(x, y)
+count:int8 | string_agg:text
+8 | Zz|a _|a _x|a a|a a_|a b|a e|a f|a
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT '_x' COLLATE "en-US-x-icu", 'a' UNION SELECT w, 'a' FROM so ORDER BY 1 LIMIT 500) INTERSECT ALL SELECT n COLLATE ci, 'a' FROM so) s(x, y)
+count:int8 | string_agg:text
+11 | _|a a|a a|a a_|a b|a b|a e|a e|a f|a zZ|a zZ|a
+-- SELECT 1
+
+> SELECT 'B'::text x, ('_x' COLLATE "C") y UNION SELECT n COLLATE ci, n FROM so ORDER BY 1 LIMIT 3
+x:text | y:text
+_ | _
+A | A
+a | a
+-- SELECT 3
+
+> SELECT 'Zz'::text x, 'q'::text y UNION SELECT 'Zz', n FROM so ORDER BY 1 LIMIT 4
+x:text | y:text
+Zz | _
+Zz | a
+Zz | A
+Zz | a_
+-- SELECT 4
+
+> SELECT 'Zz'::text x, 'q'::text y UNION SELECT 'Zz', n FROM so ORDER BY 1 LIMIT 4 OFFSET 5
+x:text | y:text
+Zz | B
+Zz | e
+Zz | E
+Zz | f
+-- SELECT 4
+
+> SELECT 'B'::text x, 'B'::text y UNION SELECT lower(n), c FROM so ORDER BY 2 LIMIT 6
+x:text | y:text
+a | A
+B | B
+b | B
+e | E
+zz | Zz
+_ | _
+-- SELECT 6
+
+> SELECT 7 x, 7 y UNION SELECT k % 3, k % 5 FROM so ORDER BY 2, 1 LIMIT 6
+x:int4 | y:int4
+0 | 0
+1 | 0
+2 | 0
+0 | 1
+1 | 1
+2 | 1
+-- SELECT 6
+
+> SELECT 7 x, 7 y UNION SELECT k % 3, k % 5 FROM so ORDER BY 2 DESC, 1 LIMIT 6
+x:int4 | y:int4
+7 | 7
+0 | 4
+1 | 4
+2 | 4
+0 | 3
+1 | 3
+-- SELECT 6
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT 'B'::text, 'B'::text UNION SELECT lower(n), c FROM so ORDER BY 2, 1) EXCEPT ALL SELECT lower(n), c FROM so) s(x, y)
+count:int8 | string_agg:text
+1 | B|B
+-- SELECT 1
+
+> SELECT count(*), string_agg(x || '|' || y, ' ' ORDER BY x COLLATE "C", y COLLATE "C") FROM ((SELECT 'B'::text, 'B'::text UNION SELECT lower(n), c FROM so ORDER BY 2, 1) INTERSECT ALL SELECT lower(n), c FROM so) s(x, y)
+count:int8 | string_agg:text
+11 | _|_ a|A a|a a_|a_ b|B b|b e|E e|e f|f zz|Zz zz|zZ
+-- SELECT 1
+
+> SELECT count(*), sum(x), sum(y) FROM ((SELECT 7, 7 UNION SELECT k % 3, k % 5 FROM so ORDER BY 2, 1) EXCEPT ALL SELECT k % 3, k % 5 FROM so) s(x, y)
+count:int8 | sum:int8 | sum:int8
+1 | 7 | 7
+-- SELECT 1
+
+> SELECT 'public'::name::text z UNION (SELECT n COLLATE "en-US-x-icu" FROM so UNION ALL SELECT upper('zz'::name::text)) ORDER BY 1 LIMIT 3
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 45)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT current_schema()::text z UNION (SELECT n COLLATE "en-US-x-icu" FROM so UNION ALL SELECT upper('zz'::name::text)) ORDER BY 1 LIMIT 3
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 47)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> CREATE TABLE sb(b char(4), nm name, w varchar(5), u text COLLATE "en-US-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO sb SELECT n, n, n, n FROM so
+-- INSERT 0 30
+
+> SELECT current_schema()::text z UNION (SELECT u FROM sb UNION ALL SELECT upper('zz'::name::text)) ORDER BY 1 LIMIT 3
+z:text
+A
+B
+E
+-- SELECT 3
+
+> SELECT count(*), string_agg(concat('[', x, '|', y, ']'), ' ' ORDER BY x::text COLLATE "C", y COLLATE "C") FROM ((SELECT b, nm::text FROM sb UNION SELECT w, nm::text FROM sb ORDER BY 1, 2 LIMIT 5) UNION SELECT b, nm::text FROM sb) s(x, y)
+count:int8 | string_agg:text
+11 | [A   |A] [B   |B] [E   |E] [Zz  |Zz] [_|_] [a   |a] [a_  |a_] [b   |b] [e   |e] [f   |f] [zZ  |zZ]
+-- SELECT 1
+

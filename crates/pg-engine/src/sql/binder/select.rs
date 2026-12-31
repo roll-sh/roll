@@ -1484,14 +1484,21 @@ impl Binder<'_, '_> {
         } else {
             // Columns under a nondeterministic collation compare by it. (One under another is named too where an arm's plan says a
             // nondeterministic one: a COLLATE inside its subquery, which outside that counts as a column's own, not as written.)
+            // (And one the queries' plans don't say, which what sorts the rows goes by: a constant's, `'x'::name::text` is of "C".)
             let loose = |n: &str| crate::types::collation::by_name(&self.cat, n).is_some_and(|k| !k.deterministic);
+            let said = |i: usize, default: &str| {
+                let says = [&lp, &rp].map(|p| crate::sql::paths::colls::plan_col_collation(p, i));
+                says.into_iter().flatten().find(|n| n != default).unwrap_or_else(|| default.to_string())
+            };
             let nondet: Vec<Option<String>> = (&cols as &Vec<OutCol>)
                 .iter()
                 .enumerate()
                 .map(|(i, c)| match self.out_col_collation(c, &c.ty) {
                     super::Coll::Implicit(n) | super::Coll::Explicit(n, _)
                         if c.ty.collatable()
-                            && (loose(&n) || [&lp, &rp].into_iter().any(|p| crate::sql::paths::colls::plan_col_any(p, i, &loose))) =>
+                            && (loose(&n)
+                                || !self.deparse && said(i, c.ty.default_collation().unwrap_or("default")) != n
+                                || [&lp, &rp].into_iter().any(|p| crate::sql::paths::colls::plan_col_any(p, i, &loose))) =>
                     {
                         Some(n)
                     }

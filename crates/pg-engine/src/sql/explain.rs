@@ -5241,6 +5241,17 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Whether an arm's column is of another collation than the union's (`types`: its columns'): generate_setop_tlist relabels it, which is a conversion
+    /// too, so the arms aren't merged (`setop_unmerged`). Of strings equal under a nondeterministic one the Sort of them all keeps another.
+    fn converts_collation(&self, arms: &[&Arc<Plan>], stated: &[Option<String>], types: &[DataType]) -> bool {
+        types.iter().enumerate().filter(|(_, t)| t.collatable()).any(|(j, t)| {
+            let own = if *t == DataType::Name { "C" } else { "default" };
+            let common = stated.get(j).cloned().flatten().or_else(|| crate::sql::binder::optimize::arms_collation(arms, j));
+            let common = common.as_deref().unwrap_or(own);
+            arms.iter().any(|a| crate::sql::paths::colls::run_col_collation(a, j, self.ctx).as_deref().unwrap_or(own) != common)
+        })
+    }
+
     /// Whether an arm of a set operation over `arms` comes in the order that one compares by: `order`, the arm's own, starts with
     /// `names`, its columns under the collations the arms have in common. A column's name without a collation (`plain`) is its order
     /// under the arm's own (`arm`; None: one of them, not known which), so it counts only where that is the common one.
@@ -10006,7 +10017,7 @@ impl Builder<'_, '_> {
                     best = Some(u);
                     // The Merge Append: each arm in the keys' order already, or sorted.
                     let kids_in: Vec<ExNode> = app.node.children.to_vec();
-                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &kids_in.iter().collect::<Vec<_>>());
+                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &kids_in.iter().collect::<Vec<_>>()) || self.converts_collation(&arms, nondet, &types);
                     if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() && !unmerged {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
@@ -12223,7 +12234,11 @@ impl Builder<'_, '_> {
         // union's pathkeys are its columns ascending, in the select list's order
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
-        let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
+        let stated = match &**input {
+            Plan::SetOp { nondet, .. } => &nondet[..],
+            _ => &[],
+        };
+        let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>()) || self.converts_collation(&arms, stated, &types);
         if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
@@ -12436,14 +12451,17 @@ impl Builder<'_, '_> {
             _ => (plan, node),
         };
         let mut target = None;
+        // (Whether an ORDER BY or a LIMIT makes the arm a query of its own over the set operation in it.)
+        let mut own = false;
         loop {
             match plan {
                 Plan::Project { input, exprs } => {
                     target.get_or_insert(exprs);
                     plan = input;
                 }
-                Plan::Limit { input, .. } | Plan::Sort { input, .. }
-                | Plan::Filter { input, .. } | Plan::Context { input, .. } => plan = input,
+                Plan::Limit { input, .. } | Plan::Sort { input, .. } => (own, plan) = (true, input),
+                Plan::SetOp { .. } | Plan::Append { inh: None, pw: None, .. } if own => return self.first_query_groups(plan, node.rows),
+                Plan::Filter { input, .. } | Plan::Context { input, .. } => plan = input,
                 Plan::With { body, .. } => plan = body,
                 // Grouped and DISTINCT inputs are assumed unique. A nested
                 // set operation also contributes its estimated row count.
@@ -12460,6 +12478,24 @@ impl Builder<'_, '_> {
             return self.group_num_groups(exprs, &node.proj_in, node.rows);
         }
         self.num_groups_as(&node.cols, node.rows, true)
+    }
+
+    /// The groups of a query over the set operation `plan`, `rows` in all: such a query's own target list reads the set operation's first query
+    /// (estimate_num_groups over subroot->parse->targetList), a constant's one row say.
+    fn first_query_groups(&self, plan: &Plan, rows: f64) -> f64 {
+        let (mut p, mut first) = (plan, None);
+        loop {
+            let next = match p {
+                Plan::SetOp { left, .. } => left,
+                Plan::Append { inh: None, pw: None, inputs, .. } if !inputs.is_empty() => &inputs[0],
+                Plan::Project { input, .. } if matches!(&**input, Plan::SetOp { .. }) => input,
+                _ => break,
+            };
+            (p, first) = (next, Some(next));
+        }
+        let Some(first) = first else { return rows };
+        let first = level_node(first, self.ctx);
+        self.num_groups(&first.cols, first.rows).min(rows).max(1.0)
     }
 
     /// estimate_num_groups: the product of the columns' distinct counts (a default for an
@@ -19796,7 +19832,7 @@ impl CtePlan {
         CtePlan(cte.clone(), Default::default())
     }
 
-    pub fn plan(&self) -> &Plan {
+    pub fn plan(&self) -> &Arc<Plan> {
         &self.0
     }
 }

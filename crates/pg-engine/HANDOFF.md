@@ -51533,3 +51533,15 @@ Test locale a371_taken_out.
 
 `coalesce(NULL, d)` of a domain is of its base type (select_common_type counts the NULL), also
 once the NULL is gone. `ORDER BY (SELECT s2(c, u))`, s2 merged and its arguments' collations in conflict, raised a false 42P22: the sub-select has the body's (`plan_col_collation`), which a sort by it takes. Left: 18.6 refuses such a sub-select in a comparison, here it is answered, as before a371-125. A merged body that is a parameter left to its DEFAULT kept the mark of an argument without a say (`OMITTED_COLLATE`), and a comparison of two such calls had no collation at all: a false 42P22. Test locale a371_sub_select_body.
+
+### A set operation names the collation its queries' plans don't say (a371-131)
+
+`SELECT 'zz'::name::text UNION SELECT n .. ORDER BY 1` is sorted by "C", which the name brings (as an implicit one it wins over the default). The binder knows it by the constant's address (`const_colls`); what sorts the rows reads it off the plan (since 29 December) and took the default: rows in another order, and other rows
+after an OFFSET over a view (a372), silently, where the default isn't "C". Such a column is named in the SetOp's `nondet`, which `output_collation`, `setop_collation` and `colls::column` read first. Main has it right.
+
+A call over constants that is run as it is planned gives a constant of the call's collation (`folded_call`): `nf('x')::text` of `nf(text) RETURNS name` was of name's "C" when a statement was first bound, and of the default, as in 18.6, when its text came again with the literal as a typed value. A set operation named the one and
+sorted a query by the other: an extra row in EXCEPT ALL, now and then (a372).
+
+A Sort vouches for the columns its ORDER BY names, in that order (`order_of`, `runs_sorted`; EXPLAIN's tree tells columns by their names, and two constants `'B'` share one, so who leaves a sort out asks for the columns). Of another column its rows were taken to be in the order of the values whenever the named ones were, so `(SELECT c, n .. UNION .. ORDER BY 1) EXCEPT ALL ..` read the UNION's rows, `n` in the database's collation, as sorted by "C":
+rows too many or lost, with enable_hashagg off or in a plan that sorts for want of work_mem (rv-a371-5, a372). Nothing is known of such a column, with one collation throughout or an int as well: a Sort bounded by a LIMIT leaves ties as they fall. The rows are sorted again, as main did. Which of two strings equal under a nondeterministic collation comes out follows the
+plan: a UNION's arms aren't merged where one's collation is converted (`converts_collation`), and an INTERSECT of a query with ORDER BY or LIMIT over a set operation counts that one's groups by its first query (`first_query_groups`). Test locale a371_union_of_constants.

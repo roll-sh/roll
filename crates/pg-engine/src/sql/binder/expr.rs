@@ -9925,6 +9925,29 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `v`, what a call with constant arguments `args` gives as it is planned: a constant of the call's collation, what the arguments derive
+    /// (evaluate_expr's result_collation). `nf('x')` of `nf(text) RETURNS name` is of the default, not of name's "C". The value may be one that
+    /// something is known of by its address, the body's or an argument's: it gets its own.
+    fn folded_call(&mut self, v: Value, ret: DataType, args: &[Expr]) -> Expr {
+        let mut call = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+            match self.collation_of(a).and_then(|c| call.clone().merge(c)) {
+                Ok(c) => call = c,
+                Err(_) => return Expr::Const(v, ret),
+            }
+        }
+        let v = match v {
+            Value::Text(s) if ret.collatable() => Value::Text(Arc::from(&*s)),
+            Value::Array(a) if ret.collatable() => Value::Array(Arc::new((*a).clone())),
+            v => v,
+        };
+        let folded = Expr::Const(v, ret);
+        if let super::Coll::Implicit(_) | super::Coll::Explicit(..) = call {
+            self.note_coll_of(&folded, call);
+        }
+        folded
+    }
+
     /// A call of a user function with bound arguments (already coerced).
     pub(crate) fn user_call(
         &mut self,
@@ -10134,7 +10157,7 @@ impl Binder<'_, '_> {
             // it: `fold_failed`.)
             self.ran_body = true;
             match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
-                Ok(v) => return Ok(Expr::Const(v, ret)),
+                Ok(v) => return Ok(self.folded_call(v, ret, &s.params)),
                 Err(err) if self.fold_err.is_some() => self.fold_failed(&sub, err)?,
                 Err(_) => {}
             }
@@ -10162,7 +10185,7 @@ impl Binder<'_, '_> {
                 let oid = fdef.oid;
                 if let Some(v) = self.proc_memo.as_ref().and_then(|m| m.value(oid, self.definer, &args().collect::<Vec<_>>()).cloned()) {
                     self.note_proc_call(oid, args().collect(), v.clone());
-                    return Ok(Expr::Const(v, ret));
+                    return Ok(self.folded_call(v, ret, &s.params));
                 }
                 let failed = self.known_folds.iter().find(|(x, _)| x.same_as(&sub)).cloned();
                 match (failed, &mut self.fold_err) {
@@ -10171,7 +10194,7 @@ impl Binder<'_, '_> {
                     _ => match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
                         Ok(v) => {
                             self.note_proc_call(oid, args().collect(), v.clone());
-                            return Ok(Expr::Const(v, ret));
+                            return Ok(self.folded_call(v, ret, &s.params));
                         }
                         Err(err) => self.fold_failed(&sub, err)?,
                     },
