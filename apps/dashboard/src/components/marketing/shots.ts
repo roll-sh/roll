@@ -73,7 +73,7 @@ export const SHOTS = {
     label: "Search",
     icon: Search,
     beats: [
-      { title: "Search that sleeps", body: "An Elasticsearch-compatible cluster: a day of searches, its indexes and what it cost. Asleep until the next query." },
+      { title: "Search that sleeps", body: "A day of searches, what’s in it and what it cost. Asleep until somebody looks for something." },
       { title: "What people didn't find", body: "The searches that came back empty today, the most asked first.", focus: [262, 540, 384, 284] },
       { title: "Every index", body: "How many documents each holds, and the space it takes.", focus: [670, 540, 292, 284] },
     ],
@@ -82,13 +82,3 @@ export const SHOTS = {
 } satisfies Record<string, ShotInfo>;
 
 export type ShotName = keyof typeof SHOTS;
-
-/** The dashboard page that shows a product, where there is one of its own. */
-const FOR: Partial<Record<string, ShotName>> = {
-  postgres: "postgres",
-  search: "search",
-  streams: "streams",
-  apps: "service",
-};
-
-export const shotFor = (slug: string): ShotName | undefined => FOR[slug];

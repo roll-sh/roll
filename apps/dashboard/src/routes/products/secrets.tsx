@@ -1,15 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { SecretsPage } from "@/components/marketing/secrets-page/page";
-import { pageHead } from "@/lib/head";
+import { productRoute } from "@/lib/product-route";
 
 /** The secrets page has a page of its own, as the agents page does; every other product's is `$product.tsx`. */
 export const Route = createFileRoute("/products/secrets")({
-  loader: async () => {
-    const p = (await import("@/lib/marketing")).productBySlug("secrets")!;
-    return { title: p.name, description: "A project's keys and environment variables in one place, per environment. You choose who may see them, every look is in the log, and roll run gives them to your app without a file." };
-  },
-  head: ({ loaderData }) => (loaderData ? pageHead(loaderData) : {}),
+  ...productRoute("secrets", "A project's keys and environment variables in one place, per environment. You choose who may see them, every look is in the log, and roll run gives them to your app without a file."),
   component: SecretsRoute,
 });
 

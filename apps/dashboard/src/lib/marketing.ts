@@ -15,8 +15,6 @@ import {
   Copy,
   Database,
   Eye,
-  Feather,
-  EyeOff,
   Fingerprint,
   Flag,
   GitBranch,
@@ -26,7 +24,6 @@ import {
   History,
   Import,
   Inbox,
-  Infinity,
   KeyRound,
   Laptop,
   Layers,
@@ -46,7 +43,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Shuffle,
-  Split,
   SquareTerminal,
   Undo2,
   UserCheck,
@@ -90,23 +86,6 @@ export const GROUPS: { id: GroupId; name: string; lede: string }[] = [
   { id: "platform", name: "Platform", lede: "Secrets, scoped access and models." },
 ];
 
-export type Line = { cmd: string; out?: undefined } | { cmd?: undefined; out: string; tone?: "ok" | "accent" };
-
-export interface Scene {
-  label: string;
-  lines: Line[];
-  /** Played on the shared mark when the scene finishes. */
-  mark?: "deploying" | "success";
-}
-
-/** A measured number, and what it was measured against where the same run measured that too. */
-export interface Fact {
-  value: string;
-  label: string;
-  /** The other side of the comparison, as its doc writes it, with both in one unit for the bars. */
-  against?: { name: string; value: string; ours: number; theirs: number };
-}
-
 export interface Product {
   slug: string;
   name: string;
@@ -118,25 +97,13 @@ export interface Product {
   what: string;
   /** What people use for this today. */
   insteadOf: string;
-  /** How you reach it. */
-  connect: string;
-  /** The compatibility story in one line, over the code that connects. */
-  headline: string;
   tagline: string;
   blurb: string;
   features: { icon: LucideIcon; title: string; body: string }[];
-  scenes: Scene[];
   dashboard?: string;
-  facts?: Fact[];
-  /** Where the facts were measured, and how. */
-  factsNote?: string;
-  visual?: "branch" | "stream";
   /** What isn't there yet, said plainly. */
   status?: string;
 }
-
-const cmd = (c: string): Line => ({ cmd: c });
-const out = (o: string, tone?: "ok" | "accent"): Line => ({ out: o, tone });
 
 export const PRODUCTS: Product[] = [
   {
@@ -147,8 +114,6 @@ export const PRODUCTS: Product[] = [
     compat: "Postgres 18",
     what: "A Postgres database for your app.",
     insteadOf: "Amazon RDS, Neon, Supabase's database",
-    connect: "any Postgres driver: psql, pgx, Prisma",
-    headline: "Change the address. Keep the code.",
     tagline: "Give every bot its own Postgres.",
     blurb: "A database that sleeps when nobody is connected, with a copy for every bot and every minute of the last seven days to go back to.",
     // docs/cloud/README.md, "Postgres on the fleet": roll's own engine, version 18, no read replicas or pooled address.
@@ -156,19 +121,6 @@ export const PRODUCTS: Product[] = [
       { icon: GitBranch, title: "A copy for every bot", body: "All of your data at an address of its own, from now or from any minute of the last seven days." },
       { icon: History, title: "Back to any minute", body: "Put your database back to just before it went wrong. What it was until then is kept." },
       { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last connection closes. The next one wakes it." },
-    ],
-    scenes: [
-      {
-        label: "roll db",
-        lines: [
-          cmd("roll db create shop"),
-          cmd("roll db branch shop dev --at 2026-12-30T14:31:00Z"),
-          cmd("psql $(roll db url shop dev) -c 'select count(*) from orders'"),
-          out(" count", "ok"),
-          out("-------", "ok"),
-          out("  4821", "ok"),
-        ],
-      },
     ],
     dashboard: "/dashboard",
     // Only roll's own admins can make one there (`ROLL_PG_TRIAL`): delete this line once everyone can.
@@ -182,8 +134,6 @@ export const PRODUCTS: Product[] = [
     compat: "Redis and Valkey clients, RESP2 and RESP3",
     what: "A Redis cache and key-value store.",
     insteadOf: "ElastiCache, Upstash, Redis Cloud",
-    connect: "any Redis client, or its REST API",
-    headline: "The Redis client you already have.",
     tagline: "Redis, durable on object storage, at zero when idle.",
     blurb: "Tested byte for byte against Valkey 9.2. Many tenants share a node, and an idle database costs only its storage.",
     features: [
@@ -191,19 +141,6 @@ export const PRODUCTS: Product[] = [
       { icon: HardDrive, title: "Durable", body: "Writes are kept on object storage, with an optional sync mode that acknowledges only once they're there." },
       { icon: GitBranch, title: "Branches from any second", body: "Branch a database as it was at any moment in its retention window, without copying it." },
       { icon: Copy, title: "Read replicas", body: "Add read replicas for read-heavy traffic." },
-    ],
-    scenes: [
-      {
-        label: "roll redis",
-        lines: [
-          cmd("roll redis create cache --memory 256"),
-          out("cache  256 MB  ready"),
-          cmd("redis-cli -u $(roll redis url cache) SET greeting hello"),
-          out("OK", "ok"),
-          cmd("roll redis branch cache dev --at 15m"),
-          out("branch dev from 15 minutes ago"),
-        ],
-      },
     ],
     dashboard: "/dashboard",
   },
@@ -215,8 +152,6 @@ export const PRODUCTS: Product[] = [
     compat: "ScyllaDB 2026.3, Cassandra 5.0, DynamoDB",
     what: "A database for tables with millions of rows.",
     insteadOf: "Cassandra, ScyllaDB, DynamoDB",
-    connect: "cqlsh, any CQL driver, the DynamoDB SDKs",
-    headline: "It works like the one you know.",
     tagline: "A table that never ends.",
     blurb: "For the things you have millions of: messages, clicks, readings. It works like Cassandra or ScyllaDB, takes the DynamoDB SDKs too, and sleeps when nobody is connected.",
     // docs/nosql/architecture.md and preview-environments.md.
@@ -225,23 +160,10 @@ export const PRODUCTS: Product[] = [
       { icon: Import, title: "Bring what you have", body: "Copy the data of a running Cassandra or ScyllaDB over with one command, once or every day." },
       { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last connection closes. The next one wakes it." },
     ],
-    scenes: [
-      {
-        label: "roll nosql",
-        lines: [
-          cmd("roll nosql create app --dialect scylla"),
-          out("app  scylla  ready"),
-          cmd("roll nosql branch app --name pr-482 --expires 72h"),
-          out("branch pr-482, expires in 72h"),
-          cmd("roll nosql cqlsh app"),
-          out("Connected to app (scylla dialect)", "ok"),
-        ],
-      },
-    ],
     dashboard: "/dashboard",
     // Not one of the products people are members of (`MEMBER_PRODUCTS`, crates/roll-auth/src/roles.rs), so
     // only roll's own admins can make one there: delete this line once everyone can.
-    status: "You can’t make a NoSQL database on roll.sh yet: only we can for now.",
+    status: "You can’t make a NoSQL database on roll.sh yet: we’re trying it out ourselves first.",
   },
   {
     slug: "search",
@@ -251,8 +173,6 @@ export const PRODUCTS: Product[] = [
     compat: "Elasticsearch 9, OpenSearch 3.9",
     what: "Search for your shop, your app or your docs.",
     insteadOf: "Elasticsearch, OpenSearch, Algolia",
-    connect: "the official Elasticsearch clients",
-    headline: "Change the address. Keep your code.",
     tagline: "It knows what you meant.",
     blurb: "A search box for your shop, your app or your docs that puts up with mistakes. It works like Elasticsearch or OpenSearch, and sleeps when nobody searches.",
     // docs/search/README.md and guides/ecommerce.md, app-search.md, migrate-from-algolia.md.
@@ -260,19 +180,6 @@ export const PRODUCTS: Product[] = [
       { icon: Plug, title: "The clients you have", body: "The official Elasticsearch clients work. OpenSearch is there too, if that’s what you use." },
       { icon: GitBranch, title: "Try it on a copy", body: "Copy the whole search, as it is or as it was yesterday, and change it without touching the real one." },
       { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last search. The next one wakes it." },
-    ],
-    scenes: [
-      {
-        label: "roll search",
-        lines: [
-          cmd("roll search clusters create app"),
-          out("app  elasticsearch 9  ready"),
-          cmd("roll search request app GET '/products/_search?q=title:shoes'"),
-          out('{ "hits": { "total": { "value": 42 } } }', "ok"),
-          cmd("roll search clusters branch app app-yesterday --at 1d"),
-          out("branch app-yesterday from 1 day ago"),
-        ],
-      },
     ],
     dashboard: "/dashboard",
   },
@@ -284,8 +191,6 @@ export const PRODUCTS: Product[] = [
     compat: "S3 API: aws-cli, boto3, rclone, mc",
     what: "S3-compatible object storage for files.",
     insteadOf: "Amazon S3, Cloudflare R2, MinIO",
-    connect: "aws s3, boto3, rclone, any S3 SDK",
-    headline: "Every S3 tool, pointed at roll.",
     tagline: "S3 with branches and an undo button.",
     blurb: "The S3 API your tools already use, with copy-on-write bucket branches and a recovery window for every delete and overwrite.",
     features: [
@@ -293,19 +198,6 @@ export const PRODUCTS: Product[] = [
       { icon: Undo2, title: "Seven days to undo", body: "Deleted and overwritten objects wait in the trash, recoverable, before anything is gone." },
       { icon: Fingerprint, title: "Checksummed end to end", body: "Every object is verified on the way in and out. CopyObject moves a reference, not the bytes." },
       { icon: Blocks, title: "The whole API", body: "Versioning, Object Lock, lifecycle, IAM and STS, notifications, replication, S3 Express directory buckets." },
-    ],
-    scenes: [
-      {
-        label: "roll storage",
-        lines: [
-          cmd("roll storage create assets"),
-          out("assets  ready"),
-          cmd("aws s3 cp ./logo.svg s3://assets/ --endpoint-url $AWS_ENDPOINT_URL"),
-          out("upload: ./logo.svg to s3://assets/logo.svg", "ok"),
-          cmd("roll storage branch assets assets-pr-42"),
-          out("branch assets-pr-42"),
-        ],
-      },
     ],
     status: "You can’t make a bucket on roll.sh yet: we’re trying it out ourselves first.",
     dashboard: "/dashboard",
@@ -318,8 +210,6 @@ export const PRODUCTS: Product[] = [
     compat: "Kafka protocol, Kafka 4.1 tools",
     what: "Event streams your services publish and read.",
     insteadOf: "Kafka, Confluent, Amazon MSK",
-    connect: "any Kafka client, or plain HTTP",
-    headline: "Kafka clients, or just curl.",
     tagline: "Write it once. Everyone reads it.",
     blurb: "A stream keeps what happens, in the order it happened. Every bot and service reads all of it, each at its own place and in its own time.",
     // crates/stream-broker/README.md; a topic's `retention.ms` is seven days unless told otherwise (src/topic_config.rs).
@@ -328,24 +218,9 @@ export const PRODUCTS: Product[] = [
       { icon: CheckCheck, title: "Nothing is used up", body: "Reading takes nothing out. Whoever stops goes on from the same place, and a new reader can start with the oldest." },
       { icon: GitBranch, title: "A copy to try things on", body: "Branch a stream and a test reads what really happened, without touching the real one." },
     ],
-    scenes: [
-      {
-        label: "roll stream",
-        lines: [
-          cmd("roll stream create shop"),
-          out("shop  ready"),
-          cmd("roll stream topic create shop orders -p 6"),
-          out("orders  6 partitions"),
-          cmd("roll stream consume shop orders --group billing --follow"),
-          out('{"id":1042,"total":59.00}', "ok"),
-          out('{"id":1043,"total":12.50}', "ok"),
-        ],
-      },
-    ],
     dashboard: "/dashboard",
     // Only roll's own admins can make one there (docs/members.md, "streams, NoSQL, queues, tasks"): delete this line once everyone can.
-    status: "You can’t make a stream on roll.sh yet: only our own team can for now.",
-    visual: "stream",
+    status: "You can’t make a stream on roll.sh yet: we’re trying it out ourselves first.",
   },
   {
     slug: "queues",
@@ -355,8 +230,6 @@ export const PRODUCTS: Product[] = [
     compat: "RabbitMQ 4: AMQP, MQTT, STOMP",
     what: "Message queues between your services.",
     insteadOf: "RabbitMQ, Amazon MQ, CloudAMQP, SQS",
-    connect: "AMQP, MQTT and STOMP clients",
-    headline: "Clients change only the URL.",
     tagline: "Whoever’s free takes the next one.",
     blurb: "A queue keeps your jobs in line and hands each one to a single bot. Once it’s done it’s gone, and if the bot quits halfway another one gets it.",
     // docs/queues/README.md and http-api.md.
@@ -365,20 +238,9 @@ export const PRODUCTS: Product[] = [
       { icon: ArrowRightLeft, title: "Nothing gets lost halfway", body: "A job goes back to the front of the line if whoever had it stops before it’s done." },
       { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last connection closes. The next one wakes it." },
     ],
-    scenes: [
-      {
-        label: "roll queues",
-        lines: [
-          cmd("roll queues vhosts create shop --credentials"),
-          out("shop  amqp://shop:•••@localhost:5672/shop", "accent"),
-          cmd("roll queues declare orders -t quorum --durable"),
-          out("orders  quorum  durable", "ok"),
-        ],
-      },
-    ],
     dashboard: "/dashboard",
     // Only roll's own admins can make one there (docs/members.md, "streams, NoSQL, queues, tasks"): delete this line once everyone can.
-    status: "You can’t make a queue on roll.sh yet: only our own team can for now.",
+    status: "You can’t make a queue on roll.sh yet: we’re trying it out ourselves first.",
   },
   {
     slug: "tasks",
@@ -388,8 +250,6 @@ export const PRODUCTS: Product[] = [
     compat: "HTTP messages, schedules, workflows",
     what: "Background jobs, cron and durable workflows.",
     insteadOf: "a job queue, cron boxes, a workflow engine",
-    connect: "HTTP: roll calls your endpoint",
-    headline: "Publish with one HTTP call.",
     tagline: "Messages, schedules and durable workflows over HTTP.",
     blurb: "Publish to a URL and roll delivers it, with retries, delays and a dead-letter queue. An alternative to Cloud Tasks, QStash and Inngest.",
     features: [
@@ -397,17 +257,6 @@ export const PRODUCTS: Product[] = [
       { icon: ListOrdered, title: "Queues with rules", body: "FIFO queues and rate limits for the APIs on the other end." },
       { icon: CalendarClock, title: "Schedules", body: "Cron in any time zone." },
       { icon: Workflow, title: "Workflows", body: "Inngest-style steps that survive restarts, and point-in-time restore of a cell." },
-    ],
-    scenes: [
-      {
-        label: "roll tasks",
-        lines: [
-          cmd(`roll tasks publish https://example.com/hook -b '{"hi":1}' --delay 30s --retries 5`),
-          out("msg_01kds7m4x2q9v8r3tbn6wchz5e  https://example.com/hook", "ok"),
-          cmd("roll tasks schedules create '0 9 * * MON-FRI' --url https://example.com/report --tz Europe/Budapest"),
-          out("schedule sch_01kds7p8c5j2y6fgqa4xemv9rt  next in 14h"),
-        ],
-      },
     ],
     status: "You can’t use Tasks on roll.sh yet: we’re trying it out ourselves first.",
     dashboard: "/dashboard",
@@ -420,26 +269,12 @@ export const PRODUCTS: Product[] = [
     compat: "A folder, a repo, a Dockerfile or an image",
     what: "Hosting for your own code: websites, APIs, workers, cron.",
     insteadOf: "Heroku, Railway, Fly.io",
-    connect: "roll up, a repo, or an image",
-    headline: "From a folder to a URL.",
     tagline: "Put your app online. Take it back in a click.",
     blurb: "Run one command in your folder and it has an address. The last ten versions are kept, and an app nobody visits costs nothing.",
     features: [
       { icon: Moon, title: "Sleeps when nobody visits", body: "Ten minutes after the last request it stops, and costs nothing until the next one starts it again." },
       { icon: Layers, title: "Every version kept", body: "The last ten. An old one goes back online without being built again." },
       { icon: Cog, title: "Workers and cron", body: "Background workers and scheduled jobs, beside your website." },
-    ],
-    scenes: [
-      {
-        label: "roll up",
-        mark: "deploying",
-        lines: [
-          cmd("cd gelato"),
-          cmd("roll up"),
-          out("detected node (next)"),
-          out("✓ gelato is live: https://gelato.up.roll.site", "accent"),
-        ],
-      },
     ],
     dashboard: "/dashboard",
   },
@@ -451,8 +286,6 @@ export const PRODUCTS: Product[] = [
     compat: "From a pull request, a branch or your folder",
     what: "Your app a second time, with the change in it.",
     insteadOf: "a shared staging environment",
-    connect: "roll preview up, or a pull request you pick",
-    headline: "See the change before it’s live.",
     tagline: "See the change before it’s live.",
     blurb: "Your app runs a second time, at an address of its own, with the change in it and a copy of your data. People leave notes on it, and the ones you name sign it off.",
     features: [
@@ -461,15 +294,7 @@ export const PRODUCTS: Product[] = [
       { icon: UserCheck, title: "Signed off by people", body: "Name who has to look. The change can’t land until they have." },
       { icon: Moon, title: "It sleeps, then it’s gone", body: "Ten minutes after the last visit it stops. When the pull request closes, it’s deleted." },
     ],
-    scenes: [
-      {
-        label: "roll preview",
-        mark: "success",
-        lines: [cmd("roll preview up"), out("https://kino-pv-3b9d.up.roll.site", "accent"), cmd("roll preview share pv_3b9d --hours 24 --notes")],
-      },
-    ],
     dashboard: "/dashboard",
-    visual: "branch",
   },
   {
     slug: "code",
@@ -479,8 +304,6 @@ export const PRODUCTS: Product[] = [
     compat: "git smart HTTP v2, GitHub mirror",
     what: "Git hosting with a merge queue, built for agents.",
     insteadOf: "a git host plus a separate merge queue",
-    connect: "plain git, or roll's MCP tools",
-    headline: "Plain git, or no checkout at all.",
     tagline: "Source control for a world of agents. Keep the code rolling.",
     blurb: "Merges happen on the server, pull requests land without a checkout, and a merge queue keeps main green while dozens of agents push at once.",
     features: [
@@ -489,27 +312,7 @@ export const PRODUCTS: Product[] = [
       { icon: Users, title: "Reviews in one place", body: "People, review apps, GitHub reviewers and roll's own reviewer, on one record with one set of rules." },
       { icon: GitCommitHorizontal, title: "git, derived", body: "Clone and push with plain git. Mirror to GitHub, fast-forward, commit ids intact." },
     ],
-    scenes: [
-      {
-        label: "roll code",
-        mark: "success",
-        lines: [
-          cmd("roll clone acme/web"),
-          out("✓ cloned acme/web into web (main @ 3f2c1ab)"),
-          cmd('roll commit -m "Fix typo"'),
-          out("✓ committed 8d04e6b on main · 1 file changed"),
-          cmd("roll push"),
-          out("✓ landed cs_4be2a91c07d3 (8d04e6b) on main", "ok"),
-        ],
-      },
-    ],
     dashboard: "/dashboard/code",
-    facts: [
-      { value: "1,700", label: "merges per second, at best" },
-      { value: "40,000", label: "merges in one run" },
-      { value: "64", label: "agents pushing at once" },
-    ],
-    factsNote: "On a laptop (README.md, roll code).",
   },
   {
     slug: "agents",
@@ -519,8 +322,6 @@ export const PRODUCTS: Product[] = [
     compat: "Claude Code, Codex and ACP agents",
     what: "Your coding agents, run and watched from one place.",
     insteadOf: "agents in a dozen terminal tabs",
-    connect: "roll agent up on your machine",
-    headline: "The agents you already run.",
     tagline: "Every agent you run, on one canvas.",
     blurb: "Run Claude Code, Codex and ACP agents on your own machines or hosted sandboxes, with your own logins, and watch and steer them all from roll.",
     features: [
@@ -528,18 +329,6 @@ export const PRODUCTS: Product[] = [
       { icon: Waypoints, title: "Threads on a canvas", body: "Delegations, handoffs and forks as cards and edges; approvals wait on one click." },
       { icon: Flag, title: "Checkpoints", body: "Work is checkpointed in a private git index, so a rollback never touches your own index or working files unasked." },
       { icon: Box, title: "Sandboxes", body: `A shared sandbox with 2 vCPUs, 4 GB of RAM and 8 GB of disk runs for $${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour. Asleep it's free, up to ${ASLEEP_FREE_GB[0].gb} GB of disk on Free and ${ASLEEP_FREE_GB[1].gb} GB on Pro.` },
-    ],
-    scenes: [
-      {
-        label: "roll agent",
-        lines: [
-          cmd("roll agent login"),
-          out("signed in; this machine is laptop"),
-          cmd("roll agent up"),
-          out("providers: claude, codex", "ok"),
-          out("connected to roll.sh: 2 machines online", "accent"),
-        ],
-      },
     ],
     dashboard: "/dashboard/agents",
   },
@@ -551,8 +340,6 @@ export const PRODUCTS: Product[] = [
     compat: "roll run, 6 SDKs, Terraform, Kubernetes",
     what: "Secrets and environment variables, per environment.",
     insteadOf: "Doppler, Infisical, Vault, .env files",
-    connect: "roll run, SDKs, CI and Kubernetes",
-    headline: "In the process, never in a file.",
     tagline: "Secrets that stay right when everything rotates.",
     blurb: "Versioned secrets and environment variables per project, linked to the roll resources they belong to, injected without touching a file.",
     features: [
@@ -560,18 +347,6 @@ export const PRODUCTS: Product[] = [
       { icon: History, title: "History", body: "Every value is versioned, with point-in-time rollback and an audit log in a hash chain." },
       { icon: SquareTerminal, title: "roll run", body: "Inject values into a process at start, and restart it when they change. Nothing is written to disk." },
       { icon: Blocks, title: "Everywhere", body: "Clients for TypeScript, Go, Python, Java, .NET and Ruby; a GitHub Action, Terraform, Kubernetes and Lambda." },
-    ],
-    scenes: [
-      {
-        label: "roll secrets",
-        lines: [
-          cmd("roll secrets set STRIPE_KEY=sk_live_••• LOG_LEVEL=debug"),
-          out("set 2 secrets in development (v14)", "ok"),
-          cmd("roll run -e production -- npm start"),
-          out("injected 23 values from production"),
-          out("> shop@1.0.0 start", "accent"),
-        ],
-      },
     ],
     dashboard: "/dashboard",
   },
@@ -583,8 +358,6 @@ export const PRODUCTS: Product[] = [
     compat: "Claude Code, Cursor, VS Code, Codex and any MCP client",
     what: "Connect your agents, and pick how far they get.",
     insteadOf: "a pile of all-powerful API keys",
-    connect: "roll mcp install, or one address",
-    headline: "Let agents in. Not everywhere.",
     tagline: "Let agents in. Not everywhere.",
     blurb: "An agent connects with one yes from you. It can work on its own, ask you before the big things, or only look, and you can shut it out at any time.",
     features: [
@@ -592,16 +365,6 @@ export const PRODUCTS: Product[] = [
       { icon: UserCheck, title: "It asks you first", body: "Before it deletes, deploys or opens a secret. Your yes is for that one thing, once." },
       { icon: Network, title: "One address", body: "Every product is behind it, and your agent finds the tool it needs by itself." },
       { icon: ShieldAlert, title: "Leaked tokens stop working", body: "One that turns up in a commit on roll, or that GitHub finds, is revoked on the spot." },
-    ],
-    scenes: [
-      {
-        label: "roll token",
-        lines: [
-          cmd("roll mcp install"),
-          cmd("roll token create ci --preset read-only --expires 90d"),
-          out("rlt_•••••••••••• (shown once)", "accent"),
-        ],
-      },
     ],
     dashboard: "/dashboard/access",
   },
@@ -613,8 +376,6 @@ export const PRODUCTS: Product[] = [
     compat: "Messages, Responses, Chat Completions",
     what: "One address for all your AI plans and keys.",
     insteadOf: "LiteLLM, keys on every laptop",
-    connect: "what Anthropic’s and OpenAI’s clients send",
-    headline: "Any tool, with any model.",
     tagline: "Your AI plans, taking turns.",
     blurb: "Put your Claude, ChatGPT and other plans in one place and point every coding agent at it. When one hits its limit, the next takes over.",
     // docs/code/gateway.md: "Subscriptions", "Routing", "The public address", "Usage and cost".
@@ -624,17 +385,6 @@ export const PRODUCTS: Product[] = [
       { icon: Receipt, title: "See who used what", body: "Tokens and cost, by person, computer and model." },
       { icon: Scale, title: "Sign-ins stay with you", body: "They’re kept on the computer the gateway runs on, never with roll. What a plan allows is between you and its provider." },
     ],
-    scenes: [
-      {
-        label: "roll gateway",
-        lines: [
-          cmd("roll gateway serve --config gateway.toml"),
-          out("serving  upstreams: anthropic, bedrock", "ok"),
-          cmd("roll gateway client add laptop --config gateway.toml"),
-          out("client laptop  key sealed to the machine", "accent"),
-        ],
-      },
-    ],
     dashboard: "/dashboard/agents",
   },
 ];
@@ -643,8 +393,3 @@ export const productHref = (slug: string) => `/products/${slug}`;
 
 export const productBySlug = (slug: string) => PRODUCTS.find((p) => p.slug === slug);
 
-/** The home page's terminal: one scene from each product people try first. */
-export const HOME_SCENES: Scene[] = ["postgres", "redis", "streams", "storage", "apps", "code"].map((slug) => {
-  const p = productBySlug(slug)!;
-  return { ...p.scenes[0], label: p.name };
-});

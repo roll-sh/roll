@@ -19,8 +19,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
-- A product page: seven sections, each with its own composition (see "The product pages"). Agents,
-  Code, Secrets, Redis, Storage and Tasks have pages of their own, each with a section below.
+- Every product has a page made for it (see "The product pages").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -150,51 +149,17 @@ shares its row with something else (the catalogue's family rail).
   card is on screen (`.art[data-live]`, in globals.css) and not at all under reduced motion, where
   the drawing is its own still frame.
 
-A product's own page shows the same idea on a bigger sheet: `art/hero.tsx` maps each slug to a
-560×400 drawing (`HERO`; `hero-data.tsx`, `hero-messaging.tsx`, `hero-build.tsx`,
-`hero-platform.tsx`). The rules are the card drawings', plus:
-
-- It's the card's picture with room to say more, not a second idea: Postgres is still branches on
-  a time axis, now with each branch's compute and the wake.
-- Every label is true of roll. A number comes from the product's `facts` (`awake in 0.66 s`,
-  `resumes in 13 ms`), a hostname from the docs (`web-pr1240-shop.preview.roll.site`), a command
-  from the CLI.
-- A wire never crosses a label: start it past the text, or route it round.
-- A new product needs an entry in `HERO`; without one its page shows the card drawing.
-
 ## The product pages
 
-Agents, Code, Secrets, Redis and Storage have a page of their own, and Postgres and Apps are built
-from the plain pages' kit (both below). Every other `/products/<slug>` is
-`routes/products/$product.tsx`: the sections in `components/marketing/product-page.tsx`, in this order. No two in a row share a composition, and
-each has one picture.
+Every product has its own route in `routes/products/` and its own folder. Agents, Code, Secrets, Redis,
+Storage and Tasks are each a place of their own; the other nine are built from the plain pages' kit
+(all below). There's no template: a new product needs a page before it's in `PRODUCTS`.
 
-| Section | Composition | Picture |
-| --- | --- | --- |
-| `ProductHero` | words on the left, a framed stage on the right | the product's hero drawing, `compat` in the stage's footer |
-| `ProductFacts` | three numbers across, split by hairlines | bars to scale under a fact with `against` |
-| `ProductConnect` | a definition list beside a tabbed code panel | the code |
-| `ProductDashboard` | centred heading over the full width | the real render, with the tour's camera |
-| `ProductDemo` | a `bg-panel` band | the product's demo in a `Scene` |
-| `ProductFeatures` | the heading pins on the left, a 2×2 grid on the right | each feature's icon |
-| `ProductStart` | words beside a terminal | the product's terminal, typed |
-
+- The ground is the site's own, near-black or near-white, on every page but Agents. Colour is only on what has one: the
+  bots, a logo, a file or a thing for sale, and one small mark that says something. No coloured sections (the owner's request).
 - No page ends with cards of other products (the owner's request): the header's menu and the footer have them all.
-- The hero's headline is the product's `tagline`; its name sits over it with its icon. On a phone
-  the stage shows the card drawing instead, whose labels are still readable at that width.
-- `ProductFacts` counts each number up once. A fact with `against` draws both sides in one unit
-  (`Versus`), named as the benchmark's doc names them; `factsNote` says where it was measured.
-- `ProductConnect` is the compatibility story: `headline` in one line, then what it speaks, what
-  connects and what it replaces, beside `CodePanel` (`code-panel.tsx`).
-  - The snippets are `lib/marketing-connect.ts` (`SNIPPETS`, two or three a product): the CLI, then
-    the clients people already have. Each is taken from a README or a doc named in the comment
-    over it. Never write one from memory: a flag that doesn't exist is worse than no snippet.
-  - The panel tints with the tokens only (comments, strings, keywords), and keeps a minimum
-    height so a short tab doesn't move the page.
-- `ProductDashboard` and `ProductDemo` appear only for a product that has a render (`shotFor`) or
-  a demo (`visual`).
-- `ProductFeatures` numbers the four `features`, each with its `icon`, and says what isn't there
-  yet (`status`) beside them, not in small print at the bottom.
+- A product customers can't make on roll.sh yet says so on its page. The line is its `status` in
+  `lib/marketing.ts`: Postgres, NoSQL, Storage, Streams, Queues and Tasks have one. Delete it when the product opens.
 
 `/products` (`routes/products/index.tsx`, `components/marketing/catalogue.tsx`):
 
@@ -206,9 +171,8 @@ each has one picture.
   right. Which cards are wide is `LAYOUT` there.
 - It closes on the install line.
 
-A product in `lib/marketing.ts` has, beside what the cards use: `headline`, `facts` (with
-`against` where there's a comparison in the docs), `features` (each with an `icon`), `status`,
-`scenes` (the terminal's) and `visual` (which demo).
+A product in `lib/marketing.ts` has what the cards and the catalogue use (its `features` have an `icon`
+each), `tagline` and `blurb` for its page's description, and `status`.
 
 ## The agents page
 
@@ -360,7 +324,7 @@ happens at its hour:
 
 ## The plain product pages
 
-`/products/postgres` and `/products/apps` (`components/marketing/plain/`) are the landing page's kind
+Nine pages (`components/marketing/plain/`) are the landing page's kind
 of page: a line in the middle of a sure first screen, the bots at work under it, the real dashboard,
 something big to play with, and an end as big as the start. They're put together from `kit.tsx`:
 
@@ -376,21 +340,28 @@ something big to play with, and an end as big as the start. They're put together
 A page never takes all of them in the same order. The first screen is about that product and nothing
 else, and each page has things to do that no other has:
 
-| Postgres | What you do | Apps | What you do |
-| --- | --- | --- | --- |
-| three copies on the real table (`loose.tsx`) | let a bot loose on its copy | every version of a website (`versions.tsx`) | put an older one back online |
-| the week (`week.tsx`, `wall.ts`: a dot for every order) | drag back past the mistake, restore or copy | the folder (`folder.tsx`) | pick what's in it and run `roll up` |
-| the connection (`connect.tsx`) | run your own code, which wakes the database | the traffic (`traffic.tsx`, `walk.ts`) | draw a week and see its month's cost |
-| the end | | the end (`name.tsx`) | type your app's name |
+| Page | What's on it | What you do |
+| --- | --- | --- |
+| Postgres | copies on the real table (`loose.tsx`), a week with a dot for every order (`week.tsx`, `wall.ts`), the connection (`connect.tsx`) | let a bot loose on its copy, drag back past a mistake, run your own code, which wakes the database |
+| Apps | every version of a website (`versions.tsx`), the folder (`folder.tsx`), the traffic (`traffic.tsx`, `walk.ts`), a name (`name.tsx`) | put an older version back, pick what's in the folder and run `roll up`, draw a week and see its cost |
+| NoSQL | a table to the horizon (`endless.tsx`, `floor.ts`), the drawers (`keys.tsx`, `drawers.ts`), what you know (`known.tsx`), an empty table (`start.tsx`) | pour a million rows on yours and find it, choose what rows are kept by and see what's read |
+| Search | a box over a shop (`shop.tsx`, `engine.ts`, `things.tsx`), a podium (`podium.tsx`), a word it learns (`teach.tsx`), a box over roll's products (`anything.tsx`) | type with mistakes, choose what comes first, teach it a word |
+| Streams | a river of events with a bot at each place | stop a bot and start it again, replay a chess game from any move, send a message |
+| Queues | parcels on a belt | send a bot home in the middle of a job, pick a way in and a way out, fix the code for a parcel that failed |
+| Previews | a cinema's website, twice | slide from the live site to the change, fill the hall, leave notes on a ticket, sign off to open the curtain |
+| Access & MCP | a corridor of doors | pick how far agents get, answer one at the peephole, find a tool by a wish, remove an agent |
+| Gateway | plans as batteries (`plans.tsx`, `supply.ts`), two reels (`mix.tsx`), a pass (`pass.tsx`), your own plans (`yours.tsx`) | drain a plan and the next takes over, mix a tool and a model, take a pass back |
 
-- They only say what somebody gets on roll.sh today. Postgres' `status` (`lib/marketing.ts`) says
-  under the buttons that it isn't open yet: delete that line when `ROLL_PG_TRIAL` goes. The price of
+Streams and Queues are told apart on purpose: a stream keeps everything and each reader has its own place
+in it, a job in a queue goes to one worker and is gone when it's done.
+
+- They only say what somebody gets on roll.sh today (Postgres' `status` goes with `ROLL_PG_TRIAL`). The price of
   an hour is `APP_HOUR`, the free allowance `APPS_FREE_USD` (the stack's `AppsAccountUsd`). A wake takes
   21 to 26 seconds there, so the page says about 25: change it when that does.
 - What `folder.tsx` shows is what `crates/apps-build` detects. Never write one from memory.
 - A scene plays once by itself if nobody touches it (`secrets-page/script.ts`) and moves only on screen
   (`building/ticker.ts`). Under reduced motion the week and the website are shown put right.
-- Every class starts with `pl-` (`plain.css`). The gelato shop's website is black and white with the
+- Every class starts with `pl-` (`plain.css`; a page's own are in its folder). The gelato shop's website is black and white with the
   theme, and the ice cream is its only colour: Friday's version is a mistake by its size and its
   turns. The week people draw is grey, and lit where the bot walks.
 
@@ -468,20 +439,6 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
   the share of a month the slider says, and sleeps the rest.
 - The closing section offers the dashboard and the CLI install command above the landscape.
 
-`scene.tsx` has what the demos share: `Scene` (the frame a demo sits in, cut into panes by its own
-hairlines), `Versus`, `Halftone` (the bento's `Dither` for bars and fills), `Steps` and `NOTE`.
+`halftone.tsx` is the bento's `Dither` for bars and fills.
 Every grid starts from `grid-cols-[minmax(0,1fr)]`, so a wide child (a canvas, a command line)
 can't push a section past a phone's width.
-
-## Demos
-
-`branch-timeline` and `stream-flow` follow AGENTS.md's motion rules: canvas or SVG, paused
-offscreen, a still frame under reduced motion. Each product page frames its demo in “Try it”.
-
-- `branch-timeline`: what can branch and how, main's history with branches forking from where it
-  was clicked, and the real CLI command for the newest branch (`cmd` on each kind follows
-  `roll-cli`'s flags: Postgres takes `--at` as RFC 3339).
-- `stream-flow`: producers, six partitions, sealed segments tiering to object storage and a
-  consumer group. Framed (a product page), its `Steps` light one part at a time.
-- `scale-sim` (the apps page): requests a second over four instance lanes, the wake from zero
-  marked with its measured time, and what it bills beside a server that never sleeps.

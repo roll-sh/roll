@@ -5,7 +5,7 @@ import { BOTS } from "./bots";
 import { Peek } from "./crew-sides";
 import { useSeen } from "./in-view";
 import { H2, WRAP } from "./layout";
-import { Halftone } from "./scene";
+import { Halftone } from "./halftone";
 
 // Minutes of testing one landed change took on roll's own repository, 18 to 22 Dec 2026
 // (docs/code/ci-next.md): every job, only those the change could break, and every

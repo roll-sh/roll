@@ -1,15 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { AgentsBuilding } from "@/components/marketing/building/page";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
-import { pageHead } from "@/lib/head";
+import { productRoute } from "@/lib/product-route";
 
 /** The agents page has a page of its own; every other product's is `$product.tsx`. */
 export const Route = createFileRoute("/products/agents")({
-  loader: async () => {
-    const p = (await import("@/lib/marketing")).productBySlug("agents")!;
-    return { title: p.name, description: `${p.tagline} ${p.blurb}` };
-  },
-  head: ({ loaderData }) => (loaderData ? pageHead(loaderData) : {}),
+  ...productRoute("agents"),
   component: AgentsPage,
 });
 

@@ -7,7 +7,7 @@ import { BOTS } from "./bots";
 import { Peek } from "./crew-sides";
 import { useInView } from "./in-view";
 import { H2, WRAP } from "./layout";
-import { Halftone } from "./scene";
+import { Halftone } from "./halftone";
 
 // Published compute rates, 22 Dec 2026. A competitor's disk may cost extra.
 const OTHERS = [
