@@ -177,7 +177,9 @@ impl QueueConfig {
         let arg_expires = pos(args, "x-expires", q, vh)?;
         let arg_max_len = non_neg(args, "x-max-length", q, vh)?;
         let arg_max_bytes = non_neg(args, "x-max-length-bytes", q, vh)?;
-        let arg_delivery_limit = non_neg(args, "x-delivery-limit", q, vh)?;
+        let negative = |v: Option<i64>| v.is_some_and(|n| n < 0);
+        let own_unlimited = kind == QueueType::Quorum && negative(args.get_i64("x-delivery-limit"));
+        let arg_delivery_limit = if own_unlimited { None } else { non_neg(args, "x-delivery-limit", q, vh)? };
         let arg_consumer_timeout = non_neg(args, "x-consumer-timeout", q, vh)?;
         if let Some(p) = non_neg(args, "x-max-priority", q, vh)? {
             if p > 255 {
@@ -254,14 +256,10 @@ impl QueueConfig {
         c.federation_upstream_set = pol_str(p, "federation-upstream-set");
         c.federation_upstream = pol_str(p, "federation-upstream");
 
-        // A policy's `-1` is no limit, where neither the queue nor an operator's policy names one.
-        let unlimited = p.get("delivery-limit").and_then(Value::as_i64) == Some(-1);
+        // As in RabbitMQ: a negative one is no limit, the queue's own or a policy's, and any number counts before it.
+        let unlimited = own_unlimited || negative(p.get("delivery-limit").and_then(Value::as_i64));
         if kind == QueueType::Quorum && c.delivery_limit.is_none() && !unlimited {
             c.delivery_limit = Some(DEFAULT_DELIVERY_LIMIT);
-        }
-        // `-1` (or 0 in some clients) disables the quorum delivery limit.
-        if args.get_i64("x-delivery-limit") == Some(-1) {
-            c.delivery_limit = None;
         }
         Ok(c)
     }
@@ -331,13 +329,22 @@ mod tests {
     fn quorum_defaults() {
         let c = QueueConfig::resolve(QueueType::Quorum, &FieldTable::new(), "q", "/", None, None).unwrap();
         assert_eq!(c.delivery_limit, Some(DEFAULT_DELIVERY_LIMIT));
-        let limit = |args: &FieldTable, op: Option<(&str, &Value)>| {
-            QueueConfig::resolve(QueueType::Quorum, args, "q", "/", Some(("p", &json!({"delivery-limit": -1}))), op).unwrap().delivery_limit
-        };
-        let own: FieldTable = [("x-delivery-limit", FieldValue::I32(5))].into_iter().collect();
-        assert_eq!(limit(&FieldTable::new(), None), None);
-        assert_eq!(limit(&own, None), Some(5));
-        assert_eq!(limit(&FieldTable::new(), Some(("o", &json!({"delivery-limit": 7})))), Some(7));
+        let own = |n: Option<i32>| -> FieldTable { n.map(|n| ("x-delivery-limit", FieldValue::I32(n))).into_iter().collect() };
+        let limit = |n, policy: Value, op: Value| QueueConfig::resolve(QueueType::Quorum, &own(n), "q", "/", Some(("p", &policy)), Some(("o", &op))).unwrap().delivery_limit;
+        let (none, of) = (|| json!({}), |n: i64| json!({"delivery-limit": n}));
+        for (n, policy, op, is) in [
+            (None, none(), none(), Some(DEFAULT_DELIVERY_LIMIT)),
+            (Some(-1), none(), none(), None),
+            (Some(-2), none(), none(), None),
+            (None, of(-1), none(), None),
+            (Some(-1), of(5), none(), Some(5)),
+            (Some(5), of(-1), none(), Some(5)),
+            (Some(7), of(5), none(), Some(5)),
+            (Some(-1), of(-1), of(7), Some(7)),
+        ] {
+            assert_eq!(limit(n, policy.clone(), op.clone()), is, "{n:?} {policy} {op}");
+        }
+        assert!(QueueConfig::resolve(QueueType::Classic, &own(Some(-1)), "q", "/", None, None).is_err());
         assert_eq!(parse_age("7D"), Some(7 * 86_400_000));
     }
 }

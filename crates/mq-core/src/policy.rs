@@ -119,8 +119,8 @@ pub fn validate_definition(def: &Value, operator: bool) -> Result<(), String> {
             return Err(format!("Validation failed\n\n[{{<<\"{k}\">>,{v}}}] are not recognised policy settings\n"));
         }
         let numeric = ["delivery-limit", "expires", "max-length", "max-length-bytes", "message-ttl", "consumer-timeout", "stream-max-segment-size-bytes"];
-        // (RabbitMQ 4 knows -1 as no limit.)
-        let unlimited = k == "delivery-limit" && !operator && v.as_i64() == Some(-1);
+        // (RabbitMQ 4 knows a negative one as no limit.)
+        let unlimited = k == "delivery-limit" && !operator && v.as_i64().is_some_and(|n| n < 0);
         if numeric.contains(&k.as_str()) && !unlimited && v.as_i64().is_none_or(|n| n < 0) {
             return Err(format!("Validation failed\n\n{v} is not a valid {k} value\n"));
         }
@@ -158,7 +158,7 @@ mod tests {
         assert!(validate_definition(&json!({"bogus": 1}), false).is_err());
         assert!(validate_definition(&json!({"max-length": -1}), false).is_err());
         assert!(validate_definition(&json!({"delivery-limit": -1, "dead-letter-exchange": "x"}), false).is_ok());
-        assert!(validate_definition(&json!({"delivery-limit": -2}), false).is_err());
+        assert!(validate_definition(&json!({"delivery-limit": "none"}), false).is_err());
         assert!(validate_definition(&json!({"delivery-limit": -1}), true).is_err());
     }
 
