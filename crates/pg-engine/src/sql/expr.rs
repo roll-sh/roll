@@ -513,6 +513,27 @@ pub fn body_strict(p: &crate::sql::plan::Plan) -> bool {
     }
 }
 
+/// Whether each value the body of an SQL function gives, one simple SELECT, is computed from all `n` parameters but those `known` (what
+/// the planner has computed of it already may have been from them), or is NULL whatever they are.
+pub fn body_reads(p: &crate::sql::plan::Plan, n: usize, known: &dyn Fn(usize) -> bool) -> bool {
+    use crate::sql::plan::Plan;
+    match p {
+        Plan::Project { input, exprs } if matches!(**input, Plan::One) => exprs.iter().all(|e| {
+            let mut read = vec![false; n];
+            e.walk(&mut |x| {
+                if let Expr::Outer(1, i, _) = x
+                    && let Some(r) = read.get_mut(*i)
+                {
+                    *r = true;
+                }
+            });
+            e.only_null() || read.iter().enumerate().all(|(i, r)| *r || known(i))
+        }),
+        Plan::Project { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } => body_reads(input, n, known),
+        _ => true,
+    }
+}
+
 /// Whether the body of an SQL function that is one simple SELECT is immutable once its own calls are inlined (None:
 /// another body).
 pub fn body_immutable(p: &crate::sql::plan::Plan) -> Option<bool> {
@@ -1111,6 +1132,15 @@ impl Expr {
             | Expr::RowCompare(_)
             | Expr::Xml(_) => true,
             e => e.children().into_iter().any(Expr::answers_null),
+        }
+    }
+
+    /// Whether it is a constant NULL, under casts and a domain maybe, which give NULL for it too or raise.
+    fn only_null(&self) -> bool {
+        match self {
+            Expr::Const(v, _) => v.is_null(),
+            Expr::Cast(x, ..) | Expr::Relabel(x, _) | Expr::Collate(x, ..) | Expr::CoerceToDomain(x, _) => x.only_null(),
+            _ => false,
         }
     }
 
