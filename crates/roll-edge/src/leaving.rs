@@ -432,8 +432,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Leaving<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Self { io, turn, .. } = &mut *self;
         match turn {
-            // All is answered. (It has nearly always sent something meanwhile that nobody read.)
-            Some(t) if t.ends == Ends::Several && t.stage != Stage::Open => poll_goodbye(io, t, cx).map(Ok),
+            // All is answered, or whoever serves it ends it by itself on a node that leaves. (The client has nearly always sent something
+            // meanwhile that nobody read.)
+            Some(t) if t.ends == Ends::Several && (t.stage != Stage::Open || t.client.is_refused()) => poll_goodbye(io, t, cx).map(Ok),
             Some(t) if t.stage != Stage::Open => Poll::Ready(Ok(())),
             _ => Pin::new(io).poll_shutdown(cx),
         }

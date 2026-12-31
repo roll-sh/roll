@@ -456,7 +456,7 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
 }
 
 /// The clients of a protocol with several requests on one connection, on a node that leaves: whatever was read is answered, and then the
-/// connection ends in order, though the client goes on sending until it hears of it.
+/// connection ends in order, though the client goes on sending until it hears of it. Also when whoever serves it ends it by itself then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_ends_connections_with_several_requests_after_the_last_answer() {
     const ANSWER: usize = 20_000;
@@ -467,9 +467,10 @@ async fn a_stop_ends_connections_with_several_requests_after_the_last_answer() {
     let addr = l.local_addr().unwrap();
     let (drain, taken) = (Drain::new(), Arc::new(AtomicUsize::new(0)));
     let opts = ListenOptions { ends: Ends::Several, ..Default::default() };
-    let count = taken.clone();
+    let (count, leaves) = (taken.clone(), drain.clone());
+    let accepted = Arc::new(AtomicUsize::new(0));
     tokio::spawn(roll_edge::listener::serve_tls(l, roll_edge::tls::server_config(store, &[]), opts, drain.clone(), move |s, _| {
-        let count = count.clone();
+        let (count, leaves, by_itself) = (count.clone(), leaves.clone(), accepted.fetch_add(1, Ordering::SeqCst).is_multiple_of(2));
         async move {
             // Reads on while it answers, each request 20 ms after it came.
             let (mut from, mut to) = tokio::io::split(s);
@@ -482,9 +483,15 @@ async fn a_stop_ends_connections_with_several_requests_after_the_last_answer() {
                 }
                 let _ = to.shutdown().await;
             });
-            while from.read_exact(&mut [0; 10]).await.is_ok() {
-                count.fetch_add(1, Ordering::SeqCst);
-                tx.send(tokio::time::Instant::now() + Duration::from_millis(20)).unwrap();
+            let reads = async {
+                while from.read_exact(&mut [0; 10]).await.is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    tx.send(tokio::time::Instant::now() + Duration::from_millis(20)).unwrap();
+                }
+            };
+            tokio::select! {
+                () = reads => {}
+                () = leaves.refusing(), if by_itself => {}
             }
             drop(tx);
             answers.await.unwrap();
