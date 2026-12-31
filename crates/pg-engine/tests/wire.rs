@@ -3565,6 +3565,21 @@ fn described_types_startup_options_and_copy_not_null() {
     ] {
         assert_eq!(describe(&mut c, q).0, types(oids), "{q}");
     }
+    // What a driver declares void in a CALL (JDBC, for an OUT parameter) is of the argument's type.
+    c.query("CREATE PROCEDURE outs(a int, OUT b refcursor, INOUT t text) LANGUAGE plpgsql AS $$ BEGIN b := 'c'; t := t || a; END $$");
+    c.send(b'P', &[&b"\0CALL outs($1, $2, $3)\0"[..], &3i16.to_be_bytes(), &23u32.to_be_bytes(), &2278u32.to_be_bytes(), &2278u32.to_be_bytes()].concat());
+    c.describe(b'S', "");
+    c.send(b'S', b"");
+    let mut described = None;
+    while let Some((k, b)) = c.next_within(wait) {
+        match k {
+            b't' => described = Some(b),
+            b'E' => panic!("{}", String::from_utf8_lossy(&b)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(described, Some(types(&[23, 1790, 25])));
 
     // COPY: the row with a NULL for a NOT NULL column fails as it is read.
     c.query("CREATE TABLE cnn (a int NOT NULL, b text)");

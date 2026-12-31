@@ -2440,12 +2440,12 @@ impl Binder<'_, '_> {
                     kind,
                     pb::AExprKind::AexprBetweenSym | pb::AExprKind::AexprNotBetweenSym
                 );
-                let between = |b: &mut Self, lo: Expr, hi: Expr| -> Result<Expr> {
+                let between = |b: &mut Self, x: Expr, lo: Expr, hi: Expr| -> Result<Expr> {
                     if not {
-                        let parts = vec![b.binop("<", x.clone(), lo, loc)?, b.binop(">", x.clone(), hi, loc)?];
+                        let parts = vec![b.binop("<", x.clone(), lo, loc)?, b.binop(">", x, hi, loc)?];
                         Ok(b.simplify_bool(false, parts))
                     } else {
-                        let parts = vec![b.binop(">=", x.clone(), lo, loc)?, b.binop("<=", x.clone(), hi, loc)?];
+                        let parts = vec![b.binop(">=", x.clone(), lo, loc)?, b.binop("<=", x, hi, loc)?];
                         Ok(b.simplify_bool(true, parts))
                     }
                 };
@@ -2456,12 +2456,13 @@ impl Binder<'_, '_> {
                 let lo = self.bind_expr(&list.items[0])?;
                 let c_lo = self.in_ops(scope.clone(), |b| b.binop(op_lo, x.clone(), lo.clone(), loc))?;
                 let hi = self.bind_expr(&list.items[1])?;
-                let c_hi = self.in_ops(scope.clone(), |b| b.binop(op_hi, x.clone(), hi.clone(), loc))?;
+                let c_hi = self.in_ops(scope.clone(), |b| b.binop(op_hi, b.typed_since(&x), hi.clone(), loc))?;
                 let e1 = self.simplify_bool(!not, vec![c_lo, c_hi]);
                 if !sym {
                     return Ok(e1);
                 }
-                let e2 = self.in_ops(scope, |b| between(b, hi, lo))?;
+                let (x, lo, hi) = (self.typed_since(&x), self.typed_since(&lo), self.typed_since(&hi));
+                let e2 = self.in_ops(scope, |b| between(b, x, hi, lo))?;
                 Ok(self.simplify_bool(not, vec![e1, e2]))
             }
             _ => Err(crate::error::unsupported("this operator form")),
@@ -5346,6 +5347,7 @@ impl Binder<'_, '_> {
         all: bool,
         loc: i32,
     ) -> Result<(Vec<Expr>, Vec<Arc<FuncDef>>, Arc<Plan>)> {
+        self.fields_typed(&left);
         let mut lefts = Vec::new();
         let mut ops = Vec::new();
         let mut casts = Vec::new();
@@ -8744,6 +8746,7 @@ impl Binder<'_, '_> {
             // argument.)
             for a in args.iter_mut() {
                 if let Expr::Param(i, DataType::Void) = a {
+                    self.params[*i] = DataType::Unknown;
                     *a = Expr::Param(*i, DataType::Unknown);
                 }
             }

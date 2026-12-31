@@ -2009,6 +2009,20 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// `e`, bound before a comparison that gave a parameter in it its type, for the next one (transformAExprBetween transforms a copy of the
+    /// written operand for each).
+    fn typed_since(&self, e: &Expr) -> Expr {
+        match e {
+            Expr::Param(i, DataType::Unknown) => Expr::Param(*i, self.params[*i].clone()),
+            Expr::Row(items, _) if items.iter().any(|i| matches!(i, Expr::Param(_, DataType::Unknown))) => {
+                let items: Vec<Expr> = items.iter().map(|i| self.typed_since(i)).collect();
+                let ty = DataType::row(items.iter().enumerate().map(|(i, e)| (format!("f{}", i + 1), e.ty())).collect());
+                Expr::Row(items, ty)
+            }
+            _ => e.clone(),
+        }
+    }
+
     fn check_untyped_params(&self) -> Result<()> {
         // check_variable_parameters precedes the final check for undetermined types.
         let mut first = None;
