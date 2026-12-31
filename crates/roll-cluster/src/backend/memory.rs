@@ -3,7 +3,7 @@
 //! loses one, so everything it touches is its own; several nodes on one store (tests) behave as
 //! on Postgres, with the process's monotonic clock as the shared clock.
 
-use super::{Backend, Confirmed, Holder, Member, Registration, Timing};
+use super::{Backend, Confirmed, Holder, Member, Registration, Timing, next_epoch, wall_ms};
 use crate::{Error, Node, Result, clock};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +31,8 @@ struct MemLease {
 struct Tables {
     nodes: HashMap<String, MemNode>,
     leases: BTreeMap<String, MemLease>,
+    /// The highest number any lease ever had: one that was given up and is taken again gets a higher one, also within the same ms.
+    highest: i64,
 }
 
 /// Membership and leases shared by the nodes of one process. Cheap to clone.
@@ -47,6 +49,12 @@ impl std::fmt::Debug for MemoryStore {
 impl MemoryStore {
     pub fn new() -> MemoryStore {
         MemoryStore::default()
+    }
+
+    /// Test hook: the record of `key` says this number, as in an older copy of the store.
+    #[doc(hidden)]
+    pub fn fault_epoch(&self, key: &str, epoch: i64) {
+        self.0.lock().leases.get_mut(key).expect("a record").epoch = epoch;
     }
 }
 
@@ -175,17 +183,23 @@ impl Backend for Memory {
         }
         let now = clock::now();
         let (mut leases, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
+        let (tb, wall) = (&mut *tb, wall_ms());
         for k in keys {
             match tb.leases.get_mut(k) {
                 None => {
-                    tb.leases.insert(k.clone(), MemLease { node: id.clone(), epoch: 1, expires_at: now + t.lease_ttl, released: false });
-                    leases.push((k.clone(), 1));
+                    let epoch = next_epoch(Some(tb.highest), wall);
+                    tb.highest = epoch;
+                    tb.leases.insert(k.clone(), MemLease { node: id.clone(), epoch, expires_at: now + t.lease_ttl, released: false });
+                    leases.push((k.clone(), epoch));
                     unheld.push(k.clone());
                 }
                 Some(l) if l.node == id || l.expires_at <= now => {
+                    if l.node != id || l.expires_at <= now {
+                        l.epoch = next_epoch(Some(l.epoch), wall);
+                        tb.highest = tb.highest.max(l.epoch);
+                    }
                     if l.node != id {
                         taken_over += usize::from(!l.released);
-                        l.epoch += 1;
                         l.node = id.clone();
                     }
                     l.expires_at = now + t.lease_ttl;

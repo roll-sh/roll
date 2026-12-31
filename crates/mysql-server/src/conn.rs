@@ -78,6 +78,8 @@ struct Conn<E: Engine> {
     first: Bytes,
     /// Of the password it logged in with.
     stamp: [u8; 16],
+    /// Who pays was asked just now, at its login or by the node that handed it on: its first wake doesn't ask again.
+    payer_known: bool,
     /// When it last did something: not when it asked whether it is still there.
     used: Instant,
 }
@@ -220,6 +222,8 @@ impl<E: Engine> Node<E> {
             Rest::New { .. } => (max_connections as usize, most as usize),
             Rest::Asleep { .. } => (usize::MAX, 0),
         };
+        // (One without a command may sleep on for days.)
+        let payer_known = who.is_some() && (matches!(session, Rest::New { .. }) || !command.is_empty());
         let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
@@ -247,7 +251,7 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, payer_known, used: Instant::now() }))
     }
 }
 
@@ -496,6 +500,8 @@ impl<E: Engine> Conn<E> {
         if matches!(self.life, Life::Awake { .. }) {
             return Ok(());
         }
+        // (Said for this moment only: if this fails, the next asks.)
+        let payer_known = std::mem::take(&mut self.payer_known);
         // (In a cluster the database's next owner answers.)
         if self.node.stopping.is_cancelled() && !self.entry.of.elsewhere() {
             return Err(Stop::Close(Some(shutdown())));
@@ -516,6 +522,10 @@ impl<E: Engine> Conn<E> {
                 try_again("'s users couldn't be read", login)
             })?,
         };
+        // Whoever left while they stood in line isn't looked up, and their statement isn't run.
+        if self.wire.output.link.has_closed() {
+            return Err(Stop::Close(None));
+        }
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             try_again("'s users couldn't be read", login)
@@ -527,7 +537,9 @@ impl<E: Engine> Conn<E> {
         };
         (self.most, self.max_connections) = (account.most, account.max_connections);
         let owners = account.owners;
-        self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
+        if !payer_known {
+            self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
+        }
         drop(turn);
         let opened = tokio::select! {
             biased;
@@ -559,8 +571,9 @@ impl<E: Engine> Conn<E> {
         self.entry.handle.awake.store(lease.round(), Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
         self.life = Life::Awake { session: Box::new(session), lease };
-        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
-        if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
+        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin. The same if its client left: nobody
+        // would hear that the statement was run. (Once one runs, `listen` hears that.)
+        if closed.is_cancelled() || self.wire.output.link.has_closed() { Err(Stop::Close(None)) } else { Ok(()) }
     }
 
     fn obey(&mut self, settings: Settings) {

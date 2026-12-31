@@ -270,7 +270,7 @@ async fn forwards_methods_headers_and_queries_to_the_owner() {
         assert_eq!(m["x-drop"], "", "headers named in Connection are hop-by-hop");
         assert_eq!(m["host"], format!("{}", a.addr), "the original Host is kept");
         assert_eq!(m["body"], body);
-        assert_eq!(m["epoch"], "1");
+        assert!(is_new(m["epoch"].parse().unwrap()), "{}", m["epoch"]);
     }
     // Straight to the owner: runs locally, not forwarded.
     let m = parse(&http.get(b.url(&format!("/r/{key}/echo"))).send().await.unwrap().text().await.unwrap());

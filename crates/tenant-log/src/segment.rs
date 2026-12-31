@@ -242,10 +242,16 @@ pub fn encode(batches: &[Batch], notes: &[Note]) -> anyhow::Result<(Bytes, Vec<E
         Ok(())
     };
     for b in batches {
+        // A large one is a chunk by itself, whatever came before it: whoever reads a small one back gets all of its chunk.
+        let alone = b.raw.len() >= CHUNK;
+        if alone && !open.is_empty() {
+            finish(&open, &mut entries[of_open..])?;
+            open.clear();
+            of_open = entries.len();
+        }
         let at = Span { offset: 0, packed: 0, raw: 0, start: open.len() as u64, len: b.raw.len() as u64 };
         entries.push(Entry { tenant: b.id.to_string(), epoch: b.epoch, first: b.first, last: b.last, ms: b.ms, at });
-        // One that is a chunk by itself isn't copied.
-        let alone = open.is_empty() && b.raw.len() >= CHUNK;
+        // (It isn't copied.)
         if !alone {
             open.extend_from_slice(&b.raw);
         }
@@ -306,4 +312,36 @@ pub async fn read_header(objects: &Objects, key: &str) -> anyhow::Result<(Header
         }
     };
     Ok((header, (data.len() as u64 == size).then_some(data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small batches lie in chunks of their own, also between large ones, and each entry leads to its own frames.
+    #[test]
+    fn a_small_batch_is_read_without_a_large_one() {
+        let batch = |n: u64, bytes: usize| {
+            // (Nothing that packs.)
+            let mut x = n + 1;
+            let noise = std::iter::repeat_with(|| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                (x >> 56) as u8
+            });
+            Batch { id: format!("kv/{n}").into(), handle: 1, epoch: 1, first: 1, last: (bytes > 0) as u64, ms: 0, raw: noise.take(bytes).collect::<Vec<_>>().into() }
+        };
+        let large = 1 << 20;
+        // One without frames says where a tenant is: it needs none of the segment's.
+        for sizes in [vec![400, large, 500], vec![400, 500, large, large, 600], vec![0, large, 400], vec![400, 0, large], vec![large, 0], vec![CHUNK - 1, CHUNK, 1]] {
+            let batches: Vec<_> = sizes.iter().enumerate().map(|(n, b)| batch(n as u64, *b)).collect();
+            let (data, entries) = encode(&batches, &[]).unwrap();
+            assert_eq!(decode_header(&data).unwrap().unwrap().entries.len(), sizes.len());
+            for (b, e) in batches.iter().zip(&entries) {
+                let packed = &data[e.at.offset as usize..(e.at.offset + e.at.packed) as usize];
+                assert_eq!(e.at.cut(packed).unwrap(), b.raw, "{sizes:?}");
+                let most = if b.raw.len() < CHUNK { 2 * CHUNK } else { b.raw.len() };
+                assert!(b.raw.is_empty() || e.at.raw <= most as u64, "{sizes:?}: {} bytes to read {}", e.at.raw, b.raw.len());
+            }
+        }
+    }
 }
