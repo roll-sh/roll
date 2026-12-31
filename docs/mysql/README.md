@@ -59,6 +59,8 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
+  - The old node asks nothing for them then: whether the user is still there, and who pays, is the new owner's to look up. One that
+    waits for such an answer when the database leaves goes after it at once.
   - A move takes milliseconds when nobody is in the middle of something. Otherwise it waits up to 10 seconds for
     statements and transactions, then ends them.
     - **The database's other clients don't wait for all of that.** New commands wait for the first second. If something is
@@ -70,19 +72,32 @@ What `mysql-control` decides:
     - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
     - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
       (`idle_grace`).
+    - **Error 1053 then means: look before you send it again.** "The database moved to another server. A change that wasn't
+      acknowledged may be stored or not": the statement was ended while its change was on its way to storage, so it may be there.
+      It happens when a move doesn't get through at first, because somebody is in the middle of something, and a statement still
+      runs when the 10 seconds are over. New commands begin until 8 of them have passed, so one that begins late and takes more
+      than 2 seconds can be hit; small ones take milliseconds. The connection ends with this error, and a new one gets to the
+      database at its new place.
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
+  - That meets clients that came by a node that stays, too. After a move a connection follows its database only at its next command,
+    and by way of the old node. So when the old node stops, such a connection ends with it: an idle one between two commands, within
+    2 seconds of the last database's leaving, and one that is in use like those that pass through. Nothing that was stored is left
+    without its answer by that. The client connects again and is served by the next owner. (Drivers' pools do that by themselves,
+    if they look at a connection before they use it, or try once more.)
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
-    client has been silent for 3 seconds, or after half of the 10 seconds at the next pause between two commands (of 50 ms at first,
-    of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error.
+    client has been silent for 3 seconds, or after three tenths of the 10 seconds at the next pause between two commands (of 50 ms
+    at first, then of 10). After half of them nothing new is passed on: a client that never pauses loses its connection with a
+    command that wasn't run, and one that was passed on before has the other 5 seconds for its answer. A transaction that is still
+    open then is undone, and its client's next command gets an error.
     Behind the edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is
     left (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long.
-    So three kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
-    one that takes longer than the half that is left then, one of a client that never pauses, such as an import, and one with a long
-    answer that pauses for more than 50 ms on its way, such as a large `SELECT`.
+    So two kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
+    one that takes longer than the half that is left then, and one with a long answer that pauses for more than 50 ms on its way,
+    such as a large `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
@@ -109,7 +124,7 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. So a statement right before that may find itself not run at all, if it had to wait for its database. The end of one
   that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
   is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
@@ -511,7 +526,7 @@ counts for both, down to 32 MB, which any database has.
 | What it says | up to 80 KB, as clients may send 64 KB of attributes. What is over 4 KB counts for all logins together: 16 MB, and who finds no room is refused (1040) |
 | What is kept of that | names up to 300 bytes (longer ones are cut, and are nobody's), 512 bytes of attributes and 128 of them |
 | Once it's refused | a second to read why. It has its place until it's gone; who found none is told if it takes that at once |
-| A look at the users | one at a time for all strangers together, and in that line each network has one place. Sessions that wake, and logged in clients that change their user, have a line of their own, with one place for each database, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
+| A look at the users | one at a time for all strangers together, and whoever waits is in the next one with the others: up to 256 of them, 16 of one network and 16 of one database. So a pool behind one address that connects again all at once is in after a few looks. Sessions that wake, and logged in clients that change their user, have looks of their own, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
 | A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
 
 **What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked

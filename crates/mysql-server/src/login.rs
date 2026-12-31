@@ -16,11 +16,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::SemaphorePermit;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
 
+/// A login doesn't wait longer than this to hear who pays for the database.
+const PAYER_WITHIN: Duration = Duration::from_secs(1);
 /// The most a login may say: names, a password, the client's attributes (64 KB of them, of which few are kept).
 const MAX_LOGIN: usize = 80 << 10;
 /// And its second answer, which is to a nonce: it has 32 bytes.
@@ -180,7 +182,7 @@ impl<E: Engine> Node<E> {
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, None, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, false, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -221,18 +223,20 @@ impl<E: Engine> Node<E> {
 
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
-    /// before the OK is left unsent in `wire`. `line` is its database's place among customers; without, it's a stranger.
+    /// before the OK is left unsent in `wire`. A `customer` had logged in here before.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, line: Option<Arc<Semaphore>>, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
-        let turn = match line {
-            Some(its) => self.logins.customers_turn(its).await,
-            None => self.logins.strangers_turn(peer.ip()).await,
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, customer: bool, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let q = (db.to_string(), user.to_string());
+        let known = if customer {
+            self.customers.ask(q, ()).await
+        } else {
+            let one = self.logins.stranger(peer.ip()).await;
+            self.strangers.ask(q, one).await
         };
-        let known = self.catalog.lookup(db, user).await.map_err(|e| {
+        let known = known.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(try_again("'s users couldn't be read", true))
         })?;
-        drop(turn);
         let account = known.account(peer.ip(), tls);
         // Nobody learns whether the database or the user exists: both look like a wrong password.
         let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
@@ -253,7 +257,11 @@ impl<E: Engine> Node<E> {
             return Err(no(true));
         }
         let mut account = account.ok_or_else(|| no(true))?;
-        account.who = self.catalog.payer(db).await;
+        // (Many log in again at once when a node stops. Without an answer they come in all the same, and their first wake asks.)
+        account.who = match tokio::time::timeout(PAYER_WITHIN, self.payers.ask(db.to_string(), ())).await {
+            Ok(Ok(who)) => (*who).clone(),
+            _ => None,
+        };
         wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
         Ok(account)
     }

@@ -63,7 +63,7 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
     let (a, cluster_a) = join(&shared, &store, "node-a").await;
     let (b, _cluster_b) = join(&shared, &store, "node-b").await;
 
-    let mut all: Vec<(String, Conn, bool)> = Vec::new();
+    let mut all: Vec<(String, Conn, bool, String)> = Vec::new();
     // Until each node has one: where a database belongs is chance.
     for i in 0..40 {
         if i >= 6 && all.iter().any(|d| d.2) && all.iter().any(|d| !d.2) {
@@ -84,7 +84,7 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
         };
         tokio::time::timeout(Duration::from_secs(5), on_one).await.expect("it is open on one node");
         let on_a = a.engine.node.is_loaded(&id);
-        all.push((id, on_b, on_a));
+        all.push((id, on_b, on_a, url));
     }
     assert!(all.iter().any(|d| d.2) && all.iter().any(|d| !d.2), "one node has them all");
 
@@ -112,12 +112,29 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
         tokio::time::timeout(Duration::from_secs(5), ended).await.expect("its connection ends");
     }
 
-    // `a` leaves: its databases go to `b`, and the clients that came through `b` notice nothing.
-    tokio::time::timeout(Duration::from_secs(30), cluster_a.drain(Duration::from_secs(15))).await.unwrap();
-    for (id, client, _) in &mut all {
-        assert_eq!(count(client).await, 3);
-        assert!(b.engine.node.is_loaded(id));
-    }
+    // One that is idle until the end, by the node that stays. Its session sleeps on `a`.
+    let (id, url) = all.iter().find(|d| cluster_a.owns(&format!("mysql:db:{}", d.0))).map(|d| (d.0.clone(), d.3.clone())).expect("`a` has one");
+    let mut idle = b.connect(&url).await.unwrap();
+    idle.query_drop("DO 1").await.unwrap();
+
+    // `a` leaves, as in rolld: `b` knows it until its clients are gone. Its databases go to `b`, and whoever came by `b` and asks
+    // something before `a` ends its connections notices nothing.
+    let stay = cluster_a.stay();
+    let clients = async {
+        cluster_a.handed_over().await;
+        for (id, client, ..) in &mut all {
+            assert_eq!(count(client).await, 3);
+            assert!(b.engine.node.is_loaded(id));
+        }
+        a.front.shutdown().await;
+        drop(stay);
+    };
+    let left = async { tokio::join!(cluster_a.drain(Duration::from_secs(20)), clients) };
+    tokio::time::timeout(Duration::from_secs(40), left).await.unwrap();
+    // Its connections end then, also those of clients that came by `b`: they connect again (docs/mysql/README.md, "In a cluster").
+    assert!(idle.query_drop("DO 1").await.is_err());
+    assert_eq!(count(&mut b.connect(&url).await.unwrap()).await, 3);
+    assert!(b.engine.node.is_loaded(&id));
 }
 
 /// A restore runs on one node, and another has the old data open: its lease went there in the middle of it.

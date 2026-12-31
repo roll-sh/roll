@@ -31,6 +31,7 @@ mod results;
 mod resume;
 mod scratch;
 mod socket;
+mod together;
 mod told;
 
 pub use conn::End;

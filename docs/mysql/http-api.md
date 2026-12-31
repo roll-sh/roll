@@ -273,6 +273,9 @@ What limits a connection:
   during statements: a statement's text and all that is made of it, user variables, prepared statements,
   parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
   a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on.
+  **A statement whose own text finds no room is the exception:** if it's longer than 64 KB and still finds none after 10 seconds, its
+  connection ends. Its client may read error 1041 or only that the connection was lost, as it was still sending. The
+  statement hasn't run: connect and send it again, in smaller parts if it can be split.
   Parameters sent ahead (`COM_STMT_SEND_LONG_DATA`) don't wait for others to finish: when memory is short, the
   execute answers 1041. Send them again and execute again. An
   `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as

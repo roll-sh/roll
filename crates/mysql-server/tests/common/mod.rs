@@ -13,7 +13,7 @@ use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -414,6 +414,10 @@ pub struct Users {
     pub lookups: AtomicUsize,
     /// How often it was asked who pays.
     pub payers: AtomicUsize,
+    /// A look takes so many milliseconds.
+    pub takes: AtomicU64,
+    /// It doesn't say who pays for as long as this is so.
+    pub says_nothing: AtomicBool,
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
@@ -427,7 +431,7 @@ pub struct Users {
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), takes: AtomicU64::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -443,6 +447,7 @@ impl Catalog for Users {
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
         Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(self.takes.load(Ordering::SeqCst))).await;
             while self.silent.lock().as_deref() == Some(db) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -453,7 +458,12 @@ impl Catalog for Users {
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
         self.payers.fetch_add(1, Ordering::SeqCst);
         let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
-        Box::pin(async move { who })
+        Box::pin(async move {
+            while self.says_nothing.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            who
+        })
     }
 }
 
