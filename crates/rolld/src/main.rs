@@ -588,6 +588,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
+    if listen::supervised() {
+        supervise::own_oom_score(if listen::held() { supervise::OOM_STAGED } else { supervise::OOM_SERVING });
+    }
     // `--eval DIR`'s home, key and token, before anything reads them.
     if let Some(dir) = args.eval.clone() {
         eval::open(&mut args, &dir)?;
@@ -1803,6 +1806,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 d.set_held(false);
             }
             let _ = ready_tx.send(true);
+            supervise::own_oom_score(supervise::OOM_SERVING);
             write("ROLL_READY_FILE", b"ready\n")?;
             write("ROLL_SERVING_FILE", b"serving\n")?;
             info!("taking connections on the shared listeners");
@@ -2052,6 +2056,7 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, database
     logs::stop_begins(cluster.node_id());
     if handover {
         info!("handing over to the next process on this node");
+        supervise::own_oom_score(supervise::OOM_RETIRING);
         room.hands_over();
         let _ = hand.send(true);
         // Let the shared API's accept loop close before the edge's health check starts failing.

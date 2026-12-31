@@ -610,12 +610,48 @@ async fn a_node_never_serves_a_build_the_fleet_left() {
     assert_eq!(node.commit().await, "fleet");
 }
 
+fn children(node: &Node) -> Vec<i32> {
+    let out = Command::new("pgrep").arg("-P").arg(node.child.id().to_string()).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect()
+}
+
 /// The serving child of `node`'s supervisor, killed as the kernel's OOM killer does.
 fn kill_serving(node: &Node) {
-    let out = Command::new("pgrep").arg("-P").arg(node.child.id().to_string()).output().unwrap();
-    let pids: Vec<i32> = String::from_utf8(out.stdout).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
+    let pids = children(node);
     assert_eq!(pids.len(), 1, "one child serving: {pids:?}");
     unsafe { libc::kill(pids[0], libc::SIGKILL) };
+}
+
+/// When memory runs out in the middle of a swap, the kernel ends the spare, not the one serving:
+/// also where rolld keeps its files in /proc from its own user (Postgres on roll's engine), its
+/// supervisor included.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_process_serving_is_the_last_to_go_when_memory_runs_out() {
+    if std::fs::write("/proc/self/oom_score_adj", "0").is_err() {
+        eprintln!("skipped: whatever runs the tests gave them a score they may not lower");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("roll-engine");
+    std::fs::write(&engine, "never started here").unwrap();
+    let node = start(dir.path(), "postgres", "", &[("ROLL_PG_ENGINE", engine.display().to_string())]).await;
+    rolld_release(&node.source, "new");
+    let score = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok().and_then(|s| s.trim().parse::<i32>().ok());
+    let old = children(&node)[0];
+    assert!(unsafe { libc::geteuid() } == 0 || std::fs::read(format!("/proc/{old}/environ")).is_err(), "its files are its user's");
+    desire(&node.source, IMAGE, Some("new"));
+    node.wait("the new build to be staged and ready", |r| r["staged"] == "new" && r["staged_ready"] == true).await;
+    let new = children(&node).into_iter().find(|p| *p != old).unwrap();
+    assert_eq!((score(old), score(new)), (Some(0), Some(500)), "staged");
+    desire(&node.source, "new", None);
+    let (since, mut last) = (Instant::now(), None);
+    while let Some(s) = score(old) {
+        last = Some(s);
+        assert!(since.elapsed() < Duration::from_secs(60), "the old build didn't go:\n{}", tail(dir.path()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!((last, score(new)), (Some(1000), Some(0)), "one leaving, one serving");
 }
 
 /// A build that served well and dies is started again here, on the sockets that stayed open: a
