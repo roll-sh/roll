@@ -9071,7 +9071,17 @@ fn collation_matches(ii: &IndexInfo, col: usize, ops: &[&Expr]) -> bool {
     let (Some(Some(derived)), Some(index)) = (ii.key_colls.get(col), index_collation(ii, col)) else {
         return true;
     };
-    written_collation(ops).as_deref().unwrap_or(derived) == index
+    // (The key as the operand has it, `(v COLLATE "C")` of a view's column: an implicit one there, and the key's own all the same.)
+    let of_key = || {
+        let key = ii.keys.get(col)?;
+        let mut own = None;
+        ops.iter().find(|o| is_collated_key(o, key))?.walk(&mut |x| match x {
+            Expr::Collate(_, c, _) if own.is_none() && crate::sql::binder::conflict_of(c).is_none() && crate::sql::binder::body_of(c).is_none() => own = Some(c.clone()),
+            _ => {}
+        });
+        own
+    };
+    written_collation(ops).or_else(of_key).as_deref().unwrap_or(derived) == index
 }
 
 /// Index column `col`'s collation, by name: its COLLATE, else the one its key derives;
