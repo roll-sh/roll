@@ -871,6 +871,15 @@ impl Sink for Deaf {
     }
 }
 
+/// Until `so`, but no longer than somebody in the queue would stay there.
+async fn until(what: &str, so: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !so() {
+        assert!(began.elapsed() < Duration::from_secs(20), "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Of lists that nobody reads sixteen get in on a full node, and KILL still does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crowd_of_lists_gets_in_sixteen_at_a_time() {
@@ -891,17 +900,16 @@ async fn a_crowd_of_lists_gets_in_sixteen_at_a_time() {
         let mut sink = Deaf(began.clone());
         tokio::spawn(async move { s.execute(b"SHOW PROCESSLIST", &mut sink).await.map_err(|e| e.code) })
     }).collect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(began.load(Relaxed), 16);
-    // (Each entry is short, whatever the client said of itself: a hundred attributes are some five KB.)
-    let of_each = (n.room.0.held() - full) / 16 / 340;
-    assert!((100..400).contains(&of_each), "{of_each} bytes for each connection");
+    until("sixteen got in", || began.load(Relaxed) >= 16).await;
     let asked = Instant::now();
     assert!(run(&mut kills, "KILL QUERY 1000000").await.starts_with("1094"));
     assert!(asked.elapsed() < Duration::from_secs(5));
     // The next were asked, as any statement is. Who goes makes room for others.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(crowd.iter().filter(|c| c.is_finished()).count(), 24);
+    until("the others were refused", || crowd.iter().filter(|c| c.is_finished()).count() >= 24).await;
+    assert_eq!(began.load(Relaxed), 16);
+    // (Each entry is short, whatever the client said of itself: a hundred attributes are some five KB.)
+    let of_each = (n.room.0.held() - full) / 16 / 340;
+    assert!((100..400).contains(&of_each), "{of_each} bytes for each connection");
     crowd.iter().for_each(|c| c.abort());
     for c in futures::future::join_all(crowd).await {
         assert!(matches!(c, Err(_) | Ok(Err(1041))), "{c:?}");
