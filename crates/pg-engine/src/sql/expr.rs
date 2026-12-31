@@ -1071,28 +1071,34 @@ impl Expr {
 
     /// Whether something in it may give a value for a NULL (contain_nonstrict_functions), of an expression as it is planned.
     fn answers_null(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |e| {
-            found |= match e {
-                Expr::Call(d, ..) => !d.strict,
-                Expr::ArrayOp { op, .. } => !op.strict,
-                Expr::And(_)
-                | Expr::Or(_)
-                | Expr::IsNull(..)
-                | Expr::BoolTest(..)
-                | Expr::IsDistinct(..)
-                | Expr::Case { .. }
-                | Expr::Coalesce(..)
-                | Expr::MinMax(..)
-                | Expr::NullIf(..)
-                | Expr::Array(..)
-                | Expr::Row(..)
-                | Expr::RowCompare(_)
-                | Expr::Xml(_) => true,
-                _ => false,
+        match self {
+            // (The call of a user's STRICT function: a CASE that leaves it out where an argument is NULL.)
+            Expr::Case { operand: None, whens, else_: Some(call), .. }
+                if let ([(Expr::Or(nulls), Expr::Const(Value::Null, _))], Expr::Subquery(s)) = (whens.as_slice(), &**call)
+                    && s.func.is_some()
+                    && s.call.as_ref().is_none_or(|c| c.def.strict)
+                    && nulls.iter().all(|n| matches!(n, Expr::IsNull(_, false))) =>
+            {
+                s.params.iter().any(Expr::answers_null)
             }
-        });
-        found
+            Expr::Call(d, ..) if !d.strict => true,
+            Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| !c.def.strict) => true,
+            Expr::ArrayOp { op, .. } if !op.strict => true,
+            Expr::And(_)
+            | Expr::Or(_)
+            | Expr::IsNull(..)
+            | Expr::BoolTest(..)
+            | Expr::IsDistinct(..)
+            | Expr::Case { .. }
+            | Expr::Coalesce(..)
+            | Expr::MinMax(..)
+            | Expr::NullIf(..)
+            | Expr::Array(..)
+            | Expr::Row(..)
+            | Expr::RowCompare(_)
+            | Expr::Xml(_) => true,
+            e => e.children().into_iter().any(Expr::answers_null),
+        }
     }
 
     /// contain_nonstrict_functions finds none: of an expression as it was written (`Binder::deparse`), whose calls are calls.
