@@ -9425,3 +9425,36 @@ s1: COMMIT
 ||||||| parent of f2d69f203e (pg-engine: an EXISTS in SET, RETURNING, a MERGE's actions or ON CONFLICT is hashed where 18.6 hashes it)
   ||||||| parent of f2d69f203e (pg-engine <- ERR 42601 syntax error at or near "an"
 F180
+== an EXISTS in SET is hashed, and read before the first wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; CREATE FUNCTION hq(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT yes FROM onoff WHERE id = i'; ANALYZE t; ANALYZE onoff; ANALYZE src
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+  s1 <- ok
+s2: UPDATE t SET note = (EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id))::text WHERE id IN (2, 3) RETURNING id, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|true ; 3|true
+F218= t|1|1|10|was ; t|2|2|7|true ; t|3|3|30|true ; t|4|4|40|was ; t|5|5|50|was
+== an EXISTS in a statement's own lists and actions: the plans
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; CREATE FUNCTION hq(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT yes FROM onoff WHERE id = i'; ANALYZE t; ANALYZE onoff; ANALYZE src
+  s0 <- ok
+s1: EXPLAIN (COSTS OFF) UPDATE t SET note = (EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id))::text
+  s1 <- Update on t ;   ->  Seq Scan on t ;         SubPlan 4 ;           ->  CTE Scan on q ;                 CTE q ;                   ->  Seq Scan on onoff ;                         Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) UPDATE t SET amount = 1 RETURNING EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id)
+  s1 <- Update on t ;   ->  Seq Scan on t ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) DELETE FROM t RETURNING EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id)
+  s1 <- Delete on t ;   ->  Seq Scan on t ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) INSERT INTO t SELECT id, 1 FROM src ON CONFLICT (id) DO UPDATE SET amount = 1 WHERE EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id)
+  s1 <- Insert on t ;   Conflict Resolution: UPDATE ;   Conflict Arbiter Indexes: t_pkey ;   Conflict Filter: EXISTS(SubPlan 2) ;   ->  Seq Scan on src ;   SubPlan 2 ;     ->  CTE Scan on q ;           Filter: (id = t.id) ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) INSERT INTO t SELECT id, 1 FROM src ON CONFLICT (id) DO UPDATE SET note = (EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id))::text WHERE EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id) RETURNING id
+  s1 <- Insert on t ;   Conflict Resolution: UPDATE ;   Conflict Arbiter Indexes: t_pkey ;   Conflict Filter: (ANY (t.id = (hashed SubPlan 8).col1)) ;   ->  Seq Scan on src ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id) ;   SubPlan 8 ;     ->  CTE Scan on q q_1 ;           CTE q ;             ->  Seq Scan on onoff onoff_1 ;                   Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED AND EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id) THEN UPDATE SET note = (EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id))::text
+  s1 <- Merge on t ;   ->  Hash Join ;         Hash Cond: (s.id = t.id) ;         ->  Seq Scan on src s ;         ->  Hash ;               ->  Seq Scan on t ;   SubPlan 6 ;     ->  CTE Scan on q q_1 ;           Filter: (id = t.id) ;           CTE q ;             ->  Seq Scan on onoff onoff_1 ;                   Filter: hq(id) ;   SubPlan 2 ;     ->  CTE Scan on q ;           Filter: (id = t.id) ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED AND EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id) THEN UPDATE SET note = (EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id))::text RETURNING t.id
+  s1 <- Merge on t ;   ->  Hash Join ;         Hash Cond: (s.id = t.id) ;         ->  Seq Scan on src s ;         ->  Hash ;               ->  Seq Scan on t ;   SubPlan 8 ;     ->  CTE Scan on q q_1 ;           CTE q ;             ->  Seq Scan on onoff onoff_1 ;                   Filter: hq(id) ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
+s1: EXPLAIN (COSTS OFF) MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET amount = 1 RETURNING EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id)
+  s1 <- Merge on t ;   ->  Hash Join ;         Hash Cond: (s.id = t.id) ;         ->  Seq Scan on src s ;         ->  Hash ;               ->  Seq Scan on t ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
+F187

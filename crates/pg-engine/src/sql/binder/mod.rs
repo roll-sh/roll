@@ -1862,7 +1862,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         })
     }
 
-    fn in_condition<T>(&mut self, clause: Clause, root: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    /// `in_clause`; `root`: whether sub-selects it asks for by themselves are made joins (`qual_root`).
+    pub(crate) fn in_condition<T>(&mut self, clause: Clause, root: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let prev = std::mem::replace(&mut self.level().clause, clause);
         self.qual_root = root;
         let r = f(self);

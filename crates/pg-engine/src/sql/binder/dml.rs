@@ -1957,7 +1957,8 @@ impl Binder<'_, '_> {
                     }
                     let filter = match oc.where_clause.as_deref() {
                         Some(w) => {
-                            let e = self.in_clause(Clause::Where, |b| b.bind_expr(w))?;
+                            // (No condition of a FROM clause's: no sub-select of it is made a join.)
+                            let e = self.in_condition(Clause::Where, false, |b| b.bind_expr(w))?;
                             Some(self.coerce_bool_at(e, "WHERE", w)?)
                         }
                         None => None,
