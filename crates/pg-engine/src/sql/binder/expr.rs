@@ -818,6 +818,42 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// The NULL of a PL/pgSQL variable that is under its collation (`inlined_arg`), and that collation.
+    fn pl_null<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e str)> {
+        match e {
+            Expr::Collate(x, c, super::IMPLICIT_COLLATE)
+                if matches!(&**x, Expr::Const(Value::Null, _))
+                    && conflict_of(c).is_none()
+                    && body_of(c).is_none()
+                    && self.levels.iter().any(|l| l.var_conflict.is_some()) =>
+            {
+                Some((&**x, c.as_str()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `inline_arg`; a PL/pgSQL variable's value is a constant that knows its collation (`const_colls`: a Param's Const), so that what
+    /// is over it folds as over any other. (A NULL has no address to know it by: it stays marked.)
+    fn inlined_arg(&mut self, lvl: usize, e: &Expr) -> Option<Expr> {
+        let v = self.inline_arg(lvl, e)?;
+        Some(match v {
+            Expr::Collate(x, c, super::IMPLICIT_COLLATE)
+                if self.levels[lvl].var_conflict.is_some() && matches!(*x, Expr::Const(Value::Text(_) | Value::Array(_), _)) =>
+            {
+                // (Its own copy: another variable may hold the same value under another collation.)
+                let own = match *x {
+                    Expr::Const(Value::Text(t), ty) => Expr::Const(Value::Text(Arc::from(&*t)), ty),
+                    Expr::Const(Value::Array(a), ty) => Expr::Const(Value::Array(Arc::new((*a).clone())), ty),
+                    x => x,
+                };
+                self.note_coll_of(&own, super::Coll::Implicit(c));
+                own
+            }
+            v => v,
+        })
+    }
+
     /// Argument reference `e` of the SQL function body at level `lvl`, as the constant
     /// argument when the body is inlined over constants.
     fn inline_arg(&self, lvl: usize, e: &Expr) -> Option<Expr> {
@@ -858,12 +894,20 @@ impl Binder<'_, '_> {
                 if l.var_conflict.is_some() && self.declared_domain(e).is_some() {
                     return Some(Expr::Field(Box::new(record), *f, t.clone()));
                 }
-                Some(match record {
-                    Expr::Const(Value::Record(v), _) => {
-                        Expr::Const(v.get(*f).cloned().unwrap_or(Value::Null), t.clone())
-                    }
-                    Expr::Const(Value::Null, _) => Expr::Const(Value::Null, t.clone()),
-                    r => Expr::Field(Box::new(r), *f, t.clone()),
+                let (value, ty) = match record {
+                    Expr::Const(Value::Record(v), ty) => (v.get(*f).cloned().unwrap_or(Value::Null), ty),
+                    Expr::Const(Value::Null, ty) => (Value::Null, ty),
+                    r => return Some(Expr::Field(Box::new(r), *f, t.clone())),
+                };
+                let value = Expr::Const(value, t.clone());
+                // (It goes on under the field's collation, a constant by itself under its type's.)
+                let own = match &ty {
+                    DataType::Row(rt) if t.collatable() => crate::types::collation::field_collation(&self.cat, rt, *f),
+                    _ => None,
+                };
+                Some(match own.filter(|c| t.default_collation() != Some(c.as_str())) {
+                    Some(c) => Expr::Collate(Box::new(value), c, super::IMPLICIT_COLLATE),
+                    None => value,
                 })
             }
             _ => None,
@@ -937,7 +981,7 @@ impl Binder<'_, '_> {
             && let Some(e) = self.pl_variable(pl, qual, col)
         {
             self.uses_fn_arg(pl);
-            if let Some(c) = self.inline_arg(pl, &e) {
+            if let Some(c) = self.inlined_arg(pl, &e) {
                 return Ok(Some(c));
             }
             return Ok(Some(self.lift(pl, e)));
@@ -1292,7 +1336,7 @@ impl Binder<'_, '_> {
                 if self.levels[lvl].fn_args.is_some() && is_arg_ref(&e) {
                     self.uses_fn_arg(lvl);
                 }
-                if let Some(c) = self.inline_arg(lvl, &e) {
+                if let Some(c) = self.inlined_arg(lvl, &e) {
                     return Ok(Some(c));
                 }
                 return Ok(Some(self.lift(lvl, e)));
@@ -1717,7 +1761,7 @@ impl Binder<'_, '_> {
             };
             let e = Expr::Outer(1, i, ty);
             self.uses_fn_arg(fl);
-            if let Some(c) = self.inline_arg(fl, &e) {
+            if let Some(c) = self.inlined_arg(fl, &e) {
                 return Ok(c);
             }
             return Ok(self.lift(fl, e));
@@ -3161,6 +3205,19 @@ impl Binder<'_, '_> {
         {
             return Ok(Expr::Const(crate::types::Value::Null, ty.clone()));
         }
+        // (Over a PL/pgSQL variable's NULL: one of the collation that the call derives.)
+        if let Expr::Call(def, args, ty) = &e
+            && !self.deparse
+            && !self.unplanned
+            && def.strict
+            && !def.is_srf()
+            && ty.collatable()
+            && args.iter().any(|a| self.pl_null(a).is_some())
+            && !self.folds_failed()
+            && let Ok(super::Coll::Implicit(c)) = self.collation_of(&e)
+        {
+            return Ok(Expr::Collate(Box::new(Expr::Const(Value::Null, ty.clone())), c, super::IMPLICIT_COLLATE));
+        }
         if let Expr::Call(def, args, ty) = &e
             && !self.deparse
             && def.volatility == 'i'
@@ -3835,7 +3892,7 @@ impl Binder<'_, '_> {
                 && matches!(ty, DataType::Varchar(_))
                 && items.len() > 1
                 && items.iter().all(|i| i.columns().is_empty())
-                && !items.iter().all(|i| matches!(i, Expr::Const(..)))
+                && !items.iter().all(|i| matches!(i, Expr::Const(..)) || self.pl_null(i).is_some())
             {
                 return self.in_list_parsed(l, items, not, loc);
             }
@@ -3845,6 +3902,10 @@ impl Binder<'_, '_> {
             let rights: Result<Vec<Expr>> = items
                 .iter()
                 .map(|i| {
+                    if let Some((null, c)) = self.pl_null(i) {
+                        let null = self.coerce_implicit(null.clone(), &res.arg_types[1])?;
+                        return Ok(Expr::Collate(Box::new(null), c.to_string(), super::IMPLICIT_COLLATE));
+                    }
                     let i = if (float4 || matches!(i.ty(), DataType::Unknown)) && ty != res.arg_types[1] {
                         self.coerce_implicit(i.clone(), &ty)?
                     } else {
@@ -3863,6 +3924,11 @@ impl Binder<'_, '_> {
                     args.extend(rights.iter().filter(|r| plain(r)).cloned());
                     (self.input_collation_def(res.def.clone(), &args), args)
                 });
+                // (A variable's NULL has said its collation now.)
+                let rights: Vec<Expr> = match &shared {
+                    Some(_) => rights.into_iter().map(|r| self.pl_null(&r).map(|n| n.0.clone()).unwrap_or(r)).collect(),
+                    None => rights,
+                };
                 // All constants: one array probe.
                 if !self.deparse
                     && rights.iter().all(|r| matches!(r, Expr::Const(..)))
