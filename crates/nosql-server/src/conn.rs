@@ -33,10 +33,10 @@
 use roll_sign_in::Place;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -57,7 +57,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use crate::convert::{self, MetadataRule};
 use crate::directory::{Directory, Lease, Loaded, Metrics, Presented, ServerSettings};
 use crate::fleet::Placement;
-use crate::node::DbSpec;
+use crate::node::{DbSpec, LAST_STATEMENTS};
 
 /// The largest message until a connection has its database (a token is far shorter), and so many of them.
 const BEFORE_LOGIN: usize = 64 << 10;
@@ -200,20 +200,56 @@ async fn serve_signing(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directo
         let io = reader.into_inner().unsplit(w.into_inner());
         return dir.hand_over(node, spec, io.inner, &accepted, first, skip).await;
     }
-    drop(c);
     if kicked {
-        // Answers already running get a moment to go out (a database moving away waits for
-        // its requests); then the connection closes.
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await.is_err() {
-            writer.abort();
-        }
-        return;
+        let lease = c.shared.as_ref().map(|s| s.lease.another());
+        let (requests, all, counters) = (c.permits.clone(), c.settings.max_in_flight.max(1), c.counters.clone());
+        drop(c);
+        return last_answers(writer, &requests, all, lease, &counters).await;
     }
+    drop(c);
     // Let in-flight requests answer and the queue drain (bounded: a client that stopped
     // reading doesn't hold the task forever).
-    if tokio::time::timeout(std::time::Duration::from_secs(30), &mut writer).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(30), &mut writer).await.is_err() {
         writer.abort();
     }
+}
+
+/// So long the answers of a connection that its database ends keep that here until they are written, and so long its client may take
+/// none of them although some wait for it.
+const GOODBYE: Duration = Duration::from_secs(1);
+/// And so long it all may take, however slowly the client reads.
+const LAST_GOODBYE: Duration = Duration::from_secs(30);
+
+/// The database has ended the connection, which reads nothing any more. What runs of it (`all` of `requests` are free after that) is still
+/// answered, for as long as the database waits for that, and `lease` keeps it here until the answers are written: this node may be gone
+/// soon after it. A client that doesn't take them holds the database up for a moment only. If it has all that ran by then, it has the rest
+/// without it.
+async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, requests: &Semaphore, all: usize, lease: Option<Lease>, counters: &IoCounters) {
+    // Each request that runs has the database too, also while its answer finds no place in the queue: they end with the writer.
+    let done = async {
+        tokio::select! {
+            r = tokio::time::timeout(LAST_STATEMENTS, requests.acquire_many(all as u32)) => r.is_ok(),
+            () = counters.nothing_taken() => false,
+        }
+    };
+    let done = tokio::select! {
+        biased;
+        _ = &mut writer => return,
+        done = done => done,
+    };
+    if !done {
+        return writer.abort();
+    }
+    if tokio::time::timeout(GOODBYE, &mut writer).await.is_ok() {
+        return;
+    }
+    drop(lease);
+    tokio::select! {
+        _ = &mut writer => return,
+        () = counters.nothing_taken() => {}
+        () = tokio::time::sleep(LAST_GOODBYE) => {}
+    }
+    writer.abort();
 }
 
 static ROUND_ROBIN: AtomicU32 = AtomicU32::new(0);
@@ -1167,6 +1203,10 @@ struct IoCounters {
     metrics: OnceLock<Arc<Metrics>>,
     pending_in: AtomicU64,
     pending_out: AtomicU64,
+    /// All that was written to the client.
+    written: AtomicU64,
+    /// Something waits for the client to take it.
+    waits: AtomicBool,
     /// What the client sent while the connection is unrouted and may be handed to another
     /// node ([`crate::fleet`]); dropped once routed, or if it grows past [`MAX_RECORDED`].
     recording: Mutex<Option<Vec<u8>>>,
@@ -1176,6 +1216,18 @@ struct IoCounters {
 const MAX_RECORDED: usize = 64 << 10;
 
 impl IoCounters {
+    /// Resolves once something has waited for the client for [`GOODBYE`], and it took nothing at all meanwhile.
+    async fn nothing_taken(&self) {
+        let (mut had, mut since) = (self.written.load(Ordering::Relaxed), Instant::now());
+        while since.elapsed() < GOODBYE {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let has = self.written.load(Ordering::Relaxed);
+            if has != had || !self.waits.load(Ordering::Relaxed) {
+                (had, since) = (has, Instant::now());
+            }
+        }
+    }
+
     fn add(&self, n: usize, inbound: bool) {
         match self.metrics.get() {
             Some(m) => Metrics::add(if inbound { &m.bytes_in } else { &m.bytes_out }, n as u64),
@@ -1222,14 +1274,18 @@ impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
 impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.counters.waits.store(r.is_pending(), Ordering::Relaxed);
         if let Poll::Ready(Ok(n)) = &r {
             self.counters.add(*n, false);
+            self.counters.written.fetch_add(*n as u64, Ordering::Relaxed);
         }
         r
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let r = Pin::new(&mut self.inner).poll_flush(cx);
+        self.counters.waits.store(r.is_pending(), Ordering::Relaxed);
+        r
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
