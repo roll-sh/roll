@@ -701,8 +701,20 @@ Which version says what:
 There is no number for a whole MySQL database. A release that needs one can bring it in with a kind of entry of its own: every
 node since this rule refuses that. An index whose `rules` are lower than the rules in force has to be built anew before it is used;
 nothing does that yet. **Until it does, whoever repairs a function that an index or a partition may be made with has to say in the
-release which indexes to drop and add again.** (`ALTER TABLE … FORCE` and `OPTIMIZE TABLE` rebuild nothing here.) So an index over a number as a text, `KEY ((CONCAT(d)))`,
-that was made on a test installation before 30 December 2026 has to be dropped and added again: some long ones are other texts now.
+release which indexes to drop and add again.** (`ALTER TABLE … FORCE` and `OPTIMIZE TABLE` rebuild nothing here.) So an index
+over a number as a text, `KEY ((CONCAT(d)))`, that was made on a test installation before 30 December 2026 has to be dropped and
+added again: some long ones are other texts now.
+
+**Before a release writes the first higher number**, these have to be done. Nothing needs them until then:
+
+- **For `v` in a manifest, an index or the collection's book:** garbage that stays because a newer release wrote it raises no alarm
+  today, not even if nothing is collected at all ([garbage.md](garbage.md)). After a deploy that is taken back for good it would grow
+  unseen. It has to count as stopped (`GarbageStoppedHours`) once it has lasted some days.
+- **For a newer log:** the test of a key that a branch lets go of later than its parent did, noted in a log that an older node can't
+  read (`tenant-log/tests/newer.rs`, `a_key_stays_while_a_newer_release_has_a_branch_that_may_need_it`, says what's missing).
+- **For another form of the lists under `h/`:** the collection also follows lists that are garbage already, without their manifest,
+  and would call one it can't read damaged.
+- **For another `VERSION` of a connection:** `Resume::decode` has to take both.
 
 **Fences never change**: the segment `TLS1` with nothing but `fences`, each with its two fields. They have to stop an owner of
 any release there ever was.
