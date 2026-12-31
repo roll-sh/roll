@@ -1,0 +1,274 @@
+> CREATE TABLE a368_bt (id int, t text, v varchar(20), c char(8), n numeric, m numeric(12,3), l text COLLATE "C", x text COLLATE "en-x-icu") WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a368_bt SELECT g, 'k' || lpad((g * 37 % 9000)::text, 5, '0'), 'v' || g % 700, 'c' || g % 90, CASE g % 50 WHEN 0 THEN 'NaN' WHEN 1 THEN 'Infinity' WHEN 2 THEN '-Infinity' WHEN 3 THEN NULL ELSE (g % 1000 - 500) / 8.0 END, g % 2000 * 0.125, CASE WHEN g % 9 > 0 THEN chr(65 + g % 60) || g END, 'é' || g % 300 FROM generate_series(1, 9000) g
+-- INSERT 0 9000
+
+> INSERT INTO a368_bt (id, t, v, c, n) VALUES (10001, '', '', '', 1.50), (10002, 'k00100 ', 'v1 ', 'c1 ', 1.5000), (10003, E'k\\00100', NULL, NULL, 0.00), (10004, 'K00100', 'V1', 'C1', -0.0), (10005, 'k00100é', 'vé', 'cé', 123456789012345678901234567890.5), (10006, NULL, NULL, NULL, 1e-20)
+-- INSERT 0 6
+
+> CREATE INDEX a368_bt_t ON a368_bt (t)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_v ON a368_bt (v DESC, id)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_c ON a368_bt (c)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_n ON a368_bt (n)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_nd ON a368_bt (n DESC NULLS LAST, t)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_m ON a368_bt (m, id)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_l ON a368_bt (l)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bt_x ON a368_bt (x)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a368_bt
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE t >= 'k01000' AND t < 'k06000'
+count:int8 | sum:int8
+5000 | 22357500
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE t = 'k00100' OR t = 'k00100 ' OR t = '' OR t = 'k00100é'
+count:int8 | sum:int8
+4 | 37308
+-- SELECT 1
+
+> SELECT id FROM a368_bt WHERE t IN ('k00100', 'K00100', 'k00137') ORDER BY 1
+id:int4
+7300
+7301
+10004
+-- SELECT 3
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE v > 'v2' AND v <= 'v60'
+count:int8 | sum:int8
+5785 | 26395954
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE v = 'v1' AND id < 5000
+count:int8 | sum:int8
+8 | 19608
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE c = 'c1'
+count:int8 | sum:int8
+101 | 455602
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE c BETWEEN 'c10' AND 'c3    '
+count:int8 | sum:int8
+2200 | 9840500
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n > 1 AND n <= 20.50
+count:int8 | sum:int8
+1298 | 5962487
+-- SELECT 1
+
+> SELECT id, n FROM a368_bt WHERE n = 1.5 OR n = 0 OR n = 1e-20 ORDER BY 1
+id:int4 | n:numeric
+512 | 1.5000000000000000
+1512 | 1.5000000000000000
+2512 | 1.5000000000000000
+3512 | 1.5000000000000000
+4512 | 1.5000000000000000
+5512 | 1.5000000000000000
+6512 | 1.5000000000000000
+7512 | 1.5000000000000000
+8512 | 1.5000000000000000
+10001 | 1.50
+10002 | 1.5000
+10003 | 0.00
+10004 | 0.0
+10006 | 0.00000000000000000001
+-- SELECT 14
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n = 'NaN'
+count:int8 | sum:int8
+180 | 814500
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n >= 'Infinity'
+count:int8 | sum:int8
+360 | 1620180
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n < -60
+count:int8 | sum:int8
+324 | 1383516
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n IS NULL
+count:int8 | sum:int8
+180 | 806040
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n IN (1.5, 2.250, 'NaN', 62.375000)
+count:int8 | sum:int8
+209 | 960764
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n = ANY ('{1.500, 3, -4.0}')
+count:int8 | sum:int8
+29 | 141539
+-- SELECT 1
+
+> SELECT id, n, m FROM a368_bt WHERE m BETWEEN 10 AND 10.5 AND id < 4000 ORDER BY 1
+id:int4 | n:numeric | m:numeric
+80 | -52.5000000000000000 | 10.000
+81 | -52.3750000000000000 | 10.125
+82 | -52.2500000000000000 | 10.250
+83 | -52.1250000000000000 | 10.375
+84 | -52.0000000000000000 | 10.500
+2080 | -52.5000000000000000 | 10.000
+2081 | -52.3750000000000000 | 10.125
+2082 | -52.2500000000000000 | 10.250
+2083 | -52.1250000000000000 | 10.375
+2084 | -52.0000000000000000 | 10.500
+-- SELECT 10
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE m > 7 AND m < 200 AND length(n::text) > 6
+count:int8 | sum:int8
+6839 | 30443006
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE l LIKE 'B1%'
+count:int8 | sum:int8
+20 | 25820
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE l LIKE 'B_2%' AND l > 'B'
+count:int8 | sum:int8
+17 | 67637
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE x > 'e' AND x < 'é2'
+count:int8 | sum:int8
+3360 | 15077880
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE (n, t) > (50, 'k00500') AND n < 60
+count:int8 | sum:int8
+648 | 3201732
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a368_bt WHERE t >= 'k01000' AND t < 'k06000'
+QUERY PLAN:text
+Bitmap Heap Scan on a368_bt (actual rows=5000.00 loops=1)
+  Recheck Cond: ((t >= 'k01000'::text) AND (t < 'k06000'::text))
+  Heap Blocks: exact=86
+  ->  Bitmap Index Scan on a368_bt_t (actual rows=5000.00 loops=1)
+        Index Cond: ((t >= 'k01000'::text) AND (t < 'k06000'::text))
+        Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a368_bt WHERE n > 1 AND n <= 20.50
+QUERY PLAN:text
+Bitmap Heap Scan on a368_bt (actual rows=1298.00 loops=1)
+  Recheck Cond: ((n > '1'::numeric) AND (n <= 20.50))
+  Heap Blocks: exact=21
+  ->  Bitmap Index Scan on a368_bt_n (actual rows=1298.00 loops=1)
+        Index Cond: ((n > '1'::numeric) AND (n <= 20.50))
+        Index Searches: 1
+-- EXPLAIN
+
+> PREPARE a368_q(text, numeric) AS SELECT count(*), sum(id) FROM a368_bt WHERE t > $1 AND n < $2
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXECUTE a368_q('k03', 40.0)
+count:int8 | sum:int8
+4633 | 20584171
+-- SELECT 1
+
+> EXECUTE a368_q('k03', 'NaN')
+count:int8 | sum:int8
+5761 | 26160643
+-- SELECT 1
+
+> EXECUTE a368_q(NULL, 1)
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a368_bt SET t = 'k05500', n = 1.50 WHERE id BETWEEN 100 AND 140
+-- UPDATE 41
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> DELETE FROM a368_bt WHERE id < 120
+-- DELETE 119
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE t = 'k05500'
+count:int8 | sum:int8
+22 | 8230
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n = 1.5
+count:int8 | sum:int8
+32 | 63341
+-- SELECT 1
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE t = 'k05500'
+count:int8 | sum:int8
+42 | 10420
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bt WHERE n = 1.5
+count:int8 | sum:int8
+52 | 65531
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> UPDATE a368_bt SET m = m + 1000 WHERE id % 2 = 0
+-- UPDATE 4503
+
+> SELECT count(*), sum(id), sum(length(t)), max(c) FROM a368_bt WHERE t >= 'k01000' AND t < 'k01400'
+count:int8 | sum:int8 | sum:int8 | max:bpchar
+400 | 1761400 | 2400 | c9      
+-- SELECT 1
+
+> SELECT count(*), sum(id), sum(length(t)), max(c) FROM a368_bt WHERE m > 1000 AND m < 1100
+count:int8 | sum:int8 | sum:int8 | max:bpchar
+1995 | 8778000 | 11970 | c88     
+-- SELECT 1
+
+> SELECT md5(string_agg(id::text, ',')) FROM a368_bt WHERE t > 'k02'
+md5:text
+3d278f2d4b8fdf3a9c232ab0223069f7
+-- SELECT 1
+
+> DROP TABLE a368_bt
+-- DROP TABLE
+

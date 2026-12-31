@@ -2413,6 +2413,8 @@ fn between_pass(cols: &[(usize, crate::types::DataType, bool)], quals: &[crate::
         T::Timestamptz(_) => 3,
         T::Oid => 4,
         T::Uuid => 5,
+        // (Under one order, by bytes: `entry_columns` takes no other's keys, `cmp_op` knows no other's operator.)
+        T::Text | T::Varchar(_) => 6,
         _ => 0,
     };
     let mut lead = 0;
@@ -3197,22 +3199,14 @@ fn dense_bitmap_scan(
                                 }
                                 continue;
                             }
-                            let mut pos = 8;
-                            let decoded = cols.iter().all(|(col, ty, desc)| {
-                                match crate::storage::keys::decode_index_value(k, &mut pos, ty, *desc) {
-                                    Some(v) => {
-                                        row[*col] = v;
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            });
+                            let to = entry_into(&mut row, cols, k);
+                            let decoded = to.is_some();
                             let pass = match kernel.as_ref().filter(|_| decoded).and_then(|f| f.passes(&row[..])) {
                                 Some(pass) => pass,
                                 None if exact => return Ok(None),
                                 None => !decoded || quals.iter().all(|c| eval_bool(&c.orig, &row, ctx).unwrap_or(true)),
                             };
-                            last = decoded.then(|| (k[8..pos].to_vec(), pass));
+                            last = to.map(|to| (k[8..to].to_vec(), pass));
                             n += i64::from(pass);
                             if pass {
                                 keep_key(keys, batch.get(i).1);
@@ -4180,7 +4174,8 @@ pub static HEAP_ORDER_KEPT: crate::counter::Counter = crate::counter::Counter::n
 
 /// The index columns (table column, type, direction) a bitmap's quals can be checked on
 /// from the index entries alone: a btree's plain columns of the types `index_only_columns`
-/// reads back, under its conditions, with quals reading nothing else.
+/// reads back, under its conditions, with quals reading nothing else. A numeric's key gives
+/// its value back without its display scale: only for quals that compare it (`compares`).
 fn entry_columns(
     t: &Table,
     ix: &crate::catalog::Index,
@@ -4193,7 +4188,7 @@ fn entry_columns(
     if !reads_entries(ix)
         || ix.method != "btree"
         || !ix.include.is_empty()
-        || b.colls.iter().any(Option::is_some)
+        || b.colls.iter().flatten().any(|k| !k.trims_only())
         || super::sizing::tracked(t.oid)
         || predicate_locked(t, ctx)
     {
@@ -4202,24 +4197,48 @@ fn entry_columns(
     let cols: Vec<_> = ix
         .columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(j, c)| {
             let IndexKey::Column(i) = c.key else { return None };
             let ty = t.columns.get(i)?.ty.clone();
+            if matches!(ty, T::Bpchar(m) if m < 5) && b.colls.get(j).is_some_and(Option::is_some) {
+                return None;
+            }
             matches!(
                 ty,
                 T::Bool | T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Date | T::Timestamp(_) | T::Timestamptz(_) | T::Uuid
+                    | T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name | T::Numeric(_)
             )
             .then_some((i, ty, c.desc))
         })
         .collect::<Option<_>>()?;
     let mut read = Vec::new();
     for q in quals {
-        if !super::need::mark(&q.orig, &mut read) {
+        if !super::need::mark(&q.orig, &mut read) || !compares(t, &q.orig) {
             return None;
         }
     }
     let ok = read.iter().enumerate().all(|(i, &r)| !r || cols.iter().any(|c| c.0 == i));
     ok.then_some(cols)
+}
+
+/// Whether condition `e` of a bitmap reads `t`'s numeric columns only to compare them, which
+/// their display scale has no say in.
+fn compares(t: &Table, e: &Expr) -> bool {
+    let numeric = |e: &Expr| matches!(e, Expr::Col(i, _) if matches!(t.columns.get(*i).map(|c| &c.ty), Some(crate::types::DataType::Numeric(_))));
+    let free = |e: &Expr| {
+        let mut free = true;
+        e.walk(&mut |x| free &= !numeric(x));
+        free
+    };
+    let side = |e: &Expr| numeric(e) || free(e);
+    match e {
+        Expr::Call(def, args, _) if crate::sql::func::ops::cmp_op(def.imp).is_some() => args.iter().all(side),
+        Expr::ArrayOp { left, right, op, .. } if crate::sql::func::ops::cmp_op(op.imp).is_some() => side(left) && side(right),
+        Expr::InList(x, list, _) => side(x) && list.iter().all(|(item, eq)| side(item) && crate::sql::func::ops::cmp_op(eq.imp).is_some()),
+        Expr::IsNull(x, _) => side(x),
+        e => free(e),
+    }
 }
 
 /// The values of index entry `entry` (`entry_columns`) put in their columns of `row` (a
@@ -4229,10 +4248,10 @@ fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)],
     // (Past the table and index ids.)
     let mut pos = 8;
     for (col, ty, desc) in cols {
-        match crate::storage::keys::decode_index_value(entry, &mut pos, ty, *desc) {
-            Some(v) => row[*col] = v,
-            None => return None,
-        }
+        row[*col] = match ty {
+            crate::types::DataType::Numeric(_) => crate::storage::keys::decode_numeric_key(entry, &mut pos, *desc)?,
+            ty => crate::storage::keys::decode_index_value(entry, &mut pos, ty, *desc)?,
+        };
     }
     Some(pos)
 }
