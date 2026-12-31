@@ -3,11 +3,11 @@ import { useState, type CSSProperties } from "react";
 import { Link } from "@/components/link";
 import { useMarkState } from "@/components/mark-state";
 import { SANDBOX_RATE } from "@/lib/marketing";
+import { formatMonthly } from "@/lib/sandbox-sizes";
 import { AgentSetup } from "../agent-setup";
 import { CREW, CrewBot, CrewLand } from "../crew";
 import { WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
-import { allMonth, OTHER_SANDBOXES } from "../other-sandboxes";
 import { OwnSystemMark, OwnSystemName } from "../system-marks";
 import { ASLEEP, FIRST, frame, LIVE, ORDERS, VIEW, type Order } from "./orders";
 import { Site } from "./sites";
@@ -16,13 +16,12 @@ import { useOrders } from "./use-orders";
 
 /** The actions are the same height, so they read as one row. */
 const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] sm:h-12 sm:text-[15px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
-const MONTH = allMonth(SANDBOX_RATE.running.price_usd);
+const MONTH = formatMonthly(SANDBOX_RATE.running.price_usd);
 
 type Playing = ReturnType<typeof useOrders>;
 
 /** A bot at its laptop, and on the front of its box what it would build for you. */
 function Seat({ seat, playing }: { seat: number; playing: Playing }) {
-  const other = OTHER_SANDBOXES[seat];
   const { order, step, running } = playing;
   const asleep = step === ASLEEP;
   const on = seat === order;
@@ -39,7 +38,7 @@ function Seat({ seat, playing }: { seat: number; playing: Playing }) {
         </span>
         <span className="hn-line">
           <span><b>{asleep ? "Free" : MONTH}</b>{asleep ? " asleep" : "/mo if 24/7"}</span>
-          <span className={asleep ? "invisible" : undefined}>{other.name} {allMonth(other.hourly)}</span>
+          <span className={asleep ? "invisible" : undefined}>free asleep</span>
         </span>
       </button>
     </li>

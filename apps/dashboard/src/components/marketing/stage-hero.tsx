@@ -8,6 +8,7 @@ import { Link } from "@/components/link";
 import { useMarkActions, useMarkState } from "@/components/mark-state";
 import type { Activity } from "@/lib/bot-activity";
 import { SANDBOX_RATE } from "@/lib/marketing";
+import { formatMonthly } from "@/lib/sandbox-sizes";
 import { shown } from "@/lib/shown";
 import { AgentSetup } from "./agent-setup";
 import { CREW, CrewBot, CrewLand } from "./crew";
@@ -15,7 +16,6 @@ import { SCENES, Screen } from "./deploy-demo";
 import { useInView } from "./in-view";
 import { WRAP } from "./layout";
 import { FOCUS } from "./nav-panels";
-import { allMonth, OTHER_SANDBOXES } from "./other-sandboxes";
 import { OwnSystemMark, OwnSystemName } from "./system-marks";
 
 const IDLE = SCENES.length - 1;
@@ -66,12 +66,11 @@ function Sky() {
 /** The actions are the same height, so they read as one row. */
 const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] sm:h-12 sm:text-[15px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
 
-const MONTH = allMonth(SANDBOX_RATE.running.price_usd);
+const MONTH = formatMonthly(SANDBOX_RATE.running.price_usd);
 
 /** A bot at its laptop in its own sandbox: an open box that stands on the dashboard's top edge. */
 function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Activity | null; asleep: boolean; paused: boolean }) {
   const { name } = CREW[seat];
-  const other = OTHER_SANDBOXES[seat];
   return (
     <li className="stage-box relative min-w-0 flex-1 sm:w-[10rem] sm:flex-none xl:w-[15.5rem]" style={{ animationDelay: `${250 + seat * 160}ms` }}>
       <div aria-hidden className="relative mx-auto -mb-px aspect-[100/88] w-[72%] [clip-path:inset(-30%_-30%_0)] sm:w-[68%] xl:w-[58%]">
@@ -90,7 +89,7 @@ function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Acti
             <span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? "Free" : MONTH}</span>
             {asleep ? " asleep" : "/mo if 24/7"}
           </span>
-          <span className={`block tabular-nums ${asleep ? "invisible" : ""}`}>{other.name} {allMonth(other.hourly)}</span>
+          <span className={`block ${asleep ? "invisible" : ""}`}>free asleep</span>
         </p>
       </div>
     </li>
@@ -130,8 +129,8 @@ function DemoPause({ demo }: { demo: ReturnType<typeof useDemo> }) {
 
 /**
  * The home page's hero: one line, and under it the real dashboard on autopilot with the three bots
- * from its sidebar on its top edge, each in a sandbox with its size, a month's price
- * and another's on the front.
+ * from its sidebar on its top edge, each in a sandbox with its size and a month's price
+ * on the front.
  */
 export function StageHero() {
   const demo = useDemo();

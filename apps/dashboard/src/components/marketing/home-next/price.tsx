@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { ArrowUpRight, ChevronDown } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { BotAvatar } from "@/components/bots/bot-avatar";
 import { APPS_FREE_USD, ASLEEP_FREE_GB, SANDBOX_RATE } from "@/lib/marketing";
@@ -8,10 +8,11 @@ import { BOTS } from "../bots";
 import { useInView, useSeen } from "../in-view";
 import { H2, WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
-import { OTHER_SANDBOXES } from "../other-sandboxes";
+import { OTHER_SANDBOXES, timesOurs } from "../other-sandboxes";
 
 const PRESETS = [["Asleep", 0], ["40 h a week", WORK_HOURS_A_MONTH], ["24/7", HOURS_A_MONTH]] as const;
 const SANDBOX_HOUR = SANDBOX_RATE.running.price_usd;
+const [E2B, , MODAL] = OTHER_SANDBOXES;
 const usd = (n: number) => `$${n.toFixed(2)}`;
 /** A GB of disk for a month: what sleep costs past the plan's free disk. */
 const diskGb = formatMonthly(SANDBOX_RATE.stopped.price_usd / 8);
@@ -74,20 +75,10 @@ export function Price() {
               </button>
             ))}
           </div>
-          <h3 className="mt-10 text-[16px] text-muted sm:text-[18px]">The same bot elsewhere</h3>
-          <dl className="mt-3 grid max-w-xl grid-cols-3 gap-2">
-            {OTHER_SANDBOXES.map(({ name, url, hourly }) => (
-              <div key={name}>
-                <dt>
-                  <a href={url} target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 rounded-sm text-[14px] text-muted hover:text-fg ${FOCUS}`}>
-                    {name} <ArrowUpRight aria-hidden className="size-3.5" strokeWidth={1.5} />
-                  </a>
-                </dt>
-                <dd className="text-[22px] font-semibold tracking-[-0.03em] tabular-nums sm:text-[26px]">{usd(hours * hourly)}</dd>
-              </div>
-            ))}
-          </dl>
-          <p className="mt-5 max-w-lg text-[14px] text-pretty text-muted">
+          <p className="mt-10 max-w-lg text-[16px] text-pretty sm:text-[18px]">
+            E2B and Daytona charge {timesOurs(E2B.hourly)} times as much for the same size. Modal charges {timesOurs(MODAL.hourly)} times as much.
+          </p>
+          <p className="mt-3 max-w-lg text-[14px] text-pretty text-muted">
             Databases and AI models aren’t in this.{hours === HOURS_A_MONTH && " Awake all month needs Pro, $20 a month with $20 of usage included."}
           </p>
         </div>
@@ -125,11 +116,20 @@ function Counted() {
     <details className={`hn-counted ${WRAP}`}>
       <summary className={FOCUS}>How we counted <ChevronDown aria-hidden className="size-4" strokeWidth={1.5} /></summary>
       <div className="max-w-3xl space-y-2 pt-4 text-[13px] leading-relaxed text-pretty text-muted">
-          <p>2 shared vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. USD list prices on Dec 31, 2026, before credits or plan fees. The others show compute only, before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.</p>
-          <p>
-            Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
-          </p>
-          <p>Running 24/7 requires Pro at $20 a month with $20 of usage included. There’s no bill for apps yet: every account has ${APPS_FREE_USD} of them a month for free. Databases and models are separate.</p>
+        <p>
+          2 shared vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. Compared with the list prices of{" "}
+          {OTHER_SANDBOXES.map(({ name, url }, i) => (
+            <span key={name}>
+              {i > 0 && (i === OTHER_SANDBOXES.length - 1 ? " and " : ", ")}
+              <a href={url} target="_blank" rel="noreferrer" className={`rounded-sm underline underline-offset-2 hover:text-fg ${FOCUS}`}>{name}</a>
+            </span>
+          ))}{" "}
+          on Dec 31, 2026, before credits or plan fees, and theirs before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.
+        </p>
+        <p>
+          Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
+        </p>
+        <p>Running 24/7 requires Pro at $20 a month with $20 of usage included. There’s no bill for apps yet: every account has ${APPS_FREE_USD} of them a month for free. Databases and models are separate.</p>
       </div>
     </details>
   );

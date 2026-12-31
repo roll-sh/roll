@@ -84,8 +84,9 @@ hidden tab. With reduced motion it shows the live shop.
 it names, `public/SKILL.md`, has the steps, sign-up included ([accounts.md](accounts.md#signing-up-from-an-agent)).
 
 The calculator, at `#pricing`, uses `SANDBOX_RATE` for roll and the published
-compute rates for E2B, Daytona and Modal (`other-sandboxes.ts`), which the hero's boxes compare
-with too. Verify those prices before changing their date.
+compute rates for E2B, Daytona and Modal (`other-sandboxes.ts`). Verify those prices before changing
+their date. Another company's price is never shown in dollars, since it reads as roll's own: say how
+many times as much it is (`timesOurs`). Only roll's prices are in dollars.
 Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
 (`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
 the claim, and change both together.

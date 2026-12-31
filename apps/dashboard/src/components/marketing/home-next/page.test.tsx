@@ -54,18 +54,15 @@ test("the night plays to the morning, and the fix goes live on a person's yes", 
   expect(screen.getByText("08:11")).toBeVisible();
 });
 
-test("the shop's month adds up, and every other price is counted the same way", () => {
+test("the shop's month adds up, and the others are said in times, never in dollars", () => {
   render(<Price />);
   const total = screen.getByLabelText("Estimated monthly cost");
-  const month = (name: string) => screen.getByRole("link", { name }).closest("div");
   expect(total).toHaveTextContent("$1.15");
   fireEvent.click(screen.getByRole("button", { name: "Asleep" }));
   expect(total).toHaveTextContent("$0.00");
-  expect(month("E2B")).toHaveTextContent("$0.00");
   fireEvent.click(screen.getByRole("button", { name: "24/7" }));
   expect(total).toHaveTextContent("$4.82");
-  expect(month("E2B")).toHaveTextContent("$120.89");
-  expect(month("Modal")).toHaveTextContent("$173.71");
+  expect(screen.getByText(/times as much/)).toHaveTextContent("E2B and Daytona charge 25 times as much for the same size. Modal charges 36 times as much.");
 });
 
 test("what somebody wants built is in the line their agent gets", async () => {

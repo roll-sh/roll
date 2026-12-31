@@ -8,7 +8,7 @@ import { Peek } from "./crew-sides";
 import { useInView } from "./in-view";
 import { H2, WRAP } from "./layout";
 import { Halftone } from "./halftone";
-import { OTHER_SANDBOXES } from "./other-sandboxes";
+import { OTHER_SANDBOXES, timesOurs } from "./other-sandboxes";
 
 const running = SANDBOX_RATE.running.price_usd;
 /** A GB of disk for a month: what sleep costs past the plan's free disk. */
@@ -39,8 +39,8 @@ export function SandboxPrice() {
   const awake = useAwake(hours / HOURS_A_MONTH, inView && !reduced);
   const price = month(hours);
   const comparison = [
-    { name: "roll", amount: price, url: null },
-    ...OTHER_SANDBOXES.map(({ name, hourly, url }) => ({ name, amount: hourly * hours, url })),
+    { name: "roll", amount: price, says: usd(price), url: null },
+    ...OTHER_SANDBOXES.map(({ name, hourly, url }) => ({ name, amount: hourly * hours, says: `${timesOurs(hourly)}× as much`, url })),
   ];
   // Asleep all month, every price is 0: the bars are empty.
   const highest = Math.max(...comparison.map((r) => r.amount)) || 1;
@@ -94,7 +94,7 @@ export function SandboxPrice() {
           <h3 className="text-[18px] font-medium tracking-tight">Monthly sandbox cost</h3>
           <p className="mt-1 text-[13px] text-muted">2 shared vCPUs · 4 GB memory · 8 GB disk on roll</p>
           <dl className="my-8 space-y-6">
-            {comparison.map(({ name, amount, url }) => (
+            {comparison.map(({ name, amount, says, url }) => (
               <div key={name} className="grid grid-cols-[1fr_auto] items-center gap-y-2.5 text-[14px]">
                 <dt className="font-medium">
                   {url ? (
@@ -103,7 +103,7 @@ export function SandboxPrice() {
                     </a>
                   ) : "roll"}
                 </dt>
-                <dd className="font-mono">{usd(amount)}</dd>
+                <dd className={url ? "text-muted" : "font-medium tabular-nums"}>{says}</dd>
                 <div aria-hidden className="col-span-2 h-6 overflow-hidden rounded-md bg-fg/[0.05]">
                   <div
                     className={`h-full overflow-hidden rounded-sm motion-safe:transition-[width] motion-safe:duration-200 ${url ? "text-muted" : "bg-accent/20 text-accent"}`}
@@ -116,7 +116,7 @@ export function SandboxPrice() {
             ))}
           </dl>
           <div className="space-y-2 border-t border-line pt-5 text-[12.5px] leading-relaxed text-muted">
-            <p>USD list prices on Dec 31, 2026, before credits or plan fees. The others show compute only, before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.</p>
+            <p>Compared at list prices on Dec 31, 2026, before credits or plan fees, and the others’ before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.</p>
             <p>
               Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
             </p>
