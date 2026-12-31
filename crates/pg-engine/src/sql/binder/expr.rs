@@ -177,7 +177,15 @@ impl Binder<'_, '_> {
         // (Only AND, NOT over an EXISTS and the sub-select itself pass it on.)
         let root = std::mem::take(&mut self.qual_root);
         match e {
-            NodeEnum::ColumnRef(c) => self.bind_column_ref(c, origin),
+            NodeEnum::ColumnRef(c) => {
+                let e = self.bind_column_ref(c, origin)?;
+                if let Some((at, read)) = &mut self.cols_read
+                    && *at == self.levels.len()
+                {
+                    *read |= !e.columns().is_empty();
+                }
+                Ok(e)
+            }
             // (`ast::bound_expr`.)
             NodeEnum::RelabelType(r) if let Some(n) = r.arg.as_deref() => self.as_bound(|b| b.bind_expr_with_origin(n, origin)),
             NodeEnum::ParamRef(p) => self.bind_param(p.number, p.location),
@@ -2392,12 +2400,25 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::List(list)) = inner_box(&a.rexpr) else {
                     return Err(crate::error::internal("IN without a list"));
                 };
-                let items = list
-                    .items
-                    .iter()
-                    .map(|i| self.bind_expr(i))
-                    .collect::<Result<Vec<_>>>()?;
-                self.in_ops(Self::scope_of(&a.name, true), |b| b.in_list(l, items, opname == "<>", loc))
+                // (contain_vars_of_level of each value as it is written: what it folds into may read no column any more, and in an array with the
+                // others its call's collation would be theirs.)
+                let lvl = self.levels.len();
+                let outer = self.cols_read.take();
+                let (mut items, mut reads) = (Vec::with_capacity(list.items.len()), Vec::with_capacity(list.items.len()));
+                for i in &list.items {
+                    self.cols_read = Some((lvl, false));
+                    let e = self.bind_expr(i);
+                    reads.push(self.cols_read.take().is_some_and(|r| r.1));
+                    match e {
+                        Ok(e) => items.push(e),
+                        Err(err) => {
+                            self.cols_read = outer;
+                            return Err(err);
+                        }
+                    }
+                }
+                self.cols_read = outer.map(|(at, read)| (at, read || at == lvl && reads.contains(&true)));
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.in_list(l, items, &reads, opname == "<>", loc))
             }
             pb::AExprKind::AexprLike | pb::AExprKind::AexprIlike | pb::AExprKind::AexprSimilar => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
@@ -3133,7 +3154,9 @@ impl Binder<'_, '_> {
             && !self.unplanned
             && def.strict
             && !def.is_srf()
-            && args.iter().any(|a| matches!(a, Expr::Const(v, _) if v.is_null()))
+            // (One a merged call gives back is under its collation: a Const of that, in PostgreSQL. Only for a result without one, which
+            // a plain NULL couldn't carry on.)
+            && args.iter().any(|a| matches!(a, Expr::Const(v, _) if v.is_null()) || !ty.collatable() && null_const(a))
             && !(self.folds_failed() && args.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))))
         {
             return Ok(Expr::Const(crate::types::Value::Null, ty.clone()));
@@ -3647,7 +3670,8 @@ impl Binder<'_, '_> {
         Ok((res.def, res.arg_types.to_vec()))
     }
 
-    fn in_list(&mut self, l: Expr, items: Vec<Expr>, not: bool, loc: i32) -> Result<Expr> {
+    /// `reads`: which of `items` read a column of this level.
+    fn in_list(&mut self, l: Expr, items: Vec<Expr>, reads: &[bool], not: bool, loc: i32) -> Result<Expr> {
         if let Expr::Row(..) = l {
             // (transformAExprIn: an unknown literal takes a named row type's.)
             let lty = l.ty();
@@ -3703,7 +3727,7 @@ impl Binder<'_, '_> {
         }
         // (transformAExprIn: values of an array type have no array type of their own to
         // probe, get_array_type: the comparisons ORed, NOT IN's `<>` ANDed.)
-        if items.len() > 1 && items.iter().filter(|e| e.columns().is_empty()).count() > 1 {
+        if items.len() > 1 && reads.iter().filter(|r| !**r).count() > 1 {
             let mut types = vec![l.ty()];
             types.extend(items.iter().map(|e| e.ty()));
             if super::unify_types(&types, "IN").is_ok_and(|t| t.is_array()) {
@@ -3739,17 +3763,17 @@ impl Binder<'_, '_> {
         // (`(v = ANY ('{5,7}')) OR (v = id)`; NOT IN: `<> ALL`, the `<>`s ANDed); with one
         // other value or none, every value is compared by itself, in the list's order.
         // (An enclosing query's column isn't the level's: it stays in the array.)
-        let plain = |x: &Expr| x.columns().is_empty();
-        if items.len() > 1 && items.iter().any(|x| !plain(x)) {
+        if items.len() > 1 && reads.contains(&true) {
             let op = if not { "<>" } else { "=" };
-            let together = items.iter().filter(|x| plain(x)).count() > 1;
+            let together = reads.iter().filter(|r| !**r).count() > 1;
             let mut parts = Vec::with_capacity(items.len());
             if together {
-                let others: Vec<Expr> = items.iter().filter(|x| plain(x)).cloned().collect();
-                parts.push(self.in_list(l.clone(), others, not, loc)?);
+                let others: Vec<Expr> = items.iter().zip(reads).filter(|x| !x.1).map(|x| x.0.clone()).collect();
+                let none = vec![false; others.len()];
+                parts.push(self.in_list(l.clone(), others, &none, not, loc)?);
             }
-            for it in items {
-                if !(together && plain(&it)) {
+            for (it, reads) in items.into_iter().zip(reads) {
+                if !together || *reads {
                     parts.push(self.binop(op, l.clone(), it, loc)?);
                 }
             }
@@ -4403,7 +4427,7 @@ impl Binder<'_, '_> {
                 if d.name == "="
                     && d.strict
                     && args.len() == 2
-                    && args[0].same_as(&args[1])
+                    && unmarked_body(&args[0]).same_as(unmarked_body(&args[1]))
                     && !args[0].is_volatile()
                     // (A pseudoconstant clause is no equivalence class's: it gates the plan.)
                     && !args[0].columns().is_empty()
@@ -4414,9 +4438,8 @@ impl Binder<'_, '_> {
                     && (super::optimize::hashable_type(&args[0].ty())
                         || matches!(args[0].ty(), DataType::Numeric(..))) =>
             {
-                let mut args = args;
                 let _ = ty;
-                Expr::IsNull(Box::new(args.swap_remove(0)), true)
+                Expr::IsNull(Box::new(unmarked_body(&args[0]).clone()), true)
             }
             q => q,
         };
@@ -5333,7 +5356,12 @@ impl Binder<'_, '_> {
             casts.push(res.arg_types[1].clone());
             // The comparison runs under what the left operand and the subquery's
             // column derive together.
-            let rc = self.out_col_collation(c, &c.ty);
+            // (A column whose own inputs conflict has none, and the left operand's decides: the Param's exprCollation. PostgreSQL fails only
+            // where its plan makes the subquery's rows distinct first, for a plain IN; we answer.)
+            let rc = match self.out_col_collation(c, &c.ty) {
+                super::Coll::Conflict(..) => super::Coll::None,
+                rc => rc,
+            };
             let def = match lefts.last().map(|l| self.collation_of(l)) {
                 Some(Ok(lc)) => match lc.merge(rc) {
                     Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
@@ -11748,6 +11776,25 @@ fn conflicting(a: &str, b: &str, body: &str) -> String {
 }
 
 const CONFLICT: &str = "\u{1}conflict\u{1}";
+
+/// `e` without the mark a merged body is under where the call's arguments' collations conflict: PostgreSQL's planner puts the body there as
+/// it is, and `u = two(c, u)` whose body gives back `u` is `u = u`.
+fn unmarked_body(e: &Expr) -> &Expr {
+    match e {
+        Expr::Collate(x, c, super::IMPLICIT_COLLATE) if conflict_of(c).is_some() => unmarked_body(x),
+        Expr::Relabel(x, t) if x.ty() == *t => unmarked_body(x),
+        e => e,
+    }
+}
+
+/// Whether `e` is a constant NULL, or one that a merged call gives back (under the call's collation, never a written one).
+fn null_const(e: &Expr) -> bool {
+    match e {
+        Expr::Const(v, _) => v.is_null(),
+        Expr::Collate(x, _, super::IMPLICIT_COLLATE) => null_const(x),
+        _ => false,
+    }
+}
 
 /// The collations that conflict where a merged body goes under `c` (`conflicting`).
 pub(crate) fn conflict_of(c: &str) -> Option<(&str, &str)> {
