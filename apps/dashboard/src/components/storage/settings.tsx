@@ -1,6 +1,7 @@
 import { Lock, Plus, Trash2, X } from "lucide-react";
 import { useId, useState } from "react";
 import { formatCount } from "@/lib/format-count";
+import { showNotice } from "@/lib/notice";
 import { formatBytes } from "@/lib/roll-api";
 import {
   bucketTagsError,
@@ -12,6 +13,7 @@ import {
   formatSizeLimit,
   RECOVER_OPTIONS,
   retentionLabel,
+  saysNamedBy,
   SIZE_UNITS,
   sizeLimitBytes,
   splitSize,
@@ -732,7 +734,10 @@ function DeletePanel({
             onCancel={() => setDeleting(false)}
             onConfirm={async () => {
               const r = await run("delete", () => storageApi.deleteBucket(bucket.name, nonEmpty, points));
-              if (r) onDeleted();
+              if (!r) return;
+              const by = saysNamedBy(bucket.name, r.named_by);
+              if (by) showNotice({ text: by, stays: true });
+              onDeleted();
             }}
           >
             {pointNames.length > 0 && (

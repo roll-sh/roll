@@ -148,6 +148,9 @@ pub struct Config {
     /// How many flows' runs go at once, every preview's (`None`: `ROLL_PREVIEWS_FLOW_SLOTS`, else
     /// by this node's cores).
     pub flow_slots: Option<usize>,
+    /// What uploads (files for a service) take of this node at once, roll apps' too, and where they are until a service has them.
+    pub uploads: roll_uploads::Room,
+    pub files: std::path::PathBuf,
 }
 
 impl Default for Config {
@@ -170,6 +173,8 @@ impl Default for Config {
             screenshot_slots: None,
             browser_tasks: None,
             flow_slots: None,
+            uploads: roll_uploads::Room::new(512 << 20),
+            files: std::env::temp_dir().join("roll-previews-files"),
         }
     }
 }
@@ -224,6 +229,13 @@ type ErrorCountsRead = HashMap<(String, i64), (i64, u64)>;
 /// Agents' runs' pictures, by run: (preview, when, PNG).
 type TriedPictures = HashMap<String, (String, i64, Vec<u8>)>;
 type OidcIssued = HashMap<(String, String, String), (i64, crate::OidcToken)>;
+
+/// How long nothing asks for a lease here before it's looked at whether its preview is gone, and how often that is
+/// ([`Engine::give_back_gone`]).
+const GONE_IDLE: Duration = Duration::from_secs(120);
+const GONE_EVERY: Duration = Duration::from_secs(60);
+/// How many go back at a time.
+const GONE_AT_ONCE: usize = 200;
 
 /// How often the leader looks for masked bases to delete.
 const BASES_SWEPT_EVERY: Duration = Duration::from_secs(600);
@@ -435,6 +447,8 @@ pub struct Engine {
     discover_wanted: Mutex<std::collections::HashSet<String>>,
     /// When every project was last discovered (every [`Config::discover_every`]).
     swept: Mutex<Option<std::time::Instant>>,
+    /// When this node last gave the leases of previews that are gone back (every [`GONE_EVERY`]).
+    gone_looked: Mutex<Option<std::time::Instant>>,
     /// When old masked bases were last looked for (every [`BASES_SWEPT_EVERY`]).
     bases_swept: parking_lot::Mutex<Option<std::time::Instant>>,
     /// When the reseal after a deployment-key rotation last took its pages (every
@@ -531,6 +545,7 @@ impl Engine {
             passing: tokio::sync::Mutex::new(()),
             discover_wanted: Mutex::new(std::collections::HashSet::new()),
             swept: Mutex::new(None),
+            gone_looked: Mutex::new(None),
             bases_swept: parking_lot::Mutex::new(None),
             resealed: parking_lot::Mutex::new(None),
             resealing: OneRun::default(),
@@ -950,6 +965,10 @@ impl Engine {
             self.tend_leases().await;
             self.tend_bypasses().await;
             self.tend_drains().await;
+            let look = { let mut at = self.gone_looked.lock(); let due = at.is_none_or(|t| t.elapsed() >= GONE_EVERY); if due { *at = Some(std::time::Instant::now()); } due };
+            if look {
+                self.give_back_gone(GONE_IDLE).await;
+            }
         }
         self.tend_tells().await;
         self.tend_fixed_notes().await;
@@ -1017,6 +1036,32 @@ impl Engine {
 }
 
 impl Engine {
+    /// Give the leases back that this node holds for previews that are gone, once nothing here used them for `idle`. A preview's
+    /// lease goes with it, but a request that was on its way then takes it again, and it would stay for good. A preview that only
+    /// sleeps keeps its own: what this node keeps of it (its builds, its latest requests) goes with the lease.
+    #[doc(hidden)]
+    pub async fn give_back_gone(&self, idle: Duration) {
+        let Some(cluster) = self.cluster.get().cloned() else { return };
+        let held: Vec<String> = cluster.idle(idle).iter().filter_map(|k| k.strip_prefix("preview:")).map(str::to_string).collect();
+        let store = self.store.clone();
+        let looked = tokio::task::spawn_blocking(move || {
+            // (What can't be a preview's id isn't asked about: a database may refuse the whole question for it.)
+            let (ids, others): (Vec<String>, Vec<String>) = held.into_iter().partition(|id| crate::api::check_id(id).is_ok());
+            let there = store.exist(&ids)?;
+            for id in ids.iter().filter(|id| !there.contains(*id)).take(GONE_AT_ONCE) {
+                // (Read again once no request can come in between. One that can't be read keeps its lease.)
+                cluster.release_if_idle(&preview_key(id), idle, || matches!(store.row(id), Err(Error::NotFound(_))));
+            }
+            for id in others.iter().take(GONE_AT_ONCE) {
+                cluster.release_if_idle(&preview_key(id), idle, || true);
+            }
+            Ok::<_, Error>(())
+        });
+        if let Ok(Err(e)) = looked.await {
+            warn!(error = %e, "previews: looking for leases of previews that are gone");
+        }
+    }
+
     /// One screenshot run of a preview, in a slot: if it's still wanted (ready, the rules still
     /// ask, not taken at this head meanwhile), then the change and its pull request told at once.
     ///

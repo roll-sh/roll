@@ -596,6 +596,38 @@ async fn eventually<T: std::fmt::Debug>(secs: u64, mut check: impl AsyncFnMut() 
     }
 }
 
+/// Whoever names a cluster that isn't there is refused by any node as with a wrong password, over gRPC too, and a cluster that gets that
+/// name on another node is found by the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_nobody_has_is_refused_until_a_cluster_has_it() {
+    let (a, b) = two_nodes("fleet-nobody", |_| {}).await;
+    let http = reqwest::Client::new();
+    let count = async |n: &Node, name: &str, pw: &str| call(&http, reqwest::Method::GET, format!("{}/_cat/indices?format=json", n.rest), Some((name, pw)), None).await;
+    for _ in 0..3 {
+        for n in [&a, &b] {
+            for name in ["late", "Late", "no such name"] {
+                let (s, v) = count(n, name, "secret").await;
+                assert_eq!((s, v["error"]["type"].as_str()), (401, Some("security_exception")), "{name}: {v}");
+            }
+        }
+    }
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("late:secret"));
+    let said = grpc(b.rest.trim_start_matches("http://"), "/opentelemetry.proto.collector.logs.v1.LogsService/Export", Some(&basic), None, vec![0; 5]).await;
+    assert_eq!(said.0, 16, "UNAUTHENTICATED");
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "late"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let pw = c["password"].as_str().unwrap();
+    // It sleeps, and is woken by the first request, on a node that hasn't heard of it.
+    let (s, v) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters/late/unload", a.api), None, Some(json!({}))).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(a.control.node.loaded().is_empty() && b.control.node.loaded().is_empty());
+    for n in [&b, &a] {
+        let (s, v) = count(n, "late", pw).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(count(n, "late", "secret").await.0, 401);
+    }
+}
+
 /// An answer that is still being streamed when the cluster's owner stops, to a client of the other
 /// node's REST port and to the console: the cluster moves at once, so everybody else is answered,
 /// and the owner leaves only once the answer is sent. Its tokens are metered all the same.
@@ -680,6 +712,112 @@ async fn an_owner_that_stops_stays_for_the_answers_it_streams() {
         owner.control.sample().await.unwrap();
         let (_, usage) = call(&http, reqwest::Method::GET, format!("{}/v1/search/clusters/{id}/usage", other.api), None, None).await;
         assert_eq!((&usage["input_tokens"], &usage["output_tokens"]), (&json!(11), &json!(7)), "console {console}: {usage}");
+    }
+}
+
+/// A cluster in use when its owner stops: what runs on it ends and is answered, and then it's handed over in order. Its background
+/// task says so, the next owner reads nothing back from the log, and has every write that was confirmed. One that runs on for long is
+/// ended after two seconds and says how far it got; it doesn't hold the others up for longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_in_use_is_handed_over_in_order() {
+    use reqwest::Method;
+    for long in [false, true] {
+        let (a, b) = two_nodes(if long { "fleet-in-use-long" } else { "fleet-in-use" }, |_| {}).await;
+        let http = reqwest::Client::new();
+        let (s, c) = call(&http, Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "busy"}))).await;
+        assert_eq!(s, 200, "{c}");
+        let pw = c["password"].as_str().unwrap().to_string();
+        let auth = || Some(("busy", pw.as_str()));
+        for (index, i) in ["of-the-task", "of-the-request"].into_iter().flat_map(|x| (0..5).map(move |i| (x, i))) {
+            let (s, v) = call(&http, Method::PUT, format!("{}/{index}/_doc/{i}?refresh=true", a.rest), auth(), Some(json!({"n": i}))).await;
+            assert_eq!(s, 201, "{v}");
+        }
+        let docs: String = (0..200).map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n")).collect();
+        let r = http.post(format!("{}/of-the-search/_bulk?refresh=true", a.rest)).basic_auth("busy", Some(&pw)).header("content-type", "application/x-ndjson").body(docs).send();
+        assert!(r.await.unwrap().status().is_success());
+        let key = search_control::cluster::key("busy");
+        let (owner, other) = if a.cluster.owns(&key) { (&a, &b) } else { (&b, &a) };
+        // One document at a time, with breaks between: a request that runs for a second, or for much longer, and a task that nobody waits for.
+        let update = |index: &str, rate: f64, wait: bool| {
+            let path = format!("{}/{index}/_update_by_query?scroll_size=1&requests_per_second={rate}&wait_for_completion={wait}", other.rest);
+            http.post(path).basic_auth("busy", Some(&pw)).json(&json!({"query": {"match_all": {}}})).send()
+        };
+        let task = update("of-the-task", 0.01, false).await.unwrap().json::<Value>().await.unwrap()["task"].as_str().unwrap().to_string();
+        let runs = tokio::spawn(update("of-the-request", if long { 0.01 } else { 4.0 }, true));
+        // And a search that takes long, for each of many documents.
+        let searches = long.then(|| {
+            let (http, url, pw) = (http.clone(), format!("{}/of-the-search/_search", other.rest), pw.clone());
+            tokio::spawn(async move {
+                let slowly = json!({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "double x = 0; for (int i = 0; i < 300000; i++) { x += i % 7; } return 1;"}}}});
+                let r = http.post(url).basic_auth("busy", Some(&pw)).json(&slowly).send().await.unwrap();
+                (r.status().as_u16(), r.headers().get("retry-after").cloned(), r.text().await.unwrap())
+            })
+        });
+        // Writers that go on and on, each keeping what was confirmed.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let (http, url, pw, stop) = (http.clone(), other.rest.clone(), pw.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let (mut confirmed, mut refused) = (Vec::new(), 0);
+                    for i in 0.. {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        let id = format!("{w}-{i}");
+                        let (s, _) = call(&http, Method::PUT, format!("{url}/writes/_doc/{id}"), Some(("busy", pw.as_str())), Some(json!({"w": w}))).await;
+                        if s == 201 { confirmed.push(id) } else { refused += 1 }
+                    }
+                    (confirmed, refused)
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let began = std::time::Instant::now();
+        let drain = tokio::spawn({
+            let cluster = owner.cluster.clone();
+            async move { cluster.drain(Duration::from_secs(20)).await }
+        });
+        // Somebody else, who asks until there's an answer from the next owner.
+        let mut last = 0;
+        while (last != 200 || !other.cluster.owns(&key)) && began.elapsed() < Duration::from_secs(30) {
+            last = call(&http, Method::GET, format!("{}/_cluster/health", other.rest), auth(), None).await.0;
+        }
+        let (waited, read_back) = (began.elapsed(), other.control.node.get_loaded("busy").unwrap().recovery.records);
+        println!("long {long}: the next owner answered after {waited:?} and read {read_back} records back");
+        assert!(last == 200 && waited < Duration::from_secs(15), "{last} after {waited:?}");
+        drain.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (s, v) = call(&http, Method::GET, format!("{}/_tasks/{task}", other.rest), auth(), None).await;
+        let r = runs.await.unwrap().unwrap();
+        let (rs, rv) = (r.status().as_u16(), r.json::<Value>().await.unwrap());
+        println!("long {long}: the request {rs} {rv}; the task {s} {}", v["response"]["canceled"]);
+        assert_eq!(read_back, 0, "handed over in order");
+        assert_eq!((s, &v["response"]["canceled"]), (200, &json!(search_server::HANDED_OVER)), "{v}");
+        match long {
+            false => assert_eq!((rs, rv["updated"].as_i64(), &rv["canceled"]), (200, Some(5), &Value::Null), "it ran to its end: {rv}"),
+            true => assert_eq!((rs, &rv["canceled"], rv["updated"].as_i64() < Some(5)), (200, &json!(search_server::HANDED_OVER), true), "{rv}"),
+        }
+        if let Some(searches) = searches {
+            let (s, later, said) = searches.await.unwrap();
+            println!("long {long}: the search {s} {}", said.chars().take(200).collect::<String>());
+            assert!(s == 503 && later.is_some_and(|l| l == "1") && said.contains("is moving to another node"), "{s} {said}");
+        }
+        let (mut confirmed, mut refused) = (Vec::new(), 0);
+        for w in writers {
+            let (c, r) = w.await.unwrap();
+            confirmed.extend(c);
+            refused += r;
+        }
+        println!("long {long}: {} writes confirmed, {refused} refused", confirmed.len());
+        let mut lost = Vec::new();
+        for ids in confirmed.chunks(500) {
+            let (s, v) = call(&http, Method::POST, format!("{}/writes/_mget", other.rest), auth(), Some(json!({"ids": ids}))).await;
+            assert_eq!(s, 200, "{v}");
+            lost.extend(v["docs"].as_array().unwrap().iter().filter(|d| d["found"] != true).map(|d| d["_id"].to_string()));
+        }
+        assert!(confirmed.len() > 20 && lost.is_empty(), "confirmed and gone: {lost:?}");
     }
 }
 

@@ -24,41 +24,6 @@ export function Reveal({ children, delay = 0, className }: { children: ReactNode
 }
 
 /**
- * A measured number that counts up once it's seen, keeping its format: "1,700", "0.66 s", "1.1M",
- * "~500", "8×". The text is the real value from the start (for readers, crawlers and no-JS).
- */
-export function CountUp({ value, className }: { value: string; className?: string }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  const seen = useSeen(ref);
-  const reduced = useReducedMotion();
-  const [text, setText] = useState(value);
-  useEffect(() => {
-    const m = value.match(/^([^\d]*)([\d,]*\.?\d+)(.*)$/);
-    if (!m || !seen || reduced) return setText(value);
-    const [, pre, num, post] = m;
-    const target = Number(num.replace(/,/g, ""));
-    const decimals = num.includes(".") ? num.split(".")[1].length : 0;
-    const commas = num.includes(",");
-    const t0 = performance.now();
-    let raf = 0;
-    const step = (now: number) => {
-      const t = Math.min(1, (now - t0) / 1400);
-      const v = target * (1 - (1 - t) ** 4);
-      const s = commas ? Math.round(v).toLocaleString("en-US") : v.toFixed(decimals);
-      setText(pre + s + post);
-      if (t < 1) raf = requestAnimationFrame(step);
-    };
-    raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
-  }, [value, seen, reduced]);
-  return (
-    <span ref={ref} className={className} aria-label={value}>
-      {text}
-    </span>
-  );
-}
-
-/**
  * A panel the cursor lights: the dot grid and the border brighten in a circle around the pointer,
  * the same gesture as the DotField, without a canvas per card.
  */

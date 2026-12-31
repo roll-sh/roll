@@ -77,13 +77,17 @@ impl Passwords {
         }
     }
 
-    /// Waits for the turn of a check of a password of `cluster`'s.
-    pub async fn check(&self, cluster: &Arc<str>, origin: Origin) -> Result<Check<'_>, Later> {
-        self.may(origin)?;
+    async fn slot(&self, cluster: &Arc<str>) -> Result<FairPermit, Later> {
         if self.slots.waiting_of(cluster) >= WAITING {
             return Err(Later(1));
         }
-        let slot = tokio::time::timeout(WAIT, self.slots.acquire(cluster)).await.map_err(|_| Later(1))?;
+        tokio::time::timeout(WAIT, self.slots.acquire(cluster)).await.map_err(|_| Later(1))
+    }
+
+    /// Waits for the turn of a check of a password of `cluster`'s.
+    pub async fn check(&self, cluster: &Arc<str>, origin: Origin) -> Result<Check<'_>, Later> {
+        self.may(origin)?;
+        let slot = self.slot(cluster).await?;
         // (Those of the address before it may have been refused meanwhile.)
         self.may(origin)?;
         Ok(Check { of: self, origin, since: Instant::now(), _slot: slot })
@@ -92,17 +96,29 @@ impl Passwords {
     fn count(&self, origin: Origin, cost: Duration) {
         let Some(a) = address(origin) else { return };
         let mut all = self.spent.lock();
-        if all.len() >= ADDRESSES && !all.contains_key(&a) {
-            all.retain(|_, s| s.since.elapsed() < WINDOW);
-            if all.len() >= ADDRESSES {
-                return;
-            }
-        }
+        budget::counts::room(&mut all, &a, ADDRESSES, |s| (s.since.elapsed() < WINDOW).then_some(s.cost.as_micros() as u64));
         let s = all.entry(a).or_insert_with(|| Spent { since: Instant::now(), cost: Duration::ZERO });
         if s.since.elapsed() >= WINDOW {
             *s = Spent { since: Instant::now(), cost: Duration::ZERO };
         }
         s.cost += cost.min(ONE);
+    }
+}
+
+/// The same line for the passwords that `cluster`'s requests hash themselves: whoever sends those is known.
+pub struct OfCluster {
+    pub all: Arc<Passwords>,
+    pub cluster: Arc<str>,
+}
+
+impl search_es::xpack::security::turns::Turns for OfCluster {
+    fn turn(&self) -> std::pin::Pin<Box<dyn Future<Output = search_es::xpack::security::turns::Turn> + Send + '_>> {
+        Box::pin(async move {
+            match self.all.slot(&self.cluster).await {
+                Ok(slot) => Ok(Box::new(slot) as _),
+                Err(Later(s)) => Err(s),
+            }
+        })
     }
 }
 
@@ -176,6 +192,12 @@ mod tests {
         for w in waits {
             assert_eq!(w.await.unwrap(), Ok(()));
         }
+        // What a request hashes itself waits in the same line.
+        let inside = OfCluster { all: p.clone(), cluster: b.clone() };
+        let both = (p.check(&a, Origin::Internal).await, search_es::xpack::security::turns::Turns::turn(&inside).await);
+        assert!(both.0.is_ok() && both.1.is_ok() && p.slots.running() == SLOTS);
+        drop(both);
+        assert_eq!(p.slots.running(), 0);
         // Nobody waits for long.
         for _ in 0..SLOTS {
             std::mem::forget(p.slots.acquire(&a).await);

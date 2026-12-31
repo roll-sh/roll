@@ -80,9 +80,17 @@ pub async fn negotiate(mut sock: TcpStream, peer: SocketAddr, tls: &TlsAcceptor)
 pub async fn serve<R: pg_proxy::Router>(listener: TcpListener, tls: Arc<ServerConfig>, opts: ListenOptions, drain: Drain, hosts: Hostnames, proxy: Arc<pg_proxy::Proxy<R>>) -> io::Result<()> {
     let acceptor = TlsAcceptor::from(tls);
     let hosts = Arc::new(hosts);
+    let sign_ins = listener::sign_ins(&listener, &opts);
     listener::serve_tcp(listener, opts, drain.clone(), move |sock, peer| {
         let (acceptor, hosts, proxy, drain) = (acceptor.clone(), hosts.clone(), proxy.clone(), drain.clone());
         let leaving = drain.clone();
+        // Until the client has said where it wants to go. From then on Postgres has its own time for it to sign in, and waking a
+        // database may take a while.
+        let place = listener::place(&sign_ins, &opts, peer);
+        let known = {
+            let place = place.clone();
+            move || place.signed_in()
+        };
         let conn = async move {
             match tokio::time::timeout(opts.handshake_timeout, negotiate(sock, peer, &acceptor)).await {
                 Ok(Ok(Some(Negotiated::Tls(stream, accepted)))) => {
@@ -90,17 +98,23 @@ pub async fn serve<R: pg_proxy::Router>(listener: TcpListener, tls: Arc<ServerCo
                         Host::Pg(id) => Some(id),
                         _ => None,
                     });
-                    proxy.serve_connection(Leaving::new(stream, &leaving, Ends::Postgres), named, Some(peer)).await
+                    proxy.serve_client(Leaving::new(stream, &leaving, Ends::Postgres), named, Some(peer), known).await
                 }
-                Ok(Ok(Some(Negotiated::Cancel(stream)))) => proxy.serve_connection(stream, None, Some(peer)).await,
+                Ok(Ok(Some(Negotiated::Cancel(stream)))) => proxy.serve_client(stream, None, Some(peer), known).await,
                 Ok(Ok(None)) => Ok(()),
                 Ok(Err(e)) => Err(e.into()),
                 Err(_) => Ok(()),
             }
         };
         async move {
-            if let Some(Err(e)) = drain.until_cut(conn).await {
-                debug!(%peer, error = %e, "edge: postgres connection ended with an error");
+            tokio::select! {
+                biased;
+                ended = drain.until_cut(conn) => {
+                    if let Some(Err(e)) = ended {
+                        debug!(%peer, error = %e, "edge: postgres connection ended with an error");
+                    }
+                }
+                () = place.lost() => debug!(%peer, "edge: a postgres client said nothing in time, or lost its place"),
             }
         }
     })

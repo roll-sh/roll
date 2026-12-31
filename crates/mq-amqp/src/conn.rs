@@ -28,8 +28,10 @@ use tracing::{debug, info, warn};
 
 /// Hands connections speaking another protocol on the same port (AMQP 1.0) to its server.
 pub type Handoff = Arc<
-    dyn Fn(Arc<Broker>, Box<dyn Stream>, [u8; 8], SocketAddr, SocketAddr, bool) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+    dyn Fn(Arc<Broker>, Box<dyn Stream>, [u8; 8], SocketAddr, SocketAddr, bool, SignedIn) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;
+/// Called once a connection's user is known.
+pub type SignedIn = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -282,11 +284,24 @@ fn parse_credentials(mechanism: &str, response: &Bytes) -> Option<(String, Strin
 /// Serve one connection whose transport is already established.
 pub async fn serve_connection<S: Stream>(
     broker: Arc<Broker>,
+    stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    tls: bool,
+    amqp10: Option<Handoff>,
+) -> anyhow::Result<()> {
+    serve_client(broker, stream, peer, local, tls, amqp10, Box::new(|| {})).await
+}
+
+/// [`serve_connection`], calling `signed_in` once the connection's user is known.
+pub async fn serve_client<S: Stream>(
+    broker: Arc<Broker>,
     mut stream: S,
     peer: SocketAddr,
     local: SocketAddr,
     tls: bool,
     amqp10: Option<Handoff>,
+    signed_in: SignedIn,
 ) -> anyhow::Result<()> {
     let mut header = [0u8; 8];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut header)).await.context("protocol header timeout")??;
@@ -297,7 +312,7 @@ pub async fn serve_connection<S: Stream>(
             && (header[4] == 0 || header[4] == 3 || header[4] == 2)
             && let Some(h) = amqp10
         {
-            h(broker, Box::new(stream), header, peer, local, tls).await;
+            h(broker, Box::new(stream), header, peer, local, tls, signed_in).await;
             return Ok(());
         }
         send(&mut stream, PROTOCOL_HEADER).await?;
@@ -345,6 +360,7 @@ pub async fn serve_connection<S: Stream>(
             return Ok(());
         }
     };
+    signed_in();
 
     let cfg = &broker.config;
     write_method(&mut wr, 0, Method::ConnectionTune { channel_max: cfg.channel_max, frame_max: cfg.frame_max, heartbeat: cfg.heartbeat }).await?;

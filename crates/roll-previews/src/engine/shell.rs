@@ -229,13 +229,17 @@ impl Engine {
 
     /// `PUT …/{id}/files?service=&path=` (`roll preview cp ./seed.sql <preview> :/tmp/`): a tar's
     /// files written under `dir` in the service by `who` (said in the activity). Its name.
-    pub async fn write_files(&self, id: &str, service: Option<&str>, dir: &str, tar: bytes::Bytes, who: &str) -> Result<String> {
+    pub async fn write_files(&self, id: &str, service: Option<&str>, dir: &str, sent: roll_uploads::Sent, who: &str) -> Result<String> {
         let dir = container_path(dir)?;
-        if tar.len() > FILES_MAX {
-            return Err(Error::BadRequest(format!("at most {} MiB at a time", FILES_MAX >> 20)));
-        }
         let svc = self.files_service(id, service)?;
-        match self.apps.write_files(id, &svc, dir, tar).await {
+        // Through a file: a service gets all of it or nothing.
+        let project = self.store.row(id)?.project_id;
+        let owner = self.workspace.get(roll_workspace::Scope::All, &project).ok().map(|p| p.owner).filter(|o| !o.is_empty());
+        let _place = self.cfg.uploads.place(owner.as_deref(), &project, sent.size(), FILES_MAX as u64).await?;
+        let mut name = [0u8; 16];
+        roll_crypto::random(&mut name);
+        let tar = sent.into_file(&self.cfg.files.join(hex::encode(name)), FILES_MAX as u64).await?;
+        match self.apps.write_files(id, &svc, dir, &tar).await {
             Ok(true) => {}
             Ok(false) => return Err(Error::Conflict(format!("{svc} has no files here: a service on roll apps has roll apps' own, on its pv- environment"))),
             Err(e) => return Err(Error::Conflict(self.mask_text(id, &format!("{e:#}")).await?)),

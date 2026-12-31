@@ -71,7 +71,10 @@ impl Access {
         // A stored policy was valid when it was put; if it no longer parses, deny rather than
         // silently drop it.
         // As it reads now: principals deleted since show as their unique ids (`principals.rs`).
-        let policy_doc = settings.get(kind::POLICY).map(|p| crate::principals::rewrite(store, p, &crate::principals::from_stored(settings.get(kind::POLICY_PRINCIPALS))).into_owned());
+        let policy_doc = match settings.get(kind::POLICY) {
+            Some(p) => Some(crate::principals::rewrite(store, p, &crate::principals::from_stored(settings.get(kind::POLICY_PRINCIPALS))).s3()?.into_owned()),
+            None => None,
+        };
         let policy = match &policy_doc {
             Some(p) => Some(Policy::load(p.as_bytes()).map_err(|e| {
                 tracing::error!(bucket = bucket.name, error = %e, "a stored bucket policy doesn't parse");
@@ -195,6 +198,11 @@ impl Ctx {
     /// requester's own side allows `action` (on `bucket`, or every bucket when `None`).
     /// `level`: whether its roll permission level does.
     pub(crate) fn require_identity(&self, action: &str, bucket: Option<&str>, level: bool) -> Result<(), S3Error> {
+        self.require_identity_on(action, bucket, None, level)
+    }
+
+    /// [`Ctx::require_identity`] for what is done to an access point, whose ARN is `point`, on `bucket`.
+    pub(crate) fn require_identity_on(&self, action: &str, bucket: Option<&str>, point: Option<&str>, level: bool) -> Result<(), S3Error> {
         let Who::Key(_, id) = self.who() else { return Err(S3Error::new(Code::AccessDenied)) };
         // Bucket administration needs a ReadWrite S3 Express session on that very bucket.
         if !express_scope_allows(self.who(), bucket, Need::Write) {
@@ -205,7 +213,8 @@ impl Ctx {
             b => resource_arn(b.unwrap_or("*"), None),
         };
         let cond = Cond { ctx: self, who: self.who(), bucket: bucket.unwrap_or_default(), key: None, resource_account: id.account.id.clone(), tags: OnceLock::new(), owner: OnceLock::new(), prefix: None, ap: self.access_point.as_deref(), mode: None };
-        if id.verdict(action, &resource, &cond, level).allowed() { Ok(()) } else { Err(S3Error::new(Code::AccessDenied)) }
+        let on = point.map_or_else(|| (&resource).into(), |point| crate::policy::On::Point { point, bucket: &resource });
+        if id.verdict_on(action, on, &cond, level).allowed() { Ok(()) } else { Err(S3Error::new(Code::AccessDenied)) }
     }
 }
 

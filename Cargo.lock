@@ -363,6 +363,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "http-body 1.1.0",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
@@ -387,6 +388,7 @@ dependencies = [
  "roll-oidc",
  "roll-secrets-ref",
  "roll-tls",
+ "roll-uploads",
  "roll-workspace",
  "russh",
  "rustls-native-certs",
@@ -2235,6 +2237,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -6136,6 +6139,8 @@ name = "mq-shovel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-rs",
+ "async-trait",
  "axum",
  "bytes",
  "futures-util",
@@ -6567,6 +6572,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-sign-in",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6660,6 +6666,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "reqwest",
+ "roll-sign-in",
  "roll-tls",
  "scylla",
  "serde",
@@ -7380,6 +7387,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "chrono",
  "code-sql",
@@ -8806,6 +8814,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-sign-in",
  "serde",
  "serde_json",
  "tempfile",
@@ -8871,6 +8880,7 @@ dependencies = [
  "redis-proto",
  "reqwest",
  "roll-net",
+ "roll-sign-in",
  "roll-tls",
  "serde",
  "serde_json",
@@ -9342,6 +9352,7 @@ dependencies = [
  "roll-crypto",
  "roll-dns-update",
  "roll-keyring",
+ "roll-sign-in",
  "roll-tls",
  "serde",
  "serde_json",
@@ -9473,6 +9484,8 @@ version = "0.1.0"
 name = "roll-net"
 version = "0.1.0"
 dependencies = [
+ "hickory-resolver",
+ "parking_lot",
  "reqwest",
  "tokio",
  "url",
@@ -9510,6 +9523,7 @@ name = "roll-oidc"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "budget",
  "roll-crypto",
  "serde_json",
  "tracing",
@@ -9573,6 +9587,7 @@ dependencies = [
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
+ "roll-uploads",
  "roll-workspace",
  "serde",
  "serde_json",
@@ -9716,12 +9731,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-sign-in"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "roll-tls"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "roll-crypto",
  "tokio-rustls 0.26.6",
+]
+
+[[package]]
+name = "roll-uploads"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "budget",
+ "bytes",
+ "futures",
+ "http-body 1.1.0",
+ "http-body-util",
+ "libc",
+ "roll-cluster",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -9848,7 +9890,9 @@ dependencies = [
  "roll-seal",
  "roll-secrets",
  "roll-secrets-wrap",
+ "roll-sign-in",
  "roll-tls",
+ "roll-uploads",
  "roll-workspace",
  "rsa 0.9.10",
  "rusqlite",
@@ -10900,6 +10944,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "clap",
  "flate2",
@@ -11737,6 +11782,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "code-sql",
  "futures",
@@ -11753,6 +11799,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-sign-in",
  "roll-tls",
  "rustls-pemfile",
  "serde",

@@ -30,6 +30,7 @@
 //! `system.clients` / `system_views.clients`: driver, STARTUP options, role, keyspace, request
 //! count, TLS and shard.
 
+use roll_sign_in::Place;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -94,6 +95,41 @@ pub struct Accepted {
 /// database; when the SASL user did, once its AUTH_RESPONSE arrives (this node answered OPTIONS
 /// and STARTUP, and the owner gets everything the client sent).
 pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>) {
+    serve_signing(io, accepted, dir, None).await
+}
+
+/// [`serve`], for a client that has a `place` among those that haven't signed in: its connection ends if that is lost.
+pub async fn serve_placed(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>, place: Place) {
+    let peer = accepted.peer;
+    tokio::select! {
+        biased;
+        () = serve_signing(io, accepted, dir, Some(place.clone())) => {}
+        () = place.lost() => tracing::debug!(%peer, "nosql: a client that hadn't signed in lost its place"),
+    }
+}
+
+/// The writer has a task of its own, which ends with a connection that lost its place, whoever ends that.
+struct WithItsPlace {
+    place: Option<Place>,
+    writer: tokio::task::AbortHandle,
+}
+
+impl Drop for WithItsPlace {
+    fn drop(&mut self) {
+        if self.place.as_ref().is_some_and(Place::is_lost) {
+            self.writer.abort();
+        }
+    }
+}
+
+async fn serve_signing(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>, place: Option<Place>) {
+    // It's signed in, or the database's owner signs it in and gives it a place there.
+    let signed_in = || {
+        if let Some(p) = &place {
+            p.signed_in();
+        }
+    };
+    let waits = place.as_ref().map(Place::waits_for_us);
     let settings = dir.settings().clone();
     // (The driver reconnects, as for one that moves.)
     let Ok(target) = dir.route_sni(accepted.sni.as_deref()).await else { return };
@@ -102,11 +138,15 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
     {
         match dir.placement(t).await {
             Placement::Here => {}
-            Placement::Owner(node) => return dir.hand_over(node, t.clone(), io, &accepted, Bytes::new(), 0).await,
+            Placement::Owner(node) => {
+                signed_in();
+                return dir.hand_over(node, t.clone(), io, &accepted, Bytes::new(), 0).await;
+            }
             // The driver reconnects (to whichever node; the move will have finished).
             Placement::Moving => return,
         }
     }
+    drop(waits);
     let presented = target.as_deref().map(Presented::of).unwrap_or_else(|| Presented::unrouted(settings.dialect));
     let counters = Arc::new(IoCounters::default());
     if target.is_none() && dir.hands_over() {
@@ -116,8 +156,10 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
     let limits = Limits { max_before_login: Some(BEFORE_LOGIN), ..Limits::of(presented.dialect) };
     let reader = FramedRead::new(r, ServerDecoder::with_limits(presented.dialect, limits));
     let writer = FramedWrite::new(w, ServerEncoder::with_limits(limits));
-    let (tx, rx) = mpsc::channel(settings.write_queue.max(1));
+    // (Never full while a client's time stands still: an answer is up to three of these.)
+    let (tx, rx) = mpsc::channel(settings.write_queue.max(4 * roll_sign_in::ANSWERS as usize));
     let mut writer = tokio::spawn(write_loop(writer, rx));
+    let _ends = WithItsPlace { place: place.clone(), writer: writer.abort_handle() };
     let mut c = Connection {
         shard: shard_for(&accepted, presented.shards),
         dir,
@@ -142,10 +184,12 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
         answered: 0,
         answered_at_startup: None,
         handover: None,
+        place: place.clone(),
         settings,
     };
     let kicked = c.run().await;
     if let Some((node, spec)) = c.handover.take() {
+        signed_in();
         let skip = c.answered;
         let Connection { reader, tx, dir, accepted, counters, .. } = c;
         // The writer sends what it has (STARTUP's answer) and gives the stream back.
@@ -324,6 +368,8 @@ struct Connection {
     /// The node serving the database the SASL user named, and the database: the connection is
     /// handed to it ([`crate::fleet`]).
     handover: Option<(String, Arc<DbSpec>)>,
+    /// Until the client has signed in ([`serve_placed`]).
+    place: Option<Place>,
 }
 
 /// The task pushing events to the connection; stopped with it.
@@ -388,7 +434,7 @@ impl Connection {
                 biased;
                 _ = wait_kicked(&mut self.kicked) => return true,
                 _ = wait_transport_off(&mut self.transport) => return true,
-                _ = tokio::time::sleep_until(deadline), if self.stage != Stage::Ready => return false,
+                _ = tokio::time::sleep_until(deadline), if self.stage != Stage::Ready && self.place.is_none() => return false,
                 _ = self.tx.closed() => return false,
                 item = self.reader.next() => item,
             };
@@ -407,6 +453,8 @@ impl Connection {
                     }
                 }
                 Inbound::Frame(f) => {
+                    // (Its answers are sent by the writer: a client that takes none doesn't wait for us.)
+                    let _waits = self.place.as_ref().map(Place::waits_for_us);
                     if !self.frame(f).await {
                         return self.kicked.as_ref().is_some_and(|k| *k.rx.borrow());
                     }
@@ -653,6 +701,9 @@ impl Connection {
         }));
         self.stage = Stage::Ready;
         self.reader.decoder_mut().logged_in();
+        if let Some(p) = self.place.take() {
+            p.signed_in();
+        }
     }
 
     /// The token of an AUTH_SUCCESS the server answers itself: ScyllaDB sends empty bytes,

@@ -1418,7 +1418,7 @@ impl roll_previews::ports::Apps for Services {
         self.runtime.read_files(preview, service, path).await
     }
 
-    async fn write_files(&self, preview: &str, service: &str, dir: &str, tar: bytes::Bytes) -> anyhow::Result<bool> {
+    async fn write_files(&self, preview: &str, service: &str, dir: &str, tar: &std::path::Path) -> anyhow::Result<bool> {
         if self.apps.find(preview, service).await?.is_some() {
             return Ok(false);
         }

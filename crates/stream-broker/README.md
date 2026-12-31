@@ -435,7 +435,6 @@ These are planned work, not design limits:
 | `src/branch.rs` | copy-on-write branches of a stream |
 | `src/groups.rs`, `src/txn.rs` | group and transaction coordinators |
 | `src/auth.rs`, `src/tls.rs` | SASL and per-stream keys, TLS |
-| `src/sign_in.rs` | connections that haven't signed in yet: their time and their number |
 | `src/names.rs` | how the name of a key is looked up |
 | `src/records.rs` | record decoding for the few places that need it (compaction, timestamps, HTTP, key checks) |
 | `src/store.rs` | the catalog (`code-sql`: SQLite or the system database), fenced writes |

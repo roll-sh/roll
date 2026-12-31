@@ -105,7 +105,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
                 .route("/v1/previews/{id}/traces", get(traces))
                 .route("/v1/previews/{id}/traces/{trace}", get(trace))
                 .route("/v1/previews/{id}/routes", get(routes))
-                .route("/v1/previews/{id}/files", get(read_files).put(write_files).layer(axum::extract::DefaultBodyLimit::max(crate::engine::shell::FILES_MAX + (1 << 20))))
+                .route("/v1/previews/{id}/files", get(read_files).put(write_files))
                 .route_layer(axum::middleware::from_fn_with_state(engine.clone(), on_leader))
                 .with_state(engine.clone()),
         )
@@ -249,8 +249,12 @@ async fn on_leader(AxState(e): S, req: axum::extract::Request, next: axum::middl
     cluster
         .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
             let resp = next.run(req).await;
-            drop(guard);
-            resp
+            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on. Not for an event stream,
+            // which has no end to wait for.)
+            match code_preview::leaving::is_event_stream(&resp) {
+                true => resp,
+                false => guard.let_go().until_sent(resp),
+            }
         })
         .await
 }
@@ -263,7 +267,8 @@ impl IntoResponse for Error {
             Error::Conflict(_) | Error::RulesUnread { .. } => StatusCode::CONFLICT,
             Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
-            Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Unavailable(_) | Error::Full(..) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Db(e) if e.is_unavailable() => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -274,7 +279,11 @@ impl IntoResponse for Error {
                 answer[k] = v.clone();
             }
         }
-        (status, Json(answer)).into_response()
+        let mut answer = (status, Json(answer)).into_response();
+        if let Error::Full(secs, _) = &self {
+            answer.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(*secs));
+        }
+        answer
     }
 }
 
@@ -2270,10 +2279,11 @@ async fn read_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<Files
 }
 
 /// A tar's files (at most 100 MiB) written under `path` in the service: `{service}`.
-async fn write_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<FilesQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, b: Bytes) -> crate::Result<Json<Value>> {
+async fn write_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<FilesQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, req: axum::extract::Request) -> crate::Result<Json<Value>> {
+    let sent = roll_uploads::Sent::new(req.into_body());
     check_id(&id)?;
     let by = who.map_or_else(|| "the operator".to_string(), |w| w.handle.clone());
-    let svc = e.write_files(&id, q.service.as_deref(), &q.path, b, &by).await?;
+    let svc = e.write_files(&id, q.service.as_deref(), &q.path, sent, &by).await?;
     Ok(Json(json!({ "service": svc, "path": q.path })))
 }
 

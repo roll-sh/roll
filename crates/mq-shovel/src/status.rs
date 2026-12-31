@@ -55,6 +55,11 @@ impl LinkStatus {
         i.since_ms = mq_core::now_ms();
     }
 
+    /// It has ended until somebody starts it again, since then.
+    pub fn stopped(&self, reason: String, since_ms: u64) {
+        *self.inner.lock() = Inner { state: State::Terminated, reason: Some(reason), since_ms, connection: None };
+    }
+
     pub fn set_connection(&self, name: Option<String>) {
         self.inner.lock().connection = name;
     }

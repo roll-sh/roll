@@ -739,6 +739,27 @@ impl Broker {
         self.vhosts.read().contains_key(name) || self.asleep.read().contains_key(name)
     }
 
+    /// Write a row. Fields that are in the one that's there and that this version doesn't write stay as they are: a node of a later
+    /// version may have put them there. So what's stored like this always writes all its fields (no `skip_serializing_if`): one that
+    /// was left out would keep its old value. And whoever adds a field that hangs on another (on a password, say) stores what it was
+    /// made from as well, as a node that doesn't know it changes only the other.
+    async fn put_row(&self, kind: &str, key: &str, row: &impl Serialize) -> anyhow::Result<()> {
+        let new = serde_json::to_value(row)?;
+        for _ in 0..20 {
+            let there = self.meta.get_versioned(kind, key).await?;
+            let (mut row, version) = (new.clone(), there.as_ref().map(|(_, version)| *version));
+            if let (Some(row), Some((Value::Object(there), _))) = (row.as_object_mut(), there) {
+                for (field, value) in there {
+                    row.entry(field).or_insert(value);
+                }
+            }
+            if self.meta.cas(kind, key, version, &row).await?.is_some() {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("other nodes keep changing the same {kind}: try again")
+    }
+
     pub async fn create_vhost(self: &Arc<Self>, info: VHostInfo) -> anyhow::Result<Arc<VHost>> {
         if let Some(vh) = self.open_vhost(&info.name).await {
             // Updating metadata of an existing vhost.
@@ -746,11 +767,11 @@ impl Broker {
             let updated = VHostInfo { limits, ..info.clone() };
             *vh.info.write() = updated.clone();
             vh.refresh_limits();
-            self.meta.put(kind::VHOST, &info.name, &serde_json::to_value(&updated)?).await?;
+            self.put_row(kind::VHOST, &info.name, &updated).await?;
             return Ok(vh);
         }
         let vh = VHost::new(Arc::downgrade(self), info.clone());
-        self.meta.put(kind::VHOST, &info.name, &serde_json::to_value(&info)?).await?;
+        self.put_row(kind::VHOST, &info.name, &info).await?;
         self.vhosts.write().insert(info.name.clone(), vh.clone());
         self.emit(Event::VHostCreated { vhost: info.name.clone() });
         Ok(vh)
@@ -791,8 +812,8 @@ impl Broker {
         let vh = self.open_vhost(name).await.ok_or_else(|| AmqpError::not_found(format!("vhost '{name}'")))?;
         vh.info.write().limits = limits;
         vh.refresh_limits();
-        let v = serde_json::to_value(&*vh.info.read()).map_err(AmqpError::internal)?;
-        self.meta.put(kind::VHOST, name, &v).await?;
+        let info = vh.info.read().clone();
+        self.put_row(kind::VHOST, name, &info).await?;
         Ok(())
     }
 
@@ -809,7 +830,7 @@ impl Broker {
     }
 
     pub async fn put_user(&self, user: User) -> anyhow::Result<()> {
-        self.meta.put(kind::USER, &user.name, &serde_json::to_value(&user)?).await?;
+        self.put_row(kind::USER, &user.name, &user).await?;
         self.users.write().insert(user.name.clone(), user);
         Ok(())
     }
@@ -866,7 +887,7 @@ impl Broker {
     }
 
     pub async fn set_permission(&self, vhost: &str, user: &str, p: Permission) -> anyhow::Result<()> {
-        self.meta.put(kind::PERMISSION, &perm_key(vhost, user), &serde_json::to_value(&p)?).await?;
+        self.put_row(kind::PERMISSION, &perm_key(vhost, user), &p).await?;
         self.permissions.write().insert((vhost.into(), user.into()), p);
         Ok(())
     }
@@ -982,7 +1003,7 @@ impl Broker {
         policy::validate_definition(&p.definition, operator).map_err(AmqpError::precondition)?;
         regex::Regex::new(&p.pattern).map_err(|e| AmqpError::precondition(format!("invalid pattern: {e}")))?;
         let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
-        self.meta.put(k, &meta::key(&[&p.vhost, &p.name]), &serde_json::to_value(&p).map_err(AmqpError::internal)?).await?;
+        self.put_row(k, &meta::key(&[&p.vhost, &p.name]), &p).await?;
         {
             let list = if operator { &self.operator_policies } else { &self.policies };
             let mut l = list.write();
@@ -1951,6 +1972,7 @@ mod tests {
                 {"vhost": "/", "name": "mirrored-ttl", "pattern": "^orders", "apply-to": "queues", "definition": {"ha-mode": "exactly", "ha-params": 2, "ha-sync-batch-size": 5, "queue-master-locator": "min-masters", "message-ttl": 60000}, "priority": 1},
                 {"vhost": "/", "name": "lookahead", "pattern": "^(?!amq\\.).*", "apply-to": "all", "definition": {"max-length": 10}, "priority": 0},
                 {"vhost": "/", "name": "plugin", "pattern": ".*", "apply-to": "all", "definition": {"some-plugin-key": 1}, "priority": 0},
+                {"vhost": "/", "name": "tries-on", "pattern": "^jobs", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1, "dead-letter-exchange": "dlx"}, "priority": 0},
             ],
             "exchanges": [
                 {"vhost": "/", "name": "orders.x", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
@@ -1986,6 +2008,7 @@ mod tests {
         assert!(vh.exchange("orders.x").is_some() && vh.queue("orders").is_some());
         assert!(vh.exchange("orders.x").unwrap().bindings().iter().any(|x| x.routing_key == "order.#"));
         assert_eq!(report.skipped.len(), 8, "{:#?}", report.skipped);
+        assert!(b.policies.read().iter().any(|p| p.name == "tries-on" && p.definition == json!({"delivery-limit": -1, "dead-letter-exchange": "dlx"})));
 
         // Parameters can be validated by the caller.
         let defs = json!({"parameters": [

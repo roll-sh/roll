@@ -1,0 +1,636 @@
+/* The Access & MCP page's scenes (marketing/plain/access): doors. */
+.pl-ac-door {
+  --w: 100cqw;
+  position: relative;
+  display: block;
+  container-type: inline-size;
+  aspect-ratio: 1 / 1.56;
+  perspective: 1100px;
+  perspective-origin: 50% 40%;
+}
+.pl-ac-room,
+.pl-ac-leaf {
+  position: absolute;
+  inset: 0;
+  border-radius: 3cqw 3cqw 0 0;
+}
+.pl-ac-room {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  padding-top: 11cqw;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 88%, var(--bg));
+  color: var(--bg);
+}
+/* The room's floor. */
+.pl-ac-room::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 17%;
+  background: color-mix(in oklab, var(--fg) 72%, var(--bg));
+}
+.pl-ac-room svg {
+  width: 44cqw;
+  height: 44cqw;
+}
+.pl-ac-leaf {
+  display: flex;
+  flex-direction: column;
+  gap: 7cqw;
+  padding: 9cqw;
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  border-bottom: 0;
+  transform-origin: 0 50%;
+  transition: transform 0.75s var(--pl-out);
+}
+.pl-ac-leaf i {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  border: 1px solid var(--line-2);
+  border-radius: 1.5cqw;
+  background: color-mix(in oklab, var(--fg) 3%, var(--panel-2));
+}
+.pl-ac-leaf i:first-child {
+  flex: 1.35;
+}
+.pl-ac-leaf i svg {
+  width: 38%;
+}
+.pl-ac-leaf b {
+  position: absolute;
+  right: 3.2cqw;
+  top: 50%;
+  width: 4.4cqw;
+  height: 4.4cqw;
+  border-radius: 50%;
+  background: var(--fg);
+}
+.pl-ac-door[data-stand="open"] .pl-ac-leaf {
+  transform: rotateY(-93deg);
+}
+.pl-ac-guest {
+  position: absolute;
+  left: 50%;
+  bottom: -7cqw;
+  width: 68cqw;
+  margin-left: -34cqw;
+  transform-origin: 50% 100%;
+  transition: transform 0.6s var(--pl-out);
+}
+.pl-ac-door[data-stand="open"] .pl-ac-guest {
+  transform: translateY(-13cqw) scale(0.94);
+  transition-delay: 0.18s;
+}
+.pl-ac-guest em {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  bottom: calc(100% + 2cqw);
+  translate: -50% 0;
+  padding: 0.35em 0.75em;
+  border-radius: 0.75em;
+  white-space: nowrap;
+  font-size: clamp(12px, 7.5cqw, 17px);
+  font-style: normal;
+  font-weight: 600;
+  background: var(--fg);
+  color: var(--bg);
+}
+.pl-ac-guest em::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: calc(100% - 0.3em);
+  width: 0.6em;
+  height: 0.6em;
+  margin-left: -0.3em;
+  rotate: 45deg;
+  background: var(--fg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-ac-guest em {
+    animation: pl-ac-pop 0.35s 0.35s var(--pl-out) both;
+  }
+}
+@keyframes pl-ac-pop {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem) scale(0.9);
+  }
+}
+
+/* The first screen: a corridor of them. */
+.pl-ac-corridor {
+  margin-top: clamp(1.75rem, 2.4vw, 2.5rem);
+}
+.pl-ac-levels {
+  display: flex;
+  width: max-content;
+  margin-inline: auto;
+  padding: 0.25rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.875rem;
+  background: var(--panel);
+}
+.pl-ac-levels input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.pl-ac-levels label {
+  position: relative;
+  cursor: pointer;
+}
+.pl-ac-levels span {
+  display: grid;
+  place-items: center;
+  height: 2.75rem;
+  padding-inline: clamp(0.875rem, 2vw, 1.5rem);
+  border-radius: 0.625rem;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: background 0.2s, color 0.2s;
+}
+.pl-ac-levels input:checked + span {
+  background: var(--fg);
+  color: var(--bg);
+}
+.pl-ac-levels input:focus-visible + span {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+@media (hover: hover) {
+  .pl-ac-levels label:hover input:not(:checked) + span {
+    color: var(--fg);
+  }
+}
+.pl-ac-says {
+  min-height: 2.75rem;
+  margin-top: 0.75rem;
+  padding-inline: 1.25rem;
+  text-align: center;
+  text-wrap: balance;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.pl-ac-doors {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: clamp(1rem, 3.2vw, 4rem);
+  margin-top: 1rem;
+  padding-bottom: clamp(3.5rem, 6vw, 6rem);
+}
+/* The corridor's floor, the window's whole width. */
+.pl-ac-doors::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  bottom: 0;
+  left: 50%;
+  width: 100vw;
+  height: clamp(3.5rem, 6vw, 6rem);
+  margin-left: -50vw;
+  border-top: 1px solid var(--line-2);
+  background: var(--panel);
+}
+.pl-ac-doors button {
+  display: block;
+  border-radius: 0.5rem;
+  text-align: center;
+}
+.pl-ac-doors button:enabled {
+  cursor: pointer;
+}
+.pl-ac-sign {
+  display: block;
+  margin-bottom: 1rem;
+  font-size: clamp(13px, 1.25vw, 18px);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+@media (hover: hover) {
+  .pl-ac-doors button:enabled:hover .pl-ac-leaf {
+    transform: rotateY(-16deg);
+  }
+  .pl-ac-doors button:enabled:hover [data-stand="open"] .pl-ac-leaf {
+    transform: rotateY(-93deg);
+  }
+}
+@media (max-width: 47.99rem) {
+  .pl-ac-doors {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 2.25rem 1.375rem;
+  }
+  .pl-ac-doors button {
+    width: calc((100% - 2.75rem) / 3);
+  }
+  .pl-ac-sign {
+    display: grid;
+    align-items: end;
+    height: 2.5em;
+    margin-bottom: 0.625rem;
+    line-height: 1.25;
+    text-wrap: balance;
+  }
+}
+
+/* Your side of the door. */
+.pl-ac-inside {
+  display: grid;
+  justify-items: center;
+  align-items: center;
+  gap: 2.5rem;
+  padding: clamp(1.5rem, 5vw, 5rem);
+  border: 1px solid var(--line-2);
+  border-radius: clamp(0.75rem, 1.4vw, 1.25rem);
+  background: var(--panel);
+}
+.pl-ac-hole {
+  width: min(100%, 31rem);
+  aspect-ratio: 1;
+  padding: clamp(0.75rem, 1.6vw, 1.5rem);
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  transition: translate 0.3s var(--pl-out);
+}
+.pl-ac-lens {
+  position: relative;
+  container-type: inline-size;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid var(--fg);
+  background: var(--bg);
+}
+.pl-ac-lens svg {
+  position: absolute;
+  inset: -5%;
+  width: 110%;
+  height: 110%;
+  fill: none;
+  stroke: color-mix(in oklab, var(--fg) 26%, var(--panel));
+  stroke-width: 1.5;
+  transition: translate 0.3s var(--pl-out);
+}
+.pl-ac-lens circle {
+  fill: color-mix(in oklab, var(--fg) 9%, var(--panel));
+  stroke: none;
+}
+.pl-ac-lens [data-floor] {
+  fill: color-mix(in oklab, var(--fg) 15%, var(--panel));
+  stroke: none;
+}
+.pl-ac-lens [data-far] {
+  fill: color-mix(in oklab, var(--fg) 5%, var(--panel));
+}
+.pl-ac-lens [data-exit] {
+  fill: color-mix(in oklab, var(--fg) 60%, var(--panel));
+  stroke: none;
+}
+.pl-ac-visitor {
+  position: absolute;
+  left: 11%;
+  bottom: 1%;
+  width: 78%;
+  transform-origin: 50% 30%;
+  transform: scale(0.06);
+  opacity: 0;
+  transition: transform 0.75s cubic-bezier(0.5, 0, 0.6, 1), opacity 0.2s 0.5s, translate 0.3s var(--pl-out);
+}
+.pl-ac-visitor[data-here] {
+  transform: none;
+  opacity: 1;
+  transition: transform 0.9s var(--pl-out), opacity 0.15s, translate 0.3s var(--pl-out);
+}
+.pl-ac-word {
+  width: 100%;
+  max-width: 30rem;
+}
+.pl-ac-who {
+  font-size: 15px;
+  color: var(--muted);
+}
+.pl-ac-word h3 {
+  margin-top: 0.75rem;
+  min-height: 2.2em;
+  font-size: clamp(1.75rem, 3.3vw, 2.75rem);
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+.pl-ac-word code {
+  display: block;
+  margin-top: 1rem;
+  font-size: 13px;
+  color: var(--muted);
+}
+.pl-ac-choice,
+.pl-ac-answer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  min-height: 7.5rem;
+  margin-top: 1.75rem;
+  align-content: flex-start;
+}
+.pl-ac-answer p {
+  flex-basis: 100%;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.pl-ac-answer b {
+  font-weight: 500;
+  color: var(--fg);
+}
+@media (min-width: 64rem) {
+  .pl-ac-inside {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 4rem;
+  }
+}
+
+/* Everything roll can do, in drawers. */
+.pl-ac-wish {
+  position: relative;
+}
+.pl-ac-wish > span {
+  position: absolute;
+  z-index: 1;
+  left: clamp(0.75rem, 2vw, 1.5rem);
+  top: 50%;
+  width: clamp(2.75rem, 5vw, 4.25rem);
+  translate: 0 -50%;
+  pointer-events: none;
+}
+.pl-ac-wish input {
+  width: 100%;
+  height: clamp(4.25rem, 7.5vw, 6.5rem);
+  padding: 0 1rem 0 clamp(4.25rem, 8.5vw, 7.25rem);
+  border: 1px solid var(--line-2);
+  border-radius: clamp(0.75rem, 1.4vw, 1.25rem);
+  background: var(--panel);
+  font-size: clamp(1.125rem, 2.8vw, 2.25rem);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+}
+.pl-ac-wish input::placeholder {
+  color: var(--muted);
+}
+.pl-ac-wishes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.875rem;
+}
+.pl-ac-wishes button {
+  height: 2.5rem;
+  padding-inline: 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.625rem;
+  font-size: 14px;
+  color: var(--muted);
+  transition: color 0.2s, border-color 0.2s;
+}
+.pl-ac-wishes button[aria-pressed="true"] {
+  color: var(--fg);
+  border-color: var(--fg);
+}
+@media (hover: hover) {
+  .pl-ac-wishes button:hover {
+    color: var(--fg);
+  }
+}
+.pl-ac-drawers {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.375rem;
+  margin-top: 2rem;
+  padding: 0.375rem;
+  border: 1px solid var(--line-2);
+  border-radius: clamp(0.75rem, 1.4vw, 1.25rem);
+  background: var(--panel);
+}
+.pl-ac-drawers li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  height: 4.25rem;
+  padding-inline: 0.25rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  font-family: var(--font-mono);
+  font-size: clamp(9.5px, 0.83vw, 12px);
+  color: var(--muted);
+  transition: transform 0.35s var(--pl-out), background 0.2s, color 0.2s;
+}
+.pl-ac-drawers li span {
+  max-width: 100%;
+  text-align: center;
+  line-height: 1.3;
+}
+.pl-ac-drawers i {
+  width: 1.75rem;
+  height: 0.3125rem;
+  border-radius: 1rem;
+  background: var(--subtle);
+}
+.pl-ac-drawers li[data-open] {
+  z-index: 1;
+  transform: scale(1.12);
+  box-shadow: 0 0 0 2px var(--panel);
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+}
+.pl-ac-drawers li[data-open] i {
+  background: var(--bg);
+}
+@media (max-width: 63.99rem) {
+  .pl-ac-drawers {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .pl-ac-drawers li {
+    font-size: 11px;
+  }
+}
+@media (max-width: 47.99rem) {
+  .pl-ac-drawers {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .pl-ac-drawers li {
+    height: 3.25rem;
+    gap: 0.3125rem;
+    font-size: 10px;
+  }
+  /* The first eight rows, with whatever opens in front. */
+  .pl-ac-drawers {
+    height: calc(8 * 3.25rem + 9 * 0.375rem + 2px);
+    align-content: start;
+    overflow: hidden;
+  }
+  .pl-ac-drawers li[data-open] {
+    order: -1;
+    transform: none;
+  }
+}
+.pl-ac-lines {
+  display: grid;
+  gap: 1.5rem;
+  margin-top: 2.5rem;
+}
+.pl-ac-line {
+  min-width: 0;
+}
+.pl-ac-line p {
+  font-size: 15px;
+  color: var(--muted);
+}
+.pl-ac-line button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 3.25rem;
+  margin-top: 0.625rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.75rem;
+  background: var(--panel);
+  text-align: left;
+  transition: border-color 0.2s;
+}
+@media (hover: hover) {
+  .pl-ac-line button:hover {
+    border-color: var(--subtle);
+  }
+}
+.pl-ac-line code {
+  min-width: 0;
+  font-size: clamp(12px, 1.1vw, 14px);
+  overflow-wrap: anywhere;
+}
+.pl-ac-line svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+@media (min-width: 48rem) {
+  .pl-ac-lines {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* The end: three doors to shut. */
+.pl-ac-last {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(1rem, 7vw, 8rem);
+  max-width: 76rem;
+  margin-top: clamp(3rem, 6vw, 5rem);
+  padding-bottom: clamp(3rem, 6vw, 5rem);
+}
+.pl-ac-last > div {
+  display: grid;
+  grid-template-columns: 100%;
+  justify-items: center;
+  align-content: start;
+}
+@media (max-width: 39.99rem) {
+  .pl-ac-last {
+    gap: 1.5rem;
+  }
+  .pl-ac-last p svg {
+    display: none;
+  }
+}
+.pl-ac-last .pl-ac-door {
+  width: 100%;
+  aspect-ratio: 1 / 1.3;
+  border-bottom: 1px solid var(--line-2);
+}
+.pl-ac-last .pl-ac-room {
+  padding-top: 0;
+}
+.pl-ac-last .pl-ac-guest {
+  width: 82cqw;
+  margin-left: -41cqw;
+}
+.pl-ac-last .pl-ac-door[data-stand="open"] .pl-ac-leaf {
+  transform: rotateY(-97deg);
+}
+/* Whoever is out is behind the door here, not in front of it. */
+.pl-ac-last .pl-ac-door {
+  overflow: clip;
+  overflow-clip-margin: 6rem;
+}
+.pl-ac-last [data-stand="shut"] .pl-ac-guest {
+  z-index: -1;
+  visibility: hidden;
+  transition: visibility 0s 0.12s;
+}
+.pl-ac-last [data-stand="shut"] .pl-ac-leaf {
+  transition: transform 0.22s cubic-bezier(0.6, 0, 1, 0.6);
+}
+.pl-ac-last p {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+  font-size: clamp(14px, 1.4vw, 18px);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pl-ac-last p svg {
+  width: 1.1em;
+  height: 1.1em;
+}
+.pl-ac-last > div > button {
+  height: 2.75rem;
+  margin-top: 0.75rem;
+  padding-inline: clamp(0.625rem, 2vw, 1.125rem);
+  border: 1px solid var(--line-2);
+  border-radius: 0.625rem;
+  background: var(--panel);
+  font-size: clamp(13px, 1.2vw, 15px);
+  font-weight: 500;
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-ac-last > div[data-gone] .pl-ac-door {
+    animation: pl-ac-slam 0.3s 0.2s;
+  }
+}
+@keyframes pl-ac-slam {
+  30% {
+    transform: translateY(4px);
+  }
+  60% {
+    transform: translateY(-2px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pl-ac-leaf,
+  .pl-ac-guest,
+  .pl-ac-visitor,
+  .pl-ac-drawers li {
+    transition: none !important;
+  }
+}

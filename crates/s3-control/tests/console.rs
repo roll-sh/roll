@@ -164,6 +164,11 @@ async fn signed_in_users_act_as_themselves() {
     assert_eq!(up.status(), StatusCode::FORBIDDEN);
     let down = t.http.get(format!("{}/v1/storage/buckets/dash/download?key=a.txt", t.api)).bearer_auth(&token).send().await.unwrap();
     assert_eq!(down.text().await.unwrap(), "hello");
+    // A bucket's access points are listed for who may list them.
+    assert!(t.call("GET", "/v1/storage/buckets/dash", tok, None).await.1.get("access_points").is_none());
+    let lists = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:ListAccessPoints*", "Resource": "*"}]});
+    t.iam_ok(None, json!({"Action": "PutUserPolicy", "UserName": "alice", "PolicyName": "points", "PolicyDocument": lists.to_string()})).await;
+    assert_eq!(t.call("GET", "/v1/storage/buckets/dash", tok, None).await.1["access_points"], json!([]));
     // Deleting needs s3:DeleteObject; changing the bucket's policy, s3:PutBucketPolicy.
     let (s, _) = t.call("DELETE", "/v1/storage/buckets/dash/object?key=a.txt", tok, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);

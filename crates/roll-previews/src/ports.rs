@@ -1911,7 +1911,7 @@ pub trait Apps: Send + Sync {
     fn swap(&self, _preview: &str, _service: &str, _to: Option<Laptop>) {}
     /// A tar's files written under `dir` in the running service (started if it sleeps). `false`
     /// where this backend has none here.
-    async fn write_files(&self, _preview: &str, _service: &str, _dir: &str, _tar: bytes::Bytes) -> anyhow::Result<bool> {
+    async fn write_files(&self, _preview: &str, _service: &str, _dir: &str, _tar: &std::path::Path) -> anyhow::Result<bool> {
         Ok(false)
     }
 }

@@ -323,7 +323,7 @@ async fn a_client_waiting_on_a_closed_database_uses_no_cpu() {
     catalog.insert(spec.clone());
     let node = Node::new(catalog, Some(shipper), NodeConfig { idle_timeout: None, ..Default::default() });
     // A request is still running, so the unload is halfway when its caller goes.
-    let running = node.authenticate(AuthRequest { user: None, password: b"a_pw", sni: None, client: None, command: b"auth" }).await.unwrap();
+    let running = node.authenticate(AuthRequest { user: None, password: b"a_pw", sni: None, client: None, command: b"auth", place: None }).await.unwrap();
     assert!(!cut_off(node.evict("a"), 0).await);
     tokio::time::sleep(Duration::from_millis(20)).await;
     let mut polls = 0;

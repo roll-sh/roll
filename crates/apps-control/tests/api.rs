@@ -7154,6 +7154,190 @@ async fn a_deploy_without_an_archive_has_a_limit_of_its_own() {
     }
 }
 
+/// A body whose first `n` bytes are there and whose rest never comes, unless `rest` is dropped (then it ends).
+fn hangs(n: usize) -> (Body, tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.try_send(Ok(bytes::Bytes::from(vec![0u8; n]))).unwrap();
+    let s = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
+    (Body::from_stream(s), tx)
+}
+
+/// The right is asked before an upload's bytes are waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_is_refused_before_its_bytes_come() {
+    let w = world().await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    // A key of roll's own is refused without the body.
+    for (path, method, key) in [("deploys", "POST", Some("landing:1"))] {
+        let (b, _tx) = hangs(1000);
+        let mut req = Request::builder().method(method).uri(format!("/v1/apps/services/{id}/environments/production/{path}")).header("content-type", "application/gzip");
+        if let Some(k) = key {
+            req = req.header("idempotency-key", k);
+        }
+        let r = tokio::time::timeout(Duration::from_secs(5), w.api.clone().oneshot(req.body(b).unwrap())).await.expect("answered before the body").unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+/// What arrives at once has a bound, and one that found no room comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_that_arrive_at_once_have_a_bound() {
+    let w = world_with(|c| {
+        c.upload_max = 1 << 20;
+        c.uploads = roll_uploads::Room::new(2 << 20);
+    })
+    .await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let send = |b: Body, len: Option<usize>| {
+        let mut req = Request::post(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/gzip");
+        if let Some(n) = len {
+            req = req.header("content-length", n);
+        }
+        w.api.clone().oneshot(req.body(b).unwrap())
+    };
+    let (b, tx) = hangs(700 << 10);
+    let first = tokio::spawn(send(b, None));
+    // It goes on, a little at a time.
+    let line = tx.clone();
+    let line = tokio::spawn(async move { while line.send(Ok(bytes::Bytes::from_static(b"x"))).await.is_ok() { tokio::time::sleep(Duration::from_secs(3)).await } });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    let r = send(Body::from(vec![0u8; 600 << 10]), Some(600 << 10)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()["retry-after"], "5");
+    assert!(began.elapsed() < Duration::from_secs(25), "{:?}", began.elapsed());
+    // One larger than any may be: at once.
+    assert_eq!(send(Body::from(vec![0u8; 2 << 20]), Some(2 << 20)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // The first goes away: its place is there again.
+    line.abort();
+    first.abort();
+    let _ = first.await;
+    drop(tx);
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "<h1>hi</h1>").unwrap();
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+    for _ in 0..5 {
+        assert_eq!(send(Body::from(bundle.clone()), None).await.unwrap().status(), StatusCode::ACCEPTED);
+    }
+}
+
+/// One that says nothing any more loses its place, and of four that only fit in turns each
+/// arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_stops_makes_room_and_others_take_turns() {
+    let w = world_with(|c| {
+        // (Over what roll-cluster keeps by itself, which says no length once it was slow.)
+        c.upload_max = 8 << 20;
+        c.uploads = roll_uploads::Room::new(16 << 20);
+    })
+    .await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let send = |b: Body, len: usize| {
+        let req = Request::post(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/gzip").header("content-length", len);
+        w.api.clone().oneshot(req.body(b).unwrap())
+    };
+    let bundle = |n: usize| {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("index.html"), format!("<h1>{n}</h1>")).unwrap();
+        let mut b = Vec::new();
+        roll_fetch::pack(&mut b, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+        // (What follows a gzip's end isn't read.)
+        b.resize(5 << 20, 0);
+        b
+    };
+    // Over a connection, as only there a request's length is its body's: all the room is its own.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut silent = tokio::net::TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+    let api = w.api.clone();
+    tokio::spawn(async move { axum::serve(l, api).await.unwrap() });
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let head = format!("POST /v1/apps/services/{id}/environments/production/deploys HTTP/1.1\r\nhost: roll\r\ncontent-type: application/gzip\r\ncontent-length: {}\r\n\r\n", 8 << 20);
+    silent.write_all(head.as_bytes()).await.unwrap();
+    silent.write_all(&[0; 100]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let began = std::time::Instant::now();
+    let four = futures::future::join_all((0..4).map(|n| send(Body::from(bundle(n)), 5 << 20))).await;
+    let took = began.elapsed();
+    let mut said = vec![0; 300];
+    let n = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut said)).await.map_or(0, |r| r.unwrap_or(0));
+    let said = String::from_utf8_lossy(&said[..n]).into_owned();
+    assert_eq!(four.into_iter().map(|r| r.unwrap().status()).collect::<Vec<_>>(), [StatusCode::ACCEPTED; 4], "{took:?}: {said}");
+    assert!((Duration::from_secs(12)..Duration::from_secs(22)).contains(&took), "{took:?}: {said}");
+    assert!(said.starts_with("HTTP/1.1 400"), "{said}");
+}
+
+/// An upload that breaks off, or is too large without having said so, leaves nothing stored: with object storage and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_breaks_off_leaves_nothing() {
+    for objects in [false, true] {
+        let w = world_full(|c| c.upload_max = 1 << 20, objects, |_| {}).await;
+        let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+        let id = svc["id"].as_str().unwrap().to_string();
+        for (n, breaks, want) in [(600 << 10, true, StatusCode::BAD_REQUEST), (2 << 20, false, StatusCode::PAYLOAD_TOO_LARGE)] {
+            let (b, tx) = hangs(n);
+            if breaks {
+                tx.try_send(Err(std::io::Error::other("gone"))).unwrap();
+            }
+            let req = Request::post(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/gzip").body(b).unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(10), w.api.clone().oneshot(req)).await.expect("answered").unwrap();
+            assert_eq!(r.status(), want, "objects: {objects}");
+        }
+        let left = || async {
+            match &w.apps.deps.objects {
+                Some(o) => o.list("apps/uploads/").await.unwrap().len(),
+                None => std::fs::read_dir(w.apps.cfg.home.join("apps/uploads")).map(|d| d.count()).unwrap_or(0),
+            }
+        };
+        for _ in 0..100 {
+            if left().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(left().await, 0, "objects: {objects}");
+    }
+}
+
+/// Whoever uploads goes away while their deployment is written: it's there all the same, and so is its archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
+    let w = world().await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+    let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
+    let stored = || std::fs::read_dir(w.apps.cfg.home.join("apps/uploads")).map(|d| d.count()).unwrap_or(0);
+    // It takes a while to write one.
+    let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    db.ensure_schema(
+        "CREATE TABLE slow AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) SELECT i FROM n;
+         CREATE TRIGGER slowly BEFORE INSERT ON deployments BEGIN SELECT count(*) FROM slow a, slow b WHERE a.i <> b.i; END;",
+    )
+    .unwrap();
+    // Until one goes just then: before it nothing is written, and after it there's nothing to see.
+    for wait in (0..40).map(|n| n * 25) {
+        let req = Request::post(format!("{env}/deploys")).header("content-type", "application/gzip").body(Body::from(vec![0u8; 1000])).unwrap();
+        let client = tokio::spawn(w.api.clone().oneshot(req));
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        assert!(!client.is_finished(), "gone too late to be seen");
+        client.abort();
+        let _ = client.await;
+        // (Whatever it began to write is there once somebody else has written.)
+        let other = db.clone();
+        tokio::task::spawn_blocking(move || other.execute("DELETE FROM slow WHERE i = 0", code_sql::params![])).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
+        if !all.as_array().unwrap().is_empty() {
+            assert_eq!(stored(), 1, "what it's built from is there");
+            return;
+        }
+        assert_eq!(stored(), 0, "nobody has it");
+    }
+    panic!("none was written");
+}
+
 /// A deployment that nobody woke its environment's worker for (whoever asked had gone) is deployed by the next minute's pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_deployment_nobody_woke_is_deployed() {

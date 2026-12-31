@@ -384,21 +384,8 @@ impl Store {
     /// their records are long; whoever walks asks again where it finds none. How many it read, and how
     /// many of them weren't there before.
     pub(crate) fn read_line(&self, repo: &str, from: &ChangesetId, most: usize) -> anyhow::Result<(usize, usize)> {
-        // A record begins with its version, how many parents it has (a byte: 32 at most) and the first
-        // one's id ([`Changeset::encode`]).
-        let sql = format!(
-            "WITH RECURSIVE line (n, size, id, generation, depth, skip, data) AS (
-               SELECT 1, length(data), id, generation, depth, skip, data FROM changesets WHERE repo = ? AND id = ?
-               UNION ALL
-               SELECT line.n + 1, line.size + length(c.data), c.id, c.generation, c.depth, c.skip, c.data
-               FROM line JOIN changesets c ON c.repo = ? AND c.id = substr(line.data, 3, 32)
-               WHERE line.n < ? AND line.size < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
-             )
-             SELECT line.id, line.generation, line.depth, line.skip, line.data, g.commit_oid, g.tree_oid
-             FROM line LEFT JOIN cs_git g ON g.repo = ? AND g.cs = line.id"
-        );
         type Row = (Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
-        let rows: Vec<Row> = self.db.query(&sql, params![repo, &from.0[..], repo, most as i64, &[0u8][..], repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+        let rows: Vec<Row> = self.db.query(&fetch::line_of_changesets(), params![repo, &from.0[..], repo, most as i64, &[0u8][..], repo, repo, repo, repo, repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
         let repo: Arc<str> = repo.into();
         let (read, mut new) = (rows.len(), 0);
         for (id, generation, depth, skip, data, commit, tree) in rows {

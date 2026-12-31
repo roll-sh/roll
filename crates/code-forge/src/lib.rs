@@ -39,7 +39,7 @@ pub mod gitlab;
 pub mod mirror;
 
 pub use draft::{ChangeDraft, ChangeState, DraftState, PushCommit, PushDraft, WorkItemDraft};
-pub use connect::{available, connect, delivery_id, delivery_repository, features, kept_headers, parse, verify};
+pub use connect::{available, connect, delivery_id, delivery_repository, features, kept_headers, parse, verify, verify_headers};
 pub use error::ForgeError;
 pub use event::{CommentDraft, Event, Headers, ReviewDraft};
 pub use mirror::{Ancestry, Blocked, BlockedKind, Mirror, MirrorAction, MirrorConfig, MirrorStatus, PushFailure};

@@ -8,7 +8,6 @@ use crate::error::KafkaError;
 use crate::fleet::{Fleet, Tenure};
 use crate::groups::Groups;
 use crate::ids::{new_id, new_uuid, now, now_ms};
-use crate::sign_in::SignIns;
 use crate::store::{Credential, Settings, StorageSample, Store, StreamRow, TopicRow, UsageRow};
 use crate::topic_config::{self, Effective};
 use crate::txn::Txns;
@@ -16,6 +15,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use kafka_protocol::ResponseError;
 use pg_storage::Objects;
+use roll_sign_in::SignIns;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -377,7 +377,7 @@ impl Broker {
             txns: Txns::default(),
             plain: PlainCache::default(),
             names: Default::default(),
-            sign_ins: Arc::default(),
+            sign_ins: SignIns::new("kafka", config.sign_in_places),
             open: Default::default(),
             streams: RwLock::default(),
             flush_tx,

@@ -287,7 +287,7 @@ pub async fn put_user(ctx: &Ctx<'_>) -> EsResult<Reply> {
         return Err(EsError::action_request_validation(&["user metadata keys may not start with [_]".into()]));
     }
     let new_hash = match (password, hash) {
-        (Some(p), _) => Some(super::hash_password(&p)),
+        (Some(p), _) => Some(super::turns::hash_password(ctx.cluster, &p).await?),
         (None, Some(h)) => Some(accept_hash(h)?),
         (None, None) => None,
     };
@@ -419,7 +419,7 @@ pub async fn change_password(ctx: &Ctx<'_>) -> EsResult<Reply> {
         (Some(p), _) => {
             let p = p.to_es_string();
             check_password_len(&p)?;
-            super::hash_password(&p)
+            super::turns::hash_password(ctx.cluster, &p).await?
         }
         (None, Some(h)) => accept_hash(h.to_es_string())?,
         (None, None) => return Err(validation(&["password must be specified"])),
