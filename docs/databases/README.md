@@ -692,6 +692,9 @@ the next one stored.
 - **Other keys for the same rows are a new format.** A collation's weights, how a value is made into a key, which partition a
   row is in, the words of a FULLTEXT index, and what the expression of a functional index, of an indexed generated column or
   of a partition answers: if one changes, an index doesn't find its rows, or takes the same value twice.
+  Two tests of mysql-types notice it: `tests/orders.rs` has a sum of each collation's keys, and `tests/functions.rs` one of what each function
+  answers that such an expression may have. Who is stopped there gives those indexes a version, and has the old ones made anew before
+  anything reads them. The sums are changed last, never to make the test pass.
 
 Which version says what:
 
