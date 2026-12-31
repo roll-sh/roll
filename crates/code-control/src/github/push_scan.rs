@@ -18,9 +18,10 @@
 //!   ([`MergeBase::TooFar`]) is named as unread; one sharing no history with it at all
 //!   ([`MergeBase::Unrelated`]) has everything its tree holds read as its own (a diff against the
 //!   empty tree, within the same bounds), and the check says so.
-//! - **Bounded as the pre-receive hook is**: [`COMMITS`] commits, [`BYTES`] read, files up to
-//!   [`FILE`], lines up to [`LINE`], [`CANDIDATES`] candidates (one call of roll secrets' scan).
-//!   What isn't read is named in the check run, and the check fails: never passed unread.
+//! - **Bounded**: [`LARGE`]'s commits and bytes, files up to
+//!   [`FILE`], lines up to [`LINE`], [`CANDIDATES`] candidates (asked about [`ASKED`] at a time). A line that the default branch
+//!   has in the same file is none of the push's. What isn't read is named in the check run, whose title says it's incomplete, and
+//!   the check fails: never passed unread.
 //! - **Only the repo's own pushes**: a branch of the installed repo itself. A fork's pull request
 //!   is GitHub's `pull_request`, never a push here; tags and roll's own mirror pushes (landings,
 //!   which roll's blockers checked) aren't read.
@@ -37,21 +38,35 @@ use crate::model::RepoRow;
 use crate::review::MergeBase;
 use crate::{Code, Error, Result};
 use code_forge::PushDraft;
+use code_sql::params;
 use code_github::model::{CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_store::{ChangesetId, Mode, Oid};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 /// The check run's name.
 pub(crate) const CHECK: &str = "roll secrets";
-/// The most commits one push's scan reads.
-const COMMITS: usize = 1000;
-/// The most bytes it reads, the largest file and the longest line (the pre-receive hook's).
-const BYTES: u64 = 256 << 20;
+/// How much of a push is read.
+#[derive(Clone, Copy)]
+struct Limits {
+    commits: usize,
+    bytes: u64,
+    /// Said of what's past them.
+    says: &'static str,
+}
+
+/// What a delivery reads by itself. A push with more waits for the node's one [`Line`].
+const SMALL: Limits = Limits { commits: 1000, bytes: 256 << 20, says: "256 MiB" };
+/// The most that's read of any: a branch of months, new to roll.
+const LARGE: Limits = Limits { commits: 10_000, bytes: 1 << 30, says: "1 GiB" };
+/// So many commits are walked to find a push's.
+const WALKED: usize = 200_000;
+/// The largest file and the longest line.
 const FILE: u64 = 64 << 20;
 const LINE: usize = 8 << 20;
-/// The most candidates it asks about (one scan of roll secrets: `SCAN_MAX`), and keeps.
-const CANDIDATES: usize = 20_000;
+/// The most candidates it keeps, and asks about at a time (one scan of roll secrets: `SCAN_MAX`).
+const CANDIDATES: usize = 100_000;
+const ASKED: usize = 20_000;
 const CANDIDATE_BYTES: usize = 32 << 20;
 /// Places kept per candidate, values listed in the check, and what wasn't read.
 const PLACES: usize = 20;
@@ -72,6 +87,34 @@ pub(super) async fn queue(code: &Code, r: &RepoRow, p: &PushDraft) -> Result<()>
     Ok(())
 }
 
+/// A node's line for large pushes: one is read at a time, apart from the deliveries, which are for many repos and have a time to
+/// be over in. Small ones never stand in it.
+pub(crate) struct Line {
+    one: tokio::sync::Semaphore,
+    /// Those that wait in it or are being read, by repo and commit.
+    within: parking_lot::Mutex<HashSet<String>>,
+}
+
+impl Default for Line {
+    fn default() -> Line {
+        Line { one: tokio::sync::Semaphore::new(1), within: Default::default() }
+    }
+}
+
+/// What came of asking for a push's scan.
+pub(crate) enum Scanned {
+    /// Nothing to report.
+    Nothing,
+    Done(Outcome),
+    /// It's in the node's [`Line`]: the delivery comes again for what it finds.
+    Later,
+}
+
+/// When a delivery whose push is in the [`Line`] comes again, unless that's over earlier.
+pub(crate) fn later() -> i64 {
+    code_store::now_ms() + 60_000
+}
+
 /// A finished scan, kept per commit (`secret-scan-out:`) so a retry of its report doesn't read
 /// and ask again.
 #[derive(Serialize, Deserialize)]
@@ -81,42 +124,103 @@ pub(crate) struct Outcome {
     pub summary: String,
 }
 
-/// Scan a push to repo `r` (once per pushed commit): `None` when roll secrets doesn't scan the
-/// repo's pushes (its roll tokens are still revoked: [`roll_tokens`]), or the commit isn't in
-/// roll any more. `principal` is who asks roll secrets (one per installation or connection and
+/// Scan a push to repo `r` (once per pushed commit): nothing to report when roll secrets doesn't
+/// scan the repo's pushes (its roll tokens are still revoked: [`roll_tokens`]), or the commit isn't
+/// in roll any more. `principal` is who asks roll secrets (one per installation or connection and
 /// repo, so one repo's pushes never spend another's limits).
-pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, principal: String, pusher: Option<&str>) -> Result<Option<Outcome>> {
-    let out_key = format!("secret-scan-out:{}:{after}", r.id);
-    if let Some(o) = mark(code, &out_key)?.and_then(|v| serde_json::from_str::<Outcome>(&v).ok()) {
-        return Ok(Some(o));
+pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, principal: String, pusher: Option<&str>) -> Result<Scanned> {
+    if let Some(kept) = mark(code, &out_key(r, after))?.and_then(|v| serde_json::from_str::<Option<Outcome>>(&v).ok()) {
+        return Ok(kept.map_or(Scanned::Nothing, Scanned::Done));
     }
+    let key = format!("{}:{after}", r.id);
+    if code.large_pushes.within.lock().contains(&key) {
+        return Ok(Scanned::Later);
+    }
+    let push = crate::PushScan { principal, pusher: pusher.map(str::to_string), r#ref: r#ref.chars().take(256).collect() };
+    if let Some(done) = read_and_ask(code, r, r#ref, before, after, &push, SMALL).await? {
+        return Ok(done.map_or(Scanned::Nothing, Scanned::Done));
+    }
+    let Some(code) = code.me.upgrade() else { return Ok(Scanned::Later) };
+    if !code.large_pushes.within.lock().insert(key.clone()) {
+        return Ok(Scanned::Later);
+    }
+    let (r, r#ref, before, after) = (r.clone(), r#ref.to_string(), before.map(str::to_string), after.to_string());
+    tokio::spawn(async move {
+        let _over = Over(code.clone(), key);
+        let Ok(_one) = code.large_pushes.one.acquire().await else { return };
+        if !code.owns_repo(&r.id) {
+            return;
+        }
+        let read = read_and_ask(&code, &r, &r#ref, before.as_deref(), &after, &push, LARGE).await;
+        // (That there's nothing to report is kept too: the delivery that comes for it is to find that.)
+        let kept = read.and_then(|o| if let Some(None) = o { set_mark(&code, &out_key(&r, &after), "null") } else { Ok(()) });
+        if let Err(e) = kept.and_then(|()| due_now(&code, &r.id)) {
+            tracing::warn!(repo = %r.id, commit = %after, error = %e, "reading a large push: its delivery comes again");
+        }
+    });
+    Ok(Scanned::Later)
+}
+
+/// Repo `repo`'s deliveries that wait for a scan in the [`Line`] come now.
+fn due_now(code: &Code, repo: &str) -> Result<()> {
+    code.db.sql().execute(
+        "UPDATE review_deliveries SET next_at = ? WHERE app_id IN (?, ?) AND event IN ('github.push_scan', 'host.push_scan') AND state = 'pending' AND attempts > 0",
+        params![crate::db::now_ms(), format!("{}{repo}", outbox::PREFIX), format!("{}{repo}", crate::hosts::outbox::PREFIX)],
+    )?;
+    Ok(())
+}
+
+/// The delivery comes again at this time: [`Scanned::Later`].
+#[derive(Debug, thiserror::Error)]
+#[error("the push is large: it's read apart, one at a time on a node, and reported after that")]
+pub(crate) struct Later(pub(crate) i64);
+
+/// A push is out of the [`Line`] when this is dropped, however that came.
+struct Over(std::sync::Arc<Code>, String);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.large_pushes.within.lock().remove(&self.1);
+        self.0.kick_deliveries();
+    }
+}
+
+fn out_key(r: &RepoRow, after: &str) -> String {
+    format!("secret-scan-out:{}:{after}", r.id)
+}
+
+/// Read a push within `limits` and ask about it: `None` when it has more than that (and `limits`
+/// aren't the largest); `Some(None)`: there's nothing to report.
+async fn read_and_ask(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, push: &crate::PushScan, limits: Limits) -> Result<Option<Option<Outcome>>> {
     let secrets = code.secret_env.get().cloned();
     let scans = match &secrets {
         Some(s) => s.scans_pushes(&r.full_name()).await.map_err(Error::Internal)?,
         None => false,
     };
     let Some(secrets) = secrets.filter(|_| scans) else {
-        roll_tokens(code, r, r#ref, before, after).await?;
-        return Ok(None);
+        return Ok(roll_tokens(code, r, r#ref, before, after, limits).await?.then_some(None));
     };
     let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten()) else {
         // The push's handler brought it in before queueing this: it's gone since (the repo was
         // imported again), and a newer push has its own scan.
         tracing::warn!(repo = %r.full_name(), commit = %after, "a pushed commit to scan isn't in roll");
-        return Ok(None);
+        return Ok(Some(None));
     };
-    let read = read(code, r, r#ref, before, head).await?;
-    let push = crate::PushScan { principal, pusher: pusher.map(str::to_string), r#ref: r#ref.chars().take(256).collect() };
-    let o = ask(&*secrets, &r.full_name(), &push, read).await?;
-    set_mark(code, &out_key, &serde_json::to_string(&o).unwrap_or_default())?;
-    Ok(Some(o))
+    let Some(read) = read(code, r, r#ref, before, head, limits).await? else { return Ok(None) };
+    let o = ask(&*secrets, &r.full_name(), push, read).await?;
+    set_mark(code, &out_key(r, after), &serde_json::to_string(&o).unwrap_or_default())?;
+    Ok(Some(Some(o)))
 }
 
 /// The `push_scan` delivery, on the repo's owner: scan the push (once), then its check run.
 pub(super) async fn run(code: &Code, hub: &Hub, repo_id: &str, r#ref: &str, before: Option<&str>, after: &str, pusher: Option<&str>) -> Result<()> {
     let Some(r) = code.db.repo_by_id(repo_id)? else { return Ok(()) };
     let Some(link) = link_of(&r).filter(|l| l.connected) else { return Ok(()) };
-    let Some(outcome) = scan(code, &r, r#ref, before, after, format!("github:{}", link.installation_id), pusher).await? else { return Ok(()) };
+    let outcome = match scan(code, &r, r#ref, before, after, format!("github:{}", link.installation_id), pusher).await? {
+        Scanned::Nothing => return Ok(()),
+        Scanned::Done(o) => o,
+        Scanned::Later => return Err(Error::Internal(Later(later()).into())),
+    };
     let conclusion = if outcome.failed { CheckConclusion::Failure } else { CheckConclusion::Success };
     let output = Some(CheckOutput { title: outcome.title, summary: outcome.summary, text: None });
     let gh = |e: code_github::Error| Error::Internal(e.into());
@@ -146,13 +250,14 @@ pub(super) async fn run(code: &Code, hub: &Hub, repo_id: &str, r#ref: &str, befo
 /// A push to a repo no roll secrets project stands for: what it adds read for roll's own tokens,
 /// each live one revoked as a landing's is ([`crate::leaks`]; roll secrets' scan does it for a
 /// project's repos). Named as the landing scan names a repo: a private one by its id only.
-async fn roll_tokens(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str) -> Result<()> {
-    let Some(handler) = code.leak_handler.get().cloned() else { return Ok(()) };
-    let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten()) else { return Ok(()) };
-    let read = read(code, r, r#ref, before, head).await?;
+/// (`false`: it has more than `limits`.)
+async fn roll_tokens(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, limits: Limits) -> Result<bool> {
+    let Some(handler) = code.leak_handler.get().cloned() else { return Ok(true) };
+    let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten()) else { return Ok(true) };
+    let Some(read) = read(code, r, r#ref, before, head, limits).await? else { return Ok(false) };
     let found: Vec<String> = read.index.into_keys().filter(|c| roll_auth::credentials::SECRET_PREFIXES.iter().any(|p| c.contains(p))).collect();
     if found.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let at = match r.visibility {
         crate::model::Visibility::Public => format!("{} at {}", r.full_name(), &after[..12.min(after.len())]),
@@ -162,7 +267,7 @@ async fn roll_tokens(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>
     if revoked > 0 {
         tracing::warn!(repo = %r.id, revoked, "roll tokens pushed to a repo were revoked");
     }
-    Ok(())
+    Ok(true)
 }
 
 fn oid(hex: &str) -> Option<Oid> {
@@ -180,7 +285,6 @@ struct Place {
 
 /// What a push's scan read: each candidate once with its first places, how many commits, and
 /// what it didn't read.
-#[derive(Default)]
 struct Read {
     index: HashMap<String, usize>,
     places: Vec<Vec<Place>>,
@@ -192,11 +296,25 @@ struct Read {
     bytes: u64,
     kept: usize,
     unread: Vec<String>,
+    limits: Limits,
+    /// It has more than [`SMALL`]: it's read in the [`Line`], from the start.
+    more: bool,
     /// A budget ran out: nothing more is read.
     full: bool,
 }
 
 impl Read {
+    fn new(limits: Limits) -> Read {
+        Read { index: HashMap::new(), places: Vec::new(), commits: 0, branch: false, orphan: false, bytes: 0, kept: 0, unread: Vec::new(), limits, more: false, full: false }
+    }
+
+    /// `limits` are reached: whether they're the largest, and what's left is unread.
+    fn ends(&mut self) -> bool {
+        self.full = true;
+        self.more = self.limits.commits < LARGE.commits;
+        !self.more
+    }
+
     fn add(&mut self, c: String, at: &Place) -> bool {
         let n = self.index.len();
         let len = c.len();
@@ -239,9 +357,10 @@ impl Read {
         // Old versions too large to hold count as empty: their lines are read as added.
         let old: Vec<Oid> = old.iter().copied().filter(|o| size(o) <= FILE).collect();
         self.bytes += n + old.iter().map(size).sum::<u64>();
-        if self.bytes > BYTES {
-            self.full = true;
-            self.unread(place("and everything after it: past 256 MiB read"));
+        if self.bytes > self.limits.bytes {
+            if self.ends() {
+                self.unread(place(&format!("and everything after it: past {} read", self.limits.says)));
+            }
             return Ok(());
         }
         let Some(data) = code.store.get_blob(repo, &new).await? else { return Ok(()) };
@@ -278,14 +397,27 @@ impl Read {
     }
 }
 
-/// Read what the push to `r#ref` (now at `head`) adds (see the module doc).
-async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head: ChangesetId) -> Result<Read> {
+/// Read what the push to `r#ref` (now at `head`) adds (see the module doc), one file of one commit at a time: only the candidates
+/// are kept. `None`: it has more than `limits`, and those aren't the largest.
+async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head: ChangesetId, limits: Limits) -> Result<Option<Read>> {
     let repo = r.id.as_str();
     let default = r#ref == code_store::full_ref(&r.default_branch);
     let before = before.and_then(oid).and_then(|o| code.store.changeset_of_git(repo, &o).ok().flatten());
     let main = if default { None } else { code.head(r)? };
     let stops: Vec<ChangesetId> = before.into_iter().chain(main).collect();
-    let mut read = Read::default();
+    // What the default branch has in the same file is no line of this push's, whichever commits it came there by (a branch that
+    // was squashed there has its old commits still).
+    let on_main = |path: &str| -> Result<Option<Oid>> {
+        let Some(main) = &main else { return Ok(None) };
+        Ok(code.store.entry(repo, main, path)?.filter(|e| e.file_mode().is_some()).map(|e| e.oid))
+    };
+    let mut read = Read::new(limits);
+    // (How many there are first: a large push is known by that before anything of it is read.)
+    let (store, id) = (code.store.clone(), repo.to_string());
+    let (commits, more) = tokio::task::spawn_blocking(move || new_commits(&store, &id, head, &stops, limits.commits)).await.map_err(|e| Error::Internal(e.into()))??;
+    if more && limits.commits < LARGE.commits {
+        return Ok(None);
+    }
     // The branch's own first: what the check is about, so a later clean push doesn't hide a value
     // it still holds. That's everything since its merge base; for one sharing no history with the
     // default branch, everything its tree holds. One too far from the default branch to find where
@@ -313,10 +445,8 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
             }
         }
     }
-    let (store, id) = (code.store.clone(), repo.to_string());
-    let (commits, more) = tokio::task::spawn_blocking(move || new_commits(&store, &id, head, &stops)).await.map_err(|e| Error::Internal(e.into()))??;
     if more {
-        read.unread(format!("commits past the newest {COMMITS} this push brought"));
+        read.unread(format!("commits past the newest {} this push brought", commits.len()));
     }
     for cs in commits {
         if read.full {
@@ -341,39 +471,71 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
                     _ => {}
                 }
             }
+            match on_main(d.path.as_str())? {
+                Some(m) if m == new => continue,
+                Some(m) if !old.contains(&m) => old.push(m),
+                _ => {}
+            }
             read.file(code, repo, d.path.as_str(), new, &old, Some(&short)).await?;
         }
     }
-    Ok(read)
+    Ok((!read.more).then_some(read))
 }
 
 /// The commits reachable from `head` and from none of `stops`, newest first: at most
-/// [`COMMITS`] (true when there were more).
-fn new_commits(store: &code_store::Store, repo: &str, head: ChangesetId, stops: &[ChangesetId]) -> anyhow::Result<(Vec<ChangesetId>, bool)> {
-    let (mut seen, mut queue, mut out) = (HashSet::new(), VecDeque::from([head]), Vec::new());
-    while let Some(c) = queue.pop_front() {
-        if !seen.insert(c) {
-            continue;
+/// `most` (true when there were more, or too many to walk).
+fn new_commits(store: &code_store::Store, repo: &str, head: ChangesetId, stops: &[ChangesetId], most: usize) -> anyhow::Result<(Vec<ChangesetId>, bool)> {
+    // By generation, which is higher than each parent's: whatever leads to a commit was looked at before it, so it's known by then
+    // whether a stop does. Over once only such are left.
+    let (mut queue, mut known, mut out) = (BinaryHeap::new(), HashMap::new(), Vec::new());
+    let mut new = 0;
+    for (c, stop) in stops.iter().map(|s| (*s, true)).chain([(head, false)]) {
+        if let Some(m) = store.meta(repo, &c)? {
+            reach(&mut queue, &mut known, &mut new, m.generation, c, stop);
         }
-        let mut known = false;
-        for s in stops {
-            if store.is_ancestor(repo, &c, s)? {
-                known = true;
-                break;
+    }
+    let mut walked = 0;
+    while let Some((_, c)) = queue.pop() {
+        let stop = known[&c];
+        if !stop {
+            if out.len() >= most {
+                return Ok((out, true));
             }
+            new -= 1;
+            out.push(c);
         }
-        if known {
-            continue;
-        }
-        if out.len() >= COMMITS {
+        walked += 1;
+        if walked > WALKED {
             return Ok((out, true));
         }
-        out.push(c);
         if let Some(m) = store.meta(repo, &c)? {
-            queue.extend(m.cs.parents.iter().copied());
+            for p in &m.cs.parents {
+                if let Some(pm) = store.meta(repo, p)? {
+                    reach(&mut queue, &mut known, &mut new, pm.generation, *p, stop);
+                }
+            }
+        }
+        if new == 0 {
+            break;
         }
     }
     Ok((out, false))
+}
+
+/// A way to `c` was found, from a stop or not. `new`: how many wait in `queue` that no stop is known to lead to.
+fn reach(queue: &mut BinaryHeap<(u64, ChangesetId)>, known: &mut HashMap<ChangesetId, bool>, new: &mut usize, generation: u64, c: ChangesetId, stop: bool) {
+    match known.get(&c).copied() {
+        None => {
+            known.insert(c, stop);
+            queue.push((generation, c));
+            *new += usize::from(!stop);
+        }
+        Some(false) if stop => {
+            known.insert(c, true);
+            *new -= 1;
+        }
+        _ => {}
+    }
 }
 
 /// Ask roll secrets about what was read and say what it found: where, the key and the
@@ -383,7 +545,11 @@ async fn ask(secrets: &dyn crate::SecretEnv, repo: &str, push: &crate::PushScan,
     for (c, i) in read.index.drain() {
         candidates[i] = c;
     }
-    let found = if candidates.is_empty() { Vec::new() } else { secrets.scan_push(repo, push, candidates).await.map_err(Error::Internal)? };
+    let mut found = Vec::new();
+    for (n, some) in candidates.chunks(ASKED).enumerate() {
+        let some = secrets.scan_push(repo, push, some.to_vec()).await.map_err(Error::Internal)?;
+        found.extend(some.into_iter().map(|l| crate::FoundLeak { index: n * ASKED + l.index, ..l }));
+    }
     let mut hits: BTreeSet<(Place, String, String)> = BTreeSet::new();
     for l in &found {
         for p in read.places.get(l.index).into_iter().flatten() {
@@ -420,12 +586,15 @@ async fn ask(secrets: &dyn crate::SecretEnv, repo: &str, push: &crate::PushScan,
         if !unread.is_empty() {
             summary.push_str(&format!("\n\nNot read:\n{unread}"));
         }
-        let title = if keys.len() == 1 { format!("Adds the value of {}", keys.iter().next().copied().unwrap_or_default()) } else { format!("Adds the values of {} keys", keys.len()) };
+        let mut title = if keys.len() == 1 { format!("Adds the value of {}", keys.iter().next().copied().unwrap_or_default()) } else { format!("Adds the values of {} keys", keys.len()) };
+        if !unread.is_empty() {
+            title.push_str(" (incomplete: not all of this push was read)");
+        }
         Outcome { failed: true, title, summary }
     } else if !unread.is_empty() {
         Outcome {
             failed: true,
-            title: "Couldn't read all of this push".into(),
+            title: "Incomplete: not all of this push was read, and nothing found in the rest".into(),
             summary: format!("Read {what}: none of it adds a value roll secrets holds, but this wasn't read, so the check doesn't pass it:\n{unread}"),
         }
     } else {

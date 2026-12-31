@@ -215,6 +215,11 @@ impl Failure {
 impl From<Error> for Failure {
     fn from(e: Error) -> Failure {
         let error = e.to_string();
+        if let Error::Internal(a) = &e
+            && let Some(super::push_scan::Later(at)) = a.downcast_ref()
+        {
+            return Failure { error, status: None, retry_at: Some(*at), refused: false };
+        }
         let gh = match &e {
             Error::Internal(a) => a.downcast_ref::<code_github::Error>(),
             _ => None,

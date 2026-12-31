@@ -7691,10 +7691,14 @@ has the commit before roll hears of it, so a value found is a leak.
     a later clean push still fails while it holds a value, and its summary says it shares no
     history with the default branch. An unrelated history longer than the walk is unread the same
     way (merging doesn't help it).
-- **Bounds.** At most 1,000 commits, 256 MiB read, files up to 64 MiB, lines up to 8 MiB and
-  20,000 candidates a push (one scan). What isn't read is named in the check run and the check
-  fails ("Couldn't read all of this push"): never passed unread. Binary files aren't text and
-  aren't read, as in the pre-receive hook.
+- **Large pushes.** One of more than 1,000 commits or 256 MiB is read apart from the other
+  deliveries, one at a time on a node, so a small push never waits behind it. Its check comes when
+  that's over.
+- **Bounds.** At most 10,000 commits, 1 GiB read, files up to 64 MiB, lines up to 8 MiB and
+  100,000 candidates a push (asked about 20,000 at a time). What isn't read is named in the check
+  run and the check fails, its title saying that it's incomplete: never passed unread. A line that
+  the default branch has in the same file isn't the push's: a branch squashed there keeps its old
+  commits. Binary files aren't text and aren't read, as in the pre-receive hook.
 - **Who asks.** The App's installation is a scanner of each project: `scan` only, decided in
   process by roll secrets (no token is made), so it's `POST …/scan`'s check: whole candidates of 16
   characters or more with fair entropy, never a sensitive or personal value, and its limits (its
