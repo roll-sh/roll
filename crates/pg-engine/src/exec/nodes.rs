@@ -1168,10 +1168,10 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
                     continue;
                 }
-                // (Nor at a recheck; one that reads the row where what was read last is what PostgreSQL has, `ExecCtx::in_recheck`, else for the version
-                // that was read, `ExecCtx::read_for`.)
+                // (Nor at a recheck, but one that reads the row: `ExecCtx::in_recheck`.)
                 let rechecks = ctx.rechecks_now() && !p.modifies();
-                if rechecks && ctx.ctes.borrow().contains_key(id) && (ctx.with_stands() || !super::reads_enclosing(p, 0)) {
+                let by_row = super::reads_enclosing(p, 0);
+                if rechecks && !by_row && ctx.ctes.borrow().contains_key(id) {
                     continue;
                 }
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
@@ -1186,25 +1186,23 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     dml.push(st.clone());
                     st
                 } else {
-                    // (Not read before the wait at all: read for the row as it is now, and those rows stand from then on.)
-                    let read = rechecks && ctx.ctes.borrow().contains_key(id);
-                    let frames = if read { ctx.frames_read() } else { ctx.outer.borrow().clone() };
-                    let mut node = if rechecks {
-                        let now = ctx.outer.replace(frames.clone());
-                        let node = ctx.as_statement(|| open(p, ctx));
-                        *ctx.outer.borrow_mut() = now;
-                        node?
-                    } else {
-                        open(p, ctx)?
+                    let mut node: BoxNode = match rechecks {
+                        // (A plan of the recheck's own: a function in it is called again.)
+                        true if by_row => Box::new(Reread { input: ctx.as_recheck_subplan(|| open(p, ctx))? }),
+                        // (Not read before the wait: read by the statement's, and its rows stand from then on.)
+                        true => ctx.as_statement(|| open(p, ctx))?,
+                        false => open(p, ctx)?,
                     };
-                    if !frames.is_empty() && super::reads_enclosing(p, 0) {
+                    let frames = ctx.outer.borrow().clone();
+                    if !frames.is_empty() && by_row {
                         node = Box::new(Framed { input: node, frames });
                     }
                     Rc::new(RefCell::new(CteState {
                         node: Some(node),
                         store: CteState::store(p, ctx),
                         dml: None,
-                        asked: ctx.ctes.borrow().get(id).is_some_and(|c| c.try_borrow().is_ok_and(|c| c.asked)),
+                        // (One that reads the row is computed for it whole, a recursion too: `RecursiveNode::first_alone`.)
+                        asked: by_row,
                         failed: None,
                     }))
                 };
@@ -12053,7 +12051,7 @@ pub struct CteState {
     store: super::tuplestore::Tuplestore,
     /// A data-modifying CTE not started yet.
     dml: Option<Arc<Plan>>,
-    /// A row of it was asked for, or of the one it was opened in place of.
+    /// A row of it was asked for. True for one that reads the row outside: what it was read for isn't known.
     asked: bool,
     /// What it failed with: every reader's error past the rows it has given, not the end of them (a hash join asks its
     /// outer side again once its inner side has failed: `outer_empty_or`).

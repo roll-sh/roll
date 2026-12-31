@@ -117,21 +117,19 @@ impl Recheck<'_> {
     /// other tables, and the condition is checked again. The version, or None: the statement passes this pair over
     /// (the row may come again beside other rows).
     pub fn newer(&self, src: &mut Row, target: (&Table, Option<&[Option<usize>]>, &[u8]), bytes: &bytes::Bytes, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let read = self.asked.quals.iter().any(|q| finds(q) || with_by_row(q)).then(|| src.clone());
-        let by_row = read.as_ref().filter(|_| self.asked.quals.iter().any(with_by_row)).map(|r| Rc::new(r.clone()));
+        let read = self.asked.quals.iter().any(finds).then(|| src.clone());
         begin(self.asked.secure.iter().chain(&self.asked.quals), src, self.twice, ctx)?;
-        let alike = reads_alike(self.source);
         let fresh = put_newer(src, 0, self.sys, target, bytes, ctx)?;
         // (A policy is asked of the row as it is now, and so is a WITH in it.)
         for q in &self.asked.secure {
-            if !ctx.in_recheck(false, || eval_bool(q, src, ctx))? {
+            if !ctx.in_recheck(|| eval_bool(q, src, ctx))? {
                 return Ok(None);
             }
         }
         for q in in_turn(self.source, &self.asked.quals, false, &|_| false) {
             let held = match (&read, q) {
                 (Some(read), q) if asked_in_turn(q) => asked_again(q, read, src, ctx)?,
-                _ => ctx.read_for(by_row.clone(), || ctx.in_recheck(alike, || holds(q, src, ctx)))?,
+                _ => ctx.in_recheck(|| holds(q, src, ctx))?,
             };
             if !held {
                 return Ok(None);
@@ -308,16 +306,6 @@ pub(super) fn in_turn<'q>(plan: &Plan, quals: &'q [Expr], on: bool, none_joined:
     asked
 }
 
-/// Whether row security or a security barrier has conditions in `plan`'s query level: a recheck that runs it asks those of the row as it is now
-/// (`Recheck::newer`).
-fn secured(plan: &Plan) -> bool {
-    match plan {
-        Plan::Scan(s) => s.secured.is_some(),
-        Plan::Barrier { secure: true, .. } => true,
-        p => crate::sql::explain::plan_inputs(p).iter().any(|c| secured(c)),
-    }
-}
-
 /// Whether a join is a hash join: one the planner chose no method for is, if it has keys (`JoinMeta::method`).
 fn hashes(meta: &crate::sql::plan::JoinMeta, keys: bool) -> bool {
     match meta.method {
@@ -326,43 +314,10 @@ fn hashes(meta: &crate::sql::plan::JoinMeta, keys: bool) -> bool {
     }
 }
 
-/// Whether every WITH in `plan`'s conditions that reads the row outside was read for the row given last, as PostgreSQL's was. So where a side is read to its
-/// end before a row is given (sorted, or hashed), and a row at a time on the outer side of a join. A nested loop reads its inner side to its end too where
-/// several of its rows may match, but stops at one that is unique, as a merge join does past a match; ours may not.
-pub(super) fn reads_alike(plan: &Plan) -> bool {
-    use crate::sql::plan::JoinMethod;
-    let by_row = |p: &Plan| super::anywhere(p, 0, false, &|p| matches!(p, Plan::With { ctes, .. } if ctes.iter().any(|(_, c)| super::reads_enclosing(c, 0))), &|_, _| false);
-    match plan {
-        Plan::Scan(_) | Plan::Sort { .. } | Plan::Append { inh: Some(_), .. } => true,
-        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Context { input, .. } | Plan::Limit { input, .. } => reads_alike(input),
-        Plan::Join { left, hash, meta, .. } if hashes(meta, hash.is_some()) => reads_alike(left),
-        Plan::Join { left, right, cond, meta, .. } => {
-            let with = |e: &Expr| {
-                let mut with = false;
-                e.walk(&mut |x| with = with || matches!(x, Expr::Subquery(s) if by_row(&s.plan)));
-                with
-            };
-            let merge = matches!(meta.method, Some(JoinMethod::Merge));
-            reads_alike(left) && (!merge || matches!(**left, Plan::Sort { .. }) || !by_row(left)) && (matches!(**right, Plan::Sort { .. }) || !merge && !meta.inner_unique || !by_row(right)) && !cond.as_ref().is_some_and(with)
-        }
-        p => !by_row(p),
-    }
-}
-
 /// Whether PostgreSQL reads the rows of ANY sub-select `s` of no row outside only as far as one that matches, keeping those (a Materialize): no hash table
 /// is made of them where the test isn't all of columns, as `true = x` isn't (it is `x`). Ours are all read at once: at a recheck, for each row anew.
 pub(super) fn read_in_part(s: &Subquery) -> bool {
     s.kind == SubqueryKind::Any && s.params.is_empty() && s.left.iter().any(|e| matches!(e, Expr::Const(Value::Bool(_), _)))
-}
-
-pub(super) fn with_by_row(e: &Expr) -> bool {
-    let mut with = false;
-    e.walk(&mut |x| {
-        if let Expr::Subquery(s) = x {
-            with = with || super::anywhere(&s.plan, 0, false, &|p| matches!(p, Plan::With { ctes, .. } if ctes.iter().any(|(_, c)| super::reads_enclosing(c, 0))), &|_, _| false);
-        }
-    });
-    with
 }
 
 /// Whether condition `q` has a sub-select that pull_up_sublinks makes a join (`found_again`).
@@ -656,7 +611,7 @@ pub(super) fn asked_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Res
     };
     let left = (values(&s.left, read)?, values(&s.left, now)?);
     let (Some((bare, marks)), Some((whole, _))) = (crate::sql::paths::with_rows(&unseen(body(s))), crate::sql::paths::with_rows(body(s))) else {
-        return ctx.in_recheck(false, || ctx.eval_subquery(s, now).map(|v| v == Value::Bool(true)));
+        return ctx.in_recheck(|| ctx.eval_subquery(s, now).map(|v| v == Value::Bool(true)));
     };
     let holds = |left: &Row, r: &Row| {
         let right: Row = (0..left.len()).map(|c| marks.column(c).map_or(Value::Null, |k| r[k].clone())).collect();
@@ -679,7 +634,7 @@ pub(super) fn asked_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Res
     let Some(found) = found else { return Ok(false) };
     let pinned = Arc::new(crate::sql::paths::pinned(&whole, &marks.copies, &found));
     let again = || framed(now, &mut || run(&pinned, marks.tests(&[], |col| Test::of(&found[col])), ctx, |r| holds(&left.1, r)));
-    Ok(ctx.in_recheck(false, again)?.is_some())
+    Ok(ctx.in_recheck(again)?.is_some())
 }
 
 /// An EXISTS or IN of `q` that PostgreSQL makes a join has found a row for the version `read`, and it is that row which
@@ -778,11 +733,10 @@ fn partners_stand(plan: &Plan, tests: &[Test], ctx: &ExecCtx) -> Result<bool> {
 pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
     let up = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::locks_rows(plan);
     let volatile = up && crate::sql::paths::plan_volatile_deep(plan);
-    let alike = reads_alike(plan) && !secured(plan);
     let again = |tests: Vec<Test>| {
         begin(level_exprs(plan).iter(), row, false, ctx)?;
         let changed = tests.clone();
-        let now = ctx.in_recheck(alike, || run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
+        let now = ctx.in_recheck(|| run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
         Ok(match now {
             Some(r) if partners_stand(plan, &changed, ctx)? => Some(r),
             _ => None,
@@ -804,7 +758,7 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
     };
     let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, &found));
     begin(level_exprs(plan).iter(), row, false, ctx)?;
-    let now = ctx.in_recheck(alike, || run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true)))?;
+    let now = ctx.in_recheck(|| run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true)))?;
     if volatile && now.is_some() && !partners_stand(plan, &tests, ctx)? {
         return Ok(None);
     }

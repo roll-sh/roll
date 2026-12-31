@@ -9458,3 +9458,94 @@ s1: EXPLAIN (COSTS OFF) MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED AND
 s1: EXPLAIN (COSTS OFF) MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET amount = 1 RETURNING EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hq(id)) SELECT 1 FROM q WHERE id = t.id)
   s1 <- Merge on t ;   ->  Hash Join ;         Hash Cond: (s.id = t.id) ;         ->  Seq Scan on src s ;         ->  Hash ;               ->  Seq Scan on t ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hq(id)
 F187
+== DELETE, a WITH over the row beside an IN
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: WITH d AS (DELETE FROM a WHERE a.grp IN (SELECT grp FROM cap WHERE lim > 45) AND (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,4,7
+F101
+== DELETE, a WITH over the row before an IN
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: WITH d AS (DELETE FROM a WHERE (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) AND a.grp IN (SELECT grp FROM cap WHERE lim > 45) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,4,7
+F101
+== UPDATE, a WITH over the row beside an IN
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: WITH d AS (UPDATE a SET tag = 'mine' WHERE a.grp IN (SELECT grp FROM cap WHERE lim > 45) AND (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,4,7
+F101
+== FOR UPDATE, a WITH over the row beside an IN
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM a WHERE a.grp IN (SELECT grp FROM cap WHERE lim > 45) AND (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) FOR UPDATE) d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,4,7
+F101
+== FOR UPDATE with a join, a WITH over the row beside an IN
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT a.id FROM a JOIN cap c ON c.grp = a.grp WHERE a.grp IN (SELECT grp FROM cap WHERE lim > 45) AND (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) FOR UPDATE OF a) d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,4,7
+F101
+== MERGE, a WITH over the row beside an IN
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: WITH d AS (MERGE INTO a USING cap c ON c.grp = a.grp AND (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) AND a.grp IN (SELECT grp FROM cap WHERE lim > 45) WHEN MATCHED THEN UPDATE SET tag = 'mine' RETURNING a.id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,4,7
+F101
+== DELETE, a WITH over the row beside a NOT EXISTS
+s0: CREATE TABLE a(id int PRIMARY KEY, grp int, tag text); INSERT INTO a SELECT i, 1 + i % 3, 't' FROM generate_series(1, 8) i; CREATE TABLE cap(grp int PRIMARY KEY, lim int, on_ bool); INSERT INTO cap VALUES (1, 40, true), (2, 60, true), (3, 30, false), (4, 5, true); ANALYZE a; ANALYZE cap
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE a SET tag = 'z' WHERE id = 1
+  s1 <- ok
+s2: WITH d AS (DELETE FROM a WHERE NOT EXISTS (SELECT 1 FROM cap v WHERE v.grp = a.grp AND v.lim < 35) AND (WITH q AS MATERIALIZED (SELECT * FROM cap WHERE grp = a.grp) SELECT bool_or(on_) FROM q) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1,3,4,6,7
+F101

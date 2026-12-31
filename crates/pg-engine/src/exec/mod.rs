@@ -752,9 +752,6 @@ fn timed_out(deadline: Option<Instant>) -> Result<()> {
     }
 }
 
-/// `ExecCtx::read_row` and `ExecCtx::read_params`.
-type ReadFor = (Option<Rc<Row>>, Option<(usize, Rc<Row>)>);
-
 /// Whether conditions are asked again for a row another session changed (`ExecCtx::in_recheck`), and where.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rechecking {
@@ -819,12 +816,6 @@ pub struct ExecCtx<'a> {
     /// What the statement's rechecks of rows changed meanwhile keep between them (`in_recheck`).
     rechecks: RefCell<Option<Box<Run>>>,
     rechecking: Cell<Rechecking>,
-    /// In a recheck: the WITHs that read the row were asked for it last (`in_recheck`).
-    with_stands: Cell<bool>,
-    /// In a recheck: the row as it was read, and, in a sub-select of its conditions, what that passes in for it and at which place of `outer`: what a
-    /// WITH reads where it was read for that version last (`read_for`).
-    read_row: RefCell<Option<Rc<Row>>>,
-    read_params: RefCell<Option<(usize, Rc<Row>)>>,
     /// In a recheck: of conditions whose sub-selects are no joins (`in_recheck_apart`).
     none_joined: Cell<bool>,
     /// A data-modifying WITH's statement runs (`in_with`).
@@ -1555,9 +1546,6 @@ impl<'a> ExecCtx<'a> {
             subplans: SubplansBox(RefCell::new(None)),
             rechecks: RefCell::new(None),
             rechecking: Cell::new(Rechecking::No),
-            with_stands: Cell::new(false),
-            read_row: RefCell::new(None),
-            read_params: RefCell::new(None),
             none_joined: Cell::new(false),
             in_with: Cell::new(false),
             by_recheck: Cell::new(false),
@@ -1688,13 +1676,11 @@ impl<'a> ExecCtx<'a> {
     /// while `f` runs, and its own again after it, however it ends. (`run` is made when there is something to keep:
     /// most calls of a function neither keep anything nor come from a statement that did.)
     pub fn in_run<T>(&self, run: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
-        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool, Rechecking, bool, bool, bool, ReadFor);
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool, Rechecking, bool, bool);
         impl Drop for Back<'_, '_> {
             fn drop(&mut self) {
                 self.0.reruns.set(self.2);
-                self.0.with_stands.set(self.5);
-                self.0.none_joined.set(self.6);
-                (*self.0.read_row.borrow_mut(), *self.0.read_params.borrow_mut()) = std::mem::take(&mut self.7);
+                self.0.none_joined.set(self.5);
                 self.0.rechecking.set(self.3);
                 self.0.in_with.set(self.4);
                 if self.1.is_some() || !self.0.keeps_nothing() {
@@ -1705,7 +1691,7 @@ impl<'a> ExecCtx<'a> {
         if run.is_some() || !self.keeps_nothing() {
             self.swap_run(run.get_or_insert_default());
         }
-        let _back = Back(self, run, self.reruns.replace(false), self.rechecking.replace(Rechecking::No), self.in_with.replace(false), self.with_stands.replace(false), self.none_joined.replace(false), (self.read_row.take(), self.read_params.take()));
+        let _back = Back(self, run, self.reruns.replace(false), self.rechecking.replace(Rechecking::No), self.in_with.replace(false), self.none_joined.replace(false));
         f()
     }
 
@@ -1713,16 +1699,9 @@ impl<'a> ExecCtx<'a> {
     /// they keep (EvalPlanQualStart makes them anew, in an execution state that is there for all rechecks of the statement). So a function
     /// in one runs again and sees what the other session did, once for all of them. (What PostgreSQL joins is asked as before: `epq::made_join`.)
     /// What an InitPlan gave is the statement's
-    /// (`subq_cache`: the parent's es_param_exec_vals are copied), and so are a WITH's rows. `with_stands`: also those of one that reads the row,
-    /// which it was asked for last; else it is read for the new version.
-    pub fn in_recheck<T>(&self, with_stands: bool, f: impl FnOnce() -> T) -> T {
-        struct Back<'c>(&'c Cell<bool>, bool);
-        impl Drop for Back<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.1);
-            }
-        }
-        let _back = Back(&self.with_stands, self.with_stands.replace(with_stands));
+    /// (`subq_cache`: the parent's es_param_exec_vals are copied), and so are a WITH's rows, but not those of one that reads the row: it is computed for
+    /// the row as it is now. (18.6 goes by the rows it was last read with. For which row that was depends on the order its plan asks in, which ours isn't.)
+    pub fn in_recheck<T>(&self, f: impl FnOnce() -> T) -> T {
         self.rechecks_state(Rechecking::Level, f)
     }
 
@@ -1751,30 +1730,7 @@ impl<'a> ExecCtx<'a> {
             }
         }
         let _back = Back(&self.none_joined, self.none_joined.replace(true));
-        self.in_recheck(false, f)
-    }
-
-    /// `f`, rechecks of a row that was `read` before another session changed it: a WITH that reads the row is read for that version, where it was last.
-    pub(super) fn read_for<T>(&self, read: Option<Rc<Row>>, f: impl FnOnce() -> T) -> T {
-        struct Back<'c>(&'c RefCell<Option<Rc<Row>>>, Option<Rc<Row>>);
-        impl Drop for Back<'_> {
-            fn drop(&mut self) {
-                *self.0.borrow_mut() = self.1.take();
-            }
-        }
-        let _back = Back(&self.read_row, self.read_row.replace(read));
-        f()
-    }
-
-    /// The rows outside, for a WITH opened at a recheck (`read_for`).
-    pub(super) fn frames_read(&self) -> Vec<Rc<Row>> {
-        let mut frames = self.outer.borrow().clone();
-        if let Some((at, params)) = &*self.read_params.borrow()
-            && let Some(f) = frames.get_mut(*at)
-        {
-            *f = params.clone();
-        }
-        frames
+        self.in_recheck(f)
     }
 
     /// Rows `make` gives, kept under `key` as long as the statement runs, for a recheck's sub-plans apart as long as those last.
@@ -1857,12 +1813,6 @@ impl<'a> ExecCtx<'a> {
         *self.rechecks.borrow_mut() = Some(other);
     }
 
-    /// Whether a WITH that reads the row has the rows it was last read with at this recheck.
-    pub(super) fn with_stands(&self) -> bool {
-        self.with_stands.get()
-    }
-
-    /// Whether a row is asked again now.
     pub(super) fn rechecks_now(&self) -> bool {
         self.rechecking.get() != Rechecking::No
     }
@@ -1974,9 +1924,6 @@ impl<'a> ExecCtx<'a> {
             subplans: SubplansBox(RefCell::new(None)),
             rechecks: RefCell::new(None),
             rechecking: Cell::new(Rechecking::No),
-            with_stands: Cell::new(false),
-            read_row: RefCell::new(None),
-            read_params: RefCell::new(None),
             none_joined: Cell::new(false),
             in_with: Cell::new(false),
             by_recheck: Cell::new(false),
@@ -2971,18 +2918,6 @@ impl<'a> ExecCtx<'a> {
             } else {
                 Rechecking::SubPlan
             };
-            let read = self.read_row.borrow().clone().filter(|_| !s.params.is_empty());
-            let read = match read {
-                Some(r) => Some((self.outer.borrow().len(), Rc::new(s.params.iter().map(|e| crate::sql::expr::eval(e, &r, self)).collect::<Result<Row>>()?))),
-                None => None,
-            };
-            struct Back<'c>(&'c RefCell<Option<(usize, Rc<Row>)>>, Option<(usize, Rc<Row>)>);
-            impl Drop for Back<'_> {
-                fn drop(&mut self) {
-                    *self.0.borrow_mut() = self.1.take();
-                }
-            }
-            let _back = Back(&self.read_params, self.read_params.replace(read));
             if to != Rechecking::Level {
                 return self.rechecks_state(to, || self.eval_subquery(s, row));
             }

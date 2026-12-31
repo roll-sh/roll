@@ -388,27 +388,25 @@ impl MergeNode {
                             true => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, false, ctx)?,
                             false => ctx.begin_recheck(false),
                         }
-                        let by_row = own.iter().any(super::epq::with_by_row).then(|| std::rc::Rc::new(row.clone()));
                         let read = (!found.is_empty() || own.iter().any(super::epq::asked_in_turn)).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);
                         let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
                         child_old = member.map(|_| fresh);
                         let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
                         // (As 18.6, a row that had no source row isn't checked again.)
-                        let seen = !has_source || ctx.in_recheck(false, || holds(&p.visible))?;
+                        let seen = !has_source || ctx.in_recheck(|| holds(&p.visible))?;
                         if !seen && by_source && !by_target {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
                         let mut again = true;
-                        let alike = super::epq::reads_alike(&p.source);
                         if seen && has_source {
                             for c in in_turn {
                                 let ask = || eval_bool(c, &row, ctx);
                                 let held = match &read {
-                                    _ if apart(c) => ctx.read_for(by_row.clone(), || ctx.in_recheck_apart(ask))?,
+                                    _ if apart(c) => ctx.in_recheck_apart(ask)?,
                                     Some(read) if super::epq::asked_in_turn(c) => super::epq::asked_again(c, read, &row, ctx)?,
-                                    _ => ctx.read_for(by_row.clone(), || ctx.in_recheck(alike, ask))?,
+                                    _ => ctx.in_recheck(ask)?,
                                 };
                                 if !held {
                                     again = false;
@@ -428,7 +426,7 @@ impl MergeNode {
                                     None => own.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?,
                                 });
                         if joined {
-                            joined = ctx.in_recheck(false, || found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?)))?;
+                            joined = ctx.in_recheck(|| found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?)))?;
                         }
                         if let (Some(read), true) = (&read, joined) {
                             joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;

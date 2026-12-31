@@ -51669,7 +51669,7 @@ our own generators taught, each in `exec/epq.rs`:
   alone is joined (`in_recheck_apart`).
 - **The order counts**, as one run serves all rechecks: a table's own conditions, its joined sub-selects, then the other joins (`in_turn`). A MERGE's own copy of ON is asked as written, beside the source row it had.
 - A joined sub-select's volatile conditions are asked again of the row it had found (`asked_again`); its functions' rows are kept (`partner_stands`); a UNION ALL in it is read again whole.
-- **A WITH that reads the row** has the rows it was last read with. Where a side is read to its end (hashed, sorted, no unique match) that is what ours has (`reads_alike`); where a nested loop stops at a unique match it is the row as it was before the change (`read_for`).
+- **A WITH that reads the row** is computed for the row as it is now, on purpose not as 18.6, which goes by the rows it was last read with: for which row that was depends on the order its plan asks the conditions in, and taking ours for it lost rows of plain statements (an IN beside the WITH).
 - New values are computed before the lock (`dml::check_ahead`, below).
 - **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
 A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
@@ -51678,7 +51678,7 @@ A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql
 - SELECT .. FOR UPDATE where our plan has the sub-select as a scan's condition (a function's rows, something volatile): `epq::partners_stand` reads the changed row's two versions and asks as `Recheck::newer` does. Not of a sub-plan, a test other than `=`, a UNION ALL (read
   again whole), nor where row security has conditions.
 - An EXISTS over a FROM sub-select that isn't pulled up (`row_kept`: a `Plan::Barrier` over something volatile) compared by `=` alone.
-- A WITH that no row had asked for before the wait is read for the first changed row as it is now, and those rows stand for later rechecks.
+- A WITH that doesn't read the row and that nothing had asked for before the wait is read once then, and those rows stand for later rechecks.
 - **MERGE with WHEN NOT MATCHED BY SOURCE has a copy of ON of its own** (`MergeNode::own_cond`, ri_MergeJoinCondition), with sub-plans of its own: asked when a joined row comes, before any wait, and after one with the rows it has. The join's InitPlans have their values from the first recheck on.
 
 **An EXISTS that is run once and hashed (a373-33).** convert_EXISTS_to_ANY gives a correlated EXISTS that is no join a second plan, `outer = ANY (inner values)`; fix_alternative_subplan takes the cheaper one. Ours ran it by row unless nothing volatile was in it and its FROM was one table, so a

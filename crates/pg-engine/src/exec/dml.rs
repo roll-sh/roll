@@ -7076,7 +7076,7 @@ fn member_at<T>(members: &[T], table: impl Fn(&T) -> u32, dkey: &[u8]) -> Option
 #[inline(never)]
 fn new_values_again(old: &Row, sets: &[(usize, Expr)], src: &[Value], ctx: &ExecCtx) -> Result<Row> {
     let mut new = old.clone();
-    ctx.in_recheck(true, || assign(&mut new, sets, src, ctx))?;
+    ctx.in_recheck(|| assign(&mut new, sets, src, ctx))?;
     Ok(new)
 }
 
