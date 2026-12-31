@@ -239,11 +239,14 @@ pub struct PgOptions {
     pub acquire_timeout: Duration,
     /// How long one waits for a server that says nothing.
     pub patience: Patience,
+    /// For so long after it was opened a connection goes from one pool to another ([`limit_connections`]). What Postgres keeps for it
+    /// grows with each schema that it has seen.
+    pub hands_on_for: Duration,
 }
 
 impl Default for PgOptions {
     fn default() -> Self {
-        PgOptions { max_connections: 16, ca: None, statement_timeout: Duration::from_secs(60), silent_within: Duration::from_secs(120), acquire_timeout: Duration::from_secs(30), patience: away::patience() }
+        PgOptions { max_connections: 16, ca: None, statement_timeout: Duration::from_secs(60), silent_within: Duration::from_secs(120), acquire_timeout: Duration::from_secs(30), patience: away::patience(), hands_on_for: Duration::from_secs(20 * 60) }
     }
 }
 

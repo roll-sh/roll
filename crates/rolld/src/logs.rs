@@ -426,11 +426,11 @@ fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &O
     let (mut all, mut pools) = (code_sql::Opened::default(), Map::new());
     for (pool, now) in opened {
         let was = had.get(pool).copied().unwrap_or_default();
-        let new = code_sql::Opened { connections: now.connections - was.connections, in_place: now.in_place - was.in_place, took: now.took - was.took };
-        if new.connections > 0 {
-            pools.insert(pool.to_string(), json!({ "opened": new.connections, "in_place": new.in_place, "ms": new.took.as_millis() as u64 }));
+        let new = code_sql::Opened { connections: now.connections - was.connections, in_place: now.in_place - was.in_place, handed: now.handed - was.handed, took: now.took - was.took };
+        if new.connections + new.handed > 0 {
+            pools.insert(pool.to_string(), json!({ "opened": new.connections, "in_place": new.in_place, "handed": new.handed, "ms": new.took.as_millis() as u64 }));
         }
-        all = code_sql::Opened { connections: all.connections + new.connections, in_place: all.in_place + new.in_place, took: all.took + new.took };
+        all = code_sql::Opened { connections: all.connections + new.connections, in_place: all.in_place + new.in_place, handed: all.handed + new.handed, took: all.took + new.took };
     }
     let mut f = Map::new();
     f.insert("node".into(), node.into());
@@ -443,6 +443,7 @@ fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &O
     ];
     metrics.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
     f.insert("opened_in_place".into(), all.in_place.into());
+    f.insert("handed_over".into(), all.handed.into());
     f.insert("opened_by".into(), pools.into());
     f.insert("_aws".into(), emf(&metrics.map(|(name, unit, _)| (name, unit)), &[&["service"]]));
     f
@@ -958,14 +959,14 @@ mod tests {
 
     #[test]
     fn the_system_databases_line_has_what_was_opened_since_the_last() {
-        let of = |connections, in_place, ms: u64| code_sql::Opened { connections, in_place, took: Duration::from_micros(ms * 1000 + 600) };
+        let of = |connections, in_place, ms: u64| code_sql::Opened { connections, in_place, handed: in_place * 10, took: Duration::from_micros(ms * 1000 + 600) };
         let had = Opened::from([("apps".into(), of(3, 1, 90)), ("code".into(), of(2, 0, 40))]);
         let now = Opened::from([("apps".into(), of(5, 2, 140)), ("code".into(), of(2, 0, 40)), ("tasks".into(), of(1, 1, 20))]);
         let f = system_database_fields("n1", (7, 2), &had, &now);
         check_emf(&f);
-        let numbers = ["SystemDatabaseAway", "SystemDatabaseRefused", "SystemDatabaseOpened", "SystemDatabaseOpening", "opened_in_place"].map(|k| f[k].as_u64().unwrap());
-        assert_eq!(numbers, [7, 2, 3, 70, 2]);
-        assert_eq!(f["opened_by"], json!({ "apps": { "opened": 2, "in_place": 1, "ms": 50 }, "tasks": { "opened": 1, "in_place": 1, "ms": 20 } }));
+        let numbers = ["SystemDatabaseAway", "SystemDatabaseRefused", "SystemDatabaseOpened", "SystemDatabaseOpening", "opened_in_place", "handed_over"].map(|k| f[k].as_u64().unwrap());
+        assert_eq!(numbers, [7, 2, 3, 70, 2, 20]);
+        assert_eq!(f["opened_by"], json!({ "apps": { "opened": 2, "in_place": 1, "handed": 10, "ms": 50 }, "tasks": { "opened": 1, "in_place": 1, "handed": 10, "ms": 20 } }));
         // The first line has everything since the process began.
         assert_eq!(system_database_fields("n1", (0, 0), &Opened::new(), &had)["SystemDatabaseOpened"], 5);
     }
