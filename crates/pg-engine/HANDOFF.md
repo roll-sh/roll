@@ -51654,3 +51654,6 @@ Golden a365_parts_once.
 
 `pw_rel_path` joins a relation's items as inner joins, partition by partition. It left out relations with items of both sides of a semi join, not those that join its right side to an item that isn't on its left one, which are only legal with that side made unique (`create_unique_path`): with `enable_partitionwise_join` on, an outer row came once for each match. Such a relation has no partitionwise path now; 18.6 has one, with each partition made unique, so its plan differs there and the rows don't.
 Golden a365_partitionwise_semi.
+
+A row compared with a sub-select that reads nothing of the query, `(1, n) < (SELECT 1, c FROM b ..)`, reads the sub-select's columns as fields of a record: each has its column's collation (`sub_field_colls`). They had the database's, on main too: other rows, and an answer where 18.6 finds no common collation (42P22). With a column of the query in it the
+sub-select went by `sublink_comparisons`, which had it right (rv-a371-5). Test locale a371_row_and_sub_select.
