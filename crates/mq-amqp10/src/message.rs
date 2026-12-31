@@ -671,7 +671,7 @@ mod tests {
     fn properties_have_a_limit_and_stored_ones_are_read() {
         let of = |n: usize| {
             let mut b = BytesMut::new();
-            let all = (0..n).map(|i| (Value::str(&format!("k{i:06}")), Value::str("v"))).collect();
+            let all = (0..n).map(|i| (Value::str(format!("k{i:06}")), Value::str("v"))).collect();
             Value::described(code::APPLICATION_PROPERTIES, Value::Map(all)).encode(&mut b);
             b.freeze()
         };
