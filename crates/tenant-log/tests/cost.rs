@@ -171,3 +171,35 @@ async fn a_database_that_loads_much_does_not_hold_the_others_up() {
         worst = committing => assert!(worst < Duration::from_millis(300), "{worst:?}"),
     }
 }
+
+/// The frames of one that commits little are in many segments, a request each to read back: a flush or a close would keep its clients
+/// waiting for them. So they stay in memory, however much another one writes.
+#[tokio::test(start_paused = true)]
+async fn who_commits_little_reads_nothing_back() {
+    let log = node(&Bucket::new(4, S3)).await;
+    let day = Duration::from_secs(86_400);
+    for id in ["kv/much", "kv/little"] {
+        log.create(id, state(0, &[]), day).await.unwrap();
+    }
+    let (much, little) = (log.open("kv/much").await.unwrap().tenant, log.open("kv/little").await.unwrap().tenant);
+    // More than all that stays in memory, and what of that a large one would leave free.
+    for bytes in std::iter::repeat_n(1 << 20, 80).chain(std::iter::repeat_n(66 << 10, 20)) {
+        much.durable(much.append(&[&vec![7; bytes]]).unwrap()).await.unwrap();
+    }
+    let commits = async || {
+        let mut last = 0;
+        for _ in 0..300 {
+            last = little.append(&[&[1; 400]]).unwrap();
+            little.durable(last).await.unwrap();
+        }
+        last
+    };
+    let last = commits().await;
+    assert!(little.backlog().1 > 250, "{:?}", little.backlog());
+    let gets = log.stats().gets;
+    little.advance(state(last, &[])).await.unwrap();
+    assert_eq!(log.stats().gets - gets, 0, "a flush read frames back");
+    commits().await;
+    little.close().await.unwrap();
+    assert_eq!(log.stats().gets - gets, 0, "a close read frames back");
+}

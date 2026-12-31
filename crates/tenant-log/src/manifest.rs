@@ -162,19 +162,28 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// `raw`, unless more than `limit` is held already.
+    /// What one takes beside its frames, about.
+    const BESIDE: usize = 128;
+
+    /// Of a piece that is in memory anyway.
+    fn whole(raw: Bytes) -> Arc<Self> {
+        Arc::new(Self { held: Arc::new(AtomicUsize::new(raw.len() + Self::BESIDE)), raw })
+    }
+
+    /// A copy of `raw`, whose own memory may be larger, unless that made more than `limit`.
     pub fn new(raw: &Bytes, held: &Arc<AtomicUsize>, limit: usize) -> Option<Arc<Self>> {
-        if held.fetch_add(raw.len(), Relaxed) + raw.len() > limit {
-            held.fetch_sub(raw.len(), Relaxed);
+        let size = raw.len() + Self::BESIDE;
+        if held.fetch_add(size, Relaxed) + size > limit {
+            held.fetch_sub(size, Relaxed);
             return None;
         }
-        Some(Arc::new(Self { raw: raw.clone(), held: held.clone() }))
+        Some(Arc::new(Self { raw: Bytes::copy_from_slice(raw), held: held.clone() }))
     }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.held.fetch_sub(self.raw.len(), Relaxed);
+        self.held.fetch_sub(self.raw.len() + Self::BESIDE, Relaxed);
     }
 }
 
@@ -191,7 +200,7 @@ impl Piece {
 
     /// Frames about to be stored.
     pub fn waiting(b: &segment::Batch) -> Self {
-        let kept = Kept::new(&b.raw, &Default::default(), usize::MAX);
+        let kept = Some(Kept::whole(b.raw.clone()));
         Self { first: b.first, last: b.last, ms: b.ms, bytes: b.raw.len() as u64, place: Place::Memory, kept }
     }
 
