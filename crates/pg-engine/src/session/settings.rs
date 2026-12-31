@@ -560,6 +560,8 @@ struct Derived {
     planner: std::sync::OnceLock<(crate::sql::paths::Gucs, crate::sql::paths::parallel::ParCfg)>,
     /// The joins' settings (`joins::JoinGucs::read`), read on first use as `planner` is.
     joins: std::sync::OnceLock<crate::sql::joins::JoinGucs>,
+    /// What every call of a function reads, read on first use as `planner` is.
+    calls: std::sync::OnceLock<Calls>,
     /// parallel_leader_participation off: a Gather's part runs in the workers alone, whose
     /// locks end with them (`exec::parallel_part`).
     workers_alone: bool,
@@ -567,6 +569,48 @@ struct Derived {
     forced_parallel: bool,
     /// What every message or statement reads (`Settings::hot`).
     hot: Hot,
+}
+
+/// The settings a function's call reads, by value: worked out once per change of the settings, not looked up by name for each call.
+#[derive(Clone, Copy)]
+pub(crate) struct Calls {
+    /// track_functions: whether calls of functions in a procedural language are counted, and of those in SQL and C.
+    pub track_pl: bool,
+    pub track_all: bool,
+    pub extra: ExtraChecks,
+    /// plpgsql.check_asserts.
+    pub asserts: bool,
+}
+
+/// `plpgsql.extra_errors` / `plpgsql.extra_warnings`: for each check, `Some(true)` when it's an error, `Some(false)` when a warning.
+#[derive(Clone, Copy)]
+pub(crate) struct ExtraChecks {
+    pub shadowed_variables: Option<bool>,
+    pub too_many_rows: Option<bool>,
+    pub strict_multi_assignment: Option<bool>,
+}
+
+impl ExtraChecks {
+    fn read(s: &Settings) -> ExtraChecks {
+        let has = |name: &str, check: &str| {
+            let v = s.get_str(name).unwrap_or_default();
+            v.eq_ignore_ascii_case("all") || v.split(',').any(|t| t.trim().trim_matches('"').eq_ignore_ascii_case(check))
+        };
+        let level = |check: &str| {
+            if has("plpgsql.extra_errors", check) {
+                Some(true)
+            } else if has("plpgsql.extra_warnings", check) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        ExtraChecks {
+            shadowed_variables: level("shadowed_variables"),
+            too_many_rows: level("too_many_rows"),
+            strict_multi_assignment: level("strict_multi_assignment"),
+        }
+    }
 }
 
 /// The settings every protocol message or statement reads, by value: worked out once per
@@ -1514,6 +1558,19 @@ impl Settings {
         *self.derived().joins.get_or_init(|| read(self))
     }
 
+    /// What a function's call reads.
+    pub(crate) fn calls(&self) -> Calls {
+        *self.derived().calls.get_or_init(|| {
+            let track = self.get_str("track_functions");
+            Calls {
+                track_pl: matches!(track, Some("all" | "pl")),
+                track_all: track == Some("all"),
+                extra: ExtraChecks::read(self),
+                asserts: !matches!(self.get_str("plpgsql.check_asserts"), Some("off" | "false")),
+            }
+        })
+    }
+
     fn derived(&self) -> &Derived {
         self.derived.0.get_or_init(|| {
             static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1552,6 +1609,7 @@ impl Settings {
                 path_memo: PathMemo::default(),
                 planner: std::sync::OnceLock::new(),
                 joins: std::sync::OnceLock::new(),
+                calls: std::sync::OnceLock::new(),
                 default_txn: (
                     self.get_str("default_transaction_isolation")
                         .and_then(crate::txn::Isolation::parse)

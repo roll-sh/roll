@@ -61,7 +61,7 @@ pub(crate) fn mark_loaded(ctx: &ExecCtx) {
 /// (`plpgsql.extra_warnings`) go to the client.
 pub fn validate_function(ctx: &ExecCtx, f: &Function, sql: &str) -> Result<()> {
     mark_loaded(ctx);
-    let (shadow, _, _) = extra_checks(ctx);
+    let shadow = ctx.sess.settings.borrow().calls().extra.shadowed_variables;
     let spec = function_spec(f, true, shadow);
     // Trigger functions take their arguments from the trigger.
     if spec.trigger != compile::Trigger::None && !f.args.is_empty() {
@@ -543,33 +543,6 @@ fn compile_spec_warned(ctx: &ExecCtx, f: &Function, pseudo_array: bool) -> Resul
         )));
     }
     Ok(warned)
-}
-
-/// `plpgsql.extra_errors` / `plpgsql.extra_warnings`: for each of shadowed_variables,
-/// too_many_rows and strict_multi_assignment, `Some(true)` when it's an error, `Some(false)`
-/// when a warning.
-fn extra_checks(ctx: &ExecCtx) -> (Option<bool>, Option<bool>, Option<bool>) {
-    let st = ctx.sess.settings.borrow();
-    let has = |name: &str, check: &str| {
-        let v = st.get_raw(name).unwrap_or_default();
-        v.eq_ignore_ascii_case("all")
-            || v.split(',')
-                .any(|t| t.trim().trim_matches('"').eq_ignore_ascii_case(check))
-    };
-    let level = |check: &str| {
-        if has("plpgsql.extra_errors", check) {
-            Some(true)
-        } else if has("plpgsql.extra_warnings", check) {
-            Some(false)
-        } else {
-            None
-        }
-    };
-    (
-        level("shadowed_variables"),
-        level("too_many_rows"),
-        level("strict_multi_assignment"),
-    )
 }
 
 /// What compiling a function knows of it: its parameters and result.
@@ -1162,10 +1135,8 @@ fn sql_fn_custom(
     if args.is_empty() {
         return Ok(false);
     }
-    match ctx.sess.settings.borrow().get_str("plan_cache_mode") {
-        Some("force_generic_plan") => return Ok(false),
-        Some("force_custom_plan") => return Ok(true),
-        _ => {}
+    if let Some(custom) = ctx.sess.settings.borrow().hot().force_custom {
+        return Ok(custom);
     }
     let key = (f.oid, stmt);
     let (known, avg) = {
@@ -2729,7 +2700,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         ret: DataType,
         returns_set: bool,
     ) -> Self {
-        let (_, too_many_rows, strict_multi) = extra_checks(ctx);
+        let extra = ctx.sess.settings.borrow().calls().extra;
         Interp {
             ctx,
             resynced: RefCell::new(None),
@@ -2758,8 +2729,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             last_sql: None,
             last_using: Vec::new(),
             strict_params: routine.options.strict_params,
-            too_many_rows,
-            strict_multi,
+            too_many_rows: extra.too_many_rows,
+            strict_multi: extra.strict_multi_assignment,
             ret_val: None,
             ret_ty: None,
             unset: HashMap::new(),
@@ -3045,10 +3016,8 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// choose_custom_plan for statement `id`, whose generic plan is `generic`.
     fn custom_plan(&self, id: usize, generic: &Arc<Plan>) -> Result<bool> {
-        match self.cx().sess.settings.borrow().get_str("plan_cache_mode") {
-            Some("force_generic_plan") => return Ok(false),
-            Some("force_custom_plan") => return Ok(true),
-            _ => {}
+        if let Some(custom) = self.cx().sess.settings.borrow().hot().force_custom {
+            return Ok(custom);
         }
         let (custom, avg, known) = self.with_plans(id, |p| {
             let known = p
@@ -3182,7 +3151,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let (sig, quals, aliases) = self.signature();
         let cat = self.cx().catalog();
         // Row-level security binds policies for the current role into plans.
-        let row_security = self.cx().sess.settings.borrow().get_raw("row_security");
+        let row_security = self.cx().sess.settings.borrow().hot().row_security;
         // Transition tables bind as relations, so their shapes are part of the plan.
         let enrs: Vec<_> = self
             .ctx
@@ -4711,13 +4680,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             StmtKind::Raise(r) => self.raise(r)?,
             StmtKind::Assert { cond, message } => {
-                let on = self
-                    .ctx
-                    .sess
-                    .settings
-                    .borrow()
-                    .get_raw("plpgsql.check_asserts")
-                    .is_none_or(|v| v != "off" && v != "false");
+                let on = self.ctx.sess.settings.borrow().calls().asserts;
                 if on && !self.eval_bool(cond)? {
                     let msg = match message {
                         Some(m) => self
