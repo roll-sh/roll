@@ -8,15 +8,21 @@
 //! `thread_state` holds the orchestrator's private per-thread state (native conversation ids,
 //! pending handoffs) that is never mirrored.
 //!
+//! Most of the file is what finished steps did (commands and their output), which is hardly read
+//! again: a finished node or run is kept compressed ([`keep`]), and what deletes free goes back to
+//! the disk ([`Store::tidy`]).
+//!
 //! A write commits before its `on_commit` callback runs, and the callback runs under the store's
 //! lock: the orchestrator broadcasts there, so subscribers see upserts in `seq` order and never
 //! see one that isn't durable.
 
-use agent_proto::{Entity, EntityKind, Reply, Stamped, ThreadId};
+use agent_proto::{Entity, EntityKind, NodeStatus, Reply, Stamped, ThreadId};
 use anyhow::Context;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::{Type, Value, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -43,7 +49,23 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE receipts (sender TEXT NOT NULL, id TEXT NOT NULL, reply TEXT, at INTEGER NOT NULL, PRIMARY KEY (sender, id));",
     // The daemon's own settings (`machine` = the machine's settings, set from roll).
     "CREATE TABLE settings (key TEXT PRIMARY KEY, json TEXT NOT NULL);",
+    // `json` is text, or a blob when it's compressed. `open` = 1: a node still running or waiting,
+    // which a start looks for among all there ever were. `unpacked`: records up to this seq may
+    // still be uncompressed from before ([`Store::tidy`] works down from it, then drops it).
+    "ALTER TABLE entities ADD COLUMN open INTEGER NOT NULL DEFAULT 0;
+     UPDATE entities SET open = 1 WHERE kind = 'node' AND removed = 0 AND json_extract(json, '$.status') IN ('running', 'waiting');
+     CREATE INDEX entities_open ON entities (seq) WHERE open = 1;
+     INSERT INTO counters (name, value) SELECT 'unpacked', value FROM counters WHERE name = 'seq';",
 ];
+
+/// Records shorter than this stay text: compressing them saves next to nothing.
+const PACK_FROM: usize = 512;
+/// What one [`Store::tidy`] step compresses at most, so that a write never waits long for it.
+const PACK_ROWS: usize = 64;
+const PACK_BYTES: usize = 1 << 20;
+/// Pages one step gives back to the disk, and how many free ones stay for the next writes.
+const FREE_PAGES: i64 = 16;
+const SPARE_PAGES: i64 = 256;
 
 /// What the store knows about a command id ([`Store::begin_command`]).
 #[derive(Debug, PartialEq)]
@@ -76,6 +98,7 @@ impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         let mut db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         private(path);
+        shrinkable(&db);
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
@@ -101,11 +124,9 @@ impl Store {
         let mut seq = tx.query_row("SELECT value FROM counters WHERE name = 'seq'", [], |r| r.get::<_, i64>(0))? as u64;
         let mut stamped = Vec::with_capacity(entities.len());
         {
-            let mut upsert = tx.prepare_cached(
-                "INSERT INTO entities (kind, id, thread, removed, seq, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (kind, id) DO UPDATE SET
-                     thread = excluded.thread, removed = excluded.removed, seq = excluded.seq, json = excluded.json",
-            )?;
+            // Replaced, not updated: SQLite merges pages left half empty only when a row is deleted.
+            let mut upsert =
+                tx.prepare_cached("INSERT OR REPLACE INTO entities (kind, id, thread, removed, seq, json, open) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
             for entity in entities {
                 seq += 1;
                 let json = serde_json::to_string(&entity)?;
@@ -115,7 +136,8 @@ impl Store {
                     entity.thread().map(|t| t.as_str()),
                     matches!(entity, Entity::Removed(_)),
                     seq as i64,
-                    json,
+                    keep(&entity, json)?,
+                    matches!(&entity, Entity::Node(n) if !ended(n.status)),
                 ])?;
                 stamped.push(Stamped { seq, entity });
             }
@@ -136,7 +158,7 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare_cached("SELECT seq, json FROM entities WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![after as i64, limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map(params![after as i64, limit], |r| Ok((r.get::<_, i64>(0)?, json(r, 1)?)))?;
         let mut out = Vec::new();
         for row in rows {
             let (seq, json) = row?;
@@ -152,7 +174,7 @@ impl Store {
             .query_row(
                 "SELECT json FROM entities WHERE kind = ?1 AND id = ?2 AND removed = 0",
                 params![kind_name(kind), id],
-                |r| r.get(0),
+                |r| json(r, 0),
             )
             .optional()?;
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
@@ -171,15 +193,28 @@ impl Store {
         )
     }
 
+    /// The nodes still running or waiting, oldest change first.
+    pub fn open_nodes(&self) -> anyhow::Result<Vec<Entity>> {
+        self.query("SELECT json FROM entities WHERE open = 1 ORDER BY seq", [])
+    }
+
     fn query(&self, sql: &str, params: impl rusqlite::Params) -> anyhow::Result<Vec<Entity>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(sql)?;
-        let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params, |r| json(r, 0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(serde_json::from_str(&row?)?);
         }
         Ok(out)
+    }
+
+    /// One short step of keeping the file small: compresses some of the records an older roll wrote
+    /// as text, newest first, and once there are none gives some free pages back to the disk.
+    /// `false`: there's nothing left to do. A record keeps its `seq`: nothing is mirrored again.
+    pub fn tidy(&self) -> anyhow::Result<bool> {
+        let mut db = self.db();
+        Ok(pack_older(&mut db)? || give_back(&db)?)
     }
 
     /// Looks a command up by who sent it and its id, and records it as started when it is new,
@@ -319,6 +354,111 @@ fn private(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+fn ended(status: NodeStatus) -> bool {
+    !matches!(status, NodeStatus::Running | NodeStatus::Waiting)
+}
+
+/// How a record's JSON is stored: compressed once a node or a run is over (one that streams is
+/// written twice a second, and threads and projects are read all the time).
+fn keep(entity: &Entity, json: String) -> std::io::Result<Value> {
+    let over = match entity {
+        Entity::Node(n) => ended(n.status),
+        Entity::Run(r) => r.status.is_terminal(),
+        _ => false,
+    };
+    if !over || json.len() < PACK_FROM {
+        return Ok(Value::Text(json));
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(json.as_bytes())?;
+    let packed = z.finish()?;
+    Ok(if packed.len() < json.len() { Value::Blob(packed) } else { Value::Text(json) })
+}
+
+/// A record's JSON as [`keep`] stored it.
+fn json(row: &Row<'_>, column: usize) -> rusqlite::Result<String> {
+    let ValueRef::Blob(packed) = row.get_ref(column)? else { return row.get(column) };
+    let mut json = String::new();
+    flate2::read::ZlibDecoder::new(packed)
+        .read_to_string(&mut json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, Type::Blob, Box::new(e)))?;
+    Ok(json)
+}
+
+fn pack_older(db: &mut Connection) -> anyhow::Result<bool> {
+    let tx = db.transaction()?;
+    let Some(mut from) = tx.query_row("SELECT value FROM counters WHERE name = 'unpacked'", [], |r| r.get::<_, i64>(0)).optional()? else {
+        return Ok(false);
+    };
+    {
+        let mut next = tx.prepare_cached("SELECT seq, json FROM entities WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1")?;
+        // Replaced, as in [`Store::put`]: updated, most of the space would stay in half-empty pages.
+        let mut pack = tx.prepare_cached(
+            "INSERT OR REPLACE INTO entities (kind, id, thread, removed, seq, json, open)
+             SELECT kind, id, thread, removed, seq, ?2, open FROM entities WHERE seq = ?1",
+        )?;
+        let mut bytes = 0;
+        for _ in 0..PACK_ROWS {
+            let Some((seq, text)) = next.query_row([from], |r| Ok((r.get::<_, i64>(0)?, json(r, 1)?))).optional()? else {
+                from = 0;
+                break;
+            };
+            from = seq - 1;
+            bytes += text.len();
+            // One this version can't read stays as it is.
+            if let Ok(entity) = serde_json::from_str::<Entity>(&text)
+                && let packed @ Value::Blob(_) = keep(&entity, text)?
+            {
+                pack.execute(params![seq, packed])?;
+            }
+            if bytes >= PACK_BYTES {
+                break;
+            }
+        }
+    }
+    if from > 0 {
+        tx.execute("UPDATE counters SET value = ?1 WHERE name = 'unpacked'", [from])?;
+    } else {
+        tx.execute("DELETE FROM counters WHERE name = 'unpacked'", [])?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+fn give_back(db: &Connection) -> anyhow::Result<bool> {
+    let free = || db.pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0));
+    let before = free()?;
+    if before <= SPARE_PAGES {
+        return Ok(false);
+    }
+    // It frees one page a step, and `execute_batch` takes only the first.
+    let mut stmt = db.prepare(&format!("PRAGMA incremental_vacuum({FREE_PAGES})"))?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    drop(rows);
+    Ok(free()? < before)
+}
+
+/// Lets the file give free pages back (`auto_vacuum`), which SQLite decides when a file is made:
+/// one from before is rebuilt once. That needs room for a second copy, so on a full disk it stays
+/// as it is until a later start.
+fn shrinkable(db: &Connection) {
+    const INCREMENTAL: i64 = 2;
+    let set = || -> rusqlite::Result<()> {
+        if db.pragma_query_value(None, "auto_vacuum", |r| r.get::<_, i64>(0))? == INCREMENTAL {
+            return Ok(());
+        }
+        db.pragma_update(None, "auto_vacuum", INCREMENTAL)?;
+        if db.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))? > 0 {
+            db.execute("VACUUM", [])?;
+        }
+        Ok(())
+    };
+    if let Err(e) = set() {
+        tracing::warn!("agent.db can't give space back yet: {e}");
+    }
 }
 
 fn migrate(db: &mut Connection) -> anyhow::Result<()> {
