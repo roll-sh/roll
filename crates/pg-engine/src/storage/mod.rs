@@ -33,7 +33,7 @@ pub mod walk;
 
 use crate::error::{Result, internal};
 use bytes::Bytes;
-use cache::BlockCache;
+use cache::{BlockCache, CachedBlock};
 #[cfg(test)]
 use crossbeam_skiplist::SkipMap;
 use parking_lot::Mutex;
@@ -3914,7 +3914,7 @@ impl Store {
         let mut dead = f.dead().cloned().unwrap_or_default();
         let before = dead.count();
         // (The block of `f` read last, and the place in it.)
-        let mut cur: Option<(usize, sst::Block)> = None;
+        let mut cur: Option<(usize, CachedBlock)> = None;
         let mut pos = sst::BlockPos::default();
         let mut uk: Vec<u8> = Vec::new();
         while let Some(i) = merge.min()? {
@@ -3944,7 +3944,7 @@ impl Store {
             match &cur {
                 Some((cb, blk)) if *cb == b => blk.seek_on(&uk, &mut pos),
                 _ => {
-                    let blk = f.raw_block(b)?;
+                    let blk = f.whole_block(b)?;
                     blk.seek(&uk, &mut pos);
                     cur = Some((b, blk));
                 }
@@ -3957,7 +3957,7 @@ impl Store {
                     if b >= f.block_count() {
                         break;
                     }
-                    let blk = f.raw_block(b)?;
+                    let blk = f.whole_block(b)?;
                     blk.at(0, &mut pos);
                     cur = Some((b, blk));
                     continue;
@@ -4005,7 +4005,7 @@ impl Store {
         let mut dead = f.dead().cloned().unwrap_or_default();
         let before = dead.count();
         // (The block of `f` read last, and the place in it.)
-        let mut cur: Option<(usize, sst::Block)> = None;
+        let mut cur: Option<(usize, CachedBlock)> = None;
         let mut pos = sst::BlockPos::default();
         let mut uk: Vec<u8> = Vec::new();
         loop {
@@ -4043,7 +4043,7 @@ impl Store {
             match &cur {
                 Some((cb, blk)) if *cb == b => blk.seek_on(&uk, &mut pos),
                 _ => {
-                    let blk = f.raw_block(b)?;
+                    let blk = f.whole_block(b)?;
                     blk.seek(&uk, &mut pos);
                     cur = Some((b, blk));
                 }
@@ -4056,7 +4056,7 @@ impl Store {
                     if b >= f.block_count() {
                         break;
                     }
-                    let blk = f.raw_block(b)?;
+                    let blk = f.whole_block(b)?;
                     blk.at(0, &mut pos);
                     cur = Some((b, blk));
                     continue;
@@ -9118,10 +9118,39 @@ mod tests {
             end.extend_from_slice(&[0xFF; 9]);
             let horizon = s.gc_horizon();
             let runs: Vec<&Arc<SstReader>> = view.l0.iter().collect();
+            // (Every other block in the cache: marked by what it holds as by the file.)
+            assert_eq!(f.blocks_cached(), 0);
+            let cached = (0..f.block_count()).step_by(2).inspect(|&i| drop(f.block(i).unwrap())).count();
+            let used = s.opts.cache.used_bytes();
             let (Marked::Dead(fast), Marked::Dead(slow)) = (s.mark_runs(&f, &runs, &lo, &end, horizon).unwrap(), s.mark_merged(&f, &view.l0, &lo, &end, horizon).unwrap()) else {
                 panic!("index {index}: not marked")
             };
             assert_eq!(fast.dead(), slow.dead(), "index {index}");
+            // They went over to the marked file (the first), each as a reader of the file alone
+            // has it; and over again where the next set adds none to a block.
+            let read = |f: &SstReader| -> Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+                let block = |i| {
+                    let (b, mut pos) = (f.block(i).unwrap(), sst::BlockPos::default());
+                    let mut out = Vec::new();
+                    b.at(0, &mut pos);
+                    while pos.index() < b.len() {
+                        out.push((pos.key().to_vec(), b.value_ref(&pos).map(<[u8]>::to_vec)));
+                        b.step(&mut pos);
+                    }
+                    out
+                };
+                (0..f.block_count()).map(block).collect()
+            };
+            let afresh = |f: &SstReader| read(&SstReader::open(dir.path(), f.meta.clone(), BlockCache::new(1 << 20)).unwrap());
+            assert!(cached > 2 && fast.blocks_cached() == cached, "index {index}: {} of {cached}", fast.blocks_cached());
+            assert!(f.blocks_cached() == 0 && s.opts.cache.used_bytes() <= used + (16 << 10), "index {index}: in their stead");
+            assert_eq!(read(&fast), afresh(&fast), "index {index}");
+            let mut more = fast.dead().unwrap().clone();
+            let last = fast.block_count() - 1;
+            more.add(last, 0);
+            let more = fast.with_dead(dir.path(), &more, 9).unwrap();
+            assert!(more.blocks_cached() + 1 >= fast.block_count(), "index {index}");
+            assert_eq!(read(&more), afresh(&more), "index {index}");
             // (A deleted row with an older version: both go.)
             let gone = |i: &u32| if i.is_multiple_of(3) { *i < n / 2 } else { i % 4 == 1 };
             let deleted = (0..n).filter(gone).count() as u64;

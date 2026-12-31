@@ -251,6 +251,42 @@ impl BlockCache {
         s.bytes += size;
     }
 
+    /// Block `block` of `file` out of the cache, and whether it was read since the hand passed
+    /// it: for the same block of another file (`put_back`). None: not there, or a bulk read's
+    /// alone (in the ring).
+    pub(super) fn take_out(&self, file: u64, block: u32) -> Option<(CachedBlock, bool)> {
+        let key = (file, block);
+        let mut s = self.shard(file, block).write();
+        if !s.map.contains_key(&key) || s.ring.contains(&key) {
+            return None;
+        }
+        // (The clock's hand passes over a key without its block.)
+        let e = s.map.remove(&key)?;
+        s.bytes -= e.size;
+        Some((e.block, e.referenced.into_inner()))
+    }
+
+    /// A block `take_out` gave, or what became of it, as `block` of `file`, where there is room
+    /// for it: it pushes none out. False: there isn't.
+    pub(super) fn put_back(&self, file: u64, block: u32, b: CachedBlock, size: usize, referenced: bool) -> bool {
+        let mut s = self.shard(file, block).write();
+        let tables = s.held() - s.bytes;
+        if s.map.contains_key(&(file, block)) || s.bytes + tables + size > self.capacity_per_shard {
+            return false;
+        }
+        s.map.insert((file, block), Entry { block: b, size, referenced: AtomicBool::new(referenced) });
+        s.clock.push((file, block));
+        s.bytes += size;
+        true
+    }
+
+    /// `buffer` where a piece is free without evicting a block.
+    pub(super) fn free_buffer(&self, file: u64, block: u32, len: usize) -> Option<Buf> {
+        let a = &self.arenas[Self::shard_of(file, block)];
+        a.piece_bytes(len)?;
+        a.take(len)
+    }
+
     /// Drop every block of a closed file.
     pub fn forget_file(&self, file: u64) {
         for shard in &self.shards {

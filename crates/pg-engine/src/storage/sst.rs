@@ -5896,17 +5896,64 @@ impl SstReader {
     }
 
     /// The file read again with `dead` as its dead-entry set, written to its file of
-    /// generation `generation` (made durable before a manifest names it): its blocks are read
-    /// afresh, under a cache id of its own, so none of this reader's cached ones is read.
+    /// generation `generation` (made durable before a manifest names it), under a cache id of
+    /// its own: what it reads is without `dead`. This reader's cached blocks go over to it so.
     pub fn with_dead(&self, dir: &Path, dead: &DeadSet, generation: u64) -> Result<SstReader> {
         let path = dead_path(dir, self.meta.id, generation);
         super::fileio::sync(|| super::durable::replace(&path, &dead.encode(), true))?;
         let mut meta = self.meta.clone();
         meta.dv = Some(generation);
         meta.dead = dead.count();
-        SstReader::open(dir, meta, self.cache.clone()).inspect_err(|_| {
+        let marked = SstReader::open(dir, meta, self.cache.clone()).inspect_err(|_| {
             let _ = super::durable::remove_file(&path);
-        })
+        })?;
+        self.carry_cached(&marked);
+        Ok(marked)
+    }
+
+    /// The blocks the cache has of this reader become `marked`'s, the same file with more entries
+    /// dead, as it would read them: a block's bytes needn't be read and decompressed again for
+    /// the entries it lost. Each in its old one's stead, pushing none out.
+    fn carry_cached(&self, marked: &SstReader) {
+        if !self.legacy.is_empty() {
+            return;
+        }
+        for i in 0..self.block_count() {
+            let set = |r: &SstReader| r.dead().and_then(|d| d.block(i)).map(<[u64]>::to_vec);
+            let (was, is) = (set(self), set(marked));
+            // (Without the entries dead before, the others are in other places.)
+            if was.is_some() && was != is {
+                continue;
+            }
+            let Some((b, referenced)) = self.cache.take_out(self.cache_id, i as u32) else { continue };
+            let b = match is.filter(|_| was.is_none()) {
+                Some(dead) => {
+                    let left = b.without(&dead);
+                    drop(b);
+                    let Some(buf) = self.cache.free_buffer(marked.cache_id, i as u32, left.data.len()) else { continue };
+                    Arc::new(left.moved_to(buf))
+                }
+                None => b,
+            };
+            let size = b.mem_bytes();
+            self.cache.put_back(marked.cache_id, i as u32, b, size, referenced);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocks_cached(&self) -> usize {
+        (0..self.block_count()).filter(|&i| self.cache.contains(self.cache_id, i as u32)).count()
+    }
+
+    /// Block `i` with its dead entries in their places (`raw_block`), the cached one where it is
+    /// that: one with none dead.
+    pub fn whole_block(&self, i: usize) -> Result<CachedBlock> {
+        if self.legacy.is_empty() && self.dead().is_none_or(|d| d.block(i).is_none())
+            && let Some(b) = self.cache.get(self.cache_id, i as u32)
+        {
+            return Ok(b);
+        }
+        self.raw_block(i).map(Arc::new)
     }
 
     /// Its dead entries (None: none).
