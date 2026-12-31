@@ -45,7 +45,7 @@ pub struct PersonHold {
     pub end: CancellationToken,
 }
 
-/// When a request that opens a stream came in, for [`Apps::person_end`]: now, less a margin for a
+/// When a request that opens a stream came in, for [`Apps::end_for`]: now, less a margin for a
 /// forward to the service's owner and for clocks between nodes. A cut-off ends everything of the
 /// person's opened up to then; anything they open later was let in after it by the gate.
 pub(crate) fn asked_at() -> i64 {
@@ -78,20 +78,6 @@ impl Apps {
         let id = self.held.next.fetch_add(1, Ordering::Relaxed);
         self.held.open.lock().insert(id, Open { person: person.to_string(), opened, end: end.clone() });
         PersonHold { id, held: self.held.clone(), end }
-    }
-
-    /// A stream's end for its person, if a person opened it: `gone` (the service's own end) or
-    /// their cut-off, whichever comes first. The hold is kept while the stream runs.
-    /// `asked` is when the request came in ([`asked_at`]), not when its target was found: a wake
-    /// can take minutes, and a cut-off in between must still end it.
-    pub(crate) fn person_end(&self, person: Option<&str>, gone: CancellationToken, asked: i64) -> (CancellationToken, Option<PersonHold>) {
-        match person {
-            Some(p) => {
-                let end = gone.child_token();
-                (end.clone(), Some(self.hold_person(p, asked, end)))
-            }
-            None => (gone, None),
-        }
     }
 
     /// `person` was cut off now (roll-access recorded it for every node): what they hold open on

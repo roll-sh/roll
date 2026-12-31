@@ -88,7 +88,10 @@ export function TerminalScreen({ session, link, onEnded, className = "h-[440px] 
       const stop = l.follow({
         onChunk: (b) => term.write(b),
         onReset: () => term.reset(),
-        onClosed: () => ended.current(),
+        onClosed: (why) => {
+          if (why) term.write(`\r\n${why}\r\n`);
+          ended.current();
+        },
       });
 
       // Keys: one POST per few milliseconds, in order.
