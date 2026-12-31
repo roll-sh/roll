@@ -607,10 +607,10 @@ export interface AccessKey {
 
 /** The account's keys and roles limited to the name of a bucket that was just deleted: a new one of that name would be theirs too. */
 export interface NamedBy {
-  /** For that bucket alone. */
+  /** For that bucket alone, and only for who may list keys. */
   keys: { id: string; name: string }[];
   roles: string[];
-  /** How many are for several buckets. Whose those are isn't the bucket's to say. */
+  /** How many there are besides. Whose those are isn't the bucket's to say. */
   others: number;
 }
 
@@ -619,7 +619,7 @@ export function saysNamedBy(bucket: string, by: NamedBy | undefined): string | n
   const who = [
     ...by.keys.map((k) => `key ${k.name}`),
     ...by.roles.map((r) => `role ${r}`),
-    ...(by.others ? [`${by.others} more for several buckets`] : []),
+    ...(by.others ? [`${by.others}${by.keys.length + by.roles.length ? " more" : ""} ${by.others === 1 ? "key or role" : "keys or roles"}`] : []),
   ];
   if (!who.length) return null;
   const list = new Intl.ListFormat("en-US").format(who.length > 6 ? [...who.slice(0, 5), `${who.length - 5} more`] : who);

@@ -327,11 +327,10 @@ pub(crate) async fn guard(State(c): State<AppState>, req: Request, next: Next) -
             return error(e);
         }
     }
+    // (Asked as S3 Control's ListAccessPoints asks it: of no bucket.)
     let lists = method == Method::GET
         && route == "/v1/storage/buckets/{name}"
-        && path.rsplit('/').next().and_then(|b| s3_proto::http::percent_decode_utf8(b).ok()).is_some_and(|b| {
-            signed.authorize(&s, s3_server::console::Origin { peer: ip, user_agent: ua.as_deref() }, "s3:ListAccessPoints", Some(&b), None, true).is_ok()
-        });
+        && signed.authorize(&s, s3_server::console::Origin { peer: ip, user_agent: ua.as_deref() }, "s3:ListAccessPoints", None, None, true).is_ok();
     let mut req = Request::from_parts(parts, body);
     if lists {
         req.extensions_mut().insert(ListsAccessPoints);

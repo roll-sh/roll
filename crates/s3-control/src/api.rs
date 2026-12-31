@@ -277,7 +277,14 @@ struct DeleteQuery {
     object_lambda: String,
 }
 
-async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
+/// Whether the request may list the product's keys, as `GET /v1/storage/keys` is decided: a grant for some buckets may not.
+fn lists_keys(ext: &axum::http::Extensions) -> bool {
+    use roll_auth::scope::{Action, Outcome, Target};
+    let storage = Target::Product { product: "storage".into() };
+    [roll_auth::Grant::on(ext), roll_auth::SessionGrant::on(ext)].into_iter().flatten().all(|g| g.scope.outcome(&storage, Action::Read) == Outcome::Allow)
+}
+
+async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, ext: axum::http::Extensions, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
     c.bucket_in(&a, &name)?;
     if q.force && c.mfa_delete(&name)? {
         return Err(ControlError::Conflict(format!("bucket {name} has MFA Delete on: its versions can only be deleted through the S3 API with x-amz-mfa")));
@@ -291,8 +298,8 @@ async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<ax
         v["access_points"] = json!(went);
     }
     // (The bucket is gone, whatever comes of looking. The account's keys aren't an IAM user's to see.)
-    if user.is_none()
-        && let Ok(Some(by)) = c.named_by(&a, &name)
+    if ext.get::<crate::console::Caller>().is_none()
+        && let Ok(Some(by)) = c.named_by(&a, &name, lists_keys(&ext))
     {
         v["named_by"] = by;
     }

@@ -111,7 +111,13 @@ impl T {
 /// `t`'s API as the gate hands a scoped token's request on: with its grant, and what it may do
 /// beside the route's own action.
 async fn as_grant(t: &T, may: Option<roll_auth::scope::Action>) -> String {
-    let grant = roll_auth::Grant { id: "tok_1".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::default(), user: None, ask_otherwise: false, consented: false };
+    as_scope(t, Value::Null, may).await
+}
+
+/// [`as_grant`], with the grant's rules.
+async fn as_scope(t: &T, rules: Value, may: Option<roll_auth::scope::Action>) -> String {
+    let scope: Option<roll_auth::scope::Scope> = serde_json::from_value(rules).unwrap();
+    let grant = roll_auth::Grant { id: "tok_1".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope.unwrap_or_default()), user: None, ask_otherwise: false, consented: false };
     let control = Control::new(t.store.clone(), ControlConfig::local(t.s3.clone())).await.unwrap();
     let mut app = s3_control::api::router(control).layer(axum::Extension(grant));
     if let Some(a) = may {
@@ -271,6 +277,15 @@ async fn a_deleted_bucket_says_who_is_limited_to_its_name() {
     let gone = t.ok("DELETE", "/v1/storage/buckets/photos", None).await;
     assert_eq!(gone, json!({ "deleted": "photos", "named_by": { "keys": [{ "id": ids[0], "name": "app" }], "roles": ["r-app"], "others": 2 } }));
     assert_eq!(t.ok("GET", "/v1/storage/keys", None).await.as_array().unwrap().len(), 4, "they stay");
+
+    // A token hears their names if it may list keys, which one for some buckets may not.
+    let rule = |resources: Value| json!([{ "product": "storage", "resources": resources, "actions": { "read": "allow", "delete": "allow" } }]);
+    for (resources, by) in [(json!(["photos"]), json!({ "keys": [], "roles": [], "others": 4 })), (json!("*"), gone["named_by"].clone())] {
+        t.bucket("photos").await;
+        let api = as_scope(&t, rule(resources.clone()), None).await;
+        let r = t.http.delete(format!("{api}/v1/storage/buckets/photos")).send().await.unwrap();
+        assert_eq!(r.json::<Value>().await.unwrap()["named_by"], by, "{resources}");
+    }
 }
 
 #[tokio::test]

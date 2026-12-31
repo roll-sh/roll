@@ -579,10 +579,10 @@ impl Control {
     }
 
     /// The account's keys and roles that are limited to bucket `name`, now that it's gone: a new bucket of that name would be theirs too.
-    /// Those for this bucket alone by name; of those for several only how many, whose they are isn't this bucket's to say. `None`: there
-    /// are none.
-    pub(crate) fn named_by(&self, account: &str, name: &str) -> Result<Option<Value>> {
-        let limited = |buckets: &Option<Vec<String>>| buckets.as_ref().filter(|b| b.iter().any(|n| n == name)).map(|b| b.iter().all(|n| n == name));
+    /// Those for this bucket alone by name, if the caller may list keys (`names`); of all others only how many, whose they are isn't this
+    /// bucket's to say. `None`: there are none.
+    pub(crate) fn named_by(&self, account: &str, name: &str, names: bool) -> Result<Option<Value>> {
+        let limited = |buckets: &Option<Vec<String>>| buckets.as_ref().filter(|b| b.iter().any(|n| n == name)).map(|b| names && b.iter().all(|n| n == name));
         let (mut keys, mut roles, mut others) = (Vec::new(), Vec::new(), 0);
         // (An IAM user's key goes by the user's policies.)
         for k in self.keys(account)?.iter().filter(|k| k.user.is_none()) {

@@ -978,7 +978,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Storage) -> anyhow::Result<()> {
                 let roles = by["roles"].as_array().into_iter().flatten().map(|r| format!("role {}", s(r)));
                 let mut who: Vec<String> = keys.chain(roles).collect();
                 match by["others"].as_u64() {
-                    Some(n) if n > 0 => who.push(format!("{n} for several buckets")),
+                    Some(n) if n > 0 => who.push(format!("{n}{} key{} or role{}", if who.is_empty() { "" } else { " more" }, if n == 1 { "" } else { "s" }, if n == 1 { "" } else { "s" })),
                     _ => {}
                 }
                 if !who.is_empty() {

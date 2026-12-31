@@ -1468,9 +1468,10 @@ DELETE /v1/storage/buckets/{name}?force=true&access_points=a,b&object_lambda=c
                                                    unless each is named here: they go in the same write,
                                                    and the answer says which went. named_by: the
                                                    account's keys and roles limited to this name, which a
-                                                   new bucket of that name would be open to; those for
-                                                   several buckets are only counted. Not for an IAM user,
-                                                   and missing if there are none)
+                                                   new bucket of that name would be open to. Named are
+                                                   those for this bucket alone, if the caller may list
+                                                   keys; all others are only counted. Not for an IAM
+                                                   user, and missing if there are none)
 POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket & { left_out?: ["public" | "policy"] }
                                                    (left_out: only of a parent with a policy. "public": the
                                                    parent is public, the branch starts private; "policy":
