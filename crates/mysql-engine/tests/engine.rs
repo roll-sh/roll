@@ -1492,7 +1492,7 @@ async fn a_full_database_reads_and_makes_room() {
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE u LIKE t; CREATE TABLE r (id INT) PARTITION BY HASH (id) PARTITIONS 2; INSERT INTO r VALUES (1), (2)").await;
     assert_eq!(c.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
-    s.engine.may_grow(false);
+    s.engine.may_grow(Some(0));
     for (sql, table) in [
         ("INSERT INTO t VALUES (5, 5)", "t"), ("REPLACE INTO t VALUES (1, 5)", "t"), ("INSERT INTO u SELECT * FROM t", "u"), ("UPDATE t SET v = 0", "t"), ("INSERT INTO t VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 9", "t"),
     ] {
@@ -1508,8 +1508,42 @@ async fn a_full_database_reads_and_makes_room() {
         let said = c.run(sql).await;
         assert!(!said.starts_with("1114"), "{sql}: {said}");
     }
-    s.engine.may_grow(true);
+    s.engine.may_grow(None);
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
+}
+
+/// What is left of an account's storage is an end that a statement comes to in the middle: nothing of it stays, and its transaction goes on.
+#[tokio::test]
+async fn a_database_grows_by_what_is_left() {
+    let s = Server::start().await;
+    let (mut c, mut d) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    for c in [&mut c, &mut d] {
+        c.run("SET cte_max_recursion_depth = 5000").await;
+    }
+    // (Without the number that its first row got.)
+    let plain = |said: String| said.lines().map(|l| l.split(" id ").next().unwrap()).collect::<Vec<_>>().join("\n");
+    let rows = |n: u32| format!("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < {n}) SELECT RANDOM_BYTES(1000) FROM r");
+    c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, b BLOB); CREATE TABLE child (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id) ON DELETE SET NULL)").await;
+    assert_eq!(plain(c.run(&format!("INSERT INTO t (b) {}; INSERT INTO child VALUES (1, 1), (2, 2)", rows(200))).await), "ok 200\nok 2");
+    s.engine.may_grow(Some(1 << 20));
+    let full = "1114 The table 't' is full";
+    // Alone it's too large, and with what others have open.
+    assert_eq!(c.run(&format!("INSERT INTO t (b) {}", rows(2000))).await, full);
+    assert_eq!(plain(c.run(&format!("BEGIN; INSERT INTO t (b) {}", rows(600))).await), "ok 0\nok 600");
+    assert_eq!(d.run(&format!("INSERT INTO t (b) {}", rows(600))).await, full);
+    assert_eq!(c.run(&format!("INSERT INTO t (b) {}", rows(600))).await, full);
+    assert_eq!(c.run("SELECT COUNT(*) FROM t; ROLLBACK").await, "800\nok 0");
+    // What was undone is there again for others.
+    assert_eq!(plain(d.run(&format!("INSERT INTO t (b) {}", rows(600))).await), "ok 600");
+    for (sql, table) in [(format!("CREATE TABLE w {}", rows(600)), "w"), ("ALTER TABLE t ADD KEY (b(700))".into(), "t"), ("ALTER TABLE t MODIFY b LONGBLOB".into(), "t"), ("UPDATE t SET b = RANDOM_BYTES(1000)".into(), "t")] {
+        assert_eq!(c.run(&sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    assert_eq!(c.run("SHOW TABLES LIKE 'w'; SELECT COUNT(*) FROM t").await, "800");
+    // It makes room, whatever it changes on its way.
+    s.engine.may_grow(Some(1));
+    assert_eq!(c.run("DELETE FROM t WHERE id = 1; SELECT t FROM child WHERE id = 1; CREATE TABLE fresh (id INT)").await, "ok 1\nNULL\nok 0");
+    s.engine.may_grow(None);
+    assert_eq!(plain(c.run(&format!("INSERT INTO t (b) {}", rows(2000))).await), "ok 2000");
 }
 
 /// What a program's variable, a parameter or a function's answer is given is as strict as a column; what is only
@@ -1734,7 +1768,7 @@ async fn a_database_that_takes_no_writes() {
     c.run("CREATE TEMPORARY TABLE own (id INT)").await;
     let mut none = s.connect(Some("test")).await;
     assert_eq!(none.run("BEGIN; UPDATE t SET v = 9 WHERE id = 99").await, "ok 0\nok 0");
-    s.engine.may_grow(false);
+    s.engine.may_grow(Some(0));
     s.engine.may_write(false);
     assert!(none.run("UPDATE t SET v = 9 WHERE id = 1").await.starts_with("1290 "));
     assert_eq!(none.run("ROLLBACK").await, "ok 0");
@@ -1748,7 +1782,7 @@ async fn a_database_that_takes_no_writes() {
     assert!(read.run("INSERT INTO t VALUES (7, 7)").await.starts_with("1290 "));
     assert_eq!(c.run("SELECT COUNT(*) FROM w; SET @a = 1; BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE; COMMIT; USE test").await, "3\nok 0\nok 0\n1\nok 0\nok 0");
     assert!(!c.run("SHOW TABLES").await.starts_with("1290"));
-    s.engine.may_grow(true);
+    s.engine.may_grow(None);
     assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
     assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
     assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");

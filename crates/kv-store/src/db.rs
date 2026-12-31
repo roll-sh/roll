@@ -18,7 +18,7 @@ use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
 use tenant_log::{Log, Opened, State, Tenant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
@@ -162,6 +162,8 @@ impl Store {
             meter: OnceLock::new(),
             room: OnceLock::new(),
             owner: OnceLock::new(),
+            most: AtomicU64::new(u64::MAX),
+            until: AtomicI64::new(0),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
@@ -303,6 +305,10 @@ pub(crate) struct DbInner {
     pub room: OnceLock<Room>,
     /// [`Db::owned_by`].
     owner: OnceLock<Box<dyn Fn() -> Who + Send + Sync>>,
+    /// The size that it may have ([`Db::may_grow`]).
+    most: AtomicU64,
+    /// So many bytes may be written before anybody looks again how large it is: that goes through all of its tables.
+    until: AtomicI64,
 }
 
 /// What [`DbInner::state`] makes.
@@ -334,6 +340,25 @@ struct Merging {
 }
 
 impl DbInner {
+    /// Whether `bytes` more, which a transaction has among its changes already, don't make it larger than it may be. What open
+    /// transactions have changed counts as if it was stored. One that isn't `held` to it is never refused, but what it writes is
+    /// gone from what is left. Not to be asked with any of their states locked, nor `order`.
+    pub(crate) fn has_room(&self, bytes: u64, held: bool) -> bool {
+        if self.most.load(Relaxed) == u64::MAX || self.until.fetch_sub(bytes as i64, Relaxed) >= bytes as i64 || !held {
+            return true;
+        }
+        // Meanwhile nothing goes from a transaction to the tree, and nobody says anything else.
+        let _order = self.order.lock();
+        let most = self.most.load(Relaxed);
+        // (What others write from here on may count twice until the next look, and never not at all.)
+        let was = self.until.load(Relaxed);
+        let open: Vec<_> = self.txs.lock().values().filter_map(Weak::upgrade).collect();
+        let size = open.iter().map(|t| t.changed_bytes()).fold(self.tree().size(), u64::saturating_add);
+        let left = most.checked_sub(size);
+        self.until.fetch_add(left.map_or(0, |n| n.min(i64::MAX as u64 / 2) as i64) - was, Relaxed);
+        left.is_some()
+    }
+
     pub(crate) fn count(&self, used: Used) {
         if let Some(meter) = self.meter.get()
             && used != Used::default()
@@ -423,6 +448,14 @@ impl Db {
     /// Old versions of rows count until a merge drops them, and rows in memory as they are before packing.
     pub fn size_now(&self) -> u64 {
         self.0.tree().size()
+    }
+
+    /// It may get so many bytes larger than it is now; `None`: any. That holds for transactions that say so ([`crate::Tx::grows`]),
+    /// from their next change on, and until this is said again.
+    pub fn may_grow(&self, by: Option<u64>) {
+        let _order = self.0.order.lock();
+        self.0.most.store(by.map_or(u64::MAX, |n| self.size_now().saturating_add(n).min(u64::MAX - 1)), Relaxed);
+        self.0.until.store(0, Relaxed);
     }
 
     /// What it needs of its own making by now, with so much history, though it's open ([`Tenant::stores_now`]).
@@ -696,10 +729,11 @@ impl DbInner {
 
     /// Commit `body` (a [`Commit`]'s pieces), whose rows and drops are `rows` and `drops`: it is in
     /// the log's queue and in memory when this returns, and stored after [`DbInner::stored`].
-    /// `counters`: of tables that go with it. `room`: what counts the rows until they are in tables.
-    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], room: Hold) -> Result<u64> {
+    /// `counters`: of tables that go with it. `room`: what counts the rows until they are in tables. `of`: whose they are.
+    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], room: Hold, of: &TxInner) -> Result<u64> {
         let order = self.order.lock();
         let lsn = self.append_in_order(body, rows, drops, counters, room)?;
+        of.is_in_tree();
         drop(order);
         self.want_flush();
         Ok(lsn)
@@ -775,7 +809,7 @@ impl DbInner {
     /// Commit a transaction whose rows are in `tables`, in object storage already. The commit only
     /// names them. So that they are there for whoever replays it, or restores to a moment after
     /// it, the manifest refers to them first, and until its tables have the commit.
-    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
+    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], of: &TxInner) -> Result<u64> {
         let c = Commit { rows: Vec::new(), drops, tables: tables.iter().map(|t| t.meta.clone()).collect() };
         let (body, names) = (c.pieces()?, named(&c.tables));
         self.ahead.lock().push((NEWEST, names.clone()));
@@ -784,6 +818,7 @@ impl DbInner {
             let _order = self.order.lock();
             let lsn = self.append_in_order(&body, c.rows, c.drops, counters, self.no_room())?;
             self.add_tables(lsn, c.tables);
+            of.is_in_tree();
             if let Some(a) = self.ahead.lock().iter_mut().find(|a| a.0 == NEWEST && a.1 == names) {
                 a.0 = lsn;
             }

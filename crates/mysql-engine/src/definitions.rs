@@ -356,7 +356,9 @@ impl Session {
             self.open_transaction()?;
             let tx = self.transaction.tx.take().expect("just opened");
             let start = tx.statement();
-            let filled = apart(|| self.fill_table(&tx, &table, plan)).await;
+            let grew = tx.grows(true);
+            let filled = apart(|| self.fill_table(&tx, &table, plan)).await.map_err(crate::error::full_of(&table.name));
+            tx.grows(grew);
             let filled = crate::statement::undone(&tx, start, filled);
             self.transaction.tx = Some(tx);
             self.statement_ended(&filled).await?;
@@ -372,7 +374,13 @@ impl Session {
             None => change.new_table_id(&self.killer).await?,
         };
         let rows = match &plan {
-            Some(plan) => apart(|| self.fill_table(&change.tx, &table, plan)).await?,
+            Some(plan) => {
+                change.tx.grows(true);
+                let rows = apart(|| self.fill_table(&change.tx, &table, plan)).await.map_err(crate::error::full_of(&table.name))?;
+                // (That the table is there needs no room.)
+                change.tx.grows(false);
+                rows
+            }
             None => 0,
         };
         change.put_table(table.clone(), None).await?;
@@ -699,7 +707,8 @@ impl Session {
             deep(self.make_alone(&engine, &old, &mut x, &rules, &mut env)).await
         };
         self.keep_env(env);
-        let (change, copied) = made?;
+        let (change, copied) = made.map_err(crate::error::full_of(&old.name))?;
+        change.tx.grows(false);
         let anew = a.algorithm == Some(ast::AlterAlgorithm::InPlace)
             && a.actions.iter().any(|x| matches!(x, ast::AlterAction::AddColumn { .. } | ast::AlterAction::DropColumn(_) | ast::AlterAction::ChangeColumn { .. }));
         let out = self.put_altered(change, &name, &old, &x, anew).await;
@@ -721,6 +730,7 @@ impl Session {
         let mut none = crate::kept::UserVars::default();
         let rows = {
             let mut cx = Cx::new(&change.tx, env, &mut none, &self.killer, engine);
+            change.tx.grows(true);
             let (rows, count) = m.all(&mut cx, &change.tx, &change.tx).await?;
             m.no_twins(&mut cx, &change.tx, &change.tx, &count).await?;
             rows

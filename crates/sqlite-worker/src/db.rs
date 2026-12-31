@@ -85,6 +85,8 @@ pub struct Db {
     who: Mutex<Who>,
     /// The most pages it may have now ([`Db::may_grow`]).
     most: AtomicU32,
+    /// It may have no more at all.
+    stopped: AtomicBool,
     /// Whether a write transaction may begin ([`Db::may_write`]).
     writes: AtomicBool,
     store: store::Db,
@@ -226,7 +228,7 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Arc::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), stopped: AtomicBool::new(false), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Arc::new(meter) }))
     }
 
     /// The meter, for working time alone.
@@ -260,17 +262,23 @@ impl Db {
         (self.meter)(Used { rows_read: pages as u64 * ROWS_A_PAGE, ..Used::default() });
     }
 
-    /// Whether it may get larger than it is. If not, SQLite says `SQLITE_FULL` to what needs more pages; reads, deletes and drops go
-    /// on, and what those free can be written again. From the next statement on, for as long as this is open.
-    pub fn may_grow(&self, grow: bool) {
+    /// By how many bytes it may get larger than it is; `None`: by any. Beyond that SQLite says `SQLITE_FULL` to what needs more pages;
+    /// reads, deletes and drops go on, and what those free can be written again. From the next statement on, for as long as this is open.
+    pub fn may_grow(&self, by: Option<u64>) {
         let max = self.limits().max_pages;
-        if grow {
-            self.most.store(max, Relaxed);
-        } else if self.most_pages() == max {
-            // (A delete may need a page before it frees some, so there are a few more, up to the next multiple: what has reached that has
-            // no more the next time it's opened.)
-            self.most.store(self.state.lock().pages().next_multiple_of(16).min(max - 1), Relaxed);
+        let Some(by) = by else {
+            self.stopped.store(false, Relaxed);
+            return self.most.store(max, Relaxed);
+        };
+        // (Said again and again it stays where it is.)
+        if self.stopped.swap(by == 0, Relaxed) && by == 0 {
+            return;
         }
+        let more = u32::try_from(by / PAGE as u64).unwrap_or(u32::MAX);
+        // (A delete may need a page before it frees some, so there are a few more, up to the next multiple: what has reached that has
+        // no more the next time it's opened.)
+        let most = self.state.lock().pages().saturating_add(more).checked_next_multiple_of(16);
+        self.most.store(most.unwrap_or(u32::MAX).min(max - 1), Relaxed);
     }
 
     /// Whether anything may be written. If not, every statement that would begin to write is refused (`SQLITE_READONLY`), whatever it

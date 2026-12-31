@@ -255,15 +255,12 @@ impl Control {
     }
 
     /// Somebody made room for the account of database `id`, or changed what counts: its databases that are open here hear of it
-    /// at once. (Those on other nodes within a minute.)
-    fn made_room(&self, account: Option<&str>) -> Result<()> {
+    /// at once. (Those on other nodes within a minute.) What they wrote until now is counted first, as every minute: or they would have
+    /// it given back.
+    async fn made_room(&self, account: Option<&str>) -> Result<()> {
         let Some(account) = account.filter(|_| self.allowances.get().is_some()) else { return Ok(()) };
-        self.rooms.lock().remove(account);
-        let room = self.room(account);
-        for id in self.catalog.used_lately(account)? {
-            self.engine.room(&id, room);
-        }
-        Ok(())
+        self.usage.flush().await;
+        self.used(&self.catalog.used_lately(account)?)
     }
 
     /// Accounts of which it's known what they may do (tests: none while idle).
@@ -501,7 +498,7 @@ impl Control {
             && let Ok((_, own)) = self.log.weigh(&now.tenant, &[now.keeps()]).await
         {
             self.catalog.weighed(id, own.first().map_or(0, |b| crate::count(*b)))?;
-            self.made_room(self.catalog.account_of(id)?.as_deref())?;
+            self.made_room(self.catalog.account_of(id)?.as_deref()).await?;
         }
         Ok(d)
     }
@@ -525,7 +522,7 @@ impl Control {
         if !self.purge_now(&d, i64::MAX).await? {
             return Err(Error::Busy(format!("{} was undeleted or restored just now, and nothing was deleted: look at it, then try again", d.name)));
         }
-        self.made_room(account.as_deref())
+        self.made_room(account.as_deref()).await
     }
 
     pub fn undelete(&self, id: &str) -> Result<Database> {
