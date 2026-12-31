@@ -580,7 +580,8 @@ up, so it ends without a word, whoever it is. And a customer in the same network
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **Two kinds of query need more memory** than in MySQL, as this doesn't go to disk: an aggregate with DISTINCT keeps all different values of a group in memory,
-  and a window function all rows of a partition, which without PARTITION BY are all there are. Where there is no room for them the answer is 1041.
+  and a window function all rows of a partition, which without PARTITION BY are all there are. Where there is no room for them the answer is 1041:
+  with 32 MB, a free account's, from some 100,000 rows in a partition, and from some 300,000 to 600,000 different e-mail addresses.
   `SELECT COUNT(email) FROM (SELECT DISTINCT email FROM visits) x` counts what `SELECT COUNT(DISTINCT email) FROM visits` does, and goes to disk.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
   numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
