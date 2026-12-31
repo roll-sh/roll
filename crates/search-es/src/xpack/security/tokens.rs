@@ -101,7 +101,7 @@ fn stored_user(p: &Principal) -> Value {
 }
 
 /// The user a grant (`grant_type: password | access_token`) names, authenticated.
-pub fn grant_principal(cluster: &Cluster, body: &Value, action: &str) -> EsResult<Principal> {
+pub async fn grant_principal(cluster: &Cluster, body: &Value, action: &str) -> EsResult<Principal> {
     // Elasticsearch's users and tokens: none sign in to an OpenSearch-flavor cluster.
     if !super::es_credentials(cluster) {
         return Err(super::opensearch::unauthorized());
@@ -113,7 +113,7 @@ pub fn grant_principal(cluster: &Cluster, body: &Value, action: &str) -> EsResul
             if user.is_empty() || pass.is_empty() {
                 return Err(EsError::action_request_validation(&[if user.is_empty() { "username is missing".into() } else { "password is missing".into() }]));
             }
-            super::users::authenticate_password(cluster, &user, &pass).ok_or_else(|| super::unauthorized(format!("unable to authenticate user [{user}] for action [{action}]")))
+            super::turns::authenticate_password(cluster, &user, &pass).await?.ok_or_else(|| super::unauthorized(format!("unable to authenticate user [{user}] for action [{action}]")))
         }
         Some("access_token") => {
             let t = body.get("access_token").map(Value::to_es_string).unwrap_or_default();
@@ -154,7 +154,7 @@ pub async fn get_token(ctx: &Ctx<'_>) -> EsResult<Reply> {
     const ACTION: &str = "cluster:admin/xpack/security/token/create";
     match body.get("grant_type").and_then(Value::as_str) {
         Some("password") => {
-            let p = grant_principal(ctx.cluster, &body, ACTION)?;
+            let p = grant_principal(ctx.cluster, &body, ACTION).await?;
             let auth = p.to_value();
             issue(ctx, &p, true, auth).await
         }
@@ -492,7 +492,7 @@ fn profile_view(p: &Value, data_keys: Option<&[String]>) -> Value {
 
 pub async fn activate_profile(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let body = ctx.body()?.unwrap_or_else(Value::object);
-    let p = grant_principal(ctx.cluster, &body, "cluster:admin/xpack/security/profile/activate")?;
+    let p = grant_principal(ctx.cluster, &body, "cluster:admin/xpack/security/profile/activate").await?;
     let now = ctx.now_ms;
     let mut user = Map::new();
     user.insert("username".into(), p.username.clone().into());
