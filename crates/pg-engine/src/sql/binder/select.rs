@@ -1710,7 +1710,8 @@ impl Binder<'_, '_> {
                 c
             })
             .collect();
-        // Each column's collation, from all the rows' (none when implicit ones conflict).
+        // Each column's collation, from all the rows'. None when implicit ones conflict (transformValuesClause: select_common_collation with none_ok): what
+        // compares it alone fails, and of a set operation the other query's decides.
         for (c, col) in cols.iter_mut().enumerate() {
             if !col.ty.collatable() {
                 continue;
@@ -1725,6 +1726,7 @@ impl Binder<'_, '_> {
                 super::Coll::None => super::Coll::Implicit(
                     col.ty.default_collation().unwrap_or_default().to_string(),
                 ),
+                super::Coll::Conflict(..) => super::Coll::None,
                 m => m,
             });
         }
