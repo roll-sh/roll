@@ -17,6 +17,8 @@ use tokio::time::Instant;
 /// Requests of a read that start at once (refs, negotiation), of them one address's, and those for addresses that have none. They take
 /// milliseconds.
 const ASKS: (usize, usize, usize) = (8, 6, 2);
+/// Requests that have long lists looked up, of them one caller's, and those for callers who have none.
+pub(crate) const LOOKUPS: (usize, usize, usize) = (4, 2, 1);
 /// Packs sent at once. One holds up to about 25 MiB: 400 MiB for all of them, within the memory budget.
 const SENDS: usize = 16;
 /// Of them one caller's: more clones of one build wait for each other.
@@ -44,6 +46,7 @@ const PATIENT: Duration = Duration::from_secs(1);
 /// Everything a node's git server has places for.
 pub struct Gate {
     pub asks: Places,
+    pub lookups: Places,
     pub sends: Places,
     pub passes: Places,
     pub plans: Places,
@@ -57,6 +60,7 @@ impl Gate {
         let processors = std::thread::available_parallelism().map_or(1, |n| (n.get() - 1).max(1));
         Gate {
             asks: Places::new(ASKS.0, ASKS.2),
+            lookups: Places::new(LOOKUPS.0, LOOKUPS.2),
             sends: Places(Arc::new(Inner { unsigned: SENDS_UNSIGNED, ..Inner::new(SENDS, SENDS_FIRST) })),
             passes: Places::new(PASSES.0, PASSES.2),
             plans: Places::new(PLANS.0, 0),
@@ -68,7 +72,7 @@ impl Gate {
     /// Nobody begins to wait in line any more, and whoever does is refused now: this node stops.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        [&self.asks, &self.sends, &self.passes].into_iter().for_each(Places::close);
+        [&self.asks, &self.lookups, &self.sends, &self.passes].into_iter().for_each(Places::close);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -250,7 +254,11 @@ impl Places {
         tokio::time::timeout_at(until, told).await.ok()?.ok()
     }
 
-    fn close(&self) {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().closed
+    }
+
+    pub(crate) fn close(&self) {
         let line = {
             let mut st = self.0.lock();
             st.closed = true;

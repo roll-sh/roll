@@ -211,6 +211,7 @@ async fn gzip_bodies_and_protocol_errors() {
         (vec!["want zzzz".into(), "done".into()], "invalid object id"),
         (vec![format!("want {main}"), "frobnicate".into(), "done".into()], "unexpected fetch argument"),
         (vec![format!("want {main}"), "deepen x".into(), "done".into()], "invalid deepen"),
+        (vec!["x".repeat(65_000)], "unexpected fetch argument xxx"),
     ] {
         let (s, resp) = post(&up, fetch(&args).into_bytes(), false).await;
         assert_eq!(s, 200);
