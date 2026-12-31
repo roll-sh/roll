@@ -6,6 +6,7 @@ use axum::body::Body;
 use budget::body::{Reads, Stopped};
 use budget::room::{BODY, NoRoom, Place, Product, Room, SMALL, arrives_by};
 use budget::{Budget, Hold, Share, Who};
+use roll_auth::mcp::Answers;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,9 @@ const PART: usize = 32;
 const LEAST: usize = 16 << 20;
 /// A stranger's request is a packet or a few.
 const STRANGERS_BY: Duration = Duration::from_secs(20);
+/// A batch goes on until its answers take so much together, and without a valid token so much.
+const ANSWERS: usize = 64 << 20;
+const STRANGERS_ANSWERS: usize = 8 << 20;
 /// So long one waits for room once it's here.
 const WAITS: Duration = Duration::from_secs(5);
 
@@ -33,10 +37,23 @@ pub(crate) struct Messages {
     strangers: Arc<Budget>,
 }
 
-/// The room of a request's messages, until its answer is there.
+/// The room of a request's messages and of the answers to them, until all of those are there.
 pub(crate) struct Kept {
+    /// (Of the strangers' part, for the messages. Their answers count in the node's room alone.)
     _part: Option<Hold>,
-    _place: Option<Place>,
+    place: Option<Place>,
+    known: bool,
+}
+
+impl Kept {
+    pub(crate) fn answers(&self) -> Answers {
+        Answers::new(if self.known { ANSWERS } else { STRANGERS_ANSWERS })
+    }
+
+    /// An answer that takes `n` is there. (It has its memory already, so it waits for nobody: the next request finds less.)
+    pub(crate) fn answer(&mut self, n: usize) {
+        self.place.iter_mut().for_each(|place| place.within(n));
+    }
 }
 
 /// Why a request's messages weren't read.
@@ -123,7 +140,7 @@ impl Messages {
             None => None,
         };
         let json = serde_json::from_slice(&got.bytes).map_err(|e| Unread::NotJson(e.to_string()))?;
-        Ok((json, Kept { _part: got.part, _place: place }))
+        Ok((json, Kept { _part: got.part, place, known }))
     }
 }
 
@@ -155,8 +172,12 @@ mod tests {
     async fn a_request_has_its_room_while_it_is_answered() {
         let room = Room::new(0);
         let (of, ann) = (Messages::new(Some(&room)), || Some(Who::new("owner:ann", "owner:ann")));
-        let (json, kept) = of.read(ann(), from("192.0.2.1", text(MOST))).await.unwrap();
+        let (json, mut kept) = of.read(ann(), from("192.0.2.1", text(MOST))).await.unwrap();
         assert!(json.as_str().unwrap().len() == MOST - 2 && room.held() >= TIMES * MOST, "{}", room.held());
+        // An answer counts beside it, however much there is, until all of them are there.
+        let had = room.held();
+        kept.answer(ACCOUNT);
+        assert_eq!(room.held(), had + ACCOUNT);
         drop(kept);
         assert_eq!(room.held(), 0);
         let read = async |who, body| of.read(who, from("192.0.2.1", body)).await.map(|_| ()).unwrap_err();
