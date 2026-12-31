@@ -166,6 +166,46 @@ fn archive_of<'a>(res: &'a Value, id: &str) -> &'a str {
     res["previous_state"].as_str().unwrap().strip_prefix(id).unwrap().strip_prefix('.').unwrap()
 }
 
+/// A replica that nobody unloads after its primary was restored finds that out by itself: it has the
+/// earlier state then, and what's written from there on.
+#[tokio::test]
+async fn a_replica_follows_its_primary_through_a_restore() {
+    let library = |name: &str| format!("#!lua name={name}\nredis.register_function('{name}', function() return 1 end)");
+    let e = env().await;
+    let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync"})).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    let mut c = e.connect(&token(&db)).await;
+    assert!(!c.cmd(["FUNCTION", "LOAD", &library("kept")]).await.unwrap().is_error());
+    assert_eq!(c.cmd(["SELECT", "3"]).await.unwrap(), Reply::Ok);
+    assert_eq!(c.cmd(["SET", "v", "before"]).await.unwrap(), Reply::Ok);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let at = redis_control::control::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(c.cmd(["SET", "undone", "1"]).await.unwrap(), Reply::Ok);
+    assert!(!c.cmd(["FUNCTION", "LOAD", &library("undone")]).await.unwrap().is_error());
+    assert_eq!(c.cmd(["FUNCTION", "DELETE", "kept"]).await.unwrap(), Reply::Ok);
+    let rep = e.post(&format!("/v1/redis/databases/{id}/replicas"), json!({})).await;
+    let mut r = e.connect(&token(&rep)).await;
+    assert_eq!(databases(&mut r).await.into_keys().collect::<Vec<_>>(), ["3:undone", "3:v"]);
+    assert!(r.cmd(["FCALL_RO", "kept", "0"]).await.unwrap().is_error());
+
+    e.control.node.restore_in_place(&id, redis_server::persist::Until::time(at * 1000), None, 3_600_000).await.unwrap();
+    let mut c = e.connect(&token(&db)).await;
+    let (primary, replica) = both(&mut c, &mut r).await;
+    assert_eq!((&replica, replica.len()), (&primary, 1));
+    // The log goes on in one database, without naming it each time.
+    assert_eq!(c.cmd(["SELECT", "4"]).await.unwrap(), Reply::Ok);
+    for k in ["new", "newer"] {
+        assert_eq!(c.cmd(["SET", k, "1"]).await.unwrap(), Reply::Ok);
+        let (primary, replica) = both(&mut c, &mut r).await;
+        assert_eq!(replica, primary);
+        assert_eq!(c.cmd(["SELECT", "4"]).await.unwrap(), Reply::Ok);
+    }
+    let libraries = [c.cmd(["FUNCTION", "LIST", "WITHCODE"]).await.unwrap(), r.cmd(["FUNCTION", "LIST", "WITHCODE"]).await.unwrap()];
+    assert_eq!(libraries[0], libraries[1]);
+    assert!(format!("{libraries:?}").contains("name=kept") && !format!("{libraries:?}").contains("name=undone"));
+}
+
 #[tokio::test]
 async fn branches_restore_and_replicas() {
     let e = env().await;
@@ -420,4 +460,351 @@ async fn a_delete_goes_on_after_a_restart() {
     let back = redis_server::Database::new(&copy.id, Default::default(), 1);
     restore_at(&objects, &copy.id, &back, Until::LATEST, next.shipper.codec().as_deref()).await.unwrap();
     assert_eq!(back.engine(0).call(&mut redis_engine::Client::new(1), &["GET".into(), "k".into()]).unwrap_reply(), Reply::bulk(b"v"));
+}
+
+/// Every key of every logical database, with its value, as this connection sees them.
+async fn databases(c: &mut RespClient) -> std::collections::BTreeMap<String, String> {
+    let mut all = std::collections::BTreeMap::new();
+    for db in 0..16 {
+        assert_eq!(c.cmd(["SELECT", &db.to_string()]).await.unwrap(), Reply::Ok);
+        let Reply::Array(keys) = c.cmd(["KEYS", "*"]).await.unwrap() else { panic!("no keys") };
+        for k in keys {
+            let Reply::Bulk(k) = k else { panic!("no key") };
+            let k = String::from_utf8(k.to_vec()).unwrap();
+            let v = c.cmd(["GET", &k]).await.unwrap();
+            all.insert(format!("{db}:{k}"), format!("{v:?}"));
+        }
+    }
+    all
+}
+
+/// What a replica has once it stopped changing, beside its primary's.
+async fn both(p: &mut RespClient, r: &mut RespClient) -> (Vec<String>, Vec<String>) {
+    let want = databases(p).await;
+    let mut got = databases(r).await;
+    for _ in 0..60 {
+        if got == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        got = databases(r).await;
+    }
+    (want.iter().map(|(k, v)| format!("{k}={v}")).collect(), got.iter().map(|(k, v)| format!("{k}={v}")).collect())
+}
+
+/// The log names a logical database only when that changes. A replica that's opened, or starts over, in
+/// the middle of it goes on in the database the log is in: each has what its primary's has, whoever
+/// wrote there next, a client, a transaction, a script or two clients in turns.
+#[tokio::test]
+async fn a_replica_has_its_primarys_logical_databases() {
+    for next in ["a write", "a transaction", "a script", "clients in turns"] {
+        let e = env().await;
+        let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync"})).await;
+        let id = db["id"].as_str().unwrap().to_string();
+        let mut c = e.connect(&token(&db)).await;
+        assert_eq!(c.cmd(["SELECT", "3"]).await.unwrap(), Reply::Ok);
+        assert_eq!(c.cmd(["SET", "before", "1"]).await.unwrap(), Reply::Ok);
+        let rep = e.post(&format!("/v1/redis/databases/{id}/replicas"), json!({})).await;
+        let mut r = e.connect(&token(&rep)).await;
+        assert_eq!(databases(&mut r).await.into_keys().collect::<Vec<_>>(), ["3:before"], "{next}");
+        let mut other = e.connect(&token(&db)).await;
+        assert_eq!(other.cmd(["SELECT", "2"]).await.unwrap(), Reply::Ok);
+        match next {
+            "a write" => assert_eq!(c.cmd(["SET", "after", "1"]).await.unwrap(), Reply::Ok),
+            "a transaction" => {
+                for cmd in [vec!["MULTI"], vec!["SET", "a", "1"], vec!["SELECT", "5"], vec!["SET", "b", "1"], vec!["EXEC"], vec!["SET", "c", "1"]] {
+                    assert!(!c.cmd(cmd).await.unwrap().is_error());
+                }
+            }
+            "a script" => {
+                let script = "redis.call('set','a','1') redis.call('select',7) redis.call('set','b','1') return 1";
+                assert_eq!(c.cmd(["EVAL", script, "0"]).await.unwrap(), Reply::Int(1));
+                assert_eq!(c.cmd(["SET", "c", "1"]).await.unwrap(), Reply::Ok);
+            }
+            _ => {
+                for i in 0..3 {
+                    assert_eq!(c.cmd(["SET", &format!("c{i}"), "1"]).await.unwrap(), Reply::Ok);
+                    assert_eq!(other.cmd(["SET", &format!("d{i}"), "1"]).await.unwrap(), Reply::Ok);
+                }
+            }
+        }
+        let (primary, replica) = both(&mut c, &mut r).await;
+        assert_eq!(replica, primary, "{next}");
+    }
+}
+
+/// A server of somebody's own, outside, whose replication offset is at `offset`: 200 keys in three
+/// logical databases, and a function library.
+async fn outside(offset: u64) -> (Arc<redis_server::Database>, std::net::SocketAddr, RespClient) {
+    let db = redis_server::Database::new("outside", Default::default(), 1);
+    let at = redis_server::start_single(db.clone(), None).await.unwrap();
+    let mut o = RespClient::connect(at).await.unwrap();
+    for i in 0..200 {
+        assert_eq!(o.cmd(["SELECT", &(i % 3 * 2).to_string()]).await.unwrap(), Reply::Ok);
+        assert_eq!(o.cmd(["SET", &format!("k{i}"), "from outside"]).await.unwrap(), Reply::Ok);
+    }
+    assert!(!o.cmd(["FUNCTION", "LOAD", "#!lua name=lib\nredis.register_function('f', function() return 1 end)"]).await.unwrap().is_error());
+    db.set_offset(offset);
+    (db, at, o)
+}
+
+/// Follow `at`, until the link is up.
+async fn follow(c: &mut RespClient, at: std::net::SocketAddr) {
+    assert!(!c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap().is_error());
+    for _ in 0..600 {
+        if format!("{:?}", c.cmd(["ROLE"]).await.unwrap()).contains("\"connected\"") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the link never came up: {:?}", c.cmd(["ROLE"]).await);
+}
+
+/// Following an outside primary (REPLICAOF), its data is a database's own once the link is up: it's
+/// there after an unload, with what came since, whatever the database had before and however far the
+/// two servers' offsets are apart. Not a step of it needs the log to have grown.
+#[tokio::test]
+async fn a_copy_of_an_outside_primary_is_there_after_an_unload() {
+    for (own, offset) in [(0, 0), (0, 50_000_000), (5, 0), (5, 300), (400, 0), (400, 9_000), (400, 50_000_000)] {
+        let case = format!("{own} keys of its own, offset {offset}");
+        let e = env().await;
+        let (_server, at, mut o) = outside(offset).await;
+        let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync"})).await;
+        let id = db["id"].as_str().unwrap().to_string();
+        let mut c = e.connect(&token(&db)).await;
+        for i in 0..own {
+            assert_eq!(c.cmd(["SET", &format!("own{i}"), "x"]).await.unwrap(), Reply::Ok);
+        }
+        follow(&mut c, at).await;
+        let again = async || {
+            assert!(e.control.node.evict(&id).await.unwrap(), "{case}");
+            e.connect(&token(&db)).await
+        };
+        // Right away, as a move or a sleep may come.
+        c = again().await;
+        assert_eq!(databases(&mut c).await, databases(&mut o).await, "{case}: unloaded as the link was up");
+        assert_eq!(c.cmd(["FCALL", "f", "0"]).await.unwrap(), Reply::Int(1), "{case}");
+        // A second full copy, over the first; then the primary's stream, which names a logical database once.
+        follow(&mut c, at).await;
+        assert_eq!(o.cmd(["SELECT", "3"]).await.unwrap(), Reply::Ok);
+        for k in ["s1", "s2"] {
+            assert_eq!(o.cmd(["SET", k, "streamed"]).await.unwrap(), Reply::Ok);
+        }
+        let (primary, copy) = both(&mut o, &mut c).await;
+        assert_eq!(copy, primary, "{case}: streamed");
+        // A primary of its own from here on: what it acknowledges is there, too.
+        assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+        for (db, k) in [("3", "mine"), ("0", "mine"), ("0", "mine2")] {
+            assert_eq!(c.cmd(["SELECT", db]).await.unwrap(), Reply::Ok);
+            assert_eq!(c.cmd(["SET", k, "acknowledged"]).await.unwrap(), Reply::Ok);
+        }
+        let had = databases(&mut c).await;
+        assert_eq!(had.len(), 205, "{case}");
+        for _ in 0..2 {
+            c = again().await;
+            assert_eq!(databases(&mut c).await, had, "{case}: with writes of its own");
+        }
+    }
+}
+
+/// The moments before a copy of an outside primary are still there to go back to, and those after it,
+/// for a branch and a restore in place. A read replica of the database takes the copy over.
+#[tokio::test]
+async fn a_database_can_go_back_to_before_a_copy() {
+    let e = env().await;
+    let (_server, at, mut o) = outside(9_000).await;
+    let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync"})).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    let mut c = e.connect(&token(&db)).await;
+    for i in 0..30 {
+        assert_eq!(c.cmd(["SET", &format!("own{i}"), "x"]).await.unwrap(), Reply::Ok);
+    }
+    let rep = e.post(&format!("/v1/redis/databases/{id}/replicas"), json!({})).await;
+    let mut r = e.connect(&token(&rep)).await;
+    let own = databases(&mut c).await;
+    let second = async || {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let at = redis_control::control::now();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        at
+    };
+    let before = second().await;
+    follow(&mut c, at).await;
+    let copied = databases(&mut o).await;
+    let (primary, replica) = both(&mut c, &mut r).await;
+    assert_eq!(replica, primary, "the replica");
+    let after = second().await;
+    assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+    assert_eq!(c.cmd(["SET", "later", "x"]).await.unwrap(), Reply::Ok);
+    for (at, want) in [(before, &own), (after, &copied)] {
+        let br = e.post(&format!("/v1/redis/databases/{id}/branches"), json!({"name": format!("at-{at}"), "at": at})).await;
+        let mut b = e.connect(&token(&br)).await;
+        assert_eq!(&databases(&mut b).await, want, "a branch at {at} (before {before}, after {after})");
+    }
+    for (at, want) in [(after, &copied), (before, &own)] {
+        e.post(&format!("/v1/redis/databases/{id}/restore"), json!({"at": at})).await;
+        let mut c = e.connect(&token(&db)).await;
+        assert_eq!(&databases(&mut c).await, want, "restored to {at} (before {before}, after {after})");
+    }
+}
+
+/// A copy that can't be stored isn't one. While storage takes no snapshot, the database keeps what it
+/// has. While it takes only the manifest not, the link isn't up, and nothing written after the copy is
+/// acknowledged as durable. What's stored is the state from before all the time, and storage taking
+/// writes again is enough for everything to be there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_cant_be_stored_is_none() {
+    use std::os::unix::fs::PermissionsExt;
+    for snapshots in [false, true] {
+        let e = env().await;
+        let (_server, at, mut o) = outside(9_000).await;
+        let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync"})).await;
+        let id = db["id"].as_str().unwrap().to_string();
+        let mut c = e.connect(&token(&db)).await;
+        for i in 0..5 {
+            assert_eq!(c.cmd(["SET", &format!("own{i}"), "x"]).await.unwrap(), Reply::Ok);
+        }
+        let own = databases(&mut c).await;
+        let Some(root) = e.control.objects().description.strip_prefix("file://").map(std::path::PathBuf::from) else { return eprintln!("skipped: needs a local store") };
+        let home = root.join("redis/db").join(&id);
+        if snapshots {
+            std::fs::create_dir_all(home.join("snap")).unwrap();
+        }
+        let writable = |yes: bool| std::fs::set_permissions(&home, std::fs::Permissions::from_mode(if yes { 0o755 } else { 0o555 })).unwrap();
+        writable(false);
+        if std::fs::write(home.join("probe"), "").is_ok() {
+            return eprintln!("skipped: needs a user whose folder rights count");
+        }
+        let stored = async || {
+            let fresh = redis_server::Database::new("stored", Default::default(), 1);
+            let at = redis_server::start_single(fresh.clone(), None).await.unwrap();
+            redis_server::persist::restore_at(e.control.objects(), &id, &fresh, redis_server::persist::Until::LATEST, e.control.shipper.codec().as_deref()).await.unwrap();
+            databases(&mut RespClient::connect(at).await.unwrap()).await
+        };
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let role = format!("{:?}", c.cmd(["ROLE"]).await.unwrap());
+            assert!(!role.contains("\"connected\""), "snapshots: {snapshots}: {role}");
+        }
+        let copied = databases(&mut o).await;
+        assert_eq!(databases(&mut c).await, if snapshots { copied.clone() } else { own.clone() }, "snapshots: {snapshots}");
+        assert_eq!(stored().await, own, "snapshots: {snapshots}");
+        // No replica any more, and a write of its own.
+        assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+        let mut had = databases(&mut c).await;
+        assert_eq!(c.cmd(["SELECT", "0"]).await.unwrap(), Reply::Ok);
+        let mut write = tokio::spawn(async move { (c.cmd(["SET", "mine", "x"]).await.unwrap(), c).0 });
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut write).await;
+        assert_eq!(early.is_err(), snapshots, "snapshots: {snapshots}: {early:?}");
+        had.insert("0:mine".into(), had.values().next().unwrap().replace("from outside", "x"));
+        if snapshots {
+            assert_eq!(stored().await, own);
+        }
+        writable(true);
+        if snapshots {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(20), write).await.expect("acknowledged in the end").unwrap(), Reply::Ok);
+        }
+        assert_eq!(stored().await, had, "snapshots: {snapshots}");
+        assert!(e.control.node.evict(&id).await.unwrap());
+        let mut c = e.connect(&token(&db)).await;
+        assert_eq!(databases(&mut c).await, had, "snapshots: {snapshots}: loaded again");
+    }
+}
+
+/// Whoever runs a long script on a database that takes a copy waits for it alone: writes to another
+/// database of the node are stored and acknowledged meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_holds_up_no_other_database() {
+    let e = env().await;
+    let (_server, at, _o) = outside(9_000).await;
+    let [busy, other] = [e.post("/v1/redis/databases", json!({"name": "busy", "durability": "sync"})).await, e.post("/v1/redis/databases", json!({"name": "other", "durability": "sync"})).await];
+    let (mut c, mut d) = (e.connect(&token(&busy)).await, e.connect(&token(&other)).await);
+    assert_eq!(d.cmd(["SET", "k", "0"]).await.unwrap(), Reply::Ok);
+    assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+    let db = e.control.node.get_loaded(busy["id"].as_str().unwrap()).unwrap();
+    // The engine is taken again and again, wherever the copy is.
+    let held = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let _engine = db.engine(0);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let mut slowest = Duration::ZERO;
+    let mut n = 0;
+    while !held.is_finished() {
+        n += 1;
+        let began = std::time::Instant::now();
+        assert_eq!(d.cmd(["SET", "k", &n.to_string()]).await.unwrap(), Reply::Ok);
+        slowest = slowest.max(began.elapsed());
+    }
+    // (A slow machine takes a while for one; waiting for the engine would take the two seconds.)
+    assert!(slowest < Duration::from_millis(1500), "{n} writes, the slowest took {slowest:?}");
+    follow(&mut c, at).await;
+}
+
+/// A database that's unloaded, and loaded again at once, while it takes a copy has all of it or its own
+/// data from before, and the same after another load. (How many of each depends on the machine.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unload_during_a_copy_leaves_one_state_or_the_other() {
+    let (_server, at, mut o) = outside(9_000).await;
+    let copied = databases(&mut o).await;
+    let (mut before, mut after) = (0, 0);
+    for ms in (0..60).map(|i| i * 3) {
+        let e = env().await;
+        let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync"})).await;
+        let id = db["id"].as_str().unwrap().to_string();
+        let mut c = e.connect(&token(&db)).await;
+        for i in 0..5 {
+            assert_eq!(c.cmd(["SET", &format!("own{i}"), "x"]).await.unwrap(), Reply::Ok);
+        }
+        let own = databases(&mut c).await;
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        assert!(e.control.node.evict(&id).await.unwrap());
+        let mut c = e.connect(&token(&db)).await;
+        let has = databases(&mut c).await;
+        assert!(has == own || has == copied, "after {ms} ms: {} keys, neither its own nor the copy", has.len());
+        if has == own { before += 1 } else { after += 1 }
+        assert_eq!(c.cmd(["SELECT", "0"]).await.unwrap(), Reply::Ok);
+        assert_eq!(c.cmd(["SET", "mine", "x"]).await.unwrap(), Reply::Ok);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(e.control.node.evict(&id).await.unwrap());
+        let again = databases(&mut e.connect(&token(&db)).await).await;
+        assert_eq!(again.len(), has.len() + 1, "after {ms} ms: loaded again");
+        assert!(has.iter().all(|(k, v)| again.get(k) == Some(v)), "after {ms} ms: loaded again");
+    }
+    eprintln!("{before} before the copy, {after} after it");
+}
+
+/// A primary that has more than the database may hold is refused, whether it says so at once or only
+/// its data does (it's sent compressed). The database keeps its own, and INFO says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_larger_than_the_database_may_be_is_refused() {
+    for compressible in [false, true] {
+        let e = env().await;
+        let (_server, at, mut o) = outside(0).await;
+        for i in 0..40u32 {
+            let mut x = i.wrapping_mul(2_654_435_761) | 1;
+            let v: String = (0..500_000).map(|_| if compressible { 'x' } else { x ^= x << 13; x ^= x >> 17; x ^= x << 5; char::from(33 + (x % 90) as u8) }).collect();
+            assert_eq!(o.cmd(["SET", &format!("big{i}"), &v]).await.unwrap(), Reply::Ok);
+        }
+        let db = e.post("/v1/redis/databases", json!({"name": "app", "durability": "sync", "max_memory_mb": 16})).await;
+        let mut c = e.connect(&token(&db)).await;
+        assert_eq!(c.cmd(["SET", "own", "x"]).await.unwrap(), Reply::Ok);
+        let own = databases(&mut c).await;
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+        let mut info = String::new();
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let Reply::Bulk(b) = c.cmd(["INFO", "replication"]).await.unwrap() else { panic!("no INFO") };
+            info = String::from_utf8_lossy(&b).into_owned();
+            assert!(!info.contains("master_link_status:up"), "{info}");
+            if info.contains("master_sync_refused:") {
+                break;
+            }
+        }
+        assert!(info.contains("master_sync_refused:the primary's data takes more than the 16 MB of memory this database may have"), "compressible: {compressible}: {info}");
+        assert_eq!(databases(&mut c).await, own, "compressible: {compressible}");
+    }
 }

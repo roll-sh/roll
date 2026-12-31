@@ -1258,3 +1258,174 @@ async fn function_libraries_survive_rdb_snapshots() {
     assert_eq!(sorted(call(&back, &mut c2, "FUNCTION LIST WITHCODE")), sorted(call(&db, &mut c, "FUNCTION LIST WITHCODE")));
     assert_eq!(call(&back, &mut c2, "GET k"), Reply::bulk(b"v"));
 }
+
+/// A log whose positions jump. The database loads: up to a gap, with what comes after it kept in an archive,
+/// and with everything where a later snapshot has it. It goes on from there, and what's written is there
+/// after each load.
+#[tokio::test]
+async fn a_log_whose_positions_jumped_loads() {
+    use redis_server::RdbCodec;
+    let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(RdbCodec);
+    let set = |db: &Database, keys: &[&str]| {
+        let mut c = Client::new(1);
+        keys.iter().for_each(|k| assert_eq!(run(db, &mut c, &format!("SET {k} v")), Reply::Ok));
+    };
+    // (where the primary's offset was, a segment ends before the copy, snapshots: before, more keys after it, after the copy)
+    for (offset, flushed, before, after) in [(1_000_000, false, false, false), (1_000_000, true, false, false), (1_000_000, true, true, false), (1_000_000, true, false, true), (40, true, false, false), (40, true, true, false), (40, true, false, true)] {
+        let case = format!("offset {offset}, flushed: {flushed}, a snapshot before: {before}, after: {after}");
+        let o = objects("jumped");
+        let shipper = Shipper::start("old", o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+        let db = Database::new("a", Config::default(), 1);
+        let m = persist::restore(&o, &db, Some(&*codec)).await.unwrap();
+        shipper.attach(&db, m).await.unwrap();
+        set(&db, &["own1", "own2", "own3", "own4"]);
+        if before {
+            shipper.snapshot(&db, i64::MAX).await.unwrap().unwrap();
+        }
+        set(&db, &["own5", "own6"]);
+        if flushed {
+            shipper.flush().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        {
+            let mut e = db.engine(0);
+            let mut c = Client::new(1);
+            e.flush_all();
+            e.call(&mut c, &[Bytes::from_static(b"SET"), Bytes::from_static(b"copied"), Bytes::from_static(b"v")]);
+            e.take_effects();
+        }
+        db.set_offset(offset);
+        set(&db, &["streamed"]);
+        if after {
+            shipper.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            shipper.snapshot(&db, i64::MAX).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        set(&db, &["mine"]);
+        shipper.detach(&db).await.unwrap();
+        let mut want = if after { vec!["copied", "streamed", "mine"] } else { vec!["own1", "own2", "own3", "own4", "own5", "own6"] };
+        // Each time on another node, with a write.
+        for new in ["new1", "new2", "new3"] {
+            let shipper = Shipper::start(new, o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+            let db = Database::new("a", Config::default(), 1);
+            let m = persist::restore(&o, &db, Some(&*codec)).await.unwrap_or_else(|e| panic!("{case}: {new}: {e}"));
+            let mut c = Client::new(1);
+            let missing: Vec<_> = want.iter().filter(|k| run(&db, &mut c, &format!("EXISTS {k}")) != Reply::Int(1)).collect();
+            assert!(missing.is_empty() && db.total_keys() == want.len(), "{case}: {new}: lacks {missing:?}, has {} keys, not {}", db.total_keys(), want.len());
+            shipper.attach(&db, m).await.unwrap();
+            set(&db, &[new]);
+            want.push(new);
+            shipper.detach(&db).await.unwrap();
+            // Somebody who only reads it finds the same.
+            assert_eq!(lacks_with(&o, "a", &want, &*codec).await, None, "{case}: {new}");
+        }
+        let archives = o.list("redis/db/").await.unwrap().iter().filter(|(k, _)| k.starts_with("redis/db/a.")).count();
+        // (Up with a snapshot after it, and down without one: the log only skips what's below its end.)
+        assert_eq!(archives, usize::from((offset > 1000) != after), "{case}: what isn't loaded is kept, once");
+    }
+}
+
+/// [`lacks`], with snapshots.
+async fn lacks_with(o: &Objects, id: &str, keys: &[&str], codec: &dyn persist::SnapshotCodec) -> Option<String> {
+    let back = Database::new(id, Config::default(), 1);
+    if let Err(e) = persist::restore_at(o, id, &back, Until::LATEST, Some(codec)).await {
+        return Some(format!("{id} can't be loaded: {e}"));
+    }
+    let mut c = Client::new(1);
+    let gone: Vec<_> = keys.iter().filter(|k| run(&back, &mut c, &format!("EXISTS {k}")) != Reply::Int(1)).collect();
+    (!gone.is_empty()).then(|| format!("{id} lost {gone:?}"))
+}
+
+/// A periodic snapshot that's still being stored when a copy of a primary's takes the place of the state
+/// it was taken of is left out: a load starts from the last one, and that's the copy's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_of_the_state_before_a_copy_isnt_the_last() {
+    use redis_server::RdbCodec;
+    let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(RdbCodec);
+    for turns in 0..40 {
+        let o = objects("overlap");
+        let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+        let db = Database::new("a", Config::default(), 1);
+        let m = persist::restore(&o, &db, Some(&*codec)).await.unwrap();
+        shipper.attach(&db, m).await.unwrap();
+        let mut c = Client::new(1);
+        for k in ["own1", "own2"] {
+            assert_eq!(run(&db, &mut c, &format!("SET {k} v")), Reply::Ok);
+        }
+        let fresh = Database::new("a", Config::default(), 1);
+        assert_eq!(run(&fresh, &mut Client::new(1), "SET copied v"), Reply::Ok);
+        // The snapshot stops wherever it waits for the `turns`th time, and goes on after the copy.
+        let mut snapshot = Box::pin(shipper.snapshot(&db, i64::MAX));
+        let ended = waits(snapshot.as_mut(), turns).await;
+        let own = db.clone();
+        assert!(shipper.replace(&db, fresh, |_| true, move || own.copied(77)).await.unwrap(), "stopped at {turns}");
+        if !ended {
+            snapshot.await.unwrap();
+        }
+        assert_eq!(run(&db, &mut c, "SET later v"), Reply::Ok);
+        shipper.detach(&db).await.unwrap();
+        assert_eq!(lacks_with(&o, "a", &["copied", "later"], &*codec).await, None, "stopped at {turns}");
+        let m = persist::read_manifest(&o, "a").await.unwrap().unwrap();
+        assert!(m.snapshots.is_sorted_by_key(|s| s.offset), "stopped at {turns}: {:?}", m.snapshots);
+        if ended {
+            break;
+        }
+    }
+}
+
+/// A copy that waits for the engine (a long script) while the stay it's for ends, or while nobody wants
+/// it any more, changes nothing: not the database that's loaded again meanwhile, nor what's stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_comes_late_is_nobodys() {
+    use redis_server::RdbCodec;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(RdbCodec);
+    for unloaded in [true, false] {
+        let o = objects("late");
+        let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+        let load = async || {
+            let db = Database::new("a", Config::default(), 1);
+            let m = persist::restore(&o, &db, Some(&*codec)).await.unwrap();
+            shipper.attach(&db, m).await.unwrap();
+            db
+        };
+        let db = load().await;
+        assert_eq!(run(&db, &mut Client::new(1), "SET own v"), Reply::Ok);
+        let fresh = Database::new("a", Config::default(), 1);
+        assert_eq!(run(&fresh, &mut Client::new(1), "SET copied v"), Reply::Ok);
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let (old, (held, holds)) = (db.clone(), std::sync::mpsc::channel::<()>());
+        let script = std::thread::spawn(move || {
+            let _engine = old.engine(0);
+            held.send(()).unwrap();
+            let _ = told.recv();
+        });
+        holds.recv().unwrap();
+        let wanted = Arc::new(AtomicBool::new(true));
+        let copy = tokio::spawn({
+            let (s, db, own, wanted) = (shipper.clone(), db.clone(), db.clone(), wanted.clone());
+            async move { s.replace(&db, fresh, move |_| wanted.load(Ordering::SeqCst), move || own.copied(77)).await }
+        });
+        // Its snapshot is there: from here on it waits for the engine.
+        while !o.list("redis/db/").await.unwrap().iter().any(|(k, _)| k.contains("/snap/")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let now = if unloaded {
+            shipper.detach(&db).await.unwrap();
+            load().await
+        } else {
+            wanted.store(false, Ordering::SeqCst);
+            db.clone()
+        };
+        drop(tell);
+        script.join().unwrap();
+        assert!(!copy.await.unwrap().unwrap(), "unloaded: {unloaded}: taken for done");
+        let mut c = Client::new(1);
+        assert_eq!((now.total_keys(), run(&now, &mut c, "GET own")), (1, Reply::bulk(b"v")), "unloaded: {unloaded}");
+        assert_eq!(run(&now, &mut c, "SET later v"), Reply::Ok);
+        shipper.detach(&now).await.unwrap();
+        assert_eq!(lacks_with(&o, "a", &["own", "later"], &*codec).await, None, "unloaded: {unloaded}");
+        assert!(persist::read_manifest(&o, "a").await.unwrap().unwrap().snapshots.is_empty(), "unloaded: {unloaded}");
+    }
+}

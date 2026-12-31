@@ -115,7 +115,8 @@ export function streamSse(url: string | (() => string), opts: SseOptions): () =>
 export interface ScreenHandlers {
   onChunk: (bytes: Uint8Array) => void;
   onReset: () => void;
-  onClosed: () => void;
+  /** `why`: when it isn't the viewer's any more (docs/permissions.md, "What's open asks again"). */
+  onClosed: (why?: string) => void;
   /** The connection went, or it's back. It's tried again by itself. */
   onOpen?: (open: boolean) => void;
   /** It isn't there any more, or isn't for whoever asks: not tried again. */
@@ -139,7 +140,7 @@ export function followScreen(url: string, headers: () => Record<string, string>,
     onEvent: (ev) => {
       if (ev.event === "closed") {
         stop();
-        opts.onClosed();
+        opts.onClosed(ev.data || undefined);
         return;
       }
       const bin = atob(ev.data);

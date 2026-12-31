@@ -51,16 +51,34 @@ mod tests {
         }
     }
 
-    /// What a body carries, these say themselves, in plain words.
+    /// As its API answers it (`stream_broker::http`): on Kafka's wire it's a code.
+    fn said_by_streams(e: stream_broker::error::KafkaError) -> Response {
+        (StatusCode::from_u16(e.http_status()).unwrap(), axum::Json(serde_json::json!({ "error": e.message() }))).into_response()
+    }
+
+    /// What a body carries, each product says itself, in plain words.
     #[tokio::test]
     async fn what_the_database_cant_hold_is_the_callers_mistake() {
         let unfit = || code_sql::Error::Unfit("text can't contain NUL characters");
+        let wrapped = || anyhow::Error::from(unfit()).context("reading");
         for (product, r) in [
             ("secrets", roll_secrets::Error::from(unfit()).into_response()),
             ("access", roll_access::Error::from(unfit()).into_response()),
             ("accounts", roll_accounts::Error::from(unfit()).into_response()),
             ("code", code_control::Error::from(unfit()).into_response()),
             ("code, wrapped", code_control::Error::from(anyhow::Error::from(unfit()).context("reading")).into_response()),
+            ("apps", apps_control::Error::from(unfit()).into_response()),
+            ("billing", roll_billing::Error::from(unfit()).into_response()),
+            ("databases", tenant_control::Error::from(unfit()).into_response()),
+            ("nosql", nosql_control::ControlError::from(wrapped()).into_response()),
+            ("notify", roll_notify::Error::from(unfit()).into_response()),
+            ("postgres", pg_control::control::ControlError::from(wrapped()).into_response()),
+            ("previews", roll_previews::Error::from(unfit()).into_response()),
+            ("redis", redis_control::ControlError::from(wrapped()).into_response()),
+            ("search", search_control::ControlError::from(wrapped()).into_response()),
+            ("streams", said_by_streams(stream_broker::error::KafkaError::stored(wrapped()))),
+            ("tasks", tasks::TaskError::from(wrapped()).into_response()),
+            ("workspace", roll_workspace::Error::from(unfit()).into_response()),
         ] {
             let status = r.status();
             let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
