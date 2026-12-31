@@ -629,3 +629,30 @@ async fn who_serves_it_hears_of_the_login() {
         assert_eq!(told.try_recv().is_ok(), known, "{pass}");
     }
 }
+
+#[tokio::test]
+async fn open_transactions_have_a_bound() {
+    const MIB: usize = 1 << 20;
+    // Messages of up to 1 MiB: ten of them may be under way on a connection.
+    let bc = mq_core::BrokerConfig { max_message_size: MIB as u64, ..Default::default() };
+    let h = Harness::on(mq_stomp::Config::default(), bc, mq_core::log::MemStore::new()).await;
+    let mut c = h.client().await;
+    let body = vec![7; MIB - 1000];
+    let length = body.len().to_string();
+    let headers = [("destination", "/queue/q"), ("transaction", "t"), ("content-length", length.as_str())];
+    c.send("BEGIN", &[("transaction", "t")], b"").await;
+    for _ in 0..8 {
+        c.send("SEND", &headers, &body).await;
+    }
+    c.send("COMMIT", &[("transaction", "t"), ("receipt", "1")], b"").await;
+    c.expect("RECEIPT").await;
+    assert_eq!(h.queue_len("q"), Some(8));
+    c.send("BEGIN", &[("transaction", "t")], b"").await;
+    for _ in 0..12 {
+        c.send("SEND", &headers, &body).await;
+    }
+    assert_eq!(c.expect("ERROR").await.h("message"), Some("Transaction too large"));
+    assert!(c.closed().await);
+    assert_eq!(h.queue_len("q"), Some(8));
+    wait_until(|| h.broker.inflow.held() == 0).await;
+}

@@ -83,6 +83,10 @@ impl Raw {
         let _ = self.s.write_all(&p.to_bytes(self.version)).await;
     }
 
+    pub async fn send_bytes(&mut self, bytes: &[u8]) {
+        let _ = self.s.write_all(bytes).await;
+    }
+
     /// The next packet, or `None` once the server closed the connection (or after 5 s).
     pub async fn recv(&mut self) -> Option<Packet> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
