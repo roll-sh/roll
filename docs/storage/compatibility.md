@@ -73,7 +73,7 @@ on S3 (see [Behaviour differences](#behaviour-differences)).
 | operation | status |
 |---|---|
 | ListBuckets | ✅ the caller's account's buckets (a key scoped to buckets sees those); `max-buckets` and `continuation-token` pages, `prefix`, `bucket-region` |
-| CreateBucket, DeleteBucket (must be empty), HeadBucket | ✅ need `s3:CreateBucket` (an `admin` key, the root user, or an IAM policy). Bucket names are unique across the deployment: another account's name is `BucketAlreadyExists`; creating a bucket you already have is a no-op `200` in `us-east-1` and `BucketAlreadyOwnedByYou` in other regions, as on S3 (S3 also resets the bucket's ACL; roll changes nothing). |
+| CreateBucket, DeleteBucket (must be empty), HeadBucket | ✅ need `s3:CreateBucket` (an `admin` key, the root user, or an IAM policy). Bucket names are unique across the deployment: another account's name is `BucketAlreadyExists`; creating a bucket you already have is a no-op `200` in `us-east-1` and `BucketAlreadyOwnedByYou` in other regions, as on S3 (S3 also resets the bucket's ACL; roll changes nothing). A bucket with access points of its own account isn't deleted (`BucketHasAccessPointsAttached`, 400), as on S3 |
 | GetBucketLocation | ✅ |
 | Get/Put/DeleteBucketCors | ✅ |
 | Get/Put/DeleteBucketLifecycleConfiguration | ✅ the full rule model: `Filter` (`Prefix`, `Tag`, `And`, `ObjectSizeGreaterThan`/`LessThan`) or the legacy `<Rule><Prefix>`; `Expiration` (`Days`, `Date`, `ExpiredObjectDeleteMarker`); `NoncurrentVersionExpiration` (`NoncurrentDays`, `NewerNoncurrentVersions`); `AbortIncompleteMultipartUpload`; `Transition` and `NoncurrentVersionTransition` (stored, see below). Validated like S3. |

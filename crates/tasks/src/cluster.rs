@@ -132,14 +132,24 @@ impl Proxy {
     }
 
     pub async fn forward(&self, req: Request) -> Response {
+        let mut deadline = Instant::now() + self.wait;
+        let mut fresh = false;
+        let mut delay = Duration::from_millis(50);
+        // A body is read once there is somebody to have it.
+        while self.leader(fresh).await.is_none() {
+            if Instant::now() + delay >= deadline {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "no leader available; try again");
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(1_000));
+            fresh = true;
+        }
         let (parts, body) = req.into_parts();
         let Ok(body) = axum::body::to_bytes(body, self.max_body).await else {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
         };
         let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        let deadline = Instant::now() + self.wait;
-        let mut fresh = false;
-        let mut delay = Duration::from_millis(50);
+        (fresh, delay, deadline) = (false, Duration::from_millis(50), Instant::now() + self.wait);
         loop {
             if let Some(addr) = self.leader(fresh).await {
                 let mut rb = self.http.request(parts.method.clone(), format!("http://{addr}{path}")).body(body.clone());

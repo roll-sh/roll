@@ -133,10 +133,10 @@ describe("the MCP servers panel", () => {
     render(<McpServers admin={false} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
-    await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
+    await userEvent.click(screen.getByRole("radio", { name: /An app in this project/ }));
     expect(fake.services).toHaveBeenCalledWith("prj_shop");
     // No URL and no person's own sign-in for it.
-    await waitFor(() => expect(screen.getByRole("combobox", { name: /^Service/ })).toHaveTextContent("tracker"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: /^App/ })).toHaveTextContent("tracker"));
     expect(screen.queryByLabelText(/^URL/)).not.toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: /Each person's own sign-in/ })).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText(/^Name/), "tracker");
@@ -150,7 +150,7 @@ describe("the MCP servers panel", () => {
     );
   });
 
-  it("says why the project's services didn't load, never that it has none", async () => {
+  it("says why the project's apps didn't load, never that it has none", async () => {
     const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 0, role: "admin" as const, resources: [] };
     fake.projects.mockResolvedValue([shop]);
     fake.upstreams.mockResolvedValue([]);
@@ -159,9 +159,9 @@ describe("the MCP servers panel", () => {
     render(<McpServers admin={false} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
-    await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
+    await userEvent.click(screen.getByRole("radio", { name: /An app in this project/ }));
     expect(await screen.findByText(/didn't load: roll apps isn't on this server/)).toBeInTheDocument();
-    expect(screen.queryByText(/no web service yet/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no web app yet/)).not.toBeInTheDocument();
   });
 
   it("fills the register form from a known server, every field still editable, and sends nothing until Add", async () => {

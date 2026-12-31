@@ -58,7 +58,10 @@ impl Apps {
             let idle: Vec<_> = up.iter().filter(|r| r.requests == 0).collect();
             if idle.len() * 10 >= up.len() * 8 {
                 let p = self.cfg.prices;
-                let cost: f64 = idle.iter().map(|r| r.cpu * p.cpu_second + r.memory_bytes as f64 / 1e9 * 60.0 * p.gb_second).sum();
+                // Instances nothing measures are metered by their size.
+                let size = |r: &crate::store::MinuteRow| (run.cpu * 60.0 * r.instances as f64, limit * r.instances as f64);
+                let of = |r: &crate::store::MinuteRow| if r.measured() { (r.cpu, r.memory_bytes as f64) } else { size(r) };
+                let cost: f64 = idle.iter().map(|r| of(r)).map(|(cpu, memory)| cpu * p.cpu_second + memory / 1e9 * 60.0 * p.gb_second).sum();
                 let month = cost / (up.len() as f64 / 60.0 / 24.0).max(1.0 / 24.0) * 30.0;
                 out.push(json!({
                     "kind": "min_instances",

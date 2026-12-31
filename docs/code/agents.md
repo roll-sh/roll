@@ -193,6 +193,17 @@ Machine            a daemon (hostname, os, providers and their auth state, onlin
   bytes. They are forwarded live as SSE events without an `id:`. The durable node record catches
   up (the daemon re-upserts a streaming node at most every 500 ms and when it completes), so a
   client that missed deltas loses nothing but smoothness.
+- **On the machine's disk** (`agent-host/src/store.rs`), most of `agent.db` is commands and their
+  output. A node or a run is compressed (zlib) once it's over; a running one, which is written
+  twice a second, and every other record stay text. Records an older roll wrote are compressed in
+  the background, keeping their `seq`, so nothing is mirrored again. Pages that deleted threads
+  free go back to the disk in small steps, all but 1 MiB kept for the next writes. A database made
+  before this is rebuilt once at the start (`VACUUM`), which needs room for a second copy; without
+  it the daemon starts anyway and tries again next time. Nothing is ever deleted to save space.
+- **In the relay's mirror**, a finished step's output longer than 4 KiB is cut to its last 2,000
+  characters after 30 days (`store::cut_old_output`, once a minute on one node), saying so; the
+  machine keeps all of it. What was said, inputs and diffs stay. It isn't a change: the record keeps
+  its `seq` and cursor, and no client is told. It counts less against the machine's quota.
 
 ## The relay protocol (daemon ↔ relay)
 

@@ -31,7 +31,7 @@ export type Join = { id: string; kind: Exclude<CardKind, "secrets">; ref?: strin
 export type Ask = { id: string; name: string; say?: string; was: string; needed?: boolean };
 
 const scopes: Record<Scope, [chip: string, ask: string]> = {
-  code: ["Your code", "Find a repository, or paste a link"],
+  code: ["App", "Find a repository, or paste a link or an image"],
   repo: ["Repository", "Find one, paste a link, or name a new one"],
   mcp: ["MCP server", "Find one, or paste its address"],
   more: ["", "Find"],
@@ -198,7 +198,7 @@ export function Field(p: {
   const folder = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const inline = adding.place === "inline";
-  const columns = tiles.length > 10 ? 6 : tiles.length === 8 ? 4 : Math.min(5, Math.max(tiles.length, 4));
+  const columns = tiles.length > 12 && tiles.length < 15 ? 7 : tiles.length > 10 ? 6 : tiles.length === 8 ? 4 : Math.min(5, Math.max(tiles.length, 4));
   const rows = [...here, ...items];
   const order = p.lead ? [...tiles, ...rows] : [...rows, ...tiles];
   const tilesAt = p.lead ? 0 : rows.length;

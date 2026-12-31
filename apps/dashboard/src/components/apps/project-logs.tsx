@@ -136,9 +136,9 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
     if (stuck && box.current) box.current.scrollTop = box.current.scrollHeight;
   }, [shown, stuck]);
 
-  if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="p-6" />;
-  if (services === null) return <div className="p-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading services…" /></div>;
-  if (services.length === 0) return <NoServices project={project} title="Logs">When this project runs a service, its logs show here, together with the others&apos;.</NoServices>;
+  if (services === null && servicesError) return <LoadError what="its apps" error={servicesError} onRetry={() => void loadServices()} className="p-6" />;
+  if (services === null) return <div className="p-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading apps…" /></div>;
+  if (services.length === 0) return <NoServices project={project} title="Logs">When this project runs an app, its logs show here, together with the others&apos;.</NoServices>;
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 p-4">
@@ -150,8 +150,8 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
             </option>
           ))}
         </select>
-        <select value={only} onChange={(e) => setOnly(e.target.value)} aria-label="Service" className="h-8 rounded-lg border border-line bg-panel px-2 font-mono text-[12px] outline-none">
-          <option value="">every service ({following.length})</option>
+        <select value={only} onChange={(e) => setOnly(e.target.value)} aria-label="App" className="h-8 rounded-lg border border-line bg-panel px-2 font-mono text-[12px] outline-none">
+          <option value="">every app ({following.length})</option>
           {following.map((s) => (
             <option key={s.id} value={s.name}>
               {s.name}
@@ -220,7 +220,7 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
         aria-label={`${project.name}'s logs`}
       >
         {shown.length === 0 ? (
-          <p className="px-3 text-subtle">{found ? `Nothing in the last ${SEARCH_DAYS} days matches.` : lines.length ? "No line matches." : connected ? "Waiting for lines…" : "Connecting to its services' logs…"}</p>
+          <p className="px-3 text-subtle">{found ? `Nothing in the last ${SEARCH_DAYS} days matches.` : lines.length ? "No line matches." : connected ? "Waiting for lines…" : "Connecting to its apps' logs…"}</p>
         ) : (
           shown.map((l) => (
             <div key={l.key} className="flex gap-3 px-3 hover:bg-fg/[0.03]">
@@ -249,7 +249,7 @@ export function NoServices({ project, title, children }: { project: WorkspacePro
     <div className="flex w-full flex-col gap-4 p-4">
       <h1 className="text-[18px] font-semibold tracking-[-0.04em]">{title}</h1>
       <div className={`${panel} arrive flex max-w-xl flex-col items-start gap-2 p-5`}>
-        <p className="text-[13.5px] font-medium text-fg">No services yet</p>
+        <p className="text-[13.5px] font-medium text-fg">No apps yet</p>
         <p className="text-[13px] text-muted">{children}</p>
         <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}?add=service`} className={`${btn} mt-1`}>
           Add a service

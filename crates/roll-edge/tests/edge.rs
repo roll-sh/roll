@@ -454,6 +454,62 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
 }
 
+/// The clients of a protocol that the edge only carries, on a node that leaves: each ends between two commands, in order (TLS's
+/// close_notify, no reset), and none that was passed on goes without its answer.
+#[tokio::test]
+async fn a_stop_ends_carried_connections_between_two_commands() {
+    let cert = roll_edge::tls::self_signed(&["db.roll.test".to_string()]).unwrap();
+    let store = CertStore::new();
+    store.install(&cert.parse().unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (drain, unanswered) = (Drain::new(), Arc::new(AtomicUsize::new(0)));
+    let opts = ListenOptions { between_commands: true, ..Default::default() };
+    let count = unanswered.clone();
+    tokio::spawn(roll_edge::listener::serve_tls(l, roll_edge::tls::server_config(store, &[]), opts, drain.clone(), move |mut s, _| {
+        let count = count.clone();
+        async move {
+            while let Ok(n) = s.read_u8().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if s.write_all(&[n; 3000]).await.is_err() || s.flush().await.is_err() {
+                    return;
+                }
+                count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }));
+    let c = connector(&[leaf(&cert)], None);
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut io = c.connect(ServerName::try_from("db.roll.test").unwrap(), tcp).await.unwrap();
+        clients.push(tokio::spawn(async move {
+            let mut answer = [0; 3000];
+            loop {
+                // (Its command may cross the end, and then nobody has taken it.)
+                let _ = io.write_all(b"?").await;
+                match io.read_exact(&mut answer[..1]).await {
+                    Ok(_) => {}
+                    Err(e) => return (e.to_string(), io.read(&mut [0; 1]).await, io.get_ref().0.take_error().unwrap()),
+                }
+                io.read_exact(&mut answer[1..]).await.expect("the rest of an answer that began");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    drain.stop(Duration::ZERO, Duration::ZERO, async {}).await;
+    assert!(began.elapsed() < Duration::from_secs(10), "nobody was left for the end");
+    assert_eq!(unanswered.load(Ordering::SeqCst), 0);
+    for client in clients {
+        let (how, then, reset) = client.await.unwrap();
+        // (Without the close_notify, rustls says "peer closed connection without sending TLS close_notify".)
+        assert!(!how.contains("close_notify") && matches!(then, Ok(0)) && reset.is_none(), "{how}, {then:?}, {reset:?}");
+    }
+}
+
 /// What asks for something to be done is answered however long it takes, within the time a stop has. So is an answer
 /// under way. An event stream isn't waited for, nor is a read that hasn't begun its answer.
 #[tokio::test]

@@ -6,7 +6,9 @@ use mq_core::log::{Log, LogStore, MemStore};
 use mq_core::meta::{Change, MemMeta, MetaStore, kind};
 use mq_core::queue::ConfirmTicket;
 use mq_core::value::FieldValue as Arg;
-use mq_core::vhost::{DeclareQueue, VHost};
+use mq_core::policy::Policy;
+use mq_core::vhost::{DeclareQueue, VHost, VHostInfo};
+use mq_core::auth::{Permission, User};
 use mq_core::{Broker, BrokerConfig, FieldTable, Message, Properties};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -25,15 +27,29 @@ struct Meta {
     takes: AtomicU64,
     /// How often a vhost's rows were listed.
     lists: AtomicU64,
+    /// What `read` names whose answer takes five seconds to arrive, once.
+    late: Mutex<Option<(&'static str, &'static str, &'static str)>>,
+    /// How many ms every `get` takes, one after the other: there's one connection.
+    each: AtomicU64,
+    connection: tokio::sync::Mutex<()>,
+    /// Reading this exchange's row panics, once.
+    panics: Mutex<Option<&'static str>>,
 }
 
 impl Meta {
     fn new() -> Arc<Meta> {
-        Arc::new(Meta { all: MemMeta::new(), fails: Mutex::default(), takes: AtomicU64::new(0), lists: AtomicU64::new(0) })
+        Arc::new(Meta { all: MemMeta::new(), fails: Mutex::default(), takes: AtomicU64::new(0), lists: AtomicU64::new(0), late: Mutex::default(), each: AtomicU64::new(0), connection: Default::default(), panics: Mutex::default() })
     }
 
     fn fail(&self, what: &'static str, kind: &'static str, key: &'static str, times: usize) {
         self.fails.lock().push((what, kind, key, times));
+    }
+
+    async fn arrives(&self, what: &str, kind: &str, key: &str) {
+        let late = self.late.lock().take_if(|l| l.0 == what && l.1 == kind && key.contains(l.2)).is_some();
+        if late {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
 
     async fn read(&self, what: &str, kind: &str, key: &str) -> anyhow::Result<()> {
@@ -50,7 +66,17 @@ impl Meta {
 impl MetaStore for Meta {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         self.read("get", kind, key).await?;
-        self.all.get(kind, key).await
+        let row = self.all.get(kind, key).await;
+        let each = self.each.load(Ordering::Relaxed);
+        if each > 0 {
+            let _c = self.connection.lock().await;
+            tokio::time::sleep(Duration::from_millis(each)).await;
+        }
+        if kind == kind::EXCHANGE && self.panics.lock().take_if(|x| key.ends_with(*x)).is_some() {
+            panic!("on purpose");
+        }
+        self.arrives("get", kind, key).await;
+        row
     }
     async fn put(&self, kind: &str, key: &str, value: &Value) -> anyhow::Result<i64> {
         self.read("put", kind, key).await?;
@@ -66,10 +92,18 @@ impl MetaStore for Meta {
     async fn list_vhost(&self, kind: &str, vhost: &str) -> anyhow::Result<Vec<(String, Value)>> {
         self.read("list", kind, vhost).await?;
         self.lists.fetch_add(1, Ordering::Relaxed);
-        self.all.list_vhost(kind, vhost).await
+        let rows = self.all.list_vhost(kind, vhost).await;
+        self.arrives("list", kind, vhost).await;
+        rows
     }
     async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &Value) -> anyhow::Result<Option<i64>> {
-        self.all.cas(kind, key, expected, value).await
+        if self.each.load(Ordering::Relaxed) > 0 {
+            let _c = self.connection.lock().await;
+            tokio::time::sleep(Duration::from_millis(self.each.load(Ordering::Relaxed))).await;
+        }
+        let written = self.all.cas(kind, key, expected, value).await;
+        self.arrives("cas", kind, key).await;
+        written
     }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         self.all.get_versioned(kind, key).await
@@ -476,4 +510,192 @@ async fn a_deletion_the_metadata_does_not_answer_is_not_confirmed() {
     assert!(e.to_string().contains("may still be there"), "{e}");
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(n.here.queue("jobs").is_some(), "it was, and is here again");
+}
+
+/// What `mq-cluster` does with the feed: it goes on reading while changes are applied.
+fn take(n: &mut Nodes, changes: Vec<Change>) {
+    n.from = changes.last().map_or(n.from, |c| c.version);
+    n.b.take_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect());
+}
+
+async fn new(n: &Nodes) -> Vec<Change> {
+    n.meta.all.changes_since(n.from).await.unwrap().0
+}
+
+/// One vhost's change takes long to apply. Another vhost's come through meanwhile, and so does a user.
+#[tokio::test(start_paused = true)]
+async fn a_vhost_waits_for_no_other_vhosts_changes() {
+    let mut n = Nodes::start().await;
+    let calm = n._other.create_vhost(VHostInfo { name: "calm".into(), ..Default::default() }).await.unwrap();
+    n.follow().await;
+    *n.meta.late.lock() = Some(("get", kind::QUEUE, "jobs"));
+    queue(&n.there, "jobs").await;
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    exchange(&calm, "news", "fanout").await;
+    n._other.put_user(User::new("ann", "secret", vec![])).await.unwrap();
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(n.here.queue("jobs").is_none(), "that one is still on its way");
+    assert!(n.b.vhost("calm").unwrap().exchange("news").is_some());
+    assert!(n.b.user("ann").is_some());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(n.here.queue("jobs").is_some());
+}
+
+/// Many vhosts are stuck, each with a hundred changes behind it: in some somebody has the lock and doesn't let go, in others
+/// a queue doesn't open. The metadata is asked over one connection. A calm vhost's change comes through all the same.
+#[tokio::test(start_paused = true)]
+async fn vhosts_that_are_stuck_or_never_end_hold_up_no_other() {
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "never", fails: Mutex::new(("", 0)) });
+    let mut n = Nodes::start_with(logs).await;
+    let mut busy = Vec::new();
+    for i in 0..60 {
+        busy.push(n._other.create_vhost(VHostInfo { name: format!("busy{i}"), ..Default::default() }).await.unwrap());
+    }
+    let calm = n._other.create_vhost(VHostInfo { name: "calm".into(), ..Default::default() }).await.unwrap();
+    n.follow().await;
+    n.meta.each.store(3, Ordering::Relaxed);
+    // Whoever declares here has the lock until the metadata answers, and that's in five seconds.
+    let mut held = Vec::new();
+    for i in 0..20 {
+        *n.meta.late.lock() = Some(("cas", kind::QUEUE, "held"));
+        let vh = n.b.vhost(&format!("busy{i}")).unwrap();
+        held.push(tokio::spawn(async move { queue(&vh, "held").await }));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(n.meta.late.lock().is_none(), "it's at it");
+    }
+    for (i, vh) in busy.iter().enumerate() {
+        if (20..40).contains(&i) {
+            queue(vh, "never").await;
+        }
+        for x in 0..100 {
+            exchange(vh, &format!("x{x}"), "fanout").await;
+        }
+    }
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    exchange(&calm, "news", "fanout").await;
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    let began = Instant::now();
+    while n.b.vhost("calm").unwrap().exchange("news").is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(began.elapsed() < Duration::from_secs(2), "after {:?}", began.elapsed());
+    assert!(n.b.vhost("busy0").unwrap().exchange("x99").is_none(), "those are still at it");
+}
+
+/// A thousand vhosts have changed at once, as when a node was away for a while. A client that declares a queue meanwhile isn't
+/// behind all of them.
+#[tokio::test(start_paused = true)]
+async fn a_client_is_not_behind_every_vhost_that_changed() {
+    let mut n = Nodes::start().await;
+    let mut many = Vec::new();
+    for i in 0..1000 {
+        many.push(n._other.create_vhost(VHostInfo { name: format!("v{i}"), ..Default::default() }).await.unwrap());
+    }
+    n.follow().await;
+    for vh in &many {
+        exchange(vh, "news", "fanout").await;
+    }
+    n.meta.each.store(3, Ordering::Relaxed);
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = Instant::now();
+    queue(&n.here, "jobs").await;
+    assert!(began.elapsed() < Duration::from_millis(100), "after {:?}", began.elapsed());
+    assert!(n.b.vhost("v999").unwrap().exchange("news").is_none(), "they're still at it");
+    n.settle().await;
+    assert!(n.b.vhost("v999").unwrap().exchange("news").is_some());
+}
+
+/// The broker stops while a queue that another node declared is being opened, with another one behind it: neither runs on.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_stops_opens_no_queue_any_more() {
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "slow", fails: Mutex::new(("", 0)) });
+    let mut n = Nodes::start_with(logs).await;
+    queue(&n.there, "slow1").await;
+    queue(&n.there, "slow2").await;
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    n.b.stop().await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(["slow1", "slow2"].iter().all(|q| n.here.queue(q).is_none_or(|q| q.is_deleted())));
+}
+
+/// Applying one change panics. What comes after it in the same vhost is applied, and so is that one, the next time.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_panics_ends_nothing_else() {
+    let mut n = Nodes::start().await;
+    *n.meta.panics.lock() = Some("all");
+    exchange(&n.there, "all", "fanout").await;
+    queue(&n.there, "jobs").await;
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::timeout(Duration::from_secs(600), n.settle()).await.expect("somebody is said to be at work who isn't");
+    assert!(n.here.queue("jobs").is_some() && n.here.exchange("all").is_some());
+    assert!(!n.b.picture.has_missed());
+}
+
+/// A vhost is being created here when a queue is declared in it elsewhere: its rows have been read by then.
+#[tokio::test(start_paused = true)]
+async fn a_queue_in_a_vhost_that_is_being_created_is_found() {
+    let mut n = Nodes::start().await;
+    let there = n._other.create_vhost(VHostInfo { name: "new".into(), ..Default::default() }).await.unwrap();
+    *n.meta.late.lock() = Some(("list", kind::QUEUE, "new"));
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    queue(&there, "jobs").await;
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(n.b.vhost("new").unwrap().queue("jobs").is_some());
+}
+
+/// A vhost is deleted and made again, with permissions. This node is still busy with the first one's end.
+#[tokio::test(start_paused = true)]
+async fn permissions_given_anew_outlive_the_vhost_that_was_deleted() {
+    let mut n = Nodes::start().await;
+    let all = || Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() };
+    n._other.create_vhost(VHostInfo { name: "shop".into(), ..Default::default() }).await.unwrap();
+    n.follow().await;
+    n._other.delete_vhost("shop").await.unwrap();
+    *n.meta.late.lock() = Some(("get", kind::VHOST, "shop"));
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    n._other.create_vhost(VHostInfo { name: "shop".into(), ..Default::default() }).await.unwrap();
+    n._other.set_permission("shop", "guest", all()).await.unwrap();
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(n.b.vhost("shop").is_some() && n.b.permission("shop", "guest").is_some());
+}
+
+/// A policy comes while a queue it's for is being opened.
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_is_being_opened_gets_the_policy_that_comes_meanwhile() {
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "slow", fails: Mutex::new(("", 0)) });
+    let mut n = Nodes::start_with(logs).await;
+    queue(&n.there, "slow").await;
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let short = Policy { vhost: "/".into(), name: "short".into(), pattern: ".*".into(), apply_to: "queues".into(), definition: serde_json::json!({ "max-length": 1 }), priority: 0 };
+    n._other.put_policy(short, false).await.unwrap();
+    let changes = new(&n).await;
+    take(&mut n, changes);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    for _ in 0..3 {
+        n.here.publish_to_queue("slow", Arc::new(Message::new("", "slow", Properties::default(), Bytes::from_static(b"x"))), None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(n.here.queue("slow").unwrap().shared.messages(), 1);
 }

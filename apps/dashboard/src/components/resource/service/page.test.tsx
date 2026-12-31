@@ -45,7 +45,7 @@ it.each([
       </OpenCard>
     </Here>,
   );
-  await screen.findByText("This service has no x;$(evil)`evil`|evil environment.");
+  await screen.findByText("This app has no x;$(evil)`evil`|evil environment.");
   if (place === "jobs") fireEvent.change(await screen.findByLabelText("Command to run"), { target: { value: "node seed.js" } });
   if (!first) fireEvent.click(await screen.findByText(place === "jobs" ? "More" : "From your terminal"));
   await screen.findByRole("button", { name: command });

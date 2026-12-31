@@ -74,7 +74,7 @@ it("makes the database it starts with, and asks for the code on the canvas", asy
   render(<NewProjectDialog />);
 
   await u.click(await screen.findByRole("button", { name: /Postgres/ }));
-  await u.click(screen.getByRole("button", { name: "Your code" }));
+  await u.click(screen.getByRole("button", { name: "App" }));
   await u.type(screen.getByRole("textbox", { name: "Name" }), "shop{Enter}");
 
   await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith({ href: "/dashboard/projects/prj_1?add=service" }));

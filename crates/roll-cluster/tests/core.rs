@@ -62,6 +62,29 @@ fn a_node_that_drains_stays_until_its_answers_are_sent() {
     }
 }
 
+/// A node that drains is alive to the others for as long as it carries connections ([`Cluster::stay`]), and gone soon after.
+#[test]
+fn a_node_that_carries_connections_is_known_until_they_end() {
+    let env = Env::new(Kind::Memory, "carrying").unwrap();
+    let (mut cfg, url) = (env.config("a"), "http://127.0.0.1:19");
+    cfg.advertise_url = url.into();
+    let (a, b) = (env.join_with(cfg), env.join("b"));
+    assert!(eventually(Duration::from_secs(10), || b.is_alive(url)));
+    let stay = a.stay();
+    rt().block_on(async {
+        let drain = tokio::spawn({
+            let a = a.clone();
+            async move { a.drain(Duration::from_secs(60)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), a.handed_over()).await.expect("it holds nothing any more");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!drain.is_finished() && b.is_alive(url), "it left under a connection");
+        drop(stay);
+        tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves").unwrap();
+    });
+    assert!(eventually(Duration::from_secs(10), || !b.is_alive(url)), "it is still there");
+}
+
 /// A key that's being handed off is still this node's while a guard is on it, for longer than one lease, and nobody else takes it. It's
 /// lost at once when it can't be renewed, handing off or not.
 #[test]

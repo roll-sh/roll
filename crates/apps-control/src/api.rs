@@ -9,7 +9,7 @@
 use crate::logs::LogLine;
 use crate::model::{By, Trigger};
 use crate::audit::Pending;
-use crate::uploads::Sent;
+use roll_uploads::Sent;
 use crate::{Apps, Audit, Error, lease_key};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
@@ -1584,10 +1584,10 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     let key = callers_key(&headers)?;
     let upload = match upload {
         Some(sent) => {
-            let b = apps.upload(&id, sent, apps.cfg.upload_max).await?;
+            let stored = apps.store_upload(&id, sent, ct.starts_with("application/x-docker-image")).await?;
             // That may have taken minutes.
             may_bring_code(&apps, &ext, &id, &env).await?;
-            Some(b)
+            Some(stored)
         }
         None => None,
     };
@@ -2513,7 +2513,13 @@ fn link_headers(mut r: Response) -> Response {
     r
 }
 
-async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
+async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, req: Request) -> R {
+    // The hook first, then what was sent to it.
+    apps.hook_live(&id, &env, &token).await?;
+    let b = match <Bytes as axum::extract::FromRequest<()>>::from_request(req, &()).await {
+        Ok(b) => b,
+        Err(e) => return Ok(e.into_response()),
+    };
     // A repository's webhook: JSON, or GitHub's default form encoding (`payload=<JSON>`), and
     // the event its platform names. Anything else is a plain deploy.
     let event = ["x-github-event", "x-gitlab-event", "x-event-key"].iter().find_map(|h| headers.get(*h)).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -3147,11 +3153,11 @@ async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Qu
     let sent = Sent::new(req.into_body());
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
-    let b = apps.upload(&id, sent, crate::shell::FILES_MAX).await?;
+    let tar = apps.upload_file(&id, sent, crate::shell::FILES_MAX).await?;
     // That may have taken minutes.
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
-    let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, b).await?;
+    let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, tar).await?;
     apps.audit("files.written", &id, &env, actor(&ext), json!({ "instance": name, "path": q.path })).await;
     ok(json!({ "instance": name, "path": q.path }))
 }

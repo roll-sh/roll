@@ -35,7 +35,7 @@ import { useChoices } from "./choices";
 import { useQuote, useRead, useRepos, type Read } from "./code";
 import { placeStyle, type Early } from "./coming";
 import { Field, type Ask, type Join } from "./field";
-import { absent, byFit, cardItem, clean, find, folderHeld, githubItem, gitLink, joinItem, linkCard, more, notYet, ownCode, pasted, readHeld, repoItem, sayable, serverName, servers, sources, tileItem, TILES, unique, type Files, type Held, type Item, type Scope, type Takes, type Things } from "./items";
+import { absent, aFile, byFit, cardItem, clean, closedTo, find, folderHeld, githubItem, gitLink, joinItem, linkCard, more, notYet, ownCode, pasted, readHeld, repoItem, sayable, serverName, servers, sources, starter, templatesItem, tileItem, TILES, unique, type Files, type Held, type Item, type Scope, type Takes, type Things } from "./items";
 import { bring, deploy, deployFunction, type Links } from "./run";
 
 export type Spot = { x: number; y: number };
@@ -143,7 +143,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
   const repos = useRepos(ws.kinds.has("repo"));
   const typed = text.trim();
   // Asked for by name and not offered: this roll doesn't run it, or this person may not make it.
-  const [unrun, barred] = [absent(typed, ws.off), absent(typed, new Set([...ws.kinds].filter((k) => !makes(k))))];
+  const [unrun, barred] = [absent(typed, new Set([...(ws.off ?? []), ...(ws.refused ?? [])])), absent(typed, new Set([...ws.kinds].filter((k) => !makes(k))))];
   const unmade = unrun ? notYet([unrun]) : barred && `Only an admin of ${project.name} can add ${barred}.`;
   // A secret typed by hand is offered like a pasted one, and no more shown than that.
   const looked = held ?? (typed && !scope ? (readHeld(typed, "", fileOf) ?? undefined) : undefined);
@@ -178,8 +178,8 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
         // For an app and its repository too: it tests them.
         if (t === "ci") return !!ci && (!kindOf || kindOf === "service" || kindOf === "repo");
         if (kindOf === "repo") return false;
-        if (kindOf === "service") return t !== "secrets" && t !== "function" && ws.kinds.has(t) && may.joins(t) && !!LINKABLE[t];
-        if (t === "function") return apps;
+        if (kindOf === "service") return t !== "secrets" && t !== "function" && t !== "service" && ws.kinds.has(t) && may.joins(t) && !!LINKABLE[t];
+        if (t === "function" || t === "service") return apps;
         if (kindOf) return false;
         return t === "secrets" ? !!(lands.secret ?? lands.askSecret) : t === "mcp_upstream" ? agents : ws.kinds.has(t) && makes(t);
       }),
@@ -243,12 +243,17 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
     if (scope === "mcp") return servers(typed);
     if (scope === "more") return more(things).filter((i) => (i.title + " " + i.sub).toLowerCase().includes(typed.toLowerCase()));
     if (link) return [link];
-    if (scope === "code") return [...things.code.filter((i) => i.title.toLowerCase().includes(typed.toLowerCase())).slice(0, 8), ...(typed ? [] : ownCode.slice(1))];
+    if (scope === "code") return [...things.code.filter((i) => i.title.toLowerCase().includes(typed.toLowerCase())).slice(0, 8), ...(typed ? [] : [...ownCode.slice(1), ...(from ? [] : [aFile, ...(repositories ? [starter] : []), ...(ready.length ? [templatesItem(ready)] : [])])])];
     // One that will be made says what it will be called, so the name can be typed after it.
-    if (typed) return find(typed, things).map((i) => (i.does.type === "make" && !i.does.name && choices[i.does.kind] ? { ...i, sub: "called " + suggestName(i.does.kind, project.name, taken(i.does.kind)) } : i));
+    if (typed) {
+      const found = find(typed, things);
+      // One of roll's own that they can't have isn't an image that happens to be called so.
+      if (unmade && found.every((i) => i.guess)) return [];
+      return found.map((i) => (i.does.type === "make" && !i.does.name && choices[i.does.kind] ? { ...i, sub: "called " + suggestName(i.does.kind, project.name, taken(i.does.kind)) } : i));
+    }
     if (from?.kind === "repo") return [{ ...(repos?.find((r) => r.full_name === from.ref) ? repoItem(repos.find((r) => r.full_name === from.ref)!) : { id: "repo:" + from.ref, kind: "repo" as const, title: from.ref, act: "Deploy" }), hint: undefined, does: { type: "deploy", code: { from: "repo", repo: from.ref } } }];
     return from?.kind === "service" ? [] : things.recent;
-  }, [file, scope, typed, link, things, repos, github, at.first, at.owner, project, from, apps, envs, sealed, services, ws.inventory, lands.secret, may, choices]);
+  }, [file, scope, typed, link, things, repos, github, at.first, at.owner, project, from, apps, envs, sealed, services, ws.inventory, lands.secret, may, choices, repositories, ready, unmade]);
   const here = useMemo(() => (from && !typed && !file ? things.here.map(joinItem) : []), [from, typed, file, things.here]);
   const tiles = useMemo(() => (file || typed || scope ? [] : things.tiles.map((t) => tileItem(t, things.asks))), [file, typed, scope, things.tiles, things.asks]);
 
@@ -556,7 +561,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
           foot={{ folder: apps, file: apps ? "Compose or .env file" : lands.secret ? ".env file" : undefined, more: apps ? "Templates and more" : things.loose.length ? "In no project" : undefined }}
           take={(name, files) => void takeFiles(name, files)}
           tiles={tiles}
-          later={from ? undefined : notYet([...(ws.off?.has("postgres") ? ["Postgres"] : []), ...(ws.off?.has("service") ? ["apps"] : [])])}
+          later={from ? undefined : notYet([...(ws.off?.has("postgres") ? ["Postgres"] : []), ...(ws.off?.has("service") ? ["apps"] : []), ...closedTo(ws.refused)])}
           lead={lead}
           items={items}
           here={here}

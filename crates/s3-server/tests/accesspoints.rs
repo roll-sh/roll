@@ -357,6 +357,43 @@ fn encode_all(s: &str) -> String {
 /// CopyObject and UploadPartCopy from an access point: its object ARN (URL-encoded, or with
 /// only the key encoded) or its alias as the bucket, authorized through the access point as a
 /// GetObject through it is.
+/// As on S3: a bucket's own access points keep it, empty or not. Named to go with it, they go in the same write; one that isn't named
+/// still keeps it. Another account's don't.
+#[tokio::test]
+async fn a_bucket_with_access_points_stays() {
+    use s3_store::{AccessPointKind::{ObjectLambda, Standard}, Attached, NewAccessPoint, StoreError};
+    let t = start().await;
+    let account = t.store.account_id();
+    versioned_bucket(&t, "doors").await;
+    let ctl = control_client(t.port, ACCESS, SECRET);
+    ctl.create_access_point().account_id(&account).name("reader").bucket("doors").send().await.unwrap();
+    let e = t.client.delete_bucket().bucket("doors").send().await.unwrap_err();
+    assert_eq!((e.raw_response().unwrap().status().as_u16(), e.as_service_error().map(svc_code).as_deref()), (400, Some("BucketHasAccessPointsAttached")));
+    let new = |account: &str, name: &str, bucket: &str| NewAccessPoint { account: account.into(), name: name.into(), bucket: bucket.into(), ..Default::default() };
+    t.store.create_access_point(ObjectLambda, new(&account, "upper", "reader")).await.unwrap();
+    let other = t.store.create_account("other", None).await.unwrap().id;
+    t.store.create_access_point(Standard, new(&other, "theirs", "doors")).await.unwrap();
+    t.client.put_object().bucket("doors").key("k").body(ByteStream::from_static(b"x")).send().await.unwrap();
+
+    let reader = |object_lambda: &[&str]| Attached { name: "reader".into(), object_lambda: object_lambda.iter().map(|s| s.to_string()).collect() };
+    assert_eq!(t.store.attached(&account, "doors").unwrap(), [reader(&["upper"])]);
+    for with in [vec![], vec![reader(&[])], vec![Attached { name: "theirs".into(), object_lambda: vec!["upper".into()] }]] {
+        let e = t.store.delete_bucket_with("doors", true, &with).await.unwrap_err();
+        assert!(matches!(&e, StoreError::BucketHasAccessPoints { points, .. } if points == "reader (Object Lambda: upper)"), "{with:?}: {e}");
+    }
+    assert!(t.client.head_object().bucket("doors").key("k").send().await.is_ok(), "nothing went");
+    assert_eq!(t.store.delete_bucket_with("doors", true, &[reader(&["upper"])]).await.unwrap(), [reader(&["upper"])]);
+    for (account, kind, name, there) in [(&account, Standard, "reader", false), (&account, ObjectLambda, "upper", false), (&other, Standard, "theirs", true)] {
+        assert_eq!(t.store.access_point(account, kind, name).unwrap().is_some(), there, "{name}");
+    }
+
+    // One whose access points were deleted goes as ever.
+    versioned_bucket(&t, "doors").await;
+    ctl.create_access_point().account_id(&account).name("again").bucket("doors").send().await.unwrap();
+    ctl.delete_access_point().account_id(&account).name("again").send().await.unwrap();
+    t.client.delete_bucket().bucket("doors").send().await.unwrap();
+}
+
 #[tokio::test]
 async fn copy_source_by_access_point() {
     let t = start().await;

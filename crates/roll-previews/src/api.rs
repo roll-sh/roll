@@ -105,7 +105,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
                 .route("/v1/previews/{id}/traces", get(traces))
                 .route("/v1/previews/{id}/traces/{trace}", get(trace))
                 .route("/v1/previews/{id}/routes", get(routes))
-                .route("/v1/previews/{id}/files", get(read_files).put(write_files).layer(axum::extract::DefaultBodyLimit::max(crate::engine::shell::FILES_MAX + (1 << 20))))
+                .route("/v1/previews/{id}/files", get(read_files).put(write_files))
                 .route_layer(axum::middleware::from_fn_with_state(engine.clone(), on_leader))
                 .with_state(engine.clone()),
         )
@@ -230,20 +230,29 @@ fn segments(path: &str) -> Vec<String> {
 
 /// Run on the preview's holder (`preview:<id>`), which runs its services, forwarding if need be.
 async fn on_leader(AxState(e): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let Some(cluster) = e.cluster.get().cloned() else { return next.run(req).await };
     // Decoded as the handler's `Path` is, so the lease named is the preview the handler serves.
-    let id = segments(req.uri().path()).into_iter().nth(2).unwrap_or_default();
-    match e.cluster.get().cloned() {
-        Some(cluster) => {
-            cluster
-                .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
-                    let resp = next.run(req).await;
-                    drop(guard);
-                    resp
-                })
-                .await
+    let mut segs = segments(req.uri().path()).into_iter().skip(2);
+    let id = segs.next().unwrap_or_default();
+    // Only a preview has a holder. (The node that sent this one on has looked already.)
+    if req.extensions().get::<roll_cluster::Forwarded>().is_none() {
+        let token = (segs.next().as_deref() == Some("otlp")).then(|| segs.next().unwrap_or_default());
+        let of = id.clone();
+        let known = blocking(e, move |e| match token {
+            Some(token) => e.check_trace_token(&of, &token),
+            None => check_id(&of).and_then(|()| e.store.row(&of).map(drop)),
+        });
+        if let Err(e) = known.await {
+            return e.into_response();
         }
-        None => next.run(req).await,
     }
+    cluster
+        .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
+            let resp = next.run(req).await;
+            drop(guard);
+            resp
+        })
+        .await
 }
 
 impl IntoResponse for Error {
@@ -254,7 +263,8 @@ impl IntoResponse for Error {
             Error::Conflict(_) | Error::RulesUnread { .. } => StatusCode::CONFLICT,
             Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
-            Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Unavailable(_) | Error::Full(..) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Db(e) if e.is_unavailable() => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -265,7 +275,11 @@ impl IntoResponse for Error {
                 answer[k] = v.clone();
             }
         }
-        (status, Json(answer)).into_response()
+        let mut answer = (status, Json(answer)).into_response();
+        if let Error::Full(secs, _) = &self {
+            answer.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(*secs));
+        }
+        answer
     }
 }
 
@@ -299,7 +313,7 @@ fn body<T: DeserializeOwned>(b: &Bytes) -> crate::Result<T> {
     serde_json::from_slice(b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))
 }
 
-fn check_id(id: &str) -> crate::Result<()> {
+pub(crate) fn check_id(id: &str) -> crate::Result<()> {
     match id.strip_prefix("pv_") {
         Some(rest) if !rest.is_empty() && rest.len() <= 32 && rest.bytes().all(|b| b.is_ascii_alphanumeric()) => Ok(()),
         _ => Err(Error::NotFound(format!("no preview {id}"))),
@@ -1961,10 +1975,12 @@ async fn shell_resize(AxState(e): S, Path((id, sh)): Path<(String, String)>, b: 
 /// Trace bodies read and parsed at once on this node ([`otlp_traces`]).
 static OTLP_PARSES: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
+/// How long one of them has to arrive.
+const OTLP_BODY: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// OTLP/HTTP `…/v1/traces` from a preview's service: protobuf or JSON (its `Content-Type`), gzip
 /// or not (its `Content-Encoding`). OTLP's success answer: an empty partial success.
 async fn otlp_traces(AxState(e): S, Path((id, token)): Path<(String, String)>, headers: axum::http::HeaderMap, body: axum::body::Body) -> crate::Result<Json<Value>> {
-    check_id(&id)?;
     let Some(reader) = e.span_reader.get().cloned() else { return Err(Error::NotFound("no such trace address".into())) };
     let h = |k: axum::http::HeaderName| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let json = h(axum::http::header::CONTENT_TYPE).contains("json");
@@ -1974,7 +1990,9 @@ async fn otlp_traces(AxState(e): S, Path((id, token)): Path<(String, String)>, h
     // At most a few bodies read and parsed at once on a node, whatever every preview's services
     // send: a parse can hold many times its body's bytes, and one waiting here holds no body yet.
     let _parsing = OTLP_PARSES.acquire().await.map_err(|err| Error::Internal(err.to_string()))?;
-    let b = axum::body::to_bytes(body, 8 << 20).await.map_err(|_| Error::BadRequest("traces are at most 8 MiB a request".into()))?;
+    // (Nor does a body that hardly comes keep the others' waiting.)
+    let b = tokio::time::timeout(OTLP_BODY, axum::body::to_bytes(body, 8 << 20)).await.map_err(|_| Error::BadRequest("the traces didn't arrive in time".into()))?;
+    let b = b.map_err(|_| Error::BadRequest("traces are at most 8 MiB a request".into()))?;
     // Parsed off the async workers: a large request is CPU, not waiting.
     let spans = tokio::task::spawn_blocking(move || reader.spans(&b, json, gzip)).await.map_err(|err| Error::Internal(err.to_string()))?.map_err(|err| Error::BadRequest(err.to_string()))?;
     e.keep_spans(&id, &token, spans)?;
@@ -2257,10 +2275,11 @@ async fn read_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<Files
 }
 
 /// A tar's files (at most 100 MiB) written under `path` in the service: `{service}`.
-async fn write_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<FilesQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, b: Bytes) -> crate::Result<Json<Value>> {
+async fn write_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<FilesQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, req: axum::extract::Request) -> crate::Result<Json<Value>> {
+    let sent = roll_uploads::Sent::new(req.into_body());
     check_id(&id)?;
     let by = who.map_or_else(|| "the operator".to_string(), |w| w.handle.clone());
-    let svc = e.write_files(&id, q.service.as_deref(), &q.path, b, &by).await?;
+    let svc = e.write_files(&id, q.service.as_deref(), &q.path, sent, &by).await?;
     Ok(Json(json!({ "service": svc, "path": q.path })))
 }
 

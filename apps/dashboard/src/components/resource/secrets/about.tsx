@@ -66,7 +66,7 @@ export function Details({ room, about }: { room: Room; about: Readonly<Record<st
   const differs = "Not the same everywhere";
 
   const see = async (to: string) => {
-    if (to === "sensitive" && !(await confirmAction(`Never show ${s.key} again? Only services on roll get its value, nobody can look at it or copy it, and syncs leave it out. It stays that way until it's deleted.`, { action: "Never show it", danger: false }))) return;
+    if (to === "sensitive" && !(await confirmAction(`Never show ${s.key} again? Only apps on roll get its value, nobody can look at it or copy it, and syncs leave it out. It stays that way until it's deleted.`, { action: "Never show it", danger: false }))) return;
     void change("tags", (d) => ({ tags: [...d.tags.filter((t) => t !== "plain" && t !== "sensitive"), ...(to === "secret" ? [] : [to])] }));
   };
   const keep = async () => {

@@ -41,6 +41,7 @@ parking_lot.workspace = true
 percent-encoding.workspace = true
 roll-cluster.workspace = true
 roll-intercept.workspace = true
+roll-uploads = { path = "../roll-uploads" }
 roll-keyring = { workspace = true, features = ["reseal"] }
 roll-workspace.workspace = true
 roll-auth.workspace = true

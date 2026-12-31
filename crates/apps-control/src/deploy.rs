@@ -11,8 +11,8 @@ use crate::logs::{LogSink, Stream};
 use crate::model::*;
 use crate::runtime::{BuildJob, InstanceSpec};
 use crate::store::{EnvRow, GitOf, NewDeployment, ServiceRow, Switch};
+use crate::uploads::Stored;
 use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, ResolvedVars, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
-use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Apps {
     /// `POST …/deploys`: queue a deployment of the service's source (`revision` for a repo,
     /// `image` to deploy another image), or of `upload` (a `roll up` tree).
     /// With `key` (an `Idempotency-Key`), a retry answers the deployment the first call queued.
-    pub async fn deploy(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>) -> Result<Deployment> {
+    pub async fn deploy(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Stored>, key: Option<&str>) -> Result<Deployment> {
         // Boxed: a deploy is a deep future, and every caller's stack carries it otherwise.
         Box::pin(self.deploy_as(service, env, body, by, upload, key, false)).await
     }
@@ -90,7 +90,7 @@ impl Apps {
     /// deploy) answers the environment's newest queued, building or live deployment when that
     /// one already has the revision, instead of building it again.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn deploy_as(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>, follows: bool) -> Result<Deployment> {
+    pub(crate) async fn deploy_as(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Stored>, key: Option<&str>, follows: bool) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -231,38 +231,32 @@ impl Apps {
         if message.chars().count() > 500 {
             message = message.chars().take(500).collect();
         }
-        if let Some(up) = &upload
-            && up.len() > self.cfg.upload_max
-        {
-            return Err(Error::TooLarge(format!("an upload is at most {} MiB", self.cfg.upload_max >> 20)));
-        }
         // An upload is a tree (`roll up`) or an image built elsewhere (`--image-file`).
         let image_upload = o.get("image_upload") == Some(&Value::Bool(true));
         if image_upload && upload.is_none() {
             return Err(Error::BadRequest("image_upload is an uploaded image archive's".into()));
         }
         self.check_function_upload(&svc.source, upload.as_ref(), image_upload).await?;
-        let upload_key = upload.as_ref().map(|_| format!("apps/uploads/{}.{}", random(16), if image_upload { "image.tar" } else { "tgz" }));
-        if let (Some(key), Some(bytes)) = (&upload_key, upload) {
-            match &self.deps.objects {
-                Some(o) => o.put(key, bytes).await.map_err(|e| Error::Internal(format!("storing the upload: {e}")))?,
-                None => {
-                    let path = self.cfg.home.join(key);
-                    tokio::fs::create_dir_all(path.parent().expect("a parent")).await.map_err(anyhow::Error::from)?;
-                    tokio::fs::write(&path, &bytes).await.map_err(anyhow::Error::from)?;
-                }
-            }
-        }
-        let d = NewDeployment { trigger, revision, message, image, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: upload_key, status: DeployStatus::Queued, actor: by.actor, no_traffic, no_cache, git, expect_vars };
+        let mut d = NewDeployment { trigger, revision, message, image, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Queued, actor: by.actor, no_traffic, no_cache, git, expect_vars };
         if no_cache && d.image.is_some() {
             return Err(Error::BadRequest("no_cache is for a deploy that builds; an image is pulled as it is".into()));
         }
         let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
-        let ours = d.upload.clone().filter(|_| key.is_some());
         if no_traffic && (svc.run.kind != RunType::Web || svc.run.one_writer()) {
             return Err(Error::BadRequest("no_traffic is for a web service without a volume (its deployment runs next to the live one)".into()));
         }
-        let (dep, made) = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await?;
+        // The deployment's before it's written: the write goes on though whoever asked for it is gone.
+        let stored = upload.map(Stored::take);
+        d.upload = stored.clone();
+        let ours = stored.clone().filter(|_| key.is_some());
+        let queued = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await;
+        // Refused, it has none. (Where the database failed, the deployment may be there all the same.)
+        if let (Some(key), Err(e)) = (&stored, &queued)
+            && !matches!(e, Error::Db(_) | Error::Internal(_))
+        {
+            self.delete_upload(key).await;
+        }
+        let (dep, made) = queued?;
         if !made && follows {
             let sha = dep.revision.as_deref().map_or("", |r| &r[..r.len().min(12)]);
             self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{sha} not deployed again: {} has it", dep.id));
@@ -2382,14 +2376,11 @@ impl Apps {
         if d.trigger == Trigger::Upload {
             let id = d.id.clone();
             if let Some(key) = self.db(move |s| s.deployment_upload(&id)).await?.filter(|k| k.ends_with(".image.tar")) {
-                let bytes = match &self.deps.objects {
-                    Some(o) => o.get(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?,
-                    None => Bytes::from(tokio::fs::read(self.cfg.home.join(&key)).await?),
-                };
-                log.line(format!("loading the uploaded image ({} MiB)", bytes.len() >> 20));
+                let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
+                log.line(format!("loading the uploaded image ({} MiB)", size >> 20));
                 let archive = dir.join("image.tar");
                 let a = archive.clone();
-                let platform = tokio::task::spawn_blocking(move || crate::image_upload::untagged(&bytes, &a)).await??;
+                let platform = tokio::task::spawn_blocking(move || crate::image_upload::untagged(bytes, &a)).await??;
                 // Another processor's image would only fail as "exec format error" once started.
                 if let (Some(image), Some(here)) = (platform, self.deps.runtime.platform())
                     && image != here
@@ -2411,13 +2402,10 @@ impl Apps {
             (_, Trigger::Upload) => {
                 let id = d.id.clone();
                 let key = self.db(move |s| s.deployment_upload(&id)).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
-                let bytes = match &self.deps.objects {
-                    Some(o) => o.get(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?,
-                    None => Bytes::from(tokio::fs::read(self.cfg.home.join(&key)).await?),
-                };
-                log.line(format!("unpacking the upload ({} KiB)", bytes.len() / 1024));
+                let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
+                log.line(format!("unpacking the upload ({} KiB)", size / 1024));
                 let (t, env_out) = (tree.clone(), dir.join("env"));
-                tokio::task::spawn_blocking(move || roll_fetch::unpack(std::io::Cursor::new(bytes), &t, &env_out, roll_fetch::Limits::default())).await??;
+                tokio::task::spawn_blocking(move || roll_fetch::unpack(bytes, &t, &env_out, roll_fetch::Limits::default())).await??;
                 None
             }
             (Source::Repo { repo, root }, _) => {
@@ -3182,6 +3170,8 @@ impl Apps {
 
     /// Start the background loops. Each acts only on services this node owns.
     pub fn start(self: &Arc<Self>) {
+        // What was on its way to an instance when this node ended.
+        let _ = std::fs::remove_dir_all(self.cfg.home.join("apps/files"));
         let this = self.clone();
         tokio::spawn(async move { this.ownership().await });
         let this = self.clone();
@@ -3439,6 +3429,16 @@ impl Apps {
                 Ok(()) => true,
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             },
+        }
+    }
+
+    /// Whoever asked for a deployment wakes its environment's worker once it's written. Gone by then (their connection broke),
+    /// nobody did: each minute, the service's owner wakes those that have something queued.
+    pub async fn wake_queued(self: &Arc<Self>) {
+        for (service, env) in self.db(|s| s.queued_environments()).await.unwrap_or_default() {
+            if self.owns(&service) {
+                self.kick(&service, &env);
+            }
         }
     }
 
@@ -3912,6 +3912,7 @@ impl Apps {
             }
             if n.is_multiple_of(60) {
                 self.sweep_uploads().await;
+                self.wake_queued().await;
                 for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
                     self.judge_alerts(&l).await;
                     self.note_new_errors(&l).await;

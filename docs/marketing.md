@@ -19,7 +19,8 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
-- A product page: eight sections, each with its own composition (see "The product pages").
+- A product page: eight sections, each with its own composition (see "The product pages"). Agents
+  has a page of its own (see "The agents page").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -73,7 +74,9 @@ and a month asleep.
 Don't say all of roll runs on AWS: the sandboxes run on roll's own fleet.
 
 `SCENES` in `deploy-demo.tsx` holds the steps. The pictures are the dashboard rendered by
-`scripts/marketing-shots/deploy.mjs`. The demo pauses with its button, offscreen or in a
+`scripts/marketing-shots/deploy.mjs` (`shots.mjs deploy`, or `deploy dark-3` for one), the same shop
+as the product pages'. After rendering, check each step's `cursor` and `focus` (what a phone looks
+at) against its picture. The demo pauses with its button, offscreen or in a
 hidden tab. With reduced motion it shows the live shop.
 
 "Set up with AI" copies `AGENT_PROMPT` (`lib/marketing.ts`), one sentence for a coding agent. The page
@@ -204,6 +207,33 @@ A product in `lib/marketing.ts` has, beside what the cards use: `headline`, `fac
 `against` where there's a comparison in the docs), `features` (each with an `icon`), `status`,
 `scenes` (the terminal's) and `visual` (which demo).
 
+## The agents page
+
+`/products/agents` (`routes/products/agents.tsx`, `components/marketing/building/`) isn't made of those
+sections. It's a building at night with an agent in every window, and you go down through it. Each
+floor is one thing roll does with agents, and you do it there:
+
+| Floor | What you do | What it says |
+| --- | --- | --- |
+| the front (`hero.tsx`) | answer the three who knock | every agent on one screen, and it asks when it needs you |
+| 3 (`kitchen.tsx`) | press Enter twice | a computer is connected with `roll agent login` and `roll agent up` |
+| 2 (`servers.tsx`) | pull the lever back | checkpoints |
+| 1 (`sandbox.tsx`) | pull the light's cord | a sandbox's price awake, and nothing asleep |
+| the lift (`handover.tsx`) | carry a job to another agent | delegation |
+| the street (`street.tsx`) | answer on a phone | the same agents in a phone's browser |
+| the empty window (`vacancy.tsx`) | put a bot in | how to start |
+
+- It's night in both themes. Its colours are its own (`building.css`, and `palette.ts` for what its
+  canvases draw), the header takes `night`, and `.night` in globals.css has the tokens for roll's
+  own components on it. Every class starts with `ab-`.
+- The bots are the app's own heads (`lib/bot-face.ts`, `lib/bot-motion.ts`), drawn by `head.ts`.
+- The front is one canvas for all its windows (`front.ts`). Every window is also a real button, so
+  the keyboard and a screen reader get all of it. The arrow keys move between them.
+- Each scene shows by itself what it does if nobody touches it, once, and never after someone did.
+  `ticker.ts` runs every animation: only on screen, and a still picture under reduced motion.
+- The knocking makes a sound only after the sound button is pressed.
+- The prices come from `lib/marketing.ts`. The commands and what they print are roll's own.
+
 ## Screenshots and the tour
 
 - `apps/dashboard/scripts/marketing-shots` renders the real app at 1360×850 (3×) against made-up
@@ -211,8 +241,14 @@ A product in `lib/marketing.ts` has, beside what the cards use: `headline`, `fac
   `src/assets/marketing/dash-<name>.webp`, imported through Vite (never `public/`: every file there
   is a reserved owner name). Never draw a mock of a dashboard page. Run it again after a page it
   covers changes, and stop its server afterwards.
-- `components/marketing/shots.ts` lists them. Each has its tab label and its `beats`: the stops of
-  the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
+- They show one account (`account.mjs`): Ada in the org Acme, its people and bots, and what its
+  things did and cost. It should look like a month of a real, healthy shop, so numbers that show in
+  two places agree. The browser's clock stands still at `NOW` and motion is reduced: no picture
+  catches a count between two digits.
+- `shots.mjs probe <path>` renders any page and lists what it asked for that nothing answers. An
+  "unmatched" line after a render is a part of the page that may say it couldn't be read: look.
+- `components/marketing/shots.ts` lists them, one for each product page that shows its page of the
+  dashboard. Each has its label and its `beats`: the stops of the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
   in the render's own pixels (`[x, y, width, height]` of 1360×850). The first beat has no focus:
   the whole page. After re-rendering a page whose layout moved, measure its rectangles again.
 - `Tour` (`components/marketing/shot.tsx`) shows a page at a time and points at each beat's part:
@@ -225,8 +261,7 @@ A product in `lib/marketing.ts` has, beside what the cards use: `headline`, `fac
   - `pin()` puts the callout beside the part (right, left, above, below: the first with room), and
     where nothing has room, where it covers the least of the part. Below 560px it sits under the
     picture.
-  - A beat's `focus` holds everything its sentence names (Postgres' "beside the connection string"
-    rings the editor and the connection string).
+  - A beat's `focus` holds everything its sentence names.
   - It goes on by itself while on screen and while the callout isn't hovered or focused. The tabs
     pick a page, the callout's bars a stop. Under reduced motion nothing moves by itself and the
     camera cuts.
@@ -280,7 +315,7 @@ can't push a section past a phone's width.
 
 ## Demos
 
-`branch-timeline`, `stream-flow`, `scale-sim`, `merge-queue` and `agents-canvas`
+`branch-timeline`, `stream-flow`, `scale-sim` and `merge-queue`
 follow AGENTS.md's motion rules: canvas, SVG or (for a handful of moving cards) DOM, paused
 offscreen, a still frame under reduced motion. Each product page frames its demo in “Try it”.
 
@@ -294,10 +329,3 @@ offscreen, a still frame under reduced motion. Each product page frames its demo
 - `merge-queue`: three columns (pushed, the queue, main) with the same cards moving across them
   (`motion`'s shared layout); the state is a pure reducer (`advance`), ticked only on screen. The
   batch area keeps three cards' height, so the page under it never jumps.
-- `agents-canvas`: each machine with its threads hanging from it on a wire, a dashed wire where
-  one delegated to another, and the waiting thread's question under it (Allow or Deny plays out and
-  resets). The cards sit loose and a mouse drags them; the wires are measured from the cards, and a
-  delegation whose wire would run over another card isn't drawn (a phone, where they stack). It has
-  no frame of its own: the product page's `Scene` gives it one. It's drawn in the marketing page's
-  own tokens, not the agents surface's, so it can't be
-  mistaken for a screenshot.

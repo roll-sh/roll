@@ -136,15 +136,14 @@ pub fn verify(secret: &str, header: &str, body: &[u8], now_secs: i64) -> Result<
     if (now_secs - t).abs() > TOLERANCE_SECS {
         return Err("the webhook's timestamp is outside the 5-minute tolerance".into());
     }
-    for sig in sigs {
-        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes())
-            .map_err(|_| "bad webhook secret")?;
-        mac.update(t.to_string().as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        if mac.verify_slice(&sig).is_ok() {
-            return Ok(());
-        }
+    // The body is hashed once, however many signatures the header lists.
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes())
+        .map_err(|_| "bad webhook secret")?;
+    mac.update(t.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    if sigs.iter().any(|sig| mac.clone().verify_slice(sig).is_ok()) {
+        return Ok(());
     }
     Err("no signature matches".into())
 }
@@ -319,6 +318,10 @@ mod tests {
             "another body"
         );
         assert!(verify("whsec_x", "t=1000", body, 1_000).is_err());
+        // Any of those the header lists, as while a secret is replaced.
+        let (_, sig) = h.split_once(',').unwrap();
+        assert!(verify("whsec_x", &format!("t=1000,v1=00,{sig}"), body, 1_000).is_ok());
+        assert!(verify("whsec_x", "t=1000,v1=00,v1=", body, 1_000).is_err());
     }
 
     #[test]

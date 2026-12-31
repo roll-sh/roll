@@ -1452,7 +1452,12 @@ PATCH  /v1/storage/buckets/{name}  { public?, recover_days?, cors?: [CorsRule], 
                                      allowed_mime_types?: [string] /* "image/*" wildcards */ | null /* developer API limits; null removes */,
                                      send_to_new?: { kind, id?, bucket, now } /* an entry of not_sent; 409: another
                                                                                 bucket has the name by then */ } → Bucket
-DELETE /v1/storage/buckets/{name}?force=true     → { deleted }   (force: delete all objects first)
+DELETE /v1/storage/buckets/{name}?force=true&access_points=a,b&object_lambda=c
+                                                 → { deleted, access_points?: [AccessPoint] }
+                                                   (force: delete all objects first. A bucket with access
+                                                   points of its own account is a 409 that names them,
+                                                   unless each is named here: they go in the same write,
+                                                   and the answer says which went)
 POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket & { left_out?: ["public" | "policy"] }
                                                    (left_out: only of a parent with a policy. "public": the
                                                    parent is public, the branch starts private; "policy":
@@ -1540,6 +1545,8 @@ GET    /v1/storage/sends[?after=]                → { sends: [{ kind: "logging"
 ```ts
 Bucket = { id, name, region, public, recover_days, created_at,
            parent: { id, name, at } | null, branches: [string],
+           access_points?: [{ name, object_lambda: [string] /* those built on it */ }]
+                           /* of its own account; only in GET /buckets/{name}, and not for an IAM user */,
            objects, bytes, trash_bytes, cors: CorsRule[], lifecycle: LifecycleRule[],
            tags: Record<string,string>, website: Website | null,
            versioning: "Enabled" | "Suspended" | null,

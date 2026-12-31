@@ -442,6 +442,12 @@ pub fn start(
             c.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
             // Where a kept session's link opens its player.
             c.web_url = Some(code.code.config.web_url.clone()).filter(|w| !w.trim().is_empty());
+            if let Some(a) = &apps_for_notes {
+                c.uploads = a.cfg.uploads.clone();
+            }
+            c.files = home.join("previews/files");
+            // What was on its way to a service when this node ended.
+            let _ = std::fs::remove_dir_all(&c.files);
             // A masked base serves new branches this long (0: each masks its own copy), a week at most.
             if let Some(h) = std::env::var("ROLL_PREVIEWS_MASK_BASE_HOURS").ok().and_then(|v| v.parse::<u64>().ok()) {
                 c.mask_base_for = std::time::Duration::from_secs(h.min(168) * 3600);

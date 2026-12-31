@@ -86,6 +86,96 @@ fn survives_reopen_with_receipts_and_thread_state() {
     assert_eq!(store.begin_command("owner", "cmd-1", 13).unwrap(), Receipt::New);
 }
 
+/// A database from before records were compressed: it opens with every record as it was, a start finds
+/// what still runs, and the file shrinks by itself, again when threads are deleted.
+#[test]
+fn an_older_database_shrinks_and_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    let node = |i: usize| {
+        let output: String = (0..800).map(|line| format!("test module_{}::case_{line} ... ok in {} ms\n", i % 7, (i * line) % 97)).collect();
+        Entity::Node(Node {
+            id: NodeId(format!("nod_{i}")),
+            thread: ThreadId("thr_x".into()),
+            run: RunId("run_x".into()),
+            parent: None,
+            ordinal: i as u32,
+            status: if i == 7 { NodeStatus::Running } else { NodeStatus::Completed },
+            started_at: 1,
+            completed_at: None,
+            body: NodeBody::Tool(ToolCall {
+                name: "Bash".into(),
+                kind: ToolKind::Command,
+                title: "cargo test".into(),
+                input: serde_json::json!({ "command": "cargo test" }),
+                output: Some(output),
+                exit_code: Some(0),
+                files: vec![],
+            }),
+        })
+    };
+    let nodes: Vec<Entity> = (1..=400).map(node).collect();
+    {
+        let mut db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        for sql in [
+            "CREATE TABLE entities (kind TEXT NOT NULL, id TEXT NOT NULL, thread TEXT, removed INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (kind, id))",
+            "CREATE UNIQUE INDEX entities_seq ON entities (seq)",
+            "CREATE INDEX entities_thread ON entities (thread, kind)",
+            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+            "INSERT INTO counters (name, value) VALUES ('seq', 400)",
+            "CREATE TABLE thread_state (thread TEXT PRIMARY KEY, json TEXT NOT NULL)",
+            "CREATE TABLE receipts (sender TEXT NOT NULL, id TEXT NOT NULL, reply TEXT, at INTEGER NOT NULL, PRIMARY KEY (sender, id))",
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, json TEXT NOT NULL)",
+        ] {
+            db.execute(sql, []).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        for (i, n) in nodes.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO entities (kind, id, thread, seq, json) VALUES ('node', ?1, 'thr_x', ?2, ?3)",
+                rusqlite::params![n.id(), i as i64 + 1, serde_json::to_string(n).unwrap()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let size = || std::fs::metadata(&path).unwrap().len();
+    let tidied = |store: &Store| {
+        for _ in 0..100_000 {
+            if !store.tidy().unwrap() {
+                return;
+            }
+        }
+        panic!("tidying never ends");
+    };
+    let before = size();
+
+    let store = Store::open(&path).unwrap();
+    let same = |store: &Store| {
+        let all = store.since(0, 1000).unwrap();
+        assert!(all.iter().map(|s| s.seq).eq(1..=400));
+        assert!(all.iter().map(|s| &s.entity).eq(nodes.iter()));
+    };
+    same(&store);
+    assert_eq!(store.open_nodes().unwrap(), vec![nodes[6].clone()]);
+    tidied(&store);
+    same(&store);
+    drop(store);
+    let small = size();
+    assert!(small < before / 2, "{before} bytes, then {small}");
+
+    let store = Store::open(&path).unwrap();
+    same(&store);
+    let removed = |n: &Entity| Entity::Removed(Removed { entity: EntityKind::Node, id: n.id().into(), thread: n.thread().cloned() });
+    store.put(nodes.iter().map(removed).collect(), |_| {}).unwrap();
+    assert!(store.open_nodes().unwrap().is_empty());
+    tidied(&store);
+    drop(store);
+    assert!(size() < small * 3 / 4, "{small} bytes, then {}", size());
+}
+
 /// A sandbox made as a copy of another starts on that one's disk (docs/code/agents.md, "Copies").
 #[test]
 fn a_copied_machine_keeps_the_projects_and_nothing_of_the_other_machine() {

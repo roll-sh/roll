@@ -1744,13 +1744,9 @@ pub async fn start(
     let store = tokio::task::block_in_place(|| Store::new(db, sealer(home, args.deployment_key())?).map_err(|e| anyhow::anyhow!("{e}")))?;
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
-    // Uploads are in memory until they're stored: an eighth of it for all at once, half of that for one project's. (On a node of
-    // its own the largest fits, whatever its size.)
-    let room = (crate::supervise::total_memory_mb().unwrap_or(16 << 10) as usize) << 17;
-    let room = room.clamp(if single { cfg.upload_max } else { 256 << 20 }, 2 << 30);
-    cfg.upload_max = cfg.upload_max.min(if single { room } else { room / 2 });
-    let each = cfg.upload_max.max(room / 2);
-    cfg.upload_room = budget::Share { node: room, owner: each, database: each };
+    // What uploads have in memory on their way to storage: an eighth of it for all at once, half of that for one project's.
+    let room = ((crate::supervise::total_memory_mb().unwrap_or(16 << 10) as usize) << 17).clamp(256 << 20, 2 << 30);
+    cfg.uploads = roll_uploads::Room::new(room);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
     // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too):
     // HTTPS only, as RFC 8058 needs (mail programs ignore anything else, and the token would

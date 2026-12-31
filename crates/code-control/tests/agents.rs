@@ -487,6 +487,52 @@ async fn the_mirror_keeps_a_machine_within_its_quota() {
     assert_eq!(ids(&state), ["prj_1", "prj_3"]);
 }
 
+/// The mirror keeps the end of a step's output from 30 days ago; a newer one, and what was said, stay
+/// whole, and the machine isn't asked for anything again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_step_output_is_cut_to_its_end() {
+    let w = world().await;
+    let (machine, minted) = w.machine("box").await;
+    let (mut d, _) = Daemon::connect(&w.url, &minted).await;
+    let now = code_sql::now_ms();
+    let output = format!("START{}é the end", "é".repeat(20_000));
+    let step = |id: &str, completed: i64| {
+        entity(json!({
+            "kind": "node", "id": id, "thread": "thr_a", "run": "run_1", "ordinal": 1, "status": "completed",
+            "started_at": 1, "completed_at": completed,
+            "body": { "type": "tool", "name": "Bash", "kind": "command", "title": "cargo test", "input": { "command": "cargo test" }, "output": output, "exit_code": 0 }
+        }))
+    };
+    let day = 86_400_000;
+    let said = node("nod_said", "thr_a", &"word ".repeat(4_000));
+    d.upsert(vec![stamped(1, thread("thr_a", "a")), stamped(2, step("nod_old", now - 31 * day)), stamped(3, step("nod_new", now - 29 * day)), stamped(4, said.clone())]).await;
+    let db = w.a.code.db.sql();
+    let size = || db.query_row("SELECT size FROM agent_machines WHERE id = ?", [&machine], |r| r.get::<_, i64>(0)).unwrap();
+    let before = size();
+    // As rows from before the column are.
+    db.execute("UPDATE agent_entities SET cut_at = 0", ()).unwrap();
+    assert!(!code_control::agents::store::cut_old_output(db, now).unwrap());
+
+    let (_, state) = w.req("GET", "/v1/code/agents/acme/state?threads=thr_a", None, &w.owner).await;
+    let held = |id: &str| state["entities"].as_array().unwrap().iter().find(|m| m["entity"]["id"] == id).unwrap()["entity"].clone();
+    let cut = held("nod_old")["body"]["output"].as_str().unwrap().to_string();
+    assert!(cut.ends_with("é the end") && !cut.contains("START") && cut.chars().count() < 2_100, "{} characters", cut.chars().count());
+    assert_eq!(held("nod_old")["body"]["exit_code"], 0);
+    assert_eq!(held("nod_new")["body"]["output"], output);
+    assert_eq!(serde_json::from_value::<Entity>(held("nod_said")).unwrap(), said);
+    let after = size();
+    assert!(before - after > 17_000, "{before}, then {after}");
+
+    // The newer one's turn comes; what's cut isn't cut again.
+    code_control::agents::store::cut_old_output(db, now + 2 * day).unwrap();
+    assert!(size() < after - 17_000);
+    let left: i64 = db.query_row("SELECT COUNT(*) FROM agent_entities WHERE kind = 'node' AND cut_at IS NOT NULL", (), |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    drop(d);
+    let (_, resume) = Daemon::connect(&w.url, &minted).await;
+    assert_eq!(resume, 4);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn records_are_mirrored_into_state_and_events() {
     let w = world().await;

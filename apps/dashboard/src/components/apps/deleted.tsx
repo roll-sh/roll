@@ -27,7 +27,7 @@ export function DeletedPanel({ project, projectName, runner }: { project: string
   if (error && !deleted?.length)
     return (
       <Panel title="Recently deleted">
-        <LoadError what="deleted services" error={error} onRetry={() => void load()} />
+        <LoadError what="deleted apps" error={error} onRetry={() => void load()} />
       </Panel>
     );
   if (!deleted?.length && !kept.length) return null;

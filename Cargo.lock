@@ -363,6 +363,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "http-body 1.1.0",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
@@ -387,6 +388,7 @@ dependencies = [
  "roll-oidc",
  "roll-secrets-ref",
  "roll-tls",
+ "roll-uploads",
  "roll-workspace",
  "russh",
  "rustls-native-certs",
@@ -1835,6 +1837,7 @@ dependencies = [
  "rustix 1.1.5",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6204,6 +6207,7 @@ name = "mq-stream"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "budget",
  "bytes",
  "crc32fast",
@@ -9571,6 +9575,7 @@ dependencies = [
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
+ "roll-uploads",
  "roll-workspace",
  "serde",
  "serde_json",
@@ -9723,6 +9728,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-uploads"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "budget",
+ "bytes",
+ "futures",
+ "http-body 1.1.0",
+ "http-body-util",
+ "libc",
+ "roll-cluster",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "roll-workspace"
 version = "0.1.0"
 dependencies = [
@@ -9847,6 +9871,7 @@ dependencies = [
  "roll-secrets",
  "roll-secrets-wrap",
  "roll-tls",
+ "roll-uploads",
  "roll-workspace",
  "rsa 0.9.10",
  "rusqlite",

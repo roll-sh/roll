@@ -7048,7 +7048,12 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 println!("cold starts   {}", sum("cold_starts"));
                 println!("cold start    {:.0} ms (slowest minute)", max("cold_start_ms"));
                 println!("instances     {} (most)", max("instances"));
-                println!("memory        {} (most)", crate::bytes(max("memory_bytes")));
+                let memory = max("memory_bytes");
+                if memory == 0.0 && max("instances") > 0.0 {
+                    println!("memory        not measured here");
+                } else {
+                    println!("memory        {} (most)", crate::bytes(memory));
+                }
                 return Ok(());
             }
             v
