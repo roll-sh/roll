@@ -1,0 +1,171 @@
+> CREATE SCHEMA a365_vv
+-- CREATE SCHEMA
+
+> SET search_path = a365_vv
+-- SET
+
+> CREATE TABLE t1(k int PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> CREATE TABLE t2(k int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE t3(k int PRIMARY KEY, v int, w int)
+-- CREATE TABLE
+
+> INSERT INTO t1 SELECT g, g % 7 FROM generate_series(1, 12) g
+-- INSERT 0 12
+
+> INSERT INTO t2 SELECT g, g % 7 FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> INSERT INTO t3 SELECT g, g + 100, g + 200 FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> VACUUM ANALYZE t1, t2, t3
+-- VACUUM
+
+> CREATE FUNCTION vals(q text) RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN EXECUTE 'SELECT string_agg(coalesce(c::text, ''-''), '' '' ORDER BY k, c) FROM (' || q || ') z' INTO r; RETURN r; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION three(q text) RETURNS TABLE(way text, vals text) LANGUAGE plpgsql AS $$BEGIN way := 'default'; vals := vals(q); RETURN NEXT; SET LOCAL enable_hashjoin = off; SET LOCAL enable_seqscan = off; way := 'no hash, no seq'; vals := vals(q); RETURN NEXT; SET LOCAL enable_mergejoin = off; way := 'nested loop'; vals := vals(q); RETURN NEXT; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_material = off; way := 'plain index'; vals := vals(q); RETURN NEXT; RESET ALL; SET search_path = a365_vv; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM t3) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT a.k, a.c + 1 c FROM (SELECT k, coalesce(v, 7) c FROM t3) a JOIN t1 b ON b.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 102 103 104 105 106 107 108 109 110 111 112 113 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 102 103 104 105 106 107 108 109 110 111 112 113 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 102 103 104 105 106 107 108 109 110 111 112 113 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 102 103 104 105 106 107 108 109 110 111 112 113 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(c, 8) c FROM (SELECT k, coalesce(v, 9) c FROM t3 OFFSET 0) i) a RIGHT JOIN t1 b ON b.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT b.k, coalesce(a.c, 7) c FROM t1 b LEFT JOIN (SELECT k, c * 2 c FROM (SELECT k, coalesce(v, 9) + w c FROM t3) i) a ON b.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 604 608 612 616 620 624 628 632 636 640 644 648 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 604 608 612 616 620 624 628 632 636 640 644 648 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 604 608 612 616 620 624 628 632 636 640 644 648 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 604 608 612 616 620 624 628 632 636 640 644 648 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT b.k, coalesce(a.d, 7) c FROM t1 b FULL JOIN (SELECT i.k, coalesce(i.c, 1) d FROM (SELECT k, coalesce(v, 9) c FROM t3 WHERE k < 9) i LEFT JOIN t2 e ON e.k = i.k) a ON b.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 101 102 103 104 105 106 107 108 7 7 7 7 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 101 102 103 104 105 106 107 108 7 7 7 7 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 101 102 103 104 105 106 107 108 7 7 7 7 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 101 102 103 104 105 106 107 108 7 7 7 7 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SELECT * FROM three('SELECT s.k, sum(s.c) c FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM t3) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k GROUP BY s.k')
+way:text | vals:text
+default | 101 102 103 104 105 106 107 108 109 110 111 112 -
+nested loop | 101 102 103 104 105 106 107 108 109 110 111 112 -
+no hash, no seq | 101 102 103 104 105 106 107 108 109 110 111 112 -
+plain index | 101 102 103 104 105 106 107 108 109 110 111 112 -
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT s.c, s.k FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM t3) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k
+QUERY PLAN:text
+Hash Left Join
+  Hash Cond: (r.k = t3.k)
+  ->  Seq Scan on t2 r
+  ->  Hash
+        ->  Hash Right Join
+              Hash Cond: (d.k = t3.k)
+              ->  Seq Scan on t2 d
+              ->  Hash
+                    ->  Merge Join
+                          Merge Cond: (t3.k = b.k)
+                          ->  Index Scan using t3_pkey on t3
+                          ->  Sort
+                                Sort Key: b.k
+                                ->  Seq Scan on t1 b
+-- EXPLAIN
+
+> CREATE INDEX t3_kv ON t3(k) INCLUDE (v)
+-- CREATE INDEX
+
+> VACUUM ANALYZE t3
+-- VACUUM
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM t3) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> DROP INDEX t3_kv
+-- DROP INDEX
+
+> EXPLAIN (COSTS OFF) SELECT s.k FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM t3) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k
+QUERY PLAN:text
+Hash Left Join
+  Hash Cond: (r.k = t3.k)
+  ->  Seq Scan on t2 r
+  ->  Hash
+        ->  Hash Right Join
+              Hash Cond: (d.k = t3.k)
+              ->  Seq Scan on t2 d
+              ->  Hash
+                    ->  Merge Join
+                          Merge Cond: (t3.k = b.k)
+                          ->  Index Only Scan using t3_pkey on t3
+                          ->  Sort
+                                Sort Key: b.k
+                                ->  Seq Scan on t1 b
+-- EXPLAIN
+
+> CREATE TABLE p(k int PRIMARY KEY, v int) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100)
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (300)
+-- CREATE TABLE
+
+> INSERT INTO p SELECT k, v FROM t3
+-- INSERT 0 200
+
+> VACUUM ANALYZE p
+-- VACUUM
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM p) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 101 102 103 104 105 106 107 108 109 110 111 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SELECT * FROM three('SELECT r.k, s.c FROM t2 r LEFT JOIN (SELECT a.k, coalesce(a.c, 7) c FROM (SELECT k, coalesce(v, 7) c FROM (SELECT k, v FROM t3 UNION ALL SELECT k, v FROM p) u) a JOIN t1 b ON b.k = a.k FULL JOIN t2 d ON d.k = a.k) s ON s.k = r.k')
+way:text | vals:text
+default | 101 101 102 102 103 103 104 104 105 105 106 106 107 107 108 108 109 109 110 110 111 111 112 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+nested loop | 101 101 102 102 103 103 104 104 105 105 106 106 107 107 108 108 109 109 110 110 111 111 112 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+no hash, no seq | 101 101 102 102 103 103 104 104 105 105 106 106 107 107 108 108 109 109 110 110 111 111 112 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+plain index | 101 101 102 102 103 103 104 104 105 105 106 106 107 107 108 108 109 109 110 110 111 111 112 112 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- SELECT 4
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_vv CASCADE
+-- DROP SCHEMA
+

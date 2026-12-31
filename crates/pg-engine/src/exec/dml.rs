@@ -340,8 +340,12 @@ fn check_row_except(
             .column(&c.name));
         }
     }
-    let now = rules.checks_anew.then(|| crate::sql::binder::checks_now(rules, ctx)).transpose()?;
-    for (name, expr) in now.as_deref().unwrap_or(&rules.checks) {
+    let now = rules.asks_anew().then(|| crate::sql::binder::checks_now(rules, ctx)).transpose()?;
+    if let Some(raising) = now.as_ref().and_then(|n| n.raising()) {
+        eval(raising, row, ctx)?;
+    }
+    for (i, (name, expr)) in rules.checks.iter().enumerate() {
+        let expr = now.as_ref().and_then(|n| n.own(i)).unwrap_or(expr);
         // CHECK passes on NULL (unknown).
         if eval(expr, row, ctx)? == Value::Bool(false) {
             return Err(with_failing_row(
@@ -4222,7 +4226,7 @@ fn generated_value(rules: &TableRules, i: usize, e: &crate::sql::expr::Expr, row
     match eval(e, row, ctx) {
         Ok(v) => Ok(v),
         Err(err) => match rules.table.columns.get(i) {
-            Some(c) if c.virtual_gen && !c.not_null && !rules.checks_anew && !rules.checks.iter().any(|(_, x)| x.columns().contains(&i)) => {
+            Some(c) if c.virtual_gen && !c.not_null && !rules.asks_anew() && !rules.checks.iter().any(|(_, x)| x.columns().contains(&i)) => {
                 Ok(Value::Null)
             }
             _ => Err(err),
@@ -5282,7 +5286,7 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         && !rules.table.columns.iter().any(|c| c.virtual_gen)
         && rules.domain_checks.iter().all(Option::is_none)
         && rules.defaults.iter().flatten().all(expression)
-        && !rules.checks_anew && rules.checks.iter().all(|(_, e)| expression(e))
+        && !rules.asks_anew() && rules.checks.iter().all(|(_, e)| expression(e))
         && rules.indexes.iter().all(|b| {
             b.index.method == "btree" && !index_has_exprs(b)
                 && b.index.columns.iter().all(|c| c.opclass < FIRST_USER_OID)

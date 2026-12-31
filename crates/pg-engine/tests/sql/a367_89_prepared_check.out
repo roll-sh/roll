@@ -1,0 +1,429 @@
+> create function k1(int) returns int language plpgsql immutable as 'begin raise notice ''k1(%)'', $1; return $1; end'
+-- CREATE FUNCTION
+
+> create function s1(text) returns text language plpgsql immutable strict as 'begin raise notice ''s1(%)'', $1; return nullif($1, ''none''); end'
+-- CREATE FUNCTION
+
+> create function inner1(int) returns boolean language sql immutable as 'select 10 / k1(0) > $1'
+-- CREATE FUNCTION
+
+> create function outer1(int) returns boolean language sql immutable as 'select $1 is null or inner1($1)'
+-- CREATE FUNCTION
+
+> create function bad(int) returns int language plpgsql immutable as 'begin raise ''bad %'', $1; end'
+-- CREATE FUNCTION
+
+> create function inner2(int) returns boolean language sql immutable as 'select $1 > bad(2)'
+-- CREATE FUNCTION
+
+> create function outer2(int) returns boolean language sql immutable as 'select $1 < 0 and inner2($1)'
+-- CREATE FUNCTION
+
+> create function twice(int, int) returns boolean language sql immutable as 'select $1 > $2 and $1 < $2 + 10'
+-- CREATE FUNCTION
+
+> create table a(k int, check (k > 100 or k1(1) = 1))
+-- CREATE TABLE
+
+> insert into a values (1), (2)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> create table b(k int, check (k > 0 and k1(1) = 2))
+-- CREATE TABLE
+
+> insert into b values (1)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 23514: new row for relation "b" violates check constraint "b_k_check"
+DETAIL: Failing row contains (1).
+OBJECTS: schema=public table=b constraint=b_k_check
+
+> create table c(k int, check (k > 0 and k1(1) = 1 and k < k1(5) + k1(2)))
+-- CREATE TABLE
+
+> insert into c values (1), (6)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(5)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(2)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> insert into c values (7)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(5)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(2)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 23514: new row for relation "c" violates check constraint "c_k_check"
+DETAIL: Failing row contains (7).
+OBJECTS: schema=public table=c constraint=c_k_check
+
+> create table d(t text, check (t <> s1('none')), check (t <> s1(null)), check (upper(t) <> upper(s1('x'))))
+-- CREATE TABLE
+
+> insert into d values ('a'), ('b')
+NOTICE 00000: s1(none)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+NOTICE 00000: s1(x)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+-- INSERT 0 2
+
+> insert into d values ('X')
+NOTICE 00000: s1(none)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+NOTICE 00000: s1(x)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+ERROR 23514: new row for relation "d" violates check constraint "d_t_check2"
+DETAIL: Failing row contains (X).
+OBJECTS: schema=public table=d constraint=d_t_check2
+
+> create table e(k int, check (k is null or 1 / k1(0) = k))
+-- CREATE TABLE
+
+> insert into e values (null)
+NOTICE 00000: k1(0)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 22012: division by zero
+
+> create table f(k int, check (outer1(k)))
+-- CREATE TABLE
+
+> insert into f values (null)
+NOTICE 00000: k1(0)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+CONTEXT: SQL function "inner1" during inlining
+CONTEXT: SQL function "outer1" during inlining
+ERROR 22012: division by zero
+CONTEXT: SQL function "inner1" during inlining
+CONTEXT: SQL function "outer1" during inlining
+
+> create table g(k int, check (outer2(k)))
+-- CREATE TABLE
+
+> insert into g values (1)
+ERROR P0001: bad 2
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+CONTEXT: SQL function "inner2" during inlining
+CONTEXT: SQL function "outer2" during inlining
+
+> create table h(k int, check (k > 0 or k1(1) = 2 or s1('abc')::int = k))
+-- CREATE TABLE
+
+> insert into h values (1)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: s1(abc)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+ERROR 22P02: invalid input syntax for type integer: "abc"
+
+> create table i(k int, check (twice(k, k1(3))))
+-- CREATE TABLE
+
+> insert into i values (4), (5)
+NOTICE 00000: k1(3)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> insert into i values (3)
+NOTICE 00000: k1(3)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 23514: new row for relation "i" violates check constraint "i_k_check"
+DETAIL: Failing row contains (3).
+OBJECTS: schema=public table=i constraint=i_k_check
+
+> create table j(k int, check (case when k1(1) = 1 then k > 0 else bad(1) = k end), check (coalesce(k1(4), bad(3)) > k), check (k in (k1(1), k1(2), 3)), check (k = any (array[k1(1), 2, 3])))
+-- CREATE TABLE
+
+> insert into j values (1), (3)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(4)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(2)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> insert into j values (4)
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(4)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(2)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 23514: new row for relation "j" violates check constraint "j_k_check1"
+DETAIL: Failing row contains (4).
+OBJECTS: schema=public table=j constraint=j_k_check1
+
+> create table l(k int, check (k1(k) > k1(0)))
+-- CREATE TABLE
+
+> insert into l values (1), (2)
+NOTICE 00000: k1(0)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(1)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+NOTICE 00000: k1(2)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> create table m(k int, constraint z check (k > bad(1)), constraint y check (k > bad(2)), constraint a check (k > 0))
+-- CREATE TABLE
+
+> insert into m values (0)
+ERROR P0001: bad 2
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> create table n(k int, check (k < k1(9)))
+-- CREATE TABLE
+
+> prepare n as insert into n values ($1)
+-- PREPARE
+
+> execute n(8)
+NOTICE 00000: k1(9)
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> create or replace function k1(int) returns int language plpgsql immutable as 'begin raise notice ''now %'', $1 - 5; return $1 - 5; end'
+-- CREATE FUNCTION
+
+> execute n(8)
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 23514: new row for relation "n" violates check constraint "n_k_check"
+DETAIL: Failing row contains (8).
+OBJECTS: schema=public table=n constraint=n_k_check
+
+> execute n(3)
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> update n set k = 4
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 23514: new row for relation "n" violates check constraint "n_k_check"
+DETAIL: Failing row contains (4).
+OBJECTS: schema=public table=n constraint=n_k_check
+
+> copy n from stdin
+>> 1
+>> 2
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+CONTEXT: COPY n, line 1: "1"
+-- COPY 2
+
+> insert into n values (1) on conflict do nothing
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> merge into n using (values (2)) v(x) on false when not matched then insert values (x)
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+-- MERGE 1
+
+> create function loops() returns void language plpgsql as 'begin for i in 1..2 loop insert into n values (i); end loop; end'
+-- CREATE FUNCTION
+
+> select loops()
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+CONTEXT: SQL statement "insert into n values (i)"
+CONTEXT: PL/pgSQL function loops() line 1 at SQL statement
+NOTICE 00000: now 4
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+CONTEXT: SQL statement "insert into n values (i)"
+CONTEXT: PL/pgSQL function loops() line 1 at SQL statement
+loops:void
+
+-- SELECT 1
+
+> create function div(int, int) returns boolean language sql immutable as 'select 10 / $1 > $2'
+-- CREATE FUNCTION
+
+> create function conv(int) returns boolean language sql immutable as 'select s1(''abc'')::int > $1'
+-- CREATE FUNCTION
+
+> create function outer3(int) returns boolean language sql immutable as 'select conv($1) or div(k1(5) + 1, $1)'
+-- CREATE FUNCTION
+
+> create table o(k int, check (div(k1(5), k)))
+-- CREATE TABLE
+
+> insert into o values (1)
+NOTICE 00000: now 0
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 22012: division by zero
+CONTEXT: SQL function "div" during inlining
+
+> create table o2(k int, check (div(10 / k1(5), k)))
+-- CREATE TABLE
+
+> insert into o2 values (1)
+NOTICE 00000: now 0
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+ERROR 22012: division by zero
+
+> create table o3(k int, check (outer3(k)))
+-- CREATE TABLE
+
+> insert into o3 values (1)
+NOTICE 00000: s1(abc)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+ERROR 22P02: invalid input syntax for type integer: "abc"
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+
+> create function ins(text) returns void language plpgsql as 'begin execute ''insert into '' || $1 || '' values (1)''; end'
+-- CREATE FUNCTION
+
+> create function ins3() returns void language plpgsql as 'begin insert into o3 values (1); end'
+-- CREATE FUNCTION
+
+> select ins('o'), ins('f')
+NOTICE 00000: now 0
+CONTEXT: PL/pgSQL function k1(integer) line 1 at RAISE
+CONTEXT: SQL statement "insert into o values (1)"
+CONTEXT: PL/pgSQL function ins(text) line 1 at EXECUTE
+ERROR 22012: division by zero
+CONTEXT: SQL function "div" during inlining
+CONTEXT: SQL statement "insert into o values (1)"
+CONTEXT: PL/pgSQL function ins(text) line 1 at EXECUTE
+
+> select ins('o3')
+NOTICE 00000: s1(abc)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function ins(text) line 1 at EXECUTE
+ERROR 22P02: invalid input syntax for type integer: "abc"
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function ins(text) line 1 at EXECUTE
+
+> select ins3()
+NOTICE 00000: s1(abc)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function ins3() line 1 at SQL statement
+ERROR 22P02: invalid input syntax for type integer: "abc"
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function ins3() line 1 at SQL statement
+
+> select ins3()
+NOTICE 00000: s1(abc)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function ins3() line 1 at SQL statement
+ERROR 22P02: invalid input syntax for type integer: "abc"
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function ins3() line 1 at SQL statement
+
+> do 'begin insert into o3 values (1); exception when others then raise notice ''caught %'', sqlerrm; end'
+NOTICE 00000: s1(abc)
+CONTEXT: PL/pgSQL function s1(text) line 1 at RAISE
+CONTEXT: SQL function "conv" during inlining
+CONTEXT: SQL function "outer3" during inlining
+CONTEXT: SQL statement "insert into o3 values (1)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: caught invalid input syntax for type integer: "abc"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function told(int) returns int language plpgsql immutable as 'begin raise notice ''told %'', $1; return $1; end'
+-- CREATE FUNCTION
+
+> create function sq(int) returns int language sql immutable as 'select told($1) + 1'
+-- CREATE FUNCTION
+
+> create function big(int) returns boolean language sql immutable as 'select $1 < sq(2) * 2'
+-- CREATE FUNCTION
+
+> create table p1(k int, check (k < sq(2)), check (big(k)), check (sq(k) > 0 and sq(4) > 0))
+-- CREATE TABLE
+
+> insert into p1 values (1)
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+CONTEXT: SQL function "big" during inlining
+NOTICE 00000: told 4
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> insert into p1 values (2)
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+CONTEXT: SQL function "big" during inlining
+NOTICE 00000: told 4
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> insert into p1 values (8)
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+CONTEXT: SQL function "big" during inlining
+NOTICE 00000: told 4
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sq" statement 1
+ERROR 23514: new row for relation "p1" violates check constraint "p1_k_check"
+DETAIL: Failing row contains (8).
+OBJECTS: schema=public table=p1 constraint=p1_k_check
+
+> create function sqbad(int) returns int language sql immutable as 'select told($1) / 0'
+-- CREATE FUNCTION
+
+> create table p2(k int, check (k > 0 or k > sqbad(1)))
+-- CREATE TABLE
+
+> insert into p2 values (1)
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "sqbad" statement 1
+ERROR 22012: division by zero
+CONTEXT: SQL function "sqbad" statement 1
+

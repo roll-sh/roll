@@ -1,0 +1,49 @@
+> DROP TYPE IF EXISTS "boolean" CASCADE
+NOTICE 00000: type "boolean" does not exist, skipping
+-- DROP TYPE
+
+> DROP TYPE "boolean"
+ERROR 42704: type "boolean" does not exist
+
+> DROP TYPE boolean
+ERROR 2BP01: cannot drop type boolean because it is required by the database system
+
+> DROP TYPE IF EXISTS bool
+ERROR 2BP01: cannot drop type boolean because it is required by the database system
+
+> DROP TYPE IF EXISTS "integer", "character varying", "timestamp with time zone"
+NOTICE 00000: type "integer" does not exist, skipping
+NOTICE 00000: type "character varying" does not exist, skipping
+NOTICE 00000: type "timestamp with time zone" does not exist, skipping
+-- DROP TYPE
+
+> DROP TYPE IF EXISTS "timestamp"
+ERROR 2BP01: cannot drop type timestamp without time zone because it is required by the database system
+
+> DROP TYPE "char"
+ERROR 2BP01: cannot drop type "char" because it is required by the database system
+
+> DROP TYPE "double precision"[]
+ERROR 42704: type "double precision[]" does not exist
+
+> DROP DOMAIN IF EXISTS "boolean"
+NOTICE 00000: type "boolean" does not exist, skipping
+-- DROP DOMAIN
+
+> CREATE TYPE "boolean" AS ENUM ('a')
+-- CREATE TYPE
+
+> CREATE DOMAIN "integer" AS text
+-- CREATE DOMAIN
+
+> DROP DOMAIN "integer"
+-- DROP DOMAIN
+
+> DROP TYPE "boolean"
+-- DROP TYPE
+
+> SELECT count(*) FROM pg_type WHERE typname IN ('boolean', 'integer')
+count:int8
+0
+-- SELECT 1
+

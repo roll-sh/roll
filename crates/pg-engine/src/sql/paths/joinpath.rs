@@ -2571,9 +2571,18 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
 
     /// Column `g` is one the scan of `set`, an item, has to give: needed above it, or read by a PlaceHolderVar computed at it
     /// (its target's: check_index_only, deparseTargetList).
+    /// One reads what another computes in place, however many there are of them.
     fn given_by(&self, g: usize, set: u32) -> bool {
-        self.needed_above(g, set)
-            || self.phvs.iter().any(|p| p.eval_at & !set == 0 && p.col != g && p.expr.columns().contains(&g) && self.given_by(p.col, set))
+        self.given_by_in(g, set, &self.reads_now())
+    }
+
+    /// `given_by`, with the columns the clauses and PlaceHolderVars read.
+    fn given_by_in(&self, g: usize, set: u32, reads: &Reads) -> bool {
+        self.needed_above_in(g, set, Some(reads))
+            || reads.phvs_of.get(g).into_iter().flatten().any(|&i| {
+                let p = &self.phvs[i as usize];
+                p.eval_at & !set == 0 && p.col != g && self.given_by_in(p.col, set, reads)
+            })
     }
 
     fn rel_index(&self, set: u32) -> Option<usize> {
@@ -10958,10 +10967,7 @@ impl Planner<'_, '_> {
             }
             // (What it reads itself: also the columns of a PlaceHolderVar computed at it, which
             // its target list has in their place.)
-            let mut lread = lneed.clone();
-            for p in s.phvs.iter().filter(|p| p.eval_at == set && s.needed_above_in(p.col, set, Some(&leaf_reads))) {
-                p.expr.columns().into_iter().filter(|c| (off..off + n).contains(c)).for_each(|c| lread[c - off] = true);
-            }
+            let lread: Vec<bool> = (off..off + n).map(|g| s.given_by_in(g, set, &leaf_reads)).collect();
             // A pulled-up subquery's scan, planned for itself before: the join's paths are
             // chosen again (parameterized ones too), as for any base relation.
             if let Plan::Scan(sp) = &mut plan

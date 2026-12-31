@@ -1,0 +1,858 @@
+> CREATE SCHEMA a365_so
+-- CREATE SCHEMA
+
+> SET search_path = a365_so
+-- SET
+
+> CREATE TABLE o(id serial, v text)
+-- CREATE TABLE
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION arg(int) RETURNS int LANGUAGE plpgsql AS $$BEGIN INSERT INTO o(v) VALUES (coalesce($1::text, 'null')); RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION seen() RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN SELECT string_agg(v, ' ' ORDER BY id) INTO r FROM o; DELETE FROM o; RETURN r; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql STRICT AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f2(int, int) RETURNS int LANGUAGE plpgsql STRICT AS $$BEGIN RETURN $1 + $2; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION loose(int) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION q(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT $1 LIMIT 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION qm(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT $1 + 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION called(int) RETURNS text LANGUAGE plpgsql STRICT AS $$BEGIN RETURN CASE WHEN $1 IS NULL THEN 'called with NULL' ELSE 'called' END; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(int, OUT a int, OUT b int) LANGUAGE plpgsql STRICT AS $$BEGIN a := $1; b := $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION poly(anyelement) RETURNS anyelement LANGUAGE plpgsql STRICT AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vari(VARIADIC int[]) RETURNS int LANGUAGE plpgsql STRICT AS $$BEGIN RETURN $1[1]; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION many(int) RETURNS SETOF int LANGUAGE plpgsql STRICT AS $$BEGIN RETURN NEXT $1; RETURN NEXT $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION manyq(int) RETURNS SETOF int LANGUAGE sql STRICT AS 'SELECT $1 UNION ALL SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION yes(int) RETURNS bool LANGUAGE plpgsql STRICT AS $$BEGIN RETURN $1 > 0; END$$
+-- CREATE FUNCTION
+
+> SELECT f(arg(1))
+f:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT q(arg(1))
+q:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT qm(arg(1))
+qm:int4
+2
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT loose(arg(1))
+loose:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT f(f(f(f(arg(1)))))
+f:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT q(q(q(arg(1))))
+q:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT f(q(loose(f(arg(1)))))
+f:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT f2(arg(1), arg(2))
+f2:int4
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT f2(arg(NULL), arg(2))
+f2:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+null 2
+-- SELECT 1
+
+> SELECT f2(arg(1), arg(NULL))
+f2:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 null
+-- SELECT 1
+
+> SELECT f2(NULL, arg(2))
+f2:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> SELECT f(arg(NULL))
+f:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+null
+-- SELECT 1
+
+> SELECT called(NULL), called(arg(NULL)), called(1)
+called:text | called:text | called:text
+NULL | NULL | called
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+null
+-- SELECT 1
+
+> SELECT DISTINCT called(CASE WHEN nextval('sq') % 2 = 0 THEN NULL ELSE 1 END) FROM generate_series(1, 6)
+called:text
+NULL
+called
+-- SELECT 2
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT two(arg(1))
+two:record
+(1,1)
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT (two(arg(1))).a
+a:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT * FROM two(arg(1))
+a:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT two(NULL), two(arg(NULL)) IS NULL
+two:record | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+null
+-- SELECT 1
+
+> SELECT poly(arg(1))
+poly:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT vari(arg(1), arg(2))
+vari:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT * FROM many(arg(1))
+many:int4
+1
+1
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT many(arg(1))
+many:int4
+1
+1
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT manyq(arg(1))
+manyq:int4
+1
+1
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT * FROM manyq(arg(1))
+manyq:int4
+1
+1
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT * FROM many(f(arg(1)))
+many:int4
+1
+1
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT * FROM f(arg(1))
+f:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> CREATE TABLE t(a int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1), (2)
+-- INSERT 0 2
+
+> SELECT a FROM t WHERE f(arg(a)) > 0 ORDER BY a
+a:int4
+1
+2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT a FROM t WHERE yes(arg(a)) ORDER BY a
+a:int4
+1
+2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT a FROM t ORDER BY f(arg(a))
+a:int4
+1
+2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT f(arg(a)), count(*) FROM t GROUP BY 1 ORDER BY 1
+f:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT sum(f(arg(a))) FROM t
+sum:int8
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT a FROM t GROUP BY a HAVING f(arg(a)) > 1
+a:int4
+2
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+2 1
+-- SELECT 1
+
+> SELECT count(*) FILTER (WHERE yes(arg(a))) FROM t
+count:int8
+2
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT sum(f(arg(a))) OVER (ORDER BY a) FROM t
+sum:int8
+1
+3
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT CASE f(arg(1)) WHEN 5 THEN 0 WHEN 1 THEN 1 END
+case:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> SELECT coalesce(f(arg(NULL)), f(arg(2)), 3)
+coalesce:int4
+2
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+null 2
+-- SELECT 1
+
+> SELECT a FROM t JOIN generate_series(1, 2) g ON f(arg(a)) = g ORDER BY a
+a:int4
+1
+2
+-- SELECT 2
+
+> SELECT count(*) FROM o
+count:int8
+4
+-- SELECT 1
+
+> DELETE FROM o
+-- DELETE 4
+
+> SELECT a FROM t WHERE a = f(arg(1)) ORDER BY a
+a:int4
+1
+-- SELECT 1
+
+> SELECT count(*) FROM o
+count:int8
+2
+-- SELECT 1
+
+> DELETE FROM o
+-- DELETE 2
+
+> VALUES (f(arg(1))), (f(arg(2)))
+column1:int4
+1
+2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT f(arg(1)) FROM t LIMIT 1
+f:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> CREATE FUNCTION add(int, int) RETURNS int LANGUAGE plpgsql STRICT IMMUTABLE AS $$BEGIN RETURN $1 + $2; END$$
+-- CREATE FUNCTION
+
+> CREATE AGGREGATE total(int) (SFUNC = add, STYPE = int)
+-- CREATE AGGREGATE
+
+> SELECT total(arg(a)) FROM t
+total:int4
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT total(f(arg(a)) ORDER BY a) FROM t
+total:int4
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> CREATE FUNCTION imm(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$BEGIN PERFORM nextval('a365_so.sq'); RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION immf(int) RETURNS int LANGUAGE plpgsql STRICT IMMUTABLE AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE d(k int DEFAULT f(nextval('sq')::int), z int)
+-- CREATE TABLE
+
+> INSERT INTO d(z) VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> INSERT INTO d(z) SELECT 4
+-- INSERT 0 1
+
+> SELECT * FROM d ORDER BY z
+k:int4 | z:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> ALTER TABLE d ADD COLUMN n int DEFAULT f(nextval('sq')::int)
+-- ALTER TABLE
+
+> SELECT * FROM d ORDER BY z
+k:int4 | z:int4 | n:int4
+1 | 1 | 5
+2 | 2 | 6
+3 | 3 | 7
+4 | 4 | 8
+-- SELECT 4
+
+> UPDATE d SET k = DEFAULT WHERE z = 1
+-- UPDATE 1
+
+> SELECT * FROM d ORDER BY z
+k:int4 | z:int4 | n:int4
+9 | 1 | 5
+2 | 2 | 6
+3 | 3 | 7
+4 | 4 | 8
+-- SELECT 4
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> CREATE TABLE g(a int, b int GENERATED ALWAYS AS (immf(imm(a))) STORED)
+-- CREATE TABLE
+
+> INSERT INTO g VALUES (1), (2)
+-- INSERT 0 2
+
+> SELECT *, (SELECT last_value FROM sq) n FROM g ORDER BY a
+a:int4 | b:int4 | n:int8
+1 | 1 | 2
+2 | 2 | 2
+-- SELECT 2
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> CREATE TABLE c(a int CHECK (f(arg(a)) > 0))
+-- CREATE TABLE
+
+> INSERT INTO c VALUES (1)
+-- INSERT 0 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> CREATE TABLE x(a int)
+-- CREATE TABLE
+
+> INSERT INTO x VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE INDEX ON x(immf(imm(a)))
+-- CREATE INDEX
+
+> SELECT last_value FROM sq
+last_value:int8
+2
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO x VALUES (3)
+-- INSERT 0 1
+
+> SELECT last_value FROM sq
+last_value:int8
+1
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.a := f(arg(NEW.a)); RETURN NEW; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE w(a int)
+-- CREATE TABLE
+
+> CREATE TRIGGER w BEFORE INSERT ON w FOR EACH ROW WHEN (f(arg(NEW.a)) > 0) EXECUTE FUNCTION tr()
+-- CREATE TRIGGER
+
+> INSERT INTO w VALUES (7)
+-- INSERT 0 1
+
+> SELECT seen()
+seen:text
+7 7
+-- SELECT 1
+
+> UPDATE w SET a = f(arg(8))
+-- UPDATE 1
+
+> SELECT seen()
+seen:text
+8
+-- SELECT 1
+
+> INSERT INTO w VALUES (NULL) RETURNING f(arg(9))
+f:int4
+9
+-- INSERT 0 1
+
+> SELECT seen()
+seen:text
+null 9
+-- SELECT 1
+
+> COPY w FROM stdin
+>> 5
+-- COPY 1
+
+> SELECT seen()
+seen:text
+5 5
+-- SELECT 1
+
+> CREATE DOMAIN dom AS int CHECK (f(arg(VALUE)) > 0)
+-- CREATE DOMAIN
+
+> SELECT 3::dom
+dom:int4
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+3
+-- SELECT 1
+
+> CREATE VIEW v AS SELECT f(arg(a)) x FROM t
+-- CREATE VIEW
+
+> SELECT * FROM v ORDER BY x
+x:int4
+1
+2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+1 2
+-- SELECT 1
+
+> SELECT pg_get_viewdef('v')
+pg_get_viewdef:text
+ SELECT f(arg(a)) AS x
+   FROM t;
+-- SELECT 1
+
+> CREATE FUNCTION same(int, text) RETURNS bool LANGUAGE plpgsql STRICT AS $$BEGIN RETURN $1::text = $2; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION txt(int) RETURNS text LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO o(v) VALUES ('t' || $1); RETURN $1::text; END$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR === (LEFTARG = int, RIGHTARG = text, FUNCTION = same)
+-- CREATE OPERATOR
+
+> SELECT arg(1) === txt(1)
+?column?:bool
+t
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 t1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a === 'x'
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (a === 'x'::text)
+-- EXPLAIN
+
+> CREATE TYPE box1 AS (n int)
+-- CREATE TYPE
+
+> CREATE FUNCTION tobox(int) RETURNS box1 LANGUAGE plpgsql STRICT AS $$BEGIN RETURN ROW($1)::a365_so.box1; END$$
+-- CREATE FUNCTION
+
+> CREATE CAST (int AS box1) WITH FUNCTION tobox(int)
+-- CREATE CAST
+
+> SELECT arg(4)::box1
+arg:user
+(4)
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+4
+-- SELECT 1
+
+> SELECT arg(NULL)::box1 IS NULL
+?column?:bool
+t
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+null
+-- SELECT 1
+
+> DO $$DECLARE r int; BEGIN r := f(arg(6)); IF f(arg(r)) > 0 THEN r := f2(arg(1), arg(2)); END IF; PERFORM f(arg(r)); FOR r IN SELECT f(arg(4)) LOOP NULL; END LOOP; END$$
+-- DO
+
+> SELECT seen()
+seen:text
+6 6 1 2 3 4
+-- SELECT 1
+
+> PREPARE p(int) AS SELECT f(arg($1))
+-- PREPARE
+
+> EXECUTE p(1)
+f:int4
+1
+-- SELECT 1
+
+> EXECUTE p(NULL)
+f:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 null
+-- SELECT 1
+
+> CREATE FUNCTION body(int) RETURNS int LANGUAGE sql AS 'SELECT f(arg($1))'
+-- CREATE FUNCTION
+
+> SELECT body(3)
+body:int4
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+3
+-- SELECT 1
+
+> CREATE FUNCTION bodys(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT f(arg($1))'
+-- CREATE FUNCTION
+
+> SELECT bodys(3), bodys(NULL)
+bodys:int4 | bodys:int4
+3 | NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+3
+-- SELECT 1
+
+> CREATE FUNCTION st(int) RETURNS int LANGUAGE plpgsql STABLE STRICT AS $$BEGIN RAISE NOTICE 'st(%)', $1; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> ANALYZE t
+-- ANALYZE
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT f(a), f(loose(a)), q(a), qm(a) FROM t WHERE yes(a)
+QUERY PLAN:text
+Seq Scan on a365_so.t
+  Output: f(a), f(loose(a)), q(a), (a + 1)
+  Filter: yes(t.a)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a = st(1)
+NOTICE 00000: st(1)
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (a = st(1))
+-- EXPLAIN
+
+> EXPLAIN SELECT a FROM t WHERE yes(a)
+QUERY PLAN:text
+Seq Scan on t  (cost=0.00..1.52 rows=1 width=4)
+  Filter: yes(a)
+-- EXPLAIN
+
+> SELECT a FROM t WHERE a = st(2)
+NOTICE 00000: st(2)
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: st(2)
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: st(2)
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+a:int4
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a = st(NULL)
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+-- EXPLAIN
+
+> SELECT f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(arg(1)))))))))))))))))))))))))))))))
+f:int4
+1
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1
+-- SELECT 1
+
+> EXPLAIN SELECT f(f(f(f(f(a))))) FROM t
+QUERY PLAN:text
+Seq Scan on t  (cost=0.00..3.52 rows=2 width=4)
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_so CASCADE
+-- DROP SCHEMA
+

@@ -381,9 +381,7 @@ impl Binder<'_, '_> {
                         args.extend(self.bind_targets(&list)?.into_iter().map(|t| t.expr));
                     } else {
                         let e = self.bind_expr(a)?;
-                        if let Expr::Param(i, DataType::Unknown) = &e {
-                            self.leave_untyped(*i);
-                        }
+                        self.leave_field_untyped(&e, a);
                         args.push(e);
                     }
                 }
@@ -2442,12 +2440,12 @@ impl Binder<'_, '_> {
                     kind,
                     pb::AExprKind::AexprBetweenSym | pb::AExprKind::AexprNotBetweenSym
                 );
-                let between = |b: &mut Self, lo: Expr, hi: Expr| -> Result<Expr> {
+                let between = |b: &mut Self, x: Expr, lo: Expr, hi: Expr| -> Result<Expr> {
                     if not {
-                        let parts = vec![b.binop("<", x.clone(), lo, loc)?, b.binop(">", x.clone(), hi, loc)?];
+                        let parts = vec![b.binop("<", x.clone(), lo, loc)?, b.binop(">", x, hi, loc)?];
                         Ok(b.simplify_bool(false, parts))
                     } else {
-                        let parts = vec![b.binop(">=", x.clone(), lo, loc)?, b.binop("<=", x.clone(), hi, loc)?];
+                        let parts = vec![b.binop(">=", x.clone(), lo, loc)?, b.binop("<=", x, hi, loc)?];
                         Ok(b.simplify_bool(true, parts))
                     }
                 };
@@ -2458,12 +2456,13 @@ impl Binder<'_, '_> {
                 let lo = self.bind_expr(&list.items[0])?;
                 let c_lo = self.in_ops(scope.clone(), |b| b.binop(op_lo, x.clone(), lo.clone(), loc))?;
                 let hi = self.bind_expr(&list.items[1])?;
-                let c_hi = self.in_ops(scope.clone(), |b| b.binop(op_hi, x.clone(), hi.clone(), loc))?;
+                let c_hi = self.in_ops(scope.clone(), |b| b.binop(op_hi, b.typed_since(&x), hi.clone(), loc))?;
                 let e1 = self.simplify_bool(!not, vec![c_lo, c_hi]);
                 if !sym {
                     return Ok(e1);
                 }
-                let e2 = self.in_ops(scope, |b| between(b, hi, lo))?;
+                let (x, lo, hi) = (self.typed_since(&x), self.typed_since(&lo), self.typed_since(&hi));
+                let e2 = self.in_ops(scope, |b| between(b, x, hi, lo))?;
                 Ok(self.simplify_bool(not, vec![e1, e2]))
             }
             _ => Err(crate::error::unsupported("this operator form")),
@@ -3373,6 +3372,7 @@ impl Binder<'_, '_> {
     ) -> Arc<func::FuncDef> {
         let c_def = func::string::c_ctype_variant(&def);
         let needs = needs_collation(&def, args);
+        let splits = def.srf.is_some() && def.name == "string_to_table";
         let sensitive = crate::types::collation::sensitive(&def);
         if (c_def.is_none() && needs.is_none() && !sensitive) || (sensitive && !args.iter().any(|a| a.ty().collatable())) {
             return self.record_compare_def(def, args);
@@ -3410,6 +3410,9 @@ impl Binder<'_, '_> {
         }
         // Inputs whose implicit collations conflict, or that have none: the call fails
         // when it runs.
+        if splits && matches!(coll, super::Coll::Conflict(..) | super::Coll::None) {
+            return Arc::new(func::FuncDef { srf: Some(splits_nothing), ..(*def).clone() });
+        }
         if matches!(coll, super::Coll::Conflict(..) | super::Coll::None)
             && let Some(imp) = needs
         {
@@ -3423,6 +3426,8 @@ impl Binder<'_, '_> {
     }
 
     fn row_compare(&mut self, op: &str, ls: Vec<Expr>, rs: Vec<Expr>, loc: i32) -> Result<Expr> {
+        self.fields_typed(&ls);
+        self.fields_typed(&rs);
         if ls.is_empty() && rs.is_empty() {
             return Err(with_pos(
                 Error::new(code::SYNTAX_ERROR, "cannot compare rows of zero length"),
@@ -3600,6 +3605,8 @@ impl Binder<'_, '_> {
         if let (Expr::Row(ls, _), Expr::Row(rs, _)) = (&l, &r)
             && !(is_whole_row(&l) && is_whole_row(&r))
         {
+            self.fields_typed(ls);
+            self.fields_typed(rs);
             let parts = ls
                 .iter()
                 .zip(rs)
@@ -5340,6 +5347,7 @@ impl Binder<'_, '_> {
         all: bool,
         loc: i32,
     ) -> Result<(Vec<Expr>, Vec<Arc<FuncDef>>, Arc<Plan>)> {
+        self.fields_typed(&left);
         let mut lefts = Vec::new();
         let mut ops = Vec::new();
         let mut casts = Vec::new();
@@ -5713,6 +5721,13 @@ impl Binder<'_, '_> {
                 // A domain over an array is one element. An array of a domain
                 // contributes a subarray and keeps its array type.
                 let mut nested = ct.is_array();
+                // (exprCollation of an array's sublink: its column's.)
+                match self.out_col_collation(&cols[0], &ct) {
+                    super::Coll::Implicit(c) if ct.default_collation() == Some(c.as_str()) => {}
+                    c => {
+                        self.sub_colls.insert(id, c.implicit());
+                    }
+                }
                 if let Some(d) = cols[0].domain
                     && let Some((domain, array)) = self.cat.domain_type(d)
                 {
@@ -8731,6 +8746,7 @@ impl Binder<'_, '_> {
             // argument.)
             for a in args.iter_mut() {
                 if let Expr::Param(i, DataType::Void) = a {
+                    self.params[*i] = DataType::Unknown;
                     *a = Expr::Param(*i, DataType::Unknown);
                 }
             }
@@ -9160,6 +9176,14 @@ impl Binder<'_, '_> {
     fn passed_collation(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<String> {
         let own = |(i, a): (usize, &Expr)| a.ty().collatable() && own_collation(&self.cat, fdef, i, &a.ty()) != "default";
         let named = args.iter().enumerate().any(own);
+        // (An internal one is the built-in it names, and fails as that does without a collation. SQL and PL/pgSQL have the default then.)
+        if fdef.language == "internal" {
+            let colls = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a));
+            let merged = colls.reduce(|a, b| a?.merge(b?));
+            if matches!(merged, Some(Ok(super::Coll::Conflict(..) | super::Coll::None))) {
+                return Some(NO_COLLATION.to_string());
+            }
+        }
         self.call_collation(args).ok()?.or_else(|| {
             let mut all = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a)).peekable();
             (named && all.peek().is_some() && all.all(|c| matches!(c, Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if c == "default"))).then(|| "default".into())
@@ -9254,6 +9278,8 @@ impl Binder<'_, '_> {
         }
         let input = match input {
             super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => Some(c),
+            // (A user's internal function called without one: `passed_collation`.)
+            _ if args.iter().any(|a| matches!(a, Expr::Collate(_, c, super::IMPLICIT_COLLATE) if c == NO_COLLATION)) => Some(NO_COLLATION.to_string()),
             _ => None,
         };
         let one = |(i, a): (usize, &Expr)| {
@@ -9287,6 +9313,12 @@ impl Binder<'_, '_> {
         self.bind_body(fdef, None, args)
     }
 
+    /// Planning would run `call`: an execution does (`left_calls`).
+    fn leave_call(&mut self, call: &Expr) {
+        let frames = self.ctx.sess.frames.borrow().as_slice().into();
+        self.left_calls.push(crate::sql::plan::LeftCall { e: call.clone(), frames });
+    }
+
     /// Whether inline_function finds nothing against it in what the body of `fdef` calls (contain_nonstrict_functions,
     /// contain_mutable_functions, contain_volatile_functions): it looks at the body as it was written, a call in it by what that
     /// function is declared, whatever is left of it once it is inlined itself.
@@ -9296,9 +9328,11 @@ impl Binder<'_, '_> {
         }
         let perms = std::mem::take(&mut self.perms);
         let was = (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default);
+        let left = self.left_calls.len();
         (self.deparse, self.skip_procs, self.nothing_runs) = (true, true, true);
         self.inline_body = true;
         let bound = self.bind_own_body(fdef, args);
+        self.left_calls.truncate(left);
         (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default) = was;
         self.perms = perms;
         // (One that can't be bound says so where it is.)
@@ -10040,13 +10074,15 @@ impl Binder<'_, '_> {
         // PL/pgSQL calls in it run then, not as it is bound here.)
         // (So is that of a call a CHECK keeps.)
         let evaluated = at.is_some_and(|c| (c.fold || self.in_check) && matches!(c.at, SqlFnAt::Statement(_)));
-        let skip = self.skip_procs;
+        let (skip, merges) = (self.skip_procs, self.merges_calls);
         self.skip_procs |= evaluated;
+        self.merges_calls &= !evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
+        let left = self.left_calls.len();
         let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
         let mutable_default = self.mutable_default;
         self.mutable_default |= outside;
-        self.skip_procs = skip;
+        (self.skip_procs, self.merges_calls) = (skip, merges);
         let (plan, cols) = match bound {
             Ok(x) => x,
             // (`or_when_called`: the call as it is.)
@@ -10068,6 +10104,10 @@ impl Binder<'_, '_> {
             Some(c) if !(truthful && strict) && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
             at => at,
         };
+        // (What the body of a call that stays one calls is planned when it runs.)
+        if !at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining)) {
+            self.left_calls.truncate(left);
+        }
         // inline_function: the body's expression in place of the call, the arguments in
         // place of its parameters (so a CASE evaluates only the branch it takes).
         // (Not with an argument that is a CASE's test value, which a CASE in the body
@@ -10085,9 +10125,15 @@ impl Binder<'_, '_> {
             && !context_dependent
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
-            && let Some(e) = inline_scalar(&plan, &coerced)
+            && let Some(e) = inline_scalar(&plan, &coerced, if self.merges_calls { &self.left_calls } else { &[] })
             && let Some(e) = self.under_call(&fdef, &coerced, self.already_of(fdef.ret_domain, e), &|| self.body_collation(&plan, &cols, &coerced))
         {
+            // (What it makes of the calls left in it is computed as it is merged.)
+            if self.merges_calls {
+                let mut frames = self.ctx.sess.frames.borrow().clone();
+                frames.push(sql_fn_frame(&fdef, SqlFnAt::Inlining));
+                super::dml::of_left_calls(&e, &coerced, &frames, &mut self.left_calls);
+            }
             // (Of the type the function returns: the body's domain isn't the call's, inline_function's RelabelType.)
             if fdef.ret_domain.is_none() && self.declared_domain(&e).is_some() {
                 let ty = e.ty();
@@ -10110,10 +10156,6 @@ impl Binder<'_, '_> {
         let plan = Arc::new(self.sql_fn_plan(&fdef, at, plan, Some((crate::sql::plan::SqlFnPlace::Scalar, &coerced))));
         let nargs = coerced.len();
         let mut params = coerced;
-        let args_null: Vec<Expr> = params
-            .iter()
-            .map(|p| Expr::IsNull(Box::new(p.clone()), false))
-            .collect();
         if params.is_empty() && fdef.volatility == 'v' {
             // A volatile call runs every time, not once per statement like an uncorrelated subquery.
             params.push(Expr::Const(Value::Null, DataType::Int4));
@@ -10182,6 +10224,10 @@ impl Binder<'_, '_> {
             if fdef.strict && s.params.iter().any(|p| matches!(p, Expr::Const(Value::Null, _))) {
                 return Ok(Expr::Const(Value::Null, ret));
             }
+            if self.merges_calls {
+                self.leave_call(&sub);
+                return Ok(sub);
+            }
             // (One that fails stays a call, and fails the statement if planning still has
             // it: `fold_failed`.)
             self.ran_body = true;
@@ -10198,12 +10244,17 @@ impl Binder<'_, '_> {
         // (Not an index's expressions: its build runs them as the table's owner, in a
         // security-restricted operation, as it reads each row.)
         if !self.unplanned
-            && !self.skip_procs
             && !matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate)
             && let Expr::Subquery(s) = &sub
             && super::fold::proc_call(s).is_some()
         {
-            if self.defer_procs {
+            if self.skip_procs {
+                self.leave_call(&sub);
+                // (Computed before the row is met, and none of its arguments is NULL.)
+                if self.merges_calls {
+                    return Ok(sub);
+                }
+            } else if self.defer_procs {
                 self.procs.deferred = true;
             } else {
                 self.procs.folded = true;
@@ -10230,25 +10281,14 @@ impl Binder<'_, '_> {
                 }
             }
         }
-        if fdef.strict {
-            // STRICT: NULL in → NULL out without running the body.
-            if !args_null.is_empty() {
-                return Ok(Expr::Case {
-                    operand: None,
-                    whens: vec![(Expr::Or(args_null), Expr::Const(Value::Null, ret.clone()))],
-                    else_: Some(Box::new(sub)),
-                    ty: ret,
-                });
-            }
-        }
         Ok(sub)
     }
 }
 
 /// A SQL function's body run for one value (`Project [result] <- Limit 1 <- Project [e]
 /// <- One`) as the expression it computes, its parameters (`Outer(1, i)`) replaced by
-/// `args`: None when it is anything else.
-pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr]) -> Option<Expr> {
+/// `args`: None when it is anything else. `calls`: the constant calls left in it, which stand for their values (`Binder::merges_calls`).
+pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr], calls: &[crate::sql::plan::LeftCall]) -> Option<Expr> {
     let Plan::Project { input, exprs } = plan else {
         return None;
     };
@@ -10278,6 +10318,7 @@ pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr]) -> Option<Expr> {
     let mut ok = true;
     b.walk(&mut |x| match x {
         Expr::Outer(1, i, _) if *i < args.len() => {}
+        Expr::Subquery(s) if calls.iter().any(|c| c.id() == Some(s.id)) => {}
         Expr::Outer(..)
         | Expr::Col(..)
         | Expr::Subquery(_)
@@ -11536,6 +11577,9 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
+    if let Some(imp) = unless(def.name, args) {
+        return Some(imp);
+    }
     let arrays = args.len() == 2 && args.iter().all(|a| matches!(a.ty(), DataType::Array(_)));
     Some(match def.name {
         "=" if arrays => indeterminate::<8>,
@@ -11547,11 +11591,15 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
         "<=" if arrays => indeterminate::<14>,
         ">" if arrays => indeterminate::<15>,
         ">=" if arrays => indeterminate::<16>,
+        "arrayoverlap" if arrays => indeterminate::<10>,
+        "arraycontains" if arrays => indeterminate::<11>,
+        "arraycontained" if arrays => indeterminate::<12>,
+        "hashtext" | "hashtextextended" | "hashbpchar" | "hashbpcharextended" => indeterminate::<7>,
+        "substring" if args.get(1).is_some_and(|a| stringy(&a.ty())) => indeterminate::<6>,
         "btarraycmp" if arrays => indeterminate_array::<0>,
         "array_larger" if arrays => indeterminate_array::<1>,
         "array_smaller" if arrays => indeterminate_array::<2>,
-        "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
-        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "bttextcmp"
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "bttextcmp"
         | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
         "upper" => indeterminate::<1>,
         "lower" | "casefold" => indeterminate::<2>,
@@ -11563,6 +11611,90 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
         | "regexp_split_to_array" => indeterminate::<6>,
         _ => return None,
     })
+}
+
+/// A built-in that without a collation fails only when it comes to compare something: its name, whether it does for these arguments, and
+/// what it wanted the collation for.
+type Unless = (&'static str, fn(&[Value]) -> bool, &'static str);
+
+const UNLESS: [Unless; 12] = [
+    ("array_position", looks_for, "string comparison"),
+    ("array_positions", looks_for, "string comparison"),
+    ("array_remove", looks_for, "string comparison"),
+    ("array_replace", |a| !a[1].is_null() && some_item(&a[0], 0), "string comparison"),
+    ("array_sort", |a| matches!(&a[0], Value::Array(x) if x.dims.first().is_some_and(|d| d.0 >= 2)), "string comparison"),
+    ("string_to_array", splits, "string comparison"),
+    ("string_to_table", splits, "string comparison"),
+    ("hash_array", |a| some_item(&a[0], 0), "string hashing"),
+    ("hash_array_extended", |a| some_item(&a[0], 0), "string hashing"),
+    // (NULLs among the thresholds are refused before, and more than one dimension.)
+    ("width_bucket", |a| matches!(&a[1], Value::Array(x) if x.dims.len() == 1 && !x.items.iter().any(Value::is_null)), "string comparison"),
+    ("replace", |a| !empty(&a[0]) && !empty(&a[1]), "string comparison"),
+    ("split_part", |a| !empty(&a[0]) && !empty(&a[1]), "string comparison"),
+];
+
+fn empty(v: &Value) -> bool {
+    matches!(v, Value::Text(s) if s.is_empty())
+}
+
+/// Whether an array has a value that isn't NULL from item `from` on.
+fn some_item(a: &Value, from: usize) -> bool {
+    matches!(a, Value::Array(a) if a.items.iter().skip(from).any(|v| !v.is_null()))
+}
+
+/// array_position's kin compare a value that isn't NULL with each item that isn't, of an array of one dimension.
+fn looks_for(a: &[Value]) -> bool {
+    let Value::Array(x) = &a[0] else { return false };
+    let from = match (a.get(2).and_then(Value::as_i64), x.dims.first()) {
+        (Some(from), Some(d)) => usize::try_from(from - i64::from(d.1)).unwrap_or(0),
+        _ => 0,
+    };
+    x.dims.len() < 2 && !a[1].is_null() && some_item(&a[0], from)
+}
+
+/// split_text looks for a delimiter that isn't empty, and compares each piece with the text that stands for NULL.
+fn splits(a: &[Value]) -> bool {
+    let delimited = !a[1].is_null() && !empty(&a[1]);
+    !a[0].is_null() && !empty(&a[0]) && (delimited || a.get(2).is_some_and(|n| !n.is_null()))
+}
+
+pub(crate) fn wants_collation(what: &str) -> Error {
+    Error::new(code::INDETERMINATE_COLLATION, format!("could not determine which collation to use for {what}")).hint("Use the COLLATE clause to set the collation explicitly.")
+}
+
+/// `UNLESS[K]` without a collation: the function itself where it compares nothing.
+fn compares_nothing<const K: usize>(args: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let (name, compares, what) = UNLESS[K];
+    if compares(args) {
+        return Err(wants_collation(what));
+    }
+    let def = func::registry().funcs.get(name).and_then(|d| d.iter().find(|d| d.args.len() == args.len()));
+    (def.ok_or_else(|| crate::error::internal(name))?.imp)(args, c)
+}
+
+/// `compares_nothing` for string_to_table.
+fn splits_nothing(args: &[Value], c: &func::FnCtx) -> Result<func::SrfIter> {
+    if splits(args) {
+        return Err(wants_collation("string comparison"));
+    }
+    let def = func::registry().funcs.get("string_to_table").and_then(|d| d.iter().find(|d| d.args.len() == args.len()));
+    def.and_then(|d| d.srf).ok_or_else(|| crate::error::internal("string_to_table"))?(args, c)
+}
+
+/// The implementation of built-in `name` for a call without a collation, where it is one of `UNLESS`.
+fn unless(name: &str, args: &[Expr]) -> Option<func::FnImpl> {
+    const ALL: [func::FnImpl; 12] = [
+        compares_nothing::<0>, compares_nothing::<1>, compares_nothing::<2>, compares_nothing::<3>, compares_nothing::<4>, compares_nothing::<5>,
+        compares_nothing::<6>, compares_nothing::<7>, compares_nothing::<8>, compares_nothing::<9>, compares_nothing::<10>, compares_nothing::<11>,
+    ];
+    if name == "width_bucket" && args.len() != 2 {
+        return None;
+    }
+    // (hashname takes no collation.)
+    if name.starts_with("hash_array") && matches!(args.first().map(Expr::ty), Some(DataType::Array(e)) if matches!(*e, DataType::Name)) {
+        return None;
+    }
+    UNLESS.iter().position(|u| u.0 == name).map(|i| ALL[i])
 }
 
 /// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`, `<`, `<=`, `>`, `>=`) says of two arrays before it
@@ -11629,11 +11761,7 @@ fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> 
         7 => "string hashing",
         _ => "regular expression",
     };
-    Err(Error::new(
-        code::INDETERMINATE_COLLATION,
-        format!("could not determine which collation to use for {what}"),
-    )
-    .hint("Use the COLLATE clause to set the collation explicitly."))
+    Err(wants_collation(what))
 }
 
 /// `indeterminate` for btarraycmp (`K` 0), array_larger (1) and array_smaller (2): what they give for arrays that differ, or don't,
