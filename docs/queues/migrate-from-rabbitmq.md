@@ -53,9 +53,9 @@ export SRC=http://rabbit.internal:15672       # source management API
   rabbitmqctl set_policy move '^orders$' '{"delivery-limit":-1}' --apply-to quorum_queues
   ```
 
-  Only one policy applies to a queue. If it has one already, import the definitions first, without
-  moving messages, and then add `"delivery-limit": -1` to that policy on the source: roll skips a policy
-  with -1. A queue declared with an `x-delivery-limit` of its own keeps that limit.
+  Only one policy applies to a queue: if it has one already, add `"delivery-limit": -1` to that. The
+  import brings such a policy along, and it means the same on roll, so take it out on both sides
+  afterwards. A queue declared with an `x-delivery-limit` of its own keeps that limit.
 - **Plugins and auth backends.** roll authenticates against its own user store only (SASL
   `PLAIN` and `AMQPLAIN`). LDAP, OAuth 2.0 and x.509 (`EXTERNAL`) users aren't in the
   definitions and have no roll equivalent. Create them as roll users.
