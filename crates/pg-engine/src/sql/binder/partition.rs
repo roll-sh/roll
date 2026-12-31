@@ -155,7 +155,7 @@ impl Binder<'_, '_> {
                         over.columns.get(j).map_or(k.ty.clone(), |c| c.ty.clone()),
                     ));
                 }
-                (None, Some(d)) => match self.bind_def_at(Place::Key(p), d) {
+                (None, Some(d)) => match self.bind_def_at(Place::PartKey(p), d) {
                     Ok(e) => out.push(super::inherit::to_child(e, p, over)),
                     Err(e) => {
                         r = Err(e);

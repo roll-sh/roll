@@ -21,6 +21,9 @@ pub enum Place<'t> {
     Predicate(&'t Arc<Table>),
     /// A key of an index or a partition key, an expression with statistics.
     Key(&'t Arc<Table>),
+    /// A partition key that rows and conditions are compared with: its constant calls are computed, as the ones they are compared with
+    /// are (RelationBuildPartitionKey's eval_const_expressions).
+    PartKey(&'t Arc<Table>),
     Policy(&'t Arc<Table>),
     /// A generated column's expression: the table, the column's type and name.
     Generated(&'t Arc<Table>, &'t DataType, &'t str),
@@ -52,7 +55,7 @@ impl<'t> Place<'t> {
     /// The table whose columns its names reach.
     pub fn table(self) -> Option<&'t Arc<Table>> {
         match self {
-            Place::Check(t) | Place::Predicate(t) | Place::Key(t) | Place::Policy(t) | Place::Generated(t, ..) | Place::Virtual(t, ..) | Place::When(t) => Some(t),
+            Place::Check(t) | Place::Predicate(t) | Place::Key(t) | Place::PartKey(t) | Place::Policy(t) | Place::Generated(t, ..) | Place::Virtual(t, ..) | Place::When(t) => Some(t),
             Place::Default(..) | Place::Domain(..) | Place::Exclude(_) => None,
         }
     }
@@ -60,7 +63,7 @@ impl<'t> Place<'t> {
     /// Whether every column it names is its table's: written without the table's name then, so that a
     /// copy means the copy's. (A policy has subqueries, and no copies.)
     pub fn own_columns_only(self) -> bool {
-        matches!(self, Place::Check(_) | Place::Predicate(_) | Place::Key(_) | Place::Generated(..) | Place::Virtual(..))
+        matches!(self, Place::Check(_) | Place::Predicate(_) | Place::Key(_) | Place::PartKey(_) | Place::Generated(..) | Place::Virtual(..))
     }
 
     pub fn clause(self) -> Clause {
@@ -68,6 +71,7 @@ impl<'t> Place<'t> {
             Place::Check(_) | Place::Domain(..) => Clause::Check,
             Place::Predicate(_) => Clause::IndexPredicate,
             Place::Key(_) => Clause::IndexExpr,
+            Place::PartKey(_) => Clause::PartitionKey,
             Place::Policy(_) => Clause::Policy,
             Place::Generated(..) | Place::Virtual(..) => Clause::Generated,
             Place::Default(..) => Clause::Default,
@@ -184,7 +188,7 @@ impl Binder<'_, '_> {
         self.following.then(|| {
             let ty = match place {
                 Place::Generated(_, ty, _) | Place::Virtual(_, ty, ..) | Place::Default(ty, _) => ty.clone(),
-                Place::Key(_) => DataType::Text,
+                Place::Key(_) | Place::PartKey(_) => DataType::Text,
                 Place::Check(_) | Place::Predicate(_) | Place::Policy(_) | Place::Domain(..) | Place::When(_) | Place::Exclude(_) => DataType::Bool,
             };
             Expr::Const(Value::Null, ty)
@@ -198,7 +202,7 @@ impl Binder<'_, '_> {
                 let e = self.bind_here_over(t, n, place.clause())?;
                 self.coerce_bool(e, if matches!(place, Place::Check(_)) { "CHECK" } else { "WHERE" })
             }
-            Place::Key(t) => self.bind_here_over(t, n, place.clause()),
+            Place::Key(t) | Place::PartKey(t) => self.bind_here_over(t, n, place.clause()),
             Place::Policy(t) => self.policy_expr(t, n, Some(t.columns.len()), false),
             Place::Generated(t, ty, name) => {
                 let e = self.bind_here_over(t, n, place.clause())?;
