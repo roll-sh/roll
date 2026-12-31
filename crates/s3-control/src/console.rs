@@ -21,7 +21,7 @@ use crate::api::JsonBody;
 use crate::control::Control;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, MatchedPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -91,9 +91,14 @@ struct SignIn {
     new_password: Option<String>,
 }
 
-async fn signin(State(c): State<AppState>, JsonBody(r): JsonBody<SignIn>) -> Response {
+async fn signin(State(c): State<AppState>, req: Request) -> Response {
+    let client = s3_server::console::client(&req);
+    let JsonBody(r) = match JsonBody::<SignIn>::from_request(req, &c).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
     let Some(s) = c.server.get() else { return unavailable() };
-    match s3_server::console::sign_in(s, &r.account, &r.user, &r.password, r.mfa_code.as_deref(), r.new_password.as_deref()).await {
+    match s3_server::console::sign_in(s, client, &r.account, &r.user, &r.password, r.mfa_code.as_deref(), r.new_password.as_deref()).await {
         Ok(i) => Json(i).into_response(),
         Err(e) => error(e),
     }

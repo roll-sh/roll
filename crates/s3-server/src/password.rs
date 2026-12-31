@@ -39,10 +39,10 @@ pub(crate) async fn verify(who: Who, password: &str, hash: &str) -> Result<bool,
 
 /// Takes the time and the turn of [`verified`] for a user who isn't there, so a sign-in takes as long either way (no telling
 /// which user names exist).
-pub(crate) async fn verify_nobody(password: &str) -> Result<(), Busy> {
+pub(crate) async fn verify_nobody(who: Who, password: &str) -> Result<(), Busy> {
     static NOBODY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let pw = zeroize::Zeroizing::new(password.to_string());
-    passwords::run(Who::Stranger, move || {
+    passwords::run(who, move || {
         let hash = NOBODY.get_or_init(|| roll_crypto::password::hash(b"roll: no such user").unwrap_or_default());
         std::hint::black_box(roll_crypto::password::verify(pw.as_bytes(), hash));
     })
