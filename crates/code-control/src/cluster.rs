@@ -479,6 +479,7 @@ impl Code {
         let Some(c) = self.cluster() else { return };
         self.duties.draining.store(true, std::sync::atomic::Ordering::SeqCst);
         // Whoever waits in line for git goes on to the node that has the repo next: it's only handed over once its requests are answered.
+        self.git_arrivals.close();
         self.git_budget.gate().close();
         c.drain(timeout).await;
     }

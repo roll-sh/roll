@@ -24,7 +24,7 @@ use crate::backend::{
 use crate::budget::{BudgetError, CancelOnDrop, Charge, Lease, LeaseMeter, MemoryBudget};
 use crate::object::{Object, ObjectId};
 use crate::pack::{self, Limits, Meter};
-use crate::places::{AHEAD, Asked, Place, Planned, Who, plans_of, sends_of};
+use crate::places::{AHEAD, LOOKUPS, Asked, Place, Places, Planned, Who, plans_of, sends_of};
 use crate::pktline::{self, BAND_DATA, BAND_ERROR, BAND_PROGRESS, Pkt, PktError, Reader};
 use axum::Router;
 use axum::body::Body;
@@ -74,7 +74,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
             limits: Limits::default(),
-            max_request_bytes: 64 << 20,
+            max_request_bytes: REQUEST_BYTES,
             agent: concat!("roll-code/", env!("CARGO_PKG_VERSION")).into(),
             memory_budget_bytes: 1 << 30,
             max_request_memory_bytes: None,
@@ -106,6 +106,10 @@ const HAVES: usize = 128 << 10;
 const SHALLOWS: usize = 128 << 10;
 /// Objects asked for in one request: a partial clone asks for every file that a checkout lacks at once.
 const WANTS: usize = 512 << 10;
+/// Commits looked up while others wait to start: a few round trips. For more a request has a place of its own.
+const FEW_HAVES: usize = 1024;
+/// [`ServerConfig::max_request_bytes`], unless it's set.
+pub(crate) const REQUEST_BYTES: u64 = 64 << 20;
 
 struct Server {
     backend: Arc<dyn GitBackend>,
@@ -519,6 +523,16 @@ struct Turn {
     planned: Option<Planned>,
 }
 
+impl Turn {
+    /// What it does next takes longer than others should wait to start: it has a place among those who do the same.
+    async fn moves_to(&self, places: &Places, most: usize, until: tokio::time::Instant) -> Result<Place, UploadError> {
+        if let Some(asked) = &self.asked {
+            asked.started();
+        }
+        places.enter(&self.who, most, until).await.ok_or(UploadError::Busy)
+    }
+}
+
 enum UploadError {
     Busy,
     /// Sent to the client as an `ERR` packet.
@@ -671,6 +685,10 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
             f.read(lease).await?;
             let mut out = BytesMut::new();
             if !f.done {
+                let _place = match f.req.haves.len() > FEW_HAVES {
+                    true => Some(turn.moves_to(&s.budget.gate().lookups, LOOKUPS.1, turn.until).await?),
+                    false => None,
+                };
                 let mut known = s.backend.known(&repo, &f.req.haves).await?;
                 let acks: Vec<ObjectId> = f.req.haves.iter().copied().filter(|h| known.remove(h)).collect();
                 f.section(&mut out, "acknowledgments");
@@ -823,6 +841,7 @@ async fn upload_v0(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
         // Without multi_ack the client keeps sending haves until it says `done`; the plan then
         // uses all of them.
         if f.deepen_requested || !f.req.client_shallow.is_empty() {
+            let _place = turn.moves_to(&s.budget.gate().plans, plans_of(&turn.who), tokio::time::Instant::now() + s.config.memory_wait).await?;
             plan(s, &repo, &f, &mut out, false, lease).await?;
         }
         if negotiating {
