@@ -44,6 +44,8 @@ struct Env {
     handoff: Option<Duration>,
     /// How long the leases of these nodes last, if not as long as in the tests otherwise.
     lease: Option<(Duration, &'static [&'static str])>,
+    /// After how many ms a node lets go of a vhost that nobody uses, as in production: it loads those only when somebody comes.
+    idle: u64,
 }
 
 /// What a lease store does for all its nodes, one request after the other.
@@ -137,7 +139,7 @@ impl Backend for FarStore {
 impl Env {
     fn memory() -> Env {
         logs_on();
-        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None }
+        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None, idle: 0 }
     }
 
     /// On DynamoDB Local, or `None` (with a message) when it isn't available.
@@ -145,7 +147,7 @@ impl Env {
         logs_on();
         let endpoint = dynamodb_endpoint()?;
         let table = format!("q-{name}-{:x}", mq_core::rand_u64());
-        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None })
+        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None, idle: 0 })
     }
 
     fn backend(&self, id: &str) -> Box<dyn Backend> {
@@ -233,10 +235,10 @@ impl Node {
         let nodes = roll_cluster::Cluster::join(env.backend(id), env.timings(roll_cluster::ClusterConfig::for_tests(id, advertise, SECRET))).unwrap();
         let (meta, logs) = (env.meta.clone(), env.logs());
         let config = ClusterConfig { listeners: [("stream".to_string(), stream_addr)].into(), follow: Duration::from_millis(30) };
-        let n = nodes.clone();
+        let (n, idle) = (nodes.clone(), env.idle);
         let (url, cluster, broker, stream) = rt.block_on(async move {
             let cluster = Cluster::join(n, config, meta.clone(), logs.clone()).await.unwrap();
-            let bc = BrokerConfig { node_name: format!("rabbit@{id}"), ..Default::default() };
+            let bc = BrokerConfig { node_name: format!("rabbit@{id}"), vhost_idle_suspend_ms: idle, ..Default::default() };
             let broker = Broker::start_with_placement(bc, meta, logs, Some(cluster.placement())).await.unwrap();
             cluster.attach(&broker);
             tokio::spawn(axum::serve(api, cluster.routes()).into_future());
@@ -2501,6 +2503,75 @@ fn a_queues_numbers_are_right_on_every_node() {
     });
 }
 
+/// A vhost is deleted and made again, with some of its queues, before another node has heard of either. That node lets go of the first
+/// one and all that it ran of it, and takes part in the second.
+#[test]
+fn a_vhost_made_again_between_two_looks_is_another_one() {
+    [0, 300_000].into_iter().for_each(made_again);
+}
+
+fn made_again(idle: u64) {
+    let env = Env::memory();
+    let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
+    let a = Node::start(&env, "a");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None, idle }, "b");
+    let url = |n: &Node| n.url.replace("/%2f", "/shop");
+    let id = |n: &Node| n.broker.vhost_info("shop").and_then(|vh| vh.id);
+    let key = |q: &str| mq_cluster::queue_key("shop", q, 0);
+    let names: Vec<String> = (0..12).map(|i| format!("q{i}")).collect();
+    let make = async |queues: &[String]| {
+        a.broker.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
+        a.broker.set_permission("shop", "guest", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+        let (_c, ch) = channel(&url(&a)).await;
+        for q in queues {
+            declare(&ch, q).await;
+        }
+    };
+    let settled = async |queues: &[String]| {
+        wait_until("both know it, and each queue is on its node", Duration::from_secs(10), async || {
+            // (Somebody comes, if that's what it waits for.)
+            b.broker.open_vhost("shop").await;
+            let on = |n: &Node, q: &str| n.cluster.owned_keys().contains(&key(q));
+            id(&a) == id(&b) && b.broker.permission("shop", "guest").is_some() && queues.iter().all(|q| {
+                let at = a.nodes.preferred(&key(q)).unwrap().id;
+                b.broker.vhost("shop").is_some_and(|vh| vh.queue(q).is_some()) && on(&a, q) == (at == "a") && on(&b, q) == (at == "b")
+            })
+        })
+        .await
+    };
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        make(&names).await;
+        settled(&names).await;
+        let first = id(&a);
+        let (_a, ch) = channel(&url(&a)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in &names {
+            assert_eq!(publish_confirmed(&ch, q, 0..3).await.len(), 3);
+        }
+        let (stays, _ch) = channel(&url(&b)).await;
+        feed.behind.store(true, Ordering::SeqCst);
+        a.broker.delete_vhost("shop").await.unwrap();
+        let (again, gone) = names.split_at(8);
+        make(again).await;
+        assert!(id(&b) == first && id(&a) != first, "b hasn't heard of it");
+        feed.behind.store(false, Ordering::SeqCst);
+        settled(again).await;
+        wait_until("whoever was connected to the first one isn't any more", Duration::from_secs(5), async || !stays.status().connected()).await;
+        let (_a, ch) = channel(&url(&a)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in again {
+            assert_eq!(publish_confirmed(&ch, q, 100..103).await.len(), 3, "{q}");
+            assert_eq!(consume_ids(&url(&b), q, 3, Duration::from_secs(5)).await, (100..103).collect(), "{q} has the second one's messages, and only those");
+        }
+        let vh = b.broker.vhost("shop").unwrap();
+        let looked_for = |q: &str| b.cluster.placement().locate("shop", q).is_some();
+        assert!(again.iter().all(|q| looked_for(q)));
+        assert!(gone.iter().all(|q| vh.queue(q).is_none() && !looked_for(q)), "b asks nobody for those that are gone");
+    });
+}
+
 // ── delayed exchanges ──
 
 /// The metadata as a node sees it that hears of no change while it's `behind`.
@@ -2690,7 +2761,7 @@ fn a_delayed_message_finds_what_its_sender_had_bound() {
     let env = Env::memory();
     let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
     let a = Node::start(&env, "a");
-    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None }, "b");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None, idle: 0 }, "b");
     let client = Runtime::new().unwrap();
     client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2719,7 +2790,7 @@ fn a_delayed_exchange_declared_again_keeps_its_own_messages_only() {
     let env = Env::memory();
     let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
     let a = Node::start(&env, "a");
-    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None }, "b");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None, idle: 0 }, "b");
     let client = Runtime::new().unwrap();
     client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2747,7 +2818,7 @@ fn a_deleted_delayed_exchange_takes_nothing_from_the_next() {
     let env = Env::memory();
     let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(false).0));
     let mut a = Node::start(&env, "a");
-    let b = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None }, "b");
+    let b = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 }, "b");
     let client = Runtime::new().unwrap();
     let x = client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2792,7 +2863,7 @@ fn what_an_older_version_stored_for_a_delayed_exchange_is_kept() {
     // It tidies its logs up at once, not after minutes.
     let group = mq_storage::GroupConfig { flush_after: Duration::from_millis(50), ..Default::default() };
     let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig { group: Some(group), ..mq_storage::ExpressConfig::new(env.objects.clone(), "logs") });
-    let mut a = Node::start(&Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None }, "a");
+    let mut a = Node::start(&Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 }, "a");
     let client = Runtime::new().unwrap();
     client.block_on(async {
         let vh = slash(&a);
@@ -2852,7 +2923,7 @@ fn a_node_that_opens_too_late_takes_nothing_from_the_next_exchange() {
     let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(true).0));
     let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
     let mut a = Node::start(&env, "a");
-    let b = Node::start(&Env { logs: Some(slow.clone()), meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None }, "b");
+    let b = Node::start(&Env { logs: Some(slow.clone()), meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 }, "b");
     let client = Runtime::new().unwrap();
     let x = client.block_on(async {
         all_see_each_other(&[&a, &b]).await;
@@ -2898,7 +2969,7 @@ fn a_node_that_opens_too_late_takes_nothing_from_the_next_exchange() {
 fn a_delayed_exchange_deleted_while_handed_on_leaves_nothing() {
     let env = Env { handoff: Some(Duration::from_secs(5)), ..Env::memory() };
     let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(false).0));
-    let a = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: env.handoff, lease: env.lease }, "a");
+    let a = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: env.handoff, lease: env.lease, idle: 0 }, "a");
     let b = Node::start(&env, "b");
     let client = Runtime::new().unwrap();
     client.block_on(async {
@@ -3035,7 +3106,7 @@ fn what_a_dead_node_held_is_not_the_next_exchanges() {
     // It tidies its logs up at once, not after minutes.
     let group = mq_storage::GroupConfig { flush_after: Duration::from_millis(50), ..Default::default() };
     let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig { group: Some(group), ..mq_storage::ExpressConfig::new(env.objects.clone(), "logs") });
-    let tidy = Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None };
+    let tidy = Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 };
     let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&tidy, "b"), Node::start(&env, "c"));
     let client = Runtime::new().unwrap();
     client.block_on(async {

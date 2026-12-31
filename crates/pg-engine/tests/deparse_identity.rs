@@ -214,6 +214,18 @@ fn pub_roots<'a>(objs: &'a [Node], exprs: &mut Vec<&'a Node>) {
     }
 }
 
+/// Whether `sql` is parsed as `n`, but for where things stand in it.
+fn says(sql: &str, n: &Node) -> bool {
+    fn placeless(n: &Node) -> String {
+        let text = format!("{n:?}");
+        let mut parts = text.split("location: ");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |out, p| out + p.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit()))
+    }
+    let parsed = pg_query::parse(sql, 0).ok().and_then(|r| r.protobuf.stmts.into_iter().next()).and_then(|s| s.stmt);
+    parsed.is_some_and(|p| placeless(&p) == placeless(n))
+}
+
 fn text(r: pg_engine::Result<String>) -> String {
     r.unwrap_or_else(|e| format!("ERROR: {}", e.message))
 }
@@ -229,6 +241,9 @@ impl Tally {
         if !native {
             self.fallbacks += 1;
             self.fallback_texts.push(format!("{at}: statement: {old}"));
+        } else if old != new && says(&new, n) && !says(&old, n) {
+            // (libpg_query leaves a JSON function or NULLIF in FROM out: its text is another statement, or none.)
+            self.not_deparsable += 1;
         } else if old != new {
             self.mismatches.push(format!("{at}: statement\n  old: {old}\n  new: {new}"));
         }

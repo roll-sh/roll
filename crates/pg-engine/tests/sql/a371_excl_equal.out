@@ -1,0 +1,652 @@
+> CREATE EXTENSION btree_gist
+-- CREATE EXTENSION
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE s(t text, EXCLUDE USING spgist (t WITH =))
+-- CREATE TABLE
+
+> INSERT INTO s VALUES ('a'), ('A'), (NULL), (NULL)
+-- INSERT 0 4
+
+> INSERT INTO s VALUES ('a')
+ERROR 23P01: conflicting key value violates exclusion constraint "s_t_excl"
+DETAIL: Key (t)=(a) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=s constraint=s_t_excl
+
+> INSERT INTO s VALUES ('b'), ('b')
+ERROR 23P01: conflicting key value violates exclusion constraint "s_t_excl"
+DETAIL: Key (t)=(b) conflicts with existing key (t)=(b).
+OBJECTS: schema=public table=s constraint=s_t_excl
+
+> INSERT INTO s VALUES ('b'), ('b') ON CONFLICT DO NOTHING
+-- INSERT 0 1
+
+> UPDATE s SET t = 'a' WHERE t = 'b'
+ERROR 23P01: conflicting key value violates exclusion constraint "s_t_excl"
+DETAIL: Key (t)=(a) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=s constraint=s_t_excl
+
+> UPDATE s SET t = t
+-- UPDATE 5
+
+> SELECT * FROM s ORDER BY t COLLATE "C"
+t:text
+A
+a
+b
+NULL
+NULL
+-- SELECT 5
+
+> CREATE TABLE g(t text COLLATE ci, EXCLUDE USING gist (t WITH =))
+-- CREATE TABLE
+
+> INSERT INTO g VALUES ('a')
+-- INSERT 0 1
+
+> INSERT INTO g VALUES ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "g_t_excl"
+DETAIL: Key (t)=(A) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=g constraint=g_t_excl
+
+> INSERT INTO g VALUES ('A'), ('b'), ('B') ON CONFLICT DO NOTHING
+-- INSERT 0 1
+
+> UPDATE g SET t = 'A' WHERE t = 'b'
+ERROR 23P01: conflicting key value violates exclusion constraint "g_t_excl"
+DETAIL: Key (t)=(A) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=g constraint=g_t_excl
+
+> UPDATE g SET t = 'A' WHERE t = 'a'
+-- UPDATE 1
+
+> SELECT * FROM g ORDER BY t
+t:text
+A
+b
+-- SELECT 2
+
+> CREATE TABLE gi(t text, EXCLUDE USING gist (t COLLATE ci WITH =))
+-- CREATE TABLE
+
+> INSERT INTO gi VALUES ('a'), ('b')
+-- INSERT 0 2
+
+> INSERT INTO gi VALUES ('B')
+ERROR 23P01: conflicting key value violates exclusion constraint "gi_t_excl"
+DETAIL: Key (t)=(B) conflicts with existing key (t)=(b).
+OBJECTS: schema=public table=gi constraint=gi_t_excl
+
+> CREATE TABLE gc(t text COLLATE ci, EXCLUDE USING gist (t COLLATE "C" WITH =))
+-- CREATE TABLE
+
+> INSERT INTO gc VALUES ('a'), ('A')
+-- INSERT 0 2
+
+> INSERT INTO gc VALUES ('a')
+ERROR 23P01: conflicting key value violates exclusion constraint "gc_t_excl"
+DETAIL: Key (t)=(a) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=gc constraint=gc_t_excl
+
+> CREATE TABLE b(t text COLLATE ci, EXCLUDE USING btree (t WITH =))
+-- CREATE TABLE
+
+> INSERT INTO b VALUES ('a'), ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "b_t_excl"
+DETAIL: Key (t)=(A) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=b constraint=b_t_excl
+
+> CREATE TABLE h(t text, EXCLUDE USING hash (t COLLATE ci WITH =))
+-- CREATE TABLE
+
+> INSERT INTO h VALUES ('a'), ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "h_t_excl"
+DETAIL: Key (t)=(A) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=h constraint=h_t_excl
+
+> CREATE TABLE x(t text COLLATE ci, EXCLUDE USING gist ((t || 'x') WITH =) WHERE (t <> 'no'))
+-- CREATE TABLE
+
+> INSERT INTO x VALUES ('a'), ('no'), ('NO'), ('No')
+-- INSERT 0 4
+
+> INSERT INTO x VALUES ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "x_expr_excl"
+DETAIL: Key ((t || 'x'::text))=(Ax) conflicts with existing key ((t || 'x'::text))=(ax).
+OBJECTS: schema=public table=x constraint=x_expr_excl
+
+> CREATE TABLE sc(id int, t text, EXCLUDE USING spgist (t WITH =) DEFERRABLE INITIALLY DEFERRED)
+-- CREATE TABLE
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO sc VALUES (1, 'a'), (2, 'a')
+-- INSERT 0 2
+
+> DELETE FROM sc WHERE id = 2
+-- DELETE 1
+
+> COMMIT
+-- COMMIT
+
+> INSERT INTO sc VALUES (3, 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "sc_t_excl"
+DETAIL: Key (t)=(a) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=sc constraint=sc_t_excl
+
+> CREATE TABLE n(t text COLLATE ci, EXCLUDE USING gist (t WITH <>))
+-- CREATE TABLE
+
+> INSERT INTO n VALUES ('a'), ('A')
+-- INSERT 0 2
+
+> INSERT INTO n VALUES ('b')
+ERROR 23P01: conflicting key value violates exclusion constraint "n_t_excl"
+DETAIL: Key (t)=(b) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=n constraint=n_t_excl
+
+> CREATE TABLE p(t bpchar, EXCLUDE USING gist (t WITH =))
+-- CREATE TABLE
+
+> INSERT INTO p VALUES ('a')
+-- INSERT 0 1
+
+> INSERT INTO p VALUES ('a  ')
+ERROR 23P01: conflicting key value violates exclusion constraint "p_t_excl"
+DETAIL: Key (t)=(a  ) conflicts with existing key (t)=(a).
+OBJECTS: schema=public table=p constraint=p_t_excl
+
+> CREATE TABLE r(t text COLLATE ci, r int4range, EXCLUDE USING gist (t WITH =, r WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO r VALUES ('a', '[1,5)'), ('A', '[5,9)'), ('b', '[1,9)')
+-- INSERT 0 3
+
+> INSERT INTO r VALUES ('A', '[4,5)')
+ERROR 23P01: conflicting key value violates exclusion constraint "r_t_r_excl"
+DETAIL: Key (t, r)=(A, [4,5)) conflicts with existing key (t, r)=(a, [1,5)).
+OBJECTS: schema=public table=r constraint=r_t_r_excl
+
+> CREATE TABLE d(t text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO d VALUES ('a'), ('b'), ('A')
+-- INSERT 0 3
+
+> ALTER TABLE d ADD EXCLUDE USING gist (t WITH =)
+ERROR 23P01: could not create exclusion constraint "d_t_excl"
+DETAIL: Key (t)=(a) conflicts with key (t)=(A).
+OBJECTS: schema=public table=d constraint=d_t_excl
+
+> ALTER TABLE d ADD EXCLUDE USING spgist (t COLLATE "C" WITH =)
+-- ALTER TABLE
+
+> DELETE FROM d WHERE t = 'a'
+-- DELETE 2
+
+> ALTER TABLE d ADD EXCLUDE USING gist (t WITH =)
+-- ALTER TABLE
+
+> CREATE TABLE w(k text COLLATE ci, v int4range, PRIMARY KEY (k, v WITHOUT OVERLAPS))
+-- CREATE TABLE
+
+> INSERT INTO w VALUES ('a', '[1,5)'), ('b', '[1,5)')
+-- INSERT 0 2
+
+> INSERT INTO w VALUES ('A', '[4,8)')
+ERROR 23P01: conflicting key value violates exclusion constraint "w_pkey"
+DETAIL: Key (k, v)=(A, [4,8)) conflicts with existing key (k, v)=(a, [1,5)).
+OBJECTS: schema=public table=w constraint=w_pkey
+
+> INSERT INTO w VALUES ('A', '[5,8)')
+-- INSERT 0 1
+
+> CREATE TABLE wc(k text COLLATE ci, v int4range, FOREIGN KEY (k, PERIOD v) REFERENCES w (k, PERIOD v))
+-- CREATE TABLE
+
+> INSERT INTO wc VALUES ('A', '[2,7)')
+-- INSERT 0 1
+
+> INSERT INTO wc VALUES ('B', '[2,7)')
+ERROR 23503: insert or update on table "wc" violates foreign key constraint "wc_k_v_fkey"
+DETAIL: Key (k, v)=(B, [2,7)) is not present in table "w".
+OBJECTS: schema=public table=wc constraint=wc_k_v_fkey
+
+> DELETE FROM w WHERE k = 'A' AND v @> 6
+ERROR 23503: update or delete on table "w" violates foreign key constraint "wc_k_v_fkey" on table "wc"
+DETAIL: Key (k, v)=(A, [5,8)) is still referenced from table "wc".
+OBJECTS: schema=public table=wc constraint=wc_k_v_fkey
+
+> CREATE TYPE cir AS RANGE (subtype = text, collation = ci)
+-- CREATE TYPE
+
+> CREATE TABLE wr(k int, v cir, PRIMARY KEY (k, v WITHOUT OVERLAPS))
+-- CREATE TABLE
+
+> INSERT INTO wr VALUES (1, '[a,C)'), (2, '[A,c)')
+-- INSERT 0 2
+
+> INSERT INTO wr VALUES (1, '[B,b]')
+ERROR 23P01: conflicting key value violates exclusion constraint "wr_pkey"
+DETAIL: Key (k, v)=(1, [B,b]) conflicts with existing key (k, v)=(1, [a,C)).
+OBJECTS: schema=public table=wr constraint=wr_pkey
+
+> CREATE TABLE wrc(id int, k int, v cir, FOREIGN KEY (k, PERIOD v) REFERENCES wr (k, PERIOD v))
+-- CREATE TABLE
+
+> INSERT INTO wrc VALUES (1, 1, '[b,b]'), (2, 2, '[B,B]')
+-- INSERT 0 2
+
+> INSERT INTO wrc VALUES (3, 1, '[b,c]')
+ERROR 23503: insert or update on table "wrc" violates foreign key constraint "wrc_k_v_fkey"
+DETAIL: Key (k, v)=(1, [b,c]) is not present in table "wr".
+OBJECTS: schema=public table=wrc constraint=wrc_k_v_fkey
+
+> UPDATE wrc SET v = '[b,B]' WHERE id = 1
+-- UPDATE 1
+
+> DELETE FROM wr WHERE k = 2
+ERROR 23503: update or delete on table "wr" violates foreign key constraint "wrc_k_v_fkey" on table "wrc"
+DETAIL: Key (k, v)=(2, [A,c)) is still referenced from table "wrc".
+OBJECTS: schema=public table=wrc constraint=wrc_k_v_fkey
+
+> CREATE TYPE en AS ENUM ('y', 'x')
+-- CREATE TYPE
+
+> CREATE DOMAIN dt AS text
+-- CREATE DOMAIN
+
+> CREATE TABLE ed(id int, b en, c dt, EXCLUDE USING gist (b WITH =, c WITH =))
+-- CREATE TABLE
+
+> INSERT INTO ed VALUES (1, 'x', 'a'), (2, 'y', 'a')
+-- INSERT 0 2
+
+> UPDATE ed SET b = 'x' WHERE id = 2
+ERROR 23P01: conflicting key value violates exclusion constraint "ed_b_c_excl"
+DETAIL: Key (b, c)=(x, a) conflicts with existing key (b, c)=(x, a).
+OBJECTS: schema=public table=ed constraint=ed_b_c_excl
+
+> UPDATE ed SET c = 'b' WHERE id = 2
+-- UPDATE 1
+
+> CREATE TABLE pt(k int, t text, EXCLUDE USING gist (k WITH =, t WITH =)) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE pt1(k int, t text)
+-- CREATE TABLE
+
+> INSERT INTO pt1 VALUES (1, 'a'), (1, 'a')
+-- INSERT 0 2
+
+> ALTER TABLE pt ATTACH PARTITION pt1 FOR VALUES IN (1)
+ERROR 23P01: could not create exclusion constraint "pt1_k_t_excl"
+DETAIL: Key (k, t)=(1, a) conflicts with key (k, t)=(1, a).
+OBJECTS: schema=public table=pt1 constraint=pt1_k_t_excl
+
+> CREATE TABLE pw(k int, r int4range, PRIMARY KEY (k, r WITHOUT OVERLAPS)) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE pw1(k int NOT NULL, r int4range NOT NULL)
+-- CREATE TABLE
+
+> INSERT INTO pw1 VALUES (1, '[1,5)'), (1, '[2,3)')
+-- INSERT 0 2
+
+> ALTER TABLE pw ATTACH PARTITION pw1 FOR VALUES IN (1)
+ERROR 23P01: could not create exclusion constraint "pw1_pkey"
+DETAIL: Key (k, r)=(1, [1,5)) conflicts with key (k, r)=(1, [2,3)).
+OBJECTS: schema=public table=pw1 constraint=pw1_pkey
+
+> UPDATE pw1 SET r = 'empty'
+-- UPDATE 2
+
+> ALTER TABLE pw ATTACH PARTITION pw1 FOR VALUES IN (1)
+ERROR 23514: empty WITHOUT OVERLAPS value found in column "r" in relation "pw1"
+
+> CREATE TABLE pq(k int, t text) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE pq1 PARTITION OF pq FOR VALUES IN (1)
+-- CREATE TABLE
+
+> INSERT INTO pq VALUES (1, 'a'), (1, 'a')
+-- INSERT 0 2
+
+> ALTER TABLE pq ADD EXCLUDE USING gist (k WITH =, t WITH =)
+ERROR 23P01: could not create exclusion constraint "pq1_k_t_excl"
+DETAIL: Key (k, t)=(1, a) conflicts with key (k, t)=(1, a).
+OBJECTS: schema=public table=pq1 constraint=pq1_k_t_excl
+
+> CREATE TABLE at(t int, u text, b int GENERATED ALWAYS AS (t * 2) STORED, EXCLUDE USING gist (b WITH =), EXCLUDE USING btree (u WITH =))
+-- CREATE TABLE
+
+> INSERT INTO at VALUES (1, 'a'), (2, 'A')
+-- INSERT 0 2
+
+> ALTER TABLE at ALTER b SET EXPRESSION AS (t / 5)
+ERROR 23P01: could not create exclusion constraint "at_b_excl"
+DETAIL: Key (b)=(0) conflicts with key (b)=(0).
+OBJECTS: schema=public table=at constraint=at_b_excl
+
+> ALTER TABLE at ALTER u TYPE text COLLATE ci
+ERROR 23P01: could not create exclusion constraint "at_u_excl"
+DETAIL: Key (u)=(a) conflicts with key (u)=(A).
+OBJECTS: schema=public table=at constraint=at_u_excl
+
+> ALTER TABLE at ALTER u TYPE varchar USING 'x'
+ERROR 23P01: could not create exclusion constraint "at_u_excl"
+DETAIL: Key (u)=(x) conflicts with key (u)=(x).
+OBJECTS: schema=public table=at constraint=at_u_excl
+
+> ALTER TABLE at ALTER u TYPE varchar USING u || 'x', ADD c float8 DEFAULT random()
+-- ALTER TABLE
+
+> SELECT u, b FROM at ORDER BY 1
+u:varchar | b:int4
+Ax | 4
+ax | 2
+-- SELECT 2
+
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE TABLE ct(b citext, i int, EXCLUDE USING btree (b WITH =), EXCLUDE USING gist (i WITH =))
+-- CREATE TABLE
+
+> INSERT INTO ct VALUES ('q', 1)
+-- INSERT 0 1
+
+> CREATE SCHEMA mine
+-- CREATE SCHEMA
+
+> CREATE FUNCTION mine.no(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT false'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR mine.= (LEFTARG = int, RIGHTARG = int, FUNCTION = mine.no)
+-- CREATE OPERATOR
+
+> SET search_path = mine, pg_catalog
+-- SET
+
+> INSERT INTO public.ct VALUES ('Q', 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "ct_b_excl"
+DETAIL: Key (b)=(Q) conflicts with existing key (b)=(q).
+OBJECTS: schema=public table=ct constraint=ct_b_excl
+
+> INSERT INTO public.ct VALUES ('r', 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "ct_i_excl"
+DETAIL: Key (i)=(1) conflicts with existing key (i)=(1).
+OBJECTS: schema=public table=ct constraint=ct_i_excl
+
+> RESET search_path
+-- RESET
+
+> CREATE TABLE cn(b citext)
+-- CREATE TABLE
+
+> INSERT INTO cn VALUES ('q'), ('Q')
+-- INSERT 0 2
+
+> ALTER TABLE cn ADD EXCLUDE USING hash (b WITH =)
+ERROR 23P01: could not create exclusion constraint "cn_b_excl"
+DETAIL: Key (b)=(q) conflicts with key (b)=(Q).
+OBJECTS: schema=public table=cn constraint=cn_b_excl
+
+> DROP SCHEMA mine CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function mine.no(integer,integer)
+DETAIL: drop cascades to operator mine.=(integer,integer)
+-- DROP SCHEMA
+
+> CREATE TABLE cg(b citext, EXCLUDE USING gist (b WITH =))
+ERROR 42809: operator public.=(public.citext,public.citext) is not a member of operator family "gist_text_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE TABLE mr(k int, r int4range, EXCLUDE USING gist (k WITH =, r WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO mr SELECT 1, int4range(i * 2, i * 2 + 1) FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> INSERT INTO mr VALUES (1, '[2001,2002)'), (2, '[2000,2002)')
+-- INSERT 0 2
+
+> INSERT INTO mr VALUES (1, '[1999,2001)')
+ERROR 23P01: conflicting key value violates exclusion constraint "mr_k_r_excl"
+DETAIL: Key (k, r)=(1, [1999,2001)) conflicts with existing key (k, r)=(1, [2000,2001)).
+OBJECTS: schema=public table=mr constraint=mr_k_r_excl
+
+> INSERT INTO mr SELECT 3, int4range(i % 700, i % 700 + 1) FROM generate_series(1, 701) i
+ERROR 23P01: conflicting key value violates exclusion constraint "mr_k_r_excl"
+DETAIL: Key (k, r)=(3, [1,2)) conflicts with existing key (k, r)=(3, [1,2)).
+OBJECTS: schema=public table=mr constraint=mr_k_r_excl
+
+> INSERT INTO mr SELECT 3, int4range(-i, -i + 1) FROM generate_series(1, 1000) i ON CONFLICT DO NOTHING
+-- INSERT 0 1000
+
+> INSERT INTO mr SELECT 3, int4range(i % 5000 - 500, i % 5000 - 499) FROM generate_series(1, 6000) i ON CONFLICT DO NOTHING
+-- INSERT 0 4500
+
+> SELECT k, count(*), min(lower(r)), max(upper(r)) FROM mr GROUP BY k ORDER BY k
+k:int4 | count:int8 | min:int4 | max:int4
+1 | 2001 | 2 | 4001
+2 | 1 | 2000 | 2002
+3 | 5500 | -1000 | 4500
+-- SELECT 3
+
+> ALTER TABLE mr ADD c float8 DEFAULT random()
+-- ALTER TABLE
+
+> UPDATE mr SET r = int4range(lower(r) + 1, upper(r) + 1) WHERE k = 1 AND lower(r) > 3990
+-- UPDATE 5
+
+> ALTER TABLE mr ALTER r TYPE int4range USING int4range(lower(r) / 2, lower(r) / 2 + 1)
+ERROR 23P01: could not create exclusion constraint "mr_k_r_excl"
+DETAIL: Key (k, r)=(1, [1000,1001)) conflicts with key (k, r)=(1, [1000,1001)).
+OBJECTS: schema=public table=mr constraint=mr_k_r_excl
+
+> ALTER TABLE mr ALTER r TYPE int8range USING int8range(lower(r) * 2, lower(r) * 2 + 1)
+-- ALTER TABLE
+
+> CREATE SCHEMA am
+-- CREATE SCHEMA
+
+> CREATE FUNCTION am.eq(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) OPERATOR(pg_catalog.=) abs($2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION am.lt(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) < abs($2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION am.gt(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) > abs($2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION am.cmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT btint4cmp(abs($1), abs($2))'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR am.= (LEFTARG = int, RIGHTARG = int, FUNCTION = am.eq, COMMUTATOR = OPERATOR(am.=))
+-- CREATE OPERATOR
+
+> CREATE OPERATOR am.< (LEFTARG = int, RIGHTARG = int, FUNCTION = am.lt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR am.> (LEFTARG = int, RIGHTARG = int, FUNCTION = am.gt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR CLASS am.by_abs FOR TYPE int USING btree AS OPERATOR 1 am.<, OPERATOR 3 am.=, OPERATOR 5 am.>, FUNCTION 1 am.cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE ab(i int, j int, EXCLUDE USING btree (j WITH =, i am.by_abs WITH OPERATOR(am.=)))
+-- CREATE TABLE
+
+> INSERT INTO ab VALUES (5, 1), (-5, 2), (6, 1)
+-- INSERT 0 3
+
+> INSERT INTO ab VALUES (-5, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(1, -5) conflicts with existing key (j, i)=(1, 5).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> INSERT INTO ab VALUES (7, 3), (-7, 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(3, -7) conflicts with existing key (j, i)=(3, 7).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> INSERT INTO ab VALUES (-6, 1), (-6, 2) ON CONFLICT DO NOTHING
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX ON ab (i am.by_abs, j)
+-- CREATE INDEX
+
+> CREATE TABLE ac(i int)
+-- CREATE TABLE
+
+> INSERT INTO ac VALUES (7), (-7)
+-- INSERT 0 2
+
+> ALTER TABLE ac ADD EXCLUDE USING btree (i am.by_abs WITH OPERATOR(am.=))
+ERROR 23P01: could not create exclusion constraint "ac_i_excl"
+DETAIL: Key (i)=(7) conflicts with key (i)=(-7).
+OBJECTS: schema=public table=ac constraint=ac_i_excl
+
+> DELETE FROM ac WHERE i < 0
+-- DELETE 1
+
+> ALTER TABLE ac ADD EXCLUDE USING btree (i am.by_abs WITH OPERATOR(am.=))
+-- ALTER TABLE
+
+> INSERT INTO ac SELECT -i FROM generate_series(1, 300) i
+ERROR 23P01: conflicting key value violates exclusion constraint "ac_i_excl"
+DETAIL: Key (i)=(-7) conflicts with existing key (i)=(7).
+OBJECTS: schema=public table=ac constraint=ac_i_excl
+
+> SELECT * FROM ac
+i:int4
+7
+-- SELECT 1
+
+> SELECT * FROM ab ORDER BY j, i
+i:int4 | j:int4
+5 | 1
+6 | 1
+-6 | 2
+-5 | 2
+-- SELECT 4
+
+> ALTER TABLE ac ALTER i TYPE int8
+ERROR 42804: operator class "am.by_abs" does not accept data type bigint
+
+> CREATE TABLE am.one(i int)
+-- CREATE TABLE
+
+> INSERT INTO am.one VALUES (1)
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION am.eq(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN abs($1) OPERATOR(pg_catalog.=) abs($2); END'
+-- CREATE FUNCTION
+
+> INSERT INTO ab VALUES (-5, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(1, -5) conflicts with existing key (j, i)=(1, 5).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> INSERT INTO ab VALUES (8, 1)
+-- INSERT 0 1
+
+> SELECT count(*) FROM ab
+count:int8
+5
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION am.eq(int, int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT abs($1) OPERATOR(pg_catalog.=) abs($2) FROM am.one WHERE EXISTS (SELECT FROM am.one)'
+-- CREATE FUNCTION
+
+> INSERT INTO ab VALUES (-5, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(1, -5) conflicts with existing key (j, i)=(1, 5).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> UPDATE ab SET i = -8 WHERE i = 5
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(1, -8) conflicts with existing key (j, i)=(1, 8).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> SELECT count(*) FROM ab
+count:int8
+5
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION am.eq(int, int) RETURNS bool LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS 'SELECT abs($1) = abs($2)'
+-- CREATE FUNCTION
+
+> INSERT INTO ab VALUES (-5, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(1, -5) conflicts with existing key (j, i)=(1, 5).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> VACUUM ANALYZE ab
+-- VACUUM
+
+> REVOKE EXECUTE ON FUNCTION am.eq(int, int) FROM PUBLIC
+-- REVOKE
+
+> CREATE ROLE a371_none
+-- CREATE ROLE
+
+> GRANT ALL ON ab TO a371_none
+-- GRANT
+
+> SET ROLE a371_none
+-- SET
+
+> INSERT INTO ab VALUES (-5, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "ab_j_i_excl"
+DETAIL: Key (j, i)=(1, -5) conflicts with existing key (j, i)=(1, 5).
+OBJECTS: schema=public table=ab constraint=ab_j_i_excl
+
+> INSERT INTO ab VALUES (9, 1)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE ab, ac
+-- DROP TABLE
+
+> DROP SCHEMA am CASCADE
+NOTICE 00000: drop cascades to 9 other objects
+DETAIL: drop cascades to function am.eq(integer,integer)
+DETAIL: drop cascades to function am.lt(integer,integer)
+DETAIL: drop cascades to function am.gt(integer,integer)
+DETAIL: drop cascades to function am.cmp(integer,integer)
+DETAIL: drop cascades to operator am.=(integer,integer)
+DETAIL: drop cascades to operator am.<(integer,integer)
+DETAIL: drop cascades to operator am.>(integer,integer)
+DETAIL: drop cascades to operator family am.by_abs for access method btree
+DETAIL: drop cascades to table am.one
+-- DROP SCHEMA
+
+> DROP ROLE a371_none
+-- DROP ROLE
+
+> DROP TABLE s, g, gi, gc, b, h, x, sc, n, p, r, d, wc, w, wrc, wr, ed, pt, pt1, pw, pw1, pq, at, ct, cn, mr
+-- DROP TABLE
+
+> DROP EXTENSION citext
+-- DROP EXTENSION
+
+> DROP TYPE en, cir
+-- DROP TYPE
+
+> DROP DOMAIN dt
+-- DROP DOMAIN
+
+> DROP COLLATION ci
+-- DROP COLLATION
+
+> DROP EXTENSION btree_gist
+-- DROP EXTENSION
+

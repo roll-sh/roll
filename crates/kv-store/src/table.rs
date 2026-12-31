@@ -30,8 +30,9 @@ const FILTER_BLOCKS: usize = 64;
 /// An index up to this size may be kept in the manifest.
 const INLINE_INDEX: usize = 16 << 10;
 
-/// A table as the manifest describes it.
+/// A table as the manifest describes it. A field that isn't known is refused: whoever wrote it may rely on it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableRef {
     /// Its object; empty for one that is `inline`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -69,6 +70,7 @@ fn is_zero(n: &u64) -> bool {
 
 /// How much a table uses of an object of large values, and how much there is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LargeUse {
     pub used: u64,
     pub size: u64,
@@ -367,14 +369,14 @@ pub struct Span {
     pub raw: u32,
     pub rows: u32,
     /// Where its last key ends in the index's keys (0 for a filter).
-    key_end: u32,
+    pub key_end: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
-    keys: Vec<u8>,
+    pub keys: Vec<u8>,
     pub blocks: Vec<Span>,
-    filters: Vec<Span>,
+    pub filters: Vec<Span>,
 }
 
 impl Index {
@@ -393,7 +395,7 @@ impl Index {
         self.keys.capacity() + (self.blocks.capacity() + self.filters.capacity()) * size_of::<Span>()
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for list in [&self.blocks, &self.filters] {
             put_uvarint(&mut out, list.len() as u64);
@@ -409,7 +411,7 @@ impl Index {
         out
     }
 
-    fn decode(raw: &Bytes) -> Result<Self> {
+    pub fn decode(raw: &Bytes) -> Result<Self> {
         let mut r = Reader::new(raw);
         let (mut keys, mut at) = (Vec::new(), 0u64);
         let mut lists = [Vec::new(), Vec::new()];
@@ -429,6 +431,7 @@ impl Index {
                 list.push(s);
             }
         }
+        r.end("a table's index")?;
         let [blocks, filters] = lists;
         if filters.len() != blocks.len().div_ceil(FILTER_BLOCKS) {
             bail!("corrupt table: its filters don't match its blocks");
@@ -517,9 +520,10 @@ impl Block {
     }
 }
 
-/// A Bloom filter, 10 bits a key: about one in a hundred absent keys gets through.
+/// A Bloom filter, 10 bits a key: about one in a hundred absent keys gets through. How it's
+/// computed is part of [`FORMAT`]: one that was computed in another way denies keys that are there.
 pub struct Filter {
-    words: Bytes,
+    pub words: Bytes,
 }
 
 const PROBES: u64 = 7;
@@ -686,5 +690,31 @@ impl TableWriter {
             index: if index.len() <= INLINE_INDEX { index.into() } else { Bytes::new() },
         };
         Ok((self.out.into(), meta))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A filter that is computed in another way denies keys that are there, and nobody hears of it. So this is recorded: to change it
+    /// needs another [`FORMAT`], and the way to read the filters of before.
+    #[test]
+    fn filters_are_computed_as_they_were() {
+        let keys: Vec<String> = (0..40).map(|n| format!("key {n}")).collect();
+        let hashes: Vec<u64> = keys.iter().map(|k| xxh3_64(k.as_bytes())).collect();
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!((FORMAT, hex(&Filter::build(&hashes)).as_str()), (1, "3b872ba4ce7be21ae9c6f175afde16de19e3cedbb7128c252b522cf1cd3534b3e89040c2549ff1236e0b669c5a488d85e5e3"));
+        let f = Filter { words: Filter::build(&hashes).into() };
+        assert!(keys.iter().all(|k| f.may_have(k.as_bytes())));
+        assert!((40..1040).filter(|n| f.may_have(format!("key {n}").as_bytes())).count() < 40);
+    }
+
+    #[test]
+    fn more_in_an_index_is_a_newer_release_s() {
+        let index: Bytes = Index { keys: b"key".to_vec(), blocks: vec![Span { at: 0, stored: 9, raw: 8, rows: 1, key_end: 3 }], filters: vec![Span { at: 9, stored: 5, raw: 5, rows: 1, key_end: 0 }] }.encode().into();
+        assert_eq!(Index::decode(&index).unwrap().encode(), index);
+        let e = Index::decode(&[&index[..], &[0]].concat().into()).err().unwrap();
+        assert!(tenant_log::is_newer(&e), "{e:#}");
     }
 }

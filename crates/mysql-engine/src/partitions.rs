@@ -46,6 +46,9 @@ pub struct Partitioning {
     pub sub_listed: bool,
     /// The next partition's number.
     pub next: u32,
+    /// The rules its rows were divided by, which is [`RULES`] when it's made. Nothing writes them yet: none is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<u32>,
     #[serde(skip)]
     pub bound: Once,
 }

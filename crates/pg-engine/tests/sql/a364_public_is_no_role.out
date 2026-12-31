@@ -1,0 +1,101 @@
+> CREATE ROLE a364_pr
+-- CREATE ROLE
+
+> CREATE TABLE pt (a int)
+-- CREATE TABLE
+
+> CREATE SEQUENCE ps
+-- CREATE SEQUENCE
+
+> CREATE SCHEMA a364_ps
+-- CREATE SCHEMA
+
+> CREATE FUNCTION pf() RETURNS int LANGUAGE sql AS 'SELECT 1'
+-- CREATE FUNCTION
+
+> ALTER TABLE pt OWNER TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> ALTER TABLE pt ALTER a TYPE bigint, OWNER TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> ALTER SEQUENCE ps OWNER TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> ALTER FUNCTION pf() OWNER TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> ALTER SCHEMA a364_ps OWNER TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> CREATE SCHEMA a364_ps2 AUTHORIZATION PUBLIC
+ERROR 42704: role "public" does not exist
+
+> REASSIGN OWNED BY a364_pr TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> DROP OWNED BY PUBLIC
+ERROR 42704: role "public" does not exist
+
+> GRANT a364_pr TO PUBLIC
+ERROR 42704: role "public" does not exist
+
+> ALTER ROLE PUBLIC SET work_mem = '1MB'
+ERROR 42704: role "public" does not exist
+
+> ALTER ROLE PUBLIC NOLOGIN
+ERROR 42704: role "public" does not exist
+
+> ALTER DEFAULT PRIVILEGES FOR ROLE PUBLIC GRANT SELECT ON TABLES TO a364_pr
+ERROR 42704: role "public" does not exist
+
+> GRANT SELECT ON pt TO PUBLIC, a364_pr
+-- GRANT
+
+> REVOKE SELECT ON pt FROM PUBLIC
+-- REVOKE
+
+> GRANT USAGE ON SCHEMA a364_ps TO PUBLIC
+-- GRANT
+
+> ALTER DEFAULT PRIVILEGES IN SCHEMA a364_ps GRANT SELECT ON TABLES TO PUBLIC
+-- ALTER DEFAULT PRIVILEGES
+
+> CREATE POLICY pp ON pt TO PUBLIC USING (true)
+-- CREATE POLICY
+
+> SELECT relacl FROM pg_class WHERE oid = 'pt'::regclass
+relacl:1034
+{postgres=arwdDxtm/postgres,a364_pr=r/postgres}
+-- SELECT 1
+
+> SELECT nspacl FROM pg_namespace WHERE nspname = 'a364_ps'
+nspacl:1034
+{postgres=UC/postgres,=U/postgres}
+-- SELECT 1
+
+> SELECT defaclacl FROM pg_default_acl WHERE defaclnamespace = 'a364_ps'::regnamespace
+defaclacl:1034
+{=r/postgres}
+-- SELECT 1
+
+> SELECT polroles FROM pg_policy WHERE polrelid = 'pt'::regclass
+polroles:oid[]
+{0}
+-- SELECT 1
+
+> DROP TABLE pt
+-- DROP TABLE
+
+> DROP SEQUENCE ps
+-- DROP SEQUENCE
+
+> DROP FUNCTION pf()
+-- DROP FUNCTION
+
+> DROP SCHEMA a364_ps
+-- DROP SCHEMA
+
+> DROP ROLE a364_pr
+-- DROP ROLE
+

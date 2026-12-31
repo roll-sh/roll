@@ -1,0 +1,421 @@
+> create table t(a int primary key, b text default 'd')
+-- CREATE TABLE
+
+> create table lg(a int, b text)
+-- CREATE TABLE
+
+> create view vw as select * from t
+-- CREATE VIEW
+
+> create view vx with (security_barrier) as select t.b, t.a from t where t.a > 0 with check option
+-- CREATE VIEW
+
+> create view vv as select vw.a, vw.b from vw where vw.a < 90
+-- CREATE VIEW
+
+> create rule r1 as on insert to lg do also (update t set b = t.b || '+' where t.a = new.a; delete from t where t.a = -new.a; insert into t select new.a + 50, t.b from t where t.a = new.a)
+-- CREATE RULE
+
+> create rule r2 as on update to lg where exists (select from t where t.a = old.a) do instead (insert into t as k values (new.a, 'r2') on conflict (a) do update set b = k.b || excluded.b returning k.a, k.b)
+ERROR 0A000: RETURNING lists are not supported in conditional rules
+
+> create function fi(int) returns int language sql begin atomic insert into t values ($1, 'fi') on conflict (a) do update set b = t.b || excluded.b returning t.a; end
+-- CREATE FUNCTION
+
+> create function fu(int) returns text language sql begin atomic update t set b = t.b || 'fu' where t.a = $1 returning t.b; end
+-- CREATE FUNCTION
+
+> create function fd(int) returns text language sql begin atomic delete from t where t.a = $1 returning t.b; end
+-- CREATE FUNCTION
+
+> create function fm(int) returns int language sql begin atomic merge into t using (select $1 k) s on t.a = s.k when matched then update set b = t.b || 'fm' when not matched then insert values (s.k, 'new') returning t.a; end
+-- CREATE FUNCTION
+
+> create function fj(int) returns text language sql begin atomic update t set b = lg.b from lg where lg.a = t.a and t.a = $1 returning t.b; end
+-- CREATE FUNCTION
+
+> alter table t rename to t_old
+-- ALTER TABLE
+
+> alter view vw rename to vw_old
+-- ALTER VIEW
+
+> alter table lg rename to lg_old
+-- ALTER TABLE
+
+> insert into vw_old values (1, 'x'), (2, 'y'), (3, 'z')
+-- INSERT 0 3
+
+> insert into vx(a) values (4)
+-- INSERT 0 1
+
+> insert into vx values ('no', -1)
+ERROR 44000: new row violates check option for view "vx"
+DETAIL: Failing row contains (-1, no).
+
+> insert into vv values (5, 'v')
+-- INSERT 0 1
+
+> update vv set b = vv.b || '!' where vv.a = 5 returning vv.b
+b:text
+v!
+-- UPDATE 1
+
+> update vx set b = 'q' where a = 4 returning *
+b:text | a:int4
+q | 4
+-- UPDATE 1
+
+> delete from vv where a = 3 returning *
+a:int4 | b:text
+3 | z
+-- DELETE 1
+
+> merge into vv using (values (2)) m(k) on vv.a = m.k when matched then update set b = vv.b || 'm' returning vv.a, vv.b
+a:int4 | b:text
+2 | ym
+-- MERGE 1
+
+> insert into lg_old values (1, 'l')
+-- INSERT 0 1
+
+> update lg_old set a = 2 where a = 1
+-- UPDATE 1
+
+> select * from t_old order by a
+a:int4 | b:text
+1 | x+
+2 | ym
+4 | q
+5 | v!
+51 | x+
+-- SELECT 5
+
+> select fi(1)
+fi:int4
+1
+-- SELECT 1
+
+> select fi(7)
+fi:int4
+7
+-- SELECT 1
+
+> select fu(1)
+fu:text
+x+fifu
+-- SELECT 1
+
+> select fd(7)
+fd:text
+fi
+-- SELECT 1
+
+> select fm(1)
+fm:int4
+1
+-- SELECT 1
+
+> select fm(8)
+fm:int4
+8
+-- SELECT 1
+
+> insert into lg_old values (8, 'lgb')
+-- INSERT 0 1
+
+> select fj(8)
+fj:text
+lgb
+-- SELECT 1
+
+> create schema s
+-- CREATE SCHEMA
+
+> alter table t_old set schema s
+-- ALTER TABLE
+
+> insert into vw_old values (20, 'x')
+-- INSERT 0 1
+
+> select fi(20)
+fi:int4
+20
+-- SELECT 1
+
+> select fu(20)
+fu:text
+xfifu
+-- SELECT 1
+
+> insert into lg_old values (20, 'l')
+-- INSERT 0 1
+
+> alter table s.t_old rename a to aa
+-- ALTER TABLE
+
+> select fd(20)
+fd:text
+xfifu+
+-- SELECT 1
+
+> insert into vx(a) values (21)
+-- INSERT 0 1
+
+> update vx set b = 'w' where a = 21 returning *
+b:text | a:int4
+w | 21
+-- UPDATE 1
+
+> insert into lg_old values (21, 'l')
+-- INSERT 0 1
+
+> select * from s.t_old order by aa
+aa:int4 | b:text
+1 | x+fifufm
+2 | ym
+4 | q
+5 | v!
+8 | lgb
+21 | w+
+51 | x+
+58 | new+
+70 | xfifu+
+71 | w+
+-- SELECT 10
+
+> select pg_get_viewdef('vx')
+pg_get_viewdef:text
+ SELECT b,
+    aa AS a
+   FROM s.t_old
+  WHERE (aa > 0);
+-- SELECT 1
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename in ('r1', 'r2') order by rulename
+pg_get_ruledef:text
+CREATE RULE r1 AS
+    ON INSERT TO public.lg_old DO ( UPDATE s.t_old SET b = (t_old.b || '+'::text)
+  WHERE (t_old.aa = new.a);
+ DELETE FROM s.t_old
+  WHERE (t_old.aa = (- new.a));
+ INSERT INTO s.t_old (aa, b)  SELECT (new.a + 50),
+            t_old_1.b
+           FROM s.t_old t_old_1
+          WHERE (t_old_1.aa = new.a);
+);
+-- SELECT 1
+
+> select pg_get_function_sqlbody(oid) from pg_proc where proname in ('fi', 'fu', 'fd', 'fm', 'fj') order by proname
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ DELETE FROM s.t_old
+   WHERE (t_old.aa = $1)
+   RETURNING t_old.b;
+END
+BEGIN ATOMIC
+ INSERT INTO s.t_old (aa, b)
+   VALUES ($1, 'fi'::text) ON CONFLICT(aa) DO UPDATE SET b = (t_old.b || excluded.b)
+   RETURNING t_old.aa AS a;
+END
+BEGIN ATOMIC
+ UPDATE s.t_old SET b = lg_old.b
+    FROM lg_old
+   WHERE ((lg_old.a = t_old.aa) AND (t_old.aa = $1))
+   RETURNING t_old.b;
+END
+BEGIN ATOMIC
+ MERGE INTO s.t_old
+    USING ( SELECT $1 AS k) s
+    ON (t_old.aa = s.k)
+    WHEN MATCHED
+     THEN UPDATE SET b = (t_old.b || 'fm'::text)
+    WHEN NOT MATCHED
+     THEN INSERT (aa, b)
+      VALUES (s.k, 'new'::text)
+   RETURNING t_old.aa AS a;
+END
+BEGIN ATOMIC
+ UPDATE s.t_old SET b = (t_old.b || 'fu'::text)
+   WHERE (t_old.aa = $1)
+   RETURNING t_old.b;
+END
+-- SELECT 5
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 10 other objects
+DETAIL: drop cascades to table s.t_old
+DETAIL: drop cascades to view vw_old
+DETAIL: drop cascades to view vv
+DETAIL: drop cascades to view vx
+DETAIL: drop cascades to rule r1 on table lg_old
+DETAIL: drop cascades to function fi(integer)
+DETAIL: drop cascades to function fu(integer)
+DETAIL: drop cascades to function fd(integer)
+DETAIL: drop cascades to function fm(integer)
+DETAIL: drop cascades to function fj(integer)
+-- DROP SCHEMA
+
+> drop table lg_old cascade
+-- DROP TABLE
+
+> create table t(a int, b text default 'd')
+-- CREATE TABLE
+
+> create view vw as select * from t
+-- CREATE VIEW
+
+> create view v2 as select a from t where a > 0 with check option
+-- CREATE VIEW
+
+> create view v3 as select x.a, x.b from t x
+-- CREATE VIEW
+
+> alter table t rename to t_old
+-- ALTER TABLE
+
+> insert into vw values (1, 'x')
+-- INSERT 0 1
+
+> insert into vw(a) values (2)
+-- INSERT 0 1
+
+> update vw set b = 'u' where a = 1
+-- UPDATE 1
+
+> delete from vw where a = 2
+-- DELETE 1
+
+> insert into v2 values (3)
+-- INSERT 0 1
+
+> insert into v2 values (-1)
+ERROR 44000: new row violates check option for view "v2"
+DETAIL: Failing row contains (-1, d).
+
+> insert into v3 values (4, 'q')
+-- INSERT 0 1
+
+> update v3 set b = 'w' where a = 4 returning *
+a:int4 | b:text
+4 | w
+-- UPDATE 1
+
+> select * from t_old order by a
+a:int4 | b:text
+1 | u
+3 | d
+4 | w
+-- SELECT 3
+
+> create schema s
+-- CREATE SCHEMA
+
+> alter table t_old set schema s
+-- ALTER TABLE
+
+> insert into vw values (5, 'y') returning *
+a:int4 | b:text
+5 | y
+-- INSERT 0 1
+
+> alter table s.t_old rename a to aa
+-- ALTER TABLE
+
+> insert into vw values (6, 'z') returning a, b
+a:int4 | b:text
+6 | z
+-- INSERT 0 1
+
+> merge into vw using (values (6)) m(k) on vw.a = m.k when matched then update set b = 'm'
+-- MERGE 1
+
+> select * from vw order by a
+a:int4 | b:text
+1 | u
+3 | d
+4 | w
+5 | y
+6 | m
+-- SELECT 5
+
+> alter schema s rename to s2
+-- ALTER SCHEMA
+
+> insert into vw values (7, 'zz')
+-- INSERT 0 1
+
+> select pg_get_viewdef('vw')
+pg_get_viewdef:text
+ SELECT aa AS a,
+    b
+   FROM s2.t_old;
+-- SELECT 1
+
+> drop schema s2 cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to table s2.t_old
+DETAIL: drop cascades to view vw
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to view v3
+-- DROP SCHEMA
+
+> create table rt(a int primary key, b text)
+-- CREATE TABLE
+
+> create view rv as select rt.a, rt.b from rt where rt.a > 0
+-- CREATE VIEW
+
+> create view rx as select x.a, x.b from rt x
+-- CREATE VIEW
+
+> alter table rt rename to rt2
+-- ALTER TABLE
+
+> explain (costs off) insert into rv values (1, 'x')
+QUERY PLAN:text
+Insert on rt2
+  ->  Result
+-- EXPLAIN
+
+> explain (costs off) update rv set b = 'y' where a = 1
+QUERY PLAN:text
+Update on rt2
+  ->  Index Scan using rt_pkey on rt2
+        Index Cond: ((a > 0) AND (a = 1))
+-- EXPLAIN
+
+> explain (costs off) delete from rx where a = 1
+QUERY PLAN:text
+Delete on rt2 x
+  ->  Index Scan using rt_pkey on rt2 x
+        Index Cond: (a = 1)
+-- EXPLAIN
+
+> insert into rv values (1, 'x') on conflict (a) do update set b = excluded.b || rv.b returning *
+a:int4 | b:text
+1 | x
+-- INSERT 0 1
+
+> insert into rv values (1, 'z') on conflict (a) do update set b = excluded.b || rv.b returning *
+a:int4 | b:text
+1 | zx
+-- INSERT 0 1
+
+> insert into rx values (2, 'q') returning rx
+rx:user
+(2,q)
+-- INSERT 0 1
+
+> select is_insertable_into, is_updatable from information_schema.views where table_name in ('rv', 'rx')
+is_insertable_into:varchar | is_updatable:varchar
+YES | YES
+YES | YES
+-- SELECT 2
+
+> drop table rt2 cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view rv
+DETAIL: drop cascades to view rx
+-- DROP TABLE
+

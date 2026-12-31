@@ -6,7 +6,7 @@
 
 use crate::catalog::{IndexKind, Table};
 use crate::exec::spill::Kept;
-use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Wait, Window};
+use crate::plan::{Access, Aggregate, By, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Output, Query, Scan, Wait, Window};
 use crate::digits;
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
@@ -442,7 +442,8 @@ fn outer_items(t: &Tree, inside: bool, out: &mut BTreeSet<usize>) {
 }
 
 /// `a IN (SELECT b …)` that reads nothing around it is a join with its different values: then either
-/// side can lead. The subquery stays where it is, for others may count on its number.
+/// side can lead. So is `(a, b) IN (SELECT c, d …)`: a row with a NULL in one of them isn't taken, whatever is found for the other.
+/// The subquery stays where it is, for others may count on its number.
 pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
     let Some(mut tree) = f.tree.take() else { return };
     let mut rest = Vec::with_capacity(f.filter.len());
@@ -451,34 +452,33 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
             rest.push(c);
             continue;
         };
-        let (s, [(a, by)]) = (&subqueries[*query], &left[..]) else {
-            rest.push(c);
-            continue;
-        };
-        let to = &s.query.columns[0];
+        let (s, columns) = (&subqueries[*query], &subqueries[*query].query.columns[..left.len()]);
         // What is one value there has to be one value to the comparison, and the other way round.
-        let same = match by.0.by {
+        let is_same = |by: &By, a: &Expr, to: &Output| match by.0.by {
             As::Str(c) => to.ty.is_string() && to.ty.collation == c,
             _ => crate::exec::hashes(by, &a.ty, &to.ty),
         };
         // (A table of the different values has them as they show.)
-        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { input, exprs } if matches!(exprs[0].kind, ExprKind::Slot(_)) && digits::are_stored(input));
-        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same || calculated {
+        let is_calculated = |n: usize| !s.shown && columns[n].ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { input, exprs } if matches!(exprs[n].kind, ExprKind::Slot(_)) && digits::are_stored(input));
+        let can = |(n, (a, by)): (usize, &(Expr, By))| movable(a) && is_same(by, a, &columns[n]) && !is_calculated(n);
+        if !s.once || !s.free || left.iter().all(|(a, _)| a.slots().is_empty()) || !left.iter().enumerate().all(can) {
             rest.push(c);
             continue;
         }
-        let slot = f.width;
-        f.width += 1;
-        f.found.insert(slot);
+        let slots = f.width..f.width + left.len();
+        f.width = slots.end;
+        f.found.extend(slots.clone());
         let rows = s.query.root.rows;
-        let one = crate::typing::column(0, to.ty.clone(), to.nullable);
+        let column = |slot: usize, to: &Output| crate::typing::column(slot, to.ty.clone(), to.nullable);
         // Its values, each once.
-        let node = distinct(project(derived(s.query.clone(), s.shown), vec![one]), 1);
-        let q = Query::new(Node { rows, ..node }, 1, vec![to.clone()], Arc::from([]));
-        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false, shown: false });
-        let right = crate::typing::column(slot, to.ty.clone(), to.nullable);
-        let on = Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(right), by.clone()), ..c.clone() };
-        tree = Tree::Join { left: Box::new(tree), right: Box::new(Tree::Item(f.items.len() - 1)), kind: Join::Inner, on: vec![on] };
+        let each = columns.iter().enumerate().map(|(n, to)| column(n, to)).collect();
+        let node = distinct(project(derived(s.query.clone(), s.shown), each), left.len());
+        let q = Query::new(Node { rows, ..node }, left.len(), columns.to_vec(), Arc::from([]));
+        f.items.push(Item::Derived { slots: slots.clone(), query: Arc::new(q), lateral: false, shown: false });
+        let on = left.iter().zip(slots.zip(columns)).map(|((a, by), (slot, to))| {
+            Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(column(slot, to)), by.clone()), ..c.clone() }
+        });
+        tree = Tree::Join { left: Box::new(tree), right: Box::new(Tree::Item(f.items.len() - 1)), kind: Join::Inner, on: on.collect() };
     }
     f.filter = rest;
     f.tree = Some(tree);

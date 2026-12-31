@@ -4,7 +4,7 @@ import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome"
 import { Installer } from "@/components/marketing/download/installer";
 import { CHIPS, EveryVersion } from "@/components/marketing/download/versions";
 import { InstallCommand } from "@/components/marketing/install";
-import { WRAP } from "@/components/marketing/layout";
+import { WIDE, WRAP } from "@/components/marketing/layout";
 import type { DesktopOs } from "@/lib/desktop-os";
 import { desktopChip, desktopDownloads, linuxKind, pickDownload, type DesktopChip, type LinuxKind } from "@/lib/desktop-release";
 import { pageHead } from "@/lib/head";
@@ -43,9 +43,9 @@ function Download() {
     <>
       <MarketingHeader />
       <main className="flex-1">
-        <section className={`${WRAP} flex flex-col items-center pt-12 pb-20 sm:pt-14`}>
-          <h1 className="max-w-4xl text-center text-5xl leading-[0.98] font-semibold tracking-[-0.06em] text-balance sm:text-[5rem]">{os ? TITLE[os] : "Pull roll onto your computer."}</h1>
-          <p className="mt-5 mb-7 max-w-xl text-center text-[16px] leading-relaxed text-balance text-muted">
+        <section className={`${WIDE} flex flex-col items-center pt-12 pb-20 sm:pt-14`}>
+          <h1 className="max-w-6xl text-center text-5xl leading-[0.98] font-semibold tracking-[-0.06em] text-balance sm:text-[5rem]">{os ? TITLE[os] : "Pull roll onto your computer."}</h1>
+          <p className="mt-5 max-w-3xl text-center text-[16px] sm:text-[18px] leading-relaxed text-balance text-muted">
             {phone ? "roll’s app is for computers. Open roll.sh/download on yours." : "Your projects and your coding agents in an app of their own. It tells you when an agent needs you."}
           </p>
           {release && file ? (
@@ -79,7 +79,7 @@ function Download() {
               <EveryVersion downloads={downloads} />
             </div>
           )}
-          <div className="mt-14 flex flex-wrap items-center gap-x-8 gap-y-4 border-t border-line pt-10">
+          <div className="mt-14 flex flex-wrap items-center justify-between gap-x-8 gap-y-4 border-t border-line pt-10">
             <p className="text-[15px] text-muted">Rather have only the command line?</p>
             <InstallCommand className="max-w-md" />
           </div>

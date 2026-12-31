@@ -71,6 +71,8 @@ impl Default for Places {
 fn whose(kind: &str, key: &str) -> Option<String> {
     let nth = match kind {
         kind::USER | kind::GLOBAL_PARAMETER => return None,
+        // (Its key is its name.)
+        kind::VHOST => return Some(key.into()),
         // (Its component comes first.)
         kind::PARAMETER => 1,
         _ => 0,
@@ -93,13 +95,18 @@ impl Picture {
     /// Whether a change to the vhost's exchanges, queues or bindings that came with `version` or before is still to be applied, and
     /// it's worth waiting for it. (One that came without a version may be of any time.)
     pub fn lacks(&self, vhost: &str, version: u64) -> bool {
-        let of_it = |k: &str, key: &str| [kind::EXCHANGE, kind::QUEUE, kind::BINDING].contains(&k) && split_key(key).first() == Some(&vhost);
+        let of_it = |k: &str, key: &str| [kind::EXCHANGE, kind::QUEUE, kind::BINDING].contains(&k) && split_key(key).first().is_some_and(|v| v == vhost);
         self.has_missed() && self.state.lock().missed.iter().any(|((k, key), m)| !m.unfit && m.since <= version && of_it(k, key))
     }
 
     /// Nobody waits for this one any more, unless it changes. Whether that's new.
     pub(crate) fn is_unfit(&self, kind: &str, key: &str) -> bool {
         self.state.lock().missed.get_mut(&(kind.into(), key.into())).is_some_and(|m| !std::mem::replace(&mut m.unfit, true))
+    }
+
+    /// Whether this change is still to be applied.
+    pub(crate) fn waits_for(&self, change: &(String, String)) -> bool {
+        self.state.lock().missed.contains_key(change)
     }
 
     pub(crate) fn wrote(&self, version: i64) {
@@ -258,6 +265,13 @@ mod tests {
         let (change, last) = p.due(&of).unwrap().remove(0);
         p.applied(&change, last);
         assert!(!p.has_missed());
+    }
+
+    #[test]
+    fn a_vhosts_own_row_goes_with_all_that_is_in_it() {
+        for vhost in ["jobs", "jobs\u{1f}2"] {
+            assert_eq!([whose(kind::VHOST, vhost), whose(kind::QUEUE, &crate::meta::key(&[vhost, "q"]))], [Some(vhost.to_string()), Some(vhost.to_string())]);
+        }
     }
 
     #[test]

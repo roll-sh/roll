@@ -32,6 +32,7 @@ pub mod github;
 pub mod hosts;
 pub mod inbox;
 mod intake;
+mod mcp_room;
 pub mod mine;
 pub mod reactions;
 pub mod viewed;
@@ -118,7 +119,7 @@ pub struct Config {
     pub review_app_retry_ms: u64,
     /// roll's own reviewer: providers, keys, prices (`ai::AiConfig::from_env`).
     pub review: ai::AiConfig,
-    /// The node's room for what requests' bodies take; without one, hosts' deliveries have a room of their own (`intake`).
+    /// The node's room for what requests' bodies take; without one, hosts' deliveries (`intake`) and MCP's messages (`mcp_room`) have rooms of their own.
     pub room: Option<Arc<budget::room::Room>>,
     /// Most server-sent event streams one caller may hold open (`/events`, MCP event streams):
     /// a token, or an anonymous client address.
@@ -682,6 +683,8 @@ pub struct Code {
     pub(crate) github_listener: std::sync::OnceLock<GitHubListener>,
     /// Deliveries of git hosts as they arrive.
     pub(crate) intake: intake::Intake,
+    /// What `/v1/code/mcp`'s requests take.
+    pub(crate) messages: mcp_room::Messages,
     /// Repos connected to other hosts: their mirrors, imports and reconcilers here.
     pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
@@ -891,6 +894,7 @@ impl Code {
         let ci_actions = ci_runners::actions::Actions::new(config.ci_actions.as_ref())?;
         let mcp_audit = mcp::audit_writer(db.sql().clone())?;
         let intake = intake::Intake::new(config.room.as_ref());
+        let messages = mcp_room::Messages::new(config.room.as_ref());
         let code = Arc::new_cyclic(|me| Code {
             config,
             store,
@@ -919,6 +923,7 @@ impl Code {
             github: std::sync::OnceLock::new(),
             github_listener: std::sync::OnceLock::new(),
             intake,
+            messages,
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),

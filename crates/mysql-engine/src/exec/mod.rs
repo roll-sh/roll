@@ -8,6 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
+pub(crate) mod many;
 mod near;
 pub(crate) mod scan;
 mod sort;
@@ -28,6 +29,7 @@ use crate::session::Session;
 use crate::userlocks::{LockCall, UserLocks};
 use eval::{Answer, Scope, Set, Stop, Want};
 use join::{Hash, Loop};
+use many::Held;
 use sort::{Sorted, Sorter};
 use spill::{Kept, List};
 pub use spill::Reader;
@@ -39,7 +41,7 @@ use mysql_types::compare::As;
 use mysql_types::{Env, Error, Json, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
 pub use scan::{Place, place};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -105,12 +107,19 @@ impl<'a> Cx<'a> {
     /// a while lets others have it.
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
+        self.killer.lets_go().await;
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
             self.since = Instant::now();
             self.env.work.rested();
         }
         Ok(())
+    }
+
+    /// [`Cx::step`] after every so many rows of a loop that takes them one by one.
+    async fn row(&mut self, rows: &mut usize) -> Result<()> {
+        *rows += 1;
+        if rows.is_multiple_of(BATCH) { self.step().await } else { Ok(()) }
     }
 
     /// Before functions are computed: a statement with long calls has a turn for them. (Whatever it waited for since the last ones, it
@@ -564,24 +573,24 @@ impl Cursor {
             }
             Op::Recursive { base, step, distinct, id } => {
                 let types: Vec<Type> = base.columns.iter().map(|c| c.ty.clone()).collect();
-                let mut seen = distinct.then(HashSet::new);
-                let mut charge = cx.charge();
+                let mut seen = distinct.then(|| Held::new(cx.charge()));
                 let mut all = List::new(&cx.budget);
                 let mut round = cx.all(base).await?;
-                let mut rounds = 0;
+                let (mut rounds, mut met) = (0, 0);
                 loop {
                     cx.killer.check()?;
                     // The rows that weren't there before, when that counts.
                     let mut fresh = List::new(&cx.budget);
                     let mut rows = Reader::new(round);
                     while let Some(r) = rows.next().await? {
+                        cx.row(&mut met).await?;
                         if let Some(seen) = &mut seen {
                             let key = row_key(&r, &types)?;
                             if seen.contains(&key) {
                                 continue;
                             }
-                            charge.add(key.len() + 48)?;
-                            seen.insert(key);
+                            seen.charge.add(key.len() + 48)?;
+                            seen.insert(key, ());
                         }
                         all.push(r.clone()).await?;
                         fresh.push(r).await?;
@@ -622,9 +631,7 @@ impl Cursor {
             }
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
             (State::Groups(g), Op::Aggregate { aggregates, .. }) => {
-                // (A large GROUP_CONCAT or JSON_ARRAYAGG is made at its group's end.)
-                cx.turn().await?;
-                g.batch(aggregates, cx.env).await
+                g.batch(aggregates, cx).await
             }
             (State::Scan(s), _) => {
                 s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
@@ -660,9 +667,10 @@ impl Cursor {
                     let mut row = Vec::with_capacity(exprs.len());
                     charge.add(exprs.len() * size_of::<Value>())?;
                     bytes += exprs.len() * size_of::<Value>();
+                    let mut its = work::Together::default();
                     for e in exprs {
                         let v = block.ask(cx, Ask::Value(e), &r).await?;
-                        let size = v.heap_size();
+                        let size = its.passes(&v);
                         if size > 0 {
                             charge.add(size)?;
                             bytes += size;
@@ -742,7 +750,7 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
         }
         Want::Set(by) => (by, q.columns[0].ty.clone()),
     };
-    let (mut keys, mut null, mut charge) = (HashSet::new(), false, cx.charge());
+    let (mut keys, mut null) = (Held::new(cx.charge()), false);
     let mut run = Run::new(q);
     while let Some(rows) = run.next(cx).await? {
         for mut r in rows {
@@ -757,12 +765,12 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
                 false => key_part(&r[0], &ty, &by, cx.env, &mut key)?,
             }
             if !keys.contains(&key) {
-                charge.add(key.len() + 48)?;
-                keys.insert(key);
+                keys.charge.add(key.len() + 48)?;
+                keys.insert(key, ());
             }
         }
     }
-    Ok(Answer::Set(Set { keys, null, _charge: charge }))
+    Ok(Answer::Set(Set { keys, null }))
 }
 
 async fn limits(cx: &mut Cx<'_>, block: &mut Block, l: &Limit) -> Result<(u64, u64)> {
@@ -895,11 +903,12 @@ fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
 /// say; without, once.
 async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[Type], cx: &mut Cx<'_>) -> Result<Arc<Kept>> {
     let mut out = List::new(&cx.budget);
-    let mut left = Reader::new(left);
+    let (mut left, mut met) = (Reader::new(left), 0);
     let mut run = Run::new(right);
     if op == SetOp::Union {
         let mut seen = Dedup::new(&cx.budget);
         while let Some(r) = left.next().await? {
+            cx.row(&mut met).await?;
             let new = if all { Some(r) } else { seen.offer(row_key(&r, types)?, r).await? };
             if let Some(r) = new {
                 out.push(r).await?;
@@ -921,8 +930,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
         }
         return out.finish().await;
     }
-    let mut charge = cx.charge();
-    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut counts: Held<usize> = Held::new(cx.charge());
     while let Some(rows) = run.next(cx).await? {
         for mut r in rows {
             r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
@@ -930,14 +938,15 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             match counts.get_mut(&key) {
                 Some(n) => *n += 1,
                 None => {
-                    charge.add(key.len() + 48)?;
+                    counts.charge.add(key.len() + 48)?;
                     counts.insert(key, 1);
                 }
             }
         }
     }
-    let mut given = HashSet::new();
+    let mut given = Held::new(cx.charge());
     while let Some(r) = left.next().await? {
+        cx.row(&mut met).await?;
         let key = row_key(&r, types)?;
         let there = match counts.get_mut(&key) {
             Some(n) if *n > 0 => {
@@ -955,8 +964,8 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             if given.contains(&key) {
                 continue;
             }
-            charge.add(key.len() + 48)?;
-            given.insert(key);
+            given.charge.add(key.len() + 48)?;
+            given.insert(key, ());
         }
         out.push(r).await?;
     }

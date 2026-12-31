@@ -1,0 +1,73 @@
+> create table t(a int, d date, x text)
+-- CREATE TABLE
+
+> create type c as (a int, b text)
+-- CREATE TYPE
+
+> create index on t ((('2024-01-06'::date)::text || a::text))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t ((d::text))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create table g(a int, v text generated always as (('2024-01-06'::date)::text) stored)
+ERROR 42P17: generation expression is not immutable
+
+> create table p(a int) partition by range ((('2024-01-06'::date)::text || a::text))
+ERROR 42P17: functions in partition key expression must be marked IMMUTABLE
+
+> create index on t (a) where x > ('2024-01-06'::date)::text
+ERROR 42P17: functions in index predicate must be marked IMMUTABLE
+
+> create index on t ((length(('(,)'::c)::text) + a))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t (((1.5::float8)::text || x))
+-- CREATE INDEX
+
+> create index on t (((5)::text || x))
+-- CREATE INDEX
+
+> create index on t ((extract(epoch from '2024-01-06 00:00+00'::timestamptz) + a))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t (('2024-01-06 00:00+00'::timestamptz::date - d))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t ((to_char('2024-01-06'::date, 'YYYY') || x))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t (((array['2024-01-06'::date])::text || x))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t ((concat('2024-01-06'::date, x)))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on t ((('2024-01-06'::text)::date - d))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index fixed on t ((('5'::int)::text || x))
+-- CREATE INDEX
+
+> create index named on t (((1.5::numeric)::int4 + a))
+-- CREATE INDEX
+
+> create table g2(a int, v date generated always as ('2024-01-06'::date) stored)
+-- CREATE TABLE
+
+> insert into g2 values (1)
+-- INSERT 0 1
+
+> select * from g2
+a:int4 | v:date
+1 | 2024-01-06
+-- SELECT 1
+
+> select indexrelid::regclass, pg_get_expr(indexprs, indrelid) from pg_index where indrelid = 't'::regclass order by 1
+indexrelid:regclass | pg_get_expr:text
+t_expr_idx | (((1.5)::double precision)::text || x)
+t_expr_idx1 | ((5)::text || x)
+fixed | ((5)::text || x)
+named | ((1.5)::integer + a)
+-- SELECT 4
+

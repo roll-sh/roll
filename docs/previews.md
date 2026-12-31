@@ -1814,8 +1814,9 @@ health = "/healthz"
     address of the host's on it, and nothing else on it but the node's egress proxy (a build's
     steps run in their builder's network with `NET_RAW`, so no other project's builder, and not
     the same project's other one, shares a segment with them). The isolated gateway is Docker
-    28's: after making the network roll reads it back, and one that got a gateway (an older
-    Docker ignores the option) is removed and the build refused, saying Docker 28 is needed. The
+    28's: image builds check the server's version (28 or later) and read back the network they
+    made (`--internal`, both isolated gateway modes, no gateway); one that isn't all of that is
+    removed and the build refused, saying why. The
     proxy is roll previews' own for any host at its public addresses, on ports 443 and 80
     (`egress.js` with `ANY=1`, the proxy a preview's listed hosts go through; made again when
     `egress.js` or what it's made with changed). It's on every builder's network and on

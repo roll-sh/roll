@@ -2359,6 +2359,7 @@ fn plain_index_scan(s: &ScanPlan, ctx: &super::ExecCtx) -> bool {
         && !(s.table.storage_pkey().is_some() && s.table.pk_clustered())
         && !ctx.instrumented()
         && !ctx.gone_rels.borrow().contains(&s.table.oid)
+        && !super::others::barred(&s.table, ctx)
         && !ctx.catalog().views.contains_key(&s.table.oid)
         && !super::scan::predicate_locked(&s.table, ctx)
 }

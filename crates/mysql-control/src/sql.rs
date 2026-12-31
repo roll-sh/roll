@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::json;
 use tenant_control::Error;
-pub use tenant_control::sql::{Params, Query, QueryBody, Statement, Value};
+pub use tenant_control::sql::{Params, Query, Statement, Value};
 
 #[derive(Debug, Serialize)]
 pub struct Column {
@@ -42,5 +42,9 @@ pub struct Answer {
 
 /// MySQL refused statement `n`.
 pub fn refused(message: impl Into<String>, errno: u16, sqlstate: &str, n: usize) -> Error {
-    Error::Sql { message: message.into(), extra: json!({ "errno": errno, "sqlstate": sqlstate, "statement": n }) }
+    // (It may repeat what was sent, and nobody counts what an answer like this holds.)
+    let mut message = message.into();
+    message.truncate(message.floor_char_boundary(1024));
+    message.shrink_to_fit();
+    Error::Sql { message, extra: json!({ "errno": errno, "sqlstate": sqlstate, "statement": n }) }
 }

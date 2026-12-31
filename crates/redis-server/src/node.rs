@@ -369,7 +369,7 @@ impl Node {
             .into_iter()
             .filter(|d| {
                 let idle = overrides.get(&d.id).copied().unwrap_or(default);
-                d.connections.load(Ordering::SeqCst) == 0 && !idle.is_zero() && d.idle_ms() >= idle.as_millis() as u64
+                d.connections.load(Ordering::SeqCst) == 0 && !idle.is_zero() && d.idle_ms() >= idle.as_millis() as u64 && !crate::repl::psync::follows(d)
             })
             .map(|d| d.id.clone())
             .collect()
@@ -450,8 +450,9 @@ impl Node {
             self.retention.lock().insert(spec.id.clone(), spec.history_retention);
             if let Some(primary) = &spec.replica_of {
                 let Some(shipper) = &self.shipper else { anyhow::bail!("replicas need object storage") };
-                persist::restore_at(&shipper.objects, primary, &db, persist::Until::LATEST, shipper.codec().as_deref()).await?;
+                let m = persist::restore_at(&shipper.objects, primary, &db, persist::Until::LATEST, shipper.codec().as_deref()).await?;
                 let f = Follower::with_codec(db.clone(), shipper.codec());
+                f.started_from(&m);
                 tokio::spawn(f.clone().tail_storage(shipper.objects.clone(), primary.clone(), self.replica_poll));
                 self.followers.lock().insert(spec.id.clone(), f);
                 db.start_cron();
@@ -534,6 +535,7 @@ impl Node {
                 tokio::time::sleep(Duration::from_millis(200 * tries)).await;
             }
         }
+        crate::repl::psync::stop_following(db);
         self.forget(&db.id);
         tracing::info!(db = db.id, "database handed over");
     }
@@ -554,6 +556,7 @@ impl Node {
         if let Some(shipper) = &self.shipper {
             shipper.abandon(&db);
         }
+        crate::repl::psync::stop_following(&db);
         self.followers.lock().remove(id);
         self.forget(id);
     }
@@ -615,6 +618,7 @@ impl Node {
             }
             shipper.detach(&db).await?;
         }
+        crate::repl::psync::stop_following(&db);
         drop(leaving);
         tracing::info!(db = id, "database unloaded");
         Ok(true)
@@ -708,6 +712,7 @@ impl Node {
                 restored_ms: Some(at_ms),
             }),
             end: m.end,
+            restored_ms: Some(at_ms),
             version: current.version.clone(),
             ..Default::default()
         };

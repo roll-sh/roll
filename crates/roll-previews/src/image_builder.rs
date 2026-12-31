@@ -213,14 +213,13 @@ impl Builders {
 
     /// Make `builder`'s network: `--internal`, and with no address of the host's on it (the
     /// isolated gateway of Docker 28 and later), so nothing on it reaches this host. That's
-    /// checked on the network Docker made, not taken from the options it was asked with: a
-    /// Docker that doesn't know the option makes a network with the host as its gateway.
+    /// checked on the network Docker made ([`roll_net::isolated::judge`]).
     async fn network(&self, builder: &str) -> anyhow::Result<String> {
         let name = Self::network_name(builder);
         for _ in 0..3 {
             let used = crate::runtime::used_subnets().await?;
             let subnet = self.cfg.networks.free_for(&name, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX, self.cfg.networks))?;
-            let mut args: Vec<String> = ["network", "create", "--internal", "--subnet", &subnet, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"].map(String::from).to_vec();
+            let mut args: Vec<String> = ["network", "create", "--internal", "--subnet", &subnet].iter().chain(&roll_net::isolated::OPTIONS).map(|a| a.to_string()).collect();
             args.extend(["--label".into(), format!("{LABEL}={KIND}")]);
             if let Some(l) = home_label() {
                 args.extend(["--label".into(), l]);
@@ -232,17 +231,10 @@ impl Builders {
                 Err(e) => return Err(e.context("the image builder's network (Docker 28 or later: its isolated gateway)")),
                 Ok(_) => {}
             }
-            // As JSON: a network with no gateway has no `Gateway` at all in its IPAM.
-            let made = docker(&["network", "inspect", "-f", "{{.Internal}} {{json .IPAM.Config}}", &name]).await?;
-            let (internal, ipam) = made.trim().split_once(' ').unwrap_or((made.trim(), "null"));
-            let gateways: Vec<String> = serde_json::from_str::<Option<Vec<serde_json::Value>>>(ipam)
-                .ok()
-                .flatten()
-                .map(|configs| configs.iter().filter_map(|c| c["Gateway"].as_str().filter(|g| !g.is_empty()).map(str::to_string)).collect())
-                .unwrap_or_else(|| vec![ipam.to_string()]);
-            if internal != "true" || !gateways.is_empty() {
+            let made = docker(&roll_net::isolated::inspect(&name)).await?;
+            if let Err(why) = roll_net::isolated::judge(&docker(&roll_net::isolated::VERSION).await?, &made) {
                 let _ = docker(&["network", "rm", &name]).await;
-                anyhow::bail!("this Docker gave the image builder's network an address of the host's ({}): image builds need Docker 28 or later (an isolated gateway)", gateways.join(", "));
+                anyhow::bail!("the image builder has no network it may build on: {why}");
             }
             return Ok(name);
         }

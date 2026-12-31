@@ -327,6 +327,14 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
 - **Version skew.** Old and new nodes run side by side during a deploy. Schema migrations are
   expand-then-contract (add now, remove a release later), internal routes accept the previous
   version's shapes, and a node refuses to start against a schema newer than it understands.
+  **Before going back past the version that gives roll queues' vhosts ids:** older nodes don't know the mark
+  of a vhost that's being deleted. One whose deletion was cut short is used on as if nothing were, and the
+  next upgrade deletes it, with its messages, after five minutes. So look for them first, and after a
+  rollback that came by itself: `SELECT key FROM mq.mq_meta WHERE kind = 'vhost' AND value->>'deleting' IS NOT NULL`
+  in the system database. One that's to go: delete it once more on the older version. One that's to stay,
+  because people have used it since: take the mark off before the upgrade, with
+  `UPDATE mq.mq_meta SET value = value - 'deleting' WHERE kind = 'vhost' AND key = '<vhost>'`. (Older nodes
+  don't read it, so they needn't hear of that.)
 - **Stopping a node** (deploy, scale-in, Spot interruption): it fails its health check, waits for
   the NLB to deregister it, hands every lease it holds to the others (each product drains:
   requests in flight finish, connections are closed gradually so clients reconnect through
@@ -560,7 +568,9 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   endpoint, branch or project), once no container, stopped ones included, is on it. A daemon only
   ever removes networks labelled with its own home, and at start removes those of its home with
   nothing on them (a daemon stopped mid-way leaves them). On Docker before 28 the network is
-  `--internal` only and the host's gateway address stays on it (a warning says so).
+  `--internal` only and the host's gateway address stays on it, and a network made there keeps it
+  after an upgrade. Computes run on it all the same; rolld's log says so once a network, and what to
+  do: upgrade Docker, stop the project's computes and remove the network, and roll makes it again.
 - **Its addresses are roll's.** Each project network is a /26 (62 addresses: a compute and its front
   per endpoint) of `ROLL_PG_COMPUTE_NETWORKS`, by default `10.251.0.0/16`, room for 1,024 projects
   on a node. Docker's default pools are shared by every network on the host and hold about 30 (a /16
@@ -859,13 +869,13 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `SystemDatabaseOpening` | Milliseconds | `service` | how long those took to log in, all together, without the wait for a place among `ROLL_SYSTEM_DB_CONNECTIONS` |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
-| `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041 and 1105 in the last minute (docs/databases/README.md, "What to watch"); only where it's on, like the next |
+| `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041, and 1105 or 1030 in the last minute, without what they raised themselves (docs/databases/README.md, "What to watch"); only where it's on, like the next |
 | `MysqlMemory`, `MysqlUnflushed` | Percent | `service` | how much is taken of what its clients may hold of this node's memory, and of what commits may take until they are in tables, once a minute |
 | `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
 | `GateBodiesTooLarge`, `GateBodiesBusy` | Count | `service` | requests whose body the gate didn't read (docs/permissions.md, "What the gate reads of a body"): too long, or while as much was being read already. A minute without one has no line |
-| `RequestsWaited`, `RequestsRefused`, `RequestsTooLarge` | Count | `service`, `product` | how often requests to a product waited for room for their body, found none, or were larger than one may be ("What requests take of a node"). A minute without any has no line |
+| `RequestsWaited`, `RequestsRefused`, `RequestsTooLarge` | Count | `service`, `product` | how often requests to a product waited for room for their body, found none, or were larger than one may be ("What requests take of a node"). A minute without any has no line; a node that stops writes what is left |
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 
@@ -894,6 +904,8 @@ is in the table below. It is a quarter of what the process has: the container's 
 | Who takes from the room | The most for one account |
 | --- | --- |
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
+| what git hosts deliver to roll code | 256 MiB for one address |
+| `/v1/code/mcp`'s messages | 128 MiB; without a valid token as in the next row, counted apart |
 | whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet

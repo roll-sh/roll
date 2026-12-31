@@ -855,7 +855,7 @@ body {
 }
 
 /*
- * Marketing: the bento's line art (components/marketing/art). Anything with `data-a` moves, and
+ * Marketing: the products' line art (components/marketing/art). Anything with `data-a` moves, and
  * only while its card is on screen (`data-live`); under reduced motion it's the still drawing.
  */
 .art [data-a] {
@@ -910,67 +910,6 @@ body {
 [data-family="build"] { --family: var(--family-build); }
 [data-family="messaging"] { --family: var(--family-messaging); }
 [data-family="platform"] { --family: var(--family-platform); }
-
-@layer components {
-  :where(#products) .product-comparison {
-    display: block;
-    margin-top: 0.4rem;
-    font-size: 0.875rem;
-    line-height: 1.45;
-  }
-}
-
-#products .product-check,
-#products .product-icon {
-  color: var(--family);
-}
-@media (min-width: 40rem) {
-  #products .product-icon {
-    display: grid;
-    place-items: center;
-    width: 2.25rem;
-    height: 2.25rem;
-    border-radius: 0.625rem;
-    border: 1px solid color-mix(in oklab, var(--family) 20%, var(--panel));
-    background: color-mix(in oklab, var(--family) 9%, var(--panel));
-  }
-}
-#products .product-drawing {
-  --accent: var(--family);
-  --line-2: color-mix(in oklab, var(--family) 26%, var(--panel-2));
-  --subtle: color-mix(in oklab, var(--family) 54%, var(--muted));
-}
-#products .product-drawing :is(circle, pattern rect).fill-fg {
-  fill: var(--family);
-}
-#products .product-drawing .stroke-fg,
-#products .product-drawing path[data-a] {
-  stroke: var(--family);
-}
-#products .art-hit {
-  fill: color-mix(in oklab, var(--family) 14%, var(--panel));
-  stroke: var(--family);
-}
-#products .art-match { fill: var(--family); }
-#products .branch-main { stroke: var(--family-data); }
-#products path.branch-dev { stroke: var(--family-messaging); }
-#products circle.branch-dev { fill: var(--family-messaging); }
-#products path.art-partition { opacity: 0.45; }
-#products .product-drawing .art-success { stroke: var(--ok); }
-#products .art-failure { stroke: var(--danger); }
-#products [data-file="image"] { color: var(--family-data); }
-#products [data-file="document"] { color: var(--family-build); }
-#products [data-file="video"] { color: var(--family-messaging); }
-#products [data-file] > rect {
-  fill: currentColor;
-  fill-opacity: 0.1;
-  stroke: currentColor;
-  stroke-opacity: 0.35;
-}
-#products [data-file] > svg { color: inherit; }
-#products .art:hover > div {
-  border-color: color-mix(in oklab, var(--family) 40%, var(--line));
-}
 
 /* Dashes marching along a line: records, requests, messages. `--flow` is one dash period. */
 @keyframes art-flow {
@@ -1090,7 +1029,7 @@ body {
   --w: max(100cqw, 200cqh);
   width: var(--w);
   aspect-ratio: 2;
-  left: clamp(100cqw - var(--w), 50cqw - var(--w) * var(--focus-x), 0px);
+  left: clamp(100cqw - var(--w), 50cqw - var(--w) * var(--focus-x), var(--camera-left, 0px));
   top: clamp(100cqh - var(--w) / 2, 50cqh - var(--w) / 2 * var(--focus-y), 0px);
 }
 @media (width < 1024px) {

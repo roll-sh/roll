@@ -50,28 +50,35 @@ async fn a_new_row_has_one_owner() {
     }
 }
 
-/// A queue's row takes its bindings' rows with it, nobody else's, and followers hear of each.
+/// A queue's row takes its bindings' rows with it, nobody else's, and followers hear of each. Also with names that have the keys'
+/// separator in them.
 #[tokio::test]
 async fn a_queue_goes_with_its_bindings() {
     let Ok(url) = std::env::var("ROLL_CODE_TEST_DATABASE") else { return };
-    let m = PgMeta::connect(&url).await.unwrap();
-    let (vhost, row) = (format!("v{:x}", mq_core::rand_u64()), serde_json::json!({}));
-    let key = |parts: &[&str]| parts.iter().fold(vhost.clone(), |k, p| format!("{k}\u{1f}{p}"));
-    let mine = [key(&["x", "q", "jobs", "a", "{}"]), key(&["y", "q", "jobs", "", "{}"])];
-    let others = [key(&["x", "q", "jobs2", "a", "{}"]), key(&["x", "e", "jobs", "a", "{}"])];
+    let vhost = format!("v{:x}", mq_core::rand_u64());
+    goes_with_its_bindings(&url, &vhost, "jobs").await;
+    goes_with_its_bindings(&url, &format!("{vhost}\u{1f}x"), "jobs\u{1f}\u{1e}").await;
+}
+
+async fn goes_with_its_bindings(url: &str, vhost: &str, jobs: &str) {
+    let m = PgMeta::connect(url).await.unwrap();
+    let row = serde_json::json!({});
+    let key = |parts: &[&str]| mq_core::meta::key(&[&[vhost], parts].concat());
+    let mine = [key(&["x", "q", jobs, "a", "{}"]), key(&["y", "q", jobs, "", "{}"])];
+    let others = [key(&["x", "q", "jobs2", "a", "{}"]), key(&["x", "e", jobs, "a", "{}"])];
     for k in mine.iter().chain(&others) {
         m.put("binding", k, &row).await.unwrap();
     }
-    let at = m.put("queue", &key(&["jobs"]), &row).await.unwrap();
-    assert!(!m.delete_queue(&vhost, "jobs", at - 1).await.unwrap());
+    let at = m.put("queue", &key(&[jobs]), &row).await.unwrap();
+    assert!(!m.delete_queue(vhost, jobs, at - 1).await.unwrap());
     let (_, from) = m.changes_since(i64::MAX).await.unwrap();
-    assert!(m.delete_queue(&vhost, "jobs", at).await.unwrap());
-    let left: Vec<String> = m.list_vhost("binding", &vhost).await.unwrap().into_iter().map(|(k, _)| k).collect();
+    assert!(m.delete_queue(vhost, jobs, at).await.unwrap());
+    let left: Vec<String> = m.list_vhost("binding", vhost).await.unwrap().into_iter().map(|(k, _)| k).collect();
     assert_eq!(left.len(), 2);
-    assert!(others.iter().all(|k| left.contains(k)) && m.get("queue", &key(&["jobs"])).await.unwrap().is_none());
+    assert!(others.iter().all(|k| left.contains(k)) && m.get("queue", &key(&[jobs])).await.unwrap().is_none());
     let (changes, _) = m.changes_since(from).await.unwrap();
-    let gone: Vec<_> = changes.iter().filter(|c| c.value.is_none() && c.key.starts_with(&vhost)).map(|c| c.key.clone()).collect();
-    assert_eq!(gone, [&mine[..], &[key(&["jobs"])]].concat());
+    let gone: Vec<_> = changes.iter().filter(|c| c.value.is_none() && c.key.starts_with(&key(&[""]))).map(|c| c.key.clone()).collect();
+    assert_eq!(gone, [&mine[..], &[key(&[jobs])]].concat());
     // The next write goes on from there.
     assert!(m.put("queue", &key(&["next"]), &row).await.unwrap() > changes.last().unwrap().version);
 }

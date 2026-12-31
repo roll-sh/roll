@@ -40,12 +40,18 @@
 # assertions count too: tools/random-joins.py FS_RANDOM_QUERIES (5000; 0: nothing here runs) joins
 # and half as many of its wide shapes, tools/random-queries.py 2 minutes of its own and one of the
 # areas `pulled` and `selfjoins` alone, and tools/random-serializable.py 90 seconds: SERIALIZABLE
-# transactions whose committed results must have a serial order (18.6 is asked about a find only).
-# Nine minutes in all. Queries that differ are bugs old or new, a different set each time: no candidate is at fault
+# transactions whose committed results must have a serial order (18.6 is asked about a find only);
+# then tools/random-sessions.py 90 seconds of index scans and concurrent builds beside writers.
+# Eleven minutes in all. Queries that differ are bugs old or new, a different set each time: no candidate is at fault
 # for them, nothing is reverted and the head stays as green as its stages. The first line says
-# "...; random joins: <n> differ (seeds <a>-<b>)" (or wide joins, random queries, pulled-up queries), the report what
+# "...; random joins: <n> differ (seeds <a>-<b>)" (or wide joins, random queries, pulled-up queries, random sessions), the report what
 # each gave and how to run them again, and every run is a line of $BT_HOME/random-joins.tsv (when,
 # head, seeds, what it said, which).
+#
+# Definitions of the build before: with them runs tools/across-builds.py, a minute: views, checks, policies and bodies made by one build
+# (the maker, $BT_HOME/full/maker) and used by the head's. It is reported as the random queries are; a text that prints better now differs too.
+# The maker is the build of the last sync to main, which real databases were upgraded by: whoever syncs puts it there (maker.head: its
+# commit) and makes maker.synced. Until then it is the last green head's, put there here.
 #
 # Measurements (the lanes): a crash or power stage and a measurement never overlap. Before each
 # such stage the train waits for marked measurements to end (TRAIN_MEASURE_YIELD; tools/lane.sh
@@ -61,7 +67,7 @@
 # Environment: BT_HOME (default ~/.cache/pg-engine-train; its caps file's jobs, threads, pool,
 # crash and refs lines apply), FS_PREFIX (containers, default btf), FS_CPUS (default the build
 # CPUs 0-5,18-23), FS_DRY=1 (judge, push nothing), FS_TRAIN_SCRIPT (another train script, to
-# test this one), FS_RANDOM_TOOL, FS_RANDOM_QUERIES_TOOL (another random-joins.py, random-queries.py, the same), FS_SERIALIZABLE_TOOL (another random-serializable.py), FS_MIN_FREE_MB (default 76800: no head starts with less free disk).
+# test this one), FS_RANDOM_TOOL, FS_RANDOM_QUERIES_TOOL (another random-joins.py, random-queries.py, the same), FS_SERIALIZABLE_TOOL (another random-serializable.py), FS_RANDOM_SESSIONS_TOOL (another random-sessions.py), FS_ACROSS_TOOL (another across-builds.py), FS_MIN_FREE_MB (default 76800: no head starts with less free disk).
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -374,9 +380,10 @@ random_run() {
   rep "$what: $says. Again, with a verify-checked roll-engine: $again"
   grep -v '^seed ' "$out" | cut -c1-2000 | head -60 | sed 's/^/    /' >>"$RD/report"
 }
+bin=$WT/target/verify-checked/roll-engine
 # The random queries, with seeds no head has had (the time).
 random_joins() {
-  bin=$WT/target/verify-checked/roll-engine n=${FS_RANDOM_QUERIES:-5000} T=$WT/crates/pg-engine/tools
+  n=${FS_RANDOM_QUERIES:-5000} T=$WT/crates/pg-engine/tools
   [ "$n" -gt 0 ] && [ -x "$bin" ] && awk '$1 == "build" && $2 == 0 {ok = 1} END {exit !ok}' "$TD/status" || return 0
   a=$(date +%s); b=$((a + (n + 2499) / 2500 - 1)) each=$((n < 2500 ? n : 2500))
   J=${FS_RANDOM_TOOL:-$T/random-joins.py} Q=${FS_RANDOM_QUERIES_TOOL:-$T/random-queries.py}
@@ -387,6 +394,15 @@ random_joins() {
   [ -e "$Q" ] && random_run "pulled-up queries" "$a" "tools/random-queries.py <it> --seed $a --seconds 60 --areas pulled,selfjoins" "$Q" "$bin" --seed "$a" --seconds 60 --areas pulled,selfjoins
   SER=${FS_SERIALIZABLE_TOOL:-$T/random-serializable.py}
   [ -e "$SER" ] && random_run "random serializable" "$a" "tools/random-serializable.py <it> --seed $a --seconds 90" "$SER" "$bin" --seed "$a" --seconds 90
+  R=${FS_RANDOM_SESSIONS_TOOL:-$T/random-sessions.py}
+  [ -e "$R" ] && random_run "random sessions" "$a" "tools/random-sessions.py <it> --seed $a --seconds 90" "$R" "$bin" --seed "$a" --seconds 90
+  AB=${FS_ACROSS_TOOL:-$T/across-builds.py} M=$F/maker
+  [ -e "$AB" ] && [ -x "$M" ] && random_run "definitions of the build before" "$(cut -c1-9 "$M.head" 2>/dev/null)" "tools/across-builds.py <it> --maker $M" "$AB" "$bin" --maker "$M"
+}
+# The build of a green head makes the definitions that the next one uses, while no sync to main has said which does.
+keep_maker() {
+  [ -x "$bin" ] && [ ! -e "$F/maker.synced" ] || return 0
+  cp "$bin" "$F/maker.new" && mv "$F/maker.new" "$F/maker" && echo "$HEAD_O" >"$F/maker.head"
 }
 # Judge origin's head $HEAD_O: $VERDICT.
 judge() {
@@ -475,7 +491,7 @@ while :; do
   judge
   VERDICT=$VERDICT$RANDOM_SAYS
   rm -f "$F/running"
-  case $VERDICT in green*) echo "$HEAD_O" >"$F/green" ;; esac
+  case $VERDICT in green*) echo "$HEAD_O" >"$F/green"; keep_maker ;; esac
   echo "$HEAD_O" >"$F/seen"
   { echo "full $HEAD_O $VERDICT"; cat "$RD/report"; echo "logs: $RD"; } >"$F/reports/$HEAD_O.txt"
   cp "$F/reports/$HEAD_O.txt" "$F/result.part" && mv "$F/result.part" "$F/result"

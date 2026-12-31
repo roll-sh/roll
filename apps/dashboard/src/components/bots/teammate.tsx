@@ -8,7 +8,6 @@ import { Link } from "@/components/link";
 import { useHere } from "@/lib/use-here";
 import { sameHome, viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
-import { colorVars, useBotColor } from "@/lib/bot-color";
 import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
 import { hasJob, whenItWorks } from "@/lib/bot-templates";
 import { routineWhen } from "@/lib/bot-together";
@@ -16,16 +15,16 @@ import { localZone } from "@/lib/automations-ui";
 import { usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, sessionHref, type PanelPane } from "@/lib/bots-panel";
-import { mergeBot, putTeamBot, teamRow, useTeam, type TeamRow } from "@/lib/bots-team";
+import { mergeBot, putTeamBot, teamRow, useTeam } from "@/lib/bots-team";
 import { ago } from "@/lib/time";
 import { Failed, Rows, useLoad, useWho } from "./app-ui";
 import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
-import { BotChip } from "./bot-chip";
 import { gone, ProfileBody, removeBot, RepositoryAccess, SETTINGS_GROUPS, type SettingsGroup } from "./bot-settings";
 import { ChatTranscript, Composer, useOlderOnScroll, type ChatContext } from "./chat";
-import { Clock, Countdown, useNow } from "./clock";
+import { useNow } from "./clock";
 import { useOwnerContext, predict, type OwnerContext } from "./owner-context";
+import { headButton as icon, PanelHead, StateLine } from "./panel-head";
 import { StateGlyph } from "./state-glyph";
 import { useChat } from "./use-chat";
 import { OpenAgent } from "./chat-together";
@@ -34,8 +33,6 @@ import { Split, useRoomy } from "./split";
 
 /** The agents' canvas is heavy: loaded only where there's room to show it. */
 const BotCanvas = onDemand(() => import("./bot-canvas").then((m) => m.BotCanvas));
-
-const icon = "grid size-8 place-items-center rounded-lg text-muted transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] data-popup-open:text-fg";
 
 export interface TeammateProps {
   owner: string;
@@ -189,7 +186,6 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
   const team = useTeam();
   const inbox = useInbox(true);
   const navigate = useNavigate();
-  const color = useBotColor(b.owner, b.handle, b.avatar);
   const now = Math.floor(Date.now() / 1000);
   const r = teamRow(b, team.sessions[b.id] ?? [], inbox.items, now, !!ctx?.settings.estop, inbox.status === "ready" ? viewer : null);
   const admin = !!ctx?.options?.manage;
@@ -222,86 +218,78 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
   const page = p.form === "page";
   const goal = useGoalLine(b);
   return (
-    <header className="@container relative shrink-0 border-b border-line" style={{ ["--tint" as string]: colorVars(color).fill }}>
-      {/* A hint of its colour behind its head. */}
-      <span aria-hidden className="pointer-events-none absolute inset-0 bg-[color-mix(in_oklab,var(--tint)_6%,transparent)]" />
-      <div className={`relative flex min-h-14 items-center gap-1 py-2 pr-2 ${page ? "pl-4 sm:pl-5" : "pl-4"}`}>
-        <button type="button" onClick={() => p.onPane(p.pane === "profile" && p.group !== "access" ? "chat" : "profile")} aria-label={`${b.display_name}'s profile`} className="mr-2 shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-          <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={page ? 34 : 32} state={r.state} activity={r.activity} asleep={r.asleep} look />
-        </button>
-        <div className="min-w-0 flex-1">
-          <h1 className="flex min-w-0 items-center gap-1.5 leading-tight">
-            <span className="truncate text-[14.5px] font-semibold tracking-[-0.025em]">{b.display_name}</span>
-            <BotChip />
-          </h1>
-          <StateLine row={r} about={goal ?? b.role} blocker={error ? { text: error, fix: null, until: null } : blocker} busy={busy} onFix={fix} now={now} />
-        </div>
-        <ModelChip bot={b} ctx={ctx} edits={admin || mineToo} onChanged={onChanged} narrow={!page} />
-        <Menu>
-          <MenuTrigger aria-label="More" title="More" className={icon}>
-            <MoreHorizontal className="size-4" />
-          </MenuTrigger>
-          <MenuPopup align="end" className="min-w-44">
-            <MenuItem onClick={() => p.onPane("profile")}>
-              <UserRound className="size-3.5" />
-              Profile
+    <PanelHead
+      bot={b}
+      row={r}
+      page={page}
+      onFace={() => p.onPane(p.pane === "profile" && p.group !== "access" ? "chat" : "profile")}
+      line={<StateLine row={r} about={goal ?? b.role} blocker={error ? { text: error, fix: null, until: null } : blocker} busy={busy} onFix={fix} now={now} />}
+    >
+      <ModelChip bot={b} ctx={ctx} edits={admin || mineToo} onChanged={onChanged} narrow={!page} />
+      <Menu>
+        <MenuTrigger aria-label="More" title="More" className={icon}>
+          <MoreHorizontal className="size-4" />
+        </MenuTrigger>
+        <MenuPopup align="end" className="min-w-44">
+          <MenuItem onClick={() => p.onPane("profile")}>
+            <UserRound className="size-3.5" />
+            Profile
+          </MenuItem>
+          <MenuItem onClick={() => p.onPane("profile", "access")}>
+            <BookMarked className="size-3.5" />
+            Repository access
+          </MenuItem>
+          <MenuItem onClick={onFresh}>
+            <Eraser className="size-3.5" />
+            Start fresh
+          </MenuItem>
+          <MenuItem onClick={() => p.onPane("work")}>
+            <ListTodo className="size-3.5" />
+            Work
+          </MenuItem>
+          {pauses && !stopped && (
+            <MenuItem disabled={busy} onClick={() => void run(() => (b.state === "active" ? viewerBots.pause(b.owner, b.handle) : viewerBots.resume(b.owner, b.handle)))}>
+              {b.state === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+              {b.state === "active" ? "Pause" : "Resume"}
             </MenuItem>
-            <MenuItem onClick={() => p.onPane("profile", "access")}>
-              <BookMarked className="size-3.5" />
-              Repository access
-            </MenuItem>
-            <MenuItem onClick={onFresh}>
-              <Eraser className="size-3.5" />
-              Start fresh
-            </MenuItem>
-            <MenuItem onClick={() => p.onPane("work")}>
-              <ListTodo className="size-3.5" />
-              Work
-            </MenuItem>
-            {pauses && !stopped && (
-              <MenuItem disabled={busy} onClick={() => void run(() => (b.state === "active" ? viewerBots.pause(b.owner, b.handle) : viewerBots.resume(b.owner, b.handle)))}>
-                {b.state === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
-                {b.state === "active" ? "Pause" : "Resume"}
+          )}
+          {(admin || mineToo) && (
+            <>
+              <MenuSeparator />
+              <MenuItem
+                variant="destructive"
+                onClick={async () => {
+                  if (!(await removeBot(b))) return;
+                  void run(async () => {
+                    await viewerBots.remove(b.owner, b.handle);
+                    gone(b);
+                    if (page) void navigate({ href: "/dashboard" });
+                  });
+                }}
+              >
+                <Trash2 className="size-3.5" />
+                Delete
               </MenuItem>
-            )}
-            {(admin || mineToo) && (
-              <>
-                <MenuSeparator />
-                <MenuItem
-                  variant="destructive"
-                  onClick={async () => {
-                    if (!(await removeBot(b))) return;
-                    void run(async () => {
-                      await viewerBots.remove(b.owner, b.handle);
-                      gone(b);
-                      if (page) void navigate({ href: "/dashboard" });
-                    });
-                  }}
-                >
-                  <Trash2 className="size-3.5" />
-                  Delete
-                </MenuItem>
-              </>
-            )}
-          </MenuPopup>
-        </Menu>
-        {p.onExpand && (
-          <button type="button" onClick={p.onExpand} aria-label="Open full view" title="Open full view" className={icon}>
-            <Maximize2 className="size-4" />
-          </button>
-        )}
-        {p.onShrink && (
-          <button type="button" onClick={p.onShrink} aria-label="Shrink" title="Back into the panel beside the page" className={icon}>
-            <Minimize2 className="size-4" />
-          </button>
-        )}
-        {p.onClose && (
-          <button type="button" onClick={p.onClose} aria-label="Close" title="Close (Esc)" className={icon}>
-            <X className="size-4" />
-          </button>
-        )}
-      </div>
-    </header>
+            </>
+          )}
+        </MenuPopup>
+      </Menu>
+      {p.onExpand && (
+        <button type="button" onClick={p.onExpand} aria-label="Open full view" title="Open full view" className={icon}>
+          <Maximize2 className="size-4" />
+        </button>
+      )}
+      {p.onShrink && (
+        <button type="button" onClick={p.onShrink} aria-label="Shrink" title="Back into the panel beside the page" className={icon}>
+          <Minimize2 className="size-4" />
+        </button>
+      )}
+      {p.onClose && (
+        <button type="button" onClick={p.onClose} aria-label="Close" title="Close (Esc)" className={icon}>
+          <X className="size-4" />
+        </button>
+      )}
+    </PanelHead>
   );
 }
 
@@ -343,50 +331,6 @@ function ModelChip({ bot: b, ctx, edits, onChanged, narrow }: { bot: BotRow; ctx
         </MenuRadioGroup>
       </MenuPopup>
     </Menu>
-  );
-}
-
-/**
- * What it's doing ("Reading src/lib.rs · 0:23"), what it asks, or why it can't run with the one
- * thing that fixes it; idle and able, what it does.
- */
-function StateLine({ row: r, about, blocker, busy, onFix, now }: { row: TeamRow; about: string; blocker: Blocker | null; busy: boolean; onFix: (k: NonNullable<Blocker["fix"]>["kind"]) => void; now: number }) {
-  const doing = r.kind === "working" || r.kind === "asks";
-  if (!doing && blocker)
-    return (
-      <p key={blocker.text} className="fade-in mt-0.5 flex min-w-0 items-baseline gap-1.5 text-[12px] text-muted">
-        <span className="min-w-0 truncate">{blocker.text}</span>
-        {blocker.until !== null && blocker.until > now && (
-          <span className="shrink-0 text-subtle">
-            · <Countdown at={blocker.until} />
-          </span>
-        )}
-        {blocker.fix && (
-          <button type="button" disabled={busy} onClick={() => onFix(blocker.fix!.kind)} className="shrink-0 font-medium text-accent hover:underline disabled:opacity-50">
-            {blocker.fix.label}
-          </button>
-        )}
-      </p>
-    );
-  if (!r.line || (r.kind === "idle" && r.tone !== "danger"))
-    return about ? (
-      <p key="about" className="fade-in mt-0.5 truncate text-[12px] text-muted">
-        {about}
-      </p>
-    ) : null;
-  return (
-    <p key={`${r.kind}:${r.line}:${r.arg}`} className={`fade-in mt-0.5 flex min-w-0 items-baseline gap-1.5 text-[12px] ${r.kind === "asks" ? "text-accent" : r.tone === "danger" ? "text-danger" : r.kind === "working" ? "text-fg/80" : "text-muted"}`}>
-      <span className={`min-w-0 truncate ${r.kind === "working" ? "shimmer" : ""}`}>
-        {r.line}
-        {r.arg && <span className={`text-muted ${r.code ? "font-mono text-[11.5px]" : ""}`}> {r.arg}</span>}
-      </span>
-      {r.since !== null && r.kind === "working" && <Clock from={r.since} running now={now} className="shrink-0 !text-[11.5px] text-subtle" />}
-      {r.until !== null && (
-        <span className="shrink-0 text-subtle">
-          · <Countdown at={r.until} />
-        </span>
-      )}
-    </p>
   );
 }
 

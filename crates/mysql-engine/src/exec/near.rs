@@ -5,15 +5,13 @@
 //! their own, or each would hold a block and count itself alone. What stays counts the rest of its block too, once.
 //!
 //! Nothing says which block a text is from. But those of one block lie within its length of each other, and rows come out of a
-//! scan block after block. (What lies beside a block by chance, an earlier copy or another block, may pass for a part of it.
-//! Then one is kept that needn't be, and never one for each row.)
+//! scan block after block. (Another block that lies beside one by chance may pass for a part of it. Then one is kept that needn't
+//! be, and never one for each row.)
 
-use super::work::Charge;
-use bytes::Bytes;
-use mysql_types::{Result, Row, Value};
-
-/// What a block has, about: it ends behind the value that fills it. A longer text isn't in one.
-const BLOCK: usize = 32 << 10;
+use super::BATCH;
+use super::sort::aside;
+use super::work::{Charge, in_a_block};
+use mysql_types::{BLOCK, Result, Row};
 
 /// Rows of so many blocks are gathered before they are looked at. So much isn't counted meanwhile.
 const BLOCKS: usize = 32;
@@ -37,7 +35,7 @@ impl Near {
     /// with it, or was taken in before. One whose text is from elsewhere would hold blocks that nobody sees here.)
     pub fn pushed(&mut self, rows: &mut [Pair], charge: &mut Charge) -> Result<()> {
         let Some((_, row)) = rows.last() else { return Ok(()) };
-        for (n, b) in row.iter().filter_map(text).enumerate() {
+        for (n, b) in row.iter().filter_map(in_a_block).enumerate() {
             let at = b.as_ptr().addr();
             match self.last.get_mut(n) {
                 Some(last) => self.blocks += (std::mem::replace(last, at).abs_diff(at) >= BLOCK) as usize,
@@ -54,9 +52,13 @@ impl Near {
     }
 
     /// All of them: others are gone, with whom they shared their blocks.
-    pub fn look_again(&mut self, rows: &mut [Pair], charge: &mut Charge) -> Result<()> {
-        let beside = leave_few(rows);
-        self.looked(rows.len(), beside, charge)
+    pub async fn look_again(&mut self, mut rows: Vec<Pair>, charge: &mut Charge) -> Result<Vec<Pair>> {
+        let few = rows.len() <= 8 * BATCH;
+        let look = move || (leave_few(&mut rows), rows);
+        let killer = charge.budget.killer.clone();
+        let (beside, rows) = if few { look() } else { aside(&killer, look).await? };
+        self.looked(rows.len(), beside, charge)?;
+        Ok(rows)
     }
 
     fn looked(&mut self, rows: usize, beside: usize, charge: &mut Charge) -> Result<()> {
@@ -67,19 +69,12 @@ impl Near {
     }
 }
 
-fn text(v: &Value) -> Option<&Bytes> {
-    match v {
-        Value::Bytes(b) if (1..BLOCK).contains(&b.len()) => Some(b),
-        _ => None,
-    }
-}
-
 /// Texts that lie together and are less than half a block are copied. What the blocks of the others have beside them. (Two blocks
 /// side by side, of which a part of each is kept, may pass for one: then about half of what they are is counted.)
 fn leave_few(rows: &mut [Pair]) -> usize {
     let mut all = Vec::new();
     for (n, (key, row)) in rows.iter().enumerate() {
-        all.extend(key.iter().chain(row).enumerate().filter_map(|(at, v)| text(v).map(|b| (b.as_ptr().addr(), b.len(), n, at))));
+        all.extend(key.iter().chain(row).enumerate().filter_map(|(at, v)| in_a_block(v).map(|b| (b.as_ptr().addr(), b.len(), n, at))));
     }
     all.sort_unstable();
     let (mut left, mut beside) = (&all[..], 0);
@@ -99,9 +94,7 @@ fn leave_few(rows: &mut [Pair]) -> usize {
         for (.., n, at) in near {
             let (key, row) = &mut rows[*n];
             let v = if *at < key.len() { &mut key[*at] } else { &mut row[at - key.len()] };
-            if let Value::Bytes(b) = v {
-                *b = Bytes::copy_from_slice(b);
-            }
+            v.leave();
         }
     }
     beside

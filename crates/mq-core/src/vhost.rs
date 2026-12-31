@@ -40,6 +40,38 @@ pub struct VHostInfo {
     /// `max-publish-bytes-rate` (negative or absent: unlimited, or the broker's default budget).
     #[serde(default)]
     pub limits: HashMap<String, i64>,
+    /// `vh_` and 20 hex digits. This and the next two are written once and never change: whoever makes a vhost of the same name
+    /// later makes another one. (None: from before there were any, for as long as it takes to give it one.)
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Who made it: [`OPERATOR`], or nobody knows.
+    #[serde(default)]
+    pub made_by: Option<String>,
+    /// In ms since 1970, if that's known.
+    #[serde(default)]
+    pub made_at: Option<u64>,
+    /// Since when it's being deleted. One that's being made has this too until it's done, the same as `made_at`: it's nobody's yet, and if
+    /// whoever makes it doesn't come so far it's deleted again.
+    #[serde(default)]
+    pub deleting: Option<u64>,
+}
+
+impl VHostInfo {
+    pub(crate) fn is_being_made(&self) -> bool {
+        self.deleting.is_some() && self.deleting == self.made_at
+    }
+}
+
+/// [`VHostInfo::made_by`]: a request with roll's own operator token.
+pub const OPERATOR: &str = "operator";
+
+pub(crate) fn new_id() -> String {
+    format!("vh_{:016x}{:04x}", crate::rand_u64(), crate::rand_u64() as u16)
+}
+
+/// Whether a name could be taken for an id. No vhost gets such a name.
+pub fn reads_like_an_id(name: &str) -> bool {
+    name.starts_with("vh_")
 }
 
 #[derive(Default, Debug)]
@@ -1678,14 +1710,20 @@ impl VHost {
     }
 
     /// Delete everything (the vhost is being deleted).
-    pub async fn destroy(&self) {
+    /// Delete all queues, and what delayed exchanges hold that were declared before `version`.
+    pub(crate) async fn destroy(&self, version: i64) {
         for q in self.queues() {
             let _ = self.delete_queue(&q.meta.name.clone(), false, false, None).await;
         }
         // Their rows first: they look whether they're really deleted.
         let delayed: Vec<String> = self.delayed.lock().keys().cloned().collect();
         for name in delayed {
-            let _ = self.broker().meta.delete(kind::EXCHANGE, &meta::key(&[&self.name, &name])).await;
+            let (meta, key) = (&self.broker().meta, meta::key(&[&self.name, &name]));
+            if let Ok(Some((_, at))) = meta.get_versioned(kind::EXCHANGE, &key).await
+                && at < version
+            {
+                let _ = meta.delete_at(kind::EXCHANGE, &key, at).await;
+            }
         }
         self.forget_delayed();
     }

@@ -1,0 +1,5 @@
+{"id":0,"name":"PRIMARY","kind":"primary","parts":[{"column":0}]}
+{"id":1,"name":"i","kind":"unique","parts":[{"column":1,"prefix":10,"desc":true}],"invisible":true,"comment":"c","using_written":true,"implicit":true,"ngram":true}
+{"id":2,"name":"PRIMARY","kind":"plain","parts":[{"column":0}]}
+{"id":3,"name":"PRIMARY","kind":"hidden","parts":[{"column":0}]}
+{"id":4,"name":"PRIMARY","kind":"full_text","parts":[{"column":0}]}

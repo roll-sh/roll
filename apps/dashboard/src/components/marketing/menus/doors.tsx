@@ -3,7 +3,7 @@ import { useState, type CSSProperties, type ReactNode } from "react";
 import { ClaudeLogo, CursorLogo, OpenAILogo } from "@/components/agents/provider-marks";
 import { Link } from "@/components/link";
 import { productBySlug, productHref, type Product } from "@/lib/marketing";
-import { ART } from "../bento";
+import { ART } from "../art/all";
 import { useCopyLine } from "../copy-line";
 import { WRAP } from "../layout";
 import { SETUP, type SetupLine } from "../nav";

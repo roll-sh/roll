@@ -370,12 +370,19 @@ async fn is_there_for_admins_alone(tried: &str, open: &str) {
     assert!(offers(open) && !offers(tried), "{}", offered["products"]);
 }
 
+/// Whoever measures how much of a core somebody has, and whoever takes all cores for seconds, take turns. (Beside
+/// `queries_that_work_hold_what_their_database_may_have` bob had 6 to 13 statements a second alone, and 27 to 33 without it: what he
+/// had beside ada said nothing then, and was red now and then.)
+#[cfg(target_os = "linux")]
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The node's cores are shared by owner over both products together: beside one who is busy in both, another's statement in
 /// roll sqlite has half of the only core. (With cores of its own for each product it had a quarter of that, or less. gVisor holds
 /// no process to a core: there this says little.) And small statements are answered in both.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_busy_in_both_products_has_as_much_as_another() {
+    let _turn = TURN.lock().await;
     use std::os::unix::process::CommandExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -511,4 +518,46 @@ async fn a_node_without_them_has_nothing_of_them() {
         let (status, v) = rolld.api(Method::PUT, ADMIN, &format!("{project}/{what}"), body).await;
         assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("is off here"), "{what}: {status} {v}");
     }
+}
+
+/// Through the gate, which reads a body too: while queries work, rolld holds what their database may have, and not many times
+/// what they sent.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_that_work_hold_what_their_database_may_have() {
+    let _turn = TURN.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let rolld = start(home.path()).await;
+    let resident = || {
+        let of = std::fs::read_to_string(format!("/proc/{}/status", rolld.child.id())).unwrap();
+        let kb = of.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap().trim().trim_end_matches(" kB").parse::<i64>().unwrap();
+        kb >> 10
+    };
+    let rules = json!([{ "product": "mysql", "resources": "*", "actions": { "read": "allow" } }]);
+    let (_, t) = rolld.api(Method::POST, ADMIN, "/v1/access/tokens", json!({ "name": "agent", "rules": rules })).await;
+    let token = t["token"].as_str().unwrap_or_else(|| panic!("{t}"));
+    let (_, d) = rolld.api(Method::POST, ADMIN, "/v1/mysql/databases", json!({ "name": "shop" })).await;
+    let url = format!("{}/v1/mysql/databases/{}/query", rolld.api, d["id"].as_str().unwrap());
+    let ask = async |body: String| {
+        let r = Client::new().post(&url).bearer_auth(token).header("content-type", "application/json").body(body).send().await.unwrap();
+        (r.status(), r.text().await.unwrap())
+    };
+    let (status, said) = ask(json!({ "sql": "SELECT ?", "params": [1], "read_only": true }).to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+
+    // Close to the 4 MiB that the gate reads, in values of two bytes each.
+    let one = format!(r#"{{"sql":"SELECT 1","params":[{}]}}"#, vec!["1"; 50_000].join(","));
+    let body = format!(r#"{{"read_only":true,"statements":[{{"sql":"SELECT SLEEP(8)"}},{}]}}"#, vec![one; 40].join(","));
+    let before = resident();
+    let all = futures::future::join_all((0..16).map(|_| ask(body.clone())));
+    let (all, held) = tokio::join!(all, async {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        resident() - before
+    });
+    println!("16 of {} kB: {held} MB more while they work", body.len() >> 10);
+    // (1210: "SELECT 1" has no place for a value.)
+    assert!(all.iter().all(|(s, said)| *s == StatusCode::BAD_REQUEST && said.contains("1210") || *s == StatusCode::SERVICE_UNAVAILABLE && said.contains("busy")), "{:?}", all[0]);
+    assert!(all.iter().any(|(s, _)| *s == StatusCode::BAD_REQUEST));
+    // (One database may have 192 MB at most.)
+    assert!(held < 250, "{held} MB");
 }

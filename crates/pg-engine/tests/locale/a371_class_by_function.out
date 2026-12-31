@@ -1,0 +1,358 @@
+> CREATE DATABASE locale_cbf TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_cbf
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE FUNCTION c_int(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c_arr(text[], text[]) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'btarraycmp'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS my_pattern_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 bttextcmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS k_int FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 c_int(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS k_byt FOR TYPE text USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, FUNCTION 1 bttext_pattern_cmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS k_bpc FOR TYPE bpchar USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 bpcharcmp(bpchar, bpchar)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS k_arr FOR TYPE text[] USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 c_arr(text[], text[])
+ERROR 42883: operator does not exist: text[] < text[]
+
+> CREATE TABLE p(d text) PARTITION BY RANGE (d my_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('a') TO ('M')
+-- CREATE TABLE
+
+> CREATE TABLE pd PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p VALUES ('a'), ('A'), ('b'), ('B'), ('_x'), ('m'), ('M'), ('z'), ('Z')
+-- INSERT 0 9
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p1 | A B a b m
+pd | M Z _x z
+-- SELECT 2
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d < 'b'
+string_agg:text
+A _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d ~<~ 'a'
+string_agg:text
+A B M Z _x
+-- SELECT 1
+
+> CREATE TABLE b(d text) PARTITION BY RANGE (d k_byt)
+-- CREATE TABLE
+
+> CREATE TABLE b1 PARTITION OF b FOR VALUES FROM ('Z') TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE bd PARTITION OF b DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO b VALUES ('a'), ('A'), ('b'), ('B'), ('_x'), ('m'), ('M'), ('z'), ('Z')
+-- INSERT 0 9
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM b GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+b1 | Z _x a
+bd | A B M b m z
+-- SELECT 2
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM b WHERE d < 'b'
+string_agg:text
+A _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM b WHERE d ~<~ 'a'
+string_agg:text
+A B M Z _x
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM b WHERE d ~>=~ 'a'
+string_agg:text
+a b m z
+-- SELECT 1
+
+> CREATE TYPE r_my AS RANGE (subtype = text, subtype_opclass = my_pattern_ops)
+-- CREATE TYPE
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_my('a', 'M')
+string_agg:text
+A B a b m
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE r_my('a', NULL) @> d
+string_agg:text
+A B M Z a b m z
+-- SELECT 1
+
+> CREATE TYPE r_tp AS RANGE (subtype = text, subtype_opclass = text_pattern_ops)
+-- CREATE TYPE
+
+> CREATE TYPE r_byt AS RANGE (subtype = text, subtype_opclass = k_byt, collation = "en-US-x-icu")
+-- CREATE TYPE
+
+> SELECT r_tp('B', 'b'), r_byt('B', 'b')
+r_tp:user | r_byt:user
+[B,b) | [B,b)
+-- SELECT 1
+
+> SELECT r_tp('b', 'B')
+ERROR 22000: range lower bound must be less than or equal to range upper bound
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_tp('a', 'm')
+string_agg:text
+a b
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_byt('a', 'm')
+string_agg:text
+a b
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p x WHERE x.d <@ (SELECT r_tp('a', 'm') OFFSET 0)
+string_agg:text
+a b
+-- SELECT 1
+
+> CREATE TABLE rs AS SELECT r_tp(d, NULL) r FROM p
+-- SELECT 9
+
+> CREATE INDEX rs_r ON rs (r)
+-- CREATE INDEX
+
+> CREATE INDEX rs_g ON rs USING gist (r)
+-- CREATE INDEX
+
+> SELECT string_agg(r::text, ' ') FROM (SELECT r FROM rs ORDER BY r) q
+string_agg:text
+[A,) [B,) [M,) [Z,) [_x,) [a,) [b,) [m,) [z,)
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT string_agg(r::text, ' ') FROM (SELECT r FROM rs ORDER BY r) q
+string_agg:text
+[A,) [B,) [M,) [Z,) [_x,) [a,) [b,) [m,) [z,)
+-- SELECT 1
+
+> SELECT count(*) FROM rs WHERE r > r_tp('a', NULL)
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM rs WHERE r @> 'a'::text
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM rs WHERE r && r_tp('B', 'a')
+count:int8
+5
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT multirange(r_tp('B', 'Z')) + multirange(r_tp('Y', 'b')) FROM p LIMIT 1
+?column?:user
+{[B,b)}
+-- SELECT 1
+
+> CREATE TABLE u1(d text COLLATE ci, i int)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX u1_d ON u1(d my_pattern_ops)
+-- CREATE INDEX
+
+> INSERT INTO u1 VALUES ('a', 1), ('b', 2)
+-- INSERT 0 2
+
+> INSERT INTO u1 VALUES ('A', 3)
+ERROR 23505: duplicate key value violates unique constraint "u1_d"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u1 constraint=u1_d
+
+> INSERT INTO u1 VALUES ('A', 3), ('c', 4) ON CONFLICT DO NOTHING
+-- INSERT 0 1
+
+> UPDATE u1 SET d = 'B' WHERE i = 1
+ERROR 23505: duplicate key value violates unique constraint "u1_d"
+DETAIL: Key (d)=(B) already exists.
+OBJECTS: schema=public table=u1 constraint=u1_d
+
+> SELECT string_agg(d, ' ' ORDER BY i) FROM u1
+string_agg:text
+a b c
+-- SELECT 1
+
+> SELECT i FROM u1 WHERE d = 'B'
+i:int4
+2
+-- SELECT 1
+
+> CREATE TABLE u2(d text COLLATE ci)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX u2_d ON u2(d k_int)
+-- CREATE INDEX
+
+> INSERT INTO u2 VALUES ('a')
+-- INSERT 0 1
+
+> INSERT INTO u2 VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u2_d"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u2 constraint=u2_d
+
+> CREATE TABLE u3(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u3 VALUES ('a'), ('b'), ('A')
+-- INSERT 0 3
+
+> CREATE UNIQUE INDEX u3_d ON u3(d my_pattern_ops)
+ERROR 23505: could not create unique index "u3_d"
+DETAIL: Key (d)=(a) is duplicated.
+OBJECTS: schema=public table=u3 constraint=u3_d
+
+> CREATE UNIQUE INDEX u3_e ON u3((d || '') k_int)
+ERROR 23505: could not create unique index "u3_e"
+DETAIL: Key ((d || ''::text))=(a) is duplicated.
+OBJECTS: schema=public table=u3 constraint=u3_e
+
+> CREATE UNIQUE INDEX u3_b ON u3(d k_byt)
+-- CREATE INDEX
+
+> CREATE UNIQUE INDEX u3_c ON u3(d COLLATE "C" my_pattern_ops)
+-- CREATE INDEX
+
+> INSERT INTO u3 VALUES ('B')
+-- INSERT 0 1
+
+> CREATE TABLE u4(d bpchar, n int)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX u4_d ON u4(d k_bpc)
+-- CREATE INDEX
+
+> INSERT INTO u4 VALUES ('a', 1), ('A', 2)
+-- INSERT 0 2
+
+> INSERT INTO u4 VALUES ('a  ', 3)
+ERROR 23505: duplicate key value violates unique constraint "u4_d"
+DETAIL: Key (d)=(a  ) already exists.
+OBJECTS: schema=public table=u4 constraint=u4_d
+
+> CREATE OPERATOR CLASS k_nam FOR TYPE name USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btnamecmp(name, name)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE u6(d name COLLATE ci)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX u6_d ON u6(d k_nam)
+-- CREATE INDEX
+
+> INSERT INTO u6 VALUES ('a')
+-- INSERT 0 1
+
+> INSERT INTO u6 VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u6_d"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u6 constraint=u6_d
+
+> CREATE TABLE u5(d text[] COLLATE ci)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX u5_d ON u5(d k_arr)
+ERROR 42704: operator class "k_arr" does not exist for access method "btree"
+
+> INSERT INTO u5 VALUES (ARRAY['a', 'b']), (ARRAY['a'])
+-- INSERT 0 2
+
+> INSERT INTO u5 VALUES (ARRAY['A', 'B'])
+-- INSERT 0 1
+
+> SELECT text_larger('B' COLLATE ci, 'b'), text_smaller('B' COLLATE ci, 'b'), bpchar_larger('B'::bpchar COLLATE ci, 'b'::bpchar), bpchar_smaller('B'::bpchar COLLATE ci, 'b'::bpchar)
+text_larger:text | text_smaller:text | bpchar_larger:bpchar | bpchar_smaller:bpchar
+b | b | B | B
+-- SELECT 1
+
+> SELECT text_larger('B', 'a'), text_smaller('B', 'a'), bpchar_larger('B'::bpchar, 'a'::bpchar), bpchar_smaller('B'::bpchar, 'a'::bpchar)
+text_larger:text | text_smaller:text | bpchar_larger:bpchar | bpchar_smaller:bpchar
+B | a | B | a
+-- SELECT 1
+
+> SELECT bpchar_larger('B'::bpchar COLLATE "C", 'a'::bpchar), bpchar_smaller('B'::bpchar COLLATE "C", 'a'::bpchar)
+bpchar_larger:bpchar | bpchar_smaller:bpchar
+a | B
+-- SELECT 1
+
+> SELECT array_larger(ARRAY['B'], ARRAY['a']), array_smaller(ARRAY['B'], ARRAY['a']), btarraycmp(ARRAY['B'], ARRAY['a']), btarraycmp(ARRAY['B'] COLLATE "C", ARRAY['a'])
+array_larger:text[] | array_smaller:text[] | btarraycmp:int4 | btarraycmp:int4
+{B} | {a} | 1 | -1
+-- SELECT 1
+
+> SELECT array_larger(ARRAY['B'] COLLATE ci, ARRAY['b']), array_smaller(ARRAY['B'] COLLATE ci, ARRAY['b']), btarraycmp(ARRAY['B'] COLLATE ci, ARRAY['b'])
+array_larger:text[] | array_smaller:text[] | btarraycmp:int4
+{b} | {b} | 0
+-- SELECT 1
+
+> CREATE TABLE two(c text COLLATE "C", x text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO two VALUES ('a', 'A')
+-- INSERT 0 1
+
+> SELECT bpchar_larger(c::bpchar, x::bpchar) FROM two
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT array_larger(ARRAY[c], ARRAY[x]) FROM two
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT btarraycmp(ARRAY[c], ARRAY[x]) FROM two
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT btarraycmp(ARRAY[c, c], ARRAY[NULL, x]), array_larger(ARRAY[c], ARRAY[NULL, x]), array_smaller(ARRAY[c], ARRAY[NULL, x]) FROM two
+btarraycmp:int4 | array_larger:text[] | array_smaller:text[]
+-1 | {NULL,A} | {a}
+-- SELECT 1
+
+> CREATE AGGREGATE last_text(text) (sfunc = text_larger, stype = text)
+-- CREATE AGGREGATE
+
+> CREATE AGGREGATE most_bpchar(bpchar) (sfunc = bpchar_larger, stype = bpchar)
+-- CREATE AGGREGATE
+
+> CREATE AGGREGATE least_array(text[]) (sfunc = array_smaller, stype = text[])
+-- CREATE AGGREGATE
+
+> SELECT last_text(v COLLATE ci ORDER BY v COLLATE "C"), most_bpchar(v::bpchar ORDER BY v COLLATE "C"), most_bpchar(v::bpchar COLLATE "C"), least_array(ARRAY[v] ORDER BY v COLLATE "C") FROM (VALUES ('B'), ('b'), ('a')) q(v)
+last_text:text | most_bpchar:bpchar | most_bpchar:bpchar | least_array:text[]
+b | B | b | {a}
+-- SELECT 1
+
+> \c postgres
+
+> DROP DATABASE locale_cbf
+-- DROP DATABASE
+

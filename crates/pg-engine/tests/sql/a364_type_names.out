@@ -1,0 +1,151 @@
+> CREATE SCHEMA tn
+-- CREATE SCHEMA
+
+> SET search_path = tn
+-- SET
+
+> CREATE DOMAIN dm AS int
+-- CREATE DOMAIN
+
+> CREATE TYPE en AS ENUM ('a')
+-- CREATE TYPE
+
+> CREATE TYPE ra AS RANGE (subtype = int)
+-- CREATE TYPE
+
+> CREATE TYPE co AS (a int)
+-- CREATE TYPE
+
+> CREATE TABLE tb (a int)
+-- CREATE TABLE
+
+> CREATE TABLE dm (a int)
+ERROR 42710: type "dm" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE TABLE en (a int)
+ERROR 42710: type "en" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE TABLE ra (a int)
+ERROR 42710: type "ra" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE TABLE co (a int)
+ERROR 42P07: relation "co" already exists
+
+> CREATE VIEW dm AS SELECT 1 AS x
+ERROR 42710: type "dm" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE MATERIALIZED VIEW en AS SELECT 1 AS x
+ERROR 42710: type "en" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE SEQUENCE dm
+ERROR 42710: type "dm" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE SEQUENCE en
+ERROR 42710: type "en" already exists
+HINT: A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.
+
+> CREATE INDEX dm ON tb (a)
+-- CREATE INDEX
+
+> CREATE INDEX ra ON tb (a)
+-- CREATE INDEX
+
+> CREATE TABLE dm AS SELECT 1 AS x
+ERROR 42P07: relation "dm" already exists
+
+> ALTER TABLE tb RENAME TO dm
+ERROR 42P07: relation "dm" already exists
+
+> ALTER TABLE tb RENAME TO ra
+ERROR 42P07: relation "ra" already exists
+
+> CREATE DOMAIN tb AS int
+ERROR 42710: type "tb" already exists
+
+> CREATE TYPE tb AS ENUM ('b')
+ERROR 42710: type "tb" already exists
+
+> ALTER TYPE en RENAME TO tb
+ERROR 42710: type "tb" already exists
+
+> ALTER TYPE co RENAME TO tb
+ERROR 42P07: relation "tb" already exists
+
+> ALTER DOMAIN dm RENAME TO tb
+ERROR 42710: type "tb" already exists
+
+> CREATE SCHEMA tno
+-- CREATE SCHEMA
+
+> CREATE DOMAIN tno.tb AS int
+-- CREATE DOMAIN
+
+> ALTER TABLE tb SET SCHEMA tno
+ERROR 42710: type "tb" already exists in schema "tno"
+
+> ALTER DOMAIN tno.tb SET SCHEMA tn
+ERROR 42710: type "tb" already exists in schema "tn"
+
+> CREATE TABLE ints (a int)
+-- CREATE TABLE
+
+> CREATE TYPE _ints AS ENUM ('a')
+-- CREATE TYPE
+
+> CREATE TABLE _tb (a int)
+-- CREATE TABLE
+
+> SELECT relname, relkind FROM pg_class WHERE relnamespace = 'tn'::regnamespace ORDER BY 1
+relname:name | relkind:char
+_tb | r
+co | c
+dm | i
+ints | r
+ra | i
+tb | r
+-- SELECT 6
+
+> SELECT typname, typtype, typarray::regtype FROM pg_type WHERE typnamespace = 'tn'::regnamespace ORDER BY typname COLLATE "C"
+typname:name | typtype:char | typarray:regtype
+__ints | b | -
+__ints_1 | b | -
+__tb | b | -
+__tb_1 | b | -
+_co | b | -
+_dm | b | -
+_en | b | -
+_ints | e | _ints[]
+_ra | b | -
+_ra_multirange | b | -
+_tb | c | _tb[]
+co | c | co[]
+dm | d | dm[]
+en | e | en[]
+ints | c | ints[]
+ra | r | ra[]
+ra_multirange | m | ra_multirange[]
+tb | c | tb[]
+-- SELECT 18
+
+> RESET search_path
+-- RESET
+
+> DROP SCHEMA tn, tno CASCADE
+NOTICE 00000: drop cascades to 9 other objects
+DETAIL: drop cascades to type tno.tb
+DETAIL: drop cascades to type tn.dm
+DETAIL: drop cascades to type tn.en
+DETAIL: drop cascades to type tn.ra
+DETAIL: drop cascades to type tn.co
+DETAIL: drop cascades to table tn.tb
+DETAIL: drop cascades to table tn.ints
+DETAIL: drop cascades to type tn._ints
+DETAIL: drop cascades to table tn._tb
+-- DROP SCHEMA
+

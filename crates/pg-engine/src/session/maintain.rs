@@ -22,6 +22,7 @@ use crate::sql::binder::Binder;
 use crate::sql::expr::Expr;
 use crate::sql::plan::BoundIndex;
 use crate::types::Value;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// The operation, until it is dropped: then the user, the settings and the restrictions are the caller's again.
@@ -37,7 +38,16 @@ impl<'a> AsOwner<'a> {
         sess.definer.borrow_mut().push(owner);
         crate::scoped::checkpoint("session::definer");
         sess.sro.set(sess.sro.get() + 1);
-        AsOwner { sess, level: sess.settings.borrow_mut().restrict_search_path() }
+        // (RestrictSearchPath is for whoever runs the command. An upgrade is nobody's command: what it looks at again was
+        // computed by sessions that had a path, and their functions may find each other by it.)
+        let own = sess.upkeep.get().then(|| sess.path_of(owner));
+        let mut settings = sess.settings.borrow_mut();
+        let level = match own {
+            Some(path) => settings.restrict_search_path_to(&path),
+            None => settings.restrict_search_path(),
+        };
+        drop(settings);
+        AsOwner { sess, level }
     }
 }
 
@@ -71,20 +81,51 @@ pub struct Operation<'a> {
     caller: &'a ExecCtx<'a>,
     /// Made inside the operation.
     ctx: ExecCtx<'a>,
+    /// What failed first, for a command that goes on without the values and fails with it later (`or_later`).
+    late: Option<RefCell<Option<Error>>>,
 }
 
 impl<'a> Operation<'a> {
     pub fn new(caller: &'a ExecCtx<'a>, owner: u32) -> Operation<'a> {
         let _owner = AsOwner::new(caller.sess, owner);
-        Operation { owner, caller, ctx: caller.refreshed() }
+        Operation { owner, caller, ctx: caller.refreshed(), late: None }
+    }
+
+    /// The same, whose first failure is kept for the end of the command (`failed`): nothing is computed after it. `already`: it has
+    /// failed before it began.
+    pub fn or_later(caller: &'a ExecCtx<'a>, owner: u32, already: Option<Error>) -> Operation<'a> {
+        Operation { late: Some(RefCell::new(already)), ..Operation::new(caller, owner) }
+    }
+
+    /// What failed (`or_later`).
+    pub fn failed(self) -> Option<Error> {
+        self.late.and_then(RefCell::into_inner)
+    }
+
+    /// `r`, or `without` where the command goes on without it.
+    fn kept<T>(&self, r: Result<T>, without: T) -> Result<T> {
+        match (r, &self.late) {
+            (Err(e), Some(late)) => {
+                late.borrow_mut().get_or_insert(e);
+                Ok(without)
+            }
+            (r, _) => r,
+        }
+    }
+
+    fn has_failed(&self) -> bool {
+        self.late.as_ref().is_some_and(|l| l.borrow().is_some())
     }
 
     /// The indexes of `t` as `cat` has them.
     pub fn bound_indexes(&self, t: &Arc<Table>, cat: Arc<Catalog>) -> Result<Vec<BoundIndex>> {
+        if self.has_failed() {
+            return Ok(Vec::new());
+        }
         let _owner = AsOwner::new(self.ctx.sess, self.owner);
         let mut b = Binder::new(&self.ctx, Vec::new());
         b.cat = cat;
-        b.bound_indexes(t)
+        self.kept(b.bound_indexes(t), Vec::new())
     }
 
     /// `ix`'s values of `row` (None: it leaves the row out).
@@ -92,12 +133,28 @@ impl<'a> Operation<'a> {
         if columns_only(ix) {
             return crate::exec::dml::index_values(ix, row, &self.ctx);
         }
+        if self.has_failed() {
+            return Ok(None);
+        }
         let _owner = AsOwner::new(self.ctx.sess, self.owner);
         check_bound_as_owner(ix, &self.ctx)?;
         let r = crate::exec::dml::index_values(ix, row, &self.ctx);
         self.ctx.take_input_notices();
         self.caller.notices.borrow_mut().append(&mut self.ctx.notices.borrow_mut());
-        r
+        self.kept(r, None)
+    }
+
+    /// `exec::dml::class_duplicate`: the functions of `ix`'s operator classes compare its keys, columns or not.
+    pub fn class_duplicate(&self, ix: &BoundIndex, keys: Vec<Vec<Value>>) -> Result<Option<Vec<Value>>> {
+        if ix.by_class.is_none() || self.has_failed() {
+            return Ok(None);
+        }
+        let _owner = AsOwner::new(self.ctx.sess, self.owner);
+        let _current = super::current::enter(&self.ctx);
+        let r = crate::exec::dml::class_duplicate(ix, keys, &self.ctx);
+        self.ctx.take_input_notices();
+        self.caller.notices.borrow_mut().append(&mut self.ctx.notices.borrow_mut());
+        self.kept(r, None)
     }
 }
 

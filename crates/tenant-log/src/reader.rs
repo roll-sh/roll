@@ -2,7 +2,7 @@
 //! that tenant (the crate's documentation, "Who may commit").
 
 use crate::manifest::{Piece, Place, READ_AHEAD, Run};
-use crate::segment::{self, Entry, Fence, Header, Index};
+use crate::segment::{self, Entry, Fence, Header};
 use crate::tuning::{HashMap, HashSet, tuning};
 use crate::{Error, Lsn, Result};
 use anyhow::Context;
@@ -155,7 +155,7 @@ impl LogReader {
         let of = Arc::new(self.wanted.lock().clone());
         let read = futures::stream::iter(missing.collect::<Vec<_>>().into_iter().map(|end| (end, of.clone())).map(|(end, of)| async move {
             let key = segment::index_key(&self.log, end);
-            let index: Index = crate::manifest::get_json(&self.objects, &key).await?;
+            let index = segment::unpack_index(&self.objects.get(&key).await?.with_context(|| format!("{key} is missing"))?).with_context(|| format!("{key} can't be read"))?;
             let fences = index.fences.into_iter().filter(|f| of.contains(&f.1.tenant)).collect();
             let block_of = of.clone();
             let mut block = Block { of, entries: HashMap::default(), fences };

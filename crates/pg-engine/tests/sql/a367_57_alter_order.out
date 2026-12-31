@@ -1,0 +1,93 @@
+> create schema a57p
+-- CREATE SCHEMA
+
+> set search_path = a57p, public
+-- SET
+
+> create type st as enum ('1', 'new')
+-- CREATE TYPE
+
+> create table t(id int, amount text default '0' not null, status text default 'new', total int generated always as (id * 2) stored, same int generated always as (id) stored, w int, k int generated always as identity, b text constraint cb check (b <> 'x'))
+-- CREATE TABLE
+
+> insert into t(id, status, w, b) values (1, '1', 1, '7')
+-- INSERT 0 1
+
+> alter table t add column note text, alter amount drop default, alter amount type numeric using amount::numeric, alter amount set default 0
+-- ALTER TABLE
+
+> alter table t add column a1 int, alter status drop default, alter status type st using status::st, alter status set default 'new'
+-- ALTER TABLE
+
+> alter table t add column a2 int, drop column total, alter same drop expression, alter id type bigint
+-- ALTER TABLE
+
+> alter table t add column a3 int, drop constraint cb, alter b type int using b::int, add constraint cb check (b > 0)
+-- ALTER TABLE
+
+> alter table t add column a4 int, alter k drop identity, alter k type bigint, alter amount drop not null, alter amount drop default, alter amount type text
+-- ALTER TABLE
+
+> alter table t add column a5 int default 4, add column a6 numeric generated always as (w + 1) stored, alter w type numeric
+-- ALTER TABLE
+
+> alter table t add column a7 int, alter a7 type bigint
+ERROR 42703: column "a7" of relation "t" does not exist
+
+> alter table t add column a7 int, drop column if exists a7, alter id type int
+NOTICE 00000: column "a7" of relation "t" does not exist, skipping
+-- ALTER TABLE
+
+> insert into t(id, amount, k) values (2, null, 2) returning *
+id:int4 | amount:text | status:user | same:int4 | w:numeric | k:int8 | b:int4 | note:text | a1:int4 | a2:int4 | a3:int4 | a4:int4 | a5:int4 | a6:numeric | a7:int4
+2 | NULL | new | NULL | NULL | 2 | NULL | NULL | NULL | NULL | NULL | NULL | 4 | NULL | NULL
+-- INSERT 0 1
+
+> insert into t(id, b, k) values (3, 0, 3)
+ERROR 23514: new row for relation "t" violates check constraint "cb"
+DETAIL: Failing row contains (3, null, new, null, null, 3, 0, null, null, null, null, null, 4, null, null).
+OBJECTS: schema=a57p table=t constraint=cb
+
+> select attname, atttypid::regtype, attnotnull, attgenerated, attidentity, pg_get_expr(adbin, adrelid) from pg_attribute left join pg_attrdef on adrelid = attrelid and adnum = attnum where attrelid = 't'::regclass and attnum > 0 and not attisdropped order by attnum
+attname:name | atttypid:regtype | attnotnull:bool | attgenerated:char | attidentity:char | pg_get_expr:text
+id | integer | f |  |  | NULL
+amount | text | f |  |  | NULL
+status | st | f |  |  | 'new'::st
+same | integer | f |  |  | NULL
+w | numeric | f |  |  | NULL
+k | bigint | t |  |  | NULL
+b | integer | f |  |  | NULL
+note | text | f |  |  | NULL
+a1 | integer | f |  |  | NULL
+a2 | integer | f |  |  | NULL
+a3 | integer | f |  |  | NULL
+a4 | integer | f |  |  | NULL
+a5 | integer | f |  |  | 4
+a6 | numeric | f | s |  | (w + (1)::numeric)
+a7 | integer | f |  |  | NULL
+-- SELECT 15
+
+> create table p(a int, b text default '1') partition by list (a)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1)
+-- CREATE TABLE
+
+> insert into p values (1)
+-- INSERT 0 1
+
+> alter table p add column d int, alter b drop default, alter b type int using b::int
+-- ALTER TABLE
+
+> select * from p1
+a:int4 | b:int4 | d:int4
+1 | 1 | NULL
+-- SELECT 1
+
+> drop schema a57p cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to type st
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to table p
+-- DROP SCHEMA
+

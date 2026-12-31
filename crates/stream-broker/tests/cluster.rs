@@ -46,6 +46,7 @@ use stream_broker::fleet::{self, Hop, Io, Splicer};
 use stream_broker::store::{Settings, WalRow};
 use stream_broker::{Broker, server};
 use stream_log::batch::{self, BatchOptions, NewRecord};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -1619,6 +1620,54 @@ async fn a_slow_handoff_answers_every_produce() {
     assert_eq!(answered, 20);
     eventually("another owner", T, || serving(other, &id)).await;
     assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
+}
+
+/// The stream moves while a client that reads slowly has a large answer to take, and a produce's behind it: it has both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_slow_client_has_its_answers_when_the_stream_moves() {
+    let mut f = Fleet::new(Kind::Memory, "slow-client").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "large", serde_json::json!({})).await;
+    let one = |bytes: usize| batch::build(&[NewRecord { value: Some(vec![b'x'; bytes].into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    let mut c = Conn::connect(&a.kafka).await;
+    for _ in 0..24 {
+        assert_eq!(produce(&mut c, "large", one(900 << 10), T).await, Some(0));
+    }
+    let ask = async |c: &mut Conn, most: i32| {
+        let all = fetch_request::FetchPartition::default().with_partition_max_bytes(most).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let all = fetch_request::FetchTopic::default().with_topic(TopicName(StrBytes::from_static_str("large"))).with_partitions(vec![all]);
+        c.send(12, &FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(100).with_min_bytes(1).with_max_bytes(most).with_session_epoch(-1).with_topics(vec![all])).await;
+        let t = TopicProduceData::default().with_name(TopicName(StrBytes::from_static_str("large"))).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one(1)))]);
+        c.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await
+    };
+    // Half a megabyte at a time, and a pause.
+    let (near, far) = tokio::io::duplex(64 << 10);
+    let node = tokio::net::TcpStream::connect(&a.kafka).await.unwrap();
+    tokio::spawn(async move {
+        let ((mut from, mut to), (mut answers, mut on)) = (tokio::io::split(far), node.into_split());
+        tokio::spawn(async move { tokio::io::copy(&mut from, &mut on).await });
+        let mut b = vec![0; 512 << 10];
+        while let Ok(n @ 1..) = answers.read(&mut b).await {
+            to.write_all(&b[..n]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let _ = to.shutdown().await;
+    });
+    let mut slow = Conn::over(Box::new(near));
+    let last = ask(&mut slow, 32 << 20).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let hears = async {
+        let (mut heard, mut bytes) = (0, 0);
+        while let Some(frame) = slow.recv_frame().await {
+            (heard, bytes) = (i32::from_be_bytes(frame[..4].try_into().unwrap()), bytes + frame.len());
+        }
+        (heard, bytes)
+    };
+    let ((heard, bytes), ()) = tokio::join!(hears, next_tenure(&a, &id));
+    assert_eq!(heard, last, "its record is there, and it isn't told");
+    assert!(bytes > 20 << 20, "{bytes}");
 }
 
 /// Who shows no good key has no stream opened: nobody takes it over for them.

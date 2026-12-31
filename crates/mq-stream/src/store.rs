@@ -16,7 +16,7 @@ use tracing::warn;
 /// Metadata kind of stored consumer offsets: key `[vhost, stream, reference]`, `{"offset": n}`.
 pub const OFFSET_KIND: &str = mq_core::meta::kind::STREAM_OFFSET;
 /// Metadata kind of publisher sequences: key `[vhost, stream, reference]`, `{"sequence": n}`.
-pub const PUBLISHER_KIND: &str = "stream_publisher";
+pub const PUBLISHER_KIND: &str = mq_core::meta::kind::STREAM_PUBLISHER;
 
 #[derive(Default)]
 struct State {
@@ -41,7 +41,7 @@ impl Store {
             match meta.list(kind).await {
                 Ok(rows) => {
                     for (k, _) in rows {
-                        if let [vh, s, ..] = meta::split_key(&k)[..] {
+                        if let [vh, s, ..] = &meta::split_key(&k)[..] {
                             st.streams.insert((vh.to_string(), s.to_string()));
                         }
                     }

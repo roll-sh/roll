@@ -31,6 +31,8 @@ mod pathkeys;
 pub(crate) mod deepen;
 pub use pathkeys::{column_classes, constant_columns};
 mod joinpath;
+pub(crate) mod colls;
+pub(crate) use joinpath::{has_call_collation, result_collation, unnamed_key_collation};
 pub mod parallel;
 mod unused;
 /// contain_volatile_functions over a plan (a sub-select counting by what it runs).
@@ -296,6 +298,8 @@ struct IndexInfo {
     /// Per key column with a made btree operator class ordering it: its comparison
     /// function, and its family's operators by strategy.
     order: Vec<Option<(u32, Vec<(String, &'static str)>)>>,
+    /// Per key column, `class_order`.
+    ops_order: Vec<Option<&'static str>>,
     /// Per key column of a GiST, SP-GiST, GIN or BRIN index: its operator family's
     /// operators (pg_amop: oid, purpose 's' search / 'o' ordering, sort family).
     fam_ops: Vec<Vec<(u32, char, u32)>>,
@@ -311,6 +315,9 @@ struct IndexInfo {
     /// Per key column: the collation its expression derives (exprCollation, by name; None:
     /// not collatable), the index's collation when it has no COLLATE.
     key_colls: Vec<Option<String>>,
+    /// Of a key that is a call with a collation of its own, the one the index is under if it names none
+    /// (`unnamed_key_collation`).
+    unnamed: Vec<Option<String>>,
     /// A GIN index's metapage statistics (ginGetStats; None: all zero, as a hypothetical
     /// index's).
     gin: Option<crate::catalog::ginsim::GinStats>,
@@ -342,14 +349,22 @@ impl IndexInfo {
         self.user_ops.iter().find(|u| u.func == def.oid && u.name == shown)
     }
 
-    /// The commutator of an operator call: its oid and a call target for it.
+    /// The commutator of an operator call: its oid and a call target for it, under the call's collation.
     fn commutator(&self, def: &FuncDef) -> Option<(u32, Arc<FuncDef>)> {
+        let (oid, com) = self.bare_commutator(def)?;
+        Some((oid, match &def.coll {
+            Some(_) => Arc::new(FuncDef { coll: def.coll.clone(), ..(*com).clone() }),
+            None => com,
+        }))
+    }
+
+    fn bare_commutator(&self, def: &FuncDef) -> Option<(u32, Arc<FuncDef>)> {
         if let Some(u) = self.user_op(def) {
             return u.com.clone();
         }
         let com = crate::sql::func::oper_row(def.name, def).com;
         let info = crate::sql::func::operator_by_oid(com)?;
-        let cdef = crate::sql::func::resolve_binop(info.name, info.left.as_ref()?, &info.right).ok()?.def;
+        let cdef = crate::sql::func::planner_op(info.name, info.left.as_ref()?, &info.right).ok()?.def;
         Some((com, cdef))
     }
 }
@@ -732,7 +747,9 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
                 })
             })
             .collect();
+        let ops_order = ix.columns.iter().map(|c| if am == Am::Btree { class_order(&cat, c.opclass) } else { None }).collect();
         out.push(IndexInfo {
+            ops_order,
             ix,
             am,
             keys: b.keys.clone(),
@@ -748,12 +765,34 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
             colls,
             kcolls: b.colls.clone(),
             key_colls: b.keys.iter().map(|k| derived_collation(t, k)).collect(),
+            unnamed: b.keys.iter().map(|k| joinpath::has_call_collation(k).then(|| crate::sql::binder::dml::expr_collation(t, k).unwrap_or_else(|| "default".into()))).collect(),
             gin: if am == Am::Gin { crate::exec::sizing::gin_stats(t, b, &bound, ctx) } else { None },
         });
     }
     // get_relation_info builds its list with lcons over ascending OIDs.
     out.sort_by_key(|a| std::cmp::Reverse(a.ix.oid));
     out
+}
+
+/// The built-in operator that btree operator class `opclass` has as its first where that isn't the type's `<`: `~<~` of the pattern
+/// classes and `*<` of record_image_ops, and of a made class over their comparison functions. Its keys are in that order, which is
+/// another one than an ORDER BY's under any collation that doesn't sort by bytes, and another to the planner always.
+fn class_order(cat: &crate::catalog::Catalog, opclass: u32) -> Option<&'static str> {
+    if matches!(opclass, 4217..=4219) {
+        return Some("~<~");
+    }
+    let oc = cat.opclasses.get(&opclass).filter(|o| o.method == 403)?;
+    let own = |m: &&crate::catalog::userobj::MemberInfo| m.family == oc.family && m.number == 1 && m.left == oc.intype && m.right == oc.intype;
+    let cmp = cat.opmembers_all(true).iter().find(own)?.object;
+    if cat.functions.contains_key(&cmp) {
+        return None;
+    }
+    let first = cat.opmembers_all(false).iter().find(|m| own(m) && m.purpose == 's')?.object;
+    match crate::session::ddl::operator::builtin_operator_name(first)?.as_str() {
+        "~<~" => Some("~<~"),
+        "*<" => Some("*<"),
+        _ => None,
+    }
 }
 
 /// A made btree operator class ordering by a made comparison function: the function,
@@ -835,7 +874,7 @@ fn key_operand(e: &Expr) -> &Expr {
         Expr::Relabel(x, _) => key_operand(x),
         Expr::Cast(x, from, to, false) if family(from) == family(to) => key_operand(x),
         // A cast to the same type without a typmod (`char(16)::bpchar`) is a relabeling.
-        Expr::Cast(x, from, to, true) if from.same_base(to) && to.typmod() < 0 => key_operand(x),
+        Expr::Cast(x, from, to, true) if from.same_base(to) && to.catalog_typmod() < 0 => key_operand(x),
         // Binary-coercible casts there and back (`(x::oid)::integer`): RelabelTypes, which
         // eval_const_expressions collapses into one over the column.
         Expr::Cast(inner, from, to, _)
@@ -850,9 +889,20 @@ fn key_operand(e: &Expr) -> &Expr {
     }
 }
 
+/// Without a cast of a column that computes nothing (match_index_to_operand leaves out a RelabelType above either side): an index
+/// on `((v::text))` of a varchar `v` is one on `v`'s value, which `v = 'x'` reads.
+fn unrelabeled(key: &Expr) -> &Expr {
+    use DataType as T;
+    match key {
+        Expr::Relabel(x, _) if matches!(**x, Expr::Col(..)) => x,
+        Expr::Cast(x, T::Text | T::Varchar(_), T::Text | T::Varchar(-1), _) if matches!(**x, Expr::Col(..)) => x,
+        key => key,
+    }
+}
+
 fn matches_key(e: &Expr, key: &Expr) -> bool {
     let e = key_operand(e);
-    match (e, key) {
+    match (e, unrelabeled(key)) {
         (Expr::Col(a, _), Expr::Col(b, _)) => a == b,
         _ => e.same_as(key),
     }
@@ -904,6 +954,12 @@ fn call_operator(def: &FuncDef) -> u32 {
     crate::sql::func::oper_row(def.name, def).oid
 }
 
+/// `matches_key`, under a COLLATE or not: one naming the index's collation is a relabeling
+/// (whether it does: `collation_matches`).
+fn is_collated_key(e: &Expr, key: &Expr) -> bool {
+    matches_key(e, key) || matches!(key_operand(e), Expr::Collate(x, ..) if matches_key(x, key))
+}
+
 /// match_opclause_to_indexcol for an index whose column supports its operator family's
 /// operators (GiST, SP-GiST, GIN, BRIN): `key op value`, `value op key` when the
 /// commutator is in the family, and IS [NOT] NULL where the AM searches for nulls.
@@ -911,6 +967,13 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
     let key = &ii.keys[col];
     let ops = ii.fam_ops.get(col)?;
     let searchable = |oid: u32| oid != 0 && ops.iter().any(|(o, p, _)| *o == oid && *p == 's');
+    if let Expr::Call(_, args, _) = q
+        && let [a, b] = &args[..]
+        && !collation_matches(ii, col, &[a, b])
+    {
+        return None;
+    }
+    let is_key = |e: &Expr| is_collated_key(e, key);
     let mk = |expr: Expr, kind: Kind, value: Option<Expr>| IClause {
         col,
         qual: qn,
@@ -924,15 +987,20 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
         // text_starts_with_support: starts_with(key, prefix) as `key ^@ prefix` where the
         // family has ^@ (the function is still checked on each row).
         Expr::Call(def, args, ty) if def.name == "starts_with" && args.len() == 2 => {
-            if !matches_key(&args[0], key) || !scan_const(&args[1]) {
+            if !is_key(&args[0]) || !scan_const(&args[1]) {
                 return None;
             }
-            let op = crate::sql::func::resolve_binop("^@", &DataType::Text, &DataType::Text)
+            let op = crate::sql::func::planner_op("^@", &DataType::Text, &DataType::Text)
                 .ok()?
                 .def;
             if !searchable(call_operator(&op)) {
                 return None;
             }
+            // (Under the call's own collation.)
+            let op = match &def.coll {
+                Some(_) => Arc::new(FuncDef { coll: def.coll.clone(), ..(*op).clone() }),
+                None => op,
+            };
             let e = Expr::Call(op.clone(), vec![args[0].clone(), args[1].clone()], ty.clone());
             let mut c = mk(e, Kind::Op(op.name), Some(args[1].clone()));
             c.lossy = true;
@@ -941,10 +1009,10 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
         Expr::Call(def, args, ty) if args.len() == 2 => {
             let (a, b) = (&args[0], &args[1]);
             let oid = ii.op_oid(def);
-            if matches_key(a, key) && scan_const(b) && searchable(oid) {
+            if is_key(a) && scan_const(b) && searchable(oid) {
                 return Some(mk(q.clone(), Kind::Op(def.name), Some(b.clone())));
             }
-            if matches_key(b, key) && scan_const(a) {
+            if is_key(b) && scan_const(a) {
                 let (com, cdef) = ii.commutator(def)?;
                 if searchable(com) {
                     let e = Expr::Call(cdef.clone(), vec![b.clone(), a.clone()], ty.clone());
@@ -1009,7 +1077,7 @@ fn match_clause(
     // order isn't theirs: no key range, the scan checks them on each row).
     if let Some(Some((_, ops))) = ii.order.get(col) {
         return match q {
-            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) => {
+            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) && collation_matches(ii, col, &[&args[0], &args[1]]) => {
                 let (_, s) = ops.iter().find(|(n, _)| n == def.name)?;
                 Some(IClause {
                     col,
@@ -1064,8 +1132,7 @@ fn match_clause(
                 && key_order_op(ii, col, def)
                 && collation_matches(ii, col, &[&args[0], &args[1]]) =>
         {
-            // (A COLLATE naming the index's collation is a relabeling.)
-            let coll_key = |e: &Expr| matches_key(e, key) || matches!(key_operand(e), Expr::Collate(x, ..) if matches_key(x, key));
+            let coll_key = |e: &Expr| is_collated_key(e, key);
             let (a, b) = (&args[0], &args[1]);
             if coll_key(a) && scan_const(b) && family(&b.ty()) == kty {
                 return Some(mk(q.clone(), Kind::Op(strat(def.name)), Some(b.clone())));
@@ -1169,7 +1236,7 @@ fn rowcompare_clause(
             let c = orient(c);
             match c {
                 Expr::Call(d, a, t) if d.name != op => {
-                    let r = crate::sql::func::resolve_binop(op, &a[0].ty(), &a[1].ty()).ok();
+                    let r = crate::sql::func::planner_op(op, &a[0].ty(), &a[1].ty()).ok();
                     match r {
                         Some(r) => {
                             let mut nd = (*r.def).clone();
@@ -1410,7 +1477,9 @@ fn or_to_saop(ii: &IndexInfo, col: usize, qn: usize, arms: &[Expr]) -> Option<IC
         let Expr::Call(def, args, _) = a else {
             return None;
         };
-        if args.len() != 2 || !btree_op(def.name) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
+        // (Each arm by the collation its operator has, that of a column on the other side too: `k = o.ci` under a nondeterministic
+        // one finds rows the index has elsewhere.)
+        if args.len() != 2 || !btree_op(def.name) || !key_order_op(ii, col, def) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
             return None;
         }
         let (k, v, op) = if matches_key(&args[0], key) && !args[1].is_volatile_call() {
@@ -1711,7 +1780,9 @@ fn implies(q: &Expr, p: &Expr) -> bool {
     if pv.is_null() || qv.is_null() {
         return false;
     }
-    let o = crate::exec::agg::cmp_rows(std::slice::from_ref(qv), std::slice::from_ref(pv));
+    let Some(o) = proof_order(q, p, qv, pv) else {
+        return false;
+    };
     use Ordering::*;
     // q: x qop qv; p: x pop pv. Does every x satisfying q satisfy p?
     match (qop, pop) {
@@ -1730,6 +1801,72 @@ fn implies(q: &Expr, p: &Expr) -> bool {
         (">", "<>") => o != Less,
         (">=", "<>") => o == Greater,
         _ => false,
+    }
+}
+
+/// How the constant `qv` of clause `q` compares to `pv` of predicate `p` as their operators compare them (operator_predicate_proof runs one
+/// of the family on the two): under the collation, which is the same for both or nothing is proved, an enum's labels by their places, a
+/// bpchar without its trailing spaces. None: not known, of an operator or a type that is made, or of values of two kinds.
+fn proof_order(q: &Expr, p: &Expr, qv: &Value, pv: &Value) -> Option<Ordering> {
+    use crate::sql::binder::refute::blank_padded;
+    let (Expr::Call(qd, qa, _), Expr::Call(pd, pa, _)) = (q, p) else {
+        return None;
+    };
+    let made = |d: &FuncDef, args: &[Expr]| {
+        d.oid >= crate::catalog::FIRST_USER_OID || args.iter().any(|a| matches!(a, Expr::Const(Value::Text(_), t) if !t.is_string() && !matches!(t, DataType::Enum(..))))
+    };
+    if made(qd, qa) || made(pd, pa) {
+        return None;
+    }
+    if let Some(o) = date_and_timestamp(qv, pv) {
+        return Some(o);
+    }
+    if !one_order(qv, pv) {
+        return None;
+    }
+    let coll = match (&qd.coll, &pd.coll) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a.oid == b.oid && a.name == b.name => Some(a),
+        _ => return None,
+    };
+    let trimmed = |v: &Value| match v {
+        Value::Text(t) => Value::text(crate::types::text::bpchar_trim(t)),
+        v => v.clone(),
+    };
+    let order = |a: &Value, b: &Value| match coll {
+        Some(c) => crate::types::collation::cmp_values(c, a, b),
+        None => a.cmp_total(b),
+    };
+    Some(if blank_padded(q) || blank_padded(p) { order(&trimmed(qv), &trimmed(pv)) } else { order(qv, pv) })
+}
+
+/// A date beside a timestamp: by the instant it begins at (date_cmp_timestamp_internal). An infinity is past every date, those a timestamp can't hold
+/// too, and each kind's is the other's. A timestamptz compares with either by the session's time zone, which proves nothing (18.6's operators for that
+/// aren't immutable).
+fn date_and_timestamp(a: &Value, b: &Value) -> Option<Ordering> {
+    let instant = |v: &Value| match *v {
+        Value::Date(i32::MIN) | Value::Timestamp(i64::MIN) => Some(i128::MIN),
+        Value::Date(i32::MAX) | Value::Timestamp(i64::MAX) => Some(i128::MAX),
+        Value::Date(d) => Some(i128::from(d) * 86_400_000_000),
+        Value::Timestamp(t) => Some(i128::from(t)),
+        _ => None,
+    };
+    match (a, b) {
+        (Value::Date(_), Value::Timestamp(_)) | (Value::Timestamp(_), Value::Date(_)) => Some(instant(a)?.cmp(&instant(b)?)),
+        _ => None,
+    }
+}
+
+/// Whether `Value::cmp_total` orders `a` and `b` as SQL's operators do: values of one kind, and integers and numerics among each other. No geometric
+/// values, whose operators compare areas and lengths.
+fn one_order(a: &Value, b: &Value) -> bool {
+    let exact = |v: &Value| matches!(v, Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Numeric(_));
+    let float = |v: &Value| matches!(v, Value::Float4(_) | Value::Float8(_));
+    match (a, b) {
+        (Value::Geo(_), _) | (_, Value::Geo(_)) => false,
+        (Value::Record(x), Value::Record(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| x.is_null() || y.is_null() || one_order(x, y)),
+        (Value::Array(x), Value::Array(y)) => x.elem.same_base(&y.elem),
+        _ => (exact(a) && exact(b)) || (float(a) && float(b)) || std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
 
@@ -1869,6 +2006,8 @@ pub struct PathKey {
     /// The collation it sorts under by identity, by name (an index column's; the one an
     /// ORDER BY key derives); None: not collatable, or not known where it was made.
     pub ident: Option<String>,
+    /// The operator that orders it where that is a built-in one but not the type's `<` (`class_order`): `~<~` of a pattern class.
+    pub op: Option<&'static str>,
 }
 
 impl PathKey {
@@ -1877,6 +2016,7 @@ impl PathKey {
             && self.nulls_first == o.nulls_first
             && self.cmp == o.cmp
             && self.coll == o.coll
+            && self.op == o.op
             && self.matches(&o.expr, o.ident.as_deref())
     }
 
@@ -1901,7 +2041,7 @@ pub(crate) fn uncollated(e: &Expr) -> &Expr {
 }
 
 fn same_key(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
+    match (unrelabeled(a), unrelabeled(b)) {
         (Expr::Col(x, _), Expr::Col(y, _)) => x == y,
         _ => a.same_as(b),
     }
@@ -3415,16 +3555,18 @@ impl Rel {
 
 /// The value a clause on column `col` equates the key to, if it is `key = const`.
 fn const_equated(rel: &Rel, key: &Expr) -> bool {
-    eq_const(rel, key) || bool_const(rel, key)
+    eq_const(rel, key, None) || bool_const(rel, key)
 }
 
 /// An equality of `key` with a constant among the relation's clauses: an equivalence class
-/// with a constant, making `key` redundant as a sort key.
-fn eq_const(rel: &Rel, key: &Expr) -> bool {
+/// with a constant, making `key` redundant as a sort key. `under`: the collation the key sorts under, an index's (None: its own).
+fn eq_const(rel: &Rel, key: &Expr, under: Option<&str>) -> bool {
     rel.quals.iter().any(|q| match q {
         Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 => {
-            (matches_key(&args[0], key) && scan_const(&args[1]))
-                || (matches_key(&args[1], key) && scan_const(&args[0]))
+            let own = || under.map(str::to_string).or_else(|| derived_collation(&rel.table, key));
+            [(&args[0], &args[1]), (&args[1], &args[0])]
+                .into_iter()
+                .any(|(x, k)| matches_key(x, key) && scan_const(k) && crate::sql::binder::optimize::fixes_key(d, x, key, own))
         }
         _ => false,
     })
@@ -3455,7 +3597,7 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
     }
     let mut keys = Vec::new();
     for (i, k) in ii.keys.iter().enumerate() {
-        if eq_const(rel, k) {
+        if eq_const(rel, k, index_collation(ii, i)) {
             continue;
         }
         let c = &ii.ix.columns[i];
@@ -3464,8 +3606,13 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
             desc: c.desc != backward,
             nulls_first: c.nulls_first != backward,
             cmp: ii.order.get(i).and_then(|o| o.as_ref()).map_or(0, |o| o.0),
-            coll: sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
+            // (A made class's function's: `key_order`.)
+            coll: match ii.order.get(i) {
+                Some(Some(_)) => crate::types::collation::oid_of(index_collation(ii, i)),
+                _ => sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
+            },
             ident: index_collation(ii, i).map(str::to_string),
+            op: ii.ops_order.get(i).copied().flatten(),
         };
         // Only keys the query sorts or merges by have an equivalence class to be a
         // pathkey of (a boolean one fixed by a clause has none: past it).
@@ -3517,13 +3664,15 @@ fn order_by_ops(ii: &IndexInfo, w: &Want) -> (Vec<PathKey>, Vec<Expr>) {
         if args.len() != 2 {
             break;
         }
+        // (match_clause_to_ordering_op: IndexCollMatchesExprColl.)
+        let collated = |col: usize| collation_matches(ii, col, &[&args[0], &args[1]]);
         // (An uncorrelated scalar sub-select is an InitPlan's Param to Postgres: a value fixed
         // for the scan, whatever the sub-select calls.)
         let initplan = |e: &Expr| {
             matches!(e, Expr::Subquery(s) if s.params.is_empty() && matches!(s.kind, crate::sql::expr::SubqueryKind::Scalar) && s.func.is_none())
         };
         let fixed = |e: &Expr| e.columns().is_empty() && (!e.is_volatile() || initplan(e));
-        for (col, key) in ii.keys.iter().enumerate() {
+        for (col, key) in ii.keys.iter().enumerate().filter(|(col, _)| collated(*col)) {
             let ops = &ii.fam_ops[col];
             let ordering = |oid: u32| {
                 oid != 0 && ops.iter().any(|(o, p, sf)| *o == oid && *p == 'o' && *sf != 0)
@@ -4432,12 +4581,12 @@ fn bounds(ii: &IndexInfo, quals: &[IClause]) -> IndexBounds {
     if ii.order.iter().any(Option::is_some) {
         for (i, (k, c)) in ii.keys.iter().zip(&ii.ix.columns).enumerate() {
             let using = ii.order[i].as_ref().and_then(|(f, _)| {
-                let lt = crate::sql::func::resolve_binop("<", &k.ty(), &k.ty())
-                    .or_else(|_| crate::sql::func::resolve_binop("<", &DataType::Int4, &DataType::Int4))
+                let lt = crate::sql::func::family_op("<", &k.ty())
+                    .or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4))
                     .ok()?
                     .def;
                 Some(Arc::new(FuncDef {
-                    coll: crate::catalog::partition::comparator(*f),
+                    coll: crate::catalog::partition::comparator(*f, index_collation(ii, i)),
                     ..(*lt).clone()
                 }))
             });
@@ -5486,7 +5635,11 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
     };
     let pw = |p: &Plan| crate::sql::binder::plan_width(p);
     match p {
-        Plan::Limit { .. } | Plan::Context { .. } | Plan::Barrier { .. } => vec![pass(&[])],
+        // (WITH TIES compares the rows after the last by the ORDER BY's keys.)
+        Plan::Limit { with_ties: Some(keys), .. } => vec![pass(&keys.iter().map(|k| &k.expr).collect::<Vec<_>>())],
+        Plan::Limit { .. } | Plan::Barrier { .. } => vec![pass(&[])],
+        // (A function's statement is one of its own: it gives all it returns, read or not.)
+        Plan::Context { input, .. } => vec![vec![true; pw(input)]],
         Plan::LockRows { input, marks, .. } => {
             let mut n = pass(&[]);
             n.resize(pw(input), false);
@@ -6880,7 +7033,7 @@ impl Planner<'_, '_> {
                 e.walk(&mut |x| {
                     plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..) | Expr::Outer(..))
                 });
-                if plain && let Ok(v) = crate::sql::expr::eval(&e, &[], self.ctx) {
+                if plain && let Ok(v) = crate::sql::expr::eval_now(&e, &[], self.ctx) {
                     let ty = e.ty();
                     return Expr::Const(v, ty);
                 }
@@ -7089,7 +7242,7 @@ impl Planner<'_, '_> {
                     continue;
                 }
                 let (desc, nulls_first) = dir_of(e);
-                k.push(PathKey { expr: e.clone(), desc, nulls_first, cmp: 0, coll: 0, ident: None });
+                k.push(PathKey { expr: e.clone(), desc, nulls_first, cmp: 0, coll: 0, ident: None, op: None });
             }
             k
         } else {
@@ -7441,7 +7594,7 @@ impl Planner<'_, '_> {
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
         let c = crate::exec::agg::string_order(&self.cat, Some(&name), ty)?;
-        let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+        let lt = crate::sql::func::family_op("<", ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
 
@@ -7707,6 +7860,7 @@ impl Planner<'_, '_> {
                     cmp,
                     coll,
                     ident,
+                    op: None,
                 })
                 .collect(),
             limit: lim,
@@ -7861,6 +8015,8 @@ pub fn plan_query(ctx: &ExecCtx, plan: &mut Plan) -> usize {
 
 /// `plan_query` for a LIMIT above it (a UNION ALL arm's: `lim`, its count and offset).
 pub fn plan_query_limited(ctx: &ExecCtx, plan: &mut Plan, lim: Option<(f64, f64)>) -> usize {
+    // (What a stored definition means is decided: the operators the planner adds are its own.)
+    let _open = crate::catalog::seal::seal(false);
     let w = crate::sql::binder::plan_width(plan);
     plan_level(ctx, plan, &vec![true; w], lim)
 }
@@ -8375,22 +8531,22 @@ fn pull_up_semi_trees(ctx: &ExecCtx, plan: &mut Plan, any: bool) {
         joinpath::has_bound_semi_tree(p, bound, any)
             || above_joins(p) && crate::sql::explain::plan_inputs(p).into_iter().any(|c| found(c, bound, any))
     }
-    fn go(p: &mut Plan, bound: &[BoundTree], any: bool) {
-        if let Some(t) = joinpath::bound_semi_tree(p, bound, any) {
+    fn go(cat: &crate::catalog::Catalog, p: &mut Plan, bound: &[BoundTree], any: bool) {
+        if let Some(t) = joinpath::bound_semi_tree(cat, p, bound, any) {
             *p = t;
             return;
         }
         if above_joins(p) {
             for c in crate::sql::explain::plan_inputs_mut(p) {
                 if found(c, bound, any) {
-                    go(Arc::make_mut(c), bound, any);
+                    go(cat, Arc::make_mut(c), bound, any);
                 }
             }
         }
     }
     let bound = ctx.bound_trees.borrow();
     if !bound.is_empty() && found(plan, &bound, any) {
-        go(plan, &bound, any);
+        go(&ctx.catalog(), plan, &bound, any);
     }
 }
 
@@ -8646,7 +8802,7 @@ impl Planner<'_, '_> {
             // aggregates them, and `IS NOT NULL` would test their fields besides.)
             if !plain
                 || matches!(ty, DataType::Row(_) | DataType::Record)
-                || crate::sql::func::resolve_binop("<", &ty, &ty).is_err()
+                || crate::sql::func::family_op("<", &ty).is_err()
             {
                 return;
             }
@@ -8829,6 +8985,7 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         fdw: None,
         sels: SelMemo::default(),
     };
+    let cat = ctx.catalog();
     let mut out = Vec::new();
     for (i, k) in b.keys.iter().enumerate() {
         if const_equated(&rel, k) {
@@ -8836,15 +8993,17 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         }
         let c = &ix.columns[i];
         let coll = derived_collation(&s.table, k).map(|d| c.collation.clone().unwrap_or(d));
-        out.push((
-            SortKey {
-                expr: k.clone(),
-                desc: c.desc != s.reverse,
-                nulls_first: c.nulls_first != s.reverse,
-                using: None,
-            },
-            coll,
-        ));
+        let desc = c.desc != s.reverse;
+        // (By a made operator class: its order, as `ORDER BY .. USING` its operator says it, not the type's.)
+        let using = (c.opclass != 0).then(|| user_order(&cat, c.opclass)).flatten().and_then(|(f, ops)| {
+            let op = ops.iter().find(|(_, is)| *is == if desc { ">" } else { "<" }).map_or("<", |(op, _)| op.as_str());
+            let lt = crate::sql::func::family_op("<", &k.ty()).or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4)).ok()?.def;
+            Some(Arc::new(FuncDef { coll: crate::catalog::partition::comparator_for_op(f, op, 0, coll.as_deref()), ..(*lt).clone() }))
+        });
+        // (By a pattern class: as `ORDER BY .. USING ~<~`, under no collation.)
+        let op = class_order(&cat, c.opclass).and_then(|op| Some(crate::sql::func::family_op(op, &k.ty()).ok()?.def));
+        let coll = coll.filter(|_| op.is_none() && using.is_none());
+        out.push((SortKey { expr: k.clone(), desc, nulls_first: c.nulls_first != s.reverse, using: using.or(op) }, coll));
     }
     out
 }
@@ -8857,8 +9016,8 @@ pub(super) fn key_order(k: &SortKey) -> Option<(u32, u32)> {
         return Some((0, 0));
     };
     let c = u.coll.as_deref().filter(|_| u.name == "<")?;
-    match crate::catalog::partition::comparator_fn(c) {
-        Some(f) => Some((f, 0)),
+    match crate::catalog::partition::comparator_order(c) {
+        Some(o) => Some(o),
         // (A bpchar's leaves out the trailing spaces by its collation, `blank_trimmed`, its index's
         // keys by themselves: `KeyColl::bpchar`.)
         None if matches!(k.expr.ty(), DataType::Bpchar(_)) => Some((0, c.order_oid().unwrap_or(0))),
@@ -8876,26 +9035,16 @@ pub(super) fn bare_key(e: &Expr, coll: u32) -> Expr {
     }
 }
 
-/// The collation an expression over a table's row derives, by name, as parse_collate.c
-/// assigns it (None: not collatable): a COLLATE written in it, else a column's collation
-/// other than "default" (its declared one, or its type's: `name`'s "C"), else its type's.
+/// The collation an expression over a table's row derives, by name (`result_collation`; None: not collatable): a COLLATE in
+/// it, else a column's its value is made of (its declared one, or its type's: `name`'s "C"), else its type's.
 fn derived_collation(t: &Table, e: &Expr) -> Option<String> {
     let ty = e.ty();
     if !ty.collatable() {
         return None;
     }
-    let mut implicit = None;
-    let written = written_collation(&[e]);
-    e.walk(&mut |x| {
-        if let Expr::Col(j, cty) = x
-            && implicit.is_none()
-            && let Some(c) = t.columns.get(*j).and_then(|c| c.collation.as_deref()).or(cty.default_collation())
-            && c != "default"
-        {
-            implicit = Some(c.to_string());
-        }
-    });
-    Some(written.or(implicit).unwrap_or_else(|| ty.default_collation().unwrap_or("default").to_string()))
+    let own = |c: &crate::catalog::Column| c.collation.clone().or_else(|| c.ty.default_collation().map(str::to_string));
+    let colls: Vec<Option<String>> = t.columns.iter().map(own).collect();
+    Some(result_collation(&colls, e).map_or_else(|| joinpath::unsaid_collation(&colls, e), |c| c.0))
 }
 
 /// The first COLLATE written in the operands (an explicit collation, which wins).
@@ -8904,7 +9053,7 @@ fn written_collation(ops: &[&Expr]) -> Option<String> {
     for e in ops {
         e.walk(&mut |x| {
             if let Expr::Collate(_, c, l) = x
-                && *l != crate::sql::binder::IMPLICIT_COLLATE
+                && *l > crate::sql::binder::IMPLICIT_COLLATE
                 && out.is_none()
             {
                 out = Some(c.clone());
@@ -8929,7 +9078,8 @@ fn collation_matches(ii: &IndexInfo, col: usize, ops: &[&Expr]) -> bool {
 /// None when the key isn't collatable (or no collations were recorded: a catalog's).
 fn index_collation(ii: &IndexInfo, col: usize) -> Option<&str> {
     let derived = ii.key_colls.get(col)?.as_deref()?;
-    Some(ii.ix.columns.get(col).and_then(|c| c.collation.as_deref()).unwrap_or(derived))
+    let unnamed = || ii.unnamed.get(col).and_then(Option::as_deref).unwrap_or(derived);
+    Some(ii.ix.columns.get(col).and_then(|c| c.collation.as_deref()).unwrap_or_else(unnamed))
 }
 
 /// Whether a bpchar value bounds a range of a bpchar key: when the key is keyed without its

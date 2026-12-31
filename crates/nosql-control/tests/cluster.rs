@@ -574,14 +574,18 @@ async fn what_is_open_when_the_clients_side_ends_is_answered() {
             drop(from);
         });
         let many = Arc::new(Client::connect(ClientConfig::new(addr.to_string()).credentials(user.clone(), password).version(version).compression(packed)).await.unwrap());
+        let so_far = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let writers: Vec<_> = (0..32)
             .map(|w| {
-                let (many, table) = (many.clone(), table.to_string());
+                let (many, table, so_far) = (many.clone(), table.to_string(), so_far.clone());
                 tokio::spawn(async move {
                     let mut answered = vec![];
                     for k in (w..).step_by(32) {
                         match many.query(&format!("INSERT INTO ks.{table} (k) VALUES ({k})"), Default::default()).await {
-                            Ok(_) => answered.push(k),
+                            Ok(_) => {
+                                answered.push(k);
+                                so_far.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             Err(_) => return answered,
                         }
                     }
@@ -589,7 +593,13 @@ async fn what_is_open_when_the_clients_side_ends_is_answered() {
                 })
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // (In the middle of it.)
+        let enough = async {
+            while so_far.load(std::sync::atomic::Ordering::Relaxed) < 200 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), enough).await.expect("too few statements are answered");
         told.send(33).unwrap();
         relay.await.unwrap();
         let mut answered = vec![];
@@ -602,7 +612,6 @@ async fn what_is_open_when_the_clients_side_ends_is_answered() {
             done.push(i32::from_be_bytes(row[0].as_deref().unwrap().try_into().unwrap()));
         }
         done.sort_unstable();
-        assert!(answered.len() > 100, "{table}: {}", answered.len());
         assert_eq!(done, answered, "{table}: what was done, and what was answered");
     }
 }

@@ -5,8 +5,9 @@ use super::Ddl;
 use super::rights::Done;
 use crate::catalog::Domain;
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::Clause;
-use crate::sql::binder::ast::{self, inner};
+use crate::sql::binder::ast::{inner};
 use crate::types::Value;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
@@ -33,53 +34,8 @@ impl Ddl<'_, '_> {
         }
     }
 
-    /// Every table column declared with the domain or one derived from it: (table, column
-    /// index). Arrays of it can't be checked.
     fn domain_columns(&self, d: &Domain) -> Result<Vec<(Arc<crate::catalog::Table>, usize)>> {
-        let mut out = Vec::new();
-        let stored = self.cat.views.values().filter(|v| v.materialized).filter_map(|v| self.cat.index_table(v.oid));
-        for t in self.cat.tables.values().cloned().chain(stored) {
-            for (i, c) in t.columns.iter().enumerate() {
-                if c.dropped {
-                    continue;
-                }
-                // A composite, range or array (or a domain over one) with the domain inside
-                // can't be checked (get_rels_with_domain's find_composite_type_dependencies).
-                let derived = c.domain.and_then(|o| self.cat.domain_type(o));
-                let inside = match derived {
-                    Some((cd, _)) if self.cat.domain_derives(cd, d.oid) => false,
-                    Some((cd, _)) => self.type_has_domain(&cd.base, d.oid, 0),
-                    None => self.type_has_domain(&c.ty, d.oid, 0),
-                };
-                if inside {
-                    return Err(Error::new(
-                        code::FEATURE_NOT_SUPPORTED,
-                        format!(
-                            "cannot alter type \"{}\" because column \"{}.{}\" uses it",
-                            d.name, t.name, c.name
-                        ),
-                    ));
-                }
-                let Some((cd, array)) = derived else {
-                    continue;
-                };
-                if c.generated.is_some() || !self.cat.domain_derives(cd, d.oid) {
-                    continue;
-                }
-                if array {
-                    return Err(Error::new(
-                        code::FEATURE_NOT_SUPPORTED,
-                        format!(
-                            "cannot alter type \"{}\" because column \"{}.{}\" uses it",
-                            d.name, t.name, c.name
-                        ),
-                    ));
-                }
-                out.push((t.clone(), i));
-            }
-        }
-        out.sort_by_key(|(t, i)| (t.oid, *i));
-        Ok(out)
+        self.cat.columns_of_domain(d)
     }
 
     /// `d` as it is once the tables with columns of it are locked against writers, whose rows a new
@@ -106,40 +62,6 @@ impl Ddl<'_, '_> {
         }
     }
 
-    /// Whether type `ty` has a value of domain `of` (or one derived from it) inside: a
-    /// composite's field, a range's subtype, an array's element, through domains too.
-    fn type_has_domain(&self, ty: &crate::types::DataType, of: u32, depth: usize) -> bool {
-        use crate::types::DataType as T;
-        if depth > 16 {
-            return false;
-        }
-        let derives = |o: u32| {
-            self.cat
-                .domain_type(o)
-                .is_some_and(|(x, _)| self.cat.domain_derives(x, of))
-        };
-        let via_domain = |o: u32| {
-            self.cat
-                .domain_type(o)
-                .is_some_and(|(x, _)| self.type_has_domain(&x.base, of, depth + 1))
-        };
-        match ty {
-            T::Array(e) => self.type_has_domain(e, of, depth + 1),
-            T::Range(rt) | T::Multirange(rt) => {
-                rt.subtype_domain.is_some_and(|o| derives(o) || via_domain(o))
-                    || self.type_has_domain(&rt.subtype, of, depth + 1)
-            }
-            T::Row(rt) if rt.oid != 0 => {
-                self.cat
-                    .composite_domains
-                    .get(&rt.oid)
-                    .is_some_and(|m| m.values().any(|&o| derives(o) || via_domain(o)))
-                    || rt.fields.iter().any(|(_, f)| self.type_has_domain(f, of, depth + 1))
-            }
-            _ => false,
-        }
-    }
-
     /// No stored value of the domain is NULL.
     fn domain_check_not_null(&self, d: &Domain) -> Result<()> {
         for (t, i) in self.domain_columns(d)? {
@@ -158,10 +80,9 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// Every stored value of the domain passes CHECK `sql`.
-    fn domain_check_values(&self, d: &Domain, sql: &str) -> Result<()> {
-        let node = ast::parse_expr(sql)?;
-        let e = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base))?;
+    /// Every stored value of the domain passes `check`.
+    fn domain_check_values(&self, d: &Domain, check: &crate::catalog::Def) -> Result<()> {
+        let e = self.binder().bind_def_at(Place::Domain(&d.base, d.over()), check)?;
         for (t, i) in self.domain_columns(d)? {
             for (_, r) in self.table_rows_at(&t, true)? {
                 if crate::sql::expr::eval(&e, std::slice::from_ref(&r[i]), self.ctx)?
@@ -198,12 +119,16 @@ impl Ddl<'_, '_> {
             "T" => match s.def.as_deref() {
                 Some(e) => {
                     let mut b = self.binder();
+                    b.unplanned = true;
                     // (Cooked without the statement's text: errors carry no position.)
                     let x = b.bind_scalar(e, Clause::Default).map_err(|e| super::table::default_error(e).without_position())?;
                     b.coerce_default(x, &d.base, d.parent.or(d.base_domain), &d.name).map_err(Error::without_position)?;
-                    nd.default = Some(ast::deparse_expr(e)?);
+                    let place = Place::Default(&d.base, &d.name);
+                    let def = self.store_at(place, e)?;
+                    nd.default_text = Some(crate::sql::ruleutils::def_text(self.ctx, place, &def, false)?);
+                    nd.default = Some(def);
                 }
-                None => nd.default = None,
+                None => (nd.default, nd.default_text) = (None, None),
             },
             "N" => {
                 nd.not_null = false;
@@ -214,7 +139,7 @@ impl Ddl<'_, '_> {
                     nd = self.domain_locked(&d)?;
                     self.domain_check_not_null(&nd)?;
                     nd.not_null = true;
-                    nd.not_null_name = Some(format!("{}_not_null", d.name));
+                    nd.not_null_name = Some(self.domain_constraint_name(&nd, "not_null", |_| false));
                 }
             }
             "C" => {
@@ -240,7 +165,7 @@ impl Ddl<'_, '_> {
                             self.domain_check_not_null(&nd)?;
                             nd.not_null = true;
                             nd.not_null_name = Some(if c.conname.is_empty() {
-                                format!("{}_not_null", d.name)
+                                self.domain_constraint_name(&nd, "not_null", |_| false)
                             } else {
                                 c.conname.clone()
                             });
@@ -252,23 +177,16 @@ impl Ddl<'_, '_> {
                             .as_deref()
                             .ok_or_else(|| crate::error::internal("domain check"))?;
                         // (Parsed without the statement's text: errors carry no position.)
-                        self.binder()
-                            .bind_domain_check(e, &d.base)
+                        let mut b = self.binder();
+                        b.unplanned = true;
+                        b.bind_domain_check(e, &d.base, d.over())
                             .map_err(|e| e.without_position())?;
-                        let sql = ast::deparse_expr(e)?;
                         if !c.skip_validation {
                             nd = self.domain_locked(&d)?;
                         }
-                        let taken = |n: &str| nd.checks.iter().any(|(x, _)| x == n) || nd.not_null_name.as_deref() == Some(n);
+                        let sql = self.store_at(Place::Domain(&d.base, d.over()), e)?;
                         let name = if c.conname.is_empty() {
-                            let base = format!("{}_check", d.name);
-                            let mut n = base.clone();
-                            let mut i = 1;
-                            while taken(&n) {
-                                n = format!("{base}{i}");
-                                i += 1;
-                            }
-                            n
+                            self.domain_constraint_name(&nd, "check", |_| false)
                         } else {
                             c.conname.clone()
                         };
@@ -322,6 +240,11 @@ impl Ddl<'_, '_> {
         Ok(TAG.into())
     }
 
+    /// ChooseConstraintName for domain `d`: a name no constraint of its schema has, nor any that is `given`.
+    pub(super) fn domain_constraint_name(&self, d: &crate::catalog::Domain, label: &str, given: impl Fn(&str) -> bool) -> String {
+        crate::catalog::ObjectName::new(&d.name, None, label).choose(|n| given(n) || self.constraint_named(d.schema, None, n))
+    }
+
     /// ALTER DOMAIN … RENAME CONSTRAINT.
     pub(super) fn rename_domain_constraint(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let list = match s.object.as_deref().and_then(inner) {
@@ -333,14 +256,9 @@ impl Ddl<'_, '_> {
         let may = self.require_type_owner(d.oid)?;
         let mut nd = (*d).clone();
         let (old, new) = (s.subname.as_str(), s.newname.as_str());
-        if d.checks.iter().any(|(x, _)| x == new) || d.not_null_name.as_deref() == Some(new) {
-            return Err(Error::new(
-                code::DUPLICATE_OBJECT,
-                format!(
-                    "constraint \"{new}\" for domain \"{}\" already exists",
-                    d.name
-                ),
-            ));
+        let has = |n: &str| d.checks.iter().any(|(x, _)| x == n) || d.not_null_name.as_deref() == Some(n);
+        if has(old) && has(new) {
+            return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{new}\" for domain {} already exists", d.name)));
         }
         for x in nd.con_oids.iter_mut().filter(|x| x.0 == old) {
             x.0 = new.to_string();

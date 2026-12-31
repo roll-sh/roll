@@ -1,0 +1,483 @@
+> create schema a57p
+-- CREATE SCHEMA
+
+> set search_path = a57p, public
+-- SET
+
+> create table t(a int primary key, b text, j jsonb, arr int[])
+-- CREATE TABLE
+
+> create table u(a int, b text)
+-- CREATE TABLE
+
+> insert into t values (1, 'one', '{}', '{1,2}'), (2, 'two', '{}', '{}')
+-- INSERT 0 2
+
+> insert into u values (1, 'eins'), (3, 'drei')
+-- INSERT 0 2
+
+> create function c01() returns setof int begin atomic insert into t(a, b) values (11, 'y') returning new.a; end
+-- CREATE FUNCTION
+
+> create function c02() returns table(o text, n text, c text) begin atomic insert into t(a, b) values (1, 'uno') on conflict (a) do update set b = excluded.b where t.ctid is not null returning with (old as o, new as n) o.b, n.b, (select max(u.b) from u where u.a = n.a); end
+-- CREATE FUNCTION
+
+> create function c03() returns setof t begin atomic insert into t(a, b) values (12, 'z') returning new.*; end
+-- CREATE FUNCTION
+
+> create function c04() returns bigint begin atomic with w as (merge into t using u on t.a = u.a when matched then update set b = u.b when not matched then insert (a, b) values (u.a, u.b) returning merge_action() m, new.a) select count(*) from w; end
+-- CREATE FUNCTION
+
+> create function c05() returns table(o text, n text) begin atomic update t set b = 'upd' where ctid = (select ctid from t where a = 2) returning old.b, new.b; end
+-- CREATE FUNCTION
+
+> create function c06() returns table(k regclass, z boolean) begin atomic insert into t(a) values (15) returning tableoid::regclass, ctid is null; delete from t where a = 15 returning old.tableoid::regclass, old.ctid is null; end
+-- CREATE FUNCTION
+
+> create function c07() returns void begin atomic update t set j['k']['l'] = '1', j[b] = '2', arr[1] = 9 where a = 1; insert into t(a, j['q']) values (13, '[]'); end
+-- CREATE FUNCTION
+
+> create function c08() returns setof int begin atomic select a from t where a < 3 union all select a from u order by 1 fetch first 1 rows with ties; end
+-- CREATE FUNCTION
+
+> create function c09() returns boolean return exists (select a from t union select a from u)
+-- CREATE FUNCTION
+
+> create function c10() returns setof int begin atomic values (1), (2) order by column1 desc limit 1; end
+-- CREATE FUNCTION
+
+> create function c11(x xml) returns xml begin atomic select xmlroot(x, version '1.0', standalone yes); end
+-- CREATE FUNCTION
+
+> create view v as select a from t union select a from u order by a offset 1 fetch first 1 rows with ties
+-- CREATE VIEW
+
+> create table p(i int)
+-- CREATE TABLE
+
+> create policy pl on p using (exists (select from t where t.ctid is not null and t.a = p.i and p.ctid is not null))
+-- CREATE POLICY
+
+> create rule r1 as on delete to u do instead insert into t(a, b) values (old.a + 100, 'rule') returning old.a, old.b
+-- CREATE RULE
+
+> create rule r2 as on delete to p do also update t set j['p'] = '7' where a = old.i
+-- CREATE RULE
+
+> select proname, pg_get_functiondef(oid) from pg_proc where pronamespace = 'a57p'::regnamespace and proname ~ '^c' order by 1
+proname:name | pg_get_functiondef:text
+c01 | CREATE OR REPLACE FUNCTION a57p.c01()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO t (a, b)
+   VALUES (11, 'y'::text)
+   RETURNING new.a;
+END
+
+c02 | CREATE OR REPLACE FUNCTION a57p.c02()
+ RETURNS TABLE(o text, n text, c text)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO t (a, b)
+   VALUES (1, 'uno'::text) ON CONFLICT(a) DO UPDATE SET b = excluded.b
+   WHERE (t.ctid IS NOT NULL)
+   RETURNING WITH (OLD AS o, NEW AS n) o.b,
+     n.b,
+     ( SELECT max(u.b) AS max
+            FROM u
+           WHERE (u.a = n.a)) AS max;
+END
+
+c03 | CREATE OR REPLACE FUNCTION a57p.c03()
+ RETURNS SETOF t
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO t (a, b)
+   VALUES (12, 'z'::text)
+   RETURNING new.a,
+     new.b,
+     new.j,
+     new.arr;
+END
+
+c04 | CREATE OR REPLACE FUNCTION a57p.c04()
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ WITH w AS (
+          MERGE INTO t
+            USING u
+            ON (t.a = u.a)
+            WHEN MATCHED
+             THEN UPDATE SET b = u.b
+            WHEN NOT MATCHED
+             THEN INSERT (a, b)
+              VALUES (u.a, u.b)
+           RETURNING MERGE_ACTION() AS m,
+             new.a
+         )
+  SELECT count(*) AS count
+    FROM w;
+END
+
+c05 | CREATE OR REPLACE FUNCTION a57p.c05()
+ RETURNS TABLE(o text, n text)
+ LANGUAGE sql
+BEGIN ATOMIC
+ UPDATE t SET b = 'upd'::text
+   WHERE (t.ctid = ( SELECT t_1.ctid
+            FROM t t_1
+           WHERE (t_1.a = 2)))
+   RETURNING old.b,
+     new.b;
+END
+
+c06 | CREATE OR REPLACE FUNCTION a57p.c06()
+ RETURNS TABLE(k regclass, z boolean)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO t (a)
+   VALUES (15)
+   RETURNING (t.tableoid)::regclass AS tableoid,
+     (t.ctid IS NULL);
+ DELETE FROM t
+   WHERE (t.a = 15)
+   RETURNING (old.tableoid)::regclass AS tableoid,
+     (old.ctid IS NULL);
+END
+
+c07 | CREATE OR REPLACE FUNCTION a57p.c07()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ UPDATE t SET j['k'::text]['l'::text] = '1'::jsonb, j[t.b] = '2'::jsonb, arr[1] = 9
+   WHERE (t.a = 1);
+ INSERT INTO t (a, j['q'::text])
+   VALUES (13, '[]'::jsonb);
+END
+
+c08 | CREATE OR REPLACE FUNCTION a57p.c08()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT t.a
+    FROM t
+   WHERE (t.a < 3)
+ UNION ALL
+  SELECT u.a
+    FROM u
+  ORDER BY 1
+ FETCH FIRST (1) ROWS WITH TIES;
+END
+
+c09 | CREATE OR REPLACE FUNCTION a57p.c09()
+ RETURNS boolean
+ LANGUAGE sql
+RETURN (EXISTS (SELECT t.a FROM t UNION SELECT u.a FROM u))
+
+c10 | CREATE OR REPLACE FUNCTION a57p.c10()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ VALUES (1), (2)
+   ORDER BY "*VALUES*".column1 DESC
+  LIMIT 1;
+END
+
+c11 | CREATE OR REPLACE FUNCTION a57p.c11(x xml)
+ RETURNS xml
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT XMLROOT(x, VERSION '1.0'::text, STANDALONE YES) AS "xmlroot";
+END
+
+-- SELECT 11
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ SELECT t.a
+   FROM t
+UNION
+ SELECT u.a
+   FROM u
+  ORDER BY 1
+ OFFSET 1
+ FETCH FIRST (1) ROWS WITH TIES;
+-- SELECT 1
+
+> select pg_get_expr(polqual, polrelid) from pg_policy where polname = 'pl'
+pg_get_expr:text
+(EXISTS ( SELECT
+   FROM t
+  WHERE ((t.ctid IS NOT NULL) AND (t.a = p.i) AND (p.ctid IS NOT NULL))))
+-- SELECT 1
+
+> select rulename, pg_get_ruledef(oid) from pg_rewrite where ev_class in ('u'::regclass, 'p'::regclass) order by 1
+rulename:name | pg_get_ruledef:text
+r1 | CREATE RULE r1 AS
+    ON DELETE TO a57p.u DO INSTEAD  INSERT INTO t (a, b)
+  VALUES ((old.a + 100), 'rule'::text)
+  RETURNING old.a,
+    old.b;
+r2 | CREATE RULE r2 AS
+    ON DELETE TO a57p.p DO  UPDATE t SET j['p'::text] = '7'::jsonb
+  WHERE (t.a = old.i);
+-- SELECT 2
+
+> do $$ declare f record; d text; e text; begin
+>   for f in select oid, proname from pg_proc where pronamespace = 'a57p'::regnamespace and proname ~ '^c' order by proname loop
+>     d := pg_get_functiondef(f.oid); execute 'drop function ' || f.oid::regprocedure; execute d;
+>     select pg_get_functiondef(p.oid) into e from pg_proc p where p.pronamespace = 'a57p'::regnamespace and p.proname = f.proname; raise notice '% made again, the same: %', f.proname, e = d;
+>   end loop;
+>   d := pg_get_viewdef('v'::regclass); drop view v; execute 'create view v as ' || d; raise notice 'v: %', pg_get_viewdef('v'::regclass) = d;
+>   select pg_get_expr(polqual, polrelid) into d from pg_policy where polname = 'pl'; drop policy pl on p; execute 'create policy pl on p using (' || d || ')'; select pg_get_expr(polqual, polrelid) into e from pg_policy where polname = 'pl'; raise notice 'pl: %', d = e;
+>   select pg_get_ruledef(oid) into d from pg_rewrite where rulename = 'r1'; drop rule r1 on u; execute d; select pg_get_ruledef(oid) into e from pg_rewrite where rulename = 'r1'; raise notice 'r1: %', d = e;
+> end $$
+NOTICE 00000: c01 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c02 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c03 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c04 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c05 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c06 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c07 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c08 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c09 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c10 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: c11 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: v: t
+CONTEXT: PL/pgSQL function inline_code_block line 6 at RAISE
+NOTICE 00000: pl: t
+CONTEXT: PL/pgSQL function inline_code_block line 7 at RAISE
+NOTICE 00000: r1: t
+CONTEXT: PL/pgSQL function inline_code_block line 8 at RAISE
+-- DO
+
+> select c01()
+c01:int4
+11
+-- SELECT 1
+
+> select * from c02()
+o:text | n:text | c:text
+one | uno | eins
+-- SELECT 1
+
+> select * from c03()
+a:int4 | b:text | j:jsonb | arr:int4[]
+12 | z | NULL | NULL
+-- SELECT 1
+
+> select c04()
+c04:int8
+2
+-- SELECT 1
+
+> select * from c05()
+o:text | n:text
+two | upd
+-- SELECT 1
+
+> select c07()
+c07:void
+NULL
+-- SELECT 1
+
+> select * from c08() order by 1
+c08:int4
+1
+1
+-- SELECT 2
+
+> select c09(), c10()
+c09:bool | c10:int4
+t | 2
+-- SELECT 1
+
+> select c11('<a/>')
+c11:xml
+<?xml version="1.0" standalone="yes"?><a/>
+-- SELECT 1
+
+> select * from v
+a:int4
+2
+-- SELECT 1
+
+> select a, b, j, arr from t order by a
+a:int4 | b:text | j:jsonb | arr:int4[]
+1 | eins | {"k": {"l": 1}, "eins": 2} | {9,2}
+2 | upd | {} | {}
+3 | drei | NULL | NULL
+11 | y | NULL | NULL
+12 | z | NULL | NULL
+13 | NULL | {"q": []} | NULL
+-- SELECT 6
+
+> insert into p values (1)
+-- INSERT 0 1
+
+> delete from p
+-- DELETE 1
+
+> delete from u where a = 3 returning *
+a:int4 | b:text
+NULL | NULL
+-- DELETE 0
+
+> select a, b, j from t where a in (1, 103) order by a
+a:int4 | b:text | j:jsonb
+1 | eins | {"k": {"l": 1}, "p": 7, "eins": 2}
+103 | rule | NULL
+-- SELECT 2
+
+> select * from c06()
+k:regclass | z:bool
+t | f
+-- SELECT 1
+
+> create table m(a int)
+-- CREATE TABLE
+
+> create table s(a int)
+-- CREATE TABLE
+
+> insert into m values (1), (2), (3)
+-- INSERT 0 3
+
+> insert into s values (3), (2), (1)
+-- INSERT 0 3
+
+> create role a57p_r
+-- CREATE ROLE
+
+> grant usage on schema a57p to a57p_r
+-- GRANT
+
+> grant select, update, delete, insert on m, s, u, p to a57p_r
+-- GRANT
+
+> alter table s enable row level security
+-- ALTER TABLE
+
+> create policy one on s for select using (exists (select from m where ctid = '(0,3)' and m.a = s.a))
+-- CREATE POLICY
+
+> create policy two on s for delete using (a = (select a from m where ctid = '(0,3)'))
+-- CREATE POLICY
+
+> create policy three on s for insert with check (a in (select a from m where ctid > '(0,1)'))
+-- CREATE POLICY
+
+> select polname, pg_get_expr(coalesce(polqual, polwithcheck), polrelid) from pg_policy where polrelid = 's'::regclass order by 1
+polname:name | pg_get_expr:text
+one | (EXISTS ( SELECT
+   FROM m
+  WHERE ((m.ctid = '(0,3)'::tid) AND (m.a = s.a))))
+three | (a IN ( SELECT m.a
+   FROM m
+  WHERE (m.ctid > '(0,1)'::tid)))
+two | (a = ( SELECT m.a
+   FROM m
+  WHERE (m.ctid = '(0,3)'::tid)))
+-- SELECT 3
+
+> set role a57p_r
+-- SET
+
+> select a, ctid from s
+a:int4 | ctid:27
+3 | (0,1)
+-- SELECT 1
+
+> delete from s returning a
+a:int4
+3
+-- DELETE 1
+
+> insert into s values (1)
+ERROR 42501: new row violates row-level security policy for table "s"
+
+> insert into s values (2)
+-- INSERT 0 1
+
+> reset role
+-- RESET
+
+> select a from s order by a
+a:int4
+1
+2
+2
+-- SELECT 3
+
+> alter table t rename b to bb
+-- ALTER TABLE
+
+> alter table u rename a to aa
+-- ALTER TABLE
+
+> select pg_get_functiondef('c02'::regproc), pg_get_functiondef('c04'::regproc), pg_get_ruledef(oid) from pg_rewrite where rulename = 'r2'
+pg_get_functiondef:text | pg_get_functiondef:text | pg_get_ruledef:text
+CREATE OR REPLACE FUNCTION a57p.c02()
+ RETURNS TABLE(o text, n text, c text)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO t (a, bb)
+   VALUES (1, 'uno'::text) ON CONFLICT(a) DO UPDATE SET bb = excluded.bb
+   WHERE (t.ctid IS NOT NULL)
+   RETURNING WITH (OLD AS o, NEW AS n) o.bb AS b,
+     n.bb AS b,
+     ( SELECT max(u.b) AS max
+            FROM u
+           WHERE (u.aa = n.a)) AS max;
+END
+ | CREATE OR REPLACE FUNCTION a57p.c04()
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ WITH w AS (
+          MERGE INTO t
+            USING u
+            ON (t.a = u.aa)
+            WHEN MATCHED
+             THEN UPDATE SET bb = u.b
+            WHEN NOT MATCHED
+             THEN INSERT (a, bb)
+              VALUES (u.aa, u.b)
+           RETURNING MERGE_ACTION() AS m,
+             new.a
+         )
+  SELECT count(*) AS count
+    FROM w;
+END
+ | CREATE RULE r2 AS
+    ON DELETE TO a57p.p DO  UPDATE t SET j['p'::text] = '7'::jsonb
+  WHERE (t.a = old.i);
+-- SELECT 1
+
+> select * from c02()
+o:text | n:text | c:text
+eins | uno | eins
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a57p cascade
+-- DROP SCHEMA
+
+> drop role a57p_r
+-- DROP ROLE
+

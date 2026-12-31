@@ -67,6 +67,8 @@ pub struct Bucket {
     pub conflicts: std::sync::atomic::AtomicBool,
     /// So many writes get no answer, ever, and don't happen.
     pub hangs: std::sync::atomic::AtomicUsize,
+    /// Of so many reads of manifests every second one fails. (A write that met another reads what is there itself first.)
+    pub unread: std::sync::atomic::AtomicUsize,
     creating: Mutex<std::collections::HashSet<String>>,
     /// What became of writes that arrived after their sender had given up on them ([`Late`]).
     pub late: Arc<Mutex<Vec<&'static str>>>,
@@ -80,13 +82,32 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), creating: Default::default(), late: Default::default() })
+    }
+
+    /// Every object there is, and one with just those.
+    pub async fn all(self: &Arc<Self>) -> Vec<(String, Vec<u8>)> {
+        let (objects, mut all) = (self.objects(), Vec::new());
+        for (key, _) in objects.list("").await.unwrap() {
+            let bytes = objects.get(&key).await.unwrap().unwrap().to_vec();
+            all.push((key, bytes));
+        }
+        all.sort();
+        all
+    }
+
+    pub async fn of(all: Vec<(String, Vec<u8>)>) -> Arc<Self> {
+        let b = Self::new(1, Faults::default());
+        for (key, bytes) in all {
+            b.objects().put(&key, bytes.into()).await.unwrap();
+        }
+        b
     }
 
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: self.late.clone() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), creating: Default::default(), late: self.late.clone() })
     }
 
     /// Writes, lists and deletions of this connection whose key has `what` in it wait until it's `None`.
@@ -301,6 +322,10 @@ impl ObjectStore for Bucket {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.travel().await;
+        let unread = location.as_ref().ends_with("/manifest.json") && !options.head;
+        if unread && self.unread.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok_and(|n| n % 2 == 1) {
+            return Err(lost());
+        }
         let r = self.inner.get_opts(location, options).await;
         self.travel().await;
         if self.fails(self.faults.lock().refused) { Err(lost()) } else { r }

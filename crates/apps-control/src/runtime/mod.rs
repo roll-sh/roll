@@ -384,6 +384,10 @@ pub trait Runtime: Send + Sync {
     /// Make the project's private network if it's missing; `closed`: one with no route out
     /// ([`Runtime::closes_egress`]).
     async fn ensure_network(&self, name: &str, service: &str, closed: bool) -> anyhow::Result<()>;
+    /// What there's to say of a closed environment's `network` that's less closed than it should be.
+    fn network_notice(&self, _network: &str) -> Option<String> {
+        None
+    }
     /// Whether it runs environments with no way out but roll (`egress` `roll`): a network with
     /// no route out, and [`Runtime::egress_proxy`] for the hosts they may still reach.
     fn closes_egress(&self) -> bool {

@@ -451,10 +451,20 @@ impl Scripting {
     /// FUNCTION RESTORE (and snapshot load): add these libraries, all or none. Errors are the
     /// message without its code.
     pub fn restore_libraries(&mut self, codes: &[Vec<u8>], policy: RestorePolicy) -> Result<(), String> {
+        self.restore_libraries_within(codes, policy, 0, 0)
+    }
+
+    /// [`Scripting::restore_libraries`], giving each library's own code `timeout_ms` to run (0: no limit)
+    /// and all of them `total_ms`. One that kept to that at first and not once more is left out.
+    pub fn restore_libraries_within(&mut self, codes: &[Vec<u8>], policy: RestorePolicy, timeout_ms: u64, total_ms: u64) -> Result<(), String> {
+        let began = Instant::now();
         // Compiled into a context of their own first, so a bad payload changes nothing.
         let mut staged = Scripting::default();
         for code in codes {
-            staged.load_library(&Bytes::copy_from_slice(code), false, 0)?;
+            if total_ms > 0 && began.elapsed().as_millis() as u64 >= total_ms {
+                return Err("the function libraries take too long to load".into());
+            }
+            staged.load_library(&Bytes::copy_from_slice(code), false, timeout_ms)?;
         }
         if policy == RestorePolicy::Flush {
             // `functionsLibCtxSwapWithCurrent`.
@@ -475,7 +485,7 @@ impl Scripting {
         }
         for src in &staged.libs {
             let Ok((_, _, body)) = library_metadata(&src.code) else { continue };
-            if let Ok(lib) = self.compile_library(&src.name, &src.code, body, 0) {
+            if let Ok(lib) = self.compile_library(&src.name, &src.code, body, timeout_ms * 10) {
                 self.libs.push(lib);
             }
         }

@@ -1,0 +1,2 @@
+/internal/mysql/end-user
+{"db":"my-1","user":"app","account":5}

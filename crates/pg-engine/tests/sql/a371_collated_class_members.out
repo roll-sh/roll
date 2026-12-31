@@ -1,0 +1,199 @@
+> create collation cmi (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table cma(x text, z text collate cmi, w text collate "C", y text collate "de-x-icu")
+-- CREATE TABLE
+
+> create table cmb as table cma
+-- SELECT 0
+
+> create table cmc as table cma
+-- SELECT 0
+
+> insert into cma select v, v, v, v from unnest(array['a', 'A', 'b', 'B', 'a', 'b', 'B']) v
+-- INSERT 0 7
+
+> insert into cmb select v, v, v, v from unnest(array['A', 'a', 'B', 'b', 'A', 'a', 'B']) v
+-- INSERT 0 7
+
+> insert into cmc select v, v, v, v from unnest(array['a', 'A', 'A', 'b', 'B', 'B', 'a']) v
+-- INSERT 0 7
+
+> analyze cma
+-- ANALYZE
+
+> analyze cmb
+-- ANALYZE
+
+> analyze cmc
+-- ANALYZE
+
+> select count(*) from cma a, cmb b, cmc c where a.z = b.x and c.x = b.x
+count:int8
+44
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where c.x = b.x and a.z = b.x
+count:int8
+44
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.z = b.x and b.x = c.x
+count:int8
+44
+-- SELECT 1
+
+> select count(*) from cmb b, cma a, cmc c where a.z = b.x and c.x = b.x
+count:int8
+44
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.z = b.x and c.w = b.x and c.x = a.x
+count:int8
+22
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.x = b.x and c.z = b.x and c.x = a.x
+count:int8
+22
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.x collate cmi = b.x and c.x = b.x
+count:int8
+44
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where b.w = c.w and a.z = b.x and b.x = c.w and c.x = a.z
+count:int8
+44
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.y = b.x and c.x = b.x and a.z = c.x
+count:int8
+22
+-- SELECT 1
+
+> explain (costs off) select 1 from cma a, cmb b, cmc c where a.z = b.x and c.x = b.x
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (b.x = c.x)
+  ->  Hash Join
+        Hash Cond: (a.z = (b.x)::text)
+        ->  Seq Scan on cma a
+        ->  Hash
+              ->  Seq Scan on cmb b
+  ->  Hash
+        ->  Seq Scan on cmc c
+-- EXPLAIN
+
+> explain (costs off) select 1 from cma a, cmb b, cmc c where a.x = b.x and c.x = b.x
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (a.x = c.x)
+  ->  Hash Join
+        Hash Cond: (a.x = b.x)
+        ->  Seq Scan on cma a
+        ->  Hash
+              ->  Seq Scan on cmb b
+  ->  Hash
+        ->  Seq Scan on cmc c
+-- EXPLAIN
+
+> select count(*) from cma a, cmb b, cmc c where a.z = b.x and c.x = b.x and b.x = 'a'
+count:int8
+12
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.z = b.x and c.x = b.x and a.z = 'A'
+count:int8
+24
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, cmc c where a.z = b.x and c.x = b.x and c.x = 'b' and a.x = 'B'
+count:int8
+2
+-- SELECT 1
+
+> select a.x, b.x, c.x from cma a, cmb b, cmc c where a.z = b.x and c.x = b.x and a.z = 'A' and b.x = 'a' order by 1, 2, 3
+x:text | x:text | x:text
+A | a | a
+A | a | a
+A | a | a
+A | a | a
+a | a | a
+a | a | a
+a | a | a
+a | a | a
+a | a | a
+a | a | a
+a | a | a
+a | a | a
+-- SELECT 12
+
+> select count(*) from cma a left join cmb b on a.x = b.x, cmc c where a.z = c.x and coalesce(b.x, a.x) = c.x
+count:int8
+22
+-- SELECT 1
+
+> select count(*) from cma a left join cmb b on a.w = b.w where coalesce(b.x, 'a') = a.x and coalesce(b.x, 'a') = a.z
+count:int8
+12
+-- SELECT 1
+
+> select count(*) from cma a left join (select x, coalesce(z, 'q') z from cmb) b on a.x = b.x where coalesce(b.x, 'a') = a.z and coalesce(b.x, 'a') = a.x and a.w = a.x
+count:int8
+12
+-- SELECT 1
+
+> select count(*) from cma a where exists (select from cmb b, cmc c where a.z = b.x and c.x = b.x)
+count:int8
+7
+-- SELECT 1
+
+> select count(*) from cma a where not exists (select from cmb b, cmc c where a.z = b.x and c.x = b.x and c.x = a.x)
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from cma a, cmb b where a.z = b.x and exists (select from cmc c where c.x = b.x and c.x = a.x)
+count:int8
+12
+-- SELECT 1
+
+> select count(*) from cma a, cmb b, lateral (select * from cmc c where c.x = b.x and a.z = b.x offset 0) q
+count:int8
+44
+-- SELECT 1
+
+> delete from cma a using cmb b, cmc c where a.z = b.x and c.x = b.x and b.x = 'A' and c.z = 'a' and a.x = c.x
+-- DELETE 1
+
+> select x from cma order by x
+x:text
+B
+B
+a
+a
+b
+b
+-- SELECT 6
+
+> update cma a set w = 'hit' from cmb b, cmc c where a.z = b.x and c.x = b.x and c.x = 'b'
+-- UPDATE 4
+
+> select x, w from cma order by 1, 2
+x:text | w:text
+B | hit
+B | hit
+a | a
+a | a
+b | hit
+b | hit
+-- SELECT 6
+
+> drop table cma, cmb, cmc
+-- DROP TABLE
+
+> drop collation cmi
+-- DROP COLLATION
+

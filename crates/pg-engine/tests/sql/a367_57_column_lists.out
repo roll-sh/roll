@@ -1,0 +1,434 @@
+> create schema a57l
+-- CREATE SCHEMA
+
+> set search_path = a57l
+-- SET
+
+> create table a(u int, w text, x int)
+-- CREATE TABLE
+
+> insert into a values (1, 'a', 2)
+-- INSERT 0 1
+
+> create table b(u int)
+-- CREATE TABLE
+
+> insert into b values (1)
+-- INSERT 0 1
+
+> create table lg(r text)
+-- CREATE TABLE
+
+> create table h(arr a[])
+-- CREATE TABLE
+
+> insert into h values (array[row(1, 'a', 2)::a])
+-- INSERT 0 1
+
+> create function fa() returns setof a language sql as 'select * from a57l.a'
+-- CREATE FUNCTION
+
+> create function fb() returns setof a language plpgsql as 'begin return query select * from a57l.a; end'
+-- CREATE FUNCTION
+
+> create view v1 as select k.x from a k(u, w, x)
+-- CREATE VIEW
+
+> create view v2 as select k.p, k.r from a k(p, q, r) where r > 0
+-- CREATE VIEW
+
+> create view v3 as select k.x from b join a k(u, w, x) using (u)
+-- CREATE VIEW
+
+> create view v4 as select k.u from a k(u, w)
+-- CREATE VIEW
+
+> create view v5 as select j.u, j.x from (a join b using (u)) j(u, w, x)
+-- CREATE VIEW
+
+> create materialized view m1 as select k.x from a k(u, w, x)
+-- SELECT 1
+
+> create view f1 as select k.x from fa() k(u, w, x)
+-- CREATE VIEW
+
+> create view f2 as select k.x, k.o from fb() with ordinality k(u, w, x, o)
+-- CREATE VIEW
+
+> create view f3 as select k.x, k.g from rows from (fb(), generate_series(1, 2)) k(u, w, x, g)
+-- CREATE VIEW
+
+> create view f4 as select k.x from h, unnest(h.arr) k(u, w, x)
+-- CREATE VIEW
+
+> create function g1() returns int begin atomic select k.x from a k(u, w, x); end
+-- CREATE FUNCTION
+
+> create rule r1 as on insert to b do also insert into lg select k.x::text from a k(u, w, x)
+-- CREATE RULE
+
+> create policy p1 on b using (exists (select from a k(u, w, x) where k.x = 2))
+-- CREATE POLICY
+
+> alter table a drop column w
+-- ALTER TABLE
+
+> alter table a add column z int default 9
+ERROR 0A000: cannot alter table "a" because column "h.arr" uses its row type
+
+> alter table a rename column u to uu
+-- ALTER TABLE
+
+> select * from v1
+x:int4
+2
+-- SELECT 1
+
+> select * from v2
+p:int4 | r:int4
+1 | 2
+-- SELECT 1
+
+> select * from v3
+x:int4
+2
+-- SELECT 1
+
+> select * from v4
+u:int4
+1
+-- SELECT 1
+
+> select * from v5
+u:int4 | x:int4
+1 | 2
+-- SELECT 1
+
+> refresh materialized view m1
+-- REFRESH MATERIALIZED VIEW
+
+> select * from f1
+x:int4
+2
+-- SELECT 1
+
+> select * from f2
+x:int4 | o:int8
+2 | 1
+-- SELECT 1
+
+> select * from f3
+x:int4 | g:int4
+2 | 1
+NULL | 2
+-- SELECT 2
+
+> select * from f4
+x:int4
+2
+-- SELECT 1
+
+> select g1()
+g1:int4
+2
+-- SELECT 1
+
+> insert into b values (2)
+-- INSERT 0 1
+
+> select * from lg
+r:text
+2
+-- SELECT 1
+
+> do $$ declare v record; d text; begin for v in select c.oid, c.relname from pg_class c where relnamespace = 'a57l'::regnamespace and relkind = 'v' order by relname loop d := pg_get_viewdef(v.oid); execute 'drop view ' || v.relname; execute 'create view ' || v.relname || ' as ' || d; end loop; end $$
+-- DO
+
+> select * from v1
+x:int4
+2
+-- SELECT 1
+
+> select * from v2
+p:int4 | r:int4
+1 | 2
+-- SELECT 1
+
+> select * from v3
+x:int4
+2
+-- SELECT 1
+
+> select * from v4
+u:int4
+1
+-- SELECT 1
+
+> select * from v5
+u:int4 | x:int4
+1 | 2
+-- SELECT 1
+
+> select * from f1
+x:int4
+2
+-- SELECT 1
+
+> select * from f2
+x:int4 | o:int8
+2 | 1
+-- SELECT 1
+
+> select * from f3
+x:int4 | g:int4
+2 | 1
+NULL | 2
+-- SELECT 2
+
+> select * from f4
+x:int4
+2
+-- SELECT 1
+
+> create type gone as enum ('g')
+-- CREATE TYPE
+
+> create table o(u int, g1 gone, w text, g2 gone, x int)
+-- CREATE TABLE
+
+> create table oc() inherits (o)
+-- CREATE TABLE
+
+> insert into oc values (1, 'g', 'a', 'g', 2)
+-- INSERT 0 1
+
+> create view c1 as select k.t from oc k(p, q, r, s, t)
+-- CREATE VIEW
+
+> create view c2 as select k.p, k.t from o k(p, q, r, s, t)
+-- CREATE VIEW
+
+> create view c3 as select j.t from (oc join b using (u)) j(p, q, r, s, t)
+-- CREATE VIEW
+
+> create function c4() returns int begin atomic select k.t from oc k(p, q, r, s, t); end
+-- CREATE FUNCTION
+
+> create view c5 as select k.t from unnest(array[1], (select array_agg(oc::o) from oc)) k(n, p, q, r, s, t)
+-- CREATE VIEW
+
+> drop type gone cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to column g2 of table o
+DETAIL: drop cascades to column g1 of table o
+DETAIL: drop cascades to column g2 of table oc
+DETAIL: drop cascades to column g1 of table oc
+-- DROP TYPE
+
+> alter table o drop column w
+-- ALTER TABLE
+
+> select * from c1
+t:int4
+2
+-- SELECT 1
+
+> select * from c2
+p:int4 | t:int4
+1 | 2
+-- SELECT 1
+
+> select * from c3
+t:int4
+2
+-- SELECT 1
+
+> select c4()
+c4:int4
+2
+-- SELECT 1
+
+> select * from c5
+t:int4
+2
+-- SELECT 1
+
+> select pg_get_viewdef('c2'::regclass)
+pg_get_viewdef:text
+ SELECT p,
+    t
+   FROM o k(p, t);
+-- SELECT 1
+
+> create table s(u int, w text, x int)
+-- CREATE TABLE
+
+> insert into s values (1, 'a', 2)
+-- INSERT 0 1
+
+> create function n1() returns setof text begin atomic select row(k.*)::text from s k(x); end
+-- CREATE FUNCTION
+
+> create function n2() returns setof text begin atomic select row(k.*)::text from (select * from s) k(x); end
+-- CREATE FUNCTION
+
+> create function n3() returns setof text begin atomic select row(k.*)::text from (s cross join (select 5 as v) z) k(w); end
+-- CREATE FUNCTION
+
+> create function n4() returns table(p int, q text, r int) begin atomic select k.* from s k(x); end
+-- CREATE FUNCTION
+
+> create view n5 as select (select row(k.*)::text from s k(x)) as r
+-- CREATE VIEW
+
+> select proname, pg_get_functiondef(oid) from pg_proc where pronamespace = 'a57l'::regnamespace and proname = 'n4'
+proname:name | pg_get_functiondef:text
+n4 | CREATE OR REPLACE FUNCTION a57l.n4()
+ RETURNS TABLE(p integer, q text, r integer)
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT k.x,
+     k.w,
+     k.x_1 AS x
+    FROM s k(x, w, x_1);
+END
+
+-- SELECT 1
+
+> select n1(), n2(), n3(), n4(), r from n5
+n1:text | n2:text | n3:text | n4:record | r:text
+(1,a,2) | (1,a,2) | (1,a,2,5) | (1,a,2) | (1,a,2)
+-- SELECT 1
+
+> do $$ declare f record; d text; begin for f in select oid, proname from pg_proc where pronamespace = 'a57l'::regnamespace and proname ~ '^n[0-9]' order by proname loop d := pg_get_functiondef(f.oid); execute 'drop function ' || f.proname; execute d; end loop; d := pg_get_viewdef('n5'::regclass); drop view n5; execute 'create view n5 as ' || d; end $$
+-- DO
+
+> select n1(), n2(), n3(), n4(), r from n5
+n1:text | n2:text | n3:text | n4:record | r:text
+(1,a,2) | (1,a,2) | (1,a,2,5) | (1,a,2) | (1,a,2)
+-- SELECT 1
+
+> create table ja(u int, x int)
+-- CREATE TABLE
+
+> create table jb(u int, w text, q int)
+-- CREATE TABLE
+
+> insert into ja values (1, 2)
+-- INSERT 0 1
+
+> insert into jb values (1, 'a', 3)
+-- INSERT 0 1
+
+> create table jl(i int)
+-- CREATE TABLE
+
+> insert into jl values (1)
+-- INSERT 0 1
+
+> create function j1() returns setof int begin atomic select k.q from (ja a(k1, x) join jb b(k1, w, q) using (k1)) k(k1, x, w, q); end
+-- CREATE FUNCTION
+
+> create rule j2 as on insert to jl do also insert into lg select k.q::text from (ja join jb using (u)) k(p, r, s, q)
+-- CREATE RULE
+
+> create policy j3 on jl using (exists (select from (ja join jb using (u)) k(p, r, s, q) where k.q = 3))
+-- CREATE POLICY
+
+> create policy j4 on jl using (exists (select from jb j(k1, k2, k3) where j.k2 = 'a'))
+-- CREATE POLICY
+
+> alter table ja rename u to uu
+-- ALTER TABLE
+
+> alter table jb drop column w
+ERROR 2BP01: cannot drop column w of table jb because other objects depend on it
+DETAIL: policy j4 on table jl depends on column w of table jb
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table jb drop column w cascade
+NOTICE 00000: drop cascades to policy j4 on table jl
+-- ALTER TABLE
+
+> select j1()
+j1:int4
+3
+-- SELECT 1
+
+> insert into jl values (2)
+-- INSERT 0 1
+
+> select r from lg order by r desc limit 1
+r:text
+3
+-- SELECT 1
+
+> select polname from pg_policy where polrelid = 'jl'::regclass
+polname:name
+j3
+-- SELECT 1
+
+> do $$ declare d text; q text; begin d := pg_get_functiondef('j1'::regproc); select pg_get_expr(polqual, polrelid) into q from pg_policy where polname = 'j3'; drop function j1; execute d; drop policy j3 on jl; execute 'create policy j3 on jl using (' || q || ')'; end $$
+-- DO
+
+> select j1()
+j1:int4
+3
+-- SELECT 1
+
+> select polname from pg_policy where polrelid = 'jl'::regclass
+polname:name
+j3
+-- SELECT 1
+
+> create function j5() returns setof text begin atomic select (select row(z.*)::text from (select k.*) z) from s k(x); end
+-- CREATE FUNCTION
+
+> create policy j6 on jl using (exists (select from s k(x) where (select row(z.*)::text from (select k.*) z) = '(1,a,2)'))
+-- CREATE POLICY
+
+> create view j7 as select (select row(z.*)::text from (select k.*) z) as r from s k(w, x)
+-- CREATE VIEW
+
+> do $$ declare d text; q text; begin d := pg_get_functiondef('j5'::regproc); select pg_get_expr(polqual, polrelid) into q from pg_policy where polname = 'j6'; drop function j5; execute d; drop policy j6 on jl; execute 'create policy j6 on jl using (' || q || ')'; end $$
+-- DO
+
+> do $$ declare d text; begin d := pg_get_viewdef('j7'::regclass); drop view j7; execute 'create view j7 as ' || d; end $$
+-- DO
+
+> select j5()
+j5:text
+(1,a,2)
+-- SELECT 1
+
+> select r from j7
+r:text
+(1,a,2)
+-- SELECT 1
+
+> create function fs() returns setof s language plpgsql as 'begin return query select * from a57l.s; end'
+-- CREATE FUNCTION
+
+> create function j8() returns table(r text, o text) begin atomic select row(k.*)::text, k.o::text from fs() with ordinality k(p, x, q, o); end
+-- CREATE FUNCTION
+
+> create function j9() returns setof text begin atomic with k(x) as (select * from s) select row(k.*)::text from k; end
+-- CREATE FUNCTION
+
+> create function j0() returns setof text begin atomic select row(k.*)::text from fs() with ordinality k(x, w); end
+-- CREATE FUNCTION
+
+> do $$ declare f text; d text; begin foreach f in array array['j8', 'j9', 'j0'] loop d := pg_get_functiondef(f::regproc); execute 'drop function ' || f; execute d; end loop; end $$
+-- DO
+
+> select j8(), j9(), j0()
+j8:record | j9:text | j0:text
+("(1,a,2,1)",1) | (1,a,2) | (1,a,2,1)
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a57l cascade
+-- DROP SCHEMA
+

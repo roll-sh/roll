@@ -465,7 +465,8 @@ impl Product {
         Place { room: self.room.clone(), who: who.clone(), own, node, large: None, begun: None, arrival: None, last: None, past: None }
     }
 
-    fn too_large(&self) -> NoRoom {
+    /// Counted, too.
+    pub(crate) fn too_large(&self) -> NoRoom {
         self.too_large.fetch_add(1, Relaxed);
         NoRoom::TooLarge
     }

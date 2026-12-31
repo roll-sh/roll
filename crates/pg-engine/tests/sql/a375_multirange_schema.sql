@@ -1,0 +1,30 @@
+-- A multirange type has a schema and a name of its own: ALTER TYPE moves and renames it alone, and what is dropped with a schema goes by where it is then.
+create schema a375mr1; create schema a375mr2;
+create type a375mr1.r as range (subtype = int, multirange_type_name = a375mr2.rm);
+create table a375mr_t (a int, m a375mr2.rm default '{[1,2)}', r a375mr1.r, ms a375mr2.rm[]);
+insert into a375mr_t values (1, '{[1,5)}', '[1,3)', '{"{[1,2)}"}');
+create view a375mr_v as select '{[1,9)}'::a375mr2.rm as m, '{}'::a375mr2.rm as e;
+create function a375mr_f(a375mr2.rm) returns text language sql as 'select $1::text';
+drop type a375mr2.rm;
+alter type a375mr2.rm set schema a375mr1;
+select typname, typnamespace::regnamespace from pg_type where typname in ('r', 'rm', '_r', '_rm') and typnamespace::regnamespace::text like 'a375mr%' order by 1;
+drop schema a375mr2 cascade;
+select * from a375mr_t; select * from a375mr_v; select a375mr_f('{[3,4)}');
+select attname, atttypid::regtype from pg_attribute where attrelid = 'a375mr_t'::regclass and attnum > 0 order by attnum;
+select pg_get_viewdef('a375mr_v'::regclass); select 'a375mr_f'::regproc::regprocedure;
+alter type a375mr1.rm rename to rn;
+select attname, atttypid::regtype from pg_attribute where attrelid = 'a375mr_t'::regclass and attnum > 0 order by attnum;
+select pg_get_viewdef('a375mr_v'::regclass);
+insert into a375mr_t (a, m) values (2, '{[7,8)}'::a375mr1.rn) returning *;
+select '{[1,2)}'::a375mr1.rm;
+-- and the range alone
+create schema a375mr3;
+alter type a375mr1.r set schema a375mr3;
+select typname, typnamespace::regnamespace from pg_type where typname in ('r', 'rn', '_r', '_rn') and typnamespace::regnamespace::text like 'a375mr%' order by 1;
+alter type a375mr1.rn set schema a375mr3; alter type a375mr3.rn set schema a375mr3;
+select '{[1,4)}'::a375mr3.rn, * from a375mr_t;
+create type a375mr3.taken as enum ('x'); create schema a375mr4; create type a375mr4.rn as enum ('y');
+alter type a375mr3.rn rename to taken; alter type a375mr3.rn set schema a375mr4; alter type a375mr3.rn owner to current_user;
+set client_min_messages = error; drop type a375mr3.r cascade;
+select attname from pg_attribute where attrelid = 'a375mr_t'::regclass and attnum > 0 and not attisdropped;
+drop table a375mr_t; drop schema a375mr1, a375mr3, a375mr4 cascade;

@@ -1,0 +1,14 @@
+create table lgs(k int, t text, id int);
+insert into lgs select (x * 7919) % 20000, 'v' || (x * 7919) % 20000, x from generate_series(1, 60000) x;
+create index on lgs(k);
+create table lgo(k int);
+insert into lgo select x from generate_series(0, 19999) x;
+vacuum analyze lgs;
+vacuum analyze lgo;
+select k from (select k from lgs group by k, id % 2 limit 5) a except select k from lgo where k < 0 order by 1;
+select k from (select k from lgs group by k, id % 2 limit 5) a union select k from lgo where k < 0 order by 1;
+select k from (select k, count(*) from lgs group by k limit 5 offset 3) a intersect select k from lgo order by 1;
+select k from (select * from (select k, count(*) c from lgs group by k, id % 2 limit 7) z where c > 0) a union select k from lgo where k < 0 order by 1;
+select k from (select k from lgs group by k, id % 2 limit 5) a union select k from (select k from lgs group by k, id % 2 limit 5) b order by 1;
+select k from (select distinct k, id % 2 from lgs limit 5) a except select k from lgo where k < 0 order by 1;
+drop table lgs, lgo;

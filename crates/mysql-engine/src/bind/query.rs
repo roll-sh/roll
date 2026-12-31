@@ -165,7 +165,9 @@ impl Binder<'_> {
             QueryBody::SetOperation(s) => {
                 let mut reads = BTreeSet::new();
                 let mut arms = Vec::with_capacity(s.rest.len() + 1);
-                let (into, which) = (std::mem::take(&mut self.goes_into), self.which);
+                // (EXCEPT ALL and INTERSECT ALL count how often a value comes.)
+                let which = self.which && s.rest.iter().all(|a| a.op == ast::SetOp::Union);
+                let into = std::mem::take(&mut self.goes_into);
                 for body in std::iter::once(&s.first).chain(s.rest.iter().map(|a| &a.body)) {
                     (self.goes_into, self.which) = (into.clone(), which);
                     let (q, r) = self.body(body, &[], None, &[])?;
@@ -575,8 +577,12 @@ impl Binder<'_> {
         if !windows.is_empty() {
             node = planner::window(node, windows);
         }
+        // To IN and its like DISTINCT says nothing, and it may take a value away that they look for: of 'a' and 'A' in a column without case one is left, and
+        // a column that is compared by its bytes asks for the other. (A calculated DECIMAL has the digits then that it shows.)
+        let is_calculated = |e: &Expr| e.ty.kind == Kind::Decimal && !matches!(e.kind, ExprKind::Slot(_));
+        let unasked = which && limit.is_none() && exprs[..width].iter().any(|e| e.ty.is_string()) && !exprs[..width].iter().any(is_calculated);
         node = planner::project(node, exprs);
-        if s.options.distinct && !differ {
+        if s.options.distinct && !differ && !unasked {
             node = planner::distinct(node, width);
         }
         if ordered {
@@ -1203,6 +1209,10 @@ impl Query {
                 // (A number among texts is a text with all its digits. Those that the column has no room for are cut off, and nothing is said.)
                 if b.ty.is_string() {
                     typing::with_its_digits(&mut e);
+                    // (A DOUBLE or FLOAT is written into the room that they have together: [`mysql_types::cast::real_width`].)
+                    if e.ty.is_real() && e.ty.scale == mysql_types::types::NOT_FIXED && !b.ty.is_blob() {
+                        (e.ty.length, e.ty.loose) = (b.ty.length, true);
+                    }
                 }
                 if e.ty.kind == Kind::Decimal && e.ty.scale == mysql_types::types::NOT_FIXED && b.ty.length < DIGITS {
                     let all = types.cast(e, Type { length: DIGITS, ..b.ty.clone() })?;

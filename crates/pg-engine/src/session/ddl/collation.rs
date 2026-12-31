@@ -97,16 +97,16 @@ impl Ddl<'_, '_> {
     /// `domain`: COLLATE's, else the domain's (None: the type's own).
     pub(super) fn column_collation(&self, cd: &pb::ColumnDef, ty: &DataType, domain: Option<u32>) -> Result<Option<String>> {
         let Some(cc) = &cd.coll_clause else {
-            return Ok(domain.and_then(|d| self.cat.domains.get(&d)).and_then(|d| d.collation.clone()));
+            return Ok(domain.and_then(|d| self.cat.domain_type(d)).and_then(|(d, _)| d.collation.clone()));
         };
         let at = |e| with_pos(e, cc.location);
         let cn = names(&cc.collname);
-        coll::resolve(&self.cat, self.search_path(), &cn).map_err(at)?.ok_or_else(|| at(coll::no_such_collation(&cn)))?;
+        let named = coll::named(&self.cat, self.search_path(), &cn).map_err(at)?.ok_or_else(|| at(coll::no_such_collation(&cn)))?;
         if !ty.collatable() {
             let msg = format!("collations are not supported by type {}", ty.display());
             return Err(at(Error::new(code::DATATYPE_MISMATCH, msg)));
         }
-        Ok(cn.last().cloned())
+        Ok(Some(named))
     }
 
     /// A collation an ALTER / DROP / COMMENT names (None: missing, with `missing_ok`).

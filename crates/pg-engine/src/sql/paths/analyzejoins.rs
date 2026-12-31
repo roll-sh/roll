@@ -86,7 +86,9 @@ fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
             if d.name == "="
                 && args.len() == 2
                 && !e.is_volatile()
-                && !d.coll.as_ref().is_some_and(|c| !c.deterministic) =>
+                && !d.coll.as_ref().is_some_and(|c| !c.deterministic)
+                // (`t::bpchar = ..` over a text column isn't the comparison an index on it is unique by.)
+                && !args.iter().any(|a| !a.columns().is_empty() && crate::sql::binder::optimize::blank_trims(a)) =>
         {
             Some((&args[0], &args[1]))
         }
@@ -340,11 +342,16 @@ impl Planner<'_, '_> {
             hash,
             params,
             nleft,
+            meta,
             ..
         } = p
         else {
             return None;
         };
+        // (A function in FROM: a scan, which calls it whether or not anything reads its row, no join of the query's.)
+        if meta.from_call.is_some() {
+            return None;
+        }
         let outer_left = match kind {
             JoinKind::Left => true,
             JoinKind::Right => false,
@@ -394,6 +401,10 @@ impl Planner<'_, '_> {
                 let k = if outer_left { b } else { a };
                 if matches!(k, Expr::Call(d, ..) if d.name == crate::sql::binder::INDETERMINATE_HASH)
                 {
+                    continue;
+                }
+                // (`t.b::bpchar = ..` of a text column: several of its values.)
+                if crate::sql::binder::optimize::blank_trims(k) {
                     continue;
                 }
                 keys.push((k.clone(), None));
@@ -477,7 +488,7 @@ fn replace_selfjoin_qual(q: Expr) -> Expr {
         // which ruleutils shows as IS DISTINCT FROM NULL.)
         let ty = a.ty();
         if matches!(ty, DataType::Row(_) | DataType::Record)
-            && let Ok(eq) = crate::sql::func::resolve_binop("=", &ty, &ty)
+            && let Ok(eq) = crate::sql::func::family_op("=", &ty)
         {
             return Expr::IsDistinct(Box::new(a.clone()), Box::new(Expr::Const(Value::Null, ty)), false, eq.def);
         }
@@ -691,7 +702,7 @@ impl Planner<'_, '_> {
             joined = true;
             let x = (*x).clone().shift_cols(-(ro as isize));
             let y = (*y).clone().shift_cols(-(ko as isize));
-            if x.same_as(&y) {
+            if x.same_as(&y) && !crate::sql::binder::optimize::blank_trims(&y) {
                 cands.push((y, None));
             }
         }
@@ -1333,12 +1344,22 @@ impl Planner<'_, '_> {
                 right,
                 cond,
                 params,
+                nleft,
                 ..
             } => {
+                // (Two constants for one expression make an equivalence class that can't hold, but an outer join's condition is
+                // in one only where it is asked of its nullable side alone, as it is read: restriction_is_constant_false sees
+                // the others for what they are, no constant.)
+                let nullable = |c: usize| match kind {
+                    JoinKind::Inner | JoinKind::Semi => true,
+                    JoinKind::Right => c < *nleft,
+                    _ => c >= *nleft,
+                };
                 let cf = constant_false(cond)
                     || cond.as_ref().is_some_and(|c| {
                         let mut parts = Vec::new();
                         conjuncts(c.clone(), &mut parts);
+                        parts.retain(|q| q.columns().into_iter().all(nullable));
                         crate::sql::binder::partprune::const_conflict(&parts)
                     });
                 match kind {
@@ -1350,9 +1371,13 @@ impl Planner<'_, '_> {
                             if let Some(f) = side_false.clone().filter(|_| *kind == JoinKind::Left && empty(right) && !cf) {
                                 prepend(cond, f);
                             }
-                            if cf && params.is_empty() && !empty(right) {
+                            // (A LATERAL one's too: it isn't run for any row.)
+                            if cf && !empty(right) {
                                 let d = dummy(right);
-                                *right = Arc::new(d);
+                                if params.is_empty() || !crate::exec::written_reads_enclosing(&d) {
+                                    params.clear();
+                                    *right = Arc::new(d);
+                                }
                             }
                             false
                         }

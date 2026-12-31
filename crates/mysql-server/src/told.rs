@@ -1,5 +1,6 @@
 //! Every error that goes to a client passes here, and those that say something about the node are counted: whoever
-//! runs it hears of them by a metric (docs/databases/README.md, "What to watch"), not from customers.
+//! runs it hears of them by a metric (docs/databases/README.md, "What to watch"), not from customers. What a client raised itself
+//! isn't one of them: `SIGNAL … SET MYSQL_ERRNO = 1105` would wake somebody.
 
 use crate::engine::SqlError;
 use mysql_proto::{Writer, response};
@@ -16,7 +17,8 @@ pub struct Told {
     pub no_place: u64,
     /// 1041: no memory for a statement.
     pub no_memory: u64,
-    /// 1105: roll's own fault. The database or its users couldn't be read just now, or what should never happen did.
+    /// 1105 and 1030: roll's own fault. The database or its users couldn't be read just now, storage failed under a statement, or what
+    /// should never happen did.
     pub failed: u64,
 }
 
@@ -27,9 +29,10 @@ pub fn told_so_far() -> Told {
 /// `state`: whether the client is far enough to understand one.
 pub(crate) fn tell(w: &mut Writer, e: &SqlError, state: bool) {
     match e.code {
+        _ if e.own => {}
         1040 => _ = NO_PLACE.fetch_add(1, Relaxed),
         1041 => _ = NO_MEMORY.fetch_add(1, Relaxed),
-        1105 => _ = FAILED.fetch_add(1, Relaxed),
+        1030 | 1105 => _ = FAILED.fetch_add(1, Relaxed),
         _ => {}
     }
     w.packet(|o| response::error(o, e.code, state.then_some(&*e.state), &e.message));

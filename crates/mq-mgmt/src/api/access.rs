@@ -34,26 +34,31 @@ pub(super) fn vhost(m: &Mgmt, req: &Req, name: &str) -> ApiResult {
 pub(super) async fn put_vhost(m: &Mgmt, req: &Req, name: &str) -> ApiResult {
     require_admin(req)?;
     let body = req.json()?;
-    let existing = m.broker.vhost_infos().into_iter().find(|(i, _)| i.name == name).map(|(i, _)| i);
-    let created = existing.is_none();
-    let mut info = existing.unwrap_or_else(|| VHostInfo { name: name.to_string(), ..Default::default() });
     let md = body.get("metadata").cloned().unwrap_or(Value::Null);
-    if let Some(d) = body_str(&body, "description").or_else(|| body_str(&md, "description")) {
-        info.description = d.to_string();
+    let queue_type = body_str(&body, "default_queue_type").or_else(|| body_str(&md, "default_queue_type")).filter(|q| !q.is_empty());
+    if let Some(q) = queue_type.filter(|q| *q != "undefined" && QueueType::parse(q).is_none()) {
+        return Err(ApiError::bad_request(format!("Unsupported default queue type: {q}")));
     }
-    if let Some(t) = body.get("tags").or_else(|| md.get("tags")) {
-        info.tags = body_tags(Some(t));
-    }
-    if let Some(q) = body_str(&body, "default_queue_type").or_else(|| body_str(&md, "default_queue_type")).filter(|q| !q.is_empty()) {
-        if q != "undefined" && QueueType::parse(q).is_none() {
-            return Err(ApiError::bad_request(format!("Unsupported default queue type: {q}")));
+    let set = |info: &mut VHostInfo| {
+        if let Some(d) = body_str(&body, "description").or_else(|| body_str(&md, "description")) {
+            info.description = d.to_string();
         }
-        info.default_queue_type = (q != "undefined").then(|| q.to_string());
+        if let Some(t) = body.get("tags").or_else(|| md.get("tags")) {
+            info.tags = body_tags(Some(t));
+        }
+        if let Some(q) = queue_type {
+            info.default_queue_type = (q != "undefined").then(|| q.to_string());
+        }
+        if let Some(t) = body.get("tracing").and_then(|t| t.as_bool()) {
+            info.tracing = t;
+        }
+    };
+    let mut info = VHostInfo { name: name.to_string(), ..Default::default() };
+    set(&mut info);
+    let (_, created) = m.broker.make_vhost(info, None).await?;
+    if !created {
+        m.broker.change_vhost(name, set).await?;
     }
-    if let Some(t) = body.get("tracing").and_then(|t| t.as_bool()) {
-        info.tracing = t;
-    }
-    m.broker.create_vhost(info).await?;
     Ok(created_or_updated(created))
 }
 

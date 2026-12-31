@@ -468,16 +468,18 @@ pub fn check_extension_name(n: &str) -> crate::Result<()> {
     Ok(())
 }
 
-/// LANGUAGE C function `f` run on `args`, of `types`. None: the engine has no code for it.
+/// LANGUAGE C function `f` run on `args`, of `types`, under the collation of identity `under`. None: the engine has no code for it.
 pub fn call_native(
     ctx: &crate::exec::ExecCtx,
     f: &crate::catalog::Function,
     args: &[crate::types::Value],
     types: &[crate::types::DataType],
+    under: Option<&str>,
 ) -> Option<crate::Result<crate::types::Value>> {
     let def = crate::sql::binder::Binder::native_def(f)?;
+    let coll = under.and_then(|n| crate::types::collation::by_name(&ctx.catalog(), n)).filter(|c| !c.bytewise() || !c.deterministic);
     let given: Vec<_> = types.iter().map(|t| crate::sql::expr::Expr::Const(crate::types::Value::Null, t.clone())).collect();
-    Some((def.imp)(args, &crate::sql::func::FnCtx { exec: ctx, ret: &f.ret, args: &given, coll: None }))
+    Some((def.imp)(args, &crate::sql::func::FnCtx { exec: ctx, ret: &f.ret, args: &given, coll: coll.as_deref() }))
 }
 
 /// `json_categorize_type`'s JSONTYPE_CAST for a value of an extension's native type: its
@@ -503,7 +505,7 @@ pub fn json_cast(v: &crate::types::Value, ty: &crate::types::DataType, jsonb: bo
             .find(|x| x.source == oid && x.target == target && x.method == 'f')?;
         let f = cat.functions.get(&cast.func)?.clone();
         if f.language == "c" {
-            return call_native(ctx, &f, std::slice::from_ref(v), std::slice::from_ref(ty));
+            return call_native(ctx, &f, std::slice::from_ref(v), std::slice::from_ref(ty), None);
         }
         Some(
             crate::plpgsql::call_function(ctx, &f, vec![v.clone()])

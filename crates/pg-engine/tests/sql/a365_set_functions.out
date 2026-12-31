@@ -1030,6 +1030,487 @@ ERROR P0001: three
 CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
 CONTEXT: SQL function "threes" statement 1
 
+> CREATE TABLE four AS SELECT g i FROM generate_series(1,4) g
+-- SELECT 4
+
+> ANALYZE four
+-- ANALYZE
+
+> CREATE TABLE o62 (x int)
+-- CREATE TABLE
+
+> CREATE FUNCTION sixth(b int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sixth_d(b int) RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sixth_s(b int) RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(b int, OUT p int, OUT q int) RETURNS SETOF record LANGUAGE sql AS $$SELECT g, 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> INSERT INTO o62 SELECT i FROM four, LATERAL sixth(i) WHERE i < 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> CREATE TABLE n62 AS SELECT i FROM four, LATERAL sixth(i) WHERE i < 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> UPDATE four SET i = i FROM sixth(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> DELETE FROM four USING sixth_d(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth_d" statement 1
+
+> SELECT count(*) FROM sixth(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> SELECT count(*) FROM four, LATERAL sixth(i)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> SELECT i, (SELECT count(*) FROM sixth(i)) FROM four
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> SELECT i FROM four WHERE EXISTS (SELECT FROM sixth_d(i))
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth_d" statement 1
+
+> SELECT count(*) FROM sixth_d(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth_d" statement 1
+
+> SELECT p FROM two(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "two" statement 1
+
+> SELECT count(*) FROM (SELECT p FROM two(9) LIMIT 1) x
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM o62
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM four
+count:int8
+4
+-- SELECT 1
+
+> SELECT to_regclass('n62')
+to_regclass:regclass
+NULL
+-- SELECT 1
+
+> CREATE FUNCTION same(l int, k int) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN k; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tens(p int) RETURNS TABLE (a int, b int) LANGUAGE sql VOLATILE AS $$SELECT same(1, i), 1 / (p - 2) FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION zero() RETURNS TABLE (a int, b int) LANGUAGE sql VOLATILE AS $$SELECT i, 1 / 0 FROM four WHERE i > 90$$
+-- CREATE FUNCTION
+
+> EXPLAIN (COSTS OFF) SELECT a FROM tens(2)
+QUERY PLAN:text
+Function Scan on tens
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT b FROM zero()
+QUERY PLAN:text
+Function Scan on zero
+-- EXPLAIN
+
+> SELECT CASE WHEN i > 90 THEN (SELECT max(a) FROM tens(2)) END FROM four
+case:int4
+NULL
+NULL
+NULL
+NULL
+-- SELECT 4
+
+> SELECT CASE WHEN i > 90 THEN (SELECT max(b) FROM tens(2)) END FROM four
+case:int4
+NULL
+NULL
+NULL
+NULL
+-- SELECT 4
+
+> SELECT CASE WHEN i > 90 THEN (SELECT max(b) FROM zero()) END FROM four
+case:int4
+NULL
+NULL
+NULL
+NULL
+-- SELECT 4
+
+> SELECT a FROM tens(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "tens" statement 1
+
+> SELECT count(*) FROM tens(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "tens" statement 1
+
+> SELECT a FROM zero()
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero" statement 1
+
+> SELECT count(*) FROM zero()
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero" statement 1
+
+> SELECT count(*) FROM tens(3)
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(*) FROM four, zero() WHERE i > 90
+count:int8
+0
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM zero()) FROM four WHERE i < 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero" statement 1
+
+> CREATE FUNCTION im(k int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 'im %', k; RETURN 6 / (k - 2); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION il(k int) RETURNS int IMMUTABLE LANGUAGE sql AS $$SELECT 6 / (k - 2)$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT CASE WHEN i > 90 THEN im(2) ELSE i END FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_w() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$INSERT INTO o62 SELECT CASE WHEN i > 90 THEN im(2) ELSE i END FROM four RETURNING x$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_a(p int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT CASE WHEN i > 90 THEN im(p) ELSE i END FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_l() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT i FROM four WHERE i > 90 AND il(2) > 0 LIMIT 0$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_o() RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT i FROM four WHERE i > 0 OR im(2) > 0$$
+-- CREATE FUNCTION
+
+> TRUNCATE o62
+-- TRUNCATE TABLE
+
+> SELECT * FROM arm()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm" statement 1
+
+> SELECT * FROM arm_w()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_w" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm_w" statement 1
+
+> SELECT * FROM arm_a(2)
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_a" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm_a" statement 1
+
+> SELECT * FROM arm_l()
+ERROR 22012: division by zero
+CONTEXT: SQL function "il" statement 1
+CONTEXT: SQL function "arm_l" statement 1
+
+> SELECT count(*) FROM arm_o()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_o" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm_o" statement 1
+
+> INSERT INTO o62 SELECT * FROM arm()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm" statement 1
+
+> CREATE TABLE n62 AS SELECT * FROM arm()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm" statement 1
+
+> SELECT count(*) FROM o62
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM arm_a(3)
+NOTICE 00000: im 3
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_a" statement 1
+count:int8
+4
+-- SELECT 1
+
+> CREATE FUNCTION big() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT coalesce(greatest(2, 0), 1 / 0) + coalesce((ARRAY[7, 8])[1], 1 / 0) FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION zero_a(p int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT 1 / (p - 2) FROM four$$
+-- CREATE FUNCTION
+
+> CREATE TABLE no62 (i int)
+-- CREATE TABLE
+
+> ANALYZE no62
+-- ANALYZE
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT DISTINCT * FROM big()
+big:int4
+9
+-- SELECT 1
+
+> SELECT count(*) FROM no62 LEFT JOIN zero() z ON z.a = i
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM no62 LEFT JOIN zero_a(2) z ON z = i
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM four LEFT JOIN zero_a(2) z ON z = i
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero_a" statement 1
+
+> SELECT * FROM zero() LIMIT 0
+a:int4 | b:int4
+-- SELECT 0
+
+> SELECT * FROM zero_a(2) LIMIT 0
+zero_a:int4
+-- SELECT 0
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> DELETE FROM four USING (SELECT 1) x LEFT JOIN (SELECT 1 z WHERE il(2) > 0) s ON false
+ERROR 22012: division by zero
+CONTEXT: SQL function "il" statement 1
+
+> INSERT INTO o62 SELECT i FROM four LEFT JOIN (SELECT 1 z WHERE il(2) > 0) s ON false
+ERROR 22012: division by zero
+CONTEXT: SQL function "il" statement 1
+
+> SELECT count(*) FROM four
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(*) FROM o62
+count:int8
+0
+-- SELECT 1
+
+> CREATE TABLE rate62 (v int)
+-- CREATE TABLE
+
+> INSERT INTO rate62 VALUES (0)
+-- INSERT 0 1
+
+> CREATE FUNCTION per(k int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN k / (SELECT v FROM rate62); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION priced() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT per(6) + i FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION priced_a(p int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT per(6) + i + p FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION priced_c() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT CASE WHEN i > 90 THEN per(6) ELSE i END FROM four$$
+-- CREATE FUNCTION
+
+> PREPARE p1 AS SELECT * FROM priced()
+-- PREPARE
+
+> PREPARE p2 AS SELECT * FROM priced_a(1)
+-- PREPARE
+
+> PREPARE p3 AS SELECT count(*) FROM priced_c()
+-- PREPARE
+
+> EXECUTE p1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "k / (SELECT v FROM rate62)"
+CONTEXT: PL/pgSQL function per(integer) line 1 at RETURN
+CONTEXT: SQL function "priced" statement 1
+
+> EXECUTE p2
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "k / (SELECT v FROM rate62)"
+CONTEXT: PL/pgSQL function per(integer) line 1 at RETURN
+CONTEXT: SQL function "priced_a" statement 1
+
+> EXECUTE p3
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "k / (SELECT v FROM rate62)"
+CONTEXT: PL/pgSQL function per(integer) line 1 at RETURN
+CONTEXT: SQL function "priced_c" statement 1
+
+> EXECUTE p1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "k / (SELECT v FROM rate62)"
+CONTEXT: PL/pgSQL function per(integer) line 1 at RETURN
+CONTEXT: SQL function "priced" statement 1
+
+> EXECUTE p3
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "k / (SELECT v FROM rate62)"
+CONTEXT: PL/pgSQL function per(integer) line 1 at RETURN
+CONTEXT: SQL function "priced_c" statement 1
+
+> UPDATE rate62 SET v = 2
+-- UPDATE 1
+
+> EXECUTE p1
+priced:int4
+4
+5
+6
+7
+-- SELECT 4
+
+> EXECUTE p2
+priced_a:int4
+5
+6
+7
+8
+-- SELECT 4
+
+> EXECUTE p3
+count:int8
+4
+-- SELECT 1
+
+> UPDATE rate62 SET v = 0
+-- UPDATE 1
+
+> EXECUTE p1
+priced:int4
+4
+5
+6
+7
+-- SELECT 4
+
+> EXECUTE p3
+count:int8
+4
+-- SELECT 1
+
+> UPDATE rate62 SET v = 3
+-- UPDATE 1
+
+> EXECUTE p1
+priced:int4
+4
+5
+6
+7
+-- SELECT 4
+
+> EXECUTE p2
+priced_a:int4
+4
+5
+6
+7
+-- SELECT 4
+
+> DEALLOCATE p1
+-- DEALLOCATE
+
+> DEALLOCATE p2
+-- DEALLOCATE
+
+> DEALLOCATE p3
+-- DEALLOCATE
+
+> CREATE FUNCTION per_b(k int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN k / current_setting('a365.rate')::int; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION priced_b() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT per_b(6) + i FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION price_loop() RETURNS text LANGUAGE plpgsql AS $$DECLARE r text := ''; n bigint; BEGIN FOR k IN 0..3 LOOP PERFORM set_config('a365.rate', k::text, false); BEGIN SELECT sum(x) INTO n FROM priced_b() x; r := r || n || ' '; EXCEPTION WHEN division_by_zero THEN r := r || 'failed '; END; END LOOP; RETURN r; END$$
+-- CREATE FUNCTION
+
+> SELECT price_loop()
+price_loop:text
+failed 34 34 34 
+-- SELECT 1
+
+> SELECT price_loop()
+price_loop:text
+34 34 34 34 
+-- SELECT 1
+
+> SELECT count(*) FROM sixth_s(2)
+count:int8
+4
+-- SELECT 1
+
+> INSERT INTO o62 SELECT i FROM four, LATERAL sixth_s(i) WHERE i < 3
+-- INSERT 0 8
+
+> SELECT count(*) FROM o62
+count:int8
+8
+-- SELECT 1
+
+> SELECT i, (SELECT count(*) FROM sixth_s(i)) FROM four
+i:int4 | count:int8
+1 | 4
+2 | 4
+3 | 4
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM sixth_s(2)
+ERROR 22012: division by zero
+
 > SET client_min_messages = error
 -- SET
 

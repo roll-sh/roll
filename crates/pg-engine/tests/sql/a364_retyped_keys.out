@@ -1,0 +1,765 @@
+> CREATE TABLE kr (a int PRIMARY KEY, b int, UNIQUE (a, b))
+-- CREATE TABLE
+
+> INSERT INTO kr VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> CREATE TABLE kt (a int CONSTRAINT k1 REFERENCES kr, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO kt VALUES (1, 1, 1), (2, 2, 2), (NULL, 3, 3)
+-- INSERT 0 3
+
+> ALTER TABLE kt ALTER a TYPE bigint USING 7
+ERROR 23503: insert or update on table "kt" violates foreign key constraint "k1"
+DETAIL: Key (a)=(7) is not present in table "kr".
+OBJECTS: schema=public table=kt constraint=k1
+
+> ALTER TABLE kt ALTER a TYPE int USING 7
+ERROR 23503: insert or update on table "kt" violates foreign key constraint "k1"
+DETAIL: Key (a)=(7) is not present in table "kr".
+OBJECTS: schema=public table=kt constraint=k1
+
+> ALTER TABLE kt ALTER a TYPE bigint USING 3 - a
+-- ALTER TABLE
+
+> ALTER TABLE kt ALTER a TYPE bigint USING 7, ALTER b TYPE bigint
+ERROR 23503: insert or update on table "kt" violates foreign key constraint "k1"
+DETAIL: Key (a)=(7) is not present in table "kr".
+OBJECTS: schema=public table=kt constraint=k1
+
+> ALTER TABLE kt ALTER b TYPE bigint USING 7, ALTER c TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE kr ALTER a TYPE bigint USING a + 100
+ERROR 23503: insert or update on table "kt" violates foreign key constraint "k1"
+DETAIL: Key (a)=(2) is not present in table "kr".
+OBJECTS: schema=public table=kt constraint=k1
+
+> ALTER TABLE kr ALTER a TYPE int USING 3 - a
+-- ALTER TABLE
+
+> ALTER TABLE kr ALTER b TYPE bigint USING b + 100
+-- ALTER TABLE
+
+> ALTER TABLE kt ADD CONSTRAINT k2 FOREIGN KEY (a, c) REFERENCES kr (a, b) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE kt DROP CONSTRAINT k2, ALTER c TYPE int USING 5
+-- ALTER TABLE
+
+> ALTER TABLE kt ADD CONSTRAINT k2 FOREIGN KEY (a, c) REFERENCES kr (a, b) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE kt ALTER c TYPE bigint USING 6
+-- ALTER TABLE
+
+> ALTER TABLE kt ALTER a TYPE int USING NULL
+-- ALTER TABLE
+
+> SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'kt'::regclass ORDER BY 1
+conname:name | convalidated:bool
+k1 | t
+k2 | f
+-- SELECT 2
+
+> SELECT * FROM kt ORDER BY b, c
+a:int4 | b:int8 | c:int8
+NULL | 7 | 6
+NULL | 7 | 6
+NULL | 7 | 6
+-- SELECT 3
+
+> DROP TABLE kt, kr
+-- DROP TABLE
+
+> CREATE TABLE kn (a numeric PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO kn VALUES (1.4)
+-- INSERT 0 1
+
+> CREATE TABLE km (a numeric REFERENCES kn)
+-- CREATE TABLE
+
+> INSERT INTO km VALUES (1.4)
+-- INSERT 0 1
+
+> ALTER TABLE km ALTER a TYPE int
+ERROR 23503: insert or update on table "km" violates foreign key constraint "km_a_fkey"
+DETAIL: Key (a)=(1) is not present in table "kn".
+OBJECTS: schema=public table=km constraint=km_a_fkey
+
+> ALTER TABLE kn ALTER a TYPE numeric(5, 0)
+ERROR 23503: insert or update on table "km" violates foreign key constraint "km_a_fkey"
+DETAIL: Key (a)=(1.4) is not present in table "kn".
+OBJECTS: schema=public table=km constraint=km_a_fkey
+
+> ALTER TABLE km ALTER a TYPE numeric(9, 3)
+-- ALTER TABLE
+
+> DROP TABLE km, kn
+-- DROP TABLE
+
+> CREATE TABLE ks (a int PRIMARY KEY, p int, x int, y int, UNIQUE (a, p), CONSTRAINT kf FOREIGN KEY (x, y) REFERENCES ks (a, p) MATCH FULL)
+-- CREATE TABLE
+
+> INSERT INTO ks VALUES (1, 1, NULL, NULL), (2, 2, 1, 1)
+-- INSERT 0 2
+
+> ALTER TABLE ks ALTER y TYPE bigint USING NULL
+ERROR 23503: insert or update on table "ks" violates foreign key constraint "kf"
+DETAIL: MATCH FULL does not allow mixing of null and nonnull key values.
+OBJECTS: schema=public table=ks constraint=kf
+
+> ALTER TABLE ks ALTER y TYPE bigint USING 1, ALTER x TYPE bigint USING 1
+-- ALTER TABLE
+
+> ALTER TABLE ks ALTER p TYPE bigint USING 3
+ERROR 23503: insert or update on table "ks" violates foreign key constraint "kf"
+DETAIL: Key (x, y)=(1, 1) is not present in table "ks".
+OBJECTS: schema=public table=ks constraint=kf
+
+> CREATE TABLE ks2 (a int PRIMARY KEY, p int CONSTRAINT kp REFERENCES ks2)
+-- CREATE TABLE
+
+> INSERT INTO ks2 VALUES (1, NULL), (2, 1)
+-- INSERT 0 2
+
+> ALTER TABLE ks2 ALTER p TYPE bigint USING p + 5
+ERROR 23503: insert or update on table "ks2" violates foreign key constraint "kp"
+DETAIL: Key (p)=(6) is not present in table "ks2".
+OBJECTS: schema=public table=ks2 constraint=kp
+
+> ALTER TABLE ks2 ALTER a TYPE bigint USING a + 5
+ERROR 23503: insert or update on table "ks2" violates foreign key constraint "kp"
+DETAIL: Key (p)=(1) is not present in table "ks2".
+OBJECTS: schema=public table=ks2 constraint=kp
+
+> ALTER TABLE ks2 ALTER a TYPE bigint USING a + 5, ALTER p TYPE bigint USING p + 5
+-- ALTER TABLE
+
+> ALTER TABLE ks2 ALTER p TYPE bigint USING 9, DROP CONSTRAINT kp
+-- ALTER TABLE
+
+> SELECT * FROM ks2 ORDER BY a
+a:int8 | p:int8
+6 | 9
+7 | 9
+-- SELECT 2
+
+> DROP TABLE IF EXISTS ks, ks2
+-- DROP TABLE
+
+> CREATE TABLE kpr (a int PRIMARY KEY) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE kpr1 PARTITION OF kpr FOR VALUES FROM (0) TO (10)
+-- CREATE TABLE
+
+> CREATE TABLE kpr2 PARTITION OF kpr FOR VALUES FROM (10) TO (20)
+-- CREATE TABLE
+
+> INSERT INTO kpr VALUES (1), (11)
+-- INSERT 0 2
+
+> CREATE TABLE kpt (a int, d int CONSTRAINT kd REFERENCES kpr) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE kpt1 PARTITION OF kpt FOR VALUES IN (1)
+-- CREATE TABLE
+
+> CREATE TABLE kpt2 (d int, a int)
+-- CREATE TABLE
+
+> ALTER TABLE kpt ATTACH PARTITION kpt2 DEFAULT
+-- ALTER TABLE
+
+> INSERT INTO kpt VALUES (1, 1), (2, 11)
+-- INSERT 0 2
+
+> ALTER TABLE kpt ALTER d TYPE bigint USING d + 1
+ERROR 23503: insert or update on table "kpt1" violates foreign key constraint "kd"
+DETAIL: Key (d)=(2) is not present in table "kpr".
+OBJECTS: schema=public table=kpt1 constraint=kd
+
+> ALTER TABLE kpt ALTER d TYPE bigint USING 12 - d
+-- ALTER TABLE
+
+> ALTER TABLE kpt ALTER d TYPE bigint USING NULL
+-- ALTER TABLE
+
+> SELECT tableoid::regclass, * FROM kpt ORDER BY a
+tableoid:regclass | a:int4 | d:int8
+kpt1 | 1 | NULL
+kpt2 | 2 | NULL
+-- SELECT 2
+
+> DROP TABLE kpt, kpr
+-- DROP TABLE
+
+> CREATE TABLE kq (a int, b int UNIQUE)
+-- CREATE TABLE
+
+> INSERT INTO kq VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> CREATE TABLE kqt (a int, d int CONSTRAINT kd REFERENCES kq (b)) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE kqt1 PARTITION OF kqt FOR VALUES IN (1)
+-- CREATE TABLE
+
+> CREATE TABLE kqt2 PARTITION OF kqt DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO kqt VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> ALTER TABLE kq ALTER b TYPE bigint USING b + 1
+ERROR 23503: insert or update on table "kqt1" violates foreign key constraint "kd"
+DETAIL: Key (d)=(1) is not present in table "kq".
+OBJECTS: schema=public table=kqt1 constraint=kd
+
+> ALTER TABLE kq ALTER a TYPE bigint USING a + 1
+-- ALTER TABLE
+
+> ALTER TABLE kq ALTER b TYPE bigint USING 3 - b
+-- ALTER TABLE
+
+> DROP TABLE kqt, kq
+-- DROP TABLE
+
+> CREATE TABLE kx (a numeric, b numeric, c numeric, CONSTRAINT xa EXCLUDE USING btree (a WITH =), CONSTRAINT xb EXCLUDE USING btree (b WITH =) WHERE (c > 0))
+-- CREATE TABLE
+
+> INSERT INTO kx VALUES (1.1, 1.1, 1), (1.2, 1.2, 2), (3, 1.2, -1)
+-- INSERT 0 3
+
+> ALTER TABLE kx ALTER a TYPE int
+ERROR 23P01: could not create exclusion constraint "xa"
+DETAIL: Key (a)=(1) conflicts with key (a)=(1).
+OBJECTS: schema=public table=kx constraint=xa
+
+> ALTER TABLE kx ALTER a TYPE numeric USING 1
+ERROR 23P01: could not create exclusion constraint "xa"
+DETAIL: Key (a)=(1) conflicts with key (a)=(1).
+OBJECTS: schema=public table=kx constraint=xa
+
+> ALTER TABLE kx ALTER b TYPE int
+ERROR 23P01: could not create exclusion constraint "xb"
+DETAIL: Key (b)=(1) conflicts with key (b)=(1).
+OBJECTS: schema=public table=kx constraint=xb
+
+> ALTER TABLE kx ALTER c TYPE int USING 1
+ERROR 23P01: could not create exclusion constraint "xb"
+DETAIL: Key (b)=(1.2) conflicts with key (b)=(1.2).
+OBJECTS: schema=public table=kx constraint=xb
+
+> ALTER TABLE kx ALTER c TYPE int USING -1
+-- ALTER TABLE
+
+> ALTER TABLE kx ALTER b TYPE int USING 1
+-- ALTER TABLE
+
+> SELECT * FROM kx ORDER BY a
+a:numeric | b:int4 | c:int4
+1.1 | 1 | -1
+1.2 | 1 | -1
+3 | 1 | -1
+-- SELECT 3
+
+> DROP TABLE kx
+-- DROP TABLE
+
+> CREATE TABLE ko (a int4range, v daterange, PRIMARY KEY (a, v WITHOUT OVERLAPS))
+-- CREATE TABLE
+
+> INSERT INTO ko VALUES ('[1,2)', '[2026-01-01,2026-02-01)'), ('[1,2)', '[2026-02-01,2026-03-01)')
+-- INSERT 0 2
+
+> CREATE TABLE koc (a int4range, v daterange, CONSTRAINT kof FOREIGN KEY (a, PERIOD v) REFERENCES ko)
+-- CREATE TABLE
+
+> INSERT INTO koc VALUES ('[1,2)', '[2026-01-15,2026-02-15)')
+-- INSERT 0 1
+
+> ALTER TABLE ko ALTER v TYPE daterange USING daterange('2026-01-01', '2026-03-01')
+ERROR 23P01: could not create exclusion constraint "ko_pkey"
+DETAIL: Key (a, v)=([1,2), [2026-01-01,2026-03-01)) conflicts with key (a, v)=([1,2), [2026-01-01,2026-03-01)).
+OBJECTS: schema=public table=ko constraint=ko_pkey
+
+> ALTER TABLE koc ALTER v TYPE daterange USING daterange('2026-01-01', '2026-04-01')
+ERROR 23503: insert or update on table "koc" violates foreign key constraint "kof"
+DETAIL: Key (a, v)=([1,2), [2026-01-01,2026-04-01)) is not present in table "ko".
+OBJECTS: schema=public table=koc constraint=kof
+
+> ALTER TABLE koc ALTER v TYPE daterange USING daterange('2026-01-01', '2026-03-01')
+-- ALTER TABLE
+
+> DROP TABLE koc, ko
+-- DROP TABLE
+
+> CREATE COLLATION kci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE ke (a text, b text, CONSTRAINT ea EXCLUDE USING btree (a WITH =), CONSTRAINT eb EXCLUDE USING btree (b WITH =) WHERE (a > ''))
+-- CREATE TABLE
+
+> INSERT INTO ke VALUES ('ab', 'cd'), ('ab ', 'CD'), ('x', 'cd ')
+-- INSERT 0 3
+
+> ALTER TABLE ke ALTER a TYPE bpchar
+ERROR 23P01: could not create exclusion constraint "ea"
+DETAIL: Key (a)=(ab) conflicts with key (a)=(ab ).
+OBJECTS: schema=public table=ke constraint=ea
+
+> ALTER TABLE ke ALTER b TYPE bpchar
+ERROR 23P01: could not create exclusion constraint "eb"
+DETAIL: Key (b)=(cd) conflicts with key (b)=(cd ).
+OBJECTS: schema=public table=ke constraint=eb
+
+> ALTER TABLE ke ALTER a TYPE text COLLATE kci
+-- ALTER TABLE
+
+> ALTER TABLE ke ALTER b TYPE varchar, ALTER a TYPE varchar
+-- ALTER TABLE
+
+> ALTER TABLE ke ALTER a TYPE text COLLATE "C"
+-- ALTER TABLE
+
+> DROP TABLE ke
+-- DROP TABLE
+
+> CREATE TABLE kcr (a text COLLATE kci PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO kcr VALUES ('ab')
+-- INSERT 0 1
+
+> CREATE TABLE kct (a text COLLATE kci CONSTRAINT kc REFERENCES kcr)
+-- CREATE TABLE
+
+> INSERT INTO kct VALUES ('AB')
+-- INSERT 0 1
+
+> ALTER TABLE kct ALTER a TYPE text COLLATE "C"
+ERROR 42P21: foreign key constraint "kc" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "kci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> ALTER TABLE kcr ALTER a TYPE text COLLATE "C"
+ERROR 42P21: foreign key constraint "kc" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "kci" and "C".  If either collation is nondeterministic, then both collations have to be the same.
+
+> ALTER TABLE kct ALTER a TYPE varchar COLLATE kci
+-- ALTER TABLE
+
+> ALTER TABLE kct ALTER a TYPE int USING 1
+ERROR 42804: foreign key constraint "kc" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table are of incompatible types: integer and text.
+
+> ALTER TABLE kct DROP CONSTRAINT kc, ALTER a TYPE text COLLATE "C"
+-- ALTER TABLE
+
+> DROP TABLE kct, kcr
+-- DROP TABLE
+
+> CREATE TABLE kcs (a text COLLATE kci PRIMARY KEY, b text COLLATE kci CONSTRAINT kc REFERENCES kcs)
+-- CREATE TABLE
+
+> INSERT INTO kcs VALUES ('ab', 'AB')
+-- INSERT 0 1
+
+> ALTER TABLE kcs ALTER a TYPE text COLLATE "C", ALTER b TYPE text COLLATE "C"
+ERROR 23503: insert or update on table "kcs" violates foreign key constraint "kc"
+DETAIL: Key (b)=(AB) is not present in table "kcs".
+OBJECTS: schema=public table=kcs constraint=kc
+
+> ALTER TABLE kcs ALTER a TYPE varchar COLLATE kci, ALTER b TYPE varchar COLLATE kci
+-- ALTER TABLE
+
+> UPDATE kcs SET b = 'ab'
+-- UPDATE 1
+
+> ALTER TABLE kcs ALTER a TYPE text COLLATE "C", ALTER b TYPE text COLLATE "C"
+-- ALTER TABLE
+
+> DROP TABLE kcs
+-- DROP TABLE
+
+> CREATE TABLE kbr (a bpchar PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO kbr VALUES ('ab')
+-- INSERT 0 1
+
+> CREATE TABLE kbt (a bpchar CONSTRAINT kb REFERENCES kbr)
+-- CREATE TABLE
+
+> INSERT INTO kbt VALUES ('ab ')
+-- INSERT 0 1
+
+> ALTER TABLE kbt ALTER a TYPE text
+-- ALTER TABLE
+
+> ALTER TABLE kbt ALTER a TYPE varchar
+-- ALTER TABLE
+
+> DROP TABLE kbt, kbr
+-- DROP TABLE
+
+> CREATE TABLE kir (a bigint PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO kir VALUES (-1)
+-- INSERT 0 1
+
+> CREATE TABLE kit (a int CONSTRAINT ki REFERENCES kir)
+-- CREATE TABLE
+
+> INSERT INTO kit VALUES (-1)
+-- INSERT 0 1
+
+> ALTER TABLE kit ALTER a TYPE oid
+ERROR 42804: foreign key constraint "ki" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table are of incompatible types: oid and bigint.
+
+> DROP TABLE kit, kir
+-- DROP TABLE
+
+> CREATE TABLE kvr (a varchar(5) PRIMARY KEY, n numeric(6, 2) UNIQUE)
+-- CREATE TABLE
+
+> CREATE TABLE kvt (a varchar(5) CONSTRAINT kv REFERENCES kvr, n numeric(6, 2) CONSTRAINT kw REFERENCES kvr (n))
+-- CREATE TABLE
+
+> SET session_replication_role = replica
+-- SET
+
+> INSERT INTO kvt VALUES ('zz', 1.25)
+-- INSERT 0 1
+
+> RESET session_replication_role
+-- RESET
+
+> ALTER TABLE kvt ALTER a TYPE varchar(9)
+-- ALTER TABLE
+
+> ALTER TABLE kvt ALTER a TYPE text
+-- ALTER TABLE
+
+> ALTER TABLE kvt ALTER a TYPE text COLLATE "C"
+-- ALTER TABLE
+
+> ALTER TABLE kvt ALTER n TYPE numeric(9, 2)
+-- ALTER TABLE
+
+> ALTER TABLE kvr ALTER a TYPE text, ALTER n TYPE numeric
+-- ALTER TABLE
+
+> ALTER TABLE kvt ALTER n TYPE numeric(9, 1)
+ERROR 23503: insert or update on table "kvt" violates foreign key constraint "kw"
+DETAIL: Key (n)=(1.3) is not present in table "kvr".
+OBJECTS: schema=public table=kvt constraint=kw
+
+> ALTER TABLE kvt ALTER a TYPE bpchar
+ERROR 23503: insert or update on table "kvt" violates foreign key constraint "kv"
+DETAIL: Key (a)=(zz) is not present in table "kvr".
+OBJECTS: schema=public table=kvt constraint=kv
+
+> SELECT * FROM kvt
+a:text | n:numeric
+zz | 1.25
+-- SELECT 1
+
+> DROP TABLE kvt, kvr
+-- DROP TABLE
+
+> DROP COLLATION kci
+-- DROP COLLATION
+
+> CREATE TYPE kty AS (a varchar(5), b int)
+-- CREATE TYPE
+
+> CREATE TABLE ktt OF kty
+-- CREATE TABLE
+
+> CREATE TABLE ktr (a varchar(5) PRIMARY KEY, b int UNIQUE)
+-- CREATE TABLE
+
+> INSERT INTO ktr VALUES ('ab', 1)
+-- INSERT 0 1
+
+> INSERT INTO ktt VALUES ('ab', 1)
+-- INSERT 0 1
+
+> ALTER TABLE ktt ADD CONSTRAINT kt1 FOREIGN KEY (a) REFERENCES ktr, ADD CONSTRAINT kt2 FOREIGN KEY (b) REFERENCES ktr (b)
+-- ALTER TABLE
+
+> ALTER TYPE kty ALTER ATTRIBUTE b TYPE text CASCADE
+ERROR 42804: foreign key constraint "kt2" cannot be implemented
+DETAIL: Key columns "b" of the referencing table and "b" of the referenced table are of incompatible types: text and integer.
+
+> ALTER TYPE kty ALTER ATTRIBUTE a TYPE int CASCADE
+ERROR 42804: column "a" cannot be cast automatically to type integer
+HINT: You might need to specify "USING a::integer".
+
+> ALTER TYPE kty ALTER ATTRIBUTE b TYPE bigint CASCADE
+-- ALTER TYPE
+
+> DELETE FROM ktr
+ERROR 23503: update or delete on table "ktr" violates foreign key constraint "kt1" on table "ktt"
+DETAIL: Key (a)=(ab) is still referenced from table "ktt".
+OBJECTS: schema=public table=ktt constraint=kt1
+
+> SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'ktt'::regclass ORDER BY 1
+conname:name | convalidated:bool
+kt1 | t
+kt2 | t
+-- SELECT 2
+
+> DROP TABLE ktt, ktr
+-- DROP TABLE
+
+> DROP TYPE kty
+-- DROP TYPE
+
+> CREATE TABLE lr (a int PRIMARY KEY) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE lr1 PARTITION OF lr FOR VALUES FROM (0) TO (10)
+-- CREATE TABLE
+
+> CREATE TABLE lr2 PARTITION OF lr DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE lt (a int, d int CONSTRAINT lk REFERENCES lr) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE lt1 PARTITION OF lt DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE li (a int UNIQUE, b int, c varchar(3) UNIQUE)
+-- CREATE TABLE
+
+> CREATE TABLE li1 () INHERITS (li)
+-- CREATE TABLE
+
+> CREATE TABLE lj (a int REFERENCES li (a), c varchar(3) REFERENCES li (c))
+-- CREATE TABLE
+
+> CREATE TABLE lj1 () INHERITS (lj)
+-- CREATE TABLE
+
+> CREATE TABLE ln (a int)
+-- CREATE TABLE
+
+> ALTER TABLE ln ADD FOREIGN KEY (a) REFERENCES li (a) NOT VALID
+-- ALTER TABLE
+
+> CREATE VIEW held AS SELECT string_agg(c.relname, ' ' ORDER BY c.relname) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE l.pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' AND relkind IN ('r', 'p') AND relnamespace = 'public'::regnamespace
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE lt ALTER d TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+lr lr1 lr2 lt lt1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE li ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li li1 lj ln
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE li ALTER b TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li li1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE li ALTER c TYPE varchar(5)
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li li1 lj
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE lj ALTER c TYPE varchar(5)
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li lj lj1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE ln ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li ln
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP VIEW held
+-- DROP VIEW
+
+> DROP TABLE lt, lr, ln, lj, li CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table li1
+DETAIL: drop cascades to table lj1
+-- DROP TABLE
+
+> CREATE TABLE ger (a int PRIMARY KEY, g int GENERATED ALWAYS AS (a + 1) STORED UNIQUE)
+-- CREATE TABLE
+
+> CREATE TABLE get (b int, h int GENERATED ALWAYS AS (b + 1) STORED CONSTRAINT gk REFERENCES ger (g), CONSTRAINT gx EXCLUDE USING btree (h WITH =))
+-- CREATE TABLE
+
+> INSERT INTO ger VALUES (1), (2)
+-- INSERT 0 2
+
+> INSERT INTO get VALUES (1), (2)
+-- INSERT 0 2
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (b + 5)
+ERROR 23503: insert or update on table "get" violates foreign key constraint "gk"
+DETAIL: Key (h)=(6) is not present in table "ger".
+OBJECTS: schema=public table=get constraint=gk
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (2)
+ERROR 23P01: could not create exclusion constraint "gx"
+DETAIL: Key (h)=(2) conflicts with key (h)=(2).
+OBJECTS: schema=public table=get constraint=gx
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (4 - b)
+-- ALTER TABLE
+
+> ALTER TABLE ger ALTER g SET EXPRESSION AS (a + 5)
+ERROR 23503: insert or update on table "get" violates foreign key constraint "gk"
+DETAIL: Key (h)=(3) is not present in table "ger".
+OBJECTS: schema=public table=get constraint=gk
+
+> ALTER TABLE ger ALTER g SET EXPRESSION AS (4 - a)
+-- ALTER TABLE
+
+> SELECT * FROM get ORDER BY b
+b:int4 | h:int4
+1 | 3
+2 | 2
+-- SELECT 2
+
+> CREATE VIEW held AS SELECT string_agg(c.relname, ' ' ORDER BY c.relname) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE l.pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' AND relkind IN ('r', 'p') AND relnamespace = 'public'::regnamespace
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (b + 1)
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+ger get
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP VIEW held
+-- DROP VIEW
+
+> DROP TABLE get, ger
+-- DROP TABLE
+
+> CREATE ROLE a364_refers
+-- CREATE ROLE
+
+> GRANT CREATE ON SCHEMA public TO a364_refers
+-- GRANT
+
+> CREATE TABLE kpm (a int PRIMARY KEY)
+-- CREATE TABLE
+
+> GRANT REFERENCES, SELECT ON kpm TO a364_refers
+-- GRANT
+
+> SET ROLE a364_refers
+-- SET
+
+> CREATE TABLE kpn (a int REFERENCES kpm, b int)
+-- CREATE TABLE
+
+> ALTER TABLE kpn ALTER a TYPE bigint
+-- ALTER TABLE
+
+> RESET ROLE
+-- RESET
+
+> REVOKE REFERENCES ON kpm FROM a364_refers
+-- REVOKE
+
+> SET ROLE a364_refers
+-- SET
+
+> ALTER TABLE kpn ALTER a TYPE int
+ERROR 42501: permission denied for table kpm
+
+> ALTER TABLE kpn ALTER b TYPE bigint
+-- ALTER TABLE
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE kpn, kpm
+-- DROP TABLE
+
+> REVOKE CREATE ON SCHEMA public FROM a364_refers
+-- REVOKE
+
+> DROP ROLE a364_refers
+-- DROP ROLE
+

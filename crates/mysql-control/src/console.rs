@@ -1,6 +1,7 @@
 //! `query`'s SQL (docs/mysql/http-api.md): a session of its own for each request, and its results
 //! as JSON has them.
 
+use crate::held::Room;
 use crate::sql::{Answer, Column, Params, Query, Rows, Statement, Value as Out, Warning, refused};
 use budget::cores::{Gate, Runs, Timed};
 use mysql_engine::{Access, Done, Engine, Login, Param, Session, Sink};
@@ -13,6 +14,8 @@ use tokio::sync::oneshot;
 
 /// The rows of all of a query's results together; those after it are left out.
 pub const ANSWER_BYTES: usize = 8 << 20;
+/// And their warnings.
+const WARNING_BYTES: usize = 1 << 20;
 /// For all of a query's statements together.
 pub const TIME: Duration = Duration::from_secs(30);
 /// How long what was stopped has to say what became of it: a commit on its way is waited for.
@@ -24,17 +27,17 @@ pub(crate) const MOVING: &str = "the database is moving to another node; try aga
 /// The session has a task of its own, which nobody drops: a request is dropped wherever it is when its client goes, and a
 /// statement may only end where it looks whether it is to. (An ALTER TABLE that is stored corrects what this node knows of the
 /// table after that, and until then nobody else may use it.) When nobody waits any more it's killed, as a client's is.
-pub(crate) async fn run(engine: Arc<Engine>, runs: Arc<Runs>, q: Query, kept: impl Send + 'static, moved: impl Future<Output = ()> + Send + 'static) -> Result<Answer> {
+pub(crate) async fn run(engine: Arc<Engine>, runs: Arc<Runs>, q: Query, room: Room, kept: impl Send + 'static, moved: impl Future<Output = ()> + Send + 'static) -> Result<(Answer, Room)> {
     let (asks, answer) = oneshot::channel();
     tokio::spawn(async move {
-        session(&engine, runs, q, moved, asks).await;
+        session(&engine, runs, q, room, moved, asks).await;
         drop(kept);
     });
     // (It panicked, nobody knows where.)
     answer.await.unwrap_or_else(|_| Err(tenant_control::Error::Uncertain(BROKE_OFF.into())))
 }
 
-async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: impl Future<Output = ()>, mut asks: oneshot::Sender<Result<Answer>>) {
+async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, mut room: Room, moved: impl Future<Output = ()>, mut asks: oneshot::Sender<Result<(Answer, Room)>>) {
     let began = Instant::now();
     let login = Login {
         connection_id: u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1,
@@ -63,11 +66,12 @@ async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: impl Fu
     let killer = session.killer();
     // It shares the node's cores as a client's statements do.
     killer.computes(runs.clone());
-    let work = Box::pin(async {
-        let results = all(&mut session, &q).await;
+    let asked = Asked::of(&q);
+    let work = Box::pin(async move {
+        let results = all(&mut session, q, &mut room).await;
         // Rolls back what an error left open.
         session.end().await;
-        results
+        results.map(|r| (r, room))
     });
     let mut work = Timed::new(&runs, None, Gate::new(&runs, work));
     let (results, stopped) = tokio::select! {
@@ -85,8 +89,8 @@ async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: impl Fu
         }
     };
     let whole = results.is_some();
-    let results = results.unwrap_or_else(|| Err(Failed(0, Error::new(1053, UNSURE)))).map_err(|e| failed(&q, e, stopped));
-    let _ = asks.send(results.map(|results| Answer { results, ms: began.elapsed().as_secs_f64() * 1e3 }));
+    let results = results.unwrap_or_else(|| Err(Failed(0, Error::new(1053, UNSURE)))).map_err(|e| failed(asked, e, stopped));
+    let _ = asks.send(results.map(|(results, room)| (Answer { results, ms: began.elapsed().as_secs_f64() * 1e3 }, room)));
     if !whole {
         // Nobody hears of it any more, and it goes on to its end all the same.
         let _ = work.await;
@@ -108,16 +112,29 @@ struct Failed(usize, Error);
 const BROKE_OFF: &str = "the query broke off, and what it changed may or may not be stored: look before you send it again";
 const UNSURE: &str = "the database moved to another node or its storage didn't answer, and what was just being committed may or may not be stored: look before you send it again";
 
-fn failed(q: &Query, Failed(statement, e): Failed, stopped: Option<Stopped>) -> tenant_control::Error {
+/// What a query was, once its statements are gone.
+#[derive(Clone, Copy)]
+struct Asked {
+    read_only: bool,
+    /// It commits once, at its end. (A CALL or DDL can have done so before it was stopped.)
+    undone: bool,
+}
+
+impl Asked {
+    fn of(q: &Query) -> Self {
+        let undone = q.read_only || q.statements.iter().all(|s| starts(&s.sql, &["INSERT", "REPLACE", "UPDATE", "DELETE"]) || only_reads(&s.sql));
+        Self { read_only: q.read_only, undone }
+    }
+}
+
+fn failed(q: Asked, Failed(statement, e): Failed, stopped: Option<Stopped>) -> tenant_control::Error {
     use tenant_control::Error::{Busy, Uncertain};
-    // Whether it commits once, at its end. (A CALL or DDL can have done so before it was stopped.)
-    let undone = q.read_only || q.statements.iter().all(|s| starts(&s.sql, &["INSERT", "REPLACE", "UPDATE", "DELETE"]) || only_reads(&s.sql));
     match (e.code, stopped) {
         (1053, Some(Stopped::Late)) if q.read_only => late(statement),
         (1053, _) if q.read_only => Busy(MOVING.into()),
         (1053, _) => Uncertain(UNSURE.into()),
         (1317 | 1927, Some(Stopped::Late)) => late(statement),
-        (1317 | 1927, Some(Stopped::Moved)) if undone => Busy(MOVING.into()),
+        (1317 | 1927, Some(Stopped::Moved)) if q.undone => Busy(MOVING.into()),
         (1317 | 1927, Some(Stopped::Moved)) => Uncertain(UNSURE.into()),
         _ => refused(e.message.clone(), e.code, e.sqlstate(), statement),
     }
@@ -127,46 +144,55 @@ fn late(statement: usize) -> tenant_control::Error {
     refused("Query execution was interrupted, maximum statement execution time exceeded", 3024, "HY000", statement)
 }
 
-async fn all(session: &mut Session, q: &Query) -> Result<Vec<Rows>, Failed> {
-    let together = q.statements.len() > 1;
-    let mut left = ANSWER_BYTES;
-    let mut results = Vec::with_capacity(q.statements.len());
+async fn all(session: &mut Session, q: Query, room: &mut Room) -> Result<Vec<Rows>, Failed> {
+    let count = q.statements.len();
+    let together = count > 1;
+    let mut left = Left { rows: ANSWER_BYTES, warnings: WARNING_BYTES };
+    let mut results = Vec::with_capacity(count);
     if together {
         let begin = if q.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" };
-        one(session, &Statement::new(begin), &mut left).await.map_err(|e| Failed(0, e))?;
+        one(session, Statement::new(begin), &mut left, room).await.map_err(|e| Failed(0, e))?;
     }
-    for (n, s) in q.statements.iter().enumerate() {
-        results.push(one(session, s, &mut left).await.map_err(|e| Failed(n, e))?);
+    // (Each statement is gone when it's done, and its values are only made for it.)
+    for (n, s) in q.statements.into_iter().enumerate() {
+        results.push(one(session, s, &mut left, room).await.map_err(|e| Failed(n, e))?);
     }
     if together {
-        one(session, &Statement::new("COMMIT"), &mut left).await.map_err(|e| Failed(q.statements.len() - 1, e))?;
+        one(session, Statement::new("COMMIT"), &mut left, room).await.map_err(|e| Failed(count - 1, e))?;
     }
     Ok(results)
 }
 
-/// Run a statement; `left` is how much its rows may take.
-async fn one(session: &mut Session, s: &Statement, left: &mut usize) -> mysql_types::Result<Rows> {
+/// What may still go into the answer.
+struct Left {
+    rows: usize,
+    warnings: usize,
+}
+
+/// Run a statement.
+async fn one(session: &mut Session, s: Statement, left: &mut Left, room: &mut Room) -> mysql_types::Result<Rows> {
     let mut to = Collected {
         rows: Rows::default(),
         types: Vec::new(),
-        left,
+        left: &mut left.rows,
+        room,
         only_reads: only_reads(&s.sql),
         results: 0,
         warnings: 0,
     };
     let before = session.used();
-    let ran = match &s.params {
-        Params::Positions(p) if p.is_empty() => session.execute(s.sql.as_bytes(), &mut to).await,
-        Params::Positions(p) => {
-            let params = p.iter().map(param).collect::<mysql_types::Result<_>>()?;
-            let id = session.prepare(s.sql.as_bytes()).await?.id;
-            let ran = session.execute_prepared(id, params, &mut to).await;
-            session.close_prepared(id);
-            ran
-        }
-        Params::Names(_) => Err(Error::new(1210, "Incorrect arguments to EXECUTE")),
+    let sql = axum::body::Bytes::from(s.sql);
+    let params = params(s.params)?;
+    let ran = if params.is_empty() {
+        session.execute_shared(sql, &mut to).await
+    } else {
+        let id = session.prepare(&sql).await?.id;
+        drop(sql);
+        let ran = session.execute_prepared(id, params, &mut to).await;
+        session.close_prepared(id);
+        ran
     };
-    let (mut rows, warnings, stopped) = (to.rows, to.warnings, to.only_reads);
+    let Collected { mut rows, warnings, only_reads: stopped, room: left_of, .. } = to;
     if let Err(e) = ran
         && !(rows.truncated && stopped && e.code != 1053)
     {
@@ -175,11 +201,12 @@ async fn one(session: &mut Session, s: &Statement, left: &mut usize) -> mysql_ty
     let now = session.used();
     (rows.rows_read, rows.rows_written) = ((now.rows_read - before.rows_read) as i64, (now.rows_written - before.rows_written) as i64);
     if warnings > 0 {
-        let mut room = 1 << 20;
+        let mut its = Left { rows: left.warnings, warnings: 0 };
         // (The statement is done, and maybe stored: that its warnings can't be had doesn't undo it.)
-        if let Ok(shown) = Box::pin(one(session, &Statement::new("SHOW WARNINGS"), &mut room)).await {
+        if let Ok(shown) = Box::pin(one(session, Statement::new("SHOW WARNINGS"), &mut its, left_of)).await {
             rows.warnings = shown.rows.into_iter().filter_map(warning).collect();
         }
+        left.warnings = its.rows;
     }
     Ok(rows)
 }
@@ -209,6 +236,7 @@ struct Collected<'a> {
     rows: Rows,
     types: Vec<Type>,
     left: &'a mut usize,
+    room: &'a mut Room,
     only_reads: bool,
     results: usize,
     warnings: u16,
@@ -219,7 +247,23 @@ impl Sink for Collected<'_> {
     async fn columns(&mut self, columns: &[mysql_engine::Column]) -> mysql_types::Result<()> {
         self.results += 1;
         if self.results == 1 {
-            self.rows.columns = columns.iter().map(|c| Column { name: c.name.clone(), kind: c.ty.sql() }).collect();
+            for c in columns {
+                let shown = Column { name: c.name.clone(), kind: c.ty.sql() };
+                let left = self.left.checked_sub(20 + quoted(&shown.name) + quoted(&shown.kind));
+                match (left, self.room.column(&shown)) {
+                    (Some(left), Ok(())) => {
+                        *self.left = left;
+                        self.rows.columns.push(shown);
+                    }
+                    (_, Err(full)) if self.only_reads => return Err(no_room(full)),
+                    (None, _) if self.only_reads => return Err(Error::new(1041, "Out of memory: the names and types of the columns alone take more than an answer may")),
+                    // (As its rows: they're left out with them.)
+                    _ => {
+                        (self.rows.columns, self.rows.truncated) = (Vec::new(), true);
+                        break;
+                    }
+                }
+            }
             self.types = columns.iter().map(|c| c.ty.clone()).collect();
         }
         Ok(())
@@ -232,13 +276,15 @@ impl Sink for Collected<'_> {
         for row in rows {
             if !self.rows.truncated {
                 let row: Vec<Out> = row.iter().zip(&self.types).map(|(v, t)| out(v, t)).collect();
-                let size = row.iter().map(size).sum();
-                match self.left.checked_sub(size) {
-                    Some(left) => {
+                let size = 3 + row.iter().map(size).sum::<usize>();
+                match (self.left.checked_sub(size), self.room.row(&row)) {
+                    (Some(left), Ok(())) => {
                         *self.left = left;
                         self.rows.rows.push(row);
                     }
-                    None => self.rows.truncated = true,
+                    // (One that did something is done all the same, and answers without them.)
+                    (Some(_), Err(full)) if self.only_reads => return Err(no_room(full)),
+                    _ => self.rows.truncated = true,
                 }
             }
             if self.rows.truncated && self.only_reads {
@@ -258,13 +304,32 @@ impl Sink for Collected<'_> {
     }
 }
 
-/// About what a value takes in the answer.
+fn no_room(full: budget::Full) -> Error {
+    Error::new(1041, format!("Out of memory: {full}"))
+}
+
+/// The most that a value takes in the answer, with what stands around it there.
 fn size(v: &Out) -> usize {
-    8 + match v {
-        Out::Text(t) => t.len(),
-        Out::Blob(b) => b.len() * 4 / 3,
-        _ => 8,
+    match v {
+        Out::Text(t) => 1 + quoted(t),
+        Out::Blob(b) => 12 + b.len().div_ceil(3) * 4,
+        Out::Integer(i) => {
+            let digits = u64::try_from(i.unsigned_abs()).map_or(39, |n| 1 + n.checked_ilog10().unwrap_or(0) as usize);
+            digits + if i.unsigned_abs() > 1 << 53 { 16 } else { 2 }
+        }
+        Out::Null => 5,
+        Out::Real(_) => 26,
     }
+}
+
+/// How long a text is in JSON.
+fn quoted(t: &str) -> usize {
+    let more = |b: u8| match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+        0..32 => 5,
+        _ => 0,
+    };
+    2 + t.len() + t.bytes().map(more).sum::<usize>()
 }
 
 fn out(v: &Value, ty: &Type) -> Out {
@@ -284,17 +349,37 @@ fn out(v: &Value, ty: &Type) -> Out {
     }
 }
 
-fn param(v: &Out) -> mysql_types::Result<Param> {
+fn params(p: Params) -> mysql_types::Result<Vec<Param>> {
+    match p {
+        Params::Values(p) => p.into_iter().map(param).collect(),
+        Params::Sent(p) => {
+            let (mut all, mut bad) = (Vec::with_capacity(p.count), None);
+            p.each(|v| match param(v) {
+                Ok(v) => all.push(v),
+                Err(e) => bad = bad.take().or(Some(e)),
+            });
+            bad.map_or(Ok(all), Err)
+        }
+    }
+}
+
+fn param(v: Out) -> mysql_types::Result<Param> {
     let (value, ty) = match v {
         Out::Null => (Value::Null, Type::new(Kind::Null)),
-        Out::Integer(n) => match (i64::try_from(*n), u64::try_from(*n)) {
+        Out::Integer(n) => match (i64::try_from(n), u64::try_from(n)) {
             (Ok(n), _) => (Value::Int(n), Type::int(Kind::BigInt, false)),
             (_, Ok(n)) => (Value::UInt(n), Type::int(Kind::BigInt, true)),
             _ => return Err(Error::new(1264, "Out of range value for a parameter")),
         },
-        Out::Real(r) => (Value::Real(*r), Type::double()),
-        Out::Text(t) => (Value::str(t), Type::varchar(t.chars().count() as u32, Collation::DEFAULT)),
-        Out::Blob(b) => (Value::bytes(b.clone()), Type::varchar(b.len() as u32, Collation::BINARY)),
+        Out::Real(r) => (Value::Real(r), Type::double()),
+        Out::Text(t) => {
+            let ty = Type::varchar(t.chars().count() as u32, Collation::DEFAULT);
+            (Value::bytes(t), ty)
+        }
+        Out::Blob(b) => {
+            let ty = Type::varchar(b.len() as u32, Collation::BINARY);
+            (Value::bytes(b), ty)
+        }
     };
     Ok(Param { value, ty })
 }
@@ -313,6 +398,14 @@ mod tests {
     use tenant_control::Error::{Busy, Uncertain};
     use mysql_types::{DateTime, Decimal};
 
+    fn room(bytes: usize) -> Room {
+        Room::new(budget::Budget::new(budget::Share { node: bytes, owner: bytes, database: bytes }).nothing(&budget::Who::new("o", "mysql/my-test")))
+    }
+
+    async fn run(engine: Arc<Engine>, runs: Arc<Runs>, q: Query, kept: impl Send + 'static, moved: impl Future<Output = ()> + Send + 'static) -> Result<Answer> {
+        super::run(engine, runs, q, room(1 << 30), kept, moved).await.map(|(answer, _)| answer)
+    }
+
     fn done() -> Done {
         Done { affected_rows: 0, warnings: 0, ..Default::default() }
     }
@@ -321,8 +414,8 @@ mod tests {
         mysql_engine::Column { schema: String::new(), table: String::new(), org_table: String::new(), name: name.into(), org_name: String::new(), ty, length: 0, collation: 63, decimals: 0, flags: Default::default() }
     }
 
-    fn collected(left: &mut usize, only_reads: bool) -> Collected<'_> {
-        Collected { rows: Rows::default(), types: vec![], left, only_reads, results: 0, warnings: 0 }
+    fn collected<'a>(left: &'a mut usize, room: &'a mut Room, only_reads: bool) -> Collected<'a> {
+        Collected { rows: Rows::default(), types: vec![], left, room, only_reads, results: 0, warnings: 0 }
     }
 
     /// docs/mysql/http-api.md, "SQL values".
@@ -340,8 +433,8 @@ mod tests {
             ("bits", Type { length: 12, ..Type::new(Kind::Bit) }, Value::UInt(5)),
             ("blob", Type::varchar(10, Collation::BINARY), Value::bytes(vec![0u8, 255])),
         ];
-        let mut left = ANSWER_BYTES;
-        let mut to = collected(&mut left, true);
+        let (mut left, mut room) = (ANSWER_BYTES, room(1 << 20));
+        let mut to = collected(&mut left, &mut room, true);
         to.columns(&row.iter().map(|(n, t, _)| column(n, t.clone())).collect::<Vec<_>>()).await.unwrap();
         to.rows(&[row.iter().map(|r| r.2.clone()).collect()]).await.unwrap();
         to.done(&Done { last_insert_id: 7, ..done() }).await.unwrap();
@@ -356,19 +449,37 @@ mod tests {
     async fn a_long_answer_is_cut_and_only_a_statement_that_reads_is_stopped() {
         assert!(only_reads(" select 1") && only_reads("(SELECT 1)") && !only_reads("CALL p()") && !only_reads("/* x */ CALL p()"));
         let rows = vec![vec![Value::str(&"x".repeat(92))]; 5];
+        // What is counted is never less than what the answer has.
+        for v in [Out::Null, Out::Integer(0), Out::Integer(-9), Out::Integer(100), Out::Integer(-(1 << 53)), Out::Integer((1 << 53) + 1), Out::Integer(i64::MIN.into()), Out::Integer(u64::MAX.into()), Out::Real(f64::MIN), Out::Real(-f64::MIN_POSITIVE), Out::Blob(vec![1; 7]), Out::Text((0..=130).map(char::from).collect()), Out::Text("\u{1}".repeat(1000))] {
+            assert!(size(&v) > serde_json::to_string(&v).unwrap().len(), "{v:?}");
+        }
+        let odd = "a\"\\\n\u{1}é";
+        assert_eq!(quoted(odd), serde_json::to_string(odd).unwrap().len());
         for only_reads in [true, false] {
-            let mut left = 250;
-            let mut to = collected(&mut left, only_reads);
+            let (mut left, mut much) = (250 + 45, room(1 << 20));
+            let mut to = collected(&mut left, &mut much, only_reads);
             to.columns(&[column("s", Type::varchar(100, Collation::DEFAULT))]).await.unwrap();
             assert_eq!(to.rows(&rows).await.is_err(), only_reads);
             assert_eq!((to.rows.rows.len(), to.rows.truncated), (2, true));
+            // Or cut for want of memory: whoever only reads can ask again, and hears why.
+            let (mut left, mut little) = (ANSWER_BYTES, room(700));
+            let mut to = collected(&mut left, &mut little, only_reads);
+            to.columns(&[column("s", Type::varchar(100, Collation::DEFAULT))]).await.unwrap();
+            assert_eq!(to.rows(&rows).await.err().map(|e| e.code), only_reads.then_some(1041));
+            assert!(to.rows.rows.len() < 5 && to.rows.truncated != only_reads);
+            let (mut left, mut little) = (ANSWER_BYTES, room(4000));
+            let mut to = collected(&mut left, &mut little, only_reads);
+            let names = Type::members(Kind::Enum, (0..100).map(|n| format!("a member's name {n}").into_bytes()).collect(), Collation::DEFAULT);
+            let many: Vec<_> = (0..50).map(|_| column("e", names.clone())).collect();
+            assert_eq!(to.columns(&many).await.err().map(|e| e.code), only_reads.then_some(1041));
+            assert!(only_reads || to.rows.columns.is_empty() && to.rows.truncated);
         }
     }
 
     #[test]
     fn a_number_no_integer_holds_is_refused() {
-        assert_eq!(param(&Out::Integer(u64::MAX.into())).unwrap().value, Value::UInt(u64::MAX));
-        assert_eq!(param(&Out::Integer(i128::from(u64::MAX) + 1)).unwrap_err().code, 1264);
+        assert_eq!(param(Out::Integer(u64::MAX.into())).unwrap().value, Value::UInt(u64::MAX));
+        assert_eq!(param(Out::Integer(i128::from(u64::MAX) + 1)).unwrap_err().code, 1264);
     }
 
     /// "Try again" is only said of what isn't stored: whoever does it would have their row twice.

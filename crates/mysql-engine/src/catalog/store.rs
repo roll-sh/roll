@@ -5,7 +5,7 @@
 
 use super::programs::Kind;
 use super::shelf::Shelf;
-use super::{Event, Index, IndexKind, Relation, Routine, Schema, Stats, Table, View, keys};
+use super::{Definition, Event, Index, IndexKind, RULES, Relation, Routine, Schema, Stats, Table, View, keys};
 use crate::api::Killer;
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
@@ -15,11 +15,11 @@ use crate::upkeep::{GLANCE, SAMPLE, row_estimate, sample};
 use kv_store::{Batch, Cursor, Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use tenant_log::Newer;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a count of a table's rows is good for.
@@ -29,37 +29,43 @@ type Known<T> = Mutex<HashMap<String, Arc<T>>>;
 
 pub struct Catalog {
     db: Db,
-    schemas: Known<Schema>,
-    /// The tables whose foreign keys name a table.
-    children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    read: Arc<Read>,
     /// What goes when its memory is needed.
     pub kept: Arc<Shelf>,
-    /// Counts the changes. What was read while one was stored may be from before it, and isn't kept.
-    changes: AtomicU64,
     /// The last table id given to anybody.
     given_id: Mutex<u32>,
     /// Temporary tables that a crash left are gone.
     pub swept: tokio::sync::OnceCell<()>,
-    /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
-    /// for as long as the engine is open, which is as long as a transaction can be.
-    moved: Mutex<HashMap<Name, Instant>>,
     /// When a table's rows were counted, by its id, and how many changed since.
     counts: Mutex<HashMap<u32, (Instant, u64)>>,
 }
 
+/// What was read, and is as it's stored until a change of it is ([`Forgets`]).
+#[derive(Default)]
+struct Read {
+    schemas: Known<Schema>,
+    /// The tables whose foreign keys name a table.
+    children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    /// Counts the changes. What was read while one was stored may be from before it, and isn't kept.
+    changes: AtomicU64,
+    /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
+    /// for as long as the engine is open, which is as long as a transaction can be.
+    moved: Mutex<HashMap<Name, Instant>>,
+}
+
 impl Catalog {
     pub fn new(db: Db, room: Option<Arc<dyn Room>>) -> Catalog {
-        Catalog { db, kept: Shelf::new(room), schemas: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
+        Catalog { db, read: Arc::default(), kept: Shelf::new(room), counts: Mutex::default(), swept: Default::default(), given_id: Mutex::new(0) }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
-        if let Some(s) = self.schemas.lock().unwrap().get(name) {
+        if let Some(s) = self.read.schemas.lock().unwrap().get(name) {
             return Ok(Some(s.clone()));
         }
-        let changes = self.changes.load(Ordering::Acquire);
+        let changes = self.read.changes.load(Ordering::Acquire);
         let Some(s) = self.read::<Schema>(&keys::schema(name)).await?.map(Arc::new) else { return Ok(None) };
-        let mut schemas = self.schemas.lock().unwrap();
-        if self.changes.load(Ordering::Acquire) == changes {
+        let mut schemas = self.read.schemas.lock().unwrap();
+        if self.read.changes.load(Ordering::Acquire) == changes {
             schemas.insert(name.into(), s.clone());
         }
         Ok(Some(s))
@@ -74,17 +80,21 @@ impl Catalog {
     }
 
     async fn read_relation(&self, schema: &str, name: &str) -> Result<Option<Arc<Relation>>> {
-        let changes = self.changes.load(Ordering::Acquire);
+        let changes = self.read.changes.load(Ordering::Acquire);
         let Some((mut r, mut bytes)) = self.read_sized::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
         if let Relation::Table(t) = &mut r {
-            let (mut stats, more) = self.read_sized::<Stats>(&keys::stats(t.id)).await?.unwrap_or_default();
+            let (mut stats, more) = match self.read_sized::<Stats>(&keys::stats(t.id)).await {
+                // Only a guess, which can be made anew.
+                Err(e) if e.message == NEWER => Default::default(),
+                read => read?.unwrap_or_default(),
+            };
             bytes += more;
             stats.rows = row_estimate(&self.db, t).await?;
             stats = self.looked_at(t, stats).await?;
             Arc::make_mut(t).stats = Some(Arc::new(stats));
             self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
-        Ok(Some(self.kept.put_relation(schema, name, Arc::new(r), bytes, || self.changes.load(Ordering::Acquire) == changes)))
+        Ok(Some(self.kept.put_relation(schema, name, Arc::new(r), bytes, || self.read.changes.load(Ordering::Acquire) == changes)))
     }
 
     /// The same relation, its rows counted anew when that was a while ago: a plan for a table of ten
@@ -179,13 +189,13 @@ impl Catalog {
 
     /// The tables whose foreign keys name this one, whether it is there or not.
     pub async fn children(&self, parent: &Name) -> Result<Arc<[Name]>> {
-        if let Some(c) = self.children.lock().unwrap().get(parent) {
+        if let Some(c) = self.read.children.lock().unwrap().get(parent) {
             return Ok(c.clone());
         }
-        let changes = self.changes.load(Ordering::Acquire);
+        let changes = self.read.changes.load(Ordering::Acquire);
         let found: Arc<[Name]> = self.list::<Name>(keys::children(parent)).await?.into();
-        let mut children = self.children.lock().unwrap();
-        if self.changes.load(Ordering::Acquire) == changes {
+        let mut children = self.read.children.lock().unwrap();
+        if self.read.changes.load(Ordering::Acquire) == changes {
             children.insert(parent.clone(), found.clone());
         }
         Ok(found)
@@ -193,7 +203,7 @@ impl Catalog {
 
     /// 1412 for a snapshot taken before the table was made anew.
     pub fn seen_since(&self, name: &Name, snapshot: Instant) -> Result<()> {
-        match self.moved.lock().unwrap().get(name) {
+        match self.read.moved.lock().unwrap().get(name) {
             Some(at) if *at >= snapshot => Err(Error::new(1412, "Table definition has changed, please retry transaction")),
             _ => Ok(()),
         }
@@ -224,9 +234,9 @@ impl Catalog {
     }
 
     async fn read_routine(&self, n: &Name) -> Result<Option<Arc<Routine>>> {
-        let changes = self.changes.load(Ordering::Acquire);
+        let changes = self.read.changes.load(Ordering::Acquire);
         let Some((r, bytes)) = self.read_sized::<Routine>(&keys::program(n)).await? else { return Ok(None) };
-        Ok(Some(self.kept.put_routine(n, Arc::new(r), bytes, || self.changes.load(Ordering::Acquire) == changes)))
+        Ok(Some(self.kept.put_routine(n, Arc::new(r), bytes, || self.read.changes.load(Ordering::Acquire) == changes)))
     }
 
     pub async fn event(&self, n: &Name) -> Result<Option<Event>> {
@@ -244,12 +254,12 @@ impl Catalog {
         self.list(keys::program(&Kind::Event.name(schema, ""))).await
     }
 
-    async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
+    async fn read<T: Definition>(&self, key: &[u8]) -> Result<Option<T>> {
         Ok(self.read_sized(key).await?.map(|(t, _)| t))
     }
 
     /// The same, and what it takes in memory.
-    async fn read_sized<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<(T, usize)>> {
+    async fn read_sized<T: Definition>(&self, key: &[u8]) -> Result<Option<(T, usize)>> {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
@@ -260,7 +270,7 @@ impl Catalog {
         Ok(Some((t, measure.held() + size_of::<T>())))
     }
 
-    pub async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
+    pub async fn list<T: Definition>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
         let mut all = self.each(prefix)?;
         let mut out = Vec::new();
         while let Some(t) = all.next(&|_| true).await? {
@@ -271,7 +281,7 @@ impl Catalog {
 
     /// [`Catalog::list`] one at a time, for what may be more than there is memory for: the definitions
     /// of all tables.
-    pub fn each<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Each<T>> {
+    pub fn each<T: Definition>(&self, prefix: Vec<u8>) -> Result<Each<T>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let before = prefix.len();
         let rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
@@ -299,7 +309,7 @@ pub struct Change<'a> {
     catalog: &'a Catalog,
     /// For the rows a definition's change moves (CREATE INDEX, a copying ALTER).
     pub tx: Tx,
-    schemas: Vec<(String, Option<Schema>)>,
+    schemas: Vec<String>,
     relations: Vec<(String, String)>,
     /// Tables that got or lost a child.
     parents: Vec<Name>,
@@ -310,14 +320,14 @@ pub struct Change<'a> {
 impl Change<'_> {
     pub async fn put_schema(&mut self, s: Schema) -> Result<()> {
         self.write(keys::schema(&s.name), Some(&s)).await?;
-        self.schemas.push((s.name.clone(), Some(s)));
+        self.schemas.push(s.name);
         Ok(())
     }
 
     /// Its relations are to be dropped before.
     pub async fn drop_schema(&mut self, name: &str) -> Result<()> {
         self.write::<Schema>(keys::schema(name), None).await?;
-        self.schemas.push((name.into(), None));
+        self.schemas.push(name.into());
         Ok(())
     }
 
@@ -459,27 +469,42 @@ impl Change<'_> {
 
     /// Stored, and then known to everybody.
     pub async fn commit(self) -> Result<()> {
-        let done = self.tx.commit().await.map_err(from_store);
-        self.catalog.changes.fetch_add(1, Ordering::AcqRel);
-        // After an error too: whether it was stored isn't sure, so the next reader looks.
-        let mut schemas = self.catalog.schemas.lock().unwrap();
-        for (name, s) in self.schemas {
-            schemas.remove(&name);
-            if let (Ok(_), Some(s)) = (&done, s) {
-                schemas.insert(name, Arc::new(s));
-            }
-        }
+        let Change { catalog, tx, schemas, relations, parents, moved, routines } = self;
+        let forgets = Forgets { read: catalog.read.clone(), kept: catalog.kept.clone(), schemas, relations, parents, moved, routines };
+        tx.commit_holding(forgets).await.map(drop).map_err(from_store)
+    }
+}
+
+/// What a change was about, read before it. The commit has this, and lets go of it as soon as others see it: also if nobody waits
+/// for that any more. After an error too: whether it was stored isn't sure, so the next reader looks. (Whoever goes on with what was
+/// there before writes rows that nobody finds. The names of the statement go with its caller all the same, so somebody may still begin
+/// with it until then: a statement is to be ended, and not dropped.)
+struct Forgets {
+    read: Arc<Read>,
+    kept: Arc<Shelf>,
+    schemas: Vec<String>,
+    relations: Vec<(String, String)>,
+    parents: Vec<Name>,
+    moved: Vec<Name>,
+    routines: Vec<Name>,
+}
+
+impl Drop for Forgets {
+    fn drop(&mut self) {
+        self.read.changes.fetch_add(1, Ordering::AcqRel);
+        // (While a commit unwinds a second panic would end the process.)
+        let mut schemas = self.read.schemas.lock().unwrap_or_else(PoisonError::into_inner);
+        self.schemas.iter().for_each(|s| drop(schemas.remove(s)));
         drop(schemas);
-        let mut children = self.catalog.children.lock().unwrap();
+        let mut children = self.read.children.lock().unwrap_or_else(PoisonError::into_inner);
         self.parents.iter().for_each(|p| drop(children.remove(p)));
         drop(children);
-        let mut moved = self.catalog.moved.lock().unwrap();
-        moved.extend(self.moved.into_iter().map(|n| (n, Instant::now())));
+        let mut moved = self.read.moved.lock().unwrap_or_else(PoisonError::into_inner);
+        moved.extend(self.moved.drain(..).map(|n| (n, Instant::now())));
         drop(moved);
-        self.catalog.kept.forget_routines(&self.routines);
+        self.kept.forget_routines(&self.routines);
         // They are read again when they're named next, a table with its count.
-        self.catalog.kept.forget_relations(self.relations.iter().map(|(schema, name)| (schema.as_str(), name.as_str())));
-        done.map(|_| ())
+        self.kept.forget_relations(self.relations.iter().map(|(schema, name)| (schema.as_str(), name.as_str())));
     }
 }
 
@@ -497,7 +522,7 @@ pub struct Each<T> {
     of: PhantomData<fn() -> T>,
 }
 
-impl<T: DeserializeOwned> Each<T> {
+impl<T: Definition> Each<T> {
     /// The next one whose name is `wanted`.
     pub async fn next(&mut self, wanted: &(dyn Fn(&str) -> bool + Sync)) -> Result<Option<T>> {
         loop {
@@ -517,9 +542,37 @@ impl<T: DeserializeOwned> Each<T> {
     }
 }
 
-fn parse<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
-    serde_json::from_slice(b).map_err(|e| broken(&e.to_string()))
+/// The version of the definitions in the store, accounts among them. A definition's version says how the rows and keys of its table
+/// are written too. Nothing writes one yet, and what has none is 1; from 2 on a definition is `{"v":2,"is":…}`, with its version
+/// first. A release that raises this reads such a one, and only a later release writes it (docs/databases/README.md, "What a release
+/// may write").
+const KNOWS: u32 = 1;
+
+/// A definition as it is stored, if this release knows its version.
+pub fn parse<T: Definition>(b: &[u8]) -> Result<T> {
+    #[derive(serde::Deserialize)]
+    struct Only {
+        v: u32,
+    }
+    // (None of 1 has a `v` in front.)
+    if b.starts_with(b"{\"v\":")
+        && let Ok(Only { v }) = serde_json::from_slice(b)
+    {
+        Newer::check("a definition", Some(v), KNOWS).map_err(newer)?;
+    }
+    let read: T = serde_json::from_slice(b).map_err(|e| broken(&e.to_string()))?;
+    Newer::check("an index's or a partitioning's rules", read.rules(), RULES).map_err(newer)?;
+    Ok(read)
 }
+
+/// Another node wrote it, of a release that this one doesn't know. The client may try again: it may be served by such a node then, and
+/// nothing is wrong with what is stored.
+fn newer(e: Newer) -> Error {
+    tracing::warn!(error = %e, "mysql: a definition isn't read on this node");
+    Error::new(1030, NEWER)
+}
+
+const NEWER: &str = "A newer release of roll wrote this definition, and the node that serves the database just now doesn't know it. Nothing was done; try again later";
 
 /// The catalog isn't what we wrote: the server's code for a damaged dictionary.
 fn broken(why: &str) -> Error {

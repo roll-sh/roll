@@ -95,6 +95,7 @@ pub enum Joined {
 /// (`inline`) its body put in place of it.
 #[derive(Debug)]
 pub struct FnShow {
+    /// (A STRICT one's call is NULL where one of its arguments, each computed once, is: `ExecCtx::run_with_params`.)
     pub def: Arc<FuncDef>,
     pub nargs: usize,
     pub inline: bool,
@@ -203,6 +204,8 @@ pub struct DomainCoerce {
     /// to its type wherever a row becomes the composite; the value's type stays the
     /// composite, and deparsing shows just the value.
     pub fields: Vec<(usize, Arc<DomainCoerce>)>,
+    /// The collation a domain was declared with, by name, which its values have (never "default": those have their operand's).
+    pub coll: Option<String>,
 }
 
 impl DomainCoerce {
@@ -213,61 +216,70 @@ impl DomainCoerce {
     }
 
     pub fn check(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
-        if self.tag {
-            return Ok(());
-        }
-        if !self.fields.is_empty() {
-            let row = |v: &Value| -> Result<()> {
-                if let Value::Record(r) = v {
-                    for (i, d) in &self.fields {
-                        if let Some(x) = r.get(*i) {
-                            d.check(x, ctx)?;
-                        }
-                    }
-                }
-                Ok(())
-            };
-            return match v {
-                Value::Array(a) if self.array => a.items.iter().try_for_each(row),
-                v => row(v),
-            };
-        }
-        if self.array {
-            if let Value::Array(a) = v {
-                for x in &a.items {
-                    self.check_one(x, ctx)?;
-                }
-            }
-            return Ok(());
-        }
-        self.check_one(v, ctx)
+        self.refusal(v, ctx)?.map_or(Ok(()), Err)
     }
 
-    fn check_one(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
-        if let Some(b) = &self.base {
-            b.check(v, ctx)?;
+    /// Why `v` isn't a value of the domain; an error is one that a CHECK raised (18.6's soft and hard errors).
+    pub fn refusal(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
+        // (A literal of a stored definition was checked when that was made.)
+        if ctx.sess.nobodys() {
+            return Ok(None);
+        }
+        self.refusal_even_nobodys(v, ctx)
+    }
+
+    /// `refusal`, though nothing of a role's may run (`SessionState::nobodys`): only where the CHECKs are known to be made of what the
+    /// engine brings alone (`Binder::plain_domains`).
+    pub fn refusal_even_nobodys(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
+        if self.tag {
+            return Ok(None);
+        }
+        // The first of `items` that `f` refuses.
+        fn first<'v>(items: impl IntoIterator<Item = &'v Value>, f: impl Fn(&Value) -> Result<Option<Error>>) -> Result<Option<Error>> {
+            for x in items {
+                if let Some(e) = f(x)? {
+                    return Ok(Some(e));
+                }
+            }
+            Ok(None)
+        }
+        let one = |v: &Value| self.refusal_of_one(v, ctx);
+        match v {
+            Value::Array(a) if self.array => first(&a.items, one),
+            _ if self.array && self.fields.is_empty() => Ok(None),
+            v => one(v),
+        }
+    }
+
+    fn refusal_of_one(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
+        if !self.fields.is_empty() {
+            if let Value::Record(r) = v {
+                for (i, d) in &self.fields {
+                    if let Some(x) = r.get(*i)
+                        && let Some(e) = d.refusal_even_nobodys(x, ctx)?
+                    {
+                        return Ok(Some(e));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(b) = &self.base
+            && let Some(e) = b.refusal_even_nobodys(v, ctx)?
+        {
+            return Ok(Some(e));
         }
         if v.is_null() && self.not_null {
-            return Err(Error::new(
-                code::NOT_NULL_VIOLATION,
-                format!("domain {} does not allow null values", self.shown),
-            )
-            .datatype(&self.schema, &self.name));
+            let e = Error::new(code::NOT_NULL_VIOLATION, format!("domain {} does not allow null values", self.shown));
+            return Ok(Some(e.datatype(&self.schema, &self.name)));
         }
         for (name, check) in &self.checks {
             if eval(check, std::slice::from_ref(v), ctx)? == Value::Bool(false) {
-                return Err(Error::new(
-                    code::CHECK_VIOLATION,
-                    format!(
-                        "value for domain {} violates check constraint \"{name}\"",
-                        self.shown
-                    ),
-                )
-                .datatype(&self.schema, &self.name)
-                .constraint(name));
+                let e = Error::new(code::CHECK_VIOLATION, format!("value for domain {} violates check constraint \"{name}\"", self.shown));
+                return Ok(Some(e.datatype(&self.schema, &self.name).constraint(name)));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -467,6 +479,17 @@ pub struct XmlExpr {
     pub indent: bool,
     /// XMLSERIALIZE's target type, only for deparsing.
     pub target: DataType,
+}
+
+/// Whether nothing in the body of an SQL function, one simple SELECT, gives a value for a NULL (contain_nonstrict_functions), once its own
+/// calls are merged.
+pub fn body_strict(p: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan;
+    match p {
+        Plan::Project { input, exprs } => body_strict(input) && !exprs.iter().any(Expr::answers_null),
+        Plan::Limit { input, .. } | Plan::Context { input, .. } => body_strict(input),
+        _ => true,
+    }
 }
 
 /// Whether the body of an SQL function that is one simple SELECT is immutable once its own calls are inlined (None:
@@ -1024,6 +1047,13 @@ impl Expr {
         ok
     }
 
+    /// Whether a constant in it is converted by a setting (`('2024-01-06'::date)::text`): builds before took that for immutable.
+    pub fn converts_by_a_setting(&self) -> bool {
+        let mut any = false;
+        self.walk(&mut |e| any |= matches!(e, Expr::Cast(x, from, to, _) if x.is_const() && !cast_immutable(from, to)));
+        any
+    }
+
     /// contain_mutable_functions_after_planning: as `is_immutable`, but a SQL function call
     /// the planner inlines counts as its body, not its declared volatility.
     pub fn is_immutable_after_planning(&self) -> bool {
@@ -1036,6 +1066,54 @@ impl Expr {
                 ok &= body_immutable(&s.plan).unwrap_or(s.func == Some('i'));
             }
             e => ok &= e.is_immutable_self(),
+        });
+        ok
+    }
+
+    /// Whether something in it may give a value for a NULL (contain_nonstrict_functions), of an expression as it is planned.
+    fn answers_null(&self) -> bool {
+        match self {
+            Expr::Call(d, ..) if !d.strict => true,
+            Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| !c.def.strict) => true,
+            Expr::ArrayOp { op, .. } if !op.strict => true,
+            Expr::And(_)
+            | Expr::Or(_)
+            | Expr::IsNull(..)
+            | Expr::BoolTest(..)
+            | Expr::IsDistinct(..)
+            | Expr::Case { .. }
+            | Expr::Coalesce(..)
+            | Expr::MinMax(..)
+            | Expr::NullIf(..)
+            | Expr::Array(..)
+            | Expr::Row(..)
+            | Expr::RowCompare(_)
+            | Expr::Xml(_) => true,
+            e => e.children().into_iter().any(Expr::answers_null),
+        }
+    }
+
+    /// contain_nonstrict_functions finds none: of an expression as it was written (`Binder::deparse`), whose calls are calls.
+    pub fn calls_only_strict(&self) -> bool {
+        let mut ok = true;
+        self.walk(&mut |e| {
+            ok &= match e {
+                Expr::Call(d, ..) => d.strict,
+                Expr::ArrayOp { op, .. } => op.strict,
+                Expr::Const(..)
+                | Expr::Col(..)
+                | Expr::Outer(..)
+                | Expr::Param(..)
+                | Expr::Cast(..)
+                | Expr::Not(_)
+                | Expr::Subscript(..)
+                | Expr::Field(..)
+                | Expr::CoerceToDomain(..)
+                | Expr::Relabel(..)
+                | Expr::SqlSyntax(_)
+                | Expr::Collate(..) => true,
+                _ => false,
+            }
         });
         ok
     }
@@ -1262,7 +1340,7 @@ fn same(a: &Expr, b: &Expr) -> bool {
         (Agg(i, _), Agg(j, _)) | (Window(i, _), Window(j, _)) | (Srf(i, _), Srf(j, _)) => i == j,
         (Grouping(x), Grouping(y)) => x == y,
         (Default(_), Default(_)) => true,
-        (CoerceToDomain(x, d), CoerceToDomain(y, e)) => d.oid == e.oid && d.array == e.array && same(x, y),
+        (CoerceToDomain(x, d), CoerceToDomain(y, e)) => d.oid == e.oid && d.array == e.array && under_collate(x, d) == under_collate(y, e) && same(x, y),
         (Collate(x, c, _), Collate(y, d, _)) => c == d && same(x, y),
         (Xml(x), Xml(y)) => {
             let XmlExpr { op, name, named_args, arg_names, args, document, indent, target } = &**x;
@@ -1297,13 +1375,17 @@ fn same_type(t: &DataType, u: &DataType) -> bool {
 }
 
 /// What a cast to `t` does, `explicit` or not: its length coercion's modifier too, and for a
-/// string type whether what doesn't fit is cut or refused (varchar(varchar, int, bool)'s last).
+/// string type whether what doesn't fit is cut or refused (varchar(varchar, int, bool)'s last). A
+/// cast to an array does it to each element.
 fn same_cast((t, k): (&DataType, bool), (u, l): (&DataType, bool)) -> bool {
-    same_type(t, u) && t.typmod() == u.typmod() && (cuts(t, k) == cuts(u, l))
+    same_type(t, u) && t.catalog_typmod() == u.catalog_typmod() && (cuts(t, k) == cuts(u, l))
 }
 
 fn cuts(t: &DataType, explicit: bool) -> bool {
-    explicit && t.typmod() >= 0 && matches!(t, DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Bit(_) | DataType::Varbit(_))
+    match t {
+        DataType::Array(e) => cuts(e, explicit),
+        t => explicit && t.typmod() >= 0 && matches!(t, DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Bit(_) | DataType::Varbit(_)),
+    }
 }
 
 /// The function: of the engine's own without an oid, by its name.
@@ -1314,7 +1396,13 @@ fn same_fn(f: &FuncDef, g: &FuncDef) -> bool {
 /// The function called the same way for the same result type (funcresulttype, funcvariadic;
 /// JSON_VALUE's RETURNING with its modifier).
 fn same_call(f: &FuncDef, t: &DataType, g: &FuncDef, u: &DataType) -> bool {
-    same_fn(f, g) && f.spread == g.spread && same_type(t, u) && (f.oid != 0 || t.typmod() == u.typmod())
+    same_fn(f, g) && f.spread == g.spread && same_type(t, u) && (f.oid != 0 || t.catalog_typmod() == u.catalog_typmod())
+}
+
+/// Whether `x` cast to `d` is of the COLLATE written there rather than of the domain's collation: `(c COLLATE "x")::d` isn't
+/// `(f(c COLLATE "x"))::d`, also once f is merged.
+fn under_collate(x: &Expr, d: &DomainCoerce) -> bool {
+    d.coll.is_some() && crate::sql::binder::collate_under_casts(x).is_some()
 }
 
 /// Equal values, of one variant and written alike (datumIsEqual: -0.0 isn't 0.0, 1.0 isn't 1.00).
@@ -1369,7 +1457,7 @@ impl fmt::Debug for Expr {
         impl fmt::Display for To<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{}", Ty(self.0))?;
-                match self.0.typmod() {
+                match self.0.catalog_typmod() {
                     m if m >= 0 => write!(f, "({m}{})", if cuts(self.0, self.1) { "!" } else { "" }),
                     _ => Ok(()),
                 }
@@ -1395,7 +1483,7 @@ impl fmt::Debug for Expr {
             Expr::Param(i, _) => write!(f, "${}", i + 1),
             Expr::Call(d, args, t) => {
                 write!(f, "{}{}({args:?}):{}", Fun(d), if d.spread { " VARIADIC" } else { "" }, Ty(t))?;
-                match t.typmod() {
+                match t.catalog_typmod() {
                     m if d.oid == 0 && m >= 0 => write!(f, "({m})"),
                     _ => Ok(()),
                 }
@@ -1436,6 +1524,9 @@ impl fmt::Debug for Expr {
             Expr::ArrayOp { left, right, op, all } => write!(f, "({left:?}) {} {}({right:?})", Fun(op), if *all { "ALL" } else { "ANY" }),
             Expr::Subquery(s) => match &s.call {
                 Some(c) => write!(f, "CALL {}({:?}):{}", Fun(&c.def), s.params, Ty(&s.ty)),
+                None if crate::sql::binder::decisions::checking() => {
+                    write!(f, "SUBQUERY#{} {:?} {:?} {:?} {:?} {:?}", s.id, s.kind, s.params, s.left, s.ops.iter().map(|o| Fun(o).to_string()).collect::<Vec<_>>(), s.plan)
+                }
                 None => write!(f, "SUBQUERY#{}", s.id),
             },
             Expr::Array(a, t) => write!(f, "ARRAY:{}{a:?}", Ty(t)),
@@ -1455,7 +1546,9 @@ impl fmt::Debug for Expr {
             Expr::Grouping(c) => write!(f, "GROUPING{c:?}"),
             Expr::Srf(i, _) => write!(f, "SRF#{i}"),
             Expr::Default(_) => write!(f, "DEFAULT"),
-            Expr::CoerceToDomain(e, d) => write!(f, "({e:?})::{}@{}{}", d.name, d.oid, if d.array { "[]" } else { "" }),
+            Expr::CoerceToDomain(e, d) => {
+                write!(f, "({e:?})::{}@{}{}{}", d.name, d.oid, if d.array { "[]" } else { "" }, if under_collate(e, d) { " COLLATE" } else { "" })
+            }
         }
     }
 }
@@ -1544,6 +1637,13 @@ pub(crate) fn asked(def: &FuncDef, ctx: &ExecCtx) -> Result<()> {
         crate::sql::binder::perms::may_run(def.oid, ctx)?;
     }
     Ok(())
+}
+
+/// `eval` of what the binder or the planner computes early. That is run time, too: a name in a value
+/// (`'sq'::text::regclass`) is looked for by the path there is now, also in a stored definition.
+pub(crate) fn eval_now(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
+    let _open = crate::catalog::seal::seal(false);
+    eval(e, row, ctx)
 }
 
 /// Evaluate `e` over `row`.
@@ -2469,30 +2569,6 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// The named composite types `ROW(...)` expressions in `e` build, with their column types
-/// as they are now (see `Constraint::row_types`).
-pub fn named_row_types(e: &Expr) -> Vec<(u32, Vec<DataType>)> {
-    let mut out: Vec<(u32, Vec<DataType>)> = Vec::new();
-    e.walk(&mut |x| {
-        if let Some(r) = x.named_row()
-            && !out.iter().any(|(o, _)| *o == r.oid)
-        {
-            out.push((r.oid, r.fields.iter().map(|(_, t)| t.clone()).collect()));
-        }
-    });
-    out
-}
-
-/// A stored check expression whose `ROW(...)` no longer fits its composite type (see
-/// `check_row_types`): one failing as Postgres's does when it is first evaluated
-/// (ExecRelCheck initializes the expression then, so a command checking no row is fine).
-pub fn with_row_type_check(e: Expr, recorded: &[(u32, Vec<DataType>)]) -> Expr {
-    match check_row_types(&e, recorded) {
-        Ok(()) => e,
-        Err(err) => raising(err, DataType::Bool),
-    }
-}
-
 /// Whether `e` is a `raising` expression.
 pub fn is_raising(e: &Expr) -> bool {
     matches!(e, Expr::Call(f, _, _) if f.oid == 0 && f.name == "raise_error")
@@ -2548,6 +2624,8 @@ pub fn dropped_column(attnum: i16, sibling: Expr, sibling_name: &str, ty: DataTy
         arg_names: Vec::new(),
         defaults: Vec::new(),
         coll: None,
+        ret_coll: None,
+        ret_domain: None,
     };
     let args = vec![
         sibling,
@@ -2573,16 +2651,40 @@ pub fn raising_shown(err: Error, ty: DataType, shown: Option<String>) -> Expr {
 /// An expression of type `ty` failing with `err` when it is evaluated (an error Postgres
 /// raises when it initializes or runs the expression, not when it plans it).
 pub fn raising(err: Error, ty: DataType) -> Expr {
+    let code = match err.code {
+        c @ (code::UNDEFINED_COLUMN | code::STATEMENT_TOO_COMPLEX) => c,
+        _ => code::DATATYPE_MISMATCH,
+    };
+    raising_as(err, code, ty)
+}
+
+/// `raising`, with SQLSTATE `code`.
+pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
+    raising_within(err, code, ty, false)
+}
+
+/// `raising_as`; `whole`: `err` was raised where it is raised again, and lists all that runs there in its CONTEXT.
+pub fn raising_within(err: Error, code: &'static str, ty: DataType, whole: bool) -> Expr {
     fn raise(args: &[Value], _: &FnCtx) -> Result<Value> {
         let text = |i: usize| args.get(i).and_then(Value::as_str).map(str::to_string);
         let code = match text(0).as_deref() {
-            Some(code::UNDEFINED_COLUMN) => code::UNDEFINED_COLUMN,
-            _ => code::DATATYPE_MISMATCH,
+            Some(code::STATEMENT_TOO_COMPLEX) => return Err(crate::stack::depth_error()),
+            Some(c) => crate::plpgsql::intern_sqlstate(c),
+            None => code::DATATYPE_MISMATCH,
         };
         let mut e = Error::new(code, text(1).unwrap_or_default());
         if let Some(d) = text(2) {
             e = e.detail(d);
         }
+        // (3 is what EXPLAIN shows, `raising_shown`.)
+        if let Some(h) = text(4) {
+            e = e.hint(h);
+        }
+        e.context = text(5).map(String::into_boxed_str);
+        if let (Some(q), Some(at)) = (text(6), text(7).and_then(|p| p.parse().ok())) {
+            e.objects_mut().internal = Some((at, q));
+        }
+        e.stacked = args.len() > 8;
         Err(e)
     }
     let def = FuncDef {
@@ -2602,49 +2704,29 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
         arg_names: Vec::new(),
         defaults: Vec::new(),
         coll: None,
+        ret_coll: None,
+        ret_domain: None,
     };
     let text = |s: Option<String>| match s {
         Some(s) => Expr::Const(Value::text(s), DataType::Text),
         None => Expr::Const(Value::Null, DataType::Text),
     };
     let err = err.into_data();
-    let args = vec![
-        text(Some(err.code.to_string())),
+    let internal = err.objects.and_then(|o| o.internal);
+    let mut args = vec![
+        text(Some(code.to_string())),
         text(Some(err.message)),
         text(err.detail),
     ];
-    Expr::Call(Arc::new(def), args, ty)
-}
-
-/// ExecInitExprRec's check of a RowExpr: its arguments (of the column types `recorded`
-/// when the expression was stored) must still have the composite's column types.
-pub fn check_row_types(e: &Expr, recorded: &[(u32, Vec<DataType>)]) -> crate::error::Result<()> {
-    let mut bad = None;
-    e.walk(&mut |x| {
-        let Some(r) = x.named_row() else {
-            return;
-        };
-        // (A column added or dropped since: the columns no longer line up, left alone.)
-        let Some((_, was)) = recorded
-            .iter()
-            .find(|(o, f)| *o == r.oid && f.len() == r.fields.len())
-        else {
-            return;
-        };
-        for (old, (_, now)) in was.iter().zip(&r.fields) {
-            if bad.is_none() && old.oid() != 0 && now.oid() != 0 && old.oid() != now.oid() {
-                bad = Some(format!(
-                    "ROW() column has type {} instead of type {}",
-                    old.without_typmod().display(),
-                    now.without_typmod().display()
-                ));
-            }
-        }
-    });
-    match bad {
-        Some(m) => Err(crate::error::Error::new(crate::error::code::DATATYPE_MISMATCH, m)),
-        None => Ok(()),
+    if whole || err.hint.is_some() || err.context.is_some() || internal.is_some() {
+        args.extend([None, err.hint.map(String::from), err.context.map(String::from)].map(text));
+        let (at, query) = internal.unzip();
+        args.extend([query, at.map(|p| p.to_string())].map(text));
     }
+    if whole {
+        args.push(text(None));
+    }
+    Expr::Call(Arc::new(def), args, ty)
 }
 
 #[cfg(test)]
@@ -2669,6 +2751,7 @@ mod tests {
             tag: false,
             base: None,
             fields: Vec::new(),
+            coll: None,
         })
     }
 

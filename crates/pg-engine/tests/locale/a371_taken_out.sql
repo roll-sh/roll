@@ -1,0 +1,31 @@
+-- A field of a row constructor that is replaced by its value has the collation the field is declared with.
+CREATE DATABASE locale_tko TEMPLATE template0 LOCALE 'C';
+\c locale_tko
+CREATE COLLATION ci (provider=icu, locale='und-u-ks-level2', deterministic=false);
+CREATE DOMAIN dc AS text COLLATE "C" CHECK (value <> 'no');
+CREATE DOMAIN dt AS text;
+CREATE TYPE q AS (y dc);
+CREATE TYPE qt AS (y text);
+CREATE TYPE qe AS (y text COLLATE "en-US-x-icu");
+CREATE TYPE p AS (k int, y dt);
+CREATE TABLE t(k int, c text COLLATE "C", u text COLLATE "en-US-x-icu", n text);
+INSERT INTO t SELECT g, x, x, x FROM unnest(ARRAY['b', 'A', 'a', 'B', '_']) WITH ORDINALITY z(x, g);
+CREATE FUNCTION rf(text) RETURNS q LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::q';
+CREATE FUNCTION rt(text) RETURNS qt LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::qt';
+CREATE FUNCTION re(text) RETURNS qe LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::qe';
+SELECT string_agg(k::text, '' ORDER BY (rf(c COLLATE "en-US-x-icu")).y) a, string_agg(k::text, '' ORDER BY (rt(c COLLATE "en-US-x-icu")).y) b, string_agg(k::text, '' ORDER BY (re(c)).y) c FROM t;
+SELECT string_agg(k::text, '' ORDER BY (ROW(c)::qe).y) a, string_agg(k::text, '' ORDER BY (ROW(u)::qt).y) b, string_agg(k::text, '' ORDER BY (ROW(u COLLATE "en-US-x-icu")::q).y) c, string_agg(k::text, '' ORDER BY (ROW(c COLLATE "en-US-x-icu")).f1) d FROM t;
+SELECT count(*) FROM (SELECT (ROW(n COLLATE ci)::qt).y, count(*) FROM t GROUP BY 1) z;
+SELECT count(*) FROM (SELECT (ROW(1, n COLLATE ci)::p).y, count(*) FROM t GROUP BY 1) z;
+SELECT count(*) FROM (SELECT DISTINCT (rf(n COLLATE ci)).y FROM t) z;
+SELECT count(*) FROM (SELECT DISTINCT (ROW(n COLLATE ci)).f1 FROM t) z;
+SELECT count(*) FILTER (WHERE (rf(n COLLATE ci)).y = 'a') a, count(*) FILTER (WHERE (n COLLATE ci)::dc = 'a') b, count(*) FILTER (WHERE (ROW(n COLLATE ci)).f1 = 'a') c, count(*) FILTER (WHERE (ROW(n COLLATE ci)::qt).y = 'a') d FROM t;
+SELECT pg_collation_for((rf(n COLLATE ci)).y), pg_collation_for((ROW(n COLLATE ci)::qt).y), pg_collation_for((ROW(n)::qe).y), pg_collation_for((ROW('a')::qe).y), pg_collation_for((ROW(u)).f1), pg_collation_for((ROW(u COLLATE ci)).f1) FROM t LIMIT 1;
+SELECT (ROW(c COLLATE "C")).f1 < (u COLLATE "en-US-x-icu") FROM t ORDER BY k;
+SELECT k FROM t ORDER BY (t).u;
+CREATE TABLE z1 AS SELECT (rf(u)).y a, (rt(u COLLATE "en-US-x-icu")).y b, (re(c)).y c, (ROW(u)::q).y d, (ROW('x')::qe).y e, (ROW(u COLLATE "en-US-x-icu")).f1 f FROM t;
+SELECT attname, attcollation::regcollation, atttypid::regtype FROM pg_attribute WHERE attrelid = 'z1'::regclass AND attnum > 0 ORDER BY attnum;
+CREATE INDEX i ON t (((rf(u)).y));
+SET enable_seqscan = off;
+SELECT k FROM t ORDER BY (rf(u)).y;
+SELECT k FROM t WHERE (rf(u)).y < 'a' ORDER BY k;

@@ -37,40 +37,92 @@ pub(in crate::sql::paths) struct PwJoin {
     colls: Vec<Option<Arc<crate::types::collation::Collation>>>,
 }
 
-/// The leaves of the join tree at `p`, in `gather`'s order, replaced by `repl`'s plans.
+/// Whether two partition schemes' key columns have the same collations (find_partition_scheme): under others the same bounds
+/// hold other rows.
+fn same_colls(a: &[Option<Arc<crate::types::collation::Collation>>], b: &[Option<Arc<crate::types::collation::Collation>>]) -> bool {
+    a.iter().map(|c| c.as_ref().map(|c| &c.name)).eq(b.iter().map(|c| c.as_ref().map(|c| &c.name)))
+}
+
+/// The group at `p` (its items as `outerjoins::walk` finds them when `general`, else as
+/// `gather` does) with `items` in their places, in that order. None when the tree hasn't
+/// just as many: an item would be put in the place of another one, or of a whole join.
+fn with_items(p: &Plan, general: bool, items: Vec<Plan>) -> Option<Plan> {
+    let mut items = items.into_iter();
+    let out = if general {
+        substitute_general(p, &mut items)?
+    } else {
+        substitute(p, true, &mut items)?
+    };
+    items.next().is_none().then_some(out)
+}
+
+/// The leaves of the join tree at `p`, in `gather`'s order, replaced by `repl`'s plans: what
+/// it looks through is looked through here (inner joins, a pulled-up subquery's projection
+/// with PlaceHolderVars and its WHERE clauses).
 fn substitute(p: &Plan, top: bool, repl: &mut std::vec::IntoIter<Plan>) -> Option<Plan> {
-    if let Plan::Join {
-        kind,
-        left,
-        right,
-        cond,
-        hash,
-        params,
-        nleft,
-        nright,
-        meta,
-    } = p
-        && params.is_empty()
-        && (*kind == JoinKind::Inner || top)
-    {
-        let (l, r) = if *kind == JoinKind::Inner {
-            (substitute(left, false, repl)?, substitute(right, false, repl)?)
-        } else {
-            (repl.next()?, repl.next()?)
-        };
-        return Some(Plan::Join {
-            kind: *kind,
-            left: Arc::new(l),
-            right: Arc::new(r),
-            cond: cond.clone(),
-            hash: hash.clone(),
-            params: params.clone(),
-            nleft: *nleft,
-            nright: *nright,
-            meta: meta.clone(),
-        });
+    let inner_join = |p: &Plan| matches!(p, Plan::Join { kind: JoinKind::Inner, params, meta, .. } if params.is_empty() && meta.from_call.is_none());
+    match p {
+        Plan::Join {
+            kind,
+            left,
+            right,
+            cond,
+            hash,
+            params,
+            nleft,
+            nright,
+            meta,
+        } if params.is_empty() && (*kind == JoinKind::Inner || top) && meta.from_call.is_none() => {
+            let (l, r) = if *kind == JoinKind::Inner {
+                (substitute(left, false, repl)?, substitute(right, false, repl)?)
+            } else {
+                (repl.next()?, repl.next()?)
+            };
+            Some(Plan::Join {
+                kind: *kind,
+                left: Arc::new(l),
+                right: Arc::new(r),
+                cond: cond.clone(),
+                hash: hash.clone(),
+                params: params.clone(),
+                nleft: *nleft,
+                nright: *nright,
+                meta: meta.clone(),
+            })
+        }
+        // (The projection stays over the join of the partitions.)
+        Plan::Project { input, exprs }
+            if !top
+                && crate::sql::plan::phv_projection(p).is_some()
+                && match &**input {
+                    Plan::Filter { input: j, .. } => inner_join(j),
+                    j => inner_join(j) || matches!(j, Plan::Scan(_)),
+                } =>
+        {
+            let input = match &**input {
+                Plan::Filter { input: j, pred } => Plan::Filter {
+                    input: Arc::new(substitute(j, false, repl)?),
+                    pred: pred.clone(),
+                },
+                j => substitute(j, false, repl)?,
+            };
+            Some(Plan::Project {
+                input: Arc::new(input),
+                exprs: exprs.clone(),
+            })
+        }
+        Plan::Filter { input, pred }
+            if !top
+                && (inner_join(input) || crate::sql::plan::phv_projection(input).is_some())
+                && super::outerjoins::absorbable(pred) =>
+        {
+            Some(Plan::Filter {
+                input: Arc::new(substitute(input, false, repl)?),
+                pred: pred.clone(),
+            })
+        }
+        _ => repl.next(),
     }
-    repl.next()
 }
 
 /// `substitute` for a group with outer joins inside: its leaves as `outerjoins::walk`
@@ -448,6 +500,7 @@ impl Planner<'_, '_> {
         if parted.iter().any(|p| {
             p.strategy != first.strategy
                 || p.types.len() != first.types.len()
+                || !same_colls(&p.colls, &first.colls)
                 || p.types
                     .iter()
                     .zip(&first.types)
@@ -515,11 +568,7 @@ impl Planner<'_, '_> {
             }
             // (Planned again in the child join: its own paths, parameterized ones too.)
             let plans: Vec<Plan> = parted.iter().map(|p| super::lift::unplanned(p.parts[i].clone().unwrap())).collect();
-            let mut child = if s.general {
-                substitute_general(p, &mut plans.into_iter())?
-            } else {
-                substitute(p, true, &mut plans.into_iter())?
-            };
+            let mut child = with_items(p, s.general, plans)?;
             let lim = self.pw_limit.get().map(|l| Order {
                 keys: Vec::new(),
                 complete: true,
@@ -866,140 +915,142 @@ pub(in crate::sql::paths) fn whole_rows(p: &Plan, out: &mut Vec<u32>) {
     }
 }
 
+/// The matched partitions of some of a group's items: per merged partition each item's
+/// (None: one an outer join needs, or an anti join's right side, that is missing), and its
+/// bounds.
+struct Matched {
+    rows: Vec<Vec<Option<usize>>>,
+    bounds: Vec<PartBound>,
+}
+
+/// The items `sub`'s partitions matched along the group's join tree: an outer, semi or
+/// anti join's two sides with each other (partition_bounds_merge), each side matched on
+/// its own before, and what no such join is over as inner joins. A partition the join can
+/// have no rows from is left out where that is seen, as try_partitionwise_join does.
+fn pw_match(s: &Search, parted: &[Parted], sub: &[usize]) -> Option<Matched> {
+    if let [l] = sub {
+        let p = &parted[*l];
+        let live: Vec<usize> = (0..p.bounds.len())
+            .filter(|&i| p.parts[i].as_ref().is_some_and(|pl| !matches!(pl, Plan::Empty { .. })))
+            .collect();
+        return Some(Matched {
+            rows: live.iter().map(|&i| vec![Some(i)]).collect(),
+            bounds: live.iter().map(|&i| p.bounds[i].clone()).collect(),
+        });
+    }
+    let set = |v: &[usize]| v.iter().fold(0u32, |m, l| m | 1u32 << l);
+    let of = |m: u32| -> Vec<usize> { sub.iter().copied().filter(|l| m >> l & 1 != 0).collect() };
+    let all = set(sub);
+    if !s.general {
+        let (jt, l, r) = match s.kind {
+            JoinKind::Inner => (Jt::Inner, &sub[..sub.len() - 1], &sub[sub.len() - 1..]),
+            JoinKind::Left => (Jt::Left, &sub[..1], &sub[1..]),
+            JoinKind::Right => (Jt::Left, &sub[1..], &sub[..1]),
+            JoinKind::Full => (Jt::Full, &sub[..1], &sub[1..]),
+            JoinKind::Semi => (Jt::Semi, &sub[..1], &sub[1..]),
+            JoinKind::Anti => (Jt::Anti, &sub[..1], &sub[1..]),
+        };
+        return pw_merge(parted, sub, jt, (l, pw_match(s, parted, l)?), (r, pw_match(s, parted, r)?));
+    }
+    // The topmost joins over some of the items (their scopes are apart, or one in the other).
+    let over = |sj: &super::outerjoins::Sj| (sj.syn_l | sj.syn_r) & all;
+    let mut tops: Vec<&super::outerjoins::Sj> = Vec::new();
+    for sj in s.sjs.iter().filter(|sj| sj.syn_l & all != 0 && sj.syn_r & all != 0) {
+        match tops.iter().position(|t| over(t) & over(sj) != 0) {
+            Some(i) if over(tops[i]) & !over(sj) == 0 && (sj.syn_l | sj.syn_r) & !(tops[i].syn_l | tops[i].syn_r) != 0 => {
+                tops.retain(|t| over(t) & over(sj) == 0);
+                tops.push(sj);
+            }
+            Some(_) => {}
+            None => tops.push(sj),
+        }
+    }
+    if let [sj] = tops.as_slice()
+        && over(sj) == all
+    {
+        let jt = match sj.kind {
+            JoinKind::Left => Jt::Left,
+            JoinKind::Semi => Jt::Semi,
+            JoinKind::Anti => Jt::Anti,
+            _ => return None,
+        };
+        let (l, r) = (of(sj.syn_l), of(sj.syn_r));
+        let (lm, rm) = (pw_match(s, parted, &l)?, pw_match(s, parted, &r)?);
+        return pw_merge(parted, sub, jt, (&l, lm), (&r, rm));
+    }
+    // Inner joins of those and of the other items, in the items' order.
+    let mut acc: Option<(Vec<usize>, Matched)> = None;
+    let mut left = all;
+    while left != 0 {
+        let first = left.trailing_zeros();
+        let unit = tops.iter().map(|t| over(t)).find(|m| m >> first & 1 != 0).unwrap_or(1 << first);
+        left &= !unit;
+        let items = of(unit);
+        let m = pw_match(s, parted, &items)?;
+        acc = Some(match acc {
+            None => (items, m),
+            Some((a, am)) => {
+                let both = of(set(&a) | unit);
+                let m = pw_merge(parted, &both, Jt::Inner, (&a, am), (&items, m))?;
+                (both, m)
+            }
+        });
+    }
+    acc.map(|(_, m)| m)
+}
+
+/// Two sides' matched partitions (each with its items, all of them `sub`) matched as `jt`
+/// joins them, the outer side first.
+fn pw_merge(parted: &[Parted], sub: &[usize], jt: Jt, (l, lm): (&[usize], Matched), (r, rm): (&[usize], Matched)) -> Option<Matched> {
+    let side = |m: &Matched| vec![true; m.bounds.len()];
+    let (pairs, bounds) = partmerge::merge(
+        parted[sub[0]].strategy,
+        &partmerge::Side { bounds: &lm.bounds, live: side(&lm) },
+        &partmerge::Side { bounds: &rm.bounds, live: side(&rm) },
+        jt,
+    )?;
+    let mut out = Matched { rows: Vec::new(), bounds: Vec::new() };
+    for ((a, b), bound) in pairs.into_iter().zip(bounds) {
+        let gone = match jt {
+            Jt::Inner | Jt::Semi => a.is_none() || b.is_none(),
+            Jt::Full => false,
+            _ => a.is_none(),
+        };
+        if gone {
+            continue;
+        }
+        let row = sub
+            .iter()
+            .map(|x| {
+                let of = |items: &[usize], m: &Matched, i: Option<usize>| {
+                    items.iter().position(|y| y == x).and_then(|k| m.rows[i?][k])
+                };
+                of(l, &lm, a).or_else(|| of(r, &rm, b))
+            })
+            .collect();
+        out.rows.push(row);
+        out.bounds.push(bound);
+    }
+    Some(out)
+}
+
 impl Planner<'_, '_> {
-    /// The partitions of the group's items `sub` (leaves, in order) matched: their bounds
-    /// merged pairwise in the items' order (partition_bounds_merge; an inner join's; an
-    /// outer join of two items is its own, its outer side first; in a group with outer
-    /// joins inside, the join that brings each item in), then per merged partition, kept
-    /// ones only, its place and each item's partition (None: missing). None when the
-    /// bounds don't merge or a partition a join needs is missing (try_partitionwise_join).
+    /// The partitions of the group's items `sub` (leaves, in order) matched, as `pw_match`
+    /// does, then per merged partition its place and each item's partition (None: missing).
+    /// None when the bounds don't merge or a partition a join needs is missing
+    /// (try_partitionwise_join).
     fn pw_fold(
         &self,
         s: &Search,
         parted: &[Parted],
         sub: &[usize],
     ) -> Option<(Vec<(usize, Vec<Option<usize>>)>, Vec<PartBound>)> {
-        let n = parted.len();
-        let first = &parted[sub[0]];
-        let live = |pt: &Parted| -> Vec<bool> {
-            pt.parts
-                .iter()
-                .map(|x| x.as_ref().is_some_and(|pl| !matches!(pl, Plan::Empty { .. })))
-                .collect()
-        };
-        let _g = crate::catalog::partition::under(first.colls.clone());
-        let (mut slots, mut bounds): (Vec<Vec<Option<usize>>>, Vec<PartBound>) = (
-            (0..first.bounds.len()).map(|i| vec![Some(i)]).collect(),
-            first.bounds.clone(),
-        );
-        let mut acc_live = live(first);
-        // Each item's join to the ones before it (its kind; whether it is the outer side).
-        let mut kinds: Vec<(Jt, bool)> = vec![(Jt::Inner, false)];
-        let mut acc = 1u32 << sub[0];
-        for (k, &l) in sub.iter().enumerate().skip(1) {
-            let other = &parted[l];
-            let bit = 1u32 << l;
-            let (kind, swap) = if s.general {
-                let mut kind = (Jt::Inner, false);
-                for sj in &s.sjs {
-                    let j = match sj.kind {
-                        JoinKind::Left => Jt::Left,
-                        JoinKind::Semi => Jt::Semi,
-                        JoinKind::Anti => Jt::Anti,
-                        _ => continue,
-                    };
-                    if sj.syn_r & bit != 0 && sj.syn_l & acc == sj.syn_l {
-                        kind = (j, false);
-                    } else if j == Jt::Left && sj.syn_l & bit != 0 && sj.syn_r & acc == sj.syn_r {
-                        kind = (Jt::Left, true);
-                    }
-                }
-                kind
-            } else {
-                match s.kind {
-                    _ if n > 2 => (Jt::Inner, false),
-                    JoinKind::Inner => (Jt::Inner, false),
-                    JoinKind::Left => (Jt::Left, false),
-                    JoinKind::Right => (Jt::Left, true),
-                    JoinKind::Full => (Jt::Full, false),
-                    JoinKind::Semi => (Jt::Semi, false),
-                    JoinKind::Anti => (Jt::Anti, false),
-                }
-            };
-            acc |= bit;
-            let a_side = partmerge::Side {
-                bounds: &bounds,
-                live: acc_live.clone(),
-            };
-            let oth = partmerge::Side {
-                bounds: &other.bounds,
-                live: live(other),
-            };
-            let merged = if swap {
-                partmerge::merge(first.strategy, &oth, &a_side, kind)
-                    .map(|(ps, b)| (ps.into_iter().map(|(a, b)| (b, a)).collect::<Vec<_>>(), b))
-            } else {
-                partmerge::merge(first.strategy, &a_side, &oth, kind)
-            };
-            let (ps, nb) = merged?;
-            kinds.push((kind, swap));
-            let mut nslots = Vec::new();
-            for (a, b) in ps {
-                let mut row = match a {
-                    Some(a) => slots[a].clone(),
-                    None => vec![None; k],
-                };
-                row.push(b);
-                nslots.push(row);
-            }
-            slots = nslots;
-            bounds = nb;
-            acc_live = vec![true; bounds.len()];
+        let _g = crate::catalog::partition::under(parted[sub[0]].colls.clone());
+        let m = pw_match(s, parted, sub)?;
+        if m.rows.iter().any(|r| r.iter().any(|x| x.is_none())) {
+            return None;
         }
-        let mut kept = Vec::new();
-        for (i, row) in slots.into_iter().enumerate() {
-            // try_partitionwise_join: a pair with no partition on a side (merged with a
-            // dummy, or pruned) is left out when the join can produce no rows from it, else
-            // the join can't be done partitionwise.
-            let missing = |k: usize| row[k].is_none_or(|j| parted[sub[k]].parts[j].is_none());
-            let mut skip = false;
-            let mut reject = false;
-            if kinds.iter().any(|k| k.0 == Jt::Full) {
-                if (0..row.len()).all(missing) {
-                    skip = true;
-                } else if (0..row.len()).any(missing) {
-                    reject = true;
-                }
-            } else {
-                for k in 0..row.len() {
-                    if !missing(k) {
-                        continue;
-                    }
-                    let (kind, swap) = kinds[k];
-                    match kind {
-                        // (The first item, or one whose rows an inner or semi join needs.)
-                        _ if k == 0 => {
-                            if kinds.iter().skip(1).all(|x| !x.1) {
-                                skip = true;
-                            } else {
-                                reject = true;
-                            }
-                        }
-                        Jt::Inner | Jt::Semi => skip = true,
-                        Jt::Left if swap => skip = true,
-                        _ => reject = true,
-                    }
-                }
-            }
-            if skip {
-                continue;
-            }
-            if reject {
-                return None;
-            }
-            kept.push((i, row));
-        }
-        Some((kept, bounds))
+        Some((m.rows.into_iter().enumerate().collect(), m.bounds))
     }
 
     /// The sets of a group's leaves (two or more, not all) whose join relations are
@@ -1066,11 +1117,7 @@ impl Planner<'_, '_> {
                     },
                 });
             }
-            let mut child = if s.general {
-                substitute_general(p, &mut plans.into_iter())?
-            } else {
-                substitute(p, true, &mut plans.into_iter())?
-            };
+            let mut child = with_items(p, s.general, plans)?;
             self.absorbed.replace(s.extra.clone());
             self.pw_loop_rows.replace(s.leaves.iter().map(|l| l.rows).collect());
             self.pw_rels.replace(pw_rels.clone());
@@ -1299,6 +1346,7 @@ impl Planner<'_, '_> {
         if llevel.strategy != rlevel.strategy
             || llevel.types.len() != rlevel.types.len()
             || llevel.types.iter().zip(&rlevel.types).any(|(a, b)| a.without_typmod() != b.without_typmod())
+            || !same_colls(&llevel.colls, &rlevel.colls)
             || lbounds != rbounds
             || llevel.colls.iter().chain(&rlevel.colls).flatten().any(|c| !c.exact())
             || [llevel.parent.rowtype, rlevel.parent.rowtype]
@@ -1446,7 +1494,9 @@ impl Search<'_, '_, '_> {
     /// on their own, partitionwise, the Append of the child joins one more path of the
     /// relation, competing with the others by add_path (`t2 ⋈ t3` partition by partition
     /// below the LEFT JOIN of an empty relation). Relations an outer join is made inside
-    /// (items of both its sides) aren't taken.
+    /// (items of both its sides) aren't taken, nor those that join a semi join's right side to
+    /// items not its left ones: that side goes in unique-ified (create_unique_path), its rows
+    /// joined as they are would give an outer row once for each match.
     pub(super) fn pw_rel_path(&mut self, ri: usize) {
         let set = self.rels[ri].set;
         let n = self.leaves.len();
@@ -1458,7 +1508,7 @@ impl Search<'_, '_, '_> {
             || self.pl.pw_limit.get().is_some()
             || !self.phvs.is_empty()
             || !self.extra.is_empty()
-            || self.sjs.iter().any(|sj| sj.syn_r & set != 0 && sj.syn_l & set != 0)
+            || self.sjs.iter().any(|sj| sj.syn_r & set != 0 && set & !sj.syn_r != 0)
             || (0..n).any(|l| set >> l & 1 == 1 && (self.leaves[l].lateral.is_some() || self.parted(l).is_none()))
         {
             return;
@@ -1544,7 +1594,7 @@ impl Search<'_, '_, '_> {
         if let (Plan::Join { cond, .. }, false) = (&mut sub, conds.is_empty()) {
             *cond = Some(if conds.len() == 1 { conds.into_iter().next().unwrap() } else { Expr::And(conds) });
         }
-        let need: Vec<bool> = layout.iter().map(|&g| self.needed_above(g, set)).collect();
+        let need: Vec<bool> = layout.iter().map(|&g| self.given_by(g, set)).collect();
         let planned = {
             let _alt = super::super::FlagScope::set(&self.pl.pw_alt, true);
             self.pl.plan_joins_with(&mut sub, &need, None, &[])

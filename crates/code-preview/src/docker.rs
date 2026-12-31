@@ -120,7 +120,13 @@ pub async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
 pub async fn preview_network(of: &str, pool: roll_net::subnets::Pool, closed: bool) -> anyhow::Result<crate::isolation::Network> {
     let name = network_name(of, closed);
     NETWORKS_MADE.lock().insert(name.clone());
-    let gateway = |name: String| async move { docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", &name]).await.ok().and_then(|g| g.split_whitespace().next().map(str::to_string)) };
+    // Where Docker doesn't say which one it chose (a network that was made without naming it): the
+    // subnet's first address, which is the one it takes.
+    let gateway = |name: String| async move {
+        let said = docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{.Subnet}} {{end}}", &name]).await.ok()?;
+        let named = said.split_whitespace().find(|g| g.parse::<std::net::IpAddr>().is_ok()).map(str::to_string);
+        named.or_else(|| said.split_whitespace().find_map(roll_net::subnets::gateway))
+    };
     if let Some(g) = gateway(name.clone()).await {
         return Ok(crate::isolation::Network { name, gateway: g, closed });
     }
@@ -133,6 +139,8 @@ pub async fn preview_network(of: &str, pool: roll_net::subnets::Pool, closed: bo
         // Traffic between its own containers is what it's for; said, not left to the daemon's
         // default.
         let mut args: Vec<String> = ["network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.enable_icc=true", "--subnet", &subnet].map(String::from).to_vec();
+        // Named: not every Docker says which one it chose, and it's read above.
+        args.extend(roll_net::subnets::gateway(&subnet).into_iter().flat_map(|g| ["--gateway".to_string(), g]));
         if closed {
             args.push("--internal".into());
         }

@@ -7,13 +7,20 @@
 //!   time they outgrow maintenance_work_mem, as ginbuild's BuildAccumulator does
 //!   (`catalog::ginsim`).
 //!
+//! A GIN index whose keys and TIDs would take more than `MEASURE_BYTES` is measured as far as
+//! that goes, and the rest taken to be like it: a build never fails for its size's sake.
+//!
 //! Rows' TIDs are where the measure's heap packing put them (`relsize::HeapPacker`).
 
-use crate::catalog::ginsim::{GinIndex, GinKey, tid_code};
+use crate::catalog::ginsim::{GinIndex, GinKey, MODEL_BYTES, tid_code};
+use crate::error::Result;
 use crate::catalog::relsize;
 use crate::sql::plan::BoundIndex;
 use crate::types::{DataType, Value};
 use crate::exec::fasthash::HashMap;
+
+/// What the index as far as it is measured may take, beside the keys not in it yet.
+const MEASURE_BYTES: usize = MODEL_BYTES / 2;
 
 pub(super) enum AmMeasure {
     Brin(BrinMeasure),
@@ -39,19 +46,23 @@ impl AmMeasure {
         }
     }
 
-    /// A row's index values (`vals`, its key columns first) at heap TID `tid`.
-    pub(super) fn row(&mut self, vals: &[Value], tid: (u32, u16)) {
+    /// A row's index values (`vals`, its key columns first) at heap TID `tid`. (`check`: whether
+    /// the statement goes on.)
+    pub(super) fn row(&mut self, vals: &[Value], tid: (u32, u16), check: &dyn Fn() -> Result<()>) -> Result<()> {
         match self {
-            AmMeasure::Brin(b) => b.row(vals, tid.0),
-            AmMeasure::Gin(g) => g.row(vals, tid),
+            AmMeasure::Brin(b) => {
+                b.row(vals, tid.0);
+                Ok(())
+            }
+            AmMeasure::Gin(g) => g.row(vals, tid, check),
         }
     }
 
     /// The index's pages, for a heap of `heap_pages`.
-    pub(super) fn pages(self, heap_pages: u32) -> i32 {
+    pub(super) fn pages(self, heap_pages: u32, check: &dyn Fn() -> Result<()>) -> Result<i32> {
         match self {
-            AmMeasure::Brin(b) => b.pages(heap_pages),
-            AmMeasure::Gin(g) => g.pages(),
+            AmMeasure::Brin(b) => Ok(b.pages(heap_pages)),
+            AmMeasure::Gin(g) => g.pages(check),
         }
     }
 }
@@ -103,6 +114,8 @@ pub(super) struct BrinMeasure {
 
 /// A BRIN regular page's room for tuples: BLCKSZ less the page header and BrinSpecialSpace.
 const BRIN_PAGE_ROOM: usize = 8192 - 24 - 8;
+/// BrinMaxItemSize: a longer summary fails the build (which `exec::rowsize` leaves out).
+const BRIN_MAX_ITEM: usize = 8152;
 /// REVMAP_PAGE_MAXITEMS: TIDs per range map page.
 const REVMAP_ITEMS: u32 = ((8192 - 24 - 8) / 6) as u32;
 
@@ -175,7 +188,16 @@ impl BrinMeasure {
             match kind {
                 Summary::MinMax => {
                     for v in [&c.min, &c.max].into_iter().flatten() {
-                        off += relsize::datum_bytes(off, v, ty, &text);
+                        off += match v {
+                            // (brin_form_tuple compresses one over TOAST_INDEX_TARGET.)
+                            Value::Text(s) if s.len() > 506 && let Some(c) = crate::catalog::pglz::compressed_len(s.as_bytes()) => {
+                                off.next_multiple_of(relsize::type_layout(ty).1) - off + 8 + c
+                            }
+                            Value::Bytea(b) if b.len() > 506 && let Some(c) = crate::catalog::pglz::compressed_len(b) => {
+                                off.next_multiple_of(relsize::type_layout(ty).1) - off + 8 + c
+                            }
+                            v => relsize::datum_bytes(off, v, ty, &text),
+                        };
                     }
                 }
                 Summary::BoxInclusion => {
@@ -184,7 +206,7 @@ impl BrinMeasure {
                 }
             }
         }
-        self.tuples.push((maxalign(off) + 4) as u16);
+        self.tuples.push((maxalign(off).min(BRIN_MAX_ITEM) + 4) as u16);
         self.summarized += 1;
     }
 
@@ -221,16 +243,24 @@ pub(super) struct GinMeasure {
     used: usize,
     limit: usize,
     index: GinIndex,
+    /// Rows given, and the index's pages after how many of them, where the model took too much
+    /// memory for more.
+    rows: u64,
+    upto: Option<(i32, u64)>,
 }
 
 impl GinMeasure {
     fn new(ty: DataType, opclass: u32, mwm_kb: usize) -> GinMeasure {
-        GinMeasure { ty, opclass, acc: HashMap::default(), used: 0, limit: mwm_kb.max(64) * 1024, index: GinIndex::new() }
+        GinMeasure { ty, opclass, acc: HashMap::default(), used: 0, limit: (mwm_kb.max(64) * 1024).min(MODEL_BYTES), index: GinIndex::new(), rows: 0, upto: None }
     }
 
-    fn row(&mut self, vals: &[Value], (block, offset): (u32, u16)) {
+    fn row(&mut self, vals: &[Value], (block, offset): (u32, u16), check: &dyn Fn() -> Result<()>) -> Result<()> {
+        self.rows += 1;
+        if self.upto.is_some() {
+            return Ok(());
+        }
         let Some(keys) = vals.first().and_then(|v| crate::exec::sizing::gin_keys(v, &self.ty, self.opclass)) else {
-            return;
+            return Ok(());
         };
         let code = tid_code(block, offset);
         for k in keys {
@@ -239,27 +269,46 @@ impl GinMeasure {
         // ginBuildCallback: everything accumulated goes into the index past
         // maintenance_work_mem.
         if self.used >= self.limit {
-            self.flush();
+            self.flush(check)?;
+            if self.index.bytes() > MEASURE_BYTES.max(self.limit) {
+                self.index.settle();
+                self.upto = Some((self.index.nblocks() as i32, self.rows));
+                self.index = GinIndex::new();
+            }
         }
+        Ok(())
     }
 
     /// ginbuild's dump of the accumulator: keys in order, each with its TIDs sorted.
-    fn flush(&mut self) {
+    fn flush(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         let mut entries: Vec<(GinKey, Vec<u64>)> = self.acc.drain().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (k, mut list) in entries {
+        for (i, (k, mut list)) in entries.into_iter().enumerate() {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
             if !list.is_sorted() {
                 list.sort_unstable();
             }
             self.index.insert(k, list);
         }
         self.used = 0;
+        Ok(())
     }
 
-    fn pages(mut self) -> i32 {
-        self.flush();
-        self.index.nblocks() as i32
+    fn pages(mut self, check: &dyn Fn() -> Result<()>) -> Result<i32> {
+        if let Some((pages, rows)) = self.upto {
+            return Ok(rest_alike(pages, rows, self.rows));
+        }
+        self.flush(check)?;
+        self.index.settle();
+        Ok(self.index.nblocks() as i32)
     }
+}
+
+/// The pages of the whole where `part` of `all` rows (or TIDs) took `pages`.
+fn rest_alike(pages: i32, part: u64, all: u64) -> i32 {
+    (pages as f64 * all as f64 / part.max(1) as f64).min(i32::MAX as f64) as i32
 }
 
 /// Adds `code` to key `k`'s list in `acc`: the memory BuildAccumulator counts for it.
@@ -273,7 +322,7 @@ fn accumulate(acc: &mut HashMap<GinKey, Vec<u64>>, k: GinKey, code: u64) -> usiz
         }
         None => {
             // (A GinEntryAccumulator, a copy of a by-reference key, a first list.)
-            let n = 64 + if k.datum > 8 { chunk(k.datum) } else { 0 } + chunk(30);
+            let n = 64 + if k.datum() > 8 { chunk(k.datum()) } else { 0 } + chunk(30);
             acc.insert(k, vec![code]);
             n
         }
@@ -296,7 +345,8 @@ fn chunk(n: usize) -> usize {
 ///   as `_gin_parallel_merge` combines the workers' tuples.
 pub(super) enum AmPlan {
     Brin { cols: Vec<usize>, kinds: Vec<Summary> },
-    Gin { col: usize, ty: DataType, opclass: u32, limit: usize },
+    /// (`limit`: a participant's share of maintenance_work_mem; `most`: what its runs may take.)
+    Gin { col: usize, ty: DataType, opclass: u32, limit: usize, most: usize },
 }
 
 /// A row by its chunk and its place in it.
@@ -321,7 +371,7 @@ impl AmPlan {
                 let fixed = b.kinds.iter().zip(&b.types).all(|(k, ty)| matches!(k, Summary::BoxInclusion) || relsize::type_layout(ty).0 > 0);
                 (fixed && cols.len() <= 8).then_some(AmPlan::Brin { cols, kinds: b.kinds })
             }
-            AmMeasure::Gin(g) => Some(AmPlan::Gin { col: cols[0], ty: g.ty, opclass: g.opclass, limit: g.limit / participants.max(1) }),
+            AmMeasure::Gin(g) => Some(AmPlan::Gin { col: cols[0], ty: g.ty, opclass: g.opclass, limit: g.limit / participants.max(1), most: MEASURE_BYTES.max(g.limit) / participants.max(1) }),
         }
     }
 
@@ -346,6 +396,10 @@ pub(super) struct AmPart {
     acc: HashMap<GinKey, Vec<u64>>,
     used: usize,
     runs: Vec<Run>,
+    /// The memory of `runs`; the rows given, and those of them left out as it was too much.
+    held: usize,
+    rows: u64,
+    left_out: u64,
 }
 
 impl AmPart {
@@ -367,7 +421,12 @@ impl AmPart {
                 }
                 self.masks.last_mut().expect("a chunk").1.push(mask);
             }
-            AmPlan::Gin { col, ty, opclass, limit } => {
+            AmPlan::Gin { col, ty, opclass, limit, most } => {
+                self.rows += 1;
+                if self.held > *most {
+                    self.left_out += 1;
+                    return;
+                }
                 let Some(keys) = crate::exec::sizing::gin_keys(&row[*col], ty, *opclass) else { return };
                 let code = row_code(chunk, n);
                 for k in keys {
@@ -391,6 +450,7 @@ impl AmPart {
         for (k, list) in entries {
             run.push(k, &list);
         }
+        self.held += run.data.capacity() + run.keys.iter().map(|k| k.0.held() + 8).sum::<usize>();
         self.runs.push(run);
         self.used = 0;
     }
@@ -466,7 +526,8 @@ pub(super) fn merged_pages(
     starts: &[u64],
     tid: &dyn Fn(u64) -> (u32, u16),
     heap_pages: u32,
-) -> i32 {
+    check: &dyn Fn() -> Result<()>,
+) -> Result<i32> {
     let ordinal = |code: u64| starts[(code >> 32) as usize] + (code & 0xffff_ffff);
     match plan {
         AmPlan::Brin { kinds, .. } => {
@@ -520,9 +581,10 @@ pub(super) fn merged_pages(
             if let Some((_, first)) = cur {
                 flush(&mut b, first, nulls, seen);
             }
-            b.pages(heap_pages)
+            Ok(b.pages(heap_pages))
         }
-        AmPlan::Gin { .. } => {
+        AmPlan::Gin { limit, .. } => {
+            let (rows, left_out) = parts.iter().fold((0, 0), |(r, l), p| (r + p.rows, l + p.left_out));
             let mut cursors: Vec<RunCursor> = parts
                 .into_iter()
                 .flat_map(|mut p| {
@@ -533,12 +595,19 @@ pub(super) fn merged_pages(
                 .collect();
             let mut index = GinIndex::new();
             let mut codes = Vec::new();
+            // (The keys come in order, those many rows have maybe all at one end: past the limit each is weighed, its
+            // entry and its posting tree apart.)
+            let (mut n, mut put, mut rest) = (0usize, 0u64, (0u64, 0u64));
             while let Some(min) = cursors.iter().filter_map(RunCursor::key).min().cloned() {
                 codes.clear();
                 for c in &mut cursors {
                     if c.key() == Some(&min) {
                         c.take(&mut codes);
                     }
+                }
+                n += 1;
+                if n.is_multiple_of(256) {
+                    check()?;
                 }
                 codes.sort_unstable();
                 let mut list: Vec<u64> = codes
@@ -551,9 +620,19 @@ pub(super) fn merged_pages(
                 if !list.is_sorted() {
                     list.sort_unstable();
                 }
-                index.insert(min, list);
+                let (entry, tree) = GinIndex::weight(&min, &list);
+                if index.bytes() <= MEASURE_BYTES.max(limit) {
+                    put += entry as u64;
+                    index.insert(min, list);
+                } else {
+                    rest = (rest.0 + entry as u64, rest.1 + tree as u64);
+                }
             }
-            index.nblocks() as i32
+            index.record_stats();
+            let trees = index.stats().data_pages as u64;
+            let entries = (index.nblocks() - trees) as f64 * (put + rest.0) as f64 / put.max(1) as f64;
+            let pages = (entries as u64 + trees + rest.1).min(i32::MAX as u64) as i32;
+            Ok(rest_alike(pages, (rows - left_out).max(1), rows.max(1)))
         }
     }
 }

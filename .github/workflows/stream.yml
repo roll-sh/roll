@@ -18,47 +18,67 @@ env:
   ROLL_E2E_KAFKA_IMAGE: apache/kafka:4.1.0@sha256:bff074a5d0051dbc0bbbcd25b045bb1fe84833ec0d3c7c965d1797dd289ec88f
   SEAWEEDFS_IMAGE: chrislusf/seaweedfs:4.50@sha256:c2658820e763294a9e9de7b36c81e59b879e3459148351aee4e31a126ca64860
 
+# No job here keeps a build cache: all end in time without one, and GitHub's room for caches is the
+# merge gate's (ci.yml).
 jobs:
+  # What `scripts/test-stream.sh --force --unit` runs, in parts side by side, each on a machine of its
+  # own: in one job it doesn't end in time. A check added there goes here too.
+  # The tests go on after a red one (`--no-fail-fast`), so that it hides no other.
   unit:
+    name: unit (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: build
+            run: cargo build -p stream-log -p stream-broker -p rolld -p roll-cli
+          - part: clippy
+            run: cargo clippy -p stream-log -p stream-broker -p rolld -p roll-cli --all-targets -- -D warnings
+          - part: crates
+            run: cargo test --no-fail-fast -p stream-log -p stream-broker
+          - part: rolld
+            run: cargo test --no-fail-fast -p rolld
+          - part: cli
+            run: cargo test --no-fail-fast -p roll-cli
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
+    env:
+      # Nothing the build makes is run, so it does without what only a backtrace needs.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.part == 'build' && '0' || 'line-tables-only' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # librdkafka is built from source for the client tests; it includes the curl headers on Linux.
       # A mirror that won't answer (security.ubuntu.com, 2026-11-11) mustn't stop the install: the
       # packages come from the main archive.
       - run: (sudo apt-get update -o Acquire::Retries=3 || true) && sudo apt-get install -y -o Acquire::Retries=3 cmake libcurl4-openssl-dev libsasl2-dev
-      - run: scripts/test-stream.sh --force --unit
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - run: ${{ matrix.run }}
 
+  # The script's last part, the Java clients and tools, and object storage on S3.
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       # Kafka tool containers reach the broker through the Docker host gateway.
       ROLL_E2E_BIND: 0.0.0.0
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: (sudo apt-get update -o Acquire::Retries=3 || true) && sudo apt-get install -y -o Acquire::Retries=3 cmake libcurl4-openssl-dev libsasl2-dev
+      - name: Swap
+        run: scripts/ci-swap.sh
       - name: Pull the Kafka image
         run: docker pull -q "$ROLL_E2E_KAFKA_IMAGE"
       - name: Java clients and tools
-        run: scripts/test-stream.sh --force
+        run: ROLL_E2E=1 cargo test --no-fail-fast -p stream-broker --test java -- --test-threads=4
 
       - name: Object storage on S3 (SeaweedFS)
+        # (Also if a Java test is red.)
+        if: ${{ !cancelled() }}
         env:
           AWS_ACCESS_KEY_ID: roll
           AWS_SECRET_ACCESS_KEY: roll
@@ -69,4 +89,4 @@ jobs:
           docker run -d --name seaweed -p 8333:8333 "$SEAWEEDFS_IMAGE" server -s3
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && break; sleep 1; done
           docker exec seaweed sh -c 'echo "s3.bucket.create -name roll-e2e" | weed shell'
-          cargo test -p stream-broker --test storage --test compaction --test rdkafka --test http
+          cargo test --no-fail-fast -p stream-broker --test storage --test compaction --test rdkafka --test http

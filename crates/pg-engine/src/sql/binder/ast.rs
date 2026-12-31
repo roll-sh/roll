@@ -17,6 +17,8 @@ pub fn inner_box(n: &Option<Box<Node>>) -> Option<&NodeEnum> {
 pub fn sval(n: &Node) -> Option<&str> {
     match inner(n)? {
         NodeEnum::String(s) => Some(&s.sval),
+        // (`pg_catalog`, as `pin` adds it.)
+        NodeEnum::BitString(b) => Some(&b.bsval),
         _ => None,
     }
 }
@@ -89,6 +91,81 @@ pub fn shown_alias(rv: &pb::RangeVar) -> Option<String> {
 /// A relation's alias as written (None when absent or added by the engine).
 pub fn written_alias(rv: &pb::RangeVar) -> Option<&pb::Alias> {
     rv.alias.as_ref().filter(|a| alias_name(a).written)
+}
+
+/// A JOIN's USING columns (a NATURAL one's stay with its scopes).
+pub fn using(j: &pb::JoinExpr) -> Vec<String> {
+    let mut cols = names(&j.using_clause);
+    cols.retain(|c| c != IMPLICIT_USING);
+    cols
+}
+
+/// Where the two sides of a JOIN start in the text: that tells it from the others there, a copy of its tree too.
+pub fn join_place(j: &pb::JoinExpr) -> (i32, i32) {
+    let first = |n: Option<&Node>| {
+        let mut at = -1;
+        if let Some(n) = n {
+            crate::sql::nodewalk::any(n, &mut |n| {
+                at = match n.node.as_ref() {
+                    Some(NodeEnum::RangeVar(rv)) => rv.location,
+                    _ => location(n),
+                };
+                at >= 0
+            });
+        }
+        at
+    };
+    (first(j.larg.as_deref()), first(j.rarg.as_deref()))
+}
+
+/// The expression of one of a RangeFunction's functions.
+pub fn function_of(f: &Node) -> Option<&Node> {
+    match f.node.as_ref()? {
+        NodeEnum::List(l) => l.items.first(),
+        _ => None,
+    }
+}
+
+/// Where one of a RangeFunction's functions is in the text.
+pub fn function_at(f: &Node) -> Option<i32> {
+    function_of(f).map(location).filter(|l| *l >= 0)
+}
+
+/// Whether a JOIN was written NATURAL, also where it is stored with the columns it joins on.
+pub fn natural(j: &pb::JoinExpr) -> bool {
+    j.is_natural || j.using_clause.last().and_then(sval) == Some(IMPLICIT_USING)
+}
+
+/// What the engine ends the USING list with that it gives a stored NATURAL JOIN: no column's name, which
+/// can't be empty. In the stored text it is the first column once more, which nobody can write either (a
+/// column can't be twice in the list): `store_mark` and `read_mark`.
+pub const IMPLICIT_USING: &str = "";
+
+fn mark_of(j: &mut pb::JoinExpr) -> Option<(String, &mut String)> {
+    let [first, .., last] = &mut j.using_clause[..] else { return None };
+    let first = sval(first)?.to_string();
+    match last.node.as_mut() {
+        Some(NodeEnum::String(s)) => Some((first, &mut s.sval)),
+        _ => None,
+    }
+}
+
+/// The mark as the stored text has it.
+pub(super) fn store_mark(j: &mut pb::JoinExpr) {
+    if let Some((first, last)) = mark_of(j)
+        && last == IMPLICIT_USING
+    {
+        *last = first;
+    }
+}
+
+/// The mark as it was before `store_mark`.
+fn read_mark(j: &mut pb::JoinExpr) {
+    if let Some((first, last)) = mark_of(j)
+        && *last == first
+    {
+        *last = IMPLICIT_USING.into();
+    }
 }
 
 /// The range-table name of a relation in FROM: its alias (or the one kept for it), else its
@@ -239,6 +316,7 @@ pub(crate) fn parse_version() -> i32 {
 /// Deparse an expression node back to SQL (stored defaults, checks, index expressions):
 /// `crate::sql::deparse`, with libpg_query's deparser for what it doesn't cover.
 pub fn deparse_expr(n: &Node) -> Result<String> {
+    let n = &*super::pin::unpinned(n);
     let new = match crate::sql::deparse::expression(n) {
         Ok(sql) => Ok(fix_xmlparse(n, sql)),
         Err(_) => deparse_expr_libpg(n),
@@ -249,6 +327,7 @@ pub fn deparse_expr(n: &Node) -> Result<String> {
 
 /// Deparse a whole statement node.
 pub fn deparse_stmt(n: &Node) -> Result<String> {
+    let n = &*super::pin::unpinned(n);
     let new = match crate::sql::deparse::statement(n) {
         Ok(sql) => Ok(fix_xmlparse(n, sql)),
         Err(_) => deparse_stmt_libpg(n),
@@ -448,8 +527,10 @@ pub const BOUND_RELATION: &str = "\0bound";
 /// from `sql::parse`'s): apart from every parser option bit.
 const STORED_EXPR: i32 = -1;
 const STORED_STMT: i32 = -2;
+const WRITTEN: i32 = -3;
 
-/// Parse one SQL expression (stored defaults / checks).
+/// Parse one stored SQL expression (a default, a CHECK, ...): the built-in objects it names
+/// are named in pg_catalog (`pin`).
 pub fn parse_expr(sql: &str) -> Result<Node> {
     parse_exprs(sql)?
         .into_iter()
@@ -457,10 +538,69 @@ pub fn parse_expr(sql: &str) -> Result<Node> {
         .ok_or_else(|| crate::error::internal("empty expression"))
 }
 
-/// Parse a comma-separated list of SQL expressions.
+/// Parse a comma-separated list of stored SQL expressions.
 pub fn parse_exprs(sql: &str) -> Result<Vec<Node>> {
     let text = format!("SELECT {sql}");
-    let stmts = crate::sql::parse::cached_parse(STORED_EXPR, &text, || stored_parse(&text, "stored expression"))?;
+    exprs_of(crate::sql::parse::cached_parse(STORED_EXPR, &text, || stored_parse(&text, "stored expression"))?)
+}
+
+/// Parse an expression as the running statement wrote it, or as it prints under the session's
+/// search path: its names are found by that path. For `ddl::stored`'s `Ddl::store_*`, which make
+/// the stored text of it, and for what is bound at once and never kept: anything read from the
+/// catalog is a stored text (`parse_expr`).
+pub(crate) fn parse_written_expr(sql: &str) -> Result<Node> {
+    parse_written_exprs(sql)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| crate::error::internal("empty expression"))
+}
+
+/// `parse_written_expr` of a comma-separated list.
+pub(crate) fn parse_written_exprs(sql: &str) -> Result<Vec<Node>> {
+    exprs_of(plain_parse(&format!("SELECT {sql}"), "expression")?)
+}
+
+/// `parse_written_expr` of a statement.
+pub(crate) fn parse_written_stmt(sql: &str) -> Result<Node> {
+    stmt_of(plain_parse(sql, "query")?)
+}
+
+/// The tree of a stored text (`written`: as this build writes it), kept in the parse cache; `expr`: of an
+/// expression, under a SELECT.
+pub(super) fn kept_tree(sql: &str, expr: bool, written: bool) -> Result<std::sync::Arc<crate::sql::parse::Trees>> {
+    let text = if expr { std::borrow::Cow::Owned(format!("SELECT {sql}")) } else { std::borrow::Cow::Borrowed(sql) };
+    let what = if expr { "stored expression" } else { "stored query" };
+    let trees = match (written, expr) {
+        (true, _) => crate::sql::parse::kept_parse(WRITTEN, &text, || plain_parse(&text, what)),
+        (_, true) => crate::sql::parse::kept_parse(STORED_EXPR, &text, || stored_parse(&text, what)),
+        _ => crate::sql::parse::kept_parse(STORED_STMT, &text, || stored_parse(&text, what)),
+    }?;
+    kept_node(&trees, expr).map(|_| ()).ok_or_else(|| crate::error::internal(format!("bad {what}")))?;
+    Ok(trees)
+}
+
+/// The statement or expression of a `kept_tree`.
+pub(super) fn kept_node(trees: &crate::sql::parse::Trees, expr: bool) -> Option<&Node> {
+    let stmt = trees.stmts().first()?.stmt.as_deref()?;
+    if !expr {
+        return Some(stmt);
+    }
+    match stmt.node.as_ref()? {
+        NodeEnum::SelectStmt(s) => match s.target_list.first()?.node.as_ref()? {
+            NodeEnum::ResTarget(t) => t.val.as_deref(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `parse_written_stmt` of each statement of a body.
+pub(crate) fn parse_written_stmts(sql: &str) -> Result<Vec<Node>> {
+    Ok(plain_parse(sql, "query")?.into_iter().filter_map(|s| s.stmt).map(|n| *n).collect())
+}
+
+/// The expressions of `SELECT <exprs>`.
+fn exprs_of(stmts: Vec<pb::RawStmt>) -> Result<Vec<Node>> {
     let stmt = stmts
         .into_iter()
         .next()
@@ -486,19 +626,54 @@ pub fn parse_exprs(sql: &str) -> Result<Vec<Node>> {
 /// limit the thread's last parse left, so a deep view read back only while its tree stayed in
 /// the parse cache: f39d3f79's cache bound stopped caching it.) Depth errors are Postgres's;
 /// any other is internal, `what: message`.
-fn stored_parse(sql: &str, what: &str) -> Result<Vec<pg_query::protobuf::RawStmt>> {
-    crate::sql::parse::parse_uncached(sql, 0).map_err(|e| {
+fn stored_parse(sql: &str, what: &str) -> Result<Vec<pb::RawStmt>> {
+    let mut stmts = plain_parse(sql, what)?;
+    crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || super::pin::pin(&mut stmts));
+    Ok(stmts)
+}
+
+/// `read_mark` of every join in a stored text.
+fn read_marks(sql: &str, stmts: &mut [pb::RawStmt]) {
+    if !sql.contains("USING") {
+        return;
+    }
+    crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || {
+        for n in stmts.iter_mut().filter_map(|s| s.stmt.as_deref_mut()) {
+            crate::sql::nodewalk::node(n, &mut |n| {
+                if let Some(NodeEnum::JoinExpr(j)) = &mut n.node {
+                    read_mark(j);
+                }
+            });
+        }
+    });
+}
+
+/// The statements of a SQL-standard body as this build stores it.
+pub(crate) fn parse_written_body(sql: &str) -> Result<Vec<pb::RawStmt>> {
+    let mut stmts = crate::sql::parse::parse(sql)?;
+    read_marks(sql, &mut stmts);
+    Ok(stmts)
+}
+
+/// `stored_parse`, the names left as they are.
+fn plain_parse(sql: &str, what: &str) -> Result<Vec<pb::RawStmt>> {
+    let mut stmts = crate::sql::parse::parse_uncached(sql, 0).map_err(|e| {
         if e.code == crate::error::code::STATEMENT_TOO_COMPLEX {
             e
         } else {
             crate::error::internal(format!("{what}: {}", e.message))
         }
-    })
+    })?;
+    read_marks(sql, &mut stmts);
+    Ok(stmts)
 }
 
-/// Parse a statement (view bodies).
+/// Parse a stored statement (a view's body, a rule's action), as `parse_expr` does.
 pub fn parse_stmt(sql: &str) -> Result<Node> {
-    let stmts = crate::sql::parse::cached_parse(STORED_STMT, sql, || stored_parse(sql, "stored query"))?;
+    stmt_of(crate::sql::parse::cached_parse(STORED_STMT, sql, || stored_parse(sql, "stored query"))?)
+}
+
+fn stmt_of(stmts: Vec<pb::RawStmt>) -> Result<Node> {
     stmts
         .into_iter()
         .next()
@@ -828,5 +1003,17 @@ impl ColumnRefs<'_> {
             }
             _ => {}
         }
+    }
+}
+
+/// An AND list's items (`a AND (b AND c)` gives a, b, c).
+pub(crate) fn conjuncts(n: &pb::Node, out: &mut Vec<pb::Node>) {
+    match inner(n) {
+        Some(NodeEnum::BoolExpr(b)) if b.boolop == pb::BoolExprType::AndExpr as i32 => {
+            for a in &b.args {
+                conjuncts(a, out);
+            }
+        }
+        _ => out.push(n.clone()),
     }
 }

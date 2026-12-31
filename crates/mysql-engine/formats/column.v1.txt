@@ -1,0 +1,8 @@
+{"id":0,"name":"c0","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true}
+{"id":1,"name":"c1","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true,"default":"null"}
+{"id":2,"name":"c2","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true,"default":{"text":{"text":"1","literal":false}}}
+{"id":3,"name":"c3","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true,"default":{"text":{"text":"b'1'","literal":true}}}
+{"id":4,"name":"c4","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true,"default":{"now":6}}
+{"id":5,"name":"c5","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true,"default":{"expr":"uuid()"}}
+{"id":6,"name":"c6","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":true,"default":"null","generated":{"expr":"(`c0` + 1)","stored":true}}
+{"id":7,"name":"c7","ty":{"kind":"int","length":11,"scale":0,"collation":63},"nullable":false,"on_update_now":3,"auto_increment":true,"generated":{"expr":"(`c0` + 1)","stored":false,"part":true},"invisible":true,"comment":"é","absent":[1,255]}

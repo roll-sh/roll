@@ -1,0 +1,255 @@
+> CREATE TABLE pr (a int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO pr VALUES (1)
+-- INSERT 0 1
+
+> CREATE TABLE pt (a int)
+-- CREATE TABLE
+
+> INSERT INTO pt VALUES (1)
+-- INSERT 0 1
+
+> ALTER TABLE pt ADD CONSTRAINT k FOREIGN KEY (d) REFERENCES pr, ADD COLUMN d int
+-- ALTER TABLE
+
+> ALTER TABLE pt ADD CONSTRAINT u UNIQUE (e), ADD COLUMN e int
+-- ALTER TABLE
+
+> ALTER TABLE pt ADD CHECK (g > 0), ADD COLUMN g int DEFAULT 1
+-- ALTER TABLE
+
+> ALTER TABLE pt ADD CHECK (g > 1), ADD COLUMN h int DEFAULT 1
+ERROR 23514: check constraint "pt_g_check1" of relation "pt" is violated by some row
+OBJECTS: schema=public table=pt constraint=pt_g_check1
+
+> ALTER TABLE pt ADD PRIMARY KEY (h), ADD COLUMN h int DEFAULT 1
+-- ALTER TABLE
+
+> ALTER TABLE pt ALTER i SET DEFAULT 4, ADD COLUMN i int
+-- ALTER TABLE
+
+> ALTER TABLE pt ADD NOT NULL j, ADD COLUMN j int DEFAULT 2
+-- ALTER TABLE
+
+> ALTER TABLE pt ALTER l SET NOT NULL, ADD COLUMN l int
+ERROR 23502: column "l" of relation "pt" contains null values
+OBJECTS: schema=public table=pt column=l
+
+> ALTER TABLE pt ALTER l SET NOT NULL, ADD COLUMN l int DEFAULT 3
+-- ALTER TABLE
+
+> ALTER TABLE pt DROP COLUMN d, ADD CONSTRAINT k2 FOREIGN KEY (d) REFERENCES pr, ADD COLUMN d int
+-- ALTER TABLE
+
+> ALTER TABLE pt ALTER a SET DEFAULT 'x', ALTER a TYPE text
+-- ALTER TABLE
+
+> ALTER TABLE pt ADD COLUMN m int, DROP COLUMN g, ADD COLUMN g text DEFAULT 'g', DROP COLUMN e
+-- ALTER TABLE
+
+> ALTER TABLE pt ADD CONSTRAINT nope CHECK (e > 0), DROP COLUMN m
+ERROR 42703: column "e" does not exist
+
+> ALTER TABLE pt DROP CONSTRAINT k2, ADD CONSTRAINT k2 CHECK (d > 0), ALTER h DROP DEFAULT
+-- ALTER TABLE
+
+> SELECT attname, format_type(atttypid, atttypmod), attnotnull, pg_get_expr(adbin, adrelid) FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attrelid = 'pt'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+attname:name | format_type:text | attnotnull:bool | pg_get_expr:text
+a | text | f | 'x'::text
+h | integer | t | NULL
+i | integer | f | 4
+j | integer | t | 2
+l | integer | t | 3
+d | integer | f | NULL
+m | integer | f | NULL
+g | text | f | 'g'::text
+-- SELECT 8
+
+> SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'pt'::regclass ORDER BY 1
+conname:name | pg_get_constraintdef:text
+k2 | CHECK ((d > 0))
+pt_h_not_null | NOT NULL h
+pt_j_not_null | NOT NULL j
+pt_l_not_null | NOT NULL l
+pt_pkey | PRIMARY KEY (h)
+-- SELECT 5
+
+> SELECT * FROM pt
+a:text | h:int4 | i:int4 | j:int4 | l:int4 | d:int4 | m:int4 | g:text
+1 | 1 | NULL | 2 | 3 | NULL | NULL | g
+-- SELECT 1
+
+> DROP TABLE pt
+-- DROP TABLE
+
+> CREATE TABLE pp (a int, d int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> ALTER TABLE pp ADD CONSTRAINT k FOREIGN KEY (d) REFERENCES pr NOT VALID
+-- ALTER TABLE
+
+> CREATE TABLE pp1 (a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO pp1 VALUES (1, 77)
+-- INSERT 0 1
+
+> ALTER TABLE pp ATTACH PARTITION pp1 FOR VALUES FROM (0) TO (10)
+ERROR 23503: insert or update on table "pp1" violates foreign key constraint "k"
+DETAIL: Key (d)=(77) is not present in table "pr".
+OBJECTS: schema=public table=pp1 constraint=k
+
+> ALTER TABLE pp1 ADD CONSTRAINT kk FOREIGN KEY (d) REFERENCES pr NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE pp ATTACH PARTITION pp1 FOR VALUES FROM (0) TO (10)
+-- ALTER TABLE
+
+> CREATE TABLE pp2 (a int, d int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE pp21 PARTITION OF pp2 FOR VALUES FROM (10) TO (15)
+-- CREATE TABLE
+
+> INSERT INTO pp2 VALUES (11, 77)
+-- INSERT 0 1
+
+> ALTER TABLE pp ATTACH PARTITION pp2 FOR VALUES FROM (10) TO (20)
+ERROR 23503: insert or update on table "pp21" violates foreign key constraint "k"
+DETAIL: Key (d)=(77) is not present in table "pr".
+OBJECTS: schema=public table=pp21 constraint=k
+
+> UPDATE pp2 SET d = 1
+-- UPDATE 1
+
+> ALTER TABLE pp ATTACH PARTITION pp2 FOR VALUES FROM (10) TO (20)
+-- ALTER TABLE
+
+> SELECT conrelid::regclass, conname, convalidated FROM pg_constraint WHERE confrelid = 'pr'::regclass ORDER BY conrelid::regclass::text
+conrelid:regclass | conname:name | convalidated:bool
+pp | k | f
+pp1 | kk | f
+pp2 | k | f
+pp21 | k | f
+-- SELECT 4
+
+> DROP TABLE pp
+-- DROP TABLE
+
+> CREATE FOREIGN DATA WRAPPER pw
+-- CREATE FOREIGN DATA WRAPPER
+
+> CREATE SERVER ps FOREIGN DATA WRAPPER pw
+-- CREATE SERVER
+
+> CREATE TABLE pf (a int, d int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE FOREIGN TABLE pf1 PARTITION OF pf FOR VALUES FROM (0) TO (10) SERVER ps
+-- CREATE FOREIGN TABLE
+
+> ALTER TABLE pf ADD FOREIGN KEY (d) REFERENCES pr
+ERROR 42809: foreign key constraints are not supported on foreign tables
+
+> ALTER TABLE pf ADD COLUMN e int REFERENCES pr
+ERROR 42809: foreign key constraints are not supported on foreign tables
+
+> ALTER TABLE pf DETACH PARTITION pf1
+-- ALTER TABLE
+
+> ALTER TABLE pf ADD FOREIGN KEY (d) REFERENCES pr
+-- ALTER TABLE
+
+> ALTER TABLE pf ATTACH PARTITION pf1 FOR VALUES FROM (0) TO (10)
+ERROR 42809: foreign key constraints are not supported on foreign tables
+
+> CREATE FOREIGN TABLE pf2 PARTITION OF pf FOR VALUES FROM (10) TO (20) SERVER ps
+ERROR 42809: foreign key constraints are not supported on foreign tables
+
+> DROP TABLE pf, pr
+-- DROP TABLE
+
+> DROP FOREIGN DATA WRAPPER pw CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to server ps
+DETAIL: drop cascades to foreign table pf1
+-- DROP FOREIGN DATA WRAPPER
+
+> CREATE TABLE pi (a int NOT NULL, b int NOT NULL, c int NOT NULL)
+-- CREATE TABLE
+
+> ALTER TABLE pi ALTER a SET GENERATED ALWAYS, ALTER a ADD GENERATED BY DEFAULT AS IDENTITY
+-- ALTER TABLE
+
+> ALTER TABLE pi ALTER b ADD GENERATED ALWAYS AS IDENTITY, ALTER b SET GENERATED BY DEFAULT SET START 5 SET INCREMENT 2 RESTART
+-- ALTER TABLE
+
+> ALTER TABLE pi ALTER c SET INCREMENT 3, ALTER c ADD GENERATED ALWAYS AS IDENTITY, ALTER c SET START 7
+-- ALTER TABLE
+
+> ALTER TABLE pi ALTER a SET GENERATED BY DEFAULT, ALTER a DROP IDENTITY
+ERROR 55000: column "a" of relation "pi" is not an identity column
+
+> SELECT attname, attidentity FROM pg_attribute WHERE attrelid = 'pi'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attidentity:char
+a | a
+b | d
+c | a
+-- SELECT 3
+
+> INSERT INTO pi (a) VALUES (1), (2)
+ERROR 428C9: cannot insert a non-DEFAULT value into column "a"
+DETAIL: Column "a" is an identity column defined as GENERATED ALWAYS.
+HINT: Use OVERRIDING SYSTEM VALUE to override.
+
+> SELECT * FROM pi
+a:int4 | b:int4 | c:int4
+-- SELECT 0
+
+> CREATE UNIQUE INDEX pi_i ON pi (a)
+-- CREATE INDEX
+
+> ALTER TABLE pi ADD CONSTRAINT pi_n UNIQUE (b), ADD CONSTRAINT pi_u UNIQUE USING INDEX pi_i, ADD UNIQUE (c)
+NOTICE 00000: ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index "pi_i" to "pi_u"
+-- ALTER TABLE
+
+> SELECT conname FROM pg_constraint WHERE conrelid = 'pi'::regclass AND contype = 'u' ORDER BY oid
+conname:name
+pi_u
+pi_n
+pi_c_key
+-- SELECT 3
+
+> DROP TABLE pi
+-- DROP TABLE
+
+> CREATE FUNCTION pfx(varchar) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT true'
+-- CREATE FUNCTION
+
+> CREATE TABLE pc (a varchar(5) CHECK (pfx(a)), b varchar(5))
+-- CREATE TABLE
+
+> INSERT INTO pc VALUES ('a', 'b')
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION pfx(varchar) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT false'
+-- CREATE FUNCTION
+
+> ALTER TABLE pc ALTER b TYPE varchar(9)
+-- ALTER TABLE
+
+> ALTER TABLE pc ALTER a TYPE varchar(9)
+ERROR 23514: check constraint "pc_a_check" of relation "pc" is violated by some row
+OBJECTS: schema=public table=pc constraint=pc_a_check
+
+> ALTER TABLE pc ALTER a TYPE text
+ERROR 23514: check constraint "pc_a_check" of relation "pc" is violated by some row
+OBJECTS: schema=public table=pc constraint=pc_a_check
+
+> DROP TABLE pc
+-- DROP TABLE
+
+> DROP FUNCTION pfx
+-- DROP FUNCTION
+

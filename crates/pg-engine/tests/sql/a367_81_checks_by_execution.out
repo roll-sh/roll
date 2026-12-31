@@ -1,0 +1,295 @@
+> create table cfg(x int)
+-- CREATE TABLE
+
+> create function lim() returns int language plpgsql immutable as 'declare v int; begin select x into v from cfg; raise notice ''lim %'', v; if v is null then raise ''no config''; end if; return v; end'
+-- CREATE FUNCTION
+
+> create function over_lim(int) returns boolean language sql immutable as 'select $1 > lim()'
+-- CREATE FUNCTION
+
+> create table t(k int, check (k > lim()))
+-- CREATE TABLE
+
+> create table s(k int, check (over_lim(k)))
+-- CREATE TABLE
+
+> create function ins(int) returns void language plpgsql as 'begin insert into t(k) values ($1); end'
+-- CREATE FUNCTION
+
+> prepare q(int) as insert into t(k) values ($1)
+-- PREPARE
+
+> prepare qs(int) as insert into s(k) values ($1)
+-- PREPARE
+
+> prepare u(int) as update t set k = k + $1
+-- PREPARE
+
+> execute q(1)
+NOTICE 00000: lim <NULL>
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+ERROR P0001: no config
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+
+> execute qs(1)
+NOTICE 00000: lim <NULL>
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL function "over_lim" during inlining
+ERROR P0001: no config
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL function "over_lim" during inlining
+
+> execute u(1)
+-- UPDATE 0
+
+> select ins(1)
+NOTICE 00000: lim <NULL>
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+ERROR P0001: no config
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+
+> select ins(1)
+NOTICE 00000: lim <NULL>
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+ERROR P0001: no config
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+
+> insert into cfg values (0)
+-- INSERT 0 1
+
+> execute q(1)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+-- INSERT 0 1
+
+> execute q(2)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+-- INSERT 0 1
+
+> execute qs(1)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL function "over_lim" during inlining
+-- INSERT 0 1
+
+> execute u(1)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+-- UPDATE 2
+
+> select ins(3)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+ins:void
+
+-- SELECT 1
+
+> insert into t select g from generate_series(5, 7) g
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+-- INSERT 0 3
+
+> update cfg set x = 50
+-- UPDATE 1
+
+> execute q(9)
+NOTICE 00000: lim 50
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+ERROR 23514: new row for relation "t" violates check constraint "t_k_check"
+DETAIL: Failing row contains (9).
+OBJECTS: schema=public table=t constraint=t_k_check
+
+> execute qs(9)
+NOTICE 00000: lim 50
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL function "over_lim" during inlining
+ERROR 23514: new row for relation "s" violates check constraint "s_k_check"
+DETAIL: Failing row contains (9).
+OBJECTS: schema=public table=s constraint=s_k_check
+
+> execute u(0)
+NOTICE 00000: lim 50
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+ERROR 23514: new row for relation "t" violates check constraint "t_k_check"
+DETAIL: Failing row contains (2).
+OBJECTS: schema=public table=t constraint=t_k_check
+
+> select ins(9)
+NOTICE 00000: lim 50
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+ERROR 23514: new row for relation "t" violates check constraint "t_k_check"
+DETAIL: Failing row contains (9).
+CONTEXT: SQL statement "insert into t(k) values ($1)"
+CONTEXT: PL/pgSQL function ins(integer) line 1 at SQL statement
+OBJECTS: schema=public table=t constraint=t_k_check
+
+> truncate t
+-- TRUNCATE TABLE
+
+> execute u(1)
+-- UPDATE 0
+
+> update cfg set x = 0
+-- UPDATE 1
+
+> execute u(1)
+-- UPDATE 0
+
+> execute q(1)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+-- INSERT 0 1
+
+> select k from t order by k
+k:int4
+1
+-- SELECT 1
+
+> create table p(k int, check (k > lim())) partition by range (k)
+-- CREATE TABLE
+
+> create table p1 partition of p for values from (0) to (100)
+-- CREATE TABLE
+
+> prepare qp(int) as insert into p values ($1)
+-- PREPARE
+
+> truncate cfg
+-- TRUNCATE TABLE
+
+> execute qp(1)
+NOTICE 00000: lim <NULL>
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+ERROR P0001: no config
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+
+> insert into cfg values (0)
+-- INSERT 0 1
+
+> execute qp(1)
+NOTICE 00000: lim 0
+CONTEXT: PL/pgSQL function lim() line 1 at RAISE
+-- INSERT 0 1
+
+> create domain d as int
+-- CREATE DOMAIN
+
+> create table g(a int, o int, g d generated always as (a - 5) stored)
+-- CREATE TABLE
+
+> insert into g values (1, 1)
+-- INSERT 0 1
+
+> alter domain d add check (value > 0) not valid
+-- ALTER DOMAIN
+
+> update g set o = 2
+-- UPDATE 1
+
+> update g set a = 1 where a = 1
+ERROR 23514: value for domain d violates check constraint "d_check"
+OBJECTS: schema=public datatype=d constraint=d_check
+
+> update g set a = 9
+-- UPDATE 1
+
+> create function st(int, int) returns int language sql immutable strict as 'select $1'
+-- CREATE FUNCTION
+
+> create function sp(int, int) returns int language plpgsql immutable strict as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create table n1(k int, check (st(1 / 0, null) > 0 or k > 0))
+-- CREATE TABLE
+
+> create table n2(k int, check (sp(1 / 0, null) > 0 or k > 0))
+-- CREATE TABLE
+
+> insert into n1 values (1)
+ERROR 22012: division by zero
+
+> insert into n2 values (1)
+ERROR 22012: division by zero
+
+> copy n1 from stdin
+>> 1
+ERROR 22012: division by zero
+CONTEXT: COPY n1, line 1: "1"
+
+> copy n2 from stdin
+>> 1
+ERROR 22012: division by zero
+CONTEXT: COPY n2, line 1: "1"
+
+> create domain e as int check (value < 4)
+-- CREATE DOMAIN
+
+> create type c as (a e, b int)
+-- CREATE TYPE
+
+> create domain dc as c check ((value).b > 0)
+-- CREATE DOMAIN
+
+> create table w(k dc)
+-- CREATE TABLE
+
+> create table wa(k dc[])
+-- CREATE TABLE
+
+> copy w from stdin
+>> (9,1)
+ERROR 23514: value for domain e violates check constraint "e_check"
+CONTEXT: COPY w, line 1, column k: "(9,1)"
+OBJECTS: schema=public datatype=e constraint=e_check
+
+> copy wa from stdin
+>> {"(9,1)"}
+ERROR 23514: value for domain e violates check constraint "e_check"
+CONTEXT: COPY wa, line 1, column k: "{"(9,1)"}"
+OBJECTS: schema=public datatype=e constraint=e_check
+
+> copy w from stdin with (on_error ignore)
+>> (9,1)
+>> (1,0)
+>> (1,1)
+NOTICE 00000: 2 rows were skipped due to data type incompatibility
+-- COPY 1
+
+> select * from w
+k:user
+(1,1)
+-- SELECT 1
+
+> create domain other as int check (value > 10)
+-- CREATE DOMAIN
+
+> create domain casts as int check (value::other > 0)
+-- CREATE DOMAIN
+
+> create table oc(k casts)
+-- CREATE TABLE
+
+> copy oc from stdin with (on_error ignore)
+>> 1
+ERROR 23514: value for domain other violates check constraint "other_check"
+CONTEXT: COPY oc, line 1, column k: "1"
+OBJECTS: schema=public datatype=other constraint=other_check
+
+> select count(*) from oc
+count:int8
+0
+-- SELECT 1
+

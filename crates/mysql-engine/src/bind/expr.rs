@@ -11,7 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value, cast};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
 const EXPRESSION: usize = 1 << 9;
@@ -73,6 +73,7 @@ impl Binder<'_> {
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
                     Kind::Decimal => ty = Type::decimal(65, 30),
+                    Kind::Double => ty.length = 23,
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
@@ -295,9 +296,8 @@ impl Binder<'_> {
                 // (A new table's column is as wide as what is cast, if no length is said.)
                 if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
                     let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
-                    // (MySQL writes a small number with an exponent where it isn't short enough otherwise. Here it has all its zeros:
-                    // -0.0000000000000012345678901234568.)
-                    let width = if a.ty.is_real() { 34 } else { cast::text_width(&a.ty) };
+                    // (A DOUBLE column's text has up to 24 characters, for which MySQL's new column of 22 is too short.)
+                    let width = if a.ty.is_real() { cast::real_width(&a.ty) as u32 } else { cast::text_width(&a.ty) };
                     ty = Type::varchar(width.saturating_mul(bytes), ty.collation);
                 }
                 // (Also to the type it has: a quotient has no more digits than that says then.)
@@ -558,7 +558,7 @@ impl Binder<'_> {
 
     pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
         let text = |v: &Bytes, c: Collation| {
-            typing::constant(Value::Bytes(v.clone()), Type::varchar(c.charset().chars(v) as u32, c))
+            typing::constant(Value::Bytes(Text::whole(v.clone())), Type::varchar(c.charset().chars(v) as u32, c))
         };
         let of = |c: &Option<Ident>, none: Collation| -> Bound<Collation> {
             Ok(match c {
@@ -581,7 +581,7 @@ impl Binder<'_> {
             }
             Literal::Float(s) => {
                 let v = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
-                typing::constant(Value::Real(v), Type::double())
+                typing::constant(Value::Real(v), Type { length: s.len() as u32, ..Type::double() })
             }
             Literal::String { value, charset: None } => {
                 // The statement is UTF-8, its strings are in the connection's character set. Bytes that
@@ -605,7 +605,7 @@ impl Binder<'_> {
                 text(value, c)
             }
             Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
-                typing::constant(Value::Bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
+                typing::constant(Value::Bytes(Text::whole(value.clone())), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,
@@ -856,7 +856,15 @@ impl Binder<'_> {
             true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
             false => left,
         };
-        if both || hashed {
+        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333).
+        let is_constant = |e: &Expr| e.ty.kind == Kind::Decimal && e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
+        let by_constant = is_found && !is_union && left.len() > 1 && left.iter().any(is_constant);
+        if by_constant && calculated {
+            let its = &mut self.block().subqueries[query];
+            its.shown = false;
+            crate::digits::with_all(Arc::make_mut(&mut its.query), false);
+        }
+        if (both || hashed) && !by_constant {
             for (e, c) in left.iter_mut().zip(&columns) {
                 self.shows_of_derived(e);
                 crate::digits::as_shown_beside(e, &c.ty);

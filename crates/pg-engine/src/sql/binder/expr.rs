@@ -5,7 +5,7 @@ use super::ast::{self, inner, inner_box, names, sval, with_pos};
 use super::{Binder, Clause, ScopeRel};
 use crate::error::{Error, Result, SqlFnAt, code};
 use crate::exec::agg::agg_registry;
-use crate::sql::expr::{BoolTest, Expr, Joined, Subquery, SubqueryKind, eval};
+use crate::sql::expr::{BoolTest, Expr, Joined, Subquery, SubqueryKind, eval_now};
 use crate::sql::func::{
     self, FuncDef, Resolved, resolve_binop, resolve_function, resolve_prefix, select_candidate,
 };
@@ -79,6 +79,42 @@ fn no_such_op(l: Option<&DataType>, op: &str, r: &DataType, loc: i32) -> Error {
     )
 }
 
+/// A call whose body is run when it is called: the arguments arrive as the outer row.
+fn run_when_called(b: &Binder, fdef: &crate::catalog::Function, args: &[Expr], row: CallRow) -> (Plan, Vec<OutCol>) {
+    let mut func = fdef.clone();
+    if fdef.language == "sql"
+        && fdef.ret == DataType::Record
+        && fdef.out_cols.is_empty()
+        && b.deps.is_none()
+        && !b.bodies.contains(&fdef.oid)
+        && let Some(ty) = crate::plpgsql::sql_record_type(b.ctx, fdef, &b.bodies)
+    {
+        func.ret = ty;
+    }
+    let fdef = &func;
+    let whole = row != CallRow::Columns && fdef.out_cols.is_empty() && matches!(fdef.ret, DataType::Row(_));
+    let row = match row {
+        _ if whole => CallRow::Value,
+        CallRow::Value => CallRow::Columns,
+        r => r,
+    };
+    let cols: Vec<OutCol> = if !fdef.out_cols.is_empty() {
+        // (An unnamed OUT parameter's column: `columnN`.)
+        fdef.out_cols.iter().enumerate().map(|(i, (n, t))| OutCol::new(out_col_name(n, i), t.clone())).collect()
+    } else if let DataType::Row(fields) = &fdef.ret
+        && !whole
+    {
+        fields.iter().map(|(n, t)| OutCol::new(n.clone(), t.clone())).collect()
+    } else {
+        vec![OutCol::new(fdef.name.clone(), fdef.ret.clone())]
+    };
+    let outer = args.iter().enumerate().map(|(i, a)| Expr::Outer(1, i, a.ty())).collect();
+    // (Explicit collations that disagree failed before the body: `call_collation`.)
+    let coll = b.passed_collation(fdef, args);
+    let plan = Plan::PlCall { func: Arc::new(fdef.clone()), args: outer, ncols: cols.len(), coll, scan: false, row };
+    (plan, cols)
+}
+
 impl Binder<'_, '_> {
     pub fn bind_expr(&mut self, n: &Node) -> Result<Expr> {
         self.bind_expr_with_origin(n, &mut (0, 0))
@@ -141,7 +177,15 @@ impl Binder<'_, '_> {
         // (Only AND, NOT over an EXISTS and the sub-select itself pass it on.)
         let root = std::mem::take(&mut self.qual_root);
         match e {
-            NodeEnum::ColumnRef(c) => self.bind_column_ref(c, origin),
+            NodeEnum::ColumnRef(c) => {
+                let e = self.bind_column_ref(c, origin)?;
+                if let Some((at, read)) = &mut self.cols_read
+                    && *at == self.levels.len()
+                {
+                    *read |= !e.columns().is_empty();
+                }
+                Ok(e)
+            }
             // (`ast::bound_expr`.)
             NodeEnum::RelabelType(r) if let Some(n) = r.arg.as_deref() => self.as_bound(|b| b.bind_expr_with_origin(n, origin)),
             NodeEnum::ParamRef(p) => self.bind_param(p.number, p.location),
@@ -155,9 +199,14 @@ impl Binder<'_, '_> {
             NodeEnum::BoolExpr(b) => self.bind_bool_expr(b, root),
             NodeEnum::NullTest(t) => {
                 self.whole_var_ref = false;
-                let arg = self.bind_expr(t.arg.as_deref().unwrap())?;
+                let mut arg = self.bind_expr(t.arg.as_deref().unwrap())?;
                 if let Expr::Param(i, DataType::Unknown) = &arg {
                     self.leave_untyped(*i);
+                }
+                // (The test of a ROW() is one of each of its items.)
+                if let Some(items) = self.stale_items(&arg) {
+                    self.taken_apart(&arg);
+                    arg = Expr::Row(items.clone(), DataType::row(items.iter().enumerate().map(|(i, e)| (format!("f{}", i + 1), e.ty())).collect()));
                 }
                 let whole_var = std::mem::take(&mut self.whole_var_ref);
                 let not = t.nulltesttype == pb::NullTestType::IsNotNull as i32;
@@ -178,7 +227,7 @@ impl Binder<'_, '_> {
                     for i in items {
                         let t = i.ty();
                         if matches!(t, DataType::Row(_) | DataType::Record) {
-                            let eq = crate::sql::func::resolve_binop("=", &t, &t)?.def;
+                            let eq = crate::sql::func::family_op("=", &t)?.def;
                             parts.push(Expr::IsDistinct(
                                 Box::new(i.clone()),
                                 Box::new(Expr::Const(Value::Null, t.clone())),
@@ -248,9 +297,19 @@ impl Binder<'_, '_> {
                         .collect::<Result<Vec<_>>>()
                 })?;
                 let (args, ty) = self.unify(args, "COALESCE").map_err(|e| self.unmatched_at(e, &c.args))?;
+                let args: Vec<Expr> = self.within(args);
                 if self.deparse || self.unplanned {
                     return Ok(Expr::Coalesce(args, ty));
                 }
+                // (Of the domain they all are of, those that go too: else of its base type, select_common_type. An array of a domain is no
+                // domain: it stays one beside an untyped NULL.)
+                let whole = Expr::Coalesce(args, ty.clone());
+                let domain = self.declared_domain(&whole);
+                let Expr::Coalesce(args, _) = whole else { unreachable!() };
+                let of_all = |b: &Self, e: Expr| match b.declared_domain(&e) {
+                    d if d == domain || d.and_then(|d| b.cat.domain_type(d)).is_some_and(|x| x.1) => e,
+                    _ => Expr::Relabel(Box::new(e), ty.clone()),
+                };
                 // eval_const_expressions: NULL constants go, a constant ends the list (one
                 // first is the result).
                 let mut kept = Vec::new();
@@ -259,7 +318,7 @@ impl Binder<'_, '_> {
                         Expr::Const(v, _) if v.is_null() => {}
                         Expr::Const(..) => {
                             if kept.is_empty() {
-                                return Ok(a);
+                                return Ok(of_all(self, a));
                             }
                             kept.push(a);
                             break;
@@ -270,7 +329,7 @@ impl Binder<'_, '_> {
                 Ok(if kept.is_empty() {
                     Expr::Const(Value::Null, ty)
                 } else {
-                    Expr::Coalesce(kept, ty)
+                    of_all(self, Expr::Coalesce(kept, ty.clone()))
                 })
             }
             NodeEnum::MinMaxExpr(m) => {
@@ -282,7 +341,7 @@ impl Binder<'_, '_> {
                     .map(|a| self.bind_expr(a))
                     .collect::<Result<Vec<_>>>()?;
                 let (args, ty) = self.unify(args, name).map_err(|e| self.unmatched_at(e, &m.args))?;
-                let op = resolve_binop(if greatest { ">" } else { "<" }, &ty, &ty)?;
+                let op = func::family_op(if greatest { ">" } else { "<" }, &ty)?;
                 let def = self.collated(op.def, &args.iter().collect::<Vec<_>>());
                 Ok(Expr::MinMax(args, greatest, ty, def))
             }
@@ -322,9 +381,7 @@ impl Binder<'_, '_> {
                         args.extend(self.bind_targets(&list)?.into_iter().map(|t| t.expr));
                     } else {
                         let e = self.bind_expr(a)?;
-                        if let Expr::Param(i, DataType::Unknown) = &e {
-                            self.leave_untyped(*i);
-                        }
+                        self.leave_field_untyped(&e, a);
                         args.push(e);
                     }
                 }
@@ -341,77 +398,18 @@ impl Binder<'_, '_> {
                     .map(|(i, a)| (format!("f{}", i + 1), a.ty()))
                     .collect();
                 let ty = self.with_field_types(DataType::row(fields), &args);
-                Ok(Expr::Row(args, ty))
+                Ok(Expr::Row(self.within(args), ty))
             }
             NodeEnum::AIndirection(ind) => self.bind_indirection(ind, origin),
             NodeEnum::CollateClause(c) => {
-                let coll = names(&c.collname);
                 let arg = self.bind_expr(c.arg.as_deref().unwrap())?;
-                let ty = arg.ty();
-                if !ty.collatable() && ty != DataType::Unknown {
-                    return Err(with_pos(
-                        Error::new(
-                            code::DATATYPE_MISMATCH,
-                            format!("collations are not supported by type {}", ty.display()),
-                        ),
-                        c.location,
-                    ));
-                }
-                let found = crate::types::collation::resolve(&self.cat, self.names_path(), &coll).map_err(|e| with_pos(e, c.location))?;
-                let Some(def) = found else {
-                    return Err(with_pos(
-                        Error::new(
-                            code::UNDEFINED_OBJECT,
-                            format!(
-                                "collation \"{}\" for encoding \"UTF8\" does not exist",
-                                coll.join(".")
-                            ),
-                        ),
-                        c.location,
-                    ));
-                };
-                if self.cat.collations.contains_key(&def.oid) && coll.len() == 1 {
-                    self.note_coll_ref(c.location, def.oid);
-                }
-                // find_expr_references: a CollateExpr depends on its collation.
-                if let Some(d) = self.deps.as_mut()
-                    && self.cat.collations.contains_key(&def.oid)
-                    && !d.contains(&(crate::catalog::depend::COLLATION, def.oid))
-                {
-                    d.push((crate::catalog::depend::COLLATION, def.oid));
-                }
-                Ok(Expr::Collate(
-                    Box::new(arg),
-                    coll.last().cloned().unwrap_or_default(),
-                    c.location,
-                ))
+                let name = self.written_collation(c, &arg.ty())?;
+                Ok(Expr::Collate(Box::new(arg), name, c.location))
             }
-            NodeEnum::FuncCall(f) => match self.bind_func_call(f) {
-                Ok(e) => Ok(self.stored_column_call(e)),
-                // ParseFuncOrColumn: `name(x)` with no such function is x's column `name`
-                // when x is a composite that has one.
-                Err(err)
-                    if err.code == code::UNDEFINED_FUNCTION
-                        && f.args.len() == 1
-                        && f.funcname.len() == 1
-                        && !f.agg_star
-                        && !f.agg_distinct
-                        && f.agg_order.is_empty()
-                        && f.agg_filter.is_none()
-                        && f.over.is_none()
-                        && !f.func_variadic
-                        && !matches!(inner(&f.args[0]), Some(NodeEnum::NamedArgExpr(_))) =>
-                {
-                    let name = names(&f.funcname).pop().unwrap_or_default();
-                    let arg = self.bind_expr(&f.args[0])?;
-                    if matches!(arg.ty(), DataType::Row(r) if r.fields.iter().any(|(n, _)| *n == name))
-                    {
-                        return self.field_select(arg, &name, f.location);
-                    }
-                    Err(err)
-                }
-                Err(err) => Err(err),
-            },
+            NodeEnum::FuncCall(f) => {
+                let e = self.bind_func_call(f)?;
+                Ok(self.stored_column_call(e))
+            }
             NodeEnum::GroupingFunc(g) => self.bind_grouping(g),
             NodeEnum::SetToDefault(_) => Ok(Expr::Default(DataType::Unknown)),
             NodeEnum::NamedArgExpr(_) => Err(Error::new(
@@ -450,6 +448,11 @@ impl Binder<'_, '_> {
     // ── names ──
 
     fn bind_column_ref(&mut self, c: &pb::ColumnRef, origin: &mut (u32, i16)) -> Result<Expr> {
+        if c.location < -1
+            && let Some(e) = self.bind_view_text(c.location)?
+        {
+            return Ok(e);
+        }
         let fs = fields(c);
         let loc = c.location;
         let names: Vec<&str> = fs
@@ -590,7 +593,8 @@ impl Binder<'_, '_> {
     /// (ParseFuncOrColumn), when a one-argument function f takes the row. None: no such
     /// function.
     fn row_function(&mut self, rel: &[&str], col: &str, loc: i32) -> Result<Option<Expr>> {
-        if !self.cat.functions_named(col).any(|f| f.args.len() == 1) {
+        // (In a definition the call asks what was meant.)
+        if matches!(self.mode, super::decisions::Mode::Free) && !self.cat.functions_named(col).any(|f| f.args.len() == 1) {
             return Ok(None);
         }
         let s = |v: &str| pb::Node {
@@ -668,7 +672,7 @@ impl Binder<'_, '_> {
             // A relation's system columns (not EXCLUDED's: its tuple isn't stored).
             if !is_exact
                 && r.table.is_some()
-                && !(self.in_conflict && r.alias == "excluded")
+                && !(self.in_conflict && r.excluded)
                 && (col == "tableoid" || crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == col))
             {
                 is_exact = true;
@@ -814,13 +818,72 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// The NULL of a PL/pgSQL variable that is under its collation (`inlined_arg`), and that collation.
+    fn pl_null<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e str)> {
+        match e {
+            Expr::Collate(x, c, super::IMPLICIT_COLLATE)
+                if matches!(&**x, Expr::Const(Value::Null, _))
+                    && conflict_of(c).is_none()
+                    && body_of(c).is_none()
+                    && self.levels.iter().any(|l| l.var_conflict.is_some()) =>
+            {
+                Some((&**x, c.as_str()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `inline_arg`; a PL/pgSQL variable's value is a constant that knows its collation (`const_colls`: a Param's Const), so that what
+    /// is over it folds as over any other. (A NULL has no address to know it by: it stays marked.)
+    fn inlined_arg(&mut self, lvl: usize, e: &Expr) -> Option<Expr> {
+        let v = self.inline_arg(lvl, e)?;
+        Some(match v {
+            Expr::Collate(x, c, super::IMPLICIT_COLLATE)
+                if self.levels[lvl].var_conflict.is_some() && matches!(*x, Expr::Const(Value::Text(_) | Value::Array(_), _)) =>
+            {
+                // (Its own copy: another variable may hold the same value under another collation.)
+                let own = match *x {
+                    Expr::Const(Value::Text(t), ty) => Expr::Const(Value::Text(Arc::from(&*t)), ty),
+                    Expr::Const(Value::Array(a), ty) => Expr::Const(Value::Array(Arc::new((*a).clone())), ty),
+                    x => x,
+                };
+                self.note_coll_of(&own, super::Coll::Implicit(c));
+                own
+            }
+            v => v,
+        })
+    }
+
     /// Argument reference `e` of the SQL function body at level `lvl`, as the constant
     /// argument when the body is inlined over constants.
     fn inline_arg(&self, lvl: usize, e: &Expr) -> Option<Expr> {
         let l = &self.levels[lvl];
         match e {
             Expr::Outer(1, i, _) if l.inline_args && l.fn_args.is_some() => {
-                l.params.get(*i).filter(|p| level_free(p)).cloned()
+                let mut p = l.params.get(*i).filter(|p| level_free(p))?;
+                // (Declared as the parameter is, whatever its value is: what a stored body asked about as it was made. A PL/pgSQL variable's
+                // value is already.)
+                let domain = l.pl_vars.get(*i).and_then(|v| v.1);
+                let base = |v: Expr| match self.declared_domain(&v) {
+                    _ if l.var_conflict.is_some() => v,
+                    d if d == domain => v,
+                    _ => match domain.and_then(|d| self.domain_mark(d)) {
+                        Some(mark) => Expr::CoerceToDomain(Box::new(v), mark),
+                        None => Expr::Relabel(Box::new(v), e.ty()),
+                    },
+                };
+                // (A PL/pgSQL variable's value carries the variable's collation.)
+                let Some(Some(c)) = l.param_colls.as_ref().map(|v| v.get(*i).cloned().flatten()) else {
+                    return Some(base(p.clone()));
+                };
+                // (A SQL function's argument: its value, under the collation the parameter has here, not its own.)
+                while let Expr::Collate(x, ..) = p {
+                    p = x;
+                }
+                // (Asked once it is marked: a domain's mark brings its collation.)
+                let v = base(p.clone());
+                let its_own = matches!(self.collation_of(&v), Ok(super::Coll::Implicit(x)) if x == c);
+                Some(if its_own { v } else { Expr::Collate(Box::new(v), c, super::IMPLICIT_COLLATE) })
             }
             // (A record variable's field over its constant value: that field, as
             // eval_const_expressions folds a FieldSelect of a constant.)
@@ -831,12 +894,20 @@ impl Binder<'_, '_> {
                 if l.var_conflict.is_some() && self.declared_domain(e).is_some() {
                     return Some(Expr::Field(Box::new(record), *f, t.clone()));
                 }
-                Some(match record {
-                    Expr::Const(Value::Record(v), _) => {
-                        Expr::Const(v.get(*f).cloned().unwrap_or(Value::Null), t.clone())
-                    }
-                    Expr::Const(Value::Null, _) => Expr::Const(Value::Null, t.clone()),
-                    r => Expr::Field(Box::new(r), *f, t.clone()),
+                let (value, ty) = match record {
+                    Expr::Const(Value::Record(v), ty) => (v.get(*f).cloned().unwrap_or(Value::Null), ty),
+                    Expr::Const(Value::Null, ty) => (Value::Null, ty),
+                    r => return Some(Expr::Field(Box::new(r), *f, t.clone())),
+                };
+                let value = Expr::Const(value, t.clone());
+                // (It goes on under the field's collation, a constant by itself under its type's.)
+                let own = match &ty {
+                    DataType::Row(rt) if t.collatable() => crate::types::collation::field_collation(&self.cat, rt, *f),
+                    _ => None,
+                };
+                Some(match own.filter(|c| t.default_collation() != Some(c.as_str())) {
+                    Some(c) => Expr::Collate(Box::new(value), c, super::IMPLICIT_COLLATE),
+                    None => value,
                 })
             }
             _ => None,
@@ -853,6 +924,8 @@ impl Binder<'_, '_> {
         self.find_column_with_origin(qual, col, loc, &mut (0, 0))
     }
 
+    /// The column a reference names. In a stored definition the one it was when that was made, whatever has the
+    /// name by now, there or nearer; None as well.
     fn find_column_with_origin(
         &mut self,
         qual: Option<&[&str]>,
@@ -860,6 +933,45 @@ impl Binder<'_, '_> {
         loc: i32,
         origin: &mut (u32, i16),
     ) -> Result<Option<Expr>> {
+        use super::decisions::{Answer, Ask, Mode};
+        let ask = Ask::Column { at: loc + self.text_at, parts: qual.map_or(0, <[&str]>::len) as u8 + 1 };
+        let mut is = None;
+        // (One without a place is none of the text's: the engine's own.)
+        match &self.mode {
+            Mode::Stored(d) if loc >= 0 => {
+                let told = match if self.own_scopes { d.known(&ask)?.cloned() } else { Some(d.answer(&ask)?.clone()) } {
+                    Some(Answer::Nothing) => return Ok(None),
+                    Some(a) => a,
+                    None => return self.search_column(qual, col, loc, origin, None, &mut is),
+                };
+                let found = self.search_column(qual, col, loc, origin, Some(&told), &mut is)?;
+                if found.is_none() && self.own_scopes {
+                    return self.search_column(qual, col, loc, origin, None, &mut is);
+                }
+                found.map(Some).ok_or_else(|| super::decisions::missed(format!("the column {told:?} of a stored definition isn't there")))
+            }
+            Mode::Record(_) if loc >= 0 && !self.own_scopes => {
+                let found = self.search_column(qual, col, loc, origin, None, &mut is)?;
+                self.write_down(ask, found.as_ref().and(is).unwrap_or(Answer::Nothing))?;
+                Ok(found)
+            }
+            _ => self.search_column(qual, col, loc, origin, None, &mut is),
+        }
+    }
+
+    /// `find_column_with_origin` by the names, or the column (`told`) that it is; `is`: which it was.
+    fn search_column(
+        &mut self,
+        qual: Option<&[&str]>,
+        col: &str,
+        loc: i32,
+        origin: &mut (u32, i16),
+        told: Option<&super::decisions::Answer>,
+        is: &mut Option<super::decisions::Answer>,
+    ) -> Result<Option<Expr>> {
+        use super::decisions::{Answer, ColumnIs, whose};
+        let recording = matches!(self.mode, super::decisions::Mode::Record(_));
+        let loose = self.own_scopes;
         // PL/pgSQL variables visible from here, and how they compete with columns.
         let pl = self
             .visible_levels()
@@ -868,8 +980,8 @@ impl Binder<'_, '_> {
         if let (Some(pl), Some(super::VarConflict::UseVariable)) = (pl, conflict)
             && let Some(e) = self.pl_variable(pl, qual, col)
         {
-            self.fn_args_used = true;
-            if let Some(c) = self.inline_arg(pl, &e) {
+            self.uses_fn_arg(pl);
+            if let Some(c) = self.inlined_arg(pl, &e) {
                 return Ok(Some(c));
             }
             return Ok(Some(self.lift(pl, e)));
@@ -884,6 +996,19 @@ impl Binder<'_, '_> {
             let mut of_target = false;
             let mut rel_seen = false;
             for r in &scope.rels {
+                if let Some(told) = told {
+                    let Answer::Column(told) = told else { continue };
+                    let there = |c: &&super::ScopeCol| if loose { told.may_be(r, c) } else { told.is(r, c) };
+                    if let Some(c) = r.cols.iter().find(there).filter(|_| found.is_none()) {
+                        found = Some(c.expr.clone());
+                        used = (c.table, c.attnum);
+                        rowtype_used = c.rowtype_col;
+                        hit = Some((c.src, r.alias.clone()));
+                        lat = r.lateral;
+                        of_target = r.target;
+                    }
+                    continue;
+                }
                 match qual {
                     Some(q) => {
                         if !Self::rel_matches(r, q) {
@@ -919,6 +1044,9 @@ impl Binder<'_, '_> {
                             hit = Some((c.src, r.alias.clone()));
                             lat = r.lateral;
                             of_target = r.target;
+                            if recording {
+                                *is = Some(Answer::Column(ColumnIs::new(r, c)));
+                            }
                         }
                     }
                     // RETURNING's old / new, and a rule action's, are only reached by name.
@@ -944,6 +1072,9 @@ impl Binder<'_, '_> {
                             hit = Some((c.src, r.alias.clone()));
                             lat = r.lateral;
                             of_target = r.target;
+                            if recording {
+                                *is = Some(Answer::Column(ColumnIs::new(r, c)));
+                            }
                         }
                     }
                 }
@@ -1073,12 +1204,33 @@ impl Binder<'_, '_> {
                 };
                 return Err(with_pos(Error::new(code::INVALID_COLUMN_REFERENCE, msg), loc));
             }
+            // (Its name is its number's; whose it is, is told.)
+            let of = match told {
+                Some(Answer::Column(c)) if c.number.is_some_and(|n| n.1 < 0) => Some((c.of.as_deref(), c.own)),
+                _ => None,
+            };
+            let picks = |r: &super::ScopeRel| match of {
+                Some(of) if !loose => whose(r) == of,
+                _ => qual.map_or(!r.qualified_only && !r.in_join, |q| Self::rel_matches(r, q)),
+            };
             if found.is_none()
-                && let Some((e, u)) = Self::system_column(scope, qual, col, loc)?
+                && (told.is_none() || of.is_some())
+                && let Some((e, u, r)) = Self::system_column(scope, &picks, col, loc, self.deparse)?
             {
-                found = Some(e);
+                found = Some(match (e, self.rows_of) {
+                    (Expr::Const(Value::Oid(o), ty), Some((over, part))) if r.own && col == "tableoid" && o == over => Expr::Const(Value::Oid(part), ty),
+                    (e, _) => e,
+                });
                 used = u;
-                of_target = scope.rels.iter().any(|r| r.target && r.table.as_ref().is_some_and(|t| t.oid == u.0) && qual.is_none_or(|q| Self::rel_matches(r, q)));
+                of_target = r.target;
+                // (A stored text's: a RENAME of the table finds it.)
+                if r.table.is_some() {
+                    hit = Some((r.cols.iter().find_map(|c| c.src).or(r.src), r.alias.clone()));
+                }
+                if recording {
+                    let (of, own) = whose(r);
+                    *is = Some(Answer::Column(ColumnIs { of: of.map(str::to_string), own, number: Some((0, u.1)), nth: 0, name: None }));
+                }
             }
             if found.is_some()
                 && conflict == Some(super::VarConflict::Error)
@@ -1096,6 +1248,7 @@ impl Binder<'_, '_> {
                 ));
             }
             if found.is_none()
+                && told.is_none_or(|t| matches!(t, Answer::Argument))
                 && let Some(args) = &self.levels[lvl].fn_args
             {
                 // Function arguments by name (`fname.arg` too).
@@ -1121,12 +1274,14 @@ impl Binder<'_, '_> {
                     } else if let Some(i) = lv.fn_arg_index(q) {
                         // record_variable.field
                         let ty = args[i].1.clone();
+                        let record = Expr::Outer(1, i, ty.clone());
                         match &ty {
                             DataType::Row(fields) => {
-                                match fields.iter().position(|(n, _)| n == col) {
+                                match self.field_at(fields, col)? {
                                     Some(f) => {
+                                        self.note_field_select(&record, f);
                                         found = Some(Expr::Field(
-                                            Box::new(Expr::Outer(1, i, ty.clone())),
+                                            Box::new(record),
                                             f,
                                             fields[f].1.clone(),
                                         ))
@@ -1146,6 +1301,9 @@ impl Binder<'_, '_> {
                             _ => {}
                         }
                     }
+                }
+                if found.is_some() {
+                    *is = Some(Answer::Argument);
                 }
             }
             if found.is_some()
@@ -1176,9 +1334,9 @@ impl Binder<'_, '_> {
                     });
                 }
                 if self.levels[lvl].fn_args.is_some() && is_arg_ref(&e) {
-                    self.fn_args_used = true;
+                    self.uses_fn_arg(lvl);
                 }
-                if let Some(c) = self.inline_arg(lvl, &e) {
+                if let Some(c) = self.inlined_arg(lvl, &e) {
                     return Ok(Some(c));
                 }
                 return Ok(Some(self.lift(lvl, e)));
@@ -1192,12 +1350,13 @@ impl Binder<'_, '_> {
     }
 
     /// `tableoid`, `ctid`, `xmin`, … of a table in scope (user columns shadow them).
-    fn system_column(
-        scope: &super::Scope,
-        qual: Option<&[&str]>,
+    fn system_column<'s>(
+        scope: &'s super::Scope,
+        picks: &dyn Fn(&super::ScopeRel) -> bool,
         col: &str,
         loc: i32,
-    ) -> Result<Option<(Expr, (u32, i16))>> {
+        printed: bool,
+    ) -> Result<Option<(Expr, (u32, i16), &'s super::ScopeRel)>> {
         let sys = crate::exec::scan::SYS_COLS
             .iter()
             .position(|(n, _)| *n == col);
@@ -1208,9 +1367,7 @@ impl Binder<'_, '_> {
         for r in &scope.rels {
             // (Unqualified, a relation inside a JOIN is reached through the join, which
             // has no system columns.)
-            if qual.map_or(r.qualified_only || r.in_join, |q| {
-                !Self::rel_matches(r, q)
-            }) {
+            if !picks(r) {
                 continue;
             }
             let oid = match (&r.table, r.sys_table) {
@@ -1218,8 +1375,8 @@ impl Binder<'_, '_> {
                 (None, Some(o)) => o,
                 _ => continue,
             };
-            // (A materialized view's scan has them too, `sys_table` its oid.)
-            let scanned = r.table.is_some() || r.sys_col.is_some() && col != "tableoid";
+            // (A materialized view's scan has them too, `sys_table` its oid: its tableoid is that, but `printed` its name.)
+            let scanned = r.table.is_some() || r.sys_col.is_some() && (printed || col != "tableoid");
             let e = match (sys, r.sys_col) {
                 (Some(i), Some(p)) if scanned => {
                     Expr::Col(p + i, crate::exec::scan::SYS_COLS[i].1.clone())
@@ -1247,7 +1404,7 @@ impl Binder<'_, '_> {
             }
             // (Its attnum: ctid -1 … tableoid -6.)
             let attnum = -(sys.unwrap_or(5) as i16 + 1);
-            found = Some((e, (if r.table.is_some() || r.sys_col.is_some() { oid } else { 0 }, attnum)));
+            found = Some((e, (if r.table.is_some() || r.sys_col.is_some() { oid } else { 0 }, attnum), r));
         }
         Ok(found)
     }
@@ -1259,15 +1416,35 @@ impl Binder<'_, '_> {
         loc: i32,
         origin: &mut (u32, i16),
     ) -> Result<Option<Expr>> {
+        use super::decisions::{Answer, Ask, Mode, ROW, whose};
+        let ask = Ask::Column { at: loc + self.text_at, parts: ROW + qual.len() as u8 };
+        let told = match &self.mode {
+            Mode::Stored(d) if loc >= 0 && self.own_scopes => match d.known(&ask)? {
+                Some(Answer::Row(of)) => Some(of.clone()),
+                Some(_) => return Ok(None),
+                None => None,
+            },
+            Mode::Stored(d) if loc >= 0 => match d.answer(&ask)? {
+                Answer::Row(of) => Some(of.clone()),
+                _ => return Ok(None),
+            },
+            _ => None,
+        };
+        let (loose, recording) = (self.own_scopes, matches!(self.mode, Mode::Record(_)) && loc >= 0 && !self.own_scopes);
+        let is = |r: &ScopeRel| match &told {
+            Some(of) if !loose => !r.anonymous && whose(r).0 == of.as_deref(),
+            _ => Self::rel_matches(r, qual),
+        };
         for lvl in self.visible_levels().collect::<Vec<_>>() {
             let Some(r) = self.levels[lvl]
                 .scope
                 .rels
                 .iter()
-                .find(|r| Self::rel_matches(r, qual))
+                .find(|r| is(r))
             else {
                 continue;
             };
+            let answer = recording.then(|| Answer::Row(whose(r).0.map(str::to_string)));
             // (A JOIN USING alias's columns are all merged ones, its row theirs.)
             let using_alias = !r.anonymous && !r.cols.is_empty() && r.cols.iter().all(|c| c.merged);
             // (A column a JOIN USING merges is one of its relation's row all the same; a
@@ -1309,12 +1486,22 @@ impl Binder<'_, '_> {
             });
             let exists = r.exists_col;
             let row_ty = r.row_ty.clone();
-            let of_target = r.target;
+            let (scalar_row, whole_var, of_target) = (r.scalar_row, r.whole_var, r.target);
+            let row_ref = super::refs::RowRef {
+                loc,
+                rel: table.unwrap_or(0),
+                src: r.src,
+                quals: qual.len(),
+                refname: r.alias.clone(),
+            };
+            if let Some(answer) = answer {
+                self.write_down(ask.clone(), answer)?;
+            }
             self.target_read |= of_target;
-            if r.target && let Some(l) = &mut self.target_refs {
+            if of_target && let Some(l) = &mut self.target_refs {
                 l.push(loc);
             }
-            if r.scalar_row
+            if scalar_row
                 && !self.deparse
                 && let [(_, e)] = cols.as_slice()
             {
@@ -1325,14 +1512,7 @@ impl Binder<'_, '_> {
                 return Ok(Some(self.lift(lvl, e)));
             }
             *origin = (table.unwrap_or(0), 0);
-            self.whole_var_ref = r.whole_var;
-            let row_ref = super::refs::RowRef {
-                loc,
-                rel: table.unwrap_or(0),
-                src: r.src,
-                quals: qual.len(),
-                refname: r.alias.clone(),
-            };
+            self.whole_var_ref = whole_var;
             if loc >= 0
                 && let Some(log) = self.ref_log()
             {
@@ -1403,6 +1583,9 @@ impl Binder<'_, '_> {
             }
             return Ok(Some(self.lift(lvl, row)));
         }
+        if recording {
+            self.write_down(ask, Answer::Nothing)?;
+        }
         Ok(None)
     }
 
@@ -1435,6 +1618,35 @@ impl Binder<'_, '_> {
             && self.scope().rels.iter().any(|r| r.cols.iter().any(|c| c.opaque_record && c.expr.same_as(e)))
     }
 
+    /// `item`, what field `i` of a row constructor of type `row` is, in place of the field: it has the collation the field is declared with
+    /// (FieldSelect's resultcollid), as an implicit one, whatever was written in the row.
+    fn taken_field(&mut self, item: Expr, row: &crate::types::RowType, i: usize) -> Expr {
+        let ty = item.ty();
+        if self.deparse || !ty.collatable() {
+            return item;
+        }
+        let has = self.collation_of(&item).ok();
+        // (A record's: what its value derived. None, where that conflicts.)
+        if row.oid == 0 && matches!(has, None | Some(super::Coll::None | super::Coll::Conflict(..))) {
+            return item;
+        }
+        let own = crate::types::collation::field_collation(&self.cat, row, i).unwrap_or_else(|| ty.default_collation().unwrap_or("default").to_string());
+        let own = super::Coll::Implicit(own);
+        if has.as_ref() == Some(&own) {
+            return item;
+        }
+        let mut item = item;
+        while let Expr::Collate(x, ..) = item {
+            item = *x;
+        }
+        if let Expr::Const(..) = item {
+            self.note_coll_of(&item, own);
+            return item;
+        }
+        let super::Coll::Implicit(own) = own else { return item };
+        Expr::Collate(Box::new(item), own, super::IMPLICIT_COLLATE)
+    }
+
     fn field_select(&mut self, base: Expr, field: &str, loc: i32) -> Result<Expr> {
         // A VALUES list's record column: expandRecordVariable can't see into it, and
         // get_expr_result_tupdesc has no type to describe it by.
@@ -1442,12 +1654,19 @@ impl Binder<'_, '_> {
             return Err(Error::new(code::WRONG_OBJECT_TYPE, "record type has not been registered"));
         }
         match base.ty() {
-            DataType::Row(fields) => match fields.iter().position(|(n, _)| n == field) {
+            DataType::Row(fields) => match self.field_at(&fields, field)? {
                 Some(i) => {
                     let ty = fields[i].1.clone();
                     self.note_field_select(&base, i);
-                    if let Expr::Row(items, _) = base {
-                        return Ok(items.into_iter().nth(i).unwrap());
+                    if let Expr::Row(..) = base {
+                        let whole = is_whole_row(&base);
+                        let Expr::Row(items, _) = base else { unreachable!() };
+                        let item = items.into_iter().nth(i).unwrap();
+                        return Ok(if whole { item } else { self.taken_field(item, &fields, i) });
+                    }
+                    if let Some(item) = self.stale_item(&base, i, &ty) {
+                        self.taken_apart(&base);
+                        return Ok(item);
                     }
                     // (`(ROW(..)::composite).f`: the constructor has the type and its fields
                     // are converted to the columns' already, a RowExpr all the same, so the
@@ -1460,7 +1679,8 @@ impl Binder<'_, '_> {
                         && !is_whole_row(inner)
                         && items.get(i).is_some_and(|c| c.ty() == ty)
                     {
-                        return Ok(items[i].clone());
+                        let item = items[i].clone();
+                        return Ok(self.taken_field(item, &fields, i));
                     }
                     // (eval_const_expressions: a field of a whole-row Var is the column, an
                     // outer join's null-extended row's included.)
@@ -1509,6 +1729,12 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// A variable or argument of the function whose names are at level `lvl` is used.
+    fn uses_fn_arg(&mut self, lvl: usize) {
+        self.fn_args_used = true;
+        self.caller_vars_used |= lvl == 0 && self.ctx.caller_vars.is_some();
+    }
+
     pub(crate) fn bind_param(&mut self, number: i32, loc: i32) -> Result<Expr> {
         if number < 1 {
             return Err(with_pos(
@@ -1534,8 +1760,8 @@ impl Binder<'_, '_> {
                 }
             };
             let e = Expr::Outer(1, i, ty);
-            self.fn_args_used = true;
-            if let Some(c) = self.inline_arg(fl, &e) {
+            self.uses_fn_arg(fl);
+            if let Some(c) = self.inlined_arg(fl, &e) {
                 return Ok(c);
             }
             return Ok(self.lift(fl, e));
@@ -1595,27 +1821,6 @@ impl Binder<'_, '_> {
             }
             None => Expr::Const(Value::Null, DataType::Unknown),
         })
-    }
-
-    /// The type `tn` names (`resolve_type_name`), and the domain; noted as what a stored definition refers to
-    /// (`note_type_ref`). Every type a statement or an expression names is looked up here.
-    pub(crate) fn named_type(&mut self, tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
-        let (ty, domain) = super::resolve_type_name(&self.cat, self.names_path(), tn)?;
-        if self.refs.is_some() {
-            let named = match (&ty, domain) {
-                // (`d[]` names the domain d: its array type has no name of its own here.)
-                (_, Some(d)) => match self.cat.domain_type(d) {
-                    Some((x, true)) if !tn.array_bounds.is_empty() => x.oid,
-                    _ => d,
-                },
-                (DataType::Array(e), None) if !tn.array_bounds.is_empty() => {
-                    crate::catalog::system::type_oid(&self.cat, e)
-                }
-                (t, None) => crate::catalog::system::type_oid(&self.cat, t),
-            };
-            self.note_type_ref(tn.location, named);
-        }
-        Ok((ty, domain))
     }
 
     fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
@@ -1832,8 +2037,29 @@ impl Binder<'_, '_> {
         let Some(dc) = self.domain_coerce(d)? else {
             return Ok(out);
         };
-        dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+        self.check_literal(&dc, v).map_err(|e| with_pos(e, loc))?;
         Ok(Expr::CoerceToDomain(Box::new(out), dc))
+    }
+
+    /// The checks of domain `dc` over `v`, the value of a literal, which PostgreSQL makes as it reads the literal: of what the
+    /// command itself has written, though that is only analyzed. In a stored definition that is looked at, it is the value it was.
+    pub(super) fn check_literal(&self, dc: &crate::sql::expr::DomainCoerce, v: &Value) -> Result<()> {
+        let asked = self.as_written && self.plain_domains(dc);
+        if !asked && (self.nothing_runs || self.bound_before && (self.unplanned || self.deparse)) {
+            return Ok(());
+        }
+        super::computing(|| {
+            if asked {
+                return dc.refusal_even_nobodys(v, self.ctx)?.map_or(Ok(()), Err);
+            }
+            // (Where it is bound to be shown, `dc` is too: bound again to be computed.)
+            if self.deparse {
+                let mut b = Binder::new(self.ctx, Vec::new());
+                b.cat = self.cat.clone();
+                return b.domain_coerce(dc.oid)?.map_or(Ok(()), |dc| dc.check(v, self.ctx));
+            }
+            dc.check(v, self.ctx)
+        })
     }
 
     /// The constraints values of a domain (or of an array of one) must meet (none, maybe:
@@ -1845,12 +2071,36 @@ impl Binder<'_, '_> {
         let Some((d, array)) = self.cat.domain_type(oid).map(|(d, a)| (d.clone(), a)) else {
             return Ok(None);
         };
-        let (not_null, sqls) = self.cat.domain_constraints(&d);
+        let (not_null, mut sqls) = self.cat.domain_constraints(&d);
         let mut checks = Vec::new();
-        for (name, sql) in sqls {
-            let node = ast::parse_expr(&sql)?;
-            checks.push((name, self.as_bound(|b| b.bind_domain_check(&node, &d.base))?));
+        // (A check that calls a function with a parameter of the domain comes to itself, for ever when it is asked.)
+        if self.open_domains.contains(&d.oid) && !std::mem::take(&mut sqls).is_empty() {
+            checks.push((String::new(), crate::sql::expr::raising(crate::stack::depth_error(), DataType::Bool)));
         }
+        self.open_domains.push(d.oid);
+        let mut late = self.late_domain.take();
+        let bound: Result<Vec<_>> = sqls
+            .into_iter()
+            .map(|(name, sql, over)| {
+                let place = super::place::Place::Domain(&d.base, over);
+                let Some(late) = &mut late else {
+                    // (A cast's or a literal's: what a call in it computes is as much the value's to meet.)
+                    let outer = std::mem::replace(&mut self.in_check, true);
+                    let e = self.bind_def_at(place, &sql);
+                    self.in_check = outer;
+                    return Ok((name, e?));
+                };
+                let e = self.bind_late(|b| b.bind_def_at(place, &sql))?.unwrap_or_else(|e| {
+                    let raising = crate::sql::expr::raising_within(e.clone(), e.code, DataType::Bool, self.for_a_row && e.stacked);
+                    late.get_or_insert(e);
+                    raising
+                });
+                Ok((name, e))
+            })
+            .collect();
+        self.late_domain = late;
+        self.open_domains.pop();
+        checks.extend(bound?);
         let shown =
             crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path())
                 .unwrap_or_else(|| d.name.clone());
@@ -1858,7 +2108,8 @@ impl Binder<'_, '_> {
         // checked).
         let base = match self.cat.domain_array_base(&d) {
             Some(ad) if ad != oid => self.domain_coerce(ad)?,
-            _ => None,
+            // (Over a composite type: its fields' domains.)
+            _ => self.composite_coerce(&d.base)?,
         };
         Ok(Some(Arc::new(crate::sql::expr::DomainCoerce {
             oid,
@@ -1871,7 +2122,27 @@ impl Binder<'_, '_> {
             tag: false,
             base,
             fields: Vec::new(),
+            coll: self.cat.domain_collation(oid),
         })))
+    }
+
+    /// A mark of domain (or array-of-domain) type `oid`, as `domain_tag` of its coercion, whose CHECKs aren't bound for it.
+    fn domain_mark(&self, oid: u32) -> Option<Arc<crate::sql::expr::DomainCoerce>> {
+        let (d, array) = self.cat.domain_type(oid)?;
+        let shown = crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path()).unwrap_or_else(|| d.name.clone());
+        Some(Arc::new(crate::sql::expr::DomainCoerce {
+            oid,
+            name: d.name.clone(),
+            shown,
+            schema: self.cat.schema_name(d.schema).to_string(),
+            array,
+            not_null: false,
+            checks: Vec::new(),
+            tag: true,
+            base: None,
+            fields: Vec::new(),
+            coll: self.cat.domain_collation(oid),
+        }))
     }
 
     /// The checks a value of composite type `ty` (or of an array of one) owes its fields'
@@ -1919,6 +2190,7 @@ impl Binder<'_, '_> {
             tag: false,
             base: None,
             fields,
+            coll: None,
         })))
     }
 
@@ -1936,11 +2208,35 @@ impl Binder<'_, '_> {
         Ok(match e {
             Expr::Const(v, t) if v.is_null() => Expr::Const(v, t),
             Expr::Const(v, t) if literal.is_some() && !self.unplanned => {
-                c.check(&v, self.ctx).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                self.check_literal(&c, &v).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
                 Expr::Const(v, t)
+            }
+            // (Read as it is written, though it isn't planned: a view's, a CHECK's, a default's.)
+            Expr::Const(v, t) if literal.is_some() && self.bodies.is_empty() && self.plain_domains(&c) => {
+                self.check_literal(&c, &v).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                Expr::CoerceToDomain(Box::new(Expr::Const(v, t)), c)
             }
             e => Expr::CoerceToDomain(Box::new(e), c),
         })
+    }
+
+    /// Whether the CHECKs of the domains in `c`, those they are over and in their fields too, are made of what the engine brings
+    /// alone: constants compared, a length, a field of a composite value.
+    fn plain_domains(&self, c: &crate::sql::expr::DomainCoerce) -> bool {
+        let plain = |d: &crate::catalog::Def| {
+            let u = &d.uses;
+            // (A composite type of the engine's types alone, of which a field is read, brings nothing of a user's to run.)
+            let quiet = |oid: u32| self.cat.of_built_in_types(oid);
+            let types = u.objects().all(|(class, oid)| class == crate::catalog::depend::TYPE && quiet(oid)) && u.users().all(|(_, oid)| quiet(oid));
+            u.is_made() && !u.is_broken() && u.casts.is_empty() && types
+        };
+        let own = match self.cat.domain_type(c.oid) {
+            Some((d, _)) => self.cat.domain_constraints(d).1.iter().all(|x| plain(&x.1)),
+            None => !c.fields.is_empty(),
+        };
+        own && c.checks.iter().all(|x| x.1.is_immutable())
+            && c.base.as_ref().is_none_or(|b| self.plain_domains(b))
+            && c.fields.iter().all(|f| self.plain_domains(&f.1))
     }
 
     /// `e` marked as being of the domain (or array-of-domain) type it's declared as, when
@@ -1987,8 +2283,8 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// Bind a domain CHECK expression; VALUE is Col(0).
-    pub(crate) fn bind_domain_check(&mut self, n: &Node, base: &DataType) -> Result<Expr> {
+    /// Bind a CHECK expression of a domain of base type `base`, declared over domain `over`; VALUE is Col(0), of that type.
+    pub(crate) fn bind_domain_check(&mut self, n: &Node, base: &DataType, over: Option<u32>) -> Result<Expr> {
         let rel = ScopeRel {
             alias: String::new(),
             schema: None,
@@ -2002,8 +2298,9 @@ impl Binder<'_, '_> {
                 collation: None,
                 src: None,
                 rowtype_col: None,
-                domain: None,
+                domain: over,
                 opaque_record: false,
+                renamed: false,
             }],
             table: None,
             key_col: None,
@@ -2023,6 +2320,8 @@ impl Binder<'_, '_> {
             scalar_row: false,
             row_ty: None,
             target: false,
+            own: false,
+            excluded: false,
         };
         self.levels.push(super::Level::new());
         let r = self.apart(super::Scope { rels: vec![rel] }, |b| b.in_clause(Clause::Check, |b| b.bind_expr(n)));
@@ -2060,16 +2359,16 @@ impl Binder<'_, '_> {
                     let schema = self.op_schema(&a.name, loc)?;
                     // (The operand is copied only when a user operator may take it: a copy at every
                     // level of a deep expression was quadratic.)
-                    if !self.cat.operators.is_empty()
+                    if self.asks_operators()
                         && let Some(e) =
                         self.user_operator(schema.as_deref(), &opname, None, r.clone(), loc)?
                     {
                         return Ok(e);
                     }
-                    if let Some(sc) = schema.filter(|s| s != "pg_catalog") {
+                    if let Some(sc) = schema.as_deref().filter(|s| *s != "pg_catalog") {
                         return Err(no_such_op(None, &format!("{sc}.{opname}"), &r.ty(), loc));
                     }
-                    return self.prefix_op(&opname, r, loc);
+                    return self.prefix_op(schema.as_deref(), &opname, r, loc);
                 };
                 // `ROW(...) op (SELECT a, b ...)`: a row comparison with the subquery's one
                 // row (ROWCOMPARE_SUBLINK).
@@ -2083,13 +2382,19 @@ impl Binder<'_, '_> {
                 let l = self.bind_expr(l)?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
                 let schema = self.op_schema(&a.name, loc)?;
-                self.binop_in(schema.as_deref(), &opname, l, r, loc)
+                self.binop_in(schema.as_deref(), &opname, l, r, loc).map_err(|mut e| {
+                    // (Named without a schema where it was written.)
+                    if super::pin::is_pinned(&a.name) {
+                        e.message = e.message.replacen(&format!("pg_catalog.{opname}"), &opname, 1);
+                    }
+                    e
+                })
             }
             pb::AExprKind::AexprOpAny | pb::AExprKind::AexprOpAll => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                let schema = self.op_schema(&a.name, loc)?;
-                self.array_op(schema.as_deref(), &opname, l, r, kind == pb::AExprKind::AexprOpAll, loc)
+                self.op_schema(&a.name, loc)?;
+                self.in_ops(Self::scope_of(&a.name, false), |b| b.array_op(&opname, l, r, kind == pb::AExprKind::AexprOpAll, loc))
             }
             pb::AExprKind::AexprDistinct | pb::AExprKind::AexprNotDistinct => {
                 // (A ROW constructor as written, under casts too: `ROW(1, 2)::t` is a RowExpr
@@ -2104,18 +2409,19 @@ impl Binder<'_, '_> {
                 let rows = row_written(a.lexpr.as_deref().unwrap()) && row_written(a.rexpr.as_deref().unwrap());
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.distinct_as(l, r, kind == pb::AExprKind::AexprNotDistinct, !rows, loc)
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.distinct_as(l, r, kind == pb::AExprKind::AexprNotDistinct, !rows, loc))
             }
             pb::AExprKind::AexprNullif => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
                 // (A user routine's `=`: ExecEvalNullIf's steps written out. Neither NULL and
                 // the operator true: NULL; else the first value.)
-                if let Some(eq) = self.routine_eq(&l, &r, true, loc)? {
+                let scope = Self::scope_of(&a.name, true);
+                if let Some(eq) = self.in_ops(scope.clone(), |b| b.routine_eq(&l, &r, true, loc))? {
                     let (ln, rn) = (Self::datum_is_null(&l), Self::datum_is_null(&r));
                     return Ok(Expr::routine_nullif(l, ln, rn, eq));
                 }
-                let (def, types) = self.equality_op(&l, &r, loc)?;
+                let (def, types) = self.in_ops(scope, |b| b.equality_op(&l, &r, loc))?;
                 let l = self.coerce_implicit(l, &types[0])?;
                 let r = self.coerce_implicit(r, &types[1])?;
                 let ty = l.ty();
@@ -2124,7 +2430,7 @@ impl Binder<'_, '_> {
                 let e = Expr::NullIf(Box::new(l), Box::new(r), def, ty.clone());
                 // eval_const_expressions evaluates a NULLIF over constants.
                 if consts && !self.deparse {
-                    match eval(&e, &[], self.ctx) {
+                    match eval_now(&e, &[], self.ctx) {
                         Ok(v) => return Ok(Expr::Const(v, ty)),
                         Err(err) => self.fold_failed(&e, err)?,
                     }
@@ -2136,17 +2442,31 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::List(list)) = inner_box(&a.rexpr) else {
                     return Err(crate::error::internal("IN without a list"));
                 };
-                let items = list
-                    .items
-                    .iter()
-                    .map(|i| self.bind_expr(i))
-                    .collect::<Result<Vec<_>>>()?;
-                self.in_list(l, items, opname == "<>", loc)
+                // (contain_vars_of_level of each value as it is written: what it folds into may read no column any more, and in an array with the
+                // others its call's collation would be theirs.)
+                let lvl = self.levels.len();
+                let outer = self.cols_read.take();
+                let (mut items, mut reads) = (Vec::with_capacity(list.items.len()), Vec::with_capacity(list.items.len()));
+                for i in &list.items {
+                    self.cols_read = Some((lvl, false));
+                    let e = self.bind_expr(i);
+                    // (A column that a sub-select in the value reads is this level's too: contain_vars_of_level goes into it.)
+                    reads.push(self.cols_read.take().is_some_and(|r| r.1) || e.as_ref().is_ok_and(|e| !e.columns().is_empty()));
+                    match e {
+                        Ok(e) => items.push(e),
+                        Err(err) => {
+                            self.cols_read = outer;
+                            return Err(err);
+                        }
+                    }
+                }
+                self.cols_read = outer.map(|(at, read)| (at, read || at == lvl && reads.contains(&true)));
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.in_list(l, items, &reads, opname == "<>", loc))
             }
             pb::AExprKind::AexprLike | pb::AExprKind::AexprIlike | pb::AExprKind::AexprSimilar => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.binop(&opname, l, r, loc)
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.binop(&opname, l, r, loc))
             }
             pb::AExprKind::AexprBetween
             | pb::AExprKind::AexprNotBetween
@@ -2164,27 +2484,29 @@ impl Binder<'_, '_> {
                     kind,
                     pb::AExprKind::AexprBetweenSym | pb::AExprKind::AexprNotBetweenSym
                 );
-                let between = |b: &mut Self, lo: Expr, hi: Expr| -> Result<Expr> {
+                let between = |b: &mut Self, x: Expr, lo: Expr, hi: Expr| -> Result<Expr> {
                     if not {
-                        let parts = vec![b.binop("<", x.clone(), lo, loc)?, b.binop(">", x.clone(), hi, loc)?];
+                        let parts = vec![b.binop("<", x.clone(), lo, loc)?, b.binop(">", x, hi, loc)?];
                         Ok(b.simplify_bool(false, parts))
                     } else {
-                        let parts = vec![b.binop(">=", x.clone(), lo, loc)?, b.binop("<=", x.clone(), hi, loc)?];
+                        let parts = vec![b.binop(">=", x.clone(), lo, loc)?, b.binop("<=", x, hi, loc)?];
                         Ok(b.simplify_bool(true, parts))
                     }
                 };
                 // (transformAExprBetween: `x >= lo AND x <= hi`, transformed in that order,
                 // so a parameter `lo` reads is typed before `hi` is bound.)
+                let scope = Self::scope_of(&a.name, true);
                 let (op_lo, op_hi) = if not { ("<", ">") } else { (">=", "<=") };
                 let lo = self.bind_expr(&list.items[0])?;
-                let c_lo = self.binop(op_lo, x.clone(), lo.clone(), loc)?;
+                let c_lo = self.in_ops(scope.clone(), |b| b.binop(op_lo, x.clone(), lo.clone(), loc))?;
                 let hi = self.bind_expr(&list.items[1])?;
-                let c_hi = self.binop(op_hi, x.clone(), hi.clone(), loc)?;
+                let c_hi = self.in_ops(scope.clone(), |b| b.binop(op_hi, b.typed_since(&x), hi.clone(), loc))?;
                 let e1 = self.simplify_bool(!not, vec![c_lo, c_hi]);
                 if !sym {
                     return Ok(e1);
                 }
-                let e2 = between(self, hi, lo)?;
+                let (x, lo, hi) = (self.typed_since(&x), self.typed_since(&lo), self.typed_since(&hi));
+                let e2 = self.in_ops(scope, |b| between(b, x, hi, lo))?;
                 Ok(self.simplify_bool(not, vec![e1, e2]))
             }
             _ => Err(crate::error::unsupported("this operator form")),
@@ -2195,7 +2517,7 @@ impl Binder<'_, '_> {
     /// search path finds first: the planner's clauses made from an operator family's
     /// members (rebuilt hash keys, index conditions) are those, not looked up by name.
     pub(crate) fn builtin_binop(&mut self, op: &str, l: Expr, r: Expr) -> Result<Expr> {
-        let res = resolve_binop(op, &l.ty(), &r.ty())?;
+        let res = func::planner_op(op, &l.ty(), &r.ty())?;
         self.call_resolved(res, vec![l, r])
     }
 
@@ -2235,11 +2557,9 @@ impl Binder<'_, '_> {
         if rv.empty {
             return Ok(Some(Expr::Const(Value::Bool(false), DataType::Bool)));
         }
-        // The range's btree opfamily's operators (a pattern_ops class's are ~op~).
-        let pattern = rt
-            .subtype_opclass
-            .as_deref()
-            .is_some_and(|c| c.ends_with("_pattern_ops"));
+        // The range's btree opfamily's operators (a pattern_ops class's are ~op~). (By what its bounds really compare under, not by its
+        // class: a type made before a371-119 by a class in the order of the bytes goes on in its collation's, as its indexes do.)
+        let pattern = self.cat.ranges.get(&rt.oid).and_then(|r| r.coll_def.as_ref()).is_some_and(|d| d.name == "C");
         let op = |o: &'static str| -> &'static str {
             match (pattern, o) {
                 (true, ">=") => "~>=~",
@@ -2262,7 +2582,9 @@ impl Binder<'_, '_> {
         for (b, cmp) in bounds {
             if let Some(v) = b {
                 let bound = Expr::Const(v.clone(), rt.subtype.clone());
-                parts.push(self.binop_in(None, cmp, elem.clone(), bound, -1)?);
+                // (The family's own, whatever other operators there are; a made type's stays as written.)
+                let Ok(res) = func::planner_op(cmp, &elem.ty(), &rt.subtype) else { return Ok(None) };
+                parts.push(self.call_resolved(res, vec![elem.clone(), bound])?);
             }
         }
         Ok(Some(match parts.len() {
@@ -2293,28 +2615,25 @@ impl Binder<'_, '_> {
             && !is_whole_row(&l)
             && !is_whole_row(&r)
         {
-            // Postgres's tree keeps an ordering comparison of rows whole (RowCompareExpr).
-            if self.deparse
-                && matches!(op, "<" | "<=" | ">" | ">=")
-                && ls.len() == rs.len()
-                && self.row_compare(op, ls.clone(), rs.clone(), loc).is_ok()
-            {
-                let def = func::display_op(op, vec![l.ty(), r.ty()], DataType::Bool);
-                return Ok(Expr::Call(def, vec![l, r], DataType::Bool));
-            }
-            return self.row_compare(op, ls.clone(), rs.clone(), loc);
+            let scope = match schema {
+                Some("pg_catalog") => super::OpScope::Implied,
+                Some(s) => super::OpScope::Schema(Arc::from(s)),
+                None => self.op_scope.clone(),
+            };
+            return self.in_ops(scope, |b| b.row_compare(op, ls.clone(), rs.clone(), loc));
         }
         // (The operands are copied only when a user operator may take them: a copy at every
         // level of a deep expression was quadratic.)
-        if !self.cat.operators.is_empty()
+        if self.asks_operators()
             && let Some(e) = self.user_operator(schema, op, Some(l.clone()), r.clone(), loc)?
         {
             return Ok(e);
         }
-        let res = match (resolve_binop(op, &l.ty(), &r.ty()), schema) {
-            (Ok(res), None | Some("pg_catalog")) => res,
-            (Err(e), None) => return Err(with_pos(self.qualify_op_error(e, op, Some(&l), &r), loc)),
-            (_, Some(sc)) => {
+        let res = match (schema, matches!(schema, None | Some("pg_catalog")).then(|| self.builtin_op(schema, op, &l, &r, loc))) {
+            (_, Some(Ok(res))) => res,
+            (None, Some(Err(e))) => return Err(e),
+            (sc, _) => {
+                let sc = sc.unwrap_or("pg_catalog");
                 return Err(with_pos(
                     Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} {sc}.{op} {}", self.type_shown(&l), self.type_shown(&r)))
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts."),
@@ -2336,12 +2655,12 @@ impl Binder<'_, '_> {
     /// than any built-in: a call of its function, shown as the operator.
     /// The user-defined operator `op` that operands of types `lt` and `rt` resolve to (ahead
     /// of the built-ins, as `oper` chooses): its call target and argument types.
-    fn user_op_def(&mut self, schema: Option<&str>, op: &str, lt: &DataType, rt: &DataType, loc: i32) -> Result<Option<(Arc<FuncDef>, Vec<DataType>)>> {
-        if self.cat.operators.is_empty() {
+    fn user_op_def(&mut self, op: &str, lt: &DataType, rt: &DataType, loc: i32) -> Result<Option<(Arc<FuncDef>, Vec<DataType>)>> {
+        if !self.asks_operators() {
             return Ok(None);
         }
         let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
-        Ok(match self.user_operator(schema, op, Some(probe(lt)), probe(rt), loc)? {
+        Ok(match self.user_operator(None, op, Some(probe(lt)), probe(rt), loc)? {
             Some(Expr::Call(def, args, _)) if args.len() == 2 => {
                 let types = args.iter().map(Expr::ty).collect();
                 Some((def, types))
@@ -2350,7 +2669,65 @@ impl Binder<'_, '_> {
         })
     }
 
-    fn user_operator(
+    /// `f`, the operators it resolves without a schema looked for in `scope`.
+    pub(crate) fn in_ops<T>(&mut self, scope: super::OpScope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = std::mem::replace(&mut self.op_scope, scope);
+        let r = f(self);
+        self.op_scope = saved;
+        r
+    }
+
+    /// `OPERATOR(schema.op)` that no user's operator there answers isn't a built-in one.
+    fn check_op_schema(&mut self, op: &str, l: &Expr, r: &DataType, loc: i32) -> Result<()> {
+        let probe = |t: DataType| Expr::Const(Value::Null, t);
+        if self.op_scope == super::OpScope::Path || self.user_operator(None, op, Some(probe(l.ty())), probe(r.clone()), loc)?.is_some() {
+            return Ok(());
+        }
+        match &self.op_scope {
+            super::OpScope::Schema(s) if &**s != "pg_catalog" => Err(with_pos(
+                Error::new(
+                    code::UNDEFINED_FUNCTION,
+                    format!("operator does not exist: {} {s}.{op} {}", l.ty().without_typmod().display(), r.without_typmod().display()),
+                )
+                .hint("No operator matches the given name and argument types. You might need to add explicit type casts."),
+                loc,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Where a construct written with the operator names `op` (`IN`, `op ANY`) looks for it.
+    fn scope_of(op: &[Node], implied: bool) -> super::OpScope {
+        match names(op).as_slice() {
+            [_, _] if implied => super::OpScope::Implied,
+            [s, _] => super::OpScope::Schema(Arc::from(s.as_str())),
+            _ => super::OpScope::Path,
+        }
+    }
+
+    /// The schemas an operator written without one is looked for in (`OpScope`).
+    fn op_path(&self, l: Option<&Expr>, r: &Expr) -> Vec<u32> {
+        match &self.op_scope {
+            super::OpScope::Path => self.cat.routine_path(self.names_path()),
+            super::OpScope::Schema(s) => self.cat.schema_unchecked(s).map(|x| vec![x.oid]).unwrap_or_default(),
+            super::OpScope::Implied => {
+                let mut path: Vec<u32> = Vec::new();
+                for e in l.into_iter().chain([r]) {
+                    let ty = e.ty();
+                    let ty = ty.elem().unwrap_or(&ty);
+                    if let Some(s) = self.cat.type_schema(crate::catalog::system::type_oid(&self.cat, ty))
+                        && !path.contains(&s)
+                    {
+                        path.push(s);
+                    }
+                }
+                path.push(crate::catalog::PG_CATALOG_OID);
+                path
+            }
+        }
+    }
+
+    pub(super) fn user_operator(
         &mut self,
         schema: Option<&str>,
         op: &str,
@@ -2358,10 +2735,165 @@ impl Binder<'_, '_> {
         r: Expr,
         loc: i32,
     ) -> Result<Option<Expr>> {
-        if self.cat.operators.is_empty() {
+        if !self.asks_operators() {
             return Ok(None);
         }
-        let path = self.names_path().routine_schemas(&self.cat, schema)?;
+        if let super::decisions::Mode::Stored(d) = &self.mode {
+            let d = d.clone();
+            return match d.answer(&self.operator_ask(schema, op, l.as_ref(), &r))? {
+                super::decisions::Answer::User(oid) => {
+                    let o = self.cat.operators.get(oid).cloned().ok_or_else(|| super::decisions::gone("operator", *oid))?;
+                    let inputs: Vec<DataType> = l.iter().map(|e| e.ty()).chain([r.ty()]).collect();
+                    let only = func::candidate_def(o.oid, o.left.iter().cloned().chain([o.right.clone()]).collect(), o.result.clone().unwrap_or(DataType::Bool));
+                    let res = select_candidate(&[only], &inputs, l.is_some())
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| crate::error::internal(format!("operator {oid} doesn't take what a stored definition gives it")))?;
+                    self.operator_call(schema, o, res, l, r, loc).map(Some)
+                }
+                _ => Ok(None),
+            };
+        }
+        let ask = matches!(self.mode, super::decisions::Mode::Record(_)).then(|| self.operator_ask(schema, op, l.as_ref(), &r));
+        let found = self.search_operator(schema, op, l.as_ref(), &r, loc)?;
+        if let Some(ask) = ask {
+            let answer = match &found {
+                Some((o, _)) => super::decisions::Answer::User(o.oid),
+                None => {
+                    let b = match &l {
+                        Some(l) => resolve_binop(op, &l.ty(), &r.ty()),
+                        None => resolve_prefix(op, &r.ty()),
+                    };
+                    b.map_or(super::decisions::Answer::Nothing, |res| self.builtin_answer(op, &res.def))
+                }
+            };
+            self.write_down(ask, answer)?;
+        }
+        match found {
+            Some((o, res)) => self.operator_call(schema, o, res, l, r, loc).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether a user's operator may be meant: there is one, or what is meant is written down.
+    fn asks_operators(&self) -> bool {
+        !self.cat.operators.is_empty() || !matches!(self.mode, super::decisions::Mode::Free)
+    }
+
+    /// An operand's or argument's part of a question.
+    pub(crate) fn ask_input(&self, e: &Expr) -> super::decisions::Input {
+        let domain = match e {
+            Expr::CaseTest(_) => CASE_TEST_DOMAIN.get(),
+            e => self.declared_domain(e),
+        };
+        super::decisions::Input(crate::catalog::system::type_oid(&self.cat, &e.ty()), domain.unwrap_or(0))
+    }
+
+    fn operator_ask(&self, schema: Option<&str>, op: &str, l: Option<&Expr>, r: &Expr) -> super::decisions::Ask {
+        let schema = schema.map(str::to_string).or_else(|| match &self.op_scope {
+            super::OpScope::Schema(s) => Some(s.to_string()),
+            _ => None,
+        });
+        super::decisions::Ask::Operator { schema, name: op.to_string(), left: l.map(|l| self.ask_input(l)), right: self.ask_input(r) }
+    }
+
+    fn builtin_answer(&self, name: &str, def: &FuncDef) -> super::decisions::Answer {
+        // (Called with VARIADIC, its last argument is the array: the function as it is declared.)
+        let declared = def.spread.then(|| func::registry().funcs.get(name)?.iter().find(|d| d.oid == def.oid)).flatten();
+        let def = declared.map_or(def, |d| d);
+        super::decisions::Answer::Builtin(name.to_string(), def.args.iter().map(|t| crate::catalog::system::type_oid(&self.cat, t)).collect())
+    }
+
+    /// The question which function a call means (None: a statement's, which nobody writes down).
+    fn function_ask(&self, schema: Option<&str>, name: &str, args: &[Expr], names: &[Option<String>], variadic: bool) -> Option<super::decisions::Ask> {
+        (!matches!(self.mode, super::decisions::Mode::Free)).then(|| super::decisions::Ask::Routine {
+            kind: super::decisions::Routine::Function,
+            schema: schema.map(str::to_string),
+            name: name.to_string(),
+            args: args.iter().map(|a| self.ask_input(a)).collect(),
+            named: if names.iter().any(Option::is_some) { names.to_vec() } else { Vec::new() },
+            variadic,
+        })
+    }
+
+    /// The built-in function of an answer.
+    fn builtin_function(&self, name: &str, args: &[u32]) -> Result<Vec<Arc<FuncDef>>> {
+        let def = func::registry().funcs.get(name).into_iter().flatten().find(|d| self.takes(d, args)).cloned();
+        def.map(|d| vec![d]).ok_or_else(|| crate::error::internal(format!("this build has no function {name} of a stored definition")))
+    }
+
+    /// Whether a built-in's argument types are those of an answer.
+    fn takes(&self, def: &FuncDef, args: &[u32]) -> bool {
+        def.args.iter().map(|t| crate::catalog::system::type_oid(&self.cat, t)).eq(args.iter().copied())
+    }
+
+    /// Write the answer to `ask` down (`Mode::Record`).
+    pub(crate) fn write_down(&mut self, ask: super::decisions::Ask, answer: super::decisions::Answer) -> Result<()> {
+        match &mut self.mode {
+            super::decisions::Mode::Record(d) => d.record(ask, answer),
+            _ => Ok(()),
+        }
+    }
+
+    /// The built-in operator `op` over `l` and `r`, where no user's is meant (`user_operator`
+    /// found none): `resolve_binop`, a stored definition's from its table.
+    fn builtin_op(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
+        let (lt, rt) = (l.ty(), r.ty());
+        // (Composite values: record_eq and its like, for every such type. No question.)
+        let row = |t: &DataType| matches!(t, DataType::Row(_) | DataType::Record);
+        if row(&lt) && row(&rt) {
+            let _open = crate::catalog::seal::seal(false);
+            return resolve_binop(op, &DataType::Record, &DataType::Record)
+                .and_then(|_| resolve_binop(op, &lt, &rt))
+                .map_err(|e| with_pos(self.qualify_op_error(e, op, Some(l), r), loc));
+        }
+        match &self.mode {
+            super::decisions::Mode::Free => {}
+            super::decisions::Mode::Record(_) => {
+                let ask = self.operator_ask(schema, op, Some(l), r);
+                let res = resolve_binop(op, &lt, &rt);
+                let answer = res.as_ref().map_or(super::decisions::Answer::Nothing, |res| self.builtin_answer(op, &res.def));
+                self.write_down(ask, answer)?;
+                return res.map_err(|e| with_pos(self.qualify_op_error(e, op, Some(l), r), loc));
+            }
+            super::decisions::Mode::Stored(d) => {
+                let d = d.clone();
+                let ask = self.operator_ask(schema, op, Some(l), r);
+                let super::decisions::Answer::Builtin(name, args) = d.answer(&ask)? else {
+                    return Err(crate::error::internal(format!("a stored definition has no built-in for {ask:?}")));
+                };
+                let def = func::registry().binops.get(name.as_str()).into_iter().flatten().find(|d| self.takes(d, args)).cloned();
+                return def
+                    .and_then(|def| select_candidate(&[def], &[lt, rt], true).ok().flatten())
+                    .ok_or_else(|| crate::error::internal(format!("this build has no operator {name} for {ask:?}")));
+            }
+        }
+        resolve_binop(op, &lt, &rt).map_err(|e| with_pos(self.qualify_op_error(e, op, Some(l), r), loc))
+    }
+
+    /// The function of the user's operator that `op`, written without a schema, means between these
+    /// types here and now (for printing: generate_operator_name).
+    pub(crate) fn found_operator(&mut self, op: &str, l: Option<&DataType>, r: &DataType) -> Option<u32> {
+        let _open = crate::catalog::seal::seal(false);
+        let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
+        let l = l.map(probe);
+        self.search_operator(None, op, l.as_ref(), &probe(r), -1).ok().flatten().map(|(o, _)| o.func)
+    }
+
+    /// The user's operator `op` these operands mean by the search path, when one matches better
+    /// than any built-in, as `oper` chooses it.
+    fn search_operator(
+        &mut self,
+        schema: Option<&str>,
+        op: &str,
+        l: Option<&Expr>,
+        r: &Expr,
+        loc: i32,
+    ) -> Result<Option<(Arc<crate::catalog::Operator>, Resolved)>> {
+        let path = match schema {
+            Some(_) => self.names_path().routine_schemas(&self.cat, schema)?,
+            None => self.op_path(l, r),
+        };
         // The first of each signature along the path.
         let mut ops: Vec<Arc<crate::catalog::Operator>> = Vec::new();
         for sc in &path {
@@ -2369,7 +2901,7 @@ impl Binder<'_, '_> {
                 .cat
                 .operators
                 .values()
-                .filter(|o| o.schema == *sc && o.name == op && o.left.is_some() == l.is_some())
+                .filter(|o| o.schema == *sc && o.name == op && o.left.is_some() == l.is_some() && !crate::catalog::seal::hidden(o.oid))
             {
                 if !ops.iter().any(|x| {
                     x.left.as_ref().map(|t| t.oid()) == o.left.as_ref().map(|t| t.oid())
@@ -2384,7 +2916,7 @@ impl Binder<'_, '_> {
         }
         // OpernameGetCandidates: the built-ins are pg_catalog's, at its place in the path; an
         // operator of the same argument types in a schema searched earlier hides a later one.
-        let builtin: Vec<Arc<FuncDef>> = if schema.is_none_or(|s| s == "pg_catalog") {
+        let builtin: Vec<Arc<FuncDef>> = if path.contains(&crate::catalog::PG_CATALOG_OID) {
             let reg = func::registry();
             let b = if l.is_some() {
                 reg.binops.get(op)
@@ -2427,8 +2959,8 @@ impl Binder<'_, '_> {
         // its base type (func_select_candidate): an operator over a domain isn't exact for
         // a plain value of the base type, nor a built-in for a value of the domain.
         let in_dom: Vec<Option<u32>> = l
-            .iter()
-            .chain([&r])
+            .into_iter()
+            .chain([r])
             .map(|e| match e {
                 Expr::CaseTest(_) => CASE_TEST_DOMAIN.get(),
                 e => self.declared_domain(e),
@@ -2485,13 +3017,21 @@ impl Binder<'_, '_> {
                 ));
             }
         };
-        let Some(o) = ops
-            .iter()
-            .find(|o| o.oid == res.def.oid && res.def.name.is_empty())
-            .cloned()
-        else {
-            return Ok(None);
-        };
+        Ok(ops.iter().find(|o| o.oid == res.def.oid && res.def.name.is_empty()).cloned().map(|o| (o, res)))
+    }
+
+    /// The call `o` over these operands makes, shown as the operator.
+    fn operator_call(
+        &mut self,
+        schema: Option<&str>,
+        o: Arc<crate::catalog::Operator>,
+        res: Resolved,
+        l: Option<Expr>,
+        r: Expr,
+        loc: i32,
+    ) -> Result<Expr> {
+        let op = o.name.as_str();
+        let inputs: Vec<DataType> = l.iter().map(|e| e.ty()).chain([r.ty()]).collect();
         if o.func == 0 {
             let shown = match &l {
                 Some(_) => format!("{} {op} {}", inputs[0].display(), inputs[1].display()),
@@ -2510,7 +3050,7 @@ impl Binder<'_, '_> {
         {
             deps.push((2617, o.oid));
         }
-        if schema.is_none() {
+        if schema.is_none() && self.op_scope == super::OpScope::Path {
             self.note_oper_ref(loc, o.oid);
         }
         let mut args = Vec::new();
@@ -2522,12 +3062,8 @@ impl Binder<'_, '_> {
             t if t.is_polymorphic() => res.ret.clone(),
             t => t,
         };
-        // Shown as written: qualified when its schema isn't searched.
-        let visible = self
-            .cat
-            .effective_path(self.names_path())
-            .contains(&o.schema);
-        let display = if visible {
+        // (generate_operator_name: qualified unless the name finds it along the path.)
+        let display = if self.cat.operator_name(&o, &self.ctx.search_path) == o.name {
             func::intern(&o.name)
         } else {
             func::intern(&format!(
@@ -2538,14 +3074,14 @@ impl Binder<'_, '_> {
         };
         if let Some(f) = self.cat.functions.get(&o.func).cloned() {
             if self.deparse {
-                return Ok(Some(Expr::Call(
+                return Ok(Expr::Call(
                     Arc::new(FuncDef {
                         name: display,
-                        ..(*func::display_def(&f)).clone()
+                        ..(*func::display_def(&self.cat, &f)).clone()
                     }),
                     args,
                     ret,
-                )));
+                ));
             }
             // An internal-language function runs the built-in, a C one its native code, shown
             // as the operator.
@@ -2555,7 +3091,7 @@ impl Binder<'_, '_> {
                 } else {
                     self.internal_call(&f, args, loc)?
                 };
-                return Ok(Some(match call {
+                return Ok(match call {
                     Expr::Call(d, a, t) => Expr::Call(
                         Arc::new(FuncDef {
                             name: display,
@@ -2565,11 +3101,11 @@ impl Binder<'_, '_> {
                         t,
                     ),
                     e => e,
-                }));
+                });
             }
             // (A routine's call that isn't inlined shows as the operator: an OpExpr.)
             let call = self.user_call(f, args, loc)?;
-            return Ok(Some(match call {
+            return Ok(match call {
                 Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|c| !c.inline && c.nargs == 2) => {
                     let c = sq.call.as_ref().expect("checked");
                     let shown = crate::sql::expr::FnShow {
@@ -2585,7 +3121,7 @@ impl Binder<'_, '_> {
                     Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
                 }
                 e => e,
-            }));
+            });
         }
         let def =
             func::def_by_oid(o.func).ok_or_else(|| crate::error::internal("operator function"))?;
@@ -2601,8 +3137,10 @@ impl Binder<'_, '_> {
                 body: None,
                 domains: Vec::new(),
             });
-            return Ok(Some(Expr::Srf(i, ret)));
+            return Ok(Expr::Srf(i, ret));
         }
+        // (fcinfo's collation, as the function called by its name gets it.)
+        let def = self.input_collation_def(def, &args);
         let e = Expr::Call(
             Arc::new(FuncDef {
                 name: display,
@@ -2611,11 +3149,23 @@ impl Binder<'_, '_> {
             args,
             ret,
         );
-        self.fold(e).map(Some)
+        self.fold(e)
     }
 
-    fn prefix_op(&mut self, op: &str, r: Expr, loc: i32) -> Result<Expr> {
-        let res = resolve_prefix(op, &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, op, None, &r), loc))?;
+    fn prefix_op(&mut self, schema: Option<&str>, op: &str, r: Expr, loc: i32) -> Result<Expr> {
+        let res = match &self.mode {
+            super::decisions::Mode::Stored(d) => {
+                let d = d.clone();
+                let ask = self.operator_ask(schema, op, None, &r);
+                let super::decisions::Answer::Builtin(name, args) = d.answer(&ask)? else {
+                    return Err(crate::error::internal(format!("a stored definition has no built-in for {ask:?}")));
+                };
+                let def = func::registry().prefix.get(name.as_str()).into_iter().flatten().find(|d| self.takes(d, args)).cloned();
+                def.and_then(|def| select_candidate(&[def], &[r.ty()], false).ok().flatten())
+                    .ok_or_else(|| crate::error::internal(format!("this build has no operator {name} for {ask:?}")))?
+            }
+            _ => resolve_prefix(op, &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, op, None, &r), loc))?,
+        };
         self.call_resolved(res, vec![r])
     }
 
@@ -2623,8 +3173,10 @@ impl Binder<'_, '_> {
     /// folding immutable calls over constants.
     pub(crate) fn call_resolved(&mut self, res: Resolved, args: Vec<Expr>) -> Result<Expr> {
         let mut out = Vec::with_capacity(args.len());
+        // (One that takes a value of any type looks at which it is.)
+        let any = res.def.args.iter().any(|t| t.is_polymorphic() || matches!(t, DataType::Any));
         for (a, t) in args.into_iter().zip(res.arg_types.iter()) {
-            out.push(self.coerce_implicit(a, t)?);
+            out.push(self.coerce_implicit(if any { a } else { unmarked(a) }, t)?);
         }
         let e = Expr::Call(res.def.clone(), out, res.ret);
         self.fold(e)
@@ -2646,10 +3198,25 @@ impl Binder<'_, '_> {
             && !self.unplanned
             && def.strict
             && !def.is_srf()
-            && args.iter().any(|a| matches!(a, Expr::Const(v, _) if v.is_null()))
+            // (One a merged call gives back is under its collation: a Const of that, in PostgreSQL. Only for a result without one, which
+            // a plain NULL couldn't carry on.)
+            && args.iter().any(|a| matches!(a, Expr::Const(v, _) if v.is_null()) || !ty.collatable() && null_const(a))
             && !(self.folds_failed() && args.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))))
         {
             return Ok(Expr::Const(crate::types::Value::Null, ty.clone()));
+        }
+        // (Over a PL/pgSQL variable's NULL: one of the collation that the call derives.)
+        if let Expr::Call(def, args, ty) = &e
+            && !self.deparse
+            && !self.unplanned
+            && def.strict
+            && !def.is_srf()
+            && ty.collatable()
+            && args.iter().any(|a| self.pl_null(a).is_some())
+            && !self.folds_failed()
+            && let Ok(super::Coll::Implicit(c)) = self.collation_of(&e)
+        {
+            return Ok(Expr::Collate(Box::new(Expr::Const(Value::Null, ty.clone())), c, super::IMPLICIT_COLLATE));
         }
         if let Expr::Call(def, args, ty) = &e
             && !self.deparse
@@ -2667,7 +3234,7 @@ impl Binder<'_, '_> {
             if args.iter().any(|a| matches!(a, Expr::Collate(..))) {
                 self.collation_of(&e)?;
             }
-            let v = match eval(&e, &[], self.ctx) {
+            let v = match eval_now(&e, &[], self.ctx) {
                 Ok(v) => v,
                 // Postgres folds when it plans: a failing call stays a call, whose error
                 // is the statement's if planning still has it (`fold_failed`).
@@ -2719,7 +3286,7 @@ impl Binder<'_, '_> {
             return e.clone();
         }
         match self.collation_of(e) {
-            Ok(super::Coll::Implicit(c))
+            Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _))
                 if crate::types::collation::by_name(&self.cat, &c)
                     .is_some_and(|k| !k.deterministic) =>
             {
@@ -2750,7 +3317,7 @@ impl Binder<'_, '_> {
             return e.clone();
         }
         match self.collation_of(e) {
-            Ok(super::Coll::Implicit(c))
+            Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _))
                 if crate::types::collation::by_name(&self.cat, &c)
                     .is_some_and(|k| !k.bytewise()) =>
             {
@@ -2822,20 +3389,53 @@ impl Binder<'_, '_> {
         self.input_collation_def(def, &args)
     }
 
-    /// `def` as it runs under the collation `args` derive (`c_ctype_variant`).
+    /// Built-in `def` as it runs under the collation `args` derive (`c_ctype_variant`).
     pub(crate) fn input_collation_def(
+        &self,
+        def: Arc<func::FuncDef>,
+        args: &[Expr],
+    ) -> Arc<func::FuncDef> {
+        // An operator's function called by its name (`text_lt`) runs as the operator does, and one behind a user's operator as itself.
+        let behind = self.behind_operator(&def);
+        let Some(name) = func::opfuncs::operator_of(behind.unwrap_or(def.name)).or(behind) else {
+            return self.input_collation_as_named(def, args);
+        };
+        // (A user's operator was resolved with other operands: the collation those have isn't these ones'.)
+        let coll = def.coll.clone().filter(|_| behind.is_none());
+        let d = self.input_collation_as_named(Arc::new(FuncDef { name, coll, ..(*def).clone() }), args);
+        Arc::new(FuncDef { name: def.name, ..(*d).clone() })
+    }
+
+    /// The name of the built-in function that `def`, shown as a user's operator, runs. None: it is something else.
+    fn behind_operator(&self, def: &func::FuncDef) -> Option<&'static str> {
+        let r = func::registry();
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if !self.asks_operators() || (def.name.starts_with(word) && !def.name.starts_with("OPERATOR(")) || r.binops.contains_key(def.name) || r.prefix.contains_key(def.name) {
+            return None;
+        }
+        let oid = match self.cat.functions.get(&def.oid) {
+            Some(f) if f.language == "internal" => crate::catalog::system::builtin_by_prosrc(&f.body)?,
+            Some(_) => return None,
+            None => def.oid,
+        };
+        func::def_by_oid(oid).map(|d| d.name)
+    }
+
+    /// `input_collation_def` for a function whose name says all: not an operator's.
+    fn input_collation_as_named(
         &self,
         def: Arc<func::FuncDef>,
         args: &[Expr],
     ) -> Arc<func::FuncDef> {
         let c_def = func::string::c_ctype_variant(&def);
         let needs = needs_collation(&def, args);
+        let splits = def.srf.is_some() && def.name == "string_to_table";
         let sensitive = crate::types::collation::sensitive(&def);
         if (c_def.is_none() && needs.is_none() && !sensitive) || (sensitive && !args.iter().any(|a| a.ty().collatable())) {
             return self.record_compare_def(def, args);
         }
         let mut coll = super::Coll::None;
-        for a in args {
+        for a in args.iter().filter(|a| !super::omitted(a)) {
             match self.collation_of(a).and_then(|c| coll.clone().merge(c)) {
                 Ok(c) => coll = c,
                 Err(_) => return def,
@@ -2867,6 +3467,9 @@ impl Binder<'_, '_> {
         }
         // Inputs whose implicit collations conflict, or that have none: the call fails
         // when it runs.
+        if splits && matches!(coll, super::Coll::Conflict(..) | super::Coll::None) {
+            return Arc::new(func::FuncDef { srf: Some(splits_nothing), ..(*def).clone() });
+        }
         if matches!(coll, super::Coll::Conflict(..) | super::Coll::None)
             && let Some(imp) = needs
         {
@@ -2880,6 +3483,8 @@ impl Binder<'_, '_> {
     }
 
     fn row_compare(&mut self, op: &str, ls: Vec<Expr>, rs: Vec<Expr>, loc: i32) -> Result<Expr> {
+        self.fields_typed(&ls);
+        self.fields_typed(&rs);
         if ls.is_empty() && rs.is_empty() {
             return Err(with_pos(
                 Error::new(code::SYNTAX_ERROR, "cannot compare rows of zero length"),
@@ -2931,7 +3536,11 @@ impl Binder<'_, '_> {
                     if !matches!(c, Expr::Const(..)) {
                         return Ok(c);
                     }
-                    let res = resolve_binop(op, &x.ty(), &y.ty()).map_err(|e| with_pos(e, loc))?;
+                    if b.user_op_def(op, &x.ty(), &y.ty(), loc)?.is_some() {
+                        return Ok(c);
+                    }
+                    let probe = |t: DataType| Expr::Const(Value::Null, t);
+                    let res = b.builtin_op(None, op, &probe(x.ty()), &probe(y.ty()), loc)?;
                     let x = b.coerce_implicit(x, &res.arg_types[0])?;
                     let y = b.coerce_implicit(y, &res.arg_types[1])?;
                     let def = b.collated(res.def, &[&x, &y]);
@@ -3001,10 +3610,10 @@ impl Binder<'_, '_> {
     /// (`consts` false, IS DISTINCT FROM's) both constants: two ROW constructors are
     /// compared field by field there in PostgreSQL, and are constants here by then.
     fn routine_eq(&mut self, l: &Expr, r: &Expr, consts: bool, loc: i32) -> Result<Option<Expr>> {
-        if self.deparse || self.cat.operators.is_empty() || (!consts && l.is_const() && r.is_const()) || l.is_volatile() || r.is_volatile() {
+        if self.deparse || !self.asks_operators() || (!consts && l.is_const() && r.is_const()) || l.is_volatile() || r.is_volatile() {
             return Ok(None);
         }
-        if self.user_op_def(None, "=", &l.ty(), &r.ty(), loc)?.is_some() {
+        if self.user_op_def("=", &l.ty(), &r.ty(), loc)?.is_some() {
             return Ok(None);
         }
         let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
@@ -3018,7 +3627,7 @@ impl Binder<'_, '_> {
     /// not its fields (`IS NULL` on a row tests those).
     fn datum_is_null(x: &Expr) -> Expr {
         let ty = x.ty();
-        match (&ty, resolve_binop("=", &ty, &ty)) {
+        match (&ty, func::family_op("=", &ty)) {
             (DataType::Row(_) | DataType::Record, Ok(res)) => {
                 Expr::IsDistinct(Box::new(x.clone()), Box::new(Expr::Const(Value::Null, ty.clone())), true, res.def)
             }
@@ -3053,6 +3662,8 @@ impl Binder<'_, '_> {
         if let (Expr::Row(ls, _), Expr::Row(rs, _)) = (&l, &r)
             && !(is_whole_row(&l) && is_whole_row(&r))
         {
+            self.fields_typed(ls);
+            self.fields_typed(rs);
             let parts = ls
                 .iter()
                 .zip(rs)
@@ -3082,7 +3693,7 @@ impl Binder<'_, '_> {
             && def.volatility == 'i'
             && matches!(**l, Expr::Const(..))
             && matches!(**r, Expr::Const(..))
-            && let Ok(v) = eval(&e, &[], self.ctx)
+            && let Ok(v) = eval_now(&e, &[], self.ctx)
         {
             return Ok(Expr::Const(v, DataType::Bool));
         }
@@ -3108,10 +3719,12 @@ impl Binder<'_, '_> {
     /// make_op): an extension's or a user's operator as `oper` picks it, else the built-in;
     /// with the argument types it takes.
     fn equality_op(&mut self, l: &Expr, r: &Expr, loc: i32) -> Result<(Arc<FuncDef>, Vec<DataType>)> {
-        if let Some((def, types)) = self.user_op_def(None, "=", &l.ty(), &r.ty(), loc)? {
+        if let Some((def, types)) = self.user_op_def("=", &l.ty(), &r.ty(), loc)? {
             return Ok((def, types));
         }
-        let res = resolve_binop("=", &l.ty(), &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, "=", Some(l), r), loc))?;
+        let probe = |t: DataType| Expr::Const(Value::Null, t);
+        // (The probes know nothing of a domain, which an error names.)
+        let res = self.builtin_op(None, "=", &probe(l.ty()), &probe(r.ty()), loc).map_err(|e| self.qualify_op_error(e, "=", Some(l), r))?;
         if let Some(names) = self.poly_domain_conflict(&res.def.args, &[l, r]) {
             return Err(with_pos(
                 Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} = {}", names[0], names[1]))
@@ -3122,7 +3735,8 @@ impl Binder<'_, '_> {
         Ok((res.def, res.arg_types.to_vec()))
     }
 
-    fn in_list(&mut self, l: Expr, items: Vec<Expr>, not: bool, loc: i32) -> Result<Expr> {
+    /// `reads`: which of `items` read a column of this level.
+    fn in_list(&mut self, l: Expr, items: Vec<Expr>, reads: &[bool], not: bool, loc: i32) -> Result<Expr> {
         if let Expr::Row(..) = l {
             // (transformAExprIn: an unknown literal takes a named row type's.)
             let lty = l.ty();
@@ -3155,7 +3769,7 @@ impl Binder<'_, '_> {
                     .collect();
                 let arr = Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(lty.clone(), vals)));
                 let right = Expr::Const(arr, DataType::array_of(lty.clone()));
-                if let Ok(e) = self.array_op(None, if not { "<>" } else { "=" }, l.clone(), right, not, loc) {
+                if let Ok(e) = self.array_op(if not { "<>" } else { "=" }, l.clone(), right, not, loc) {
                     return Ok(e);
                 }
             }
@@ -3178,7 +3792,7 @@ impl Binder<'_, '_> {
         }
         // (transformAExprIn: values of an array type have no array type of their own to
         // probe, get_array_type: the comparisons ORed, NOT IN's `<>` ANDed.)
-        if items.len() > 1 && items.iter().filter(|e| e.columns().is_empty()).count() > 1 {
+        if items.len() > 1 && reads.iter().filter(|r| !**r).count() > 1 {
             let mut types = vec![l.ty()];
             types.extend(items.iter().map(|e| e.ty()));
             if super::unify_types(&types, "IN").is_ok_and(|t| t.is_array()) {
@@ -3214,17 +3828,17 @@ impl Binder<'_, '_> {
         // (`(v = ANY ('{5,7}')) OR (v = id)`; NOT IN: `<> ALL`, the `<>`s ANDed); with one
         // other value or none, every value is compared by itself, in the list's order.
         // (An enclosing query's column isn't the level's: it stays in the array.)
-        let plain = |x: &Expr| x.columns().is_empty();
-        if items.len() > 1 && items.iter().any(|x| !plain(x)) {
+        if items.len() > 1 && reads.contains(&true) {
             let op = if not { "<>" } else { "=" };
-            let together = items.iter().filter(|x| plain(x)).count() > 1;
+            let together = reads.iter().filter(|r| !**r).count() > 1;
             let mut parts = Vec::with_capacity(items.len());
             if together {
-                let others: Vec<Expr> = items.iter().filter(|x| plain(x)).cloned().collect();
-                parts.push(self.in_list(l.clone(), others, not, loc)?);
+                let others: Vec<Expr> = items.iter().zip(reads).filter(|x| !x.1).map(|x| x.0.clone()).collect();
+                let none = vec![false; others.len()];
+                parts.push(self.in_list(l.clone(), others, &none, not, loc)?);
             }
-            for it in items {
-                if !(together && plain(&it)) {
+            for (it, reads) in items.into_iter().zip(reads) {
+                if !together || *reads {
                     parts.push(self.binop(op, l.clone(), it, loc)?);
                 }
             }
@@ -3232,11 +3846,11 @@ impl Binder<'_, '_> {
         }
         // Values of a type whose `=` is a user-defined operator (an extension's type):
         // constants of the common type probed as one array, others compared one by one.
-        if !self.cat.operators.is_empty() {
+        if self.asks_operators() {
             let mut types = vec![l.ty()];
             types.extend(items.iter().map(|e| e.ty()));
             if let Ok(ty) = super::unify_types(&types, "IN")
-                && self.user_op_def(None, "=", &ty, &ty, loc)?.is_some()
+                && self.user_op_def("=", &ty, &ty, loc)?.is_some()
             {
                 let consts = items.len() > 1 && items.iter().all(|i| matches!(i, Expr::Const(..)));
                 if consts {
@@ -3249,7 +3863,7 @@ impl Binder<'_, '_> {
                     }
                     let arr = Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(ty.clone(), vals)));
                     let right = Expr::Const(arr, DataType::array_of(ty));
-                    return self.array_op(None, if not { "<>" } else { "=" }, l, right, not, loc);
+                    return self.array_op(if not { "<>" } else { "=" }, l, right, not, loc);
                 }
                 let op = if not { "<>" } else { "=" };
                 let parts = items
@@ -3263,9 +3877,14 @@ impl Binder<'_, '_> {
         let mut all = vec![l.clone()];
         all.extend(items.iter().cloned());
         let types: Vec<DataType> = all.iter().map(|e| e.ty()).collect();
+        let probe = |t: DataType| Expr::Const(Value::Null, t);
         if let Ok(ty) = super::unify_types(&types, "IN")
-            && let Ok(res) = resolve_binop("=", &ty, &ty)
+            && let Ok(res) = self.builtin_op(None, "=", &probe(ty.clone()), &probe(ty.clone()), loc)
         {
+            // (transformAExprIn: only the values take the common type, the operator is the one for the left side as it is
+            // and that type: `n IN ('1.1'::float4, ..)` of a numeric `n` compares float8s, where 1.1 isn't 1.1::float4.)
+            let float4 = matches!(ty, DataType::Float4) && !matches!(l.ty(), DataType::Float4 | DataType::Unknown);
+            let res = if float4 { resolve_binop("=", &l.ty(), &ty).unwrap_or(res) } else { res };
             // (Values not all constants, of a common type the operator takes only coerced
             // (varchar's `=` is text's): the array of them coerced as a whole, as the
             // parser leaves it (an ArrayCoerceExpr, which partition pruning can't use).)
@@ -3273,7 +3892,7 @@ impl Binder<'_, '_> {
                 && matches!(ty, DataType::Varchar(_))
                 && items.len() > 1
                 && items.iter().all(|i| i.columns().is_empty())
-                && !items.iter().all(|i| matches!(i, Expr::Const(..)))
+                && !items.iter().all(|i| matches!(i, Expr::Const(..)) || self.pl_null(i).is_some())
             {
                 return self.in_list_parsed(l, items, not, loc);
             }
@@ -3283,7 +3902,11 @@ impl Binder<'_, '_> {
             let rights: Result<Vec<Expr>> = items
                 .iter()
                 .map(|i| {
-                    let i = if matches!(i.ty(), DataType::Unknown) && ty != res.arg_types[1] {
+                    if let Some((null, c)) = self.pl_null(i) {
+                        let null = self.coerce_implicit(null.clone(), &res.arg_types[1])?;
+                        return Ok(Expr::Collate(Box::new(null), c.to_string(), super::IMPLICIT_COLLATE));
+                    }
+                    let i = if (float4 || matches!(i.ty(), DataType::Unknown)) && ty != res.arg_types[1] {
                         self.coerce_implicit(i.clone(), &ty)?
                     } else {
                         i.clone()
@@ -3301,6 +3924,11 @@ impl Binder<'_, '_> {
                     args.extend(rights.iter().filter(|r| plain(r)).cloned());
                     (self.input_collation_def(res.def.clone(), &args), args)
                 });
+                // (A variable's NULL has said its collation now.)
+                let rights: Vec<Expr> = match &shared {
+                    Some(_) => rights.into_iter().map(|r| self.pl_null(&r).map(|n| n.0.clone()).unwrap_or(r)).collect(),
+                    None => rights,
+                };
                 // All constants: one array probe.
                 if !self.deparse
                     && rights.iter().all(|r| matches!(r, Expr::Const(..)))
@@ -3324,7 +3952,7 @@ impl Binder<'_, '_> {
                     let right = Expr::Const(arr, DataType::array_of(elem));
                     // NOT IN: `x <> ALL (array)`, as Postgres's parser makes it.
                     if not
-                        && let Ok(ne) = resolve_binop("<>", &res.arg_types[0], &res.arg_types[1])
+                        && let Ok(ne) = func::planner_op("<>", &res.arg_types[0], &res.arg_types[1])
                         && ne.arg_types == res.arg_types
                     {
                         let op = match &shared {
@@ -3371,7 +3999,7 @@ impl Binder<'_, '_> {
         // comparisons ORed (NOT IN: `<> ALL`, ANDed).
         if items
             .iter()
-            .any(|it| resolve_binop("=", &l.ty(), &it.ty()).is_err())
+            .any(|it| !func::has_builtin_op("=", &l.ty(), &it.ty()))
         {
             let op = if not { "<>" } else { "=" };
             let parts = items
@@ -3399,7 +4027,8 @@ impl Binder<'_, '_> {
         let mut list = Vec::new();
         let mut left = l;
         for it in items {
-            let res = resolve_binop("=", &left.ty(), &it.ty()).map_err(|e| with_pos(e, loc))?;
+            self.user_op_def("=", &left.ty(), &it.ty(), loc)?;
+            let res = self.builtin_op(None, "=", &probe(left.ty()), &probe(it.ty()), loc)?;
             left = self.coerce_implicit(left, &res.arg_types[0])?;
             let it = self.coerce_implicit(it, &res.arg_types[1])?;
             let def = self.collated(res.def, &[&left, &it]);
@@ -3420,7 +4049,7 @@ impl Binder<'_, '_> {
         if self.deparse || !constant {
             return Ok(e);
         }
-        match eval(&e, &[], self.ctx) {
+        match eval_now(&e, &[], self.ctx) {
             Ok(v) => Ok(Expr::Const(v, DataType::Bool)),
             Err(err) => {
                 self.fold_failed(&e, err)?;
@@ -3485,7 +4114,6 @@ impl Binder<'_, '_> {
                     .map(|e| self.coerce_implicit(e, &common))
                     .collect::<Result<Vec<_>>>()?;
                 parts.push(self.array_op(
-                    None,
                     op,
                     l.clone(),
                     Expr::Array(elems, DataType::array_of(common)),
@@ -3518,11 +4146,14 @@ impl Binder<'_, '_> {
         let mut parts = names(name);
         parts.pop();
         let Some(schema) = parts.pop() else { return Ok(None) };
+        if matches!(self.mode, super::decisions::Mode::Stored(_)) {
+            return Ok(Some(schema));
+        }
         self.names_path().namespace(&self.cat, &schema).map_err(|e| with_pos(e, loc))?;
         Ok(Some(schema))
     }
 
-    fn array_op(&mut self, schema: Option<&str>, op: &str, l: Expr, r: Expr, all: bool, loc: i32) -> Result<Expr> {
+    fn array_op(&mut self, op: &str, l: Expr, r: Expr, all: bool, loc: i32) -> Result<Expr> {
         let rt = r.ty();
         let r = match rt {
             DataType::Array(_) => r,
@@ -3531,12 +4162,11 @@ impl Binder<'_, '_> {
             DataType::OidVector => self.coerce_implicit(r, &DataType::array_of(DataType::Oid))?,
             // An untyped literal takes the array type of the operator's right input.
             DataType::Unknown => {
-                let user = self.user_op_def(schema, op, &l.ty(), &DataType::Unknown, loc)?;
-                let res =
-                    resolve_binop(op, &l.ty(), &DataType::Unknown).map_err(|e| with_pos(e, loc));
-                let elem = match (user, res) {
-                    (Some((_, types)), _) => types[1].clone(),
-                    (None, res) => res?.arg_types[1].clone(),
+                let user = self.user_op_def(op, &l.ty(), &DataType::Unknown, loc)?;
+                let probe = |t: DataType| Expr::Const(Value::Null, t);
+                let elem = match user {
+                    Some((_, types)) => types[1].clone(),
+                    None => self.builtin_op(None, op, &probe(l.ty()), &probe(DataType::Unknown), loc)?.arg_types[1].clone(),
                 };
                 let elem = if elem.is_polymorphic() || matches!(elem, DataType::Unknown) {
                     if matches!(l.ty(), DataType::Unknown) {
@@ -3561,7 +4191,7 @@ impl Binder<'_, '_> {
         };
         let elem = r.ty().elem().cloned().unwrap_or(DataType::Text);
         // A user-defined operator (an extension's type's `=`).
-        if let Some((def, types)) = self.user_op_def(schema, op, &l.ty(), &elem, loc)? {
+        if let Some((def, types)) = self.user_op_def(op, &l.ty(), &elem, loc)? {
             if !matches!(def.ret, func::Ret::Fixed(DataType::Bool)) {
                 return Err(with_pos(
                     Error::new(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires operator to yield boolean"),
@@ -3578,6 +4208,7 @@ impl Binder<'_, '_> {
                 all,
             });
         }
+        self.check_op_schema(op, &l, &elem, loc)?;
         // An operator whose function is a user routine (bound as its body: no function to
         // call per element) over an array whose elements are known: each element compared,
         // ORed (ALL: ANDed), which is what ScalarArrayOpExpr gives too, NULLs included.
@@ -3589,13 +4220,13 @@ impl Binder<'_, '_> {
             _ => None,
         };
         if let Some(items) = known
-            && !self.cat.operators.is_empty()
+            && self.asks_operators()
         {
             let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
-            if self.user_operator(schema, op, Some(probe(&l.ty())), probe(&elem), loc)?.is_some() {
+            if self.user_operator(None, op, Some(probe(&l.ty())), probe(&elem), loc)?.is_some() {
                 let mut parts = Vec::with_capacity(items.len());
                 for it in items {
-                    parts.push(self.binop_in(schema, op, l.clone(), it, loc)?);
+                    parts.push(self.binop(op, l.clone(), it, loc)?);
                 }
                 return Ok(match parts.len() {
                     0 => Expr::Const(Value::Bool(all), DataType::Bool),
@@ -3604,10 +4235,8 @@ impl Binder<'_, '_> {
                 });
             }
         }
-        if let Some(sc) = schema.filter(|s| *s != "pg_catalog") {
-            return Err(no_such_op(Some(&l.ty()), &format!("{sc}.{op}"), &elem, loc));
-        }
-        let res = resolve_binop(op, &l.ty(), &elem).map_err(|e| with_pos(e, loc))?;
+        let probe = |t: DataType| Expr::Const(Value::Null, t);
+        let res = self.builtin_op(None, op, &probe(l.ty()), &probe(elem.clone()), loc)?;
         if !matches!(res.ret, DataType::Bool) {
             return Err(with_pos(
                 Error::new(
@@ -3872,7 +4501,7 @@ impl Binder<'_, '_> {
                 if d.name == "="
                     && d.strict
                     && args.len() == 2
-                    && args[0].same_as(&args[1])
+                    && unmarked_body(&args[0]).same_as(unmarked_body(&args[1]))
                     && !args[0].is_volatile()
                     // (A pseudoconstant clause is no equivalence class's: it gates the plan.)
                     && !args[0].columns().is_empty()
@@ -3883,9 +4512,8 @@ impl Binder<'_, '_> {
                     && (super::optimize::hashable_type(&args[0].ty())
                         || matches!(args[0].ty(), DataType::Numeric(..))) =>
             {
-                let mut args = args;
                 let _ = ty;
-                Expr::IsNull(Box::new(args.swap_remove(0)), true)
+                Expr::IsNull(Box::new(unmarked_body(&args[0]).clone()), true)
             }
             q => q,
         };
@@ -4016,7 +4644,7 @@ impl Binder<'_, '_> {
                     ">" => "<=",
                     _ => "<",
                 };
-                match resolve_binop(neg, &args[0].ty(), &args[1].ty()) {
+                match func::planner_op(neg, &args[0].ty(), &args[1].ty()) {
                     Ok(res) if res.arg_types[0] == args[0].ty() && res.arg_types[1] == args[1].ty() => {
                         let d = self.collated(res.def.clone(), &[&args[0], &args[1]]);
                         Expr::Call(d, args, res.ret)
@@ -4035,7 +4663,7 @@ impl Binder<'_, '_> {
                     DataType::Array(t) => *t,
                     t => t,
                 };
-                match resolve_binop(neg, &left.ty(), &elem) {
+                match func::planner_op(neg, &left.ty(), &elem) {
                     Ok(res) if res.arg_types[0] == left.ty() && res.arg_types[1] == elem => {
                         let d = self.collated(res.def.clone(), &[&left, &right]);
                         Expr::ArrayOp {
@@ -4055,6 +4683,11 @@ impl Binder<'_, '_> {
             }
             e => Expr::Not(Box::new(e)),
         }
+    }
+
+    /// The parts of an expression that may fold into one of them (`from_within`). (Printed, they are as written.)
+    fn within(&self, parts: Vec<Expr>) -> Vec<Expr> {
+        if self.deparse { parts } else { parts.into_iter().map(super::from_within).collect() }
     }
 
     fn bind_case(&mut self, c: &pb::CaseExpr) -> Result<Expr> {
@@ -4179,6 +4812,11 @@ impl Binder<'_, '_> {
     ) -> Result<(Vec<Expr>, Vec<Expr>, Option<Box<Expr>>, DataType)> {
         let mut conds = Vec::new();
         let mut results = Vec::new();
+        // (The operand's own, assigned before the comparisons: transformCaseExpr. It counts as implicit in them.)
+        let test_coll = match operand {
+            Some(op) if op.ty().collatable() => Some(self.collation_of(op)?.implicit()),
+            _ => None,
+        };
         for w in &c.args {
             let Some(NodeEnum::CaseWhen(w)) = inner(w) else {
                 continue;
@@ -4190,7 +4828,11 @@ impl Binder<'_, '_> {
                     // (The CaseTestExpr has the operand's type, a domain included.)
                     let dom = self.declared_domain(op);
                     let _g = crate::scoped::set(&CASE_TEST_DOMAIN, dom, "expr::CASE_TEST_DOMAIN");
-                    self.binop("=", test, v, w.location)?
+                    let scope = if c.casecollid == super::pin::STORED { super::OpScope::Implied } else { super::OpScope::Path };
+                    let outer = std::mem::replace(&mut self.case_test_coll, test_coll.clone());
+                    let eq = self.in_ops(scope, |b| b.binop("=", test, v, w.location));
+                    self.case_test_coll = outer;
+                    eq?
                 }
                 None => {
                     let e = self.bind_expr(w.expr.as_deref().unwrap())?;
@@ -4219,6 +4861,7 @@ impl Binder<'_, '_> {
         if has_else {
             results.rotate_left(1);
         }
+        let mut results: Vec<Expr> = self.within(results);
         // Without an ELSE the default is a NULL constant (transformCaseExpr), which has no
         // typmod: the results don't agree on one, so the CASE has none (select_common_typmod).
         // `CASE WHEN c THEN v END` over a varchar(10) is a plain varchar: a view's column of
@@ -4238,7 +4881,7 @@ impl Binder<'_, '_> {
         e.transform(&mut |e| match &e {
             Expr::Call(..) => self.fold_call(e),
             Expr::Cast(x, ..) | Expr::Relabel(x, _) if x.is_const() && e.is_immutable() => {
-                match eval(&e, &[], self.ctx) {
+                match eval_now(&e, &[], self.ctx) {
                     Ok(v) => {
                         let ty = e.ty();
                         Ok(Expr::Const(v, ty))
@@ -4257,7 +4900,7 @@ impl Binder<'_, '_> {
     /// unknown (`defer_fold`) gives, now that the arm is known to be simplified.
     fn check_deferred(&mut self, e: &Expr) -> Result<()> {
         // (In a statement the failures wait for its plan, `fold_failed`.)
-        if self.defer_fold || self.unplanned || self.deparse || self.fold_err.is_some() {
+        if self.defer_fold || self.unplanned || self.nothing_runs || self.deparse || self.fold_err.is_some() {
             return Ok(());
         }
         check_folds(e, self.ctx)
@@ -4287,7 +4930,7 @@ impl Binder<'_, '_> {
         if let Some(owner) = self.definer
             && matches!(op, O::SvfopCurrentRole | O::SvfopCurrentUser | O::SvfopUser)
         {
-            let res = resolve_function("pg_get_userbyid", &[DataType::Oid])?;
+            let res = func::construct_call("pg_get_userbyid", &[DataType::Oid])?;
             return self.call_resolved(res, vec![Expr::Const(Value::Oid(owner), DataType::Oid)]);
         }
         // anytime_typmod_check / anytimestamp_typmod_check.
@@ -4307,7 +4950,7 @@ impl Binder<'_, '_> {
             vec![]
         };
         let types: Vec<DataType> = args.iter().map(|a| a.ty()).collect();
-        let res = resolve_function(name, &types)?;
+        let res = func::construct_call(name, &types)?;
         let mut e = self.call_resolved(res, args)?;
         // current_time(3) etc. round to the precision.
         if with_prec && let Expr::Call(_, ref mut a, ref mut ty) = e {
@@ -4399,6 +5042,8 @@ impl Binder<'_, '_> {
                         let i = self.cast_explicit(i, &h)?;
                         match elem_domain {
                             Some(d) if !multidims => self.domain_check(i, d),
+                            // (A domain's value cast to its base type is of that type: `ARRAY[d]::text[]` is text[].)
+                            None if !self.deparse && !matches!(i, Expr::Const(..) | Expr::Relabel(..)) && self.declared_domain(&i).is_some() => Ok(Expr::Relabel(Box::new(i), h.clone())),
                             _ => Ok(i),
                         }
                     })
@@ -4447,8 +5092,16 @@ impl Binder<'_, '_> {
                     }
                 })
                 .collect();
-            let v = crate::sql::expr::build_array(elem, vals, multidims)?;
-            return Ok(Expr::Const(v, arr_ty));
+            let arr = Expr::Const(crate::sql::expr::build_array(elem, vals, multidims)?, arr_ty);
+            // (Of the collation its elements derive: `ARRAY['a'::text::name]` isn't under name's own.)
+            if arr.ty().collatable() && !self.const_colls.is_empty() {
+                let mut coll = super::Coll::None;
+                for i in &items {
+                    coll = coll.merge(self.collation_of(i)?)?;
+                }
+                self.note_coll_of(&arr, coll);
+            }
+            return Ok(arr);
         }
         Ok(Expr::Array(items, arr_ty))
     }
@@ -4461,11 +5114,30 @@ impl Binder<'_, '_> {
             && let [item] = ind.indirection.as_slice()
             && let Some(NodeEnum::String(field)) = inner(item)
             && let DataType::Row(fields) = base.ty()
-            && let Some(i) = fields.iter().position(|(n, _)| n == &field.sval)
+            && let Some(i) = self.field_at(&fields, &field.sval)?
             && let Some((rel, attnums)) = self.rowtype_attnums(fields.oid)
             && let Some(&attnum) = attnums.get(i)
         {
             *origin = (rel, attnum);
+            self.note_col(rel, attnum);
+            if let Some(log) = self.ref_log() {
+                log.starred.push((rel, attnum));
+            }
+        }
+        // `(table).*` is each of its columns (ExpandRowReference).
+        if source.0 != 0 && source.1 == 0
+            && matches!(ind.indirection.as_slice(), [item] if matches!(inner(item), Some(NodeEnum::AStar(_))))
+            && let DataType::Row(fields) = base.ty()
+            && let Some((rel, attnums)) = self.rowtype_attnums(fields.oid)
+        {
+            for f in self.known_fields(&fields)? {
+                if let Some(&attnum) = f.now.and_then(|i| attnums.get(i)) {
+                    self.note_col(rel, attnum);
+                    if let Some(log) = self.ref_log() {
+                        log.starred.push((rel, attnum));
+                    }
+                }
+            }
         }
         let arg_loc = ind.arg.as_deref().map_or(-1, super::ast::location);
         // Where the first slice's bound is (for "does not support slices").
@@ -4741,16 +5413,30 @@ impl Binder<'_, '_> {
         all: bool,
         loc: i32,
     ) -> Result<(Vec<Expr>, Vec<Arc<FuncDef>>, Arc<Plan>)> {
+        self.fields_typed(&left);
         let mut lefts = Vec::new();
         let mut ops = Vec::new();
         let mut casts = Vec::new();
         for (l, c) in left.into_iter().zip(cols) {
-            let res = resolve_binop(op, &l.ty(), &c.ty).map_err(|e| with_pos(e, loc))?;
+            // (Printed: a user's operator by its name. Run, `bind_sublink_in` has taken it.)
+            if self.deparse && let Some((def, types)) = self.user_op_def(op, &l.ty(), &c.ty, loc)? {
+                lefts.push(self.coerce_implicit(l, &types[0])?);
+                casts.push(types[1].clone());
+                ops.push(def);
+                continue;
+            }
+            let probe = |t: DataType| Expr::Const(Value::Null, t);
+            let res = self.builtin_op(None, op, &probe(l.ty()), &probe(c.ty.clone()), loc)?;
             lefts.push(self.coerce_implicit(l, &res.arg_types[0])?);
             casts.push(res.arg_types[1].clone());
             // The comparison runs under what the left operand and the subquery's
             // column derive together.
-            let rc = self.out_col_collation(c, &c.ty);
+            // (A column whose own inputs conflict has none, and the left operand's decides: the Param's exprCollation. PostgreSQL fails only
+            // where its plan makes the subquery's rows distinct first, for a plain IN; we answer.)
+            let rc = match self.out_col_collation(c, &c.ty) {
+                super::Coll::Conflict(..) => super::Coll::None,
+                rc => rc,
+            };
             let def = match lefts.last().map(|l| self.collation_of(l)) {
                 Some(Ok(lc)) => match lc.merge(rc) {
                     Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
@@ -4851,6 +5537,18 @@ impl Binder<'_, '_> {
                     c.ty.clone()
                 }
             };
+            // (Each column compares under its collation, as a scalar subquery's: `T::ExprSublink`. One that has none leaves it to the row's.)
+            for (i, c) in cols.iter().enumerate() {
+                let ty = ty(c);
+                if ty.collatable() {
+                    let coll = self.out_col_collation(c, &ty).implicit();
+                    if one {
+                        self.sub_colls.insert(id, coll);
+                    } else {
+                        self.sub_field_colls.insert((id, i), coll);
+                    }
+                }
+            }
             let sq = Expr::Subquery(Box::new(Subquery {
                 id,
                 kind: SubqueryKind::Scalar,
@@ -4906,10 +5604,20 @@ impl Binder<'_, '_> {
     /// `row`: `ROW(...) op (SELECT ...)`, a ROWCOMPARE_SUBLINK: the operator, the ROW() and
     /// the operator's location.
     fn bind_sublink_in(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
+        let scanned = self.perms.scanned.len();
+        let r = self.bind_sublink_as(s, row);
+        self.scans_apart(scanned);
+        r
+    }
+
+    fn bind_sublink_as(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
         use pb::SubLinkType as T;
         if let Some(role) = self.marked_role(s.location) {
             let own = pb::SubLink { location: -1, ..s.clone() };
-            return self.as_view_text(role, |b| b.bind_sublink_in(&own, row));
+            return self.as_view_text(role, |b| {
+                own.subselect.iter().for_each(|q| b.names_sys(q, None));
+                b.bind_sublink_in(&own, row)
+            });
         }
         let root = std::mem::take(&mut self.qual_root);
         let kind = T::try_from(s.sub_link_type).unwrap_or(T::ExprSublink);
@@ -5047,11 +5755,13 @@ impl Binder<'_, '_> {
                     cols[0].ty.clone()
                 };
                 // A table column's collation comes through.
-                match self.out_col_collation(&cols[0], &ty) {
-                    super::Coll::Implicit(c) if ty.default_collation() == Some(c.as_str()) => {}
-                    c => {
-                        self.sub_colls.insert(id, c.implicit());
-                    }
+                // (Where a merged call's arguments conflict, its body's: what a sort by the sub-select goes by, exprCollation of its plan.)
+                let coll = match self.out_col_collation(&cols[0], &ty).implicit() {
+                    super::Coll::None if ty.collatable() => crate::sql::paths::colls::plan_col_collation(&plan, 0).map_or(super::Coll::None, super::Coll::Implicit),
+                    c => c,
+                };
+                if !matches!(&coll, super::Coll::Implicit(c) if ty.default_collation() == Some(c.as_str())) {
+                    self.sub_colls.insert(id, coll);
                 }
                 if let Some(d) = cols[0].domain {
                     self.sub_domains.insert(id, d);
@@ -5089,6 +5799,13 @@ impl Binder<'_, '_> {
                 // A domain over an array is one element. An array of a domain
                 // contributes a subarray and keeps its array type.
                 let mut nested = ct.is_array();
+                // (exprCollation of an array's sublink: its column's.)
+                match self.out_col_collation(&cols[0], &ct) {
+                    super::Coll::Implicit(c) if ct.default_collation() == Some(c.as_str()) => {}
+                    c => {
+                        self.sub_colls.insert(id, c.implicit());
+                    }
+                }
                 if let Some(d) = cols[0].domain
                     && let Some((domain, array)) = self.cat.domain_type(d)
                 {
@@ -5123,6 +5840,7 @@ impl Binder<'_, '_> {
                     .last()
                     .cloned()
                     .unwrap_or_else(|| "=".to_string());
+                let scope = Self::scope_of(&s.oper_name, s.sub_link_id == super::pin::STORED as i32);
                 let test = s.testexpr.as_deref().unwrap();
                 let left: Vec<Expr> = match inner(test) {
                     Some(NodeEnum::RowExpr(r)) => r
@@ -5143,19 +5861,35 @@ impl Binder<'_, '_> {
                 let schema = self.op_schema(&s.oper_name, loc)?;
                 // A user-defined operator: each row's comparison runs inside the subquery
                 // (`x op c` over its column, `x` passed in), and the sublink tests those
-                // results against true.
-                if left.len() == 1 && !self.deparse && !self.cat.operators.is_empty() {
-                    let (l, cty) = (left[0].clone(), cols[0].ty.clone());
+                // results against true. (Of a row's columns: make_row_comparison_op's AND, or OR of `<>`.)
+                let users = left.len() == 1
+                    || self.in_ops(scope.clone(), |b| {
+                        let found = left.iter().zip(&cols).map(|(l, c)| Ok(b.user_op_def(&op, &l.ty(), &c.ty, loc)?.is_some()));
+                        Ok(found.collect::<Result<Vec<bool>>>()?.contains(&true))
+                    })?;
+                if users && left.len() > 1 && op != "=" && op != "<>" {
+                    return Err(with_pos(crate::error::unsupported(format!("a row compared by a user's operator {op} with a subquery")), loc));
+                }
+                if users && !self.deparse && self.asks_operators() {
+                    let types: Vec<DataType> = cols.iter().map(|c| c.ty.clone()).collect();
                     let seeded = params.clone();
                     let own_params = params.len();
                     let (test, params2) = self.in_level(|b| {
                         b.level().params = seeded;
                         let depth = b.levels.len() - 2;
-                        let lo = b.lift(depth, l);
-                        b.user_operator(schema.as_deref(), &op, Some(lo), Expr::Col(0, cty), loc)
+                        let los: Vec<Expr> = left.iter().map(|l| b.lift(depth, l.clone())).collect();
+                        b.in_ops(scope.clone(), |b| {
+                            let mut pairs: Vec<(Expr, Expr)> = los.into_iter().zip(types.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t))).collect();
+                            if pairs.len() == 1 {
+                                let (l, c) = pairs.remove(0);
+                                return b.user_operator(None, &op, Some(l), c, loc);
+                            }
+                            let tests = pairs.into_iter().map(|(l, c)| b.binop(&op, l, c, loc)).collect::<Result<Vec<_>>>()?;
+                            Ok(Some(if op == "=" { Expr::And(tests) } else { Expr::Or(tests) }))
+                        })
                     })?;
                     if let Some(test) = test {
-                        let eq = resolve_binop("=", &DataType::Bool, &DataType::Bool)
+                        let eq = func::planner_op("=", &DataType::Bool, &DataType::Bool)
                             .map_err(|e| with_pos(e, loc))?;
                         return Ok(Expr::Subquery(Box::new(Subquery {
                             id,
@@ -5183,7 +5917,7 @@ impl Binder<'_, '_> {
                         })));
                     }
                 }
-                if let Some(sc) = schema.filter(|s| s != "pg_catalog")
+                if let Some(sc) = schema.as_deref().filter(|s| *s != "pg_catalog")
                     && let [l] = left.as_slice()
                     && !self.deparse
                 {
@@ -5191,7 +5925,7 @@ impl Binder<'_, '_> {
                 }
                 let planned = plan.clone();
                 let (lefts, ops, plan) =
-                    self.sublink_comparisons(&op, left, &cols, plan, params.is_empty(), all, loc)?;
+                    self.in_ops(scope, |b| b.sublink_comparisons(&op, left, &cols, plan, params.is_empty(), all, loc))?;
                 // (The same casts over the plan as bound.)
                 if let Some(u) = unplanned
                     && !all
@@ -5320,7 +6054,15 @@ impl Binder<'_, '_> {
     fn bind_func_call(&mut self, f: &pb::FuncCall) -> Result<Expr> {
         // (A function whose body calls it again recurses here, inlined.)
         self.perms.call_marks.push(self.perms.funcs.len());
-        let r = crate::stack::guard(|| self.bind_func_call_inner(f));
+        let stored = std::mem::replace(&mut self.stored_call, f.funcformat == super::pin::STORED_CALL);
+        let r = crate::stack::guard(|| self.bind_func_call_inner(f)).map_err(|mut e| {
+            // (Named without a schema where it was written.)
+            if super::pin::is_pinned(&f.funcname) {
+                e.message = e.message.replacen("function pg_catalog.", "function ", 1);
+            }
+            e
+        });
+        self.stored_call = stored;
         self.perms.call_marks.pop();
         // pg_typeof reports the type its argument is declared as, a domain too.
         let r = match r {
@@ -5334,7 +6076,7 @@ impl Binder<'_, '_> {
         // ParseFuncOrColumn: `col(x)` on a composite x with no such function is x.col.
         if let Err(e) = &r
             && e.code == code::UNDEFINED_FUNCTION
-            && f.funcname.len() == 1
+            && (f.funcname.len() == 1 || f.funcformat == super::pin::STORED_CALL && names(&f.funcname)[0] == "pg_catalog")
             && f.args.len() == 1
             && !f.agg_star
             && !f.agg_distinct
@@ -5348,7 +6090,7 @@ impl Binder<'_, '_> {
             let col = names(&f.funcname).pop().unwrap_or_default();
             if let Ok(arg) = self.bind_expr(&f.args[0])
                 && let DataType::Row(rt) = arg.ty()
-                && rt.fields.iter().any(|(n, _)| *n == col)
+                && self.field_at(&rt, &col)?.is_some()
             {
                 return self.field_select(arg, &col, f.location);
             }
@@ -5375,6 +6117,7 @@ impl Binder<'_, '_> {
             }
         };
         if let Some(s) = schema
+            && !matches!(self.mode, super::decisions::Mode::Stored(_))
             && let Err(e) = self.names_path().namespace_oid(&self.cat, s)
         {
             // (transformFuncCall: the arguments are transformed before the name is looked up.)
@@ -5384,7 +6127,7 @@ impl Binder<'_, '_> {
             return Err(with_pos(e, f.location));
         }
         if f.over.is_some() {
-            return self.bind_window_call(name, f);
+            return self.bind_window_call(schema, name, f);
         }
         // rank() and friends without arguments are the window functions, not the hypothetical-set
         // aggregates.
@@ -5395,9 +6138,8 @@ impl Binder<'_, '_> {
                     .all(|d| d.kind == crate::exec::agg::AggKind::Hypothetical)
             });
         if !window_only
-            && (agg_registry().by_name.contains_key(name)
-                && schema.is_none_or(|s| s == "pg_catalog")
-                || !self.user_aggs(schema, name)?.is_empty())
+            && let (builtin, users) = self.aggregates_named(schema, name, &f.funcname)?
+            && (builtin || !users.is_empty())
         {
             return self.bind_agg_call(schema, name, f);
         }
@@ -5496,14 +6238,14 @@ impl Binder<'_, '_> {
             Some(cands) => {
                 let (def, mut args, ret) = self.resolve_call_among(
                     Some(&cands),
+                    schema,
                     name,
                     &f.args,
                     f.func_variadic,
                     f.location,
                 )?;
-                if schema.is_none() {
-                    self.note_func_ref(f.location, def.oid);
-                }
+                self.note_func_ref(f.location, def.oid);
+                self.depend_on(crate::catalog::depend::PROC, def.oid);
                 // A range over a domain: its constructor's bounds are of the domain (shown as
                 // casts to it, `(a)::d`, where they aren't of it already).
                 if let DataType::Range(rt) = &ret
@@ -5545,7 +6287,8 @@ impl Binder<'_, '_> {
                     Some("information_schema") => is_func,
                     Some(_) => false,
                 };
-                if !visible {
+                // (A stored definition's was, when it was made.)
+                if !visible && !matches!(self.mode, super::decisions::Mode::Stored(_)) {
                     let mut types = Vec::new();
                     for a in &f.args {
                         let a = match inner(a) {
@@ -5558,7 +6301,7 @@ impl Binder<'_, '_> {
                     return Err(with_pos(func::no_function(&shown, &types), f.location));
                 }
                 // The error names the function as written.
-                self.resolve_call(name, &f.args, f.func_variadic, f.location)
+                self.resolve_call(schema, name, &f.args, f.func_variadic, f.location)
                     .map_err(|e| match schema {
                         Some(s) if e.message.starts_with(&format!("function {name}(")) => {
                             let mut e = e;
@@ -5657,7 +6400,7 @@ impl Binder<'_, '_> {
                 at: SqlFnAt::Statement(1),
             };
             let ctx = self.ctx;
-            let v = ctx.sess.framed(frame, |_| eval(&call, &[], ctx))?;
+            let v = ctx.sess.framed(frame, |_| eval_now(&call, &[], ctx))?;
             return Ok(Expr::Const(v, ret));
         }
         let e = self.fold(Expr::Call(def, args, ret))?;
@@ -5673,34 +6416,57 @@ impl Binder<'_, '_> {
     /// argument, no function taking exactly its type, and a literal, or a binary-coercible or
     /// I/O conversion to the type.
     fn func_style_coercion(&mut self, name: &str, f: &pb::FuncCall) -> Result<Option<Expr>> {
+        use super::decisions::{Answer, Ask, Mode};
         let [arg] = f.args.as_slice() else {
             return Ok(None);
         };
         if f.func_variadic || matches!(inner(arg), Some(NodeEnum::NamedArgExpr(_))) {
             return Ok(None);
         }
-        let tn = pb::TypeName {
-            names: f.funcname.clone(),
-            typemod: -1,
-            location: f.location,
-            ..Default::default()
-        };
+        let tn = pb::TypeName { names: f.funcname.clone(), typemod: -1, location: f.location, ..Default::default() };
+        let written = names(&f.funcname);
+        let schema = written.len().checked_sub(2).map(|i| written[i].clone());
+        let named = Ask::TypeNamed { schema: schema.clone(), name: name.to_string() };
+        if let Mode::Stored(d) = &self.mode {
+            if *d.answer(&named)? != Answer::Yes {
+                return Ok(None);
+            }
+            let d = d.clone();
+            let e = self.bind_expr(arg)?;
+            let ask = Ask::CastCall { schema, name: name.to_string(), from: self.ask_input(&e) };
+            return match d.answer(&ask)? {
+                Answer::Yes => {
+                    let target = self.named_type(&tn)?;
+                    self.cast_call(name, e, target, true)
+                }
+                _ => Ok(None),
+            };
+        }
         // (FuncNameAsType looks the name up as functions are: not in the temporary schema.)
         let path = if f.funcname.len() > 1 { self.names_path().clone() } else { self.names_path().without_temp() };
-        let Ok((target, domain)) = super::resolve_type_name(&self.cat, &path, &tn) else {
+        // Not a table's row type.
+        let target = super::resolve_type_name(&self.cat, &path, &tn).ok().filter(|(t, _)| {
+            !(matches!(t, DataType::Row(_) | DataType::Record) || t.is_polymorphic() || matches!(t, DataType::Any | DataType::Unknown))
+        });
+        self.write_down(named, if target.is_some() { Answer::Yes } else { Answer::Nothing })?;
+        let Some(target) = target else {
             return Ok(None);
         };
-        // Not a table's row type.
-        if matches!(target, DataType::Row(_) | DataType::Record)
-            || target.is_polymorphic()
-            || matches!(target, DataType::Any | DataType::Unknown)
-        {
-            return Ok(None);
-        }
         let e = self.bind_expr(arg)?;
+        let ask = Ask::CastCall { schema, name: name.to_string(), from: self.ask_input(&e) };
+        let r = self.cast_call(name, e, target, false)?;
+        if r.is_some() && matches!(self.mode, Mode::Record(_)) {
+            self.named_type(&tn)?;
+        }
+        self.write_down(ask, if r.is_some() { Answer::Yes } else { Answer::Nothing })?;
+        Ok(r)
+    }
+
+    /// `func_style_coercion`'s cast of `e` to `target` (`decided`: it was one when the definition was made).
+    fn cast_call(&mut self, name: &str, e: Expr, (target, domain): (DataType, Option<u32>), decided: bool) -> Result<Option<Expr>> {
         let from = e.ty();
         let exact = |t: &DataType| t.oid() == from.oid() && (t.oid() != 0 || *t == from);
-        if func::registry()
+        if !decided && (func::registry()
             .funcs
             .get(name)
             .is_some_and(|c| c.iter().any(|d| d.args.len() == 1 && exact(&d.args[0])))
@@ -5708,12 +6474,13 @@ impl Binder<'_, '_> {
                 .cat
                 .functions
                 .values()
-                .any(|u| u.name == name && u.args.len() == 1 && exact(&u.args[0].1))
+                .any(|u| u.name == name && u.args.len() == 1 && exact(&u.args[0].1)))
         {
             return Ok(None);
         }
         let literal = matches!(e, Expr::Const(_, DataType::Unknown));
-        let coercion = literal
+        let coercion = decided
+            || literal
             || from.same_base(&target)
             || match crate::catalog::system::builtin_cast_method(from.oid(), target.oid()) {
                 Some((m, _)) if m == 'b' || m == 'i' => true,
@@ -5732,8 +6499,6 @@ impl Binder<'_, '_> {
         if !coercion {
             return Ok(None);
         }
-        let named = domain.unwrap_or_else(|| crate::catalog::system::type_oid(&self.cat, &target));
-        self.note_type_ref(f.location, named);
         let shown = target.display();
         let out = self.coerce_with(e, &target, CastContext::Explicit, &|from| {
             Error::new(
@@ -5750,42 +6515,58 @@ impl Binder<'_, '_> {
     /// Resolve a function call by name and bound arguments (named arguments allowed).
     pub(crate) fn resolve_call(
         &mut self,
+        schema: Option<&str>,
         name: &str,
         arg_nodes: &[Node],
         variadic: bool,
         loc: i32,
     ) -> Result<(Arc<FuncDef>, Vec<Expr>, DataType)> {
-        self.resolve_call_among(None, name, arg_nodes, variadic, loc)
+        self.resolve_call_among(None, schema, name, arg_nodes, variadic, loc)
     }
 
     /// The constructor functions named `name` of a user-defined range or multirange type.
-    fn range_constructors(&self, schema: Option<&str>, name: &str) -> Result<Option<Vec<Arc<FuncDef>>>> {
+    fn range_constructors(&mut self, schema: Option<&str>, name: &str) -> Result<Option<Vec<Arc<FuncDef>>>> {
+        use super::decisions::{Answer, Ask, Mode, gone};
+        let ask = || Ask::Constructor { schema: schema.map(str::to_string), name: name.to_string() };
+        if let Mode::Stored(d) = &self.mode {
+            let Answer::User(oid) = d.answer(&ask())? else { return Ok(None) };
+            let r = self.cat.ranges.values().find(|r| r.oid == *oid).ok_or_else(|| gone("type", *oid))?;
+            return Ok(Some(self.constructors_of(r, name)));
+        }
+        let found = self.search_constructor(schema, name)?;
+        if matches!(self.mode, Mode::Record(_)) {
+            self.write_down(ask(), found.as_ref().map_or(Answer::Nothing, |r| Answer::User(r.oid)))?;
+        }
+        Ok(found.map(|r| self.constructors_of(&r, name)))
+    }
+
+    /// What a range type's constructors, and its multirange type's, are called.
+    fn constructor_names(r: &crate::catalog::RangeDef) -> (String, String) {
+        if r.ctors.0.is_empty() { (r.name.clone(), r.multi_name.clone()) } else { r.ctors.clone() }
+    }
+
+    fn constructors_of(&self, r: &crate::catalog::RangeDef, name: &str) -> Vec<Arc<FuncDef>> {
+        let names = Self::constructor_names(r);
+        func::range::user_constructors(&r.range_type(), (&names.0, &names.1), &r.fn_oids, name)
+    }
+
+    fn search_constructor(&self, schema: Option<&str>, name: &str) -> Result<Option<Arc<crate::catalog::RangeDef>>> {
         if self.cat.ranges.is_empty() {
             return Ok(None);
         }
         let schemas = self.names_path().routine_schemas(&self.cat, schema)?;
-        let ctors = |r: &crate::catalog::RangeDef| {
-            if r.ctors.0.is_empty() {
-                (r.name.clone(), r.multi_name.clone())
-            } else {
-                r.ctors.clone()
-            }
+        let called = |r: &crate::catalog::RangeDef| {
+            let (c, m) = Self::constructor_names(r);
+            c == name || m == name
         };
-        let found = schemas.iter().find_map(|s| {
-            self.cat
-                .ranges
-                .values()
-                .filter(|r| r.schema == *s)
-                .map(|r| (r, ctors(r)))
-                .find(|(_, (c, m))| c == name || m == name)
-        });
-        Ok(found.map(|(r, names)| func::range::user_constructors(&r.range_type(), (&names.0, &names.1), &r.fn_oids, name)))
+        Ok(schemas.iter().find_map(|s| self.cat.ranges.values().find(|r| r.schema == *s && called(r)).cloned()))
     }
 
     /// `resolve_call` among `cands` instead of the built-ins.
     fn resolve_call_among(
         &mut self,
         cands: Option<&[Arc<FuncDef>]>,
+        schema: Option<&str>,
         name: &str,
         arg_nodes: &[Node],
         variadic: bool,
@@ -5808,9 +6589,26 @@ impl Binder<'_, '_> {
         check_arg_names(arg_nodes)?;
         drop_void_params(&mut args, &mut arg_names);
         if arg_names.iter().any(Option::is_some) && !variadic {
-            return self.resolve_named(name, args, arg_names, loc);
+            return self.resolve_named(schema, name, args, arg_names, loc);
         }
         let types: Vec<DataType> = args.iter().map(|a| a.ty()).collect();
+        let ask = self.function_ask(schema, name, &args, &arg_names, variadic);
+        let decided: Vec<Arc<FuncDef>>;
+        let cands = match (&ask, &self.mode) {
+            (Some(ask), super::decisions::Mode::Stored(d)) => {
+                decided = match d.clone().answer(ask)? {
+                    super::decisions::Answer::Builtin(name, takes) => self.builtin_function(name, takes)?,
+                    super::decisions::Answer::User(oid) => cands.into_iter().flatten().filter(|c| c.oid == *oid).cloned().collect(),
+                    super::decisions::Answer::Nothing => return Err(with_pos(func::no_function(name, &types), loc)),
+                    other => return Err(crate::error::internal(format!("a stored definition's function is {other:?}"))),
+                };
+                Some(&decided[..])
+            }
+            _ => cands,
+        };
+        let constructor = cands.is_some();
+        // (A stored definition's is decided; this gives what its arguments become.)
+        let resolve = if matches!(self.mode, super::decisions::Mode::Stored(_)) { func::resolve_decided } else { func::resolve_among };
         let res = if variadic {
             if let Some(last) = types.last()
                 && last.elem().is_none()
@@ -5827,16 +6625,29 @@ impl Binder<'_, '_> {
                 ));
             }
             match cands {
-                Some(c) => func::resolve_among(c, name, &types, true),
+                Some(c) => resolve(c, name, &types, true),
                 None => func::resolve_spread_call(name, &types),
             }
         } else {
             match cands {
-                Some(c) => func::resolve_among(c, name, &types, false),
+                Some(c) => resolve(c, name, &types, false),
                 None => resolve_function(name, &types),
             }
         }
-        .map_err(|e| with_pos(self.call_error(e, &args), loc))?;
+        .map_err(|e| with_pos(self.call_error(e, &args), loc));
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => {
+                if let (Some(ask), super::decisions::Mode::Record(_)) = (ask, &self.mode) {
+                    self.write_down(ask, super::decisions::Answer::Nothing)?;
+                }
+                return Err(e);
+            }
+        };
+        if let (Some(ask), super::decisions::Mode::Record(_)) = (ask, &self.mode) {
+            let answer = if constructor { super::decisions::Answer::User(res.def.oid) } else { self.builtin_answer(name, &res.def) };
+            self.write_down(ask, answer)?;
+        }
         if !res.def.variadic
             && res.def.args.iter().filter(|p| p.is_polymorphic()).count() >= 2
             && let Some(names) = self.poly_domain_conflict(&res.def.args, &args.iter().collect::<Vec<_>>())
@@ -5885,13 +6696,20 @@ impl Binder<'_, '_> {
 
     fn resolve_named(
         &mut self,
+        schema: Option<&str>,
         name: &str,
         args: Vec<Expr>,
         arg_names: Vec<Option<String>>,
         loc: i32,
     ) -> Result<(Arc<FuncDef>, Vec<Expr>, DataType)> {
-        let reg = func::registry();
-        let cands = reg.funcs.get(name).cloned().unwrap_or_default();
+        let ask = self.function_ask(schema, name, &args, &arg_names, false);
+        let cands = match (&ask, &self.mode) {
+            (Some(ask), super::decisions::Mode::Stored(d)) => match d.clone().answer(ask)? {
+                super::decisions::Answer::Builtin(name, takes) => self.builtin_function(name, takes)?,
+                other => return Err(crate::error::internal(format!("a stored definition's function is {other:?}"))),
+            },
+            _ => func::registry().funcs.get(name).cloned().unwrap_or_default(),
+        };
         for def in cands {
             if def.arg_names.is_empty() {
                 continue;
@@ -5947,6 +6765,10 @@ impl Binder<'_, '_> {
             let Some(filled) = filled else { continue };
             let types: Vec<DataType> = filled.iter().map(|a| a.ty()).collect();
             if let Ok(Some(res)) = select_candidate(std::slice::from_ref(&def), &types, false) {
+                if let (Some(ask), super::decisions::Mode::Record(_)) = (ask, &self.mode) {
+                    let answer = self.builtin_answer(name, &def);
+                    self.write_down(ask, answer)?;
+                }
                 let ret = res.ret.clone();
                 let mut out = Vec::new();
                 for (a, t) in filled.into_iter().zip(res.arg_types.iter()) {
@@ -5970,8 +6792,34 @@ impl Binder<'_, '_> {
 
     // ── aggregates ──
 
+    /// Whether `name` is a built-in aggregate's here, and the users' ones it may mean. (`written`: the call's name.)
+    pub(crate) fn aggregates_named(&mut self, schema: Option<&str>, name: &str, written: &[Node]) -> Result<(bool, Vec<Arc<crate::catalog::Function>>)> {
+        use super::decisions::{Answer, Ask, Mode, gone};
+        let ask = || Ask::Aggregate { schema: schema.map(str::to_string), name: name.to_string() };
+        if let Mode::Stored(d) = &self.mode {
+            let Answer::Aggregates { builtin, users } = d.answer(&ask())? else {
+                return Err(crate::error::internal(format!("a stored definition's answer to {:?} is of another kind", ask())));
+            };
+            let users = users
+                .iter()
+                .map(|oid| self.cat.functions.get(oid).filter(|f| f.agg.is_some()).cloned().ok_or_else(|| gone("function", *oid)))
+                .collect::<Result<_>>()?;
+            return Ok((*builtin, users));
+        }
+        let builtin = schema.is_none_or(|s| s == "pg_catalog") && agg_registry().by_name.contains_key(name);
+        let mut users = self.user_aggs(schema, name)?;
+        if crate::catalog::old_defs::reading() && (schema.is_none() || super::pin::is_pinned(written)) {
+            // (Older builds stored a user's aggregate by its bare name, and found it by the path.)
+            users.extend(self.cat.functions_named(name).filter(|f| crate::catalog::old_defs::on_the_path(f.oid) && !users.iter().any(|u| u.oid == f.oid)).cloned().collect::<Vec<_>>());
+        }
+        if matches!(self.mode, Mode::Record(_)) {
+            self.write_down(ask(), Answer::Aggregates { builtin, users: users.iter().map(|u| u.oid).collect() })?;
+        }
+        Ok((builtin, users))
+    }
+
     /// User-defined aggregates (CREATE AGGREGATE) named `name` in `schema` or on the path.
-    pub(crate) fn user_aggs(
+    fn user_aggs(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -6200,13 +7048,18 @@ impl Binder<'_, '_> {
     ) -> Result<AggCall> {
         let loc = f.location;
         let reg = agg_registry();
-        let mut sigs = if schema.is_none_or(|s| s == "pg_catalog") {
-            reg.sigs(name)
-        } else {
-            Vec::new()
-        };
         // User-defined ones compete with the built-in ones.
-        let users = self.user_aggs(schema, name)?;
+        let (builtin, users) = self.aggregates_named(schema, name, &f.funcname)?;
+        let mut sigs = if builtin { reg.sigs(name) } else { Vec::new() };
+        // (For how a user's shows: qualified when its schema isn't on the path.)
+        let path = {
+            let _open = crate::catalog::seal::seal(false);
+            self.cat.routine_path(&self.ctx.search_path)
+        };
+        let shown = |cat: &crate::catalog::Catalog, u: &crate::catalog::Function| {
+            let name = crate::catalog::quote_ident(&u.name);
+            if path.contains(&u.schema) { name } else { format!("{}.{name}", crate::catalog::quote_ident(cat.schema_name(u.schema))) }
+        };
         // An ordered-set aggregate made of a built-in one's support functions
         // (ordered_set_transition + percentile_disc_final, ...) is that built-in one.
         if f.agg_within_group
@@ -6218,23 +7071,29 @@ impl Binder<'_, '_> {
             && let Some(&(_, builtin, _)) =
                 func::pg_oids::PROCS.iter().find(|p| p.0 == a.finalfn - 1)
         {
-            return self.agg_call(Some("pg_catalog"), builtin, f);
+            // (Computed as that one, it is the user's: to be called, depended on and shown.)
+            let (oid, shown) = (u.oid, shown(&self.cat, u));
+            self.note_func_ref(loc, oid);
+            self.require_function(oid);
+            use super::decisions::{Answer, Ask, Mode, Routine};
+            let ask = Ask::Routine { kind: Routine::Aggregate, schema: schema.map(str::to_string), name: name.to_string(), args: Vec::new(), named: Vec::new(), variadic: false };
+            match &self.mode {
+                Mode::Free => {}
+                Mode::Record(_) => self.write_down(ask, Answer::User(oid))?,
+                Mode::Stored(d) => _ = d.answer(&ask)?,
+            }
+            let mut call = self.agg_call(Some("pg_catalog"), builtin, f)?;
+            if self.deparse {
+                let sig = FuncDef { name: func::intern(&shown), oid, ..(*call.def.sig).clone() };
+                call.def = Arc::new(crate::exec::agg::AggDef { sig: Arc::new(sig), make: call.def.make, kind: call.def.kind, skip_nulls: call.def.skip_nulls });
+                call.user = Some(Arc::new(crate::sql::plan::UserAgg::as_builtin()));
+            }
+            return Ok(call);
         }
-        let path = self.cat.routine_path(self.names_path());
         let user_sigs: Vec<Arc<FuncDef>> = users
             .iter()
             .map(|u| {
-                // As a view shows it: qualified when its schema isn't on the path.
-                let shown = if path.contains(&u.schema) {
-                    crate::catalog::quote_ident(&u.name)
-                } else {
-                    format!(
-                        "{}.{}",
-                        crate::catalog::quote_ident(self.cat.schema_name(u.schema)),
-                        crate::catalog::quote_ident(&u.name)
-                    )
-                };
-                let d = user_agg_sig(u, &shown);
+                let d = user_agg_sig(u, &shown(&self.cat, u));
                 if f.func_variadic && d.variadic {
                     // Called with VARIADIC: the array is the argument.
                     Arc::new(FuncDef {
@@ -6246,7 +7105,24 @@ impl Binder<'_, '_> {
                 }
             })
             .collect();
-        sigs.extend(user_sigs.iter().cloned());
+        // (FuncnameGetCandidates: of those with the same arguments, the one whose schema is first in the path.)
+        if schema.is_none() && !matches!(self.mode, super::decisions::Mode::Stored(_)) {
+            let place = |s: u32| path.iter().position(|p| *p == s);
+            let builtin = place(crate::catalog::PG_CATALOG_OID);
+            let same = |a: &FuncDef, b: &FuncDef| {
+                a.variadic == b.variadic && a.args.len() == b.args.len() && a.args.iter().zip(&b.args).all(|(x, y)| x.same_base(y))
+            };
+            let hides = |i: usize, at: Option<usize>, d: &FuncDef| place(users[i].schema) < at && same(&user_sigs[i], d);
+            sigs.retain(|d| !(0..users.len()).any(|i| hides(i, builtin, d)));
+            let known = sigs.len();
+            sigs.extend((0..users.len()).filter_map(|i| {
+                let at = place(users[i].schema);
+                let hidden = (0..users.len()).any(|k| hides(k, at, &user_sigs[i])) || builtin < at && sigs[..known].iter().any(|d| same(d, &user_sigs[i]));
+                (!hidden).then(|| user_sigs[i].clone())
+            }).collect::<Vec<_>>());
+        } else {
+            sigs.extend(user_sigs.iter().cloned());
+        }
         let ordered_set = f.agg_within_group;
         let (direct, args, order_by): (Vec<Expr>, Vec<Expr>, Vec<SortKey>) = if ordered_set {
             let direct = f
@@ -6307,7 +7183,36 @@ impl Binder<'_, '_> {
         {
             return self.hypothetical_call(name, def, direct, args, order_by, f);
         }
-        let res = match select_candidate(&sigs, &types, false) {
+        let ask = (!matches!(self.mode, super::decisions::Mode::Free)).then(|| super::decisions::Ask::Routine {
+            kind: super::decisions::Routine::Aggregate,
+            schema: schema.map(str::to_string),
+            name: name.to_string(),
+            args: direct.iter().chain(&args).map(|a| self.ask_input(a)).collect(),
+            named: Vec::new(),
+            variadic: f.func_variadic,
+        });
+        if let (Some(ask), super::decisions::Mode::Stored(d)) = (&ask, &self.mode) {
+            match d.answer(ask)? {
+                super::decisions::Answer::User(oid) => {
+                    let i = users.iter().position(|u| u.oid == *oid).ok_or_else(|| super::decisions::gone("function", *oid))?;
+                    sigs = vec![user_sigs[i].clone()];
+                }
+                super::decisions::Answer::Builtin(_, takes) => {
+                    sigs.retain(|d| !user_sigs.iter().any(|u| Arc::ptr_eq(u, d)) && self.takes(d, takes));
+                    sigs.truncate(1);
+                }
+                other => return Err(crate::error::internal(format!("a stored definition's aggregate is {other:?}"))),
+            }
+        }
+        let chosen = select_candidate(&sigs, &types, false);
+        if let (Some(ask), Ok(Some(r)), super::decisions::Mode::Record(_)) = (ask, &chosen, &self.mode) {
+            let answer = match user_sigs.iter().position(|d| Arc::ptr_eq(d, &r.def)) {
+                Some(i) => super::decisions::Answer::User(users[i].oid),
+                None => self.builtin_answer(name, &r.def),
+            };
+            self.write_down(ask, answer)?;
+        }
+        let res = match chosen {
             Ok(Some(r)) => r,
             Ok(None) => return Err(with_pos(self.call_error(func::no_function(name, &types), direct.iter().chain(&args)), loc)),
             Err(_) => {
@@ -6332,6 +7237,9 @@ impl Binder<'_, '_> {
             .iter()
             .position(|d| Arc::ptr_eq(d, &res.def))
             .map(|i| users[i].clone());
+        if let Some(u) = &user {
+            self.note_func_ref(loc, u.oid);
+        }
         let def = match &user {
             Some(u) => Arc::new(crate::exec::agg::AggDef {
                 // aggvariadic: a VARIADIC aggregate's arguments go as one array, built here
@@ -6405,6 +7313,7 @@ impl Binder<'_, '_> {
         };
         if f.agg_distinct && !ordered_set {
             for (a, n) in a2.iter().zip(&f.args) {
+                self.check_key_collation(a, n, &[])?;
                 let ty = a.ty();
                 super::select::require_equality(&ty, super::ast::location(n)).map_err(|e| self.type_error(e, a))?;
                 // (transformDistinctClause for an aggregate: its input is sorted. An anonymous
@@ -6474,20 +7383,13 @@ impl Binder<'_, '_> {
                     }),
                     crate::sql::plan::UserAgg {
                         trans: Expr::Const(Value::Null, b.sig.args.first().cloned().unwrap_or(DataType::Text)),
-                        trans_strict: false,
-                        final_: None,
-                        final_strict: false,
-                        init: None,
-                        moving: None,
-                        inverse: None,
-                        combine: None,
-                        internal: true,
                         trans_fn: spec_fn(&u, |a| a.transfn),
                         trans_cost: self.func_cost(spec_fn(&u, |a| a.transfn)),
                         final_cost: self.func_cost(spec_fn(&u, |a| a.finalfn)),
+                        ..crate::sql::plan::UserAgg::as_builtin()
                     },
                 ),
-                None => (def, self.user_agg(&u, &arg_types, &res.ret, loc)?),
+                None => (def, self.user_agg(&u, &a2, &arg_types, &res.ret, loc)?),
             };
             return Ok(AggCall {
                 def,
@@ -6511,7 +7413,7 @@ impl Binder<'_, '_> {
                     Some(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) => {
                         match crate::exec::agg::string_order(&self.cat, Some(&c), t) {
                             Some(coll) => {
-                                let lt = resolve_binop("<", t, t)?.def;
+                                let lt = func::family_op("<", t)?.def;
                                 Some(Arc::new(FuncDef {
                                     coll: Some(coll),
                                     ..(*lt).clone()
@@ -6523,7 +7425,7 @@ impl Binder<'_, '_> {
                     // No collation (the input's implicit ones conflict): text_larger /
                     // text_smaller fail once they compare two values.
                     Some(super::Coll::None | super::Coll::Conflict(..)) => {
-                        let lt = resolve_binop("<", t, t)?.def;
+                        let lt = func::family_op("<", t)?.def;
                         Some(Arc::new(FuncDef {
                             imp: indeterminate::<0>,
                             ..(*lt).clone()
@@ -6536,7 +7438,7 @@ impl Binder<'_, '_> {
             Some(t) if matches!(name, "min" | "max") && t.own_order() => {
                 match a2.first().and_then(|a| self.record_coll(a)) {
                     Some(coll) => {
-                        let lt = resolve_binop("<", t, t)?.def;
+                        let lt = func::family_op("<", t)?.def;
                         Some(Arc::new(FuncDef {
                             coll: Some(coll),
                             ..(*lt).clone()
@@ -6639,15 +7541,35 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// The collation `args` derive for a call over them, by name; None: none, or they conflict.
+    fn derived_name(&self, args: &[Expr]) -> Option<String> {
+        let mut coll = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable()) {
+            coll = coll.merge(self.collation_of(a).ok()?).ok()?;
+        }
+        match coll {
+            super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => Some(c),
+            _ => None,
+        }
+    }
+
     /// A user-defined aggregate's transition and final functions for a call with arguments of
     /// `arg_types` and result `ret` (polymorphic types resolved).
     fn user_agg(
         &mut self,
         u: &crate::catalog::Function,
+        args: &[Expr],
         arg_types: &[DataType],
         ret: &DataType,
         loc: i32,
     ) -> Result<crate::sql::plan::UserAgg> {
+        // (Its functions run under the collation the call's arguments derive, aggcollid: over the state and the arguments, which
+        // are no columns of this level.)
+        let coll = self.derived_name(args);
+        let col = |i: usize, t: &DataType| match &coll {
+            Some(c) if t.collatable() => Expr::Collate(Box::new(Expr::Col(i, t.clone())), c.clone(), super::IMPLICIT_COLLATE),
+            _ => Expr::Col(i, t.clone()),
+        };
         let spec = u
             .agg
             .as_deref()
@@ -6681,16 +7603,16 @@ impl Binder<'_, '_> {
             (t, _) => t.clone(),
         };
         let stype = subst(&spec.transtype);
-        let mut row = vec![Expr::Col(0, stype.clone())];
+        let mut row = vec![col(0, &stype)];
         row.extend(
             arg_types
                 .iter()
                 .enumerate()
-                .map(|(i, t)| Expr::Col(i + 1, t.clone())),
+                .map(|(i, t)| col(i + 1, t)),
         );
         let (trans, trans_strict) = self.agg_support_call(spec.transfn, row, &stype, loc)?;
         let (final_, final_strict) = if spec.finalfn != 0 {
-            let mut row = vec![Expr::Col(0, stype.clone())];
+            let mut row = vec![col(0, &stype)];
             if spec.finalextra {
                 row.extend(
                     arg_types
@@ -6713,18 +7635,18 @@ impl Binder<'_, '_> {
         // The moving-aggregate implementation, when it has an inverse transition.
         let moving = if spec.minvtransfn != 0 && spec.mtransfn != 0 {
             let mstype = subst(spec.mtranstype.as_ref().unwrap_or(&spec.transtype));
-            let mut row = vec![Expr::Col(0, mstype.clone())];
+            let mut row = vec![col(0, &mstype)];
             row.extend(
                 arg_types
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Expr::Col(i + 1, t.clone())),
+                    .map(|(i, t)| col(i + 1, t)),
             );
             let (trans, trans_strict) =
                 self.agg_support_call(spec.mtransfn, row.clone(), &mstype, loc)?;
             let inverse = self.agg_support_call(spec.minvtransfn, row, &mstype, loc)?;
             let (final_, final_strict) = if spec.mfinalfn != 0 {
-                let mut row = vec![Expr::Col(0, mstype.clone())];
+                let mut row = vec![col(0, &mstype)];
                 if spec.mfinalextra {
                     row.extend(
                         arg_types
@@ -6764,7 +7686,7 @@ impl Binder<'_, '_> {
         // The combine function, for a state other than `internal` (whose partial states
         // travel serialized).
         let combine = if spec.combinefn != 0 && spec.transtype.oid() != 2281 {
-            let row = vec![Expr::Col(0, stype.clone()), Expr::Col(1, stype.clone())];
+            let row = vec![col(0, &stype), col(1, &stype)];
             self.agg_support_call(spec.combinefn, row, &stype, loc).ok()
         } else {
             None
@@ -6850,14 +7772,16 @@ impl Binder<'_, '_> {
         loc: i32,
     ) -> Result<(Expr, bool)> {
         if let Some(f) = self.cat.functions.get(&oid).cloned() {
-            let params: Vec<(Option<String>, DataType, Option<String>)> = f
+            let params: Vec<(Option<String>, DataType, Option<crate::catalog::Def>)> = f
                 .args
                 .iter()
                 .map(|(n, t)| (n.clone(), t.clone(), None))
                 .collect();
             let strict = f.strict;
             let written: Vec<DataType> = args.iter().map(Expr::ty).collect();
+            let declared = f.clone();
             let f = resolve_polymorphic(f, &params, &args, &written)?;
+            let f = self.with_poly_domains(&declared, f, &args, &written);
             let mut coerced = Vec::with_capacity(args.len());
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
@@ -6870,7 +7794,10 @@ impl Binder<'_, '_> {
             func::Ret::Fixed(t) => t.clone(),
             _ => ret.clone(),
         };
-        Ok((Expr::Call(def.clone(), args, ty), def.strict))
+        // (fcinfo's collation, as the function called by its name gets it: `text_larger`.)
+        let def = self.input_collation_def(def.clone(), &args);
+        let strict = def.strict;
+        Ok((Expr::Call(def, args, ty), strict))
     }
 
     /// `ORDER BY x USING op` with a made operator `op` over x's type: whether it sorts
@@ -6878,40 +7805,49 @@ impl Binder<'_, '_> {
     /// family's comparison function (FUNCTION 1) when that is a made function (None: the
     /// type's own order). Ok(None) when no made operator matches.
     fn user_ordering_op(
-        &self,
+        &mut self,
         parts: &[String],
-        ty: &DataType,
+        expr: &Expr,
         loc: i32,
     ) -> Result<Option<(bool, Option<Arc<FuncDef>>)>> {
+        let ty = &expr.ty();
         let Some(op) = parts.last() else {
             return Ok(None);
         };
-        if self.cat.operators.is_empty() {
+        if !self.asks_operators() {
             return Ok(None);
         }
-        let schema = if let [s, _] = parts { Some(s.as_str()) } else { None };
-        let path = self.names_path().routine_schemas(&self.cat, schema)?;
-        let Some(o) = path.iter().find_map(|sc| {
-            self.cat
-                .operators
-                .values()
-                .find(|o| {
-                    o.schema == *sc
-                        && &o.name == op
-                        && o.left.as_ref().is_some_and(|l| l.same_base(ty))
-                        && o.right.same_base(ty)
-                })
-                .cloned()
-        }) else {
+        use super::decisions::{Answer, Mode, gone};
+        let probe = Expr::Const(Value::Null, ty.clone());
+        let schema = parts.len().checked_sub(2).map(|i| parts[i].as_str());
+        let ask = self.operator_ask(schema, op, Some(&probe), &probe);
+        let stored = match &self.mode {
+            Mode::Stored(d) => match d.answer(&ask)? {
+                Answer::User(oid) => Some(self.cat.operators.get(oid).cloned().ok_or_else(|| gone("operator", *oid))?),
+                _ => return Ok(None),
+            },
+            _ => None,
+        };
+        let path = if stored.is_some() { Vec::new() } else { self.names_path().routine_schemas(&self.cat, schema)? };
+        let search = || {
+            path.iter().find_map(|sc| {
+                let same = |t: &DataType| t.same_base(ty);
+                (self.cat.operators.values())
+                    .find(|o| o.schema == *sc && &o.name == op && o.left.as_ref().is_some_and(same) && same(&o.right))
+                    .cloned()
+            })
+        };
+        let Some(o) = stored.or_else(search) else {
             return Ok(None);
         };
-        // get_ordering_op_properties: a "<" or ">" member of a btree family.
-        let Some(m) = self
-            .cat
-            .opmembers_all(false)
-            .into_iter()
-            .find(|m| m.object == o.oid && m.method == 403 && matches!(m.number, 1 | 5))
-        else {
+        self.write_down(ask, Answer::User(o.oid))?;
+        self.depend_on(crate::catalog::depend::OPERATOR, o.oid);
+        // get_equality_op_for_ordering_op: a "<" or ">" member of a btree family that has a "=".
+        let members = self.cat.opmembers_all(false);
+        let equals = |m: &&crate::catalog::userobj::MemberInfo| {
+            (members.iter()).any(|e| (e.family, e.number, &e.left, &e.right) == (m.family, 3, &m.left, &m.right))
+        };
+        let Some(m) = members.iter().filter(|m| m.object == o.oid && m.method == 403 && matches!(m.number, 1 | 5)).find(equals) else {
             return Err(with_pos(
                 Error::new(
                     code::WRONG_OBJECT_TYPE,
@@ -6924,12 +7860,14 @@ impl Binder<'_, '_> {
         let cmp = self.cat.opmembers_all(true).into_iter().find(|f| {
             f.family == m.family && f.number == 1 && f.left == m.left && f.right == m.right
         });
+        let under = self.derived_name(std::slice::from_ref(expr));
         let using = cmp
-            .filter(|f| self.cat.functions.contains_key(&f.object))
-            .and_then(|f| crate::catalog::partition::comparator_for_op(f.object, op, o.oid))
+            // (Printed: any, to show the operator.)
+            .filter(|f| self.deparse || self.cat.functions.contains_key(&f.object))
+            .and_then(|f| crate::catalog::partition::comparator_for_op(f.object, op, o.oid, under.as_deref()))
             .and_then(|coll| {
-                let lt = resolve_binop("<", ty, ty)
-                    .or_else(|_| resolve_binop("<", &DataType::Int4, &DataType::Int4))
+                let lt = func::family_op("<", ty)
+                    .or_else(|_| func::planner_op("<", &DataType::Int4, &DataType::Int4))
                     .ok()?
                     .def;
                 Some(Arc::new(FuncDef {
@@ -6951,7 +7889,7 @@ impl Binder<'_, '_> {
             pb::SortByDir::SortbyUsing => {
                 let op = names(&sb.use_op).last().cloned().unwrap_or_default();
                 let schema = self.op_schema(&sb.use_op, sb.location)?;
-                if let Some(k) = self.user_ordering_op(&names(&sb.use_op), &ty, sb.location)? {
+                if let Some(k) = self.user_ordering_op(&names(&sb.use_op), &expr, sb.location)? {
                     return Ok(SortKey {
                         expr,
                         desc: k.0,
@@ -6963,10 +7901,11 @@ impl Binder<'_, '_> {
                         using: k.1,
                     });
                 }
-                if let Some(sc) = schema.filter(|s| s != "pg_catalog") {
+                if let Some(sc) = schema.as_deref().filter(|s| *s != "pg_catalog") {
                     return Err(no_such_op(Some(&ty), &format!("{sc}.{op}"), &ty, sb.location));
                 }
-                let res = resolve_binop(&op, &ty, &ty).map_err(|e| with_pos(e, sb.location))?;
+                let probe = Expr::Const(Value::Null, ty.clone());
+                let res = self.builtin_op(schema.as_deref(), &op, &probe, &probe, sb.location)?;
                 // The non-default btree families' ordering operators (text_pattern_ops,
                 // record_image_ops): sort by the "less than" one.
                 let lt_of = match op.as_str() {
@@ -6975,7 +7914,7 @@ impl Binder<'_, '_> {
                     _ => None,
                 };
                 if let Some(lt) = lt_of {
-                    let def = resolve_binop(lt, &ty, &ty).map_err(|e| with_pos(e, sb.location))?.def;
+                    let def = func::family_op(lt, &ty).map_err(|e| with_pos(e, sb.location))?.def;
                     let desc = lt != op;
                     return Ok(SortKey {
                         expr,
@@ -7017,12 +7956,12 @@ impl Binder<'_, '_> {
                     }
                     return Err(Error::new(
                         code::COLLATION_MISMATCH,
-                        format!("collation mismatch between implicit collations \"{a}\" and \"{b}\""),
+                        format!("collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(&a), crate::types::collation::label(&b)),
                     )
                     .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."));
                 }
                 super::Coll::None => {
-                    let lt = resolve_binop("<", &ty, &ty)?.def;
+                    let lt = func::family_op("<", &ty)?.def;
                     using = Some(Arc::new(FuncDef {
                         imp: indeterminate::<0>,
                         ..(*lt).clone()
@@ -7033,7 +7972,7 @@ impl Binder<'_, '_> {
                     if using.is_none() && !self.deparse =>
                 {
                     if let Some(coll) = crate::exec::agg::string_order(&self.cat, Some(&c), &ty) {
-                        let lt = resolve_binop("<", &ty, &ty)?.def;
+                        let lt = func::family_op("<", &ty)?.def;
                         using = Some(Arc::new(FuncDef {
                             coll: Some(coll),
                             ..(*lt).clone()
@@ -7049,7 +7988,7 @@ impl Binder<'_, '_> {
             && !ty.collatable()
             && let Some(coll) = self.record_coll(&expr)
         {
-            let lt = resolve_binop("<", &ty, &ty)?.def;
+            let lt = func::family_op("<", &ty)?.def;
             using = Some(Arc::new(FuncDef {
                 coll: Some(coll),
                 ..(*lt).clone()
@@ -7082,7 +8021,7 @@ impl Binder<'_, '_> {
 
     // ── window functions ──
 
-    fn bind_window_call(&mut self, name: &str, f: &pb::FuncCall) -> Result<Expr> {
+    fn bind_window_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<Expr> {
         let clause = self.clause();
         let loc = f.location;
         if self.levels.last().unwrap().st.in_window {
@@ -7130,7 +8069,7 @@ impl Binder<'_, '_> {
             ));
         }
         self.level().st.in_window = true;
-        let r = self.window_call(name, f);
+        let r = self.window_call(schema, name, f);
         self.level().st.in_window = false;
         let mut call = r?;
         // (A window function's result has no typmod, exprTypmod of a WindowFunc: lag(v) over
@@ -7143,15 +8082,31 @@ impl Binder<'_, '_> {
             st.window_defs.push((
                 name.to_string(),
                 f.over.as_deref().cloned().unwrap_or_default(),
+                std::mem::take(&mut st.window_of),
             ));
         }
         st.windows.push(call);
         Ok(Expr::Window(st.windows.len() - 1, ty))
     }
 
-    fn window_call(&mut self, name: &str, f: &pb::FuncCall) -> Result<WindowCall> {
+    /// Whether `name` is a user's window function (LANGUAGE internal WINDOW).
+    fn user_window(&mut self, schema: Option<&str>, name: &str) -> Result<bool> {
+        use super::decisions::{Answer, Ask, Mode};
+        let ask = || Ask::Window { schema: schema.map(str::to_string), name: name.to_string() };
+        if let Mode::Stored(d) = &self.mode {
+            return Ok(*d.answer(&ask())? == Answer::Yes);
+        }
+        let found = self.cat.functions_named(name).any(|u| u.language == "internal" && u.body.starts_with("window_"));
+        if matches!(self.mode, Mode::Record(_)) {
+            self.write_down(ask(), if found { Answer::Yes } else { Answer::Nothing })?;
+        }
+        Ok(found)
+    }
+
+    fn window_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<WindowCall> {
         let loc = f.location;
         let builtin = match name {
+            _ if schema.is_some_and(|s| s != "pg_catalog") => None,
             "row_number" => Some(WinKind::RowNumber),
             "rank" => Some(WinKind::Rank),
             "dense_rank" => Some(WinKind::DenseRank),
@@ -7247,14 +8202,12 @@ impl Binder<'_, '_> {
             }
             // A user function (LANGUAGE internal WINDOW) over a built-in window function's
             // code: its parameters (names, defaults, polymorphism) apply.
-            None if self.cat.functions_named(name).any(|u| {
-                u.language == "internal" && u.body.starts_with("window_")
-            }) =>
-            {
-                let Some((fdef, args)) = self.resolve_user_function(None, name, f)? else {
+            None if self.user_window(schema, name)? => {
+                let Some((fdef, args)) = self.resolve_user_function(schema, name, f)? else {
                     let types: Vec<DataType> = f.args.iter().map(|_| DataType::Unknown).collect();
                     return Err(with_pos(func::no_function(name, &types), loc));
                 };
+                self.level().st.window_of = fdef.oid;
                 let k = match fdef.body.as_str() {
                     "window_row_number" => WinKind::RowNumber,
                     "window_rank" => WinKind::Rank,
@@ -7277,9 +8230,8 @@ impl Binder<'_, '_> {
                 (WinFunc::Builtin(k), args, fdef.ret.clone())
             }
             None => {
-                if !agg_registry().by_name.contains_key(name)
-                    && self.user_aggs(None, name)?.is_empty()
-                {
+                let (builtin, users) = self.aggregates_named(schema, name, &f.funcname)?;
+                if !builtin && users.is_empty() {
                     if func::function_exists(name) {
                         return Err(with_pos(
                             Error::new(
@@ -7303,7 +8255,7 @@ impl Binder<'_, '_> {
                         loc,
                     ));
                 }
-                let call = self.agg_call(None, name, f)?;
+                let call = self.agg_call(schema, name, f)?;
                 let ty = call.ty.clone();
                 let args = call.args.clone();
                 (WinFunc::Agg(call), args, ty)
@@ -7368,6 +8320,7 @@ impl Binder<'_, '_> {
             .map(|p| {
                 let e = self.bind_expr(p)?;
                 super::select::require_equality(&e.ty(), super::ast::location(p)).map_err(|x| self.type_error(x, &e))?;
+                self.check_key_collation(&e, p, &[])?;
                 Ok(e)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -7381,7 +8334,9 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::SortBy(sb)) = inner(o) else {
                 continue;
             };
-            let e = self.bind_expr(sb.node.as_deref().unwrap())?;
+            let n = sb.node.as_deref().unwrap();
+            let e = self.bind_expr(n)?;
+            self.check_key_collation(&e, n, &[])?;
             // (A key once: addTargetToSortList.)
             let key = self.sort_key_for(e, sb)?;
             if !order_by.iter().any(|k: &SortKey| k.expr.same_as(&key.expr)) {
@@ -7806,15 +8761,21 @@ impl Binder<'_, '_> {
         loc: i32,
         call: bool,
     ) -> Result<Option<(Arc<crate::catalog::Function>, Vec<Expr>)>> {
-        let schemas = self.names_path().routine_schemas(&self.cat, schema).map_err(|e| with_pos(e, loc))?;
-        let mut cands: Vec<Arc<crate::catalog::Function>> = self
-            .cat
-            .functions
-            .values()
-            .filter(|fx| fx.agg.is_none() && fx.name == name && schemas.contains(&fx.schema))
-            .cloned()
-            .collect();
-        if cands.is_empty() && !call {
+        // (A stored definition's is known once its arguments are bound.)
+        let stored = matches!(self.mode, super::decisions::Mode::Stored(_));
+        let schemas = if stored { Vec::new() } else { self.names_path().routine_schemas(&self.cat, schema).map_err(|e| with_pos(e, loc))? };
+        let mut cands: Vec<Arc<crate::catalog::Function>> = if stored {
+            Vec::new()
+        } else {
+            self.cat.functions_named(name).filter(|fx| fx.agg.is_none() && schemas.contains(&fx.schema)).cloned().collect()
+        };
+        let named = super::decisions::Ask::Users { schema: schema.map(str::to_string), name: name.to_string() };
+        let any = match &self.mode {
+            super::decisions::Mode::Stored(d) => *d.answer(&named)? == super::decisions::Answer::Yes,
+            _ => !cands.is_empty(),
+        };
+        self.write_down(named, if any { super::decisions::Answer::Yes } else { super::decisions::Answer::Nothing })?;
+        if !any && !call {
             return Ok(None);
         }
         // (FuncnameGetCandidates walks the path: of the same argument types, the function of
@@ -7863,6 +8824,7 @@ impl Binder<'_, '_> {
             // argument.)
             for a in args.iter_mut() {
                 if let Expr::Param(i, DataType::Void) = a {
+                    self.params[*i] = DataType::Unknown;
                     *a = Expr::Param(*i, DataType::Unknown);
                 }
             }
@@ -7870,15 +8832,34 @@ impl Binder<'_, '_> {
             drop_void_params(&mut args, &mut arg_names);
         }
         let types: Vec<DataType> = args.iter().map(|a| a.ty()).collect();
+        let ask = self.function_ask(schema, name, &args, &arg_names, variadic).map(|ask| match ask {
+            super::decisions::Ask::Routine { schema, name, args, named, variadic, .. } if call => {
+                super::decisions::Ask::Routine { kind: super::decisions::Routine::Procedure, schema, name, args, named, variadic }
+            }
+            ask => ask,
+        });
+        if let (Some(ask), super::decisions::Mode::Stored(d)) = (&ask, &self.mode) {
+            let super::decisions::Answer::User(oid) = d.answer(ask)? else { return Ok(None) };
+            match self.cat.functions.get(oid) {
+                Some(f) => cands = vec![f.clone()],
+                // (A range type's constructor: `range_constructors`.)
+                None if self.cat.ranges.values().any(|r| r.fn_oids.contains(oid)) => return Ok(None),
+                None => return Err(super::decisions::gone("function", *oid)),
+            }
+        }
         // Overloads told apart only by domain parameters: keep the one whose domains the
         // arguments have (else the base-typed one).
         let cands = {
             let arg_doms: Vec<Option<u32>> =
                 args.iter().map(|a| self.declared_domain(a)).collect();
             let score = |c: &crate::catalog::Function| {
-                (0..c.args.len())
-                    .filter(|&i| c.arg_domain(i) == arg_doms.get(i).copied().flatten())
-                    .count()
+                // (An argument of another domain is one of the base type, func_select_candidate.)
+                let one = |i: usize| match (c.arg_domain(i), arg_doms.get(i).copied().flatten()) {
+                    (p, a) if p == a => 2,
+                    (None, _) => 1,
+                    _ => 0,
+                };
+                (0..c.args.len()).map(one).sum::<usize>()
             };
             let mut kept: Vec<Arc<crate::catalog::Function>> = Vec::new();
             for c in cands {
@@ -7914,7 +8895,7 @@ impl Binder<'_, '_> {
         };
         // The parameters a call matches against: (name, type, default).
         let params =
-            |c: &crate::catalog::Function| -> Vec<(Option<String>, DataType, Option<String>)> {
+            |c: &crate::catalog::Function| -> Vec<(Option<String>, DataType, Option<crate::catalog::Def>)> {
                 let mut k = 0;
                 let all = if call {
                     c.all_params()
@@ -7970,6 +8951,8 @@ impl Binder<'_, '_> {
                         arg_names: Vec::new(),
                         defaults: vec![],
                         coll: None,
+                        ret_coll: None,
+                        ret_domain: None,
                     })
                 })
                 .collect();
@@ -8003,7 +8986,7 @@ impl Binder<'_, '_> {
                             Expr::Array(xs, _)
                                 if !self.deparse && !self.unplanned && xs.iter().all(|x| matches!(x, Expr::Const(..))) =>
                             {
-                                crate::sql::expr::eval(&arr, &[], self.ctx).map_or(arr, |v| Expr::Const(v, ty.clone()))
+                                crate::sql::expr::eval_now(&arr, &[], self.ctx).map_or(arr, |v| Expr::Const(v, ty.clone()))
                             }
                             _ => arr,
                         };
@@ -8071,6 +9054,10 @@ impl Binder<'_, '_> {
                 ));
             }
             chosen = fits.pop();
+        }
+        if let (Some(ask), Some((fdef, ..)), super::decisions::Mode::Record(_)) = (ask, &chosen, &self.mode) {
+            let answer = super::decisions::Answer::User(fdef.oid);
+            self.write_down(ask, answer)?;
         }
         let Some((fdef, slots, arg_types)) = chosen else {
             // A built-in function (or aggregate) of these arguments: not a procedure.
@@ -8158,20 +9145,27 @@ impl Binder<'_, '_> {
         let mut out = Vec::with_capacity(ps.len());
         // The arguments' own types (unknown literals don't resolve polymorphic types).
         let mut written = Vec::with_capacity(ps.len());
-        for (i, (slot, p)) in slots.into_iter().zip(&ps).enumerate() {
+        let mut omitted = Vec::new();
+        // (A call prints, and is stored, as written: the planner puts the defaults in,
+        // expand_function_arguments.)
+        let given = if self.deparse && !call { slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1) } else { ps.len() };
+        for (i, (slot, p)) in slots.into_iter().zip(&ps).enumerate().take(given) {
             let e = match slot {
                 Some(e) => e,
                 None => {
                     // Omitted: the parameter's default.
                     let Some(d) = &p.2 else { break };
-                    let n = super::ast::parse_expr(d)?;
-                    let e = self.apart(super::Scope::default(), |b| b.as_bound(|b| b.bind_expr(&n)))?;
-                    // CREATE FUNCTION stored it coerced to the parameter's type (assignment
-                    // rules: `int DEFAULT 1.0`).
-                    let to = p.1.clone();
-                    let mismatch = |_: &str| Error::new(code::CANNOT_COERCE, "");
-                    let e = self.coerce_with(e.clone(), &to, CastContext::Assignment, &mismatch).unwrap_or(e);
+                    // (CREATE FUNCTION stored it coerced to the parameter's type, by the
+                    // assignment rules: `int DEFAULT 1.0`.)
+                    // (What a statement depends on is the function: the planner puts its defaults in.)
+                    let (deps, rows) = (self.deps.clone(), self.rowtype_deps.len());
+                    let e = self.bind_def_at(super::place::Place::Default(&p.1, p.0.as_deref().unwrap_or_default()), d)?;
+                    if deps.is_some() {
+                        self.deps = deps;
+                        self.rowtype_deps.truncate(rows);
+                    }
                     self.mutable_default |= !e.is_immutable_after_planning();
+                    omitted.push(i);
                     e
                 }
             };
@@ -8212,14 +9206,25 @@ impl Binder<'_, '_> {
             };
             out.push(e);
         }
-        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
+        // (The planner puts the defaults in, when the call has its collation from the arguments written: where one of theirs is another than
+        // the default, all of them are marked, and count nowhere in it.)
+        omitted.retain(|&i| out[i].ty().collatable());
+        if omitted.iter().any(|&i| !matches!(self.collation_of(&out[i]), Ok(super::Coll::Implicit(c)) if c == "default")) {
+            for i in omitted {
+                let own = own_collation(&self.cat, &fdef, i, &out[i].ty());
+                let e = std::mem::replace(&mut out[i], Expr::Const(Value::Null, DataType::Unknown));
+                out[i] = Expr::Collate(Box::new(e), own, super::OMITTED_COLLATE);
+            }
+        }
+        let (declared, f) = (fdef.clone(), resolve_polymorphic(fdef, &ps, &out, &written)?);
+        Ok(Some((self.with_poly_domains(&declared, f, &out, &written), out)))
     }
 
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable
     /// arguments derive; None for the default, or when implicit collations conflict.
     pub(crate) fn call_collation(&self, args: &[Expr]) -> Result<Option<String>> {
         let mut merged = super::Coll::None;
-        for a in args.iter().filter(|a| a.ty().collatable()) {
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
             merged = merged.merge(self.collation_of(a)?)?;
         }
         Ok(match merged {
@@ -8228,9 +9233,145 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `f`, what `declared` is in a call with `args`, with the domains its polymorphic result and OUT parameters are there: a value of one keeps
+    /// its type and its checks wherever it goes (CREATE TABLE AS). `written`: the arguments' types before they were coerced.
+    fn with_poly_domains(&self, declared: &crate::catalog::Function, f: Arc<crate::catalog::Function>, args: &[Expr], written: &[DataType]) -> Arc<crate::catalog::Function> {
+        // (A PL/pgSQL function's parameters are of the base type.)
+        let params = declared.language == "sql" && declared.args.iter().any(|a| a.1.is_polymorphic());
+        if !params && !declared.ret.is_polymorphic() && !declared.out_cols.iter().any(|c| c.1.is_polymorphic()) {
+            return f;
+        }
+        let of = self.poly_fn_domains(declared, args, &|i| !matches!(written.get(i), Some(DataType::Unknown)), self.levels.len());
+        let arg_domains = if params && of.args.iter().any(Option::is_some) { of.args } else { f.arg_domains.clone() };
+        if of.ret.is_none() && of.outs.iter().all(Option::is_none) && arg_domains == f.arg_domains {
+            return f;
+        }
+        Arc::new(crate::catalog::Function { ret_domain: of.ret, out_domains: of.outs, arg_domains, ..(*f).clone() })
+    }
+
+    /// `call_collation` as a call of `fdef` that runs apart takes it along. The default is named to a parameter that has a collation of
+    /// its own without one, a `name`'s "C" or a domain's: `x::name` of a text derives the default, and the parameter has that.
+    fn passed_collation(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<String> {
+        let own = |(i, a): (usize, &Expr)| a.ty().collatable() && own_collation(&self.cat, fdef, i, &a.ty()) != "default";
+        let named = args.iter().enumerate().any(own);
+        // (An internal one is the built-in it names, and fails as that does without a collation. SQL and PL/pgSQL have the default then.)
+        if fdef.language == "internal" {
+            let colls = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a));
+            let merged = colls.reduce(|a, b| a?.merge(b?));
+            if matches!(merged, Some(Ok(super::Coll::Conflict(..) | super::Coll::None))) {
+                return Some(NO_COLLATION.to_string());
+            }
+        }
+        self.call_collation(args).ok()?.or_else(|| {
+            let mut all = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a)).peekable();
+            (named && all.peek().is_some() && all.all(|c| matches!(c, Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if c == "default"))).then(|| "default".into())
+        })
+    }
+
+    /// `e` without the coercion to domain `d` that does nothing: its value is of `d` already (a polymorphic function's argument).
+    fn already_of(&self, d: Option<u32>, e: Expr) -> Expr {
+        match e {
+            Expr::CoerceToDomain(x, to) if Some(to.oid) == d && self.declared_domain(&x) == d => *x,
+            e => e,
+        }
+    }
+
+    /// `e`, the body of `fdef` in place of its call with `args`, under the call's collation: what the arguments derive, whatever the body
+    /// would (inline_function's CollateExpr). A COLLATE at the body's end is only the body's, and so is the domain's it returns. Where the
+    /// arguments' collations conflict the body says that to whoever needs one (`conflicting`).
+    fn under_call(&self, fdef: &crate::catalog::Function, args: &[Expr], e: Expr, body: &dyn Fn() -> String) -> Option<Expr> {
+        if !e.ty().collatable() {
+            return Some(e);
+        }
+        let e = super::from_within(e);
+        let mut call = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+            match self.collation_of(a).and_then(|c| call.clone().merge(c)) {
+                Ok(c) => call = c,
+                Err(_) => return None,
+            }
+        }
+        if call == super::Coll::None {
+            call = self.type_coll(&e.ty(), fdef.ret_domain);
+        }
+        let (name, at) = match &call {
+            super::Coll::Implicit(c) => (c.clone(), super::IMPLICIT_COLLATE),
+            super::Coll::Explicit(c, at) => (c.clone(), *at),
+            // (Merged all the same: an argument the body leaves out isn't computed.)
+            super::Coll::Conflict(a, b) => return Some(Expr::Collate(Box::new(e), conflicting(a, b, &body()), super::IMPLICIT_COLLATE)),
+            super::Coll::None => return None,
+        };
+        if matches!(self.collation_of(&e), Ok(c) if c == call) {
+            return Some(e);
+        }
+        let mut body = e;
+        while let Expr::Collate(x, ..) = body {
+            body = *x;
+        }
+        Some(match self.collation_of(&body) {
+            Ok(c) if c == call => body,
+            _ => super::from_within(Expr::Collate(Box::new(body), name, at)),
+        })
+    }
+
+    /// The collation of what a merged body gives, whatever the call's arguments derive together (exprCollation of what is planned): an
+    /// argument's own where the body is that, else what the body derived, whose parameters had the default.
+    fn body_collation(&self, plan: &Plan, cols: &[OutCol], args: &[Expr]) -> String {
+        let param = match plan {
+            Plan::Project { input, .. } => match &**input {
+                Plan::Limit { input, .. } => match &**input {
+                    Plan::Project { exprs, .. } => match exprs.as_slice() {
+                        [Expr::Outer(1, i, _)] => args.get(*i),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        // (What another merged body gives may be under a cast: one of a domain's value is relabelled.)
+        let mut under = param;
+        while let Some(Expr::Relabel(x, _) | Expr::Cast(x, ..)) = under {
+            under = Some(x);
+        }
+        let coll = match param {
+            Some(_) if let Some(Expr::Collate(_, c, super::IMPLICIT_COLLATE)) = under && let Some(own) = body_of(c) => return own.to_string(),
+            Some(a) => self.collation_of(a).ok(),
+            None => cols.first().map(|c| self.out_col_collation(c, &c.ty)),
+        };
+        match coll {
+            Some(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) => c,
+            _ => "default".to_string(),
+        }
+    }
+
+    /// The collation of each parameter of SQL function `fdef` in its body, called with `args` (`Level::param_colls`).
+    pub(crate) fn param_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Option<String>> {
+        let mut input = super::Coll::None;
+        if fdef.sql_body.is_none() {
+            for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+                input = self.collation_of(a).and_then(|c| input.clone().merge(c)).unwrap_or(super::Coll::None);
+            }
+        }
+        let input = match input {
+            super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => Some(c),
+            // (A user's internal function called without one: `passed_collation`.)
+            _ if args.iter().any(|a| matches!(a, Expr::Collate(_, c, super::IMPLICIT_COLLATE) if c == NO_COLLATION)) => Some(NO_COLLATION.to_string()),
+            _ => None,
+        };
+        let one = |(i, a): (usize, &Expr)| {
+            let ty = a.ty();
+            ty.collatable().then(|| input.clone().unwrap_or_else(|| own_collation(&self.cat, fdef, i, &ty)))
+        };
+        args.iter().enumerate().map(one).collect()
+    }
+
     /// Whether the search path is another one for the owner of `fdef`, whose body is then bound when it is
     /// called (schemas are filtered by USAGE, `"$user"` is theirs).
     fn owner_path_differs(&self, fdef: &crate::catalog::Function) -> bool {
+        // (Of the body, which is read under it, not of a definition that calls it.)
+        let _open = crate::catalog::seal::seal(false);
         let theirs = {
             let _as_owner = crate::plpgsql::DefinerGuard::of(self.ctx, Some(fdef.owner));
             self.ctx.path_unsure().then(|| self.ctx.session_path())
@@ -8247,87 +9388,151 @@ impl Binder<'_, '_> {
         fdef: &crate::catalog::Function,
         args: &[Expr],
     ) -> Result<(Plan, Vec<OutCol>)> {
+        self.bind_body(fdef, None, args)
+    }
+
+    /// Planning would run `call`: an execution does (`left_calls`).
+    fn leave_call(&mut self, call: &Expr) {
+        let frames = self.ctx.sess.frames.borrow().as_slice().into();
+        self.left_calls.push(crate::sql::plan::LeftCall { e: call.clone(), frames });
+    }
+
+    /// Whether inline_function finds nothing against it in what the body of `fdef` calls (contain_nonstrict_functions,
+    /// contain_mutable_functions, contain_volatile_functions): it looks at the body as it was written, a call in it by what that
+    /// function is declared, whatever is left of it once it is inlined itself.
+    fn lets_inline(&mut self, fdef: &crate::catalog::Function, args: &[Expr]) -> bool {
+        if !fdef.strict && fdef.volatility == 'v' || self.unplanned || self.nothing_runs || self.deparse {
+            return true;
+        }
+        let perms = std::mem::take(&mut self.perms);
+        let was = (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default);
+        let left = self.left_calls.len();
+        (self.deparse, self.skip_procs, self.nothing_runs) = (true, true, true);
+        self.inline_body = true;
+        let bound = self.bind_own_body(fdef, args);
+        self.left_calls.truncate(left);
+        (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default) = was;
+        self.perms = perms;
+        // (One that can't be bound says so where it is.)
+        let Ok((plan, _)) = bound else { return true };
+        let Plan::Project { input, exprs } = &plan else { return false };
+        let frozen = |e: &Expr| match fdef.volatility {
+            'i' => e.is_immutable(),
+            's' => !e.is_volatile(),
+            _ => true,
+        };
+        matches!(&**input, Plan::One) && exprs.iter().all(|e| (!fdef.strict || e.calls_only_strict()) && frozen(e))
+    }
+
+    /// `f` as a statement: what a function's body returns becomes its declared type by the casts there are when it is
+    /// called (check_sql_fn_retval). The definition that calls it has no part in that: the function may have another body by now.
+    pub(crate) fn beside_the_caller<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        match self.mode {
+            super::decisions::Mode::Free => f(self),
+            _ => self.with_mode(super::decisions::Mode::Free, f).0,
+        }
+    }
+
+    /// `coerce_assign` of a column a function's body returned (`beside_the_caller`).
+    pub(crate) fn coerce_result(&mut self, e: Expr, to: &DataType, name: &str) -> Result<Expr> {
+        self.beside_the_caller(|b| b.coerce_assign(e, to, name))
+    }
+
+    /// `bind_user_body` of a stored routine for itself, not where it is called.
+    pub(crate) fn bind_own_body(&mut self, fdef: &crate::catalog::Function, args: &[Expr]) -> Result<(Plan, Vec<OutCol>)> {
+        self.body_here = true;
+        self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body(fdef, args)).0
+    }
+
+    /// `bind_user_body` of one statement of a body being created, as written.
+    pub(crate) fn bind_written_body(
+        &mut self,
+        fdef: &crate::catalog::Function,
+        body: &Node,
+        args: &[Expr],
+    ) -> Result<(Plan, Vec<OutCol>)> {
+        self.bind_body(fdef, Some(body), args)
+    }
+
+    fn bind_body(
+        &mut self,
+        fdef: &crate::catalog::Function,
+        written: Option<&Node>,
+        args: &[Expr],
+    ) -> Result<(Plan, Vec<OutCol>)> {
         // PL/pgSQL, and SQL bodies of several statements, run when called.
         // So do functions with SET clauses, which hold while they run.
+        if fdef.language == "sql" {
+            crate::catalog::planepoch::note_sql_body();
+        }
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
         let row = std::mem::take(&mut self.call_row);
+        if std::mem::take(&mut self.body_here) {
+            return self.bind_user_body_in(fdef, written, args, by_statement, inline, row);
+        }
+        // (Neither does parse analysis read it, nor a printer.)
+        if std::mem::take(&mut self.body_later) || self.closed_bodies || self.deparse {
+            return Ok(run_when_called(self, fdef, args, row));
+        }
+        if fdef.security_definer && !by_statement && self.owner_path_differs(fdef) {
+            return Ok(run_when_called(self, fdef, args, row));
+        }
+        // (A body written as a string is read under the caller's path, whatever calls it.)
+        let stored = (std::mem::take(&mut self.op_scope), std::mem::take(&mut self.stored_call));
+        // (Names in it are its own: a definition's table ends here, and a SQL-standard body has one.)
+        let (r, _) = self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body_in(fdef, written, args, by_statement, inline, row));
+        (self.op_scope, self.stored_call) = stored;
+        r
+    }
+
+    fn bind_user_body_in(
+        &mut self,
+        fdef: &crate::catalog::Function,
+        written: Option<&Node>,
+        args: &[Expr],
+        by_statement: bool,
+        inline: bool,
+        row: CallRow,
+    ) -> Result<(Plan, Vec<OutCol>)> {
         if fdef.language == "plpgsql"
             || fdef.language == "internal"
             || !fdef.config.is_empty()
             || (fdef.security_definer && !by_statement && self.owner_path_differs(fdef))
             || (fdef.language == "sql" && crate::sql::parse::body_runs_by_statement(fdef))
+            || (!by_statement && crate::sql::parse::void_query(fdef, &self.cat))
             || (!by_statement && fdef.language == "sql" && self.body_writes_ruled_table(fdef))
             || (fdef.language == "sql" && !inline && self.bodies.contains(&fdef.oid))
         {
-            // Interpreted at run time; the arguments arrive as the outer row.
-            let mut func = fdef.clone();
-            if fdef.language == "sql"
-                && fdef.ret == DataType::Record
-                && fdef.out_cols.is_empty()
-                && self.deps.is_none()
-                && !self.bodies.contains(&fdef.oid)
-                && let Some(ty) = crate::plpgsql::sql_record_type(self.ctx, fdef, &self.bodies)
-            {
-                func.ret = ty;
-            }
-            let fdef = &func;
-            let whole = row != CallRow::Columns && fdef.out_cols.is_empty() && matches!(fdef.ret, DataType::Row(_));
-            let row = match row {
-                _ if whole => CallRow::Value,
-                CallRow::Value => CallRow::Columns,
-                r => r,
-            };
-            let cols: Vec<OutCol> = if !fdef.out_cols.is_empty() {
-                fdef.out_cols
-                    .iter()
-                    .enumerate()
-                    // (An unnamed OUT parameter's column: `columnN`.)
-                    .map(|(i, (n, t))| OutCol::new(out_col_name(n, i), t.clone()))
-                    .collect()
-            } else if let DataType::Row(fields) = &fdef.ret
-                && !whole
-            {
-                fields
-                    .iter()
-                    .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
-                    .collect()
-            } else {
-                vec![OutCol::new(fdef.name.clone(), fdef.ret.clone())]
-            };
-            let outer = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| Expr::Outer(1, i, a.ty()))
-                .collect();
-            // (Explicit collations that disagree failed before the body: `call_collation`.)
-            let coll = self.call_collation(args).unwrap_or(None);
-            let plan = Plan::PlCall {
-                func: Arc::new(fdef.clone()),
-                args: outer,
-                ncols: cols.len(),
-                coll,
-                scan: false,
-                row,
-            };
-            return Ok((plan, cols));
+            return Ok(run_when_called(self, fdef, args, row));
         }
         let _left_out = super::optimize::leave_out_unreadable(self.ctx);
-        let parsed = crate::sql::parse::parse_body(fdef);
-        for w in crate::sql::scs::take_warnings() {
-            self.ctx.notice(w);
-        }
-        let Some(body) = parsed?.into_iter().next().and_then(|s| s.stmt).map(|b| *b) else {
-            // An empty body isn't inlined; starting it finds no final statement.
-            let mut e = check_sql_retval(&self.cat, self.names_path(), fdef, None)
-                .err()
-                .unwrap_or_else(|| crate::error::internal("empty query"));
+        let body = match written {
+            // (Not a copy: what is noted of a join is found by its address, `natural_using`.)
+            Some(n) => Some(std::borrow::Cow::Borrowed(n)),
+            None => {
+                // (Its places are in the statement's own text.)
+                self.text_at = fdef.body_at as i32;
+                let parsed = crate::sql::parse::parse_body(fdef);
+                for w in crate::sql::scs::take_warnings() {
+                    // (One that is only looked at says nothing.)
+                    if !self.deparse {
+                        self.ctx.notice(w);
+                    }
+                }
+                parsed?.into_iter().next().and_then(|s| s.stmt).map(|b| std::borrow::Cow::Owned(*b))
+            }
+        };
+        let Some(body) = body else {
+            // An empty body isn't inlined; starting it finds no final statement: nothing, for a void one.
+            let Some(mut e) = check_sql_retval(&self.cat, self.names_path(), fdef, None).err() else {
+                let plan = Plan::Project { input: Arc::new(Plan::One), exprs: vec![Expr::Const(Value::Null, DataType::Void)] };
+                return Ok((plan, vec![OutCol::new(fdef.name.clone(), DataType::Void)]));
+            };
             e.context = Some(format!("SQL function \"{}\" during startup", fdef.name).into());
             e.stacked = true;
             return Err(e);
         };
-        // (As a view's query: the scans of a body that reads tableoid, ctid, ... carry them.)
-        self.want_sys |= super::mentions_sys_column(&body, None);
         if let Some(NodeEnum::TransactionStmt(t)) = inner(&body) {
             let tag = crate::session::ddl::transaction_tag(t);
             return Err(Error::new(
@@ -8335,11 +9540,14 @@ impl Binder<'_, '_> {
                 format!("{tag} is not allowed in an SQL function"),
             ));
         }
+        let depth = self.levels.len();
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         lvl.fn_name = fdef.name.clone();
         lvl.params = args.to_vec();
         lvl.inline_args = std::mem::take(&mut self.fold_args);
+        lvl.param_colls = Some(self.param_collations(fdef, args));
+        lvl.pl_vars = super::param_domains(fdef);
         lvl.fn_args = Some(
             fdef.args
                 .iter()
@@ -8349,6 +9557,8 @@ impl Binder<'_, '_> {
         );
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        // (As a view's query: the scans of a body that reads tableoid, ctid, ... carry them.)
+        self.names_sys(&body, None);
         self.fn_levels.push(self.levels.len() - 1);
         // A SECURITY DEFINER body reads tables with its owner's privileges.
         let (saved_as, saved_definer) = (self.check_as, self.definer);
@@ -8400,14 +9610,16 @@ impl Binder<'_, '_> {
         drop(as_owner);
         (self.check_as, self.definer) = (saved_as, saved_definer);
         self.back_in_statement(saved_reach);
-        self.levels.pop();
+        // (One that failed may have left levels of its own.)
+        self.levels.truncate(depth);
         r
     }
 
     /// A SQL body that is one INSERT / UPDATE / DELETE of a relation with rules: it runs as
     /// a statement of its own (the rules' queries with it), as Postgres's SQL functions do.
     fn body_writes_ruled_table(&self, fdef: &crate::catalog::Function) -> bool {
-        if self.cat.rules.is_empty() || self.deparse {
+        // (While a rename is followed, its text and its table have different names; nothing runs.)
+        if self.cat.rules.is_empty() || self.deparse || self.following {
             return false;
         }
         let Ok(stmts) = crate::sql::parse::parse_body_quiet(fdef) else {
@@ -8420,16 +9632,24 @@ impl Binder<'_, '_> {
             Some(NodeEnum::InsertStmt(s)) => s.relation.as_ref(),
             Some(NodeEnum::UpdateStmt(s)) => s.relation.as_ref(),
             Some(NodeEnum::DeleteStmt(s)) => s.relation.as_ref(),
+            // (Which is refused then, as a statement is.)
+            Some(NodeEnum::MergeStmt(s)) => s.relation.as_ref(),
             _ => None,
         };
         let Some(rv) = rv else {
             return false;
         };
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        let Ok(Some(rel)) = self.cat.lookup(schema, &rv.relname, self.names_path()) else {
+        // (Asked of the body's own names, whatever is being bound.)
+        let oid = if fdef.uses.is_made() {
+            fdef.uses.relation(schema, &rv.relname)
+        } else {
+            let _open = crate::catalog::seal::seal(false);
+            self.cat.lookup(schema, &rv.relname, self.names_path()).ok().flatten().map(|r| r.oid())
+        };
+        let Some(oid) = oid else {
             return false;
         };
-        let oid = rel.oid();
         self.cat
             .rules
             .values()
@@ -8505,11 +9725,10 @@ impl Binder<'_, '_> {
         loc: i32,
     ) -> Result<Expr> {
         self.check_srf_placement(loc)?;
-        if fdef.language == "plpgsql" {
-            self.call_collation(&args)?;
-        }
+        // (Explicit collations that disagree: assign_collations, whatever the function does with them.)
+        self.call_collation(&args)?;
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
-        let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
+        let (body, cols) = self.or_when_called(fdef, |b| b.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args)))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
         let ncols = cols.len();
         let ty = match &fdef.ret {
@@ -8525,7 +9744,7 @@ impl Binder<'_, '_> {
             DataType::Record => record_of(&cols[0].ty),
             _ => cols[0].ty.clone(),
         };
-        let def = func::display_def(fdef);
+        let def = func::display_def(&self.cat, fdef);
         let i = self.push_srf(SrfCall {
             func: def,
             args,
@@ -8546,6 +9765,7 @@ impl Binder<'_, '_> {
         let same = |s: &SrfCall| {
             s.func.oid == call.func.oid
                 && s.func.name == call.func.name
+                && s.func.ret_domain == call.func.ret_domain
                 && s.body.is_none() == call.body.is_none()
                 && s.args.len() == call.args.len()
                 && s.args.iter().zip(&call.args).all(|(a, b)| a.same_as(b))
@@ -8597,9 +9817,9 @@ impl Binder<'_, '_> {
                 args.push(e.clone());
                 arg_names.push(func::intern(n));
             }
-            let mut def = (*func::display_def(&fdef)).clone();
+            let mut def = (*func::display_def(&self.cat, &fdef)).clone();
             def.arg_names = arg_names;
-            return Ok(Some(Expr::Call(Arc::new(def), args, fdef.ret.clone())));
+            return Ok(Some(Expr::Call(Arc::new(def), args, stored_result(&fdef))));
         }
         self.user_call(fdef, coerced, f.location).map(Some)
     }
@@ -8636,6 +9856,8 @@ impl Binder<'_, '_> {
             arg_names: vec![],
             defaults: vec![],
             coll: None,
+            ret_coll: None,
+            ret_domain: None,
         })
     }
 
@@ -8648,6 +9870,31 @@ impl Binder<'_, '_> {
                 self.ctx.notice(e);
             }
         }
+    }
+
+    /// The collation, by name, COLLATE `c` over a value of type `ty` names; the text being bound depends on it.
+    pub(crate) fn written_collation(&mut self, c: &pb::CollateClause, ty: &DataType) -> Result<String> {
+        let coll = names(&c.collname);
+        if !ty.collatable() && *ty != DataType::Unknown {
+            let msg = format!("collations are not supported by type {}", ty.display());
+            return Err(with_pos(Error::new(code::DATATYPE_MISMATCH, msg), c.location));
+        }
+        let Some(def) = self.named_collation(&coll).map_err(|e| with_pos(e, c.location))? else {
+            let msg = format!("collation \"{}\" for encoding \"UTF8\" does not exist", coll.join("."));
+            return Err(with_pos(Error::new(code::UNDEFINED_OBJECT, msg), c.location));
+        };
+        if self.cat.collations.contains_key(&def.oid) {
+            if coll.len() == 1 {
+                self.note_coll_ref(c.location, def.oid);
+            }
+            // find_expr_references: a CollateExpr depends on its collation, a function in FROM on its columns'.
+            if let Some(d) = self.deps.as_mut()
+                && !d.contains(&(crate::catalog::depend::COLLATION, def.oid))
+            {
+                d.push((crate::catalog::depend::COLLATION, def.oid));
+            }
+        }
+        Ok(crate::types::collation::identity(&def))
     }
 
     /// A call of a C function: its native code (a set-returning one as the select list's
@@ -8665,7 +9912,15 @@ impl Binder<'_, '_> {
                 loc,
             ));
         };
-        let def = self.input_collation_def(Arc::new(def), &coerced);
+        let def = FuncDef { ret_coll: func::result_collation(&self.cat, fdef), ..def };
+        let mut def = self.input_collation_as_named(Arc::new(def), &coerced);
+        // (fcinfo's collation: any C function may compare by it.)
+        if def.coll.is_none()
+            && let Some(c) = self.derived_name(&coerced)
+            && let Some(d) = crate::types::collation::apply(&def, &c, &self.cat, None)
+        {
+            def = d;
+        }
         let ret = fdef.ret.clone();
         if fdef.returns_set {
             self.check_srf_placement(loc)?;
@@ -8708,7 +9963,7 @@ impl Binder<'_, '_> {
             self.check_srf_placement(loc)?;
             let ty = if fdef.out_cols.len() > 1 { DataType::row(fdef.out_cols.clone()) } else { fdef.ret.clone() };
             let i = self.push_srf(SrfCall {
-                func: def,
+                func: self.input_collation_def(def, &coerced),
                 args: coerced,
                 ty: ty.clone(),
                 ncols: fdef.out_cols.len().max(1),
@@ -8732,14 +9987,14 @@ impl Binder<'_, '_> {
         {
             let args: Option<Vec<DataType>> = sig.args.iter().map(|a| DataType::from_oid(*a)).collect();
             if let Some(args) = args {
-                if let Ok(r) = func::resolve_function(sig.name, &args) {
+                if let Ok(r) = func::construct_call(sig.name, &args) {
                     def = Some(r.def);
                 } else if sig.name == "text" && sig.ret == crate::types::oid::TEXT && args.len() == 1 {
                     // text(x): the cast to text.
                     fn to_text(a: &[Value], c: &func::FnCtx) -> Result<Value> {
                         crate::types::cast::cast_value(a[0].clone(), &c.arg_type(0), &DataType::Text, c.exec.fmt(), true)
                     }
-                    let mut d = (*func::display_def(fdef)).clone();
+                    let mut d = (*func::display_def(&self.cat, fdef)).clone();
                     d.name = "text";
                     d.imp = to_text;
                     def = Some(Arc::new(d));
@@ -8772,6 +10027,7 @@ impl Binder<'_, '_> {
         d.variadic = false;
         d.spread = false;
         d.strict = fdef.strict;
+        d.ret_domain = fdef.ret_domain;
         d.volatility = fdef.volatility;
         // Its parallel safety is the declared one (max_parallel_hazard reads the called
         // function's proparallel): a PARALLEL SAFE alias of a restricted built-in runs in a
@@ -8787,7 +10043,8 @@ impl Binder<'_, '_> {
             DataType::Int8 if void => Some(Value::Int8(0)),
             _ => None,
         };
-        let call = Expr::Call(Arc::new(d), coerced.clone(), fdef.ret.clone());
+        // (fcinfo's collation, as the built-in itself gets it.)
+        let call = Expr::Call(self.input_collation_def(Arc::new(d), &coerced), coerced.clone(), fdef.ret.clone());
         Ok(match zero {
             Some(z) => {
                 let value = Expr::Coalesce(vec![call, Expr::Const(z, fdef.ret.clone())], fdef.ret.clone());
@@ -8807,6 +10064,29 @@ impl Binder<'_, '_> {
             }
             None => call,
         })
+    }
+
+    /// `v`, what a call with constant arguments `args` gives as it is planned: a constant of the call's collation, what the arguments derive
+    /// (evaluate_expr's result_collation). `nf('x')` of `nf(text) RETURNS name` is of the default, not of name's "C". The value may be one that
+    /// something is known of by its address, the body's or an argument's: it gets its own.
+    fn folded_call(&mut self, v: Value, ret: DataType, args: &[Expr]) -> Expr {
+        let mut call = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+            match self.collation_of(a).and_then(|c| call.clone().merge(c)) {
+                Ok(c) => call = c,
+                Err(_) => return Expr::Const(v, ret),
+            }
+        }
+        let v = match v {
+            Value::Text(s) if ret.collatable() => Value::Text(Arc::from(&*s)),
+            Value::Array(a) if ret.collatable() => Value::Array(Arc::new((*a).clone())),
+            v => v,
+        };
+        let folded = Expr::Const(v, ret);
+        if let super::Coll::Implicit(_) | super::Coll::Explicit(..) = call {
+            self.note_coll_of(&folded, call);
+        }
+        folded
     }
 
     /// A call of a user function with bound arguments (already coerced).
@@ -8834,20 +10114,16 @@ impl Binder<'_, '_> {
             });
         }
         if self.deparse {
-            return Ok(Expr::Call(
-                func::display_def(&fdef),
-                coerced,
-                fdef.ret.clone(),
-            ));
+            let ret = stored_result(&fdef);
+            return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
         }
         if fdef.returns_set {
             return self.user_srf_call(&fdef, coerced, loc);
         }
         let ret = fdef.ret.clone();
         let id = self.fresh_id();
-        if fdef.language == "plpgsql" {
-            self.call_collation(&coerced)?;
-        }
+        // (Explicit collations that disagree: assign_collations, whatever the function does with them.)
+        self.call_collation(&coerced)?;
         // evaluate_function: a strict call with a NULL constant argument is NULL, whatever
         // its volatility or other arguments (it would never be called), before any inlining.
         // (Not of a domain, whose constant would lose it.)
@@ -8856,28 +10132,43 @@ impl Binder<'_, '_> {
             && fdef.ret_domain.is_none()
             && coerced.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)))
         {
+            // (Its arguments were simplified first: one that failed to stays, and fails what the call is in.)
+            if self.folds_failed() && coerced.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))) {
+                return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
+            }
             return Ok(Expr::Const(Value::Null, ret));
         }
-        let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
+        let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
+        let a_call = |c: SqlFnCall| SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c };
+        // (In a CHECK: a constant of the body that raises is the row's to meet, if the call is reached and runs.)
+        if self.in_check
+            && let Some(c) = at.filter(|c| matches!(c.at, SqlFnAt::Inlining))
+            && !self.lets_inline(&fdef, &coerced)
+        {
+            at = Some(a_call(c));
+        }
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
         // PL/pgSQL calls in it run then, not as it is bound here.)
-        let evaluated = at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)));
-        let skip = self.skip_procs;
+        // (So is that of a call a CHECK keeps.)
+        let evaluated = at.is_some_and(|c| (c.fold || self.in_check) && matches!(c.at, SqlFnAt::Statement(_)));
+        let (skip, merges) = (self.skip_procs, self.merges_calls);
         self.skip_procs |= evaluated;
+        self.merges_calls &= !evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
+        let left = self.left_calls.len();
         let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
         let mutable_default = self.mutable_default;
         self.mutable_default |= outside;
-        self.skip_procs = skip;
+        (self.skip_procs, self.merges_calls) = (skip, merges);
         let (plan, cols) = match bound {
             Ok(x) => x,
-            // Postgres reads a SQL function's body only when it plans the call (inlining)
-            // or runs it, never for a query it only stores (a view, a rule, CREATE TABLE AS
-            // ... WITH NO DATA): a body that doesn't bind here (it names a table not on this
-            // search_path, as in a pg_dump restore) leaves the call as it is.
-            Err(_) if self.unplanned && fdef.language == "sql" => {
-                return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
+            // (`or_when_called`: the call as it is.)
+            Err(_) if (self.unplanned || self.nothing_runs) && fdef.language == "sql" => {
+                self.fn_perms = None;
+                // (Of several OUT parameters: a row of them.)
+                let ret = if fdef.out_cols.len() > 1 { DataType::row(out_fields(&fdef)) } else { ret };
+                return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
             }
             Err(e) => return Err(e),
         };
@@ -8885,10 +10176,16 @@ impl Binder<'_, '_> {
         // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
         // found once it is inlined.)
         let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
+        // (Nor is a STRICT one merged whose body gives something for a NULL: `$1 || $2` of an array and an element.)
+        let strict = !fdef.strict || crate::sql::expr::body_strict(&plan);
         let at = match at {
-            Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }),
+            Some(c) if !(truthful && strict) && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
             at => at,
         };
+        // (What the body of a call that stays one calls is planned when it runs.)
+        if !at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining)) {
+            self.left_calls.truncate(left);
+        }
         // inline_function: the body's expression in place of the call, the arguments in
         // place of its parameters (so a CASE evaluates only the branch it takes).
         // (Not with an argument that is a CASE's test value, which a CASE in the body
@@ -8906,8 +10203,29 @@ impl Binder<'_, '_> {
             && !context_dependent
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
-            && let Some(e) = inline_scalar(&plan, &coerced)
+            && let Some(e) = inline_scalar(&plan, &coerced, if self.merges_calls { &self.left_calls } else { &[] })
+            && let Some(e) = self.under_call(&fdef, &coerced, self.already_of(fdef.ret_domain, e), &|| self.body_collation(&plan, &cols, &coerced))
         {
+            // (What it makes of the calls left in it is computed as it is merged.)
+            if self.merges_calls {
+                let mut frames = self.ctx.sess.frames.borrow().clone();
+                frames.push(sql_fn_frame(&fdef, SqlFnAt::Inlining));
+                super::dml::of_left_calls(&e, &coerced, &frames, &mut self.left_calls);
+            }
+            // (Of the type the function returns: the body's domain isn't the call's, inline_function's RelabelType.)
+            if fdef.ret_domain.is_none() && self.declared_domain(&e).is_some() {
+                let ty = e.ty();
+                let coll = self.collation_of(&e).ok();
+                let e = match e {
+                    // (Of a domain that checks nothing: the value itself, under the collation it had there.)
+                    Expr::CoerceToDomain(x, d) if super::optimize::free_any(&d) => match coll {
+                        Some(super::Coll::Implicit(c)) if self.collation_of(&x).ok() != Some(super::Coll::Implicit(c.clone())) => Box::new(Expr::Collate(x, c, super::IMPLICIT_COLLATE)),
+                        _ => x,
+                    },
+                    e => Box::new(e),
+                };
+                return Ok(Expr::Relabel(e, ty));
+            }
             return Ok(e);
         }
         // A call that isn't inlined plans its body on its own: the body's relations aren't
@@ -8916,10 +10234,6 @@ impl Binder<'_, '_> {
         let plan = Arc::new(self.sql_fn_plan(&fdef, at, plan, Some((crate::sql::plan::SqlFnPlace::Scalar, &coerced))));
         let nargs = coerced.len();
         let mut params = coerced;
-        let args_null: Vec<Expr> = params
-            .iter()
-            .map(|p| Expr::IsNull(Box::new(p.clone()), false))
-            .collect();
         if params.is_empty() && fdef.volatility == 'v' {
             // A volatile call runs every time, not once per statement like an uncorrelated subquery.
             params.push(Expr::Const(Value::Null, DataType::Int4));
@@ -8953,7 +10267,7 @@ impl Binder<'_, '_> {
                 est: Default::default(),
                 oper: None,
                 gates: Default::default(),
-                def: func::display_def(&fdef),
+                def: func::display_def(&self.cat, &fdef),
                 nargs,
                 cost: fdef.procost() as f64,
                 pgss: (fdef.language == "sql" && self.ctx.sess.cluster.statements().is_some()).then(|| {
@@ -8979,6 +10293,7 @@ impl Binder<'_, '_> {
         // (Only a call the planner runs, not one it inlines over the constants; and not of
         // a domain, whose constant would lose it. Nor in a statement only analyzed: a view's.)
         if !self.unplanned
+            && !self.nothing_runs
             && at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)))
             && fdef.ret_domain.is_none()
             && let Expr::Subquery(s) = &sub
@@ -8987,10 +10302,15 @@ impl Binder<'_, '_> {
             if fdef.strict && s.params.iter().any(|p| matches!(p, Expr::Const(Value::Null, _))) {
                 return Ok(Expr::Const(Value::Null, ret));
             }
+            if self.merges_calls {
+                self.leave_call(&sub);
+                return Ok(sub);
+            }
             // (One that fails stays a call, and fails the statement if planning still has
             // it: `fold_failed`.)
-            match crate::sql::expr::eval(&sub, &[], self.ctx) {
-                Ok(v) => return Ok(Expr::Const(v, ret)),
+            self.ran_body = true;
+            match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
+                Ok(v) => return Ok(self.folded_call(v, ret, &s.params)),
                 Err(err) if self.fold_err.is_some() => self.fold_failed(&sub, err)?,
                 Err(_) => {}
             }
@@ -9002,12 +10322,17 @@ impl Binder<'_, '_> {
         // (Not an index's expressions: its build runs them as the table's owner, in a
         // security-restricted operation, as it reads each row.)
         if !self.unplanned
-            && !self.skip_procs
             && !matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate)
             && let Expr::Subquery(s) = &sub
             && super::fold::proc_call(s).is_some()
         {
-            if self.defer_procs {
+            if self.skip_procs {
+                self.leave_call(&sub);
+                // (Computed before the row is met, and none of its arguments is NULL.)
+                if self.merges_calls {
+                    return Ok(sub);
+                }
+            } else if self.defer_procs {
                 self.procs.deferred = true;
             } else {
                 self.procs.folded = true;
@@ -9018,26 +10343,20 @@ impl Binder<'_, '_> {
                 let oid = fdef.oid;
                 if let Some(v) = self.proc_memo.as_ref().and_then(|m| m.value(oid, self.definer, &args().collect::<Vec<_>>()).cloned()) {
                     self.note_proc_call(oid, args().collect(), v.clone());
-                    return Ok(Expr::Const(v, ret));
+                    return Ok(self.folded_call(v, ret, &s.params));
                 }
-                match crate::sql::expr::eval(&sub, &[], self.ctx) {
-                    Ok(v) => {
-                        self.note_proc_call(oid, args().collect(), v.clone());
-                        return Ok(Expr::Const(v, ret));
-                    }
-                    Err(err) => self.fold_failed(&sub, err)?,
+                let failed = self.known_folds.iter().find(|(x, _)| x.same_as(&sub)).cloned();
+                match (failed, &mut self.fold_err) {
+                    // (It ran, and failed, as the body was bound before.)
+                    (Some(failed), Some(list)) => list.push(failed),
+                    _ => match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
+                        Ok(v) => {
+                            self.note_proc_call(oid, args().collect(), v.clone());
+                            return Ok(self.folded_call(v, ret, &s.params));
+                        }
+                        Err(err) => self.fold_failed(&sub, err)?,
+                    },
                 }
-            }
-        }
-        if fdef.strict {
-            // STRICT: NULL in → NULL out without running the body.
-            if !args_null.is_empty() {
-                return Ok(Expr::Case {
-                    operand: None,
-                    whens: vec![(Expr::Or(args_null), Expr::Const(Value::Null, ret.clone()))],
-                    else_: Some(Box::new(sub)),
-                    ty: ret,
-                });
             }
         }
         Ok(sub)
@@ -9046,8 +10365,8 @@ impl Binder<'_, '_> {
 
 /// A SQL function's body run for one value (`Project [result] <- Limit 1 <- Project [e]
 /// <- One`) as the expression it computes, its parameters (`Outer(1, i)`) replaced by
-/// `args`: None when it is anything else.
-pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr]) -> Option<Expr> {
+/// `args`: None when it is anything else. `calls`: the constant calls left in it, which stand for their values (`Binder::merges_calls`).
+pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr], calls: &[crate::sql::plan::LeftCall]) -> Option<Expr> {
     let Plan::Project { input, exprs } = plan else {
         return None;
     };
@@ -9077,6 +10396,7 @@ pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr]) -> Option<Expr> {
     let mut ok = true;
     b.walk(&mut |x| match x {
         Expr::Outer(1, i, _) if *i < args.len() => {}
+        Expr::Subquery(s) if calls.iter().any(|c| c.id() == Some(s.id)) => {}
         Expr::Outer(..)
         | Expr::Col(..)
         | Expr::Subquery(_)
@@ -9154,7 +10474,7 @@ impl Binder<'_, '_> {
         b.call_row = CallRow::Value;
         let (body, bcols) = b.bind_user_body(fdef, args)?;
         if fdef.language == "sql" {
-            check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
+            b.beside_the_caller(|b| check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols)))?;
         }
         let cols: Vec<OutCol> =
             if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {
@@ -9190,7 +10510,7 @@ impl Binder<'_, '_> {
         }
         let mut exprs = Vec::new();
         for (i, (c, bc)) in cols.iter().zip(&bcols).enumerate() {
-            let e = b.coerce_assign(Expr::Col(i, bc.ty.clone()), &c.ty, &c.name)?;
+            let e = b.coerce_result(Expr::Col(i, bc.ty.clone()), &c.ty, &c.name)?;
             exprs.push(b.result_domain(fdef, i, cols.len(), e)?);
         }
         let mut cols = cols;
@@ -9219,7 +10539,7 @@ impl Binder<'_, '_> {
         b.call_row = CallRow::OrNone;
         let (plan, mut cols) = b.bind_user_body(fdef, coerced)?;
         if fdef.language == "sql" {
-            check_sql_retval(&b.cat, b.names_path(), fdef, Some(&cols))?;
+            b.beside_the_caller(|b| check_sql_retval(&b.cat, b.names_path(), fdef, Some(&cols)))?;
         }
         let plan = if matches!(ret, DataType::Void) {
             // A SQL function's void result is NULL; PL/pgSQL's is an empty value.
@@ -9234,8 +10554,19 @@ impl Binder<'_, '_> {
             } else {
                 Expr::Const(v, DataType::Void)
             };
+            // (One row, whatever a select list's set-returning function gives; a body that reads
+            // tables runs to its end, `void_query`.)
             Plan::Project {
-                input: Arc::new(plan),
+                input: Arc::new(match cols.is_empty() {
+                    true => plan,
+                    false => Plan::Limit {
+                        input: Arc::new(plan),
+                        limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
+                        offset: None,
+                        with_ties: None,
+                        sorted: false,
+                    },
+                }),
                 exprs: vec![e],
             }
         } else if cols.len() > 1 {
@@ -9259,8 +10590,8 @@ impl Binder<'_, '_> {
             for (i, (c, (name, t))) in cols.iter().zip(&fields).enumerate() {
                 let e = Expr::Col(i, c.ty.clone());
                 let e = match &declared {
-                    Some(f) => b.coerce_assign(e, &f[i].1, &f[i].0)?,
-                    None if outs => b.coerce_assign(e, t, name)?,
+                    Some(f) => b.coerce_result(e, &f[i].1, &f[i].0)?,
+                    None if outs => b.coerce_result(e, t, name)?,
                     None => e,
                 };
                 // (Each column is its field, or its OUT parameter: a domain's with its
@@ -9296,14 +10627,14 @@ impl Binder<'_, '_> {
                         && !matches!(col, DataType::Row(_) | DataType::Record) =>
                 {
                     let (name, fty) = &r.fields[0];
-                    let f = b.coerce_assign(e, fty, name)?;
+                    let f = b.coerce_result(e, fty, name)?;
                     Expr::Row(vec![f], ret.clone())
                 }
                 _ if let Some(ty) = one_column_record(fdef, &cols) => {
                     cols[0].ty = ty.clone();
                     Expr::Row(vec![e], ty)
                 }
-                _ => b.coerce_assign(e, &ret, "result")?,
+                _ => b.coerce_result(e, &ret, "result")?,
             };
             if let Some(d) = fdef.ret_domain {
                 e = b.domain_check(e, d)?;
@@ -9355,7 +10686,8 @@ impl Binder<'_, '_> {
                 analyze: at,
             });
         };
-        if crate::sql::parse::body_runs_by_statement(f) {
+        // (Run when called, it says itself where it is.)
+        if crate::sql::parse::body_runs_by_statement(f) || crate::sql::parse::void_query(f, &self.cat) || self.body_writes_ruled_table(f) {
             return None;
         }
         let body = stmts.first().and_then(|s| s.stmt.as_deref());
@@ -9393,7 +10725,9 @@ impl Binder<'_, '_> {
             }
         } else {
             // `inline_function` analyzes the body before it checks it is a simple SELECT.
+            // (A SQL-standard body was analyzed as it was made: looking at it fails in nothing.)
             let tried = place == FnPlace::Scalar
+                && f.sql_body.is_none()
                 && !evaluated
                 && !recursive
                 && !f.procedure
@@ -9410,6 +10744,22 @@ impl Binder<'_, '_> {
                 },
             }
         })
+    }
+
+    /// A call of `f` as `bind` binds it, its body read. Postgres reads a SQL function's body only when it plans the
+    /// call (inlining) or runs it, never for a query it only stores (a view, a rule, CREATE TABLE AS ... WITH NO DATA):
+    /// one that doesn't bind here (it names a table not on this search_path, as in a pg_dump restore) is left to when
+    /// it runs.
+    pub(crate) fn or_when_called<T>(&mut self, f: &crate::catalog::Function, mut bind: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let r = bind(self);
+        if r.is_ok() || f.language != "sql" || !(self.unplanned || self.nothing_runs) {
+            return r;
+        }
+        self.fn_perms = None;
+        self.body_later = true;
+        let r = bind(self);
+        self.body_later = false;
+        r
     }
 
     /// Bind (part of) a call of SQL function `f` inside its frame (`sql_fn_at`). A position
@@ -9431,10 +10781,16 @@ impl Binder<'_, '_> {
                     ..
                 },
             ) => {
-                let own = super::perms::Perms::new(self.cat.version);
+                let own = super::perms::Perms::new(self.ctx.bound(self.cat.version));
                 let outer = std::mem::replace(&mut self.perms, own);
+                // (What fails to fold in it is the call's to raise, not this statement's.)
+                // (Not where planning evaluates the call: then it is.)
+                let folds = self.fold_err.as_mut().filter(|_| !c.fold).map(std::mem::take);
                 let r = self.ctx.sess.framed(sql_fn_frame(f, c.analyze), |_| run(self));
                 self.fn_perms = Some(std::mem::replace(&mut self.perms, outer));
+                if let Some(folds) = folds {
+                    self.fn_folds = self.fold_err.replace(folds);
+                }
                 r
             }
             Some(c) => self.ctx.sess.framed(sql_fn_frame(f, c.at), |_| run(self)),
@@ -9457,6 +10813,15 @@ impl Binder<'_, '_> {
         place: Option<(crate::sql::plan::SqlFnPlace, &[Expr])>,
     ) -> Plan {
         let mut perms = self.fn_perms.take();
+        let folds = self.fn_folds.take().filter(|l| !l.is_empty()).map(|l| Arc::new(crate::sql::plan::Folds::new(l)));
+        // (Kept by the calling statement, whose plan it is a part of.)
+        let inner = perms.as_mut().map(|p| std::mem::take(&mut p.folds)).unwrap_or_default();
+        self.perms.folds.extend(inner.into_iter().chain(folds.clone()));
+        // (Nor is that made again from a template.)
+        self.procs.folded |= folds.is_some();
+        // (A CHECK's call doesn't raise for its generic plan what no row has come to: how often it was called says when that is
+        // made, and a value is checked more than once here.)
+        let folds = if self.in_check { Some(Arc::new(crate::sql::plan::Folds::when_reached())) } else { folds };
         if let Some(p) = &mut perms {
             p.add_plan_locks(&plan, &self.cat, self.expanded);
         }
@@ -9481,7 +10846,7 @@ impl Binder<'_, '_> {
                             func: Arc::new(f.clone()),
                             place,
                             arg_types: args.iter().map(Expr::ty).collect(),
-                            coll: self.call_collation(args).unwrap_or(None),
+                            coll: self.passed_collation(f, args),
                         })
                     });
                 Plan::Context {
@@ -9492,6 +10857,7 @@ impl Binder<'_, '_> {
                     scan: false,
                     custom,
                     definer: f.security_definer.then_some(f.owner),
+                    folds,
                 }
             }
             _ => plan,
@@ -9506,25 +10872,14 @@ impl Binder<'_, '_> {
         ctx: &crate::exec::ExecCtx,
         c: &crate::sql::plan::SqlFnCustom,
         args: &[Value],
+        known: Vec<(Expr, crate::error::Error)>,
     ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
-        let consts: Vec<Expr> = args
-            .iter()
-            .zip(&c.arg_types)
-            .map(|(v, t)| {
-                let k = Expr::Const(v.clone(), t.clone());
-                // (Its parameter's collation: the call's input collation.)
-                match &c.coll {
-                    Some(coll) if t.collatable() => {
-                        Expr::Collate(Box::new(k), coll.clone(), super::IMPLICIT_COLLATE)
-                    }
-                    _ => k,
-                }
-            })
-            .collect();
+        let consts = argument_values(&ctx.catalog(), f, args, &c.arg_types, c.coll.as_deref());
         let mut b = Binder::new(ctx, Vec::new());
         b.sql_fn_statement = true;
+        b.known_folds = known;
         let prev = b.fold_err.replace(Vec::new());
         b.fold_args = true;
         let r = match &c.place {
@@ -9545,6 +10900,33 @@ impl Binder<'_, '_> {
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((plan, b.hidden_rtes, b.perms))
     }
+}
+
+/// The collation parameter `i` of `fdef`, of type `ty`, has of its own: its domain's, or its type's.
+fn own_collation(cat: &crate::catalog::Catalog, fdef: &crate::catalog::Function, i: usize, ty: &DataType) -> String {
+    fdef.arg_domain(i).and_then(|d| cat.domain_collation(d)).unwrap_or_else(|| ty.default_collation().unwrap_or("default").into())
+}
+
+/// The arguments of a call of `fdef` as their values, under its input collation `coll`, which its parameters have; without one each has its
+/// own (marked as such where they aren't all the default: the values say nothing about each other).
+pub(crate) fn argument_values<'t>(
+    cat: &crate::catalog::Catalog,
+    fdef: &crate::catalog::Function,
+    args: &[Value],
+    types: impl IntoIterator<Item = &'t DataType>,
+    coll: Option<&str>,
+) -> Vec<Expr> {
+    let types: Vec<&DataType> = types.into_iter().collect();
+    let apart = coll.is_none() && types.iter().enumerate().any(|(i, t)| t.collatable() && own_collation(cat, fdef, i, t) != "default");
+    let one = |(i, (v, t)): (usize, (&Value, &DataType))| {
+        let k = Expr::Const(v.clone(), t.clone());
+        match coll {
+            Some(c) if t.collatable() => Expr::Collate(Box::new(k), c.to_string(), super::IMPLICIT_COLLATE),
+            None if apart && t.collatable() => Expr::Collate(Box::new(k), own_collation(cat, fdef, i, t), super::OMITTED_COLLATE),
+            _ => k,
+        }
+    };
+    args.iter().zip(types).enumerate().map(one).collect()
 }
 
 impl SqlFnCall {
@@ -9864,7 +11246,7 @@ fn user_agg_sig(f: &crate::catalog::Function, shown: &str) -> Arc<FuncDef> {
 /// the anyelement and anycompatible families separately (`enforce_generic_type_consistency`).
 fn resolve_polymorphic(
     f: Arc<crate::catalog::Function>,
-    params: &[(Option<String>, DataType, Option<String>)],
+    params: &[(Option<String>, DataType, Option<crate::catalog::Def>)],
     args: &[Expr],
     written: &[DataType],
 ) -> Result<Arc<crate::catalog::Function>> {
@@ -9999,6 +11381,15 @@ fn resolve_polymorphic(
     Ok(Arc::new(g))
 }
 
+/// The type of a call of `f` in a stored definition: a record of its OUT parameters has them as its columns
+/// (get_expr_result_type), for `(f(x)).*` and `(f(x)).a`.
+fn stored_result(f: &crate::catalog::Function) -> DataType {
+    match f.ret {
+        DataType::Record if f.out_cols.len() > 1 => DataType::row(out_fields(f)),
+        _ => f.ret.clone(),
+    }
+}
+
 /// A function's OUT parameters as its record result's fields (an unnamed one is `columnN`).
 fn out_fields(f: &crate::catalog::Function) -> Vec<(String, DataType)> {
     f.out_cols
@@ -10124,6 +11515,7 @@ pub fn is_whole_row(e: &Expr) -> bool {
 }
 
 pub(crate) fn null_test(arg: Expr, not: bool) -> Expr {
+    let arg = unmarked(arg);
     if let Expr::Row(items, _) = &arg {
         // ROW(...) IS NULL: every field null; IS NOT NULL: every field non-null.
         let parts: Vec<Expr> = items
@@ -10215,6 +11607,11 @@ fn _unused(_: CastContext, _: Option<&str>) {
 }
 
 /// The built-in window functions' signatures, to tell a call missing OVER from a wrong call.
+/// Whether `name` is a built-in window function.
+pub(super) fn is_window_function(name: &str) -> bool {
+    window_sigs().funcs.contains_key(name)
+}
+
 fn window_sigs() -> &'static func::Registry {
     static R: std::sync::OnceLock<func::Registry> = std::sync::OnceLock::new();
     R.get_or_init(|| {
@@ -10258,10 +11655,30 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
+    if let Some(imp) = unless(def.name, args) {
+        return Some(imp);
+    }
+    let arrays = args.len() == 2 && args.iter().all(|a| matches!(a.ty(), DataType::Array(_)));
     Some(match def.name {
-        "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
-        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bttextcmp"
-        | "btnamecmp" => indeterminate::<0>,
+        "=" if arrays => indeterminate::<8>,
+        "<>" if arrays => indeterminate::<9>,
+        "&&" if arrays => indeterminate::<10>,
+        "@>" if arrays => indeterminate::<11>,
+        "<@" if arrays => indeterminate::<12>,
+        "<" if arrays => indeterminate::<13>,
+        "<=" if arrays => indeterminate::<14>,
+        ">" if arrays => indeterminate::<15>,
+        ">=" if arrays => indeterminate::<16>,
+        "arrayoverlap" if arrays => indeterminate::<10>,
+        "arraycontains" if arrays => indeterminate::<11>,
+        "arraycontained" if arrays => indeterminate::<12>,
+        "hashtext" | "hashtextextended" | "hashbpchar" | "hashbpcharextended" => indeterminate::<7>,
+        "substring" if args.get(1).is_some_and(|a| stringy(&a.ty())) => indeterminate::<6>,
+        "btarraycmp" if arrays => indeterminate_array::<0>,
+        "array_larger" if arrays => indeterminate_array::<1>,
+        "array_smaller" if arrays => indeterminate_array::<2>,
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "bttextcmp"
+        | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
         "upper" => indeterminate::<1>,
         "lower" | "casefold" => indeterminate::<2>,
         "initcap" => indeterminate::<3>,
@@ -10274,10 +11691,146 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     })
 }
 
+/// A built-in that without a collation fails only when it comes to compare something: its name, whether it does for these arguments, and
+/// what it wanted the collation for.
+type Unless = (&'static str, fn(&[Value]) -> bool, &'static str);
+
+const UNLESS: [Unless; 12] = [
+    ("array_position", looks_for, "string comparison"),
+    ("array_positions", looks_for, "string comparison"),
+    ("array_remove", looks_for, "string comparison"),
+    ("array_replace", |a| !a[1].is_null() && some_item(&a[0], 0), "string comparison"),
+    ("array_sort", |a| matches!(&a[0], Value::Array(x) if x.dims.first().is_some_and(|d| d.0 >= 2)), "string comparison"),
+    ("string_to_array", splits, "string comparison"),
+    ("string_to_table", splits, "string comparison"),
+    ("hash_array", |a| some_item(&a[0], 0), "string hashing"),
+    ("hash_array_extended", |a| some_item(&a[0], 0), "string hashing"),
+    // (NULLs among the thresholds are refused before, and more than one dimension.)
+    ("width_bucket", |a| matches!(&a[1], Value::Array(x) if x.dims.len() == 1 && !x.items.iter().any(Value::is_null)), "string comparison"),
+    ("replace", |a| !empty(&a[0]) && !empty(&a[1]), "string comparison"),
+    ("split_part", |a| !empty(&a[0]) && !empty(&a[1]), "string comparison"),
+];
+
+fn empty(v: &Value) -> bool {
+    matches!(v, Value::Text(s) if s.is_empty())
+}
+
+/// Whether an array has a value that isn't NULL from item `from` on.
+fn some_item(a: &Value, from: usize) -> bool {
+    matches!(a, Value::Array(a) if a.items.iter().skip(from).any(|v| !v.is_null()))
+}
+
+/// array_position's kin compare a value that isn't NULL with each item that isn't, of an array of one dimension.
+fn looks_for(a: &[Value]) -> bool {
+    let Value::Array(x) = &a[0] else { return false };
+    let from = match (a.get(2).and_then(Value::as_i64), x.dims.first()) {
+        (Some(from), Some(d)) => usize::try_from(from - i64::from(d.1)).unwrap_or(0),
+        _ => 0,
+    };
+    x.dims.len() < 2 && !a[1].is_null() && some_item(&a[0], from)
+}
+
+/// split_text looks for a delimiter that isn't empty, and compares each piece with the text that stands for NULL.
+fn splits(a: &[Value]) -> bool {
+    let delimited = !a[1].is_null() && !empty(&a[1]);
+    !a[0].is_null() && !empty(&a[0]) && (delimited || a.get(2).is_some_and(|n| !n.is_null()))
+}
+
+pub(crate) fn wants_collation(what: &str) -> Error {
+    Error::new(code::INDETERMINATE_COLLATION, format!("could not determine which collation to use for {what}")).hint("Use the COLLATE clause to set the collation explicitly.")
+}
+
+/// `UNLESS[K]` without a collation: the function itself where it compares nothing.
+fn compares_nothing<const K: usize>(args: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let (name, compares, what) = UNLESS[K];
+    if compares(args) {
+        return Err(wants_collation(what));
+    }
+    let def = func::registry().funcs.get(name).and_then(|d| d.iter().find(|d| d.args.len() == args.len()));
+    (def.ok_or_else(|| crate::error::internal(name))?.imp)(args, c)
+}
+
+/// `compares_nothing` for string_to_table.
+fn splits_nothing(args: &[Value], c: &func::FnCtx) -> Result<func::SrfIter> {
+    if splits(args) {
+        return Err(wants_collation("string comparison"));
+    }
+    let def = func::registry().funcs.get("string_to_table").and_then(|d| d.iter().find(|d| d.args.len() == args.len()));
+    def.and_then(|d| d.srf).ok_or_else(|| crate::error::internal("string_to_table"))?(args, c)
+}
+
+/// The implementation of built-in `name` for a call without a collation, where it is one of `UNLESS`.
+fn unless(name: &str, args: &[Expr]) -> Option<func::FnImpl> {
+    const ALL: [func::FnImpl; 12] = [
+        compares_nothing::<0>, compares_nothing::<1>, compares_nothing::<2>, compares_nothing::<3>, compares_nothing::<4>, compares_nothing::<5>,
+        compares_nothing::<6>, compares_nothing::<7>, compares_nothing::<8>, compares_nothing::<9>, compares_nothing::<10>, compares_nothing::<11>,
+    ];
+    if name == "width_bucket" && args.len() != 2 {
+        return None;
+    }
+    // (hashname takes no collation.)
+    if name.starts_with("hash_array") && matches!(args.first().map(Expr::ty), Some(DataType::Array(e)) if matches!(*e, DataType::Name)) {
+        return None;
+    }
+    UNLESS.iter().position(|u| u.0 == name).map(|i| ALL[i])
+}
+
+/// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`, `<`, `<=`, `>`, `>=`) says of two arrays before it
+/// compares two elements, as array_eq, array_contain_compare and array_cmp do; None: it comes to that.
+fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array::ArrayValue) -> Option<bool> {
+    let some = |x: &crate::types::array::ArrayValue| x.items.iter().any(|v| !v.is_null());
+    let inside = |x: &crate::types::array::ArrayValue, of: &crate::types::array::ArrayValue| match x.items.first() {
+        None => Some(true),
+        Some(v) => (v.is_null() || !some(of)).then_some(false),
+    };
+    match k {
+        10 => (!some(a) || !some(b)).then_some(false),
+        11 => inside(b, a),
+        12 => inside(a, b),
+        13.. => {
+            use std::cmp::Ordering as O;
+            let first = a.items.iter().zip(&b.items).find(|(x, y)| !(x.is_null() && y.is_null()));
+            let o = match first {
+                Some((x, y)) if x.is_null() || y.is_null() => if x.is_null() { O::Greater } else { O::Less },
+                Some(_) => return None,
+                None => {
+                    let shape = |v: &crate::types::array::ArrayValue| {
+                        (v.items.len(), v.dims.len(), v.dims.iter().map(|d| d.0).collect::<Vec<_>>(), v.dims.iter().map(|d| d.1).collect::<Vec<_>>())
+                    };
+                    shape(a).cmp(&shape(b))
+                }
+            };
+            Some(match k {
+                13 => o.is_lt(),
+                14 => o.is_le(),
+                15 => o.is_gt(),
+                _ => o.is_ge(),
+            })
+        }
+        _ => {
+            let equal = match a.dims == b.dims {
+                false => Some(false),
+                true => match a.items.iter().zip(&b.items).find(|(x, y)| !(x.is_null() && y.is_null())) {
+                    None => Some(true),
+                    Some((x, y)) => (x.is_null() || y.is_null()).then_some(false),
+                },
+            };
+            equal.map(|e| e == (k == 8))
+        }
+    }
+}
+
 /// A call whose inputs derive no collation, where it needs one.
-fn indeterminate<const K: u8>(_: &[Value], _: &func::FnCtx) -> Result<Value> {
+fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> {
+    // (Arrays: their elements are compared, which arrays of another shape or without any never come to.)
+    if K >= 8
+        && let [Value::Array(a), Value::Array(b)] = args
+        && let Some(r) = undecided(K, a, b)
+    {
+        return Ok(Value::Bool(r));
+    }
     let what = match K {
-        0 => "string comparison",
+        0 | 8.. => "string comparison",
         1 => "upper() function",
         2 => "lower() function",
         3 => "initcap() function",
@@ -10286,11 +11839,22 @@ fn indeterminate<const K: u8>(_: &[Value], _: &func::FnCtx) -> Result<Value> {
         7 => "string hashing",
         _ => "regular expression",
     };
-    Err(Error::new(
-        code::INDETERMINATE_COLLATION,
-        format!("could not determine which collation to use for {what}"),
-    )
-    .hint("Use the COLLATE clause to set the collation explicitly."))
+    Err(wants_collation(what))
+}
+
+/// `indeterminate` for btarraycmp (`K` 0), array_larger (1) and array_smaller (2): what they give for arrays that differ, or don't,
+/// before two elements are compared.
+fn indeterminate_array<const K: u8>(args: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let is = |k| match args {
+        [Value::Array(a), Value::Array(b)] => undecided(k, a, b),
+        _ => None,
+    };
+    let (Some(lt), Some(gt)) = (is(13), is(15)) else { return indeterminate::<0>(args, c) };
+    Ok(match K {
+        0 => Value::Int4(i32::from(gt) - i32::from(lt)),
+        1 => args[usize::from(!gt)].clone(),
+        _ => args[usize::from(!lt)].clone(),
+    })
 }
 
 /// `eq` (an `=` over JOIN USING's columns, bound before their scopes are visible) as it
@@ -10374,7 +11938,7 @@ pub(crate) fn hash_key(eq: &Expr, key: Expr) -> Expr {
         };
         return Expr::Call(Arc::new(d), vec![key], ty);
     }
-    if !std::ptr::fn_addr_eq(def.imp, indeterminate::<0> as func::FnImpl) {
+    if !no_collation(def) {
         return key;
     }
     let ty = key.ty();
@@ -10393,7 +11957,7 @@ pub(crate) fn hash_key(eq: &Expr, key: Expr) -> Expr {
 /// A grouping key with no collation: hashing a (non-null) value of it fails.
 pub(crate) fn unhashable_key(key: Expr) -> Expr {
     let ty = key.ty();
-    let Ok(eq) = resolve_binop("=", &ty, &ty) else {
+    let Ok(eq) = func::family_op("=", &ty) else {
         return key;
     };
     let def = func::FuncDef {
@@ -10406,6 +11970,53 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
         ..(*eq.def).clone()
     };
     Expr::Call(Arc::new(def), vec![key], ty)
+}
+
+/// What an equality without a collation (`no_collation`) is said to compare under where the planner tells classes of equal values apart
+/// (process_equivalence's InvalidOid): no collation's name.
+pub(crate) const NO_COLLATION: &str = "\u{1}none";
+
+/// The name a merged function's body goes under where the implicit collations of the call's arguments conflict, `a` and `b` first: no
+/// collation's. `conflict_of` reads it, and `body_of` the body's own.
+fn conflicting(a: &str, b: &str, body: &str) -> String {
+    format!("{CONFLICT}{a}\u{1}{b}\u{1}{body}")
+}
+
+const CONFLICT: &str = "\u{1}conflict\u{1}";
+
+/// `e` without the mark a merged body is under where the call's arguments' collations conflict: PostgreSQL's planner puts the body there as
+/// it is, and `u = two(c, u)` whose body gives back `u` is `u = u`.
+fn unmarked_body(e: &Expr) -> &Expr {
+    match e {
+        Expr::Collate(x, c, super::IMPLICIT_COLLATE) if conflict_of(c).is_some() => unmarked_body(x),
+        Expr::Relabel(x, t) if x.ty() == *t => unmarked_body(x),
+        e => e,
+    }
+}
+
+/// Whether `e` is a constant NULL, or one that a merged call gives back (under the call's collation, never a written one).
+fn null_const(e: &Expr) -> bool {
+    match e {
+        Expr::Const(v, _) => v.is_null(),
+        Expr::Collate(x, _, super::IMPLICIT_COLLATE) => null_const(x),
+        _ => false,
+    }
+}
+
+/// The collations that conflict where a merged body goes under `c` (`conflicting`).
+pub(crate) fn conflict_of(c: &str) -> Option<(&str, &str)> {
+    let (a, rest) = c.strip_prefix(CONFLICT)?.split_once('\u{1}')?;
+    Some((a, rest.split_once('\u{1}')?.0))
+}
+
+/// The collation of a merged body that goes under `c` (`Binder::body_collation`).
+pub(crate) fn body_of(c: &str) -> Option<&str> {
+    Some(c.strip_prefix(CONFLICT)?.rsplit_once('\u{1}')?.1)
+}
+
+/// Whether a comparison is one that fails for want of a collation, comparing or hashing (`sublink_comparisons`).
+pub(crate) fn no_collation(def: &func::FuncDef) -> bool {
+    [indeterminate::<0> as func::FnImpl, indeterminate::<7>, indeterminate::<8>].iter().any(|f| std::ptr::fn_addr_eq(def.imp, *f))
 }
 
 /// Whether a sort key's comparison is one that fails for want of a collation.
@@ -10442,7 +12053,7 @@ pub(crate) fn check_merge_keys(ctx: &crate::exec::ExecCtx, plan: &mut Plan) -> R
 fn full_join_constant_false(ctx: &crate::exec::ExecCtx, e: &Expr) -> bool {
     let mut plain = e.columns().is_empty() && e.is_immutable() && !e.has_outer_refs();
     e.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..)));
-    plain && matches!(crate::sql::expr::eval(e, &[], ctx), Ok(Value::Bool(false) | Value::Null))
+    plain && matches!(crate::sql::expr::eval_now(e, &[], ctx), Ok(Value::Bool(false) | Value::Null))
 }
 
 /// `check_merge_keys`' FULL JOIN check alone.
@@ -10587,7 +12198,7 @@ fn check_merge_keys_mut(ctx: &crate::exec::ExecCtx, plan: &mut Plan) -> Result<(
                             }
                             None => {
                                 let ty = l.ty();
-                                let def = resolve_binop("=", &ty, &ty)?.def;
+                                let def = func::family_op("=", &ty)?.def;
                                 Expr::Call(def, vec![l, r], DataType::Bool)
                             }
                         };
@@ -10713,7 +12324,7 @@ pub fn check_folds(e: &Expr, ctx: &crate::exec::ExecCtx) -> Result<()> {
             Expr::Cast(a, ..) => a.is_const() && x.is_immutable(),
             _ => false,
         };
-        if foldable && let Err(e) = eval(x, &[], ctx) {
+        if foldable && let Err(e) = eval_now(x, &[], ctx) {
             err = Some(e);
         }
     });
@@ -10743,6 +12354,8 @@ pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, stric
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: None,
+        ret_domain: None,
     })
 }
 
@@ -10820,6 +12433,20 @@ pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::exp
         tag: true,
         base: None,
         fields: Vec::new(),
+        coll: dc.coll.clone(),
+    }
+}
+
+/// A constant that is marked with its domain, a parameter's value, without the mark: what takes a value of the base type computes it while
+/// planning, as 18.6 does.
+fn unmarked(e: Expr) -> Expr {
+    match e {
+        Expr::CoerceToDomain(x, d) if d.tag && (matches!(&*x, Expr::Const(..)) && d.coll.is_none() || matches!(&*x, Expr::Collate(c, ..) if matches!(**c, Expr::Const(..)))) => *x,
+        Expr::Collate(x, c, at) if matches!(&*x, Expr::CoerceToDomain(k, d) if d.tag && matches!(**k, Expr::Const(..))) => match *x {
+            Expr::CoerceToDomain(k, _) => Expr::Collate(k, c, at),
+            x => Expr::Collate(Box::new(x), c, at),
+        },
+        e => e,
     }
 }
 

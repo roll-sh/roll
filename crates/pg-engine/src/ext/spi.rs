@@ -171,6 +171,7 @@ fn execp(ctx: &ExecCtx, sql: &str, vals: &[Value], types: &[DataType], tcount: O
         text: sql.to_string(),
         shift: 0,
     };
+    let _caller = ctx.sess.still_uses();
     ctx.sess.framed(frame, |_| {
         let stmts = crate::plpgsql::parse_spi(ctx, sql)?;
         let [st] = &stmts[..] else {

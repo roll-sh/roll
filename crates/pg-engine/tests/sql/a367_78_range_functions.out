@@ -1,0 +1,39 @@
+> create function diff(text, text) returns float8 immutable language sql as 'select 0::float8'
+-- CREATE FUNCTION
+
+> create type tr as range (subtype = text, subtype_diff = diff)
+-- CREATE TYPE
+
+> create table t(r tr)
+-- CREATE TABLE
+
+> select pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype from pg_depend where refobjid = 'diff'::regproc or objid = 'tr'::regtype and refclassid = 'pg_proc'::regclass
+pg_describe_object:text | pg_describe_object:text | deptype:char
+type tr | function diff(text,text) | n
+-- SELECT 1
+
+> drop function diff(text, text)
+ERROR 2BP01: cannot drop function diff(text,text) because other objects depend on it
+DETAIL: type tr depends on function diff(text,text)
+DETAIL: column r of table t depends on type tr
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function diff(text, text) cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to type tr
+DETAIL: drop cascades to column r of table t
+-- DROP FUNCTION
+
+> select to_regtype('tr') is null, count(*) from pg_attribute where attrelid = 't'::regclass and attnum > 0 and not attisdropped
+?column?:bool | count:int8
+t | 0
+-- SELECT 1
+
+> create type ti as range (subtype = int4, subtype_diff = int4range_subdiff)
+-- CREATE TYPE
+
+> select count(*) from pg_depend where objid = 'ti'::regtype and refclassid = 'pg_proc'::regclass
+count:int8
+0
+-- SELECT 1
+

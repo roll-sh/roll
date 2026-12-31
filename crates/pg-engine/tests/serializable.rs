@@ -205,9 +205,11 @@ fn an_exporter_that_ends_as_its_snapshot_is_imported() {
 }
 
 /// A report on another's snapshot, imported once the writer that made that one unsafe has ended:
-/// nobody is open that could tell it.
+/// nobody is open that could tell it. (`open_batch`'s sessions are those others here hold: its closer
+/// was held in the place of theirs.)
 #[test]
 fn a_report_on_an_imported_snapshot() {
+    let _one = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
     for mode in ["", " READ ONLY"] {
         let dir = tempfile::tempdir().unwrap();
         let e = engine(dir.path());

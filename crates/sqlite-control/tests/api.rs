@@ -963,3 +963,76 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
     n.ok("POST", all, json!({ "name": "c" })).await;
 }
+
+/// A node that doesn't know what a newer release stored of a database can't tell what its branches share with it. So the purge waits for
+/// one that does; and what the branch has is there before and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purge_waits_for_a_node_that_knows_what_is_stored() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1), (2)" }] })).await;
+    let branch = n.ok("POST", &format!("{one}/branches"), json!({ "name": "b" })).await["id"].as_str().unwrap().to_string();
+    n.ok("DELETE", &one, Value::Null).await;
+    let control = &n.sqlite.control;
+    control.catalog.sql().execute("UPDATE databases SET purge_ms = 1 WHERE id = ?1", [id]).unwrap();
+    let (objects, manifest) = (control.log.objects(), format!("dblog/t/{}/manifest.json", control.catalog.find(id).unwrap().unwrap().tenant));
+    let known = objects.get(&manifest).await.unwrap().unwrap();
+    let mut newer: Value = serde_json::from_slice(&known).unwrap();
+    newer["v"] = json!(2);
+    let newer: Vec<u8> = serde_json::to_vec(&newer).unwrap();
+    objects.put(&manifest, newer.clone().into()).await.unwrap();
+    for _ in 0..2 {
+        control.housekeeping().await.unwrap();
+        assert!(control.catalog.find(id).unwrap().is_some(), "it is still to be purged");
+        assert_eq!(objects.get(&manifest).await.unwrap().unwrap(), newer);
+        assert_eq!(count(&n, &branch).await, 2);
+    }
+    // As the node that knows it finds it.
+    objects.put(&manifest, known).await.unwrap();
+    control.housekeeping().await.unwrap();
+    assert!(control.catalog.find(id).unwrap().is_none());
+    assert_eq!(count(&n, &branch).await, 2);
+}
+
+/// Whatever is asked of a database that a newer release wrote: the answer is to try again, and not that something is wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_newer_release_wrote_is_told_as_something_that_passes() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    let control = &n.sqlite.control;
+    let (objects, manifest) = (control.log.objects(), format!("dblog/t/{}/manifest.json", control.catalog.find(id).unwrap().unwrap().tenant));
+    let mut newer: Value = serde_json::from_slice(&objects.get(&manifest).await.unwrap().unwrap()).unwrap();
+    newer["v"] = json!(2);
+    objects.put(&manifest, serde_json::to_vec(&newer).unwrap().into()).await.unwrap();
+    for (path, body) in [("query", json!({ "sql": "SELECT 1" })), ("branches", json!({}))] {
+        let (status, v) = n.call("POST", &format!("{one}/{path}"), body).await;
+        assert_eq!((status, &v["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")), "{path}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("try again"), "{path}: {v}");
+    }
+}
+
+/// A pass that couldn't look at anything, because a newer release wrote the collection's book, doesn't say that all is well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_that_looked_at_nothing_ends_no_alarm() {
+    let n = Node::start().await;
+    let (control, book) = (&n.sqlite.control, "dblog/gc/book.zst");
+    let objects = control.log.objects();
+    let sql = |q: &str| control.catalog.sql().execute(q, ()).unwrap();
+    let due = "INSERT INTO jobs (name, at_ms) VALUES ('garbage_next', 1) ON CONFLICT (name) DO UPDATE SET at_ms = 1";
+    sql("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', 5)");
+    // `{"v":2}`, in one block of zstd's that isn't packed.
+    let newer = [&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 7, 7 << 3 | 1, 0, 0][..], br#"{"v":2}"#].concat();
+    objects.put(book, newer.into()).await.unwrap();
+    sql(due);
+    control.housekeeping().await.unwrap();
+    assert_eq!(control.catalog.garbage_stopped_ms().unwrap(), Some(5));
+    // One that did look ends it.
+    objects.delete(book).await.unwrap();
+    sql(due);
+    control.housekeeping().await.unwrap();
+    assert_eq!(control.catalog.garbage_stopped_ms().unwrap(), None);
+}

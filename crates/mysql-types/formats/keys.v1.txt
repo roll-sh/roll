@@ -1,0 +1,970 @@
+tinyint, held: value 0: 0100
+tinyint, held: value 1: 017f
+tinyint, held: value 2: 0180
+tinyint, held: value 3: 01ff
+tinyint, held: value 4: 00
+tinyint, held, falling: value 0: feff
+tinyint, held, falling: value 1: fe80
+tinyint, held, falling: value 2: fe7f
+tinyint, held, falling: value 3: fe00
+tinyint, held, falling: value 4: ff
+tinyint unsigned, held: value 0: 0100
+tinyint unsigned, held: value 1: 01ff
+tinyint unsigned, held: value 2: 00
+tinyint unsigned, held, falling: value 0: feff
+tinyint unsigned, held, falling: value 1: fe00
+tinyint unsigned, held, falling: value 2: ff
+smallint, held: value 0: 010000
+smallint, held: value 1: 01ffff
+smallint, held: value 2: 00
+smallint, held, falling: value 0: feffff
+smallint, held, falling: value 1: fe0000
+smallint, held, falling: value 2: ff
+smallint unsigned, held: value 0: 010000
+smallint unsigned, held: value 1: 01ffff
+smallint unsigned, held: value 2: 00
+smallint unsigned, held, falling: value 0: feffff
+smallint unsigned, held, falling: value 1: fe0000
+smallint unsigned, held, falling: value 2: ff
+mediumint, held: value 0: 01000000
+mediumint, held: value 1: 01ffffff
+mediumint, held: value 2: 00
+mediumint, held, falling: value 0: feffffff
+mediumint, held, falling: value 1: fe000000
+mediumint, held, falling: value 2: ff
+mediumint unsigned, held: value 0: 01000000
+mediumint unsigned, held: value 1: 01ffffff
+mediumint unsigned, held: value 2: 00
+mediumint unsigned, held, falling: value 0: feffffff
+mediumint unsigned, held, falling: value 1: fe000000
+mediumint unsigned, held, falling: value 2: ff
+int, held: value 0: 0100000000
+int, held: value 1: 0180000001
+int, held: value 2: 01ffffffff
+int, held: value 3: 00
+int, held, falling: value 0: feffffffff
+int, held, falling: value 1: fe7ffffffe
+int, held, falling: value 2: fe00000000
+int, held, falling: value 3: ff
+int unsigned, held: value 0: 0100000000
+int unsigned, held: value 1: 01ffffffff
+int unsigned, held: value 2: 00
+int unsigned, held, falling: value 0: feffffffff
+int unsigned, held, falling: value 1: fe00000000
+int unsigned, held, falling: value 2: ff
+bigint, held: value 0: 010000000000000000
+bigint, held: value 1: 017fffffffffffffff
+bigint, held: value 2: 01ffffffffffffffff
+bigint, held: value 3: 00
+bigint, held, falling: value 0: feffffffffffffffff
+bigint, held, falling: value 1: fe8000000000000000
+bigint, held, falling: value 2: fe0000000000000000
+bigint, held, falling: value 3: ff
+bigint unsigned, held: value 0: 010000000000000000
+bigint unsigned, held: value 1: 01ffffffffffffffff
+bigint unsigned, held: value 2: 00
+bigint unsigned, held, falling: value 0: feffffffffffffffff
+bigint unsigned, held, falling: value 1: fe0000000000000000
+bigint unsigned, held, falling: value 2: ff
+float, held: value 0: 014007ffffffffffff
+float, held: value 1: 018000000000000000
+float, held: value 2: 01bfb99999a0000000
+float, held: value 3: 01c7efffffe0000000
+float, held: value 4: 00
+float, held, falling: value 0: febff8000000000000
+float, held, falling: value 1: fe7fffffffffffffff
+float, held, falling: value 2: fe404666665fffffff
+float, held, falling: value 3: fe381000001fffffff
+float, held, falling: value 4: ff
+double, held: value 0: 010010000000000000
+double, held: value 1: 01401fffffffffffff
+double, held: value 2: 018000000000000000
+double, held: value 3: 018000000000000001
+double, held: value 4: 01bfb999999999999a
+double, held: value 5: 01ffefffffffffffff
+double, held: value 6: 00
+double, held, falling: value 0: feffefffffffffffff
+double, held, falling: value 1: febfe0000000000000
+double, held, falling: value 2: fe7fffffffffffffff
+double, held, falling: value 3: fe7ffffffffffffffe
+double, held, falling: value 4: fe4046666666666665
+double, held, falling: value 5: fe0010000000000000
+double, held, falling: value 6: ff
+decimal(1,0), held: value 0: 0100f6
+decimal(1,0), held: value 1: 010100
+decimal(1,0), held: value 2: 010109
+decimal(1,0), held: value 3: 00
+decimal(1,0), held, falling: value 0: feff09
+decimal(1,0), held, falling: value 1: fefeff
+decimal(1,0), held, falling: value 2: fefef6
+decimal(1,0), held, falling: value 3: ff
+decimal(10,2), held: value 0: 0100fdabf41c00
+decimal(10,2), held: value 1: 0100fffffffffe
+decimal(10,2), held: value 2: 01010000000000
+decimal(10,2), held: value 3: 010100000004ce
+decimal(10,2), held: value 4: 00
+decimal(10,2), held, falling: value 0: feff02540be3ff
+decimal(10,2), held, falling: value 1: feff0000000001
+decimal(10,2), held, falling: value 2: fefeffffffffff
+decimal(10,2), held, falling: value 3: fefefffffffb31
+decimal(10,2), held, falling: value 4: ff
+decimal(65,30), held: value 0: 01000ce9d8e3803c6f757410b9b1c6ba1085dac9f60000000000000000
+decimal(65,30), held: value 1: 0101000000000000000000000000000000000000000000000000000001
+decimal(65,30), held: value 2: 00
+decimal(65,30), held, falling: value 0: fefff316271c7fc3908a8bef464e3945ef7a253609ffffffffffffffff
+decimal(65,30), held, falling: value 1: fefefffffffffffffffffffffffffffffffffffffffffffffffffffffe
+decimal(65,30), held, falling: value 2: ff
+bit(1), held: value 0: 0100
+bit(1), held: value 1: 0101
+bit(1), held: value 2: 00
+bit(1), held, falling: value 0: feff
+bit(1), held, falling: value 1: fefe
+bit(1), held, falling: value 2: ff
+bit(17), held: value 0: 01000000
+bit(17), held: value 1: 0101ffff
+bit(17), held: value 2: 00
+bit(17), held, falling: value 0: feffffff
+bit(17), held, falling: value 1: fefe0000
+bit(17), held, falling: value 2: ff
+bit(64), held: value 0: 010000000000000001
+bit(64), held: value 1: 01ffffffffffffffff
+bit(64), held: value 2: 00
+bit(64), held, falling: value 0: fefffffffffffffffe
+bit(64), held, falling: value 1: fe0000000000000000
+bit(64), held, falling: value 2: ff
+year, held: value 0: 010000
+year, held: value 1: 01076d
+year, held: value 2: 01086b
+year, held: value 3: 00
+year, held, falling: value 0: feffff
+year, held, falling: value 1: fef892
+year, held, falling: value 2: fef794
+year, held, falling: value 3: ff
+date, held: value 0: 01000000
+date, held: value 1: 010cd900
+date, held: value 2: 01065921
+date, held: value 3: 010cd95d
+date, held: value 4: 013f79ff
+date, held: value 5: 00
+date, held, falling: value 0: feffffff
+date, held, falling: value 1: fef326ff
+date, held, falling: value 2: fef9a6de
+date, held, falling: value 3: fef326a2
+date, held, falling: value 4: fec08600
+date, held, falling: value 5: ff
+time, held: value 0: 017ffffd40c230c640
+time, held: value 1: 018000000000000000
+time, held: value 2: 01800002bf3dcf39c0
+time, held: value 3: 00
+time, held, falling: value 0: fe800002bf3dcf39bf
+time, held, falling: value 1: fe7fffffffffffffff
+time, held, falling: value 2: fe7ffffd40c230c63f
+time, held, falling: value 3: ff
+time(6), held: value 0: 017fffffffffffffff
+time(6), held: value 1: 018000000000000001
+time(6), held: value 2: 01800002bf3dcf39bf
+time(6), held: value 3: 00
+time(6), held, falling: value 0: fe8000000000000000
+time(6), held, falling: value 1: fe7ffffffffffffffe
+time(6), held, falling: value 2: fe7ffffd40c230c640
+time(6), held, falling: value 3: ff
+datetime, held: value 0: 010000000000000000
+datetime, held: value 1: 01019b2ba108300000
+datetime, held: value 2: 0107ef3ff7efb00000
+datetime, held: value 3: 00
+datetime, held, falling: value 0: feffffffffffffffff
+datetime, held, falling: value 1: fefe64d45ef7cfffff
+datetime, held, falling: value 2: fef810c008104fffff
+datetime, held, falling: value 3: ff
+datetime(6), held: value 0: 01019b2ba108300001
+datetime(6), held: value 1: 0107ef3ff7efbf423f
+datetime(6), held: value 2: 00
+datetime(6), held, falling: value 0: fefe64d45ef7cffffe
+datetime(6), held, falling: value 1: fef810c0081040bdc0
+datetime(6), held, falling: value 2: ff
+timestamp, held: value 0: 018000000000000000
+timestamp, held: value 1: 0180000000000f4240
+timestamp, held: value 2: 018007a11ffff0bdc0
+timestamp, held: value 3: 00
+timestamp, held, falling: value 0: fe7fffffffffffffff
+timestamp, held, falling: value 1: fe7ffffffffff0bdbf
+timestamp, held, falling: value 2: fe7ff85ee0000f423f
+timestamp, held, falling: value 3: ff
+timestamp(3), held: value 0: 0180000000000003e8
+timestamp(3), held: value 1: 0180060a2418202078
+timestamp(3), held: value 2: 00
+timestamp(3), held, falling: value 0: fe7ffffffffffffc17
+timestamp(3), held, falling: value 1: fe7ff9f5dbe7dfdf87
+timestamp(3), held, falling: value 2: ff
+binary(3), held: value 0: 0100ff00ff00ff0000
+binary(3), held: value 1: 01616200ff0000
+binary(3), held: value 2: 00
+binary(3), held, falling: value 0: feff00ff00ff00ffff
+binary(3), held, falling: value 1: fe9e9dff00ffff
+binary(3), held, falling: value 2: ff
+binary(3), its first characters: value 0: 0100ff00ff0000
+binary(3), its first characters: value 1: 0161620000
+binary(3), its first characters: value 2: 00
+binary(3), its first characters, falling: value 0: feff00ff00ffff
+binary(3), its first characters, falling: value 1: fe9e9dffff
+binary(3), its first characters, falling: value 2: ff
+binary(3), its first weights: value 0: 0100ff00ff00ff0000
+binary(3), its first weights: value 1: 01616200ff0000
+binary(3), its first weights: value 2: 00
+binary(3), its first weights, falling: value 0: feff00ff00ff00ffff
+binary(3), its first weights, falling: value 1: fe9e9dff00ffff
+binary(3), its first weights, falling: value 2: ff
+varbinary(300), held: value 0: 010000
+varbinary(300), held: value 1: 01200000
+varbinary(300), held: value 2: 01610000
+varbinary(300), held: value 3: 0141200000
+varbinary(300), held: value 4: 016100ff0000
+varbinary(300), held: value 5: 0100ff00ff0000
+varbinary(300), held: value 6: 01c384c39f0000
+varbinary(300), held: value 7: 017a2065cc810000
+varbinary(300), held: value 8: 01e4b8ade696870000
+varbinary(300), held: value 9: 01f09f98800000
+varbinary(300), held: value 10: 01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000
+varbinary(300), held: value 11: 00
+varbinary(300), held, falling: value 0: feffff
+varbinary(300), held, falling: value 1: fedfffff
+varbinary(300), held, falling: value 2: fe9effff
+varbinary(300), held, falling: value 3: febedfffff
+varbinary(300), held, falling: value 4: fe9eff00ffff
+varbinary(300), held, falling: value 5: feff00ff00ffff
+varbinary(300), held, falling: value 6: fe3c7b3c60ffff
+varbinary(300), held, falling: value 7: fe85df9a337effff
+varbinary(300), held, falling: value 8: fe1b4752196978ffff
+varbinary(300), held, falling: value 9: fe0f60677fffff
+varbinary(300), held, falling: value 10: fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffff
+varbinary(300), held, falling: value 11: ff
+varbinary(300), its first characters: value 0: 010000
+varbinary(300), its first characters: value 1: 01200000
+varbinary(300), its first characters: value 2: 01610000
+varbinary(300), its first characters: value 3: 0141200000
+varbinary(300), its first characters: value 4: 016100ff0000
+varbinary(300), its first characters: value 5: 0100ff00ff0000
+varbinary(300), its first characters: value 6: 01c3840000
+varbinary(300), its first characters: value 7: 017a200000
+varbinary(300), its first characters: value 8: 01e4b80000
+varbinary(300), its first characters: value 9: 01f09f0000
+varbinary(300), its first characters: value 10: 01ffff0000
+varbinary(300), its first characters: value 11: 00
+varbinary(300), its first characters, falling: value 0: feffff
+varbinary(300), its first characters, falling: value 1: fedfffff
+varbinary(300), its first characters, falling: value 2: fe9effff
+varbinary(300), its first characters, falling: value 3: febedfffff
+varbinary(300), its first characters, falling: value 4: fe9eff00ffff
+varbinary(300), its first characters, falling: value 5: feff00ff00ffff
+varbinary(300), its first characters, falling: value 6: fe3c7bffff
+varbinary(300), its first characters, falling: value 7: fe85dfffff
+varbinary(300), its first characters, falling: value 8: fe1b47ffff
+varbinary(300), its first characters, falling: value 9: fe0f60ffff
+varbinary(300), its first characters, falling: value 10: fe0000ffff
+varbinary(300), its first characters, falling: value 11: ff
+varbinary(300), its first weights: value 0: 010000
+varbinary(300), its first weights: value 1: 01200000
+varbinary(300), its first weights: value 2: 01610000
+varbinary(300), its first weights: value 3: 0141200000
+varbinary(300), its first weights: value 4: 016100ff0000
+varbinary(300), its first weights: value 5: 0100ff00ff0000
+varbinary(300), its first weights: value 6: 01c384c30000
+varbinary(300), its first weights: value 7: 017a20650000
+varbinary(300), its first weights: value 8: 01e4b8ad0000
+varbinary(300), its first weights: value 9: 01f09f980000
+varbinary(300), its first weights: value 10: 01ffffff0000
+varbinary(300), its first weights: value 11: 00
+varbinary(300), its first weights, falling: value 0: feffff
+varbinary(300), its first weights, falling: value 1: fedfffff
+varbinary(300), its first weights, falling: value 2: fe9effff
+varbinary(300), its first weights, falling: value 3: febedfffff
+varbinary(300), its first weights, falling: value 4: fe9eff00ffff
+varbinary(300), its first weights, falling: value 5: feff00ff00ffff
+varbinary(300), its first weights, falling: value 6: fe3c7b3cffff
+varbinary(300), its first weights, falling: value 7: fe85df9affff
+varbinary(300), its first weights, falling: value 8: fe1b4752ffff
+varbinary(300), its first weights, falling: value 9: fe0f6067ffff
+varbinary(300), its first weights, falling: value 10: fe000000ffff
+varbinary(300), its first weights, falling: value 11: ff
+blob, held: value 0: 010000
+blob, held: value 1: 016100ff620000
+blob, held: value 2: 00
+blob, held, falling: value 0: feffff
+blob, held, falling: value 1: fe9eff009dffff
+blob, held, falling: value 2: ff
+blob, its first characters: value 0: 010000
+blob, its first characters: value 1: 016100ff0000
+blob, its first characters: value 2: 00
+blob, its first characters, falling: value 0: feffff
+blob, its first characters, falling: value 1: fe9eff00ffff
+blob, its first characters, falling: value 2: ff
+blob, its first weights: value 0: 010000
+blob, its first weights: value 1: 016100ff620000
+blob, its first weights: value 2: 00
+blob, its first weights, falling: value 0: feffff
+blob, its first weights, falling: value 1: fe9eff009dffff
+blob, its first weights, falling: value 2: ff
+enum, held: value 0: 010000
+enum, held: value 1: 010001
+enum, held: value 2: 010040
+enum, held: value 3: 00
+enum, held, falling: value 0: feffff
+enum, held, falling: value 1: fefffe
+enum, held, falling: value 2: feffbf
+enum, held, falling: value 3: ff
+set, held: value 0: 010000000000000000
+set, held: value 1: 010000000000000005
+set, held: value 2: 01ffffffffffffffff
+set, held: value 3: 00
+set, held, falling: value 0: feffffffffffffffff
+set, held, falling: value 1: fefffffffffffffffa
+set, held, falling: value 2: fe0000000000000000
+set, held, falling: value 3: ff
+latin1_swedish_ci: value 0: 0120020000
+latin1_swedish_ci: value 1: 014120020000
+latin1_swedish_ci: value 2: 0145ff20020000
+latin1_swedish_ci: value 3: 0100ff20020000
+latin1_swedish_ci: value 4: 00
+latin1_swedish_ci, falling: value 0: fedffdffff
+latin1_swedish_ci, falling: value 1: febedffdffff
+latin1_swedish_ci, falling: value 2: feba00dffdffff
+latin1_swedish_ci, falling: value 3: feff00dffdffff
+latin1_swedish_ci, falling: value 4: ff
+latin1_swedish_ci, its first characters: value 0: 0120020000
+latin1_swedish_ci, its first characters: value 1: 014120020000
+latin1_swedish_ci, its first characters: value 2: 0145ff20020000
+latin1_swedish_ci, its first characters: value 3: 0100ff20020000
+latin1_swedish_ci, its first characters: value 4: 00
+latin1_swedish_ci, its first characters, falling: value 0: fedffdffff
+latin1_swedish_ci, its first characters, falling: value 1: febedffdffff
+latin1_swedish_ci, its first characters, falling: value 2: feba00dffdffff
+latin1_swedish_ci, its first characters, falling: value 3: feff00dffdffff
+latin1_swedish_ci, its first characters, falling: value 4: ff
+latin1_swedish_ci, its first weights: value 0: 0120020000
+latin1_swedish_ci, its first weights: value 1: 014120020000
+latin1_swedish_ci, its first weights: value 2: 0145ff20020000
+latin1_swedish_ci, its first weights: value 3: 0100ff20020000
+latin1_swedish_ci, its first weights: value 4: 00
+latin1_swedish_ci, its first weights, falling: value 0: fedffdffff
+latin1_swedish_ci, its first weights, falling: value 1: febedffdffff
+latin1_swedish_ci, its first weights, falling: value 2: feba00dffdffff
+latin1_swedish_ci, its first weights, falling: value 3: feff00dffdffff
+latin1_swedish_ci, its first weights, falling: value 4: ff
+utf16_general_ci: value 0: 0100ff20020000
+utf16_general_ci: value 1: 0100ff4100ff20020000
+utf16_general_ci: value 2: 01fffd00ff20020000
+utf16_general_ci: value 3: 00
+utf16_general_ci, falling: value 0: feff00dffdffff
+utf16_general_ci, falling: value 1: feff00beff00dffdffff
+utf16_general_ci, falling: value 2: fe0002ff00dffdffff
+utf16_general_ci, falling: value 3: ff
+utf16_general_ci, its first characters: value 0: 0100ff20020000
+utf16_general_ci, its first characters: value 1: 0100ff4100ff20020000
+utf16_general_ci, its first characters: value 2: 01fffd00ff20020000
+utf16_general_ci, its first characters: value 3: 00
+utf16_general_ci, its first characters, falling: value 0: feff00dffdffff
+utf16_general_ci, its first characters, falling: value 1: feff00beff00dffdffff
+utf16_general_ci, its first characters, falling: value 2: fe0002ff00dffdffff
+utf16_general_ci, its first characters, falling: value 3: ff
+utf16_general_ci, its first weights: value 0: 0100ff20020000
+utf16_general_ci, its first weights: value 1: 0100ff4100ff20020000
+utf16_general_ci, its first weights: value 2: 01fffd00ff20020000
+utf16_general_ci, its first weights: value 3: 00
+utf16_general_ci, its first weights, falling: value 0: feff00dffdffff
+utf16_general_ci, its first weights, falling: value 1: feff00beff00dffdffff
+utf16_general_ci, its first weights, falling: value 2: fe0002ff00dffdffff
+utf16_general_ci, its first weights, falling: value 3: ff
+utf8mb4_0900_ai_ci: value 0: 010000
+utf8mb4_0900_ai_ci: value 1: 0102090000
+utf8mb4_0900_ai_ci: value 2: 011c470000
+utf8mb4_0900_ai_ci: value 3: 011c4702090000
+utf8mb4_0900_ai_ci: value 4: 011c470000
+utf8mb4_0900_ai_ci: value 5: 010000
+utf8mb4_0900_ai_ci: value 6: 011c471e711e710000
+utf8mb4_0900_ai_ci: value 7: 011f2102091caa0000
+utf8mb4_0900_ai_ci: value 8: 01fb40ce2dfb40e5870000
+utf8mb4_0900_ai_ci: value 9: 0115fb0000
+utf8mb4_0900_ai_ci: value 10: 00
+utf8mb4_0900_ai_ci, falling: value 0: feffff
+utf8mb4_0900_ai_ci, falling: value 1: fefdf6ffff
+utf8mb4_0900_ai_ci, falling: value 2: fee3b8ffff
+utf8mb4_0900_ai_ci, falling: value 3: fee3b8fdf6ffff
+utf8mb4_0900_ai_ci, falling: value 4: fee3b8ffff
+utf8mb4_0900_ai_ci, falling: value 5: feffff
+utf8mb4_0900_ai_ci, falling: value 6: fee3b8e18ee18effff
+utf8mb4_0900_ai_ci, falling: value 7: fee0defdf6e355ffff
+utf8mb4_0900_ai_ci, falling: value 8: fe04bf31d204bf1a78ffff
+utf8mb4_0900_ai_ci, falling: value 9: feea04ffff
+utf8mb4_0900_ai_ci, falling: value 10: ff
+utf8mb4_0900_ai_ci, its first characters: value 0: 010000
+utf8mb4_0900_ai_ci, its first characters: value 1: 0102090000
+utf8mb4_0900_ai_ci, its first characters: value 2: 011c470000
+utf8mb4_0900_ai_ci, its first characters: value 3: 011c4702090000
+utf8mb4_0900_ai_ci, its first characters: value 4: 011c470000
+utf8mb4_0900_ai_ci, its first characters: value 5: 010000
+utf8mb4_0900_ai_ci, its first characters: value 6: 011c471e711e710000
+utf8mb4_0900_ai_ci, its first characters: value 7: 011f2102090000
+utf8mb4_0900_ai_ci, its first characters: value 8: 01fb40ce2dfb40e5870000
+utf8mb4_0900_ai_ci, its first characters: value 9: 0115fb0000
+utf8mb4_0900_ai_ci, its first characters: value 10: 00
+utf8mb4_0900_ai_ci, its first characters, falling: value 0: feffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 1: fefdf6ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 2: fee3b8ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 3: fee3b8fdf6ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 4: fee3b8ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 5: feffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 6: fee3b8e18ee18effff
+utf8mb4_0900_ai_ci, its first characters, falling: value 7: fee0defdf6ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 8: fe04bf31d204bf1a78ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 9: feea04ffff
+utf8mb4_0900_ai_ci, its first characters, falling: value 10: ff
+utf8mb4_0900_ai_ci, its first weights: value 0: 010000
+utf8mb4_0900_ai_ci, its first weights: value 1: 0102090000
+utf8mb4_0900_ai_ci, its first weights: value 2: 011c470000
+utf8mb4_0900_ai_ci, its first weights: value 3: 011c4702090000
+utf8mb4_0900_ai_ci, its first weights: value 4: 011c470000
+utf8mb4_0900_ai_ci, its first weights: value 5: 010000
+utf8mb4_0900_ai_ci, its first weights: value 6: 011c471e711e710000
+utf8mb4_0900_ai_ci, its first weights: value 7: 011f2102091caa0000
+utf8mb4_0900_ai_ci, its first weights: value 8: 01fb40ce2dfb400000
+utf8mb4_0900_ai_ci, its first weights: value 9: 0115fb0000
+utf8mb4_0900_ai_ci, its first weights: value 10: 00
+utf8mb4_0900_ai_ci, its first weights, falling: value 0: feffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 1: fefdf6ffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 2: fee3b8ffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 3: fee3b8fdf6ffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 4: fee3b8ffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 5: feffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 6: fee3b8e18ee18effff
+utf8mb4_0900_ai_ci, its first weights, falling: value 7: fee0defdf6e355ffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 8: fe04bf31d204bfffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 9: feea04ffff
+utf8mb4_0900_ai_ci, its first weights, falling: value 10: ff
+utf8mb4_0900_as_ci: value 0: 0100ff00ff0000
+utf8mb4_0900_as_ci: value 1: 01020900ff00ff00ff200000
+utf8mb4_0900_as_ci: value 2: 011c4700ff00ff00ff200000
+utf8mb4_0900_as_ci: value 3: 011c47020900ff00ff00ff2000ff200000
+utf8mb4_0900_as_ci: value 4: 011c4700ff00ff00ff200000
+utf8mb4_0900_as_ci: value 5: 0100ff00ff0000
+utf8mb4_0900_as_ci: value 6: 011c471e711e7100ff00ff00ff2000ff2b00ff20011000ff200000
+utf8mb4_0900_as_ci: value 7: 011f2102091caa00ff00ff00ff2000ff2000ff2000ff240000
+utf8mb4_0900_as_ci: value 8: 01fb40ce2dfb40e58700ff00ff00ff2000ff200000
+utf8mb4_0900_as_ci: value 9: 0115fb00ff00ff00ff200000
+utf8mb4_0900_as_ci: value 10: 00
+utf8mb4_0900_as_ci, falling: value 0: feff00ff00ffff
+utf8mb4_0900_as_ci, falling: value 1: fefdf6ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, falling: value 2: fee3b8ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, falling: value 3: fee3b8fdf6ff00ff00ff00dfff00dfffff
+utf8mb4_0900_as_ci, falling: value 4: fee3b8ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, falling: value 5: feff00ff00ffff
+utf8mb4_0900_as_ci, falling: value 6: fee3b8e18ee18eff00ff00ff00dfff00d4ff00dffeefff00dfffff
+utf8mb4_0900_as_ci, falling: value 7: fee0defdf6e355ff00ff00ff00dfff00dfff00dfff00dbffff
+utf8mb4_0900_as_ci, falling: value 8: fe04bf31d204bf1a78ff00ff00ff00dfff00dfffff
+utf8mb4_0900_as_ci, falling: value 9: feea04ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, falling: value 10: ff
+utf8mb4_0900_as_ci, its first characters: value 0: 0100ff00ff0000
+utf8mb4_0900_as_ci, its first characters: value 1: 01020900ff00ff00ff200000
+utf8mb4_0900_as_ci, its first characters: value 2: 011c4700ff00ff00ff200000
+utf8mb4_0900_as_ci, its first characters: value 3: 011c47020900ff00ff00ff2000ff200000
+utf8mb4_0900_as_ci, its first characters: value 4: 011c4700ff00ff00ff200000
+utf8mb4_0900_as_ci, its first characters: value 5: 0100ff00ff0000
+utf8mb4_0900_as_ci, its first characters: value 6: 011c471e711e7100ff00ff00ff2000ff2b00ff20011000ff200000
+utf8mb4_0900_as_ci, its first characters: value 7: 011f21020900ff00ff00ff2000ff200000
+utf8mb4_0900_as_ci, its first characters: value 8: 01fb40ce2dfb40e58700ff00ff00ff2000ff200000
+utf8mb4_0900_as_ci, its first characters: value 9: 0115fb00ff00ff00ff200000
+utf8mb4_0900_as_ci, its first characters: value 10: 00
+utf8mb4_0900_as_ci, its first characters, falling: value 0: feff00ff00ffff
+utf8mb4_0900_as_ci, its first characters, falling: value 1: fefdf6ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 2: fee3b8ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 3: fee3b8fdf6ff00ff00ff00dfff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 4: fee3b8ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 5: feff00ff00ffff
+utf8mb4_0900_as_ci, its first characters, falling: value 6: fee3b8e18ee18eff00ff00ff00dfff00d4ff00dffeefff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 7: fee0defdf6ff00ff00ff00dfff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 8: fe04bf31d204bf1a78ff00ff00ff00dfff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 9: feea04ff00ff00ff00dfffff
+utf8mb4_0900_as_ci, its first characters, falling: value 10: ff
+utf8mb4_0900_as_ci, its first weights: value 0: 010000
+utf8mb4_0900_as_ci, its first weights: value 1: 0102090000
+utf8mb4_0900_as_ci, its first weights: value 2: 011c470000
+utf8mb4_0900_as_ci, its first weights: value 3: 011c4702090000
+utf8mb4_0900_as_ci, its first weights: value 4: 011c470000
+utf8mb4_0900_as_ci, its first weights: value 5: 010000
+utf8mb4_0900_as_ci, its first weights: value 6: 011c471e711e710000
+utf8mb4_0900_as_ci, its first weights: value 7: 011f2102091caa0000
+utf8mb4_0900_as_ci, its first weights: value 8: 01fb40ce2dfb400000
+utf8mb4_0900_as_ci, its first weights: value 9: 0115fb0000
+utf8mb4_0900_as_ci, its first weights: value 10: 00
+utf8mb4_0900_as_ci, its first weights, falling: value 0: feffff
+utf8mb4_0900_as_ci, its first weights, falling: value 1: fefdf6ffff
+utf8mb4_0900_as_ci, its first weights, falling: value 2: fee3b8ffff
+utf8mb4_0900_as_ci, its first weights, falling: value 3: fee3b8fdf6ffff
+utf8mb4_0900_as_ci, its first weights, falling: value 4: fee3b8ffff
+utf8mb4_0900_as_ci, its first weights, falling: value 5: feffff
+utf8mb4_0900_as_ci, its first weights, falling: value 6: fee3b8e18ee18effff
+utf8mb4_0900_as_ci, its first weights, falling: value 7: fee0defdf6e355ffff
+utf8mb4_0900_as_ci, its first weights, falling: value 8: fe04bf31d204bfffff
+utf8mb4_0900_as_ci, its first weights, falling: value 9: feea04ffff
+utf8mb4_0900_as_ci, its first weights, falling: value 10: ff
+utf8mb4_0900_as_cs: value 0: 0100ff00ff00ff00ff0000
+utf8mb4_0900_as_cs: value 1: 01020900ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs: value 2: 011c4700ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs: value 3: 011c47020900ff00ff00ff2000ff2000ff00ff00ff0800ff020000
+utf8mb4_0900_as_cs: value 4: 011c4700ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs: value 5: 0100ff00ff00ff00ff0000
+utf8mb4_0900_as_cs: value 6: 011c471e711e7100ff00ff00ff2000ff2b00ff20011000ff2000ff00ff00ff0800ff0200ff0400ff0400ff040000
+utf8mb4_0900_as_cs: value 7: 011f2102091caa00ff00ff00ff2000ff2000ff2000ff2400ff00ff00ff0200ff0200ff0200ff020000
+utf8mb4_0900_as_cs: value 8: 01fb40ce2dfb40e58700ff00ff00ff2000ff2000ff00ff00ff0200ff020000
+utf8mb4_0900_as_cs: value 9: 0115fb00ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs: value 10: 00
+utf8mb4_0900_as_cs, falling: value 0: feff00ff00ff00ff00ffff
+utf8mb4_0900_as_cs, falling: value 1: fefdf6ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, falling: value 2: fee3b8ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, falling: value 3: fee3b8fdf6ff00ff00ff00dfff00dfff00ff00ff00f7ff00fdffff
+utf8mb4_0900_as_cs, falling: value 4: fee3b8ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, falling: value 5: feff00ff00ff00ff00ffff
+utf8mb4_0900_as_cs, falling: value 6: fee3b8e18ee18eff00ff00ff00dfff00d4ff00dffeefff00dfff00ff00ff00f7ff00fdff00fbff00fbff00fbffff
+utf8mb4_0900_as_cs, falling: value 7: fee0defdf6e355ff00ff00ff00dfff00dfff00dfff00dbff00ff00ff00fdff00fdff00fdff00fdffff
+utf8mb4_0900_as_cs, falling: value 8: fe04bf31d204bf1a78ff00ff00ff00dfff00dfff00ff00ff00fdff00fdffff
+utf8mb4_0900_as_cs, falling: value 9: feea04ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, falling: value 10: ff
+utf8mb4_0900_as_cs, its first characters: value 0: 0100ff00ff00ff00ff0000
+utf8mb4_0900_as_cs, its first characters: value 1: 01020900ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs, its first characters: value 2: 011c4700ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs, its first characters: value 3: 011c47020900ff00ff00ff2000ff2000ff00ff00ff0800ff020000
+utf8mb4_0900_as_cs, its first characters: value 4: 011c4700ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs, its first characters: value 5: 0100ff00ff00ff00ff0000
+utf8mb4_0900_as_cs, its first characters: value 6: 011c471e711e7100ff00ff00ff2000ff2b00ff20011000ff2000ff00ff00ff0800ff0200ff0400ff0400ff040000
+utf8mb4_0900_as_cs, its first characters: value 7: 011f21020900ff00ff00ff2000ff2000ff00ff00ff0200ff020000
+utf8mb4_0900_as_cs, its first characters: value 8: 01fb40ce2dfb40e58700ff00ff00ff2000ff2000ff00ff00ff0200ff020000
+utf8mb4_0900_as_cs, its first characters: value 9: 0115fb00ff00ff00ff2000ff00ff00ff020000
+utf8mb4_0900_as_cs, its first characters: value 10: 00
+utf8mb4_0900_as_cs, its first characters, falling: value 0: feff00ff00ff00ff00ffff
+utf8mb4_0900_as_cs, its first characters, falling: value 1: fefdf6ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 2: fee3b8ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 3: fee3b8fdf6ff00ff00ff00dfff00dfff00ff00ff00f7ff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 4: fee3b8ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 5: feff00ff00ff00ff00ffff
+utf8mb4_0900_as_cs, its first characters, falling: value 6: fee3b8e18ee18eff00ff00ff00dfff00d4ff00dffeefff00dfff00ff00ff00f7ff00fdff00fbff00fbff00fbffff
+utf8mb4_0900_as_cs, its first characters, falling: value 7: fee0defdf6ff00ff00ff00dfff00dfff00ff00ff00fdff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 8: fe04bf31d204bf1a78ff00ff00ff00dfff00dfff00ff00ff00fdff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 9: feea04ff00ff00ff00dfff00ff00ff00fdffff
+utf8mb4_0900_as_cs, its first characters, falling: value 10: ff
+utf8mb4_0900_as_cs, its first weights: value 0: 010000
+utf8mb4_0900_as_cs, its first weights: value 1: 0102090000
+utf8mb4_0900_as_cs, its first weights: value 2: 011c470000
+utf8mb4_0900_as_cs, its first weights: value 3: 011c4702090000
+utf8mb4_0900_as_cs, its first weights: value 4: 011c470000
+utf8mb4_0900_as_cs, its first weights: value 5: 010000
+utf8mb4_0900_as_cs, its first weights: value 6: 011c471e711e710000
+utf8mb4_0900_as_cs, its first weights: value 7: 011f2102091caa0000
+utf8mb4_0900_as_cs, its first weights: value 8: 01fb40ce2dfb400000
+utf8mb4_0900_as_cs, its first weights: value 9: 0115fb0000
+utf8mb4_0900_as_cs, its first weights: value 10: 00
+utf8mb4_0900_as_cs, its first weights, falling: value 0: feffff
+utf8mb4_0900_as_cs, its first weights, falling: value 1: fefdf6ffff
+utf8mb4_0900_as_cs, its first weights, falling: value 2: fee3b8ffff
+utf8mb4_0900_as_cs, its first weights, falling: value 3: fee3b8fdf6ffff
+utf8mb4_0900_as_cs, its first weights, falling: value 4: fee3b8ffff
+utf8mb4_0900_as_cs, its first weights, falling: value 5: feffff
+utf8mb4_0900_as_cs, its first weights, falling: value 6: fee3b8e18ee18effff
+utf8mb4_0900_as_cs, its first weights, falling: value 7: fee0defdf6e355ffff
+utf8mb4_0900_as_cs, its first weights, falling: value 8: fe04bf31d204bfffff
+utf8mb4_0900_as_cs, its first weights, falling: value 9: feea04ffff
+utf8mb4_0900_as_cs, its first weights, falling: value 10: ff
+utf8mb4_0900_bin, held: value 0: 010000
+utf8mb4_0900_bin, held: value 1: 01200000
+utf8mb4_0900_bin, held: value 2: 01610000
+utf8mb4_0900_bin, held: value 3: 0141200000
+utf8mb4_0900_bin, held: value 4: 016100ff0000
+utf8mb4_0900_bin, held: value 5: 0100ff00ff0000
+utf8mb4_0900_bin, held: value 6: 01c384c39f0000
+utf8mb4_0900_bin, held: value 7: 017a2065cc810000
+utf8mb4_0900_bin, held: value 8: 01e4b8ade696870000
+utf8mb4_0900_bin, held: value 9: 01f09f98800000
+utf8mb4_0900_bin, held: value 10: 00
+utf8mb4_0900_bin, held, falling: value 0: feffff
+utf8mb4_0900_bin, held, falling: value 1: fedfffff
+utf8mb4_0900_bin, held, falling: value 2: fe9effff
+utf8mb4_0900_bin, held, falling: value 3: febedfffff
+utf8mb4_0900_bin, held, falling: value 4: fe9eff00ffff
+utf8mb4_0900_bin, held, falling: value 5: feff00ff00ffff
+utf8mb4_0900_bin, held, falling: value 6: fe3c7b3c60ffff
+utf8mb4_0900_bin, held, falling: value 7: fe85df9a337effff
+utf8mb4_0900_bin, held, falling: value 8: fe1b4752196978ffff
+utf8mb4_0900_bin, held, falling: value 9: fe0f60677fffff
+utf8mb4_0900_bin, held, falling: value 10: ff
+utf8mb4_0900_bin, its first characters: value 0: 010000
+utf8mb4_0900_bin, its first characters: value 1: 01200000
+utf8mb4_0900_bin, its first characters: value 2: 01610000
+utf8mb4_0900_bin, its first characters: value 3: 0141200000
+utf8mb4_0900_bin, its first characters: value 4: 016100ff0000
+utf8mb4_0900_bin, its first characters: value 5: 0100ff00ff0000
+utf8mb4_0900_bin, its first characters: value 6: 01c384c39f0000
+utf8mb4_0900_bin, its first characters: value 7: 017a200000
+utf8mb4_0900_bin, its first characters: value 8: 01e4b8ade696870000
+utf8mb4_0900_bin, its first characters: value 9: 01f09f98800000
+utf8mb4_0900_bin, its first characters: value 10: 00
+utf8mb4_0900_bin, its first characters, falling: value 0: feffff
+utf8mb4_0900_bin, its first characters, falling: value 1: fedfffff
+utf8mb4_0900_bin, its first characters, falling: value 2: fe9effff
+utf8mb4_0900_bin, its first characters, falling: value 3: febedfffff
+utf8mb4_0900_bin, its first characters, falling: value 4: fe9eff00ffff
+utf8mb4_0900_bin, its first characters, falling: value 5: feff00ff00ffff
+utf8mb4_0900_bin, its first characters, falling: value 6: fe3c7b3c60ffff
+utf8mb4_0900_bin, its first characters, falling: value 7: fe85dfffff
+utf8mb4_0900_bin, its first characters, falling: value 8: fe1b4752196978ffff
+utf8mb4_0900_bin, its first characters, falling: value 9: fe0f60677fffff
+utf8mb4_0900_bin, its first characters, falling: value 10: ff
+utf8mb4_0900_bin, its first weights: value 0: 010000
+utf8mb4_0900_bin, its first weights: value 1: 01200000
+utf8mb4_0900_bin, its first weights: value 2: 01610000
+utf8mb4_0900_bin, its first weights: value 3: 0141200000
+utf8mb4_0900_bin, its first weights: value 4: 016100ff0000
+utf8mb4_0900_bin, its first weights: value 5: 0100ff00ff0000
+utf8mb4_0900_bin, its first weights: value 6: 01c384c39f0000
+utf8mb4_0900_bin, its first weights: value 7: 017a20650000
+utf8mb4_0900_bin, its first weights: value 8: 01e4b8ade696870000
+utf8mb4_0900_bin, its first weights: value 9: 01f09f98800000
+utf8mb4_0900_bin, its first weights: value 10: 00
+utf8mb4_0900_bin, its first weights, falling: value 0: feffff
+utf8mb4_0900_bin, its first weights, falling: value 1: fedfffff
+utf8mb4_0900_bin, its first weights, falling: value 2: fe9effff
+utf8mb4_0900_bin, its first weights, falling: value 3: febedfffff
+utf8mb4_0900_bin, its first weights, falling: value 4: fe9eff00ffff
+utf8mb4_0900_bin, its first weights, falling: value 5: feff00ff00ffff
+utf8mb4_0900_bin, its first weights, falling: value 6: fe3c7b3c60ffff
+utf8mb4_0900_bin, its first weights, falling: value 7: fe85df9affff
+utf8mb4_0900_bin, its first weights, falling: value 8: fe1b4752196978ffff
+utf8mb4_0900_bin, its first weights, falling: value 9: fe0f60677fffff
+utf8mb4_0900_bin, its first weights, falling: value 10: ff
+utf8mb4_bin: value 0: 0120020000
+utf8mb4_bin: value 1: 0120020000
+utf8mb4_bin: value 2: 016120020000
+utf8mb4_bin: value 3: 014120020000
+utf8mb4_bin: value 4: 016100ff20020000
+utf8mb4_bin: value 5: 0100ff00ff20020000
+utf8mb4_bin: value 6: 01c384c39f20020000
+utf8mb4_bin: value 7: 017a200365cc8120020000
+utf8mb4_bin: value 8: 01e4b8ade6968720020000
+utf8mb4_bin: value 9: 01f09f988020020000
+utf8mb4_bin: value 10: 00
+utf8mb4_bin, falling: value 0: fedffdffff
+utf8mb4_bin, falling: value 1: fedffdffff
+utf8mb4_bin, falling: value 2: fe9edffdffff
+utf8mb4_bin, falling: value 3: febedffdffff
+utf8mb4_bin, falling: value 4: fe9eff00dffdffff
+utf8mb4_bin, falling: value 5: feff00ff00dffdffff
+utf8mb4_bin, falling: value 6: fe3c7b3c60dffdffff
+utf8mb4_bin, falling: value 7: fe85dffc9a337edffdffff
+utf8mb4_bin, falling: value 8: fe1b4752196978dffdffff
+utf8mb4_bin, falling: value 9: fe0f60677fdffdffff
+utf8mb4_bin, falling: value 10: ff
+utf8mb4_bin, its first characters: value 0: 0120020000
+utf8mb4_bin, its first characters: value 1: 0120020000
+utf8mb4_bin, its first characters: value 2: 016120020000
+utf8mb4_bin, its first characters: value 3: 014120020000
+utf8mb4_bin, its first characters: value 4: 016100ff20020000
+utf8mb4_bin, its first characters: value 5: 0100ff00ff20020000
+utf8mb4_bin, its first characters: value 6: 01c384c39f20020000
+utf8mb4_bin, its first characters: value 7: 017a20020000
+utf8mb4_bin, its first characters: value 8: 01e4b8ade6968720020000
+utf8mb4_bin, its first characters: value 9: 01f09f988020020000
+utf8mb4_bin, its first characters: value 10: 00
+utf8mb4_bin, its first characters, falling: value 0: fedffdffff
+utf8mb4_bin, its first characters, falling: value 1: fedffdffff
+utf8mb4_bin, its first characters, falling: value 2: fe9edffdffff
+utf8mb4_bin, its first characters, falling: value 3: febedffdffff
+utf8mb4_bin, its first characters, falling: value 4: fe9eff00dffdffff
+utf8mb4_bin, its first characters, falling: value 5: feff00ff00dffdffff
+utf8mb4_bin, its first characters, falling: value 6: fe3c7b3c60dffdffff
+utf8mb4_bin, its first characters, falling: value 7: fe85dffdffff
+utf8mb4_bin, its first characters, falling: value 8: fe1b4752196978dffdffff
+utf8mb4_bin, its first characters, falling: value 9: fe0f60677fdffdffff
+utf8mb4_bin, its first characters, falling: value 10: ff
+utf8mb4_bin, its first weights: value 0: 0120020000
+utf8mb4_bin, its first weights: value 1: 0120020000
+utf8mb4_bin, its first weights: value 2: 016120020000
+utf8mb4_bin, its first weights: value 3: 014120020000
+utf8mb4_bin, its first weights: value 4: 016100ff20020000
+utf8mb4_bin, its first weights: value 5: 0100ff00ff20020000
+utf8mb4_bin, its first weights: value 6: 01c384c39f20020000
+utf8mb4_bin, its first weights: value 7: 017a20036520020000
+utf8mb4_bin, its first weights: value 8: 01e4b8ade6968720020000
+utf8mb4_bin, its first weights: value 9: 01f09f988020020000
+utf8mb4_bin, its first weights: value 10: 00
+utf8mb4_bin, its first weights, falling: value 0: fedffdffff
+utf8mb4_bin, its first weights, falling: value 1: fedffdffff
+utf8mb4_bin, its first weights, falling: value 2: fe9edffdffff
+utf8mb4_bin, its first weights, falling: value 3: febedffdffff
+utf8mb4_bin, its first weights, falling: value 4: fe9eff00dffdffff
+utf8mb4_bin, its first weights, falling: value 5: feff00ff00dffdffff
+utf8mb4_bin, its first weights, falling: value 6: fe3c7b3c60dffdffff
+utf8mb4_bin, its first weights, falling: value 7: fe85dffc9adffdffff
+utf8mb4_bin, its first weights, falling: value 8: fe1b4752196978dffdffff
+utf8mb4_bin, its first weights, falling: value 9: fe0f60677fdffdffff
+utf8mb4_bin, its first weights, falling: value 10: ff
+utf8mb4_general_ci: value 0: 0100ff20020000
+utf8mb4_general_ci: value 1: 0100ff20020000
+utf8mb4_general_ci: value 2: 0100ff4100ff20020000
+utf8mb4_general_ci: value 3: 0100ff4100ff20020000
+utf8mb4_general_ci: value 4: 0100ff4100ff00ff00ff20020000
+utf8mb4_general_ci: value 5: 0100ff00ff00ff00ff00ff20020000
+utf8mb4_general_ci: value 6: 0100ff4100ff5300ff20020000
+utf8mb4_general_ci: value 7: 0100ff5a00ff200300ff45030100ff20020000
+utf8mb4_general_ci: value 8: 014e2d658700ff20020000
+utf8mb4_general_ci: value 9: 01fffd00ff20020000
+utf8mb4_general_ci: value 10: 00
+utf8mb4_general_ci, falling: value 0: feff00dffdffff
+utf8mb4_general_ci, falling: value 1: feff00dffdffff
+utf8mb4_general_ci, falling: value 2: feff00beff00dffdffff
+utf8mb4_general_ci, falling: value 3: feff00beff00dffdffff
+utf8mb4_general_ci, falling: value 4: feff00beff00ff00ff00dffdffff
+utf8mb4_general_ci, falling: value 5: feff00ff00ff00ff00ff00dffdffff
+utf8mb4_general_ci, falling: value 6: feff00beff00acff00dffdffff
+utf8mb4_general_ci, falling: value 7: feff00a5ff00dffcff00bafcfeff00dffdffff
+utf8mb4_general_ci, falling: value 8: feb1d29a78ff00dffdffff
+utf8mb4_general_ci, falling: value 9: fe0002ff00dffdffff
+utf8mb4_general_ci, falling: value 10: ff
+utf8mb4_general_ci, its first characters: value 0: 0100ff20020000
+utf8mb4_general_ci, its first characters: value 1: 0100ff20020000
+utf8mb4_general_ci, its first characters: value 2: 0100ff4100ff20020000
+utf8mb4_general_ci, its first characters: value 3: 0100ff4100ff20020000
+utf8mb4_general_ci, its first characters: value 4: 0100ff4100ff00ff00ff20020000
+utf8mb4_general_ci, its first characters: value 5: 0100ff00ff00ff00ff00ff20020000
+utf8mb4_general_ci, its first characters: value 6: 0100ff4100ff5300ff20020000
+utf8mb4_general_ci, its first characters: value 7: 0100ff5a00ff20020000
+utf8mb4_general_ci, its first characters: value 8: 014e2d658700ff20020000
+utf8mb4_general_ci, its first characters: value 9: 01fffd00ff20020000
+utf8mb4_general_ci, its first characters: value 10: 00
+utf8mb4_general_ci, its first characters, falling: value 0: feff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 1: feff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 2: feff00beff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 3: feff00beff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 4: feff00beff00ff00ff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 5: feff00ff00ff00ff00ff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 6: feff00beff00acff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 7: feff00a5ff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 8: feb1d29a78ff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 9: fe0002ff00dffdffff
+utf8mb4_general_ci, its first characters, falling: value 10: ff
+utf8mb4_general_ci, its first weights: value 0: 0100ff20020000
+utf8mb4_general_ci, its first weights: value 1: 0100ff20020000
+utf8mb4_general_ci, its first weights: value 2: 0100ff4100ff20020000
+utf8mb4_general_ci, its first weights: value 3: 0100ff4100ff20020000
+utf8mb4_general_ci, its first weights: value 4: 0100ff4100ff00ff00ff20020000
+utf8mb4_general_ci, its first weights: value 5: 0100ff00ff00ff00ff00ff20020000
+utf8mb4_general_ci, its first weights: value 6: 0100ff4100ff5300ff20020000
+utf8mb4_general_ci, its first weights: value 7: 0100ff5a00ff200300ff4500ff20020000
+utf8mb4_general_ci, its first weights: value 8: 014e2d658700ff20020000
+utf8mb4_general_ci, its first weights: value 9: 01fffd00ff20020000
+utf8mb4_general_ci, its first weights: value 10: 00
+utf8mb4_general_ci, its first weights, falling: value 0: feff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 1: feff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 2: feff00beff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 3: feff00beff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 4: feff00beff00ff00ff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 5: feff00ff00ff00ff00ff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 6: feff00beff00acff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 7: feff00a5ff00dffcff00baff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 8: feb1d29a78ff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 9: fe0002ff00dffdffff
+utf8mb4_general_ci, its first weights, falling: value 10: ff
+utf8mb4_unicode_ci: value 0: 010209020000
+utf8mb4_unicode_ci: value 1: 010209020000
+utf8mb4_unicode_ci: value 2: 010e330209020000
+utf8mb4_unicode_ci: value 3: 010e330209020000
+utf8mb4_unicode_ci: value 4: 010e330209020000
+utf8mb4_unicode_ci: value 5: 010209020000
+utf8mb4_unicode_ci: value 6: 010e330fea0fea0209020000
+utf8mb4_unicode_ci: value 7: 01106a0209030e8b0209020000
+utf8mb4_unicode_ci: value 8: 01fb40ce2dfb40e5870209020000
+utf8mb4_unicode_ci: value 9: 01fffd0209020000
+utf8mb4_unicode_ci: value 10: 00
+utf8mb4_unicode_ci, falling: value 0: fefdf6fdffff
+utf8mb4_unicode_ci, falling: value 1: fefdf6fdffff
+utf8mb4_unicode_ci, falling: value 2: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, falling: value 3: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, falling: value 4: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, falling: value 5: fefdf6fdffff
+utf8mb4_unicode_ci, falling: value 6: fef1ccf015f015fdf6fdffff
+utf8mb4_unicode_ci, falling: value 7: feef95fdf6fcf174fdf6fdffff
+utf8mb4_unicode_ci, falling: value 8: fe04bf31d204bf1a78fdf6fdffff
+utf8mb4_unicode_ci, falling: value 9: fe0002fdf6fdffff
+utf8mb4_unicode_ci, falling: value 10: ff
+utf8mb4_unicode_ci, its first characters: value 0: 010209020000
+utf8mb4_unicode_ci, its first characters: value 1: 010209020000
+utf8mb4_unicode_ci, its first characters: value 2: 010e330209020000
+utf8mb4_unicode_ci, its first characters: value 3: 010e330209020000
+utf8mb4_unicode_ci, its first characters: value 4: 010e330209020000
+utf8mb4_unicode_ci, its first characters: value 5: 010209020000
+utf8mb4_unicode_ci, its first characters: value 6: 010e330fea0fea0209020000
+utf8mb4_unicode_ci, its first characters: value 7: 01106a0209020000
+utf8mb4_unicode_ci, its first characters: value 8: 01fb40ce2dfb40e5870209020000
+utf8mb4_unicode_ci, its first characters: value 9: 01fffd0209020000
+utf8mb4_unicode_ci, its first characters: value 10: 00
+utf8mb4_unicode_ci, its first characters, falling: value 0: fefdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 1: fefdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 2: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 3: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 4: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 5: fefdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 6: fef1ccf015f015fdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 7: feef95fdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 8: fe04bf31d204bf1a78fdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 9: fe0002fdf6fdffff
+utf8mb4_unicode_ci, its first characters, falling: value 10: ff
+utf8mb4_unicode_ci, its first weights: value 0: 010209020000
+utf8mb4_unicode_ci, its first weights: value 1: 010209020000
+utf8mb4_unicode_ci, its first weights: value 2: 010e330209020000
+utf8mb4_unicode_ci, its first weights: value 3: 010e330209020000
+utf8mb4_unicode_ci, its first weights: value 4: 010e330209020000
+utf8mb4_unicode_ci, its first weights: value 5: 010209020000
+utf8mb4_unicode_ci, its first weights: value 6: 010e330fea0fea0209020000
+utf8mb4_unicode_ci, its first weights: value 7: 01106a0209030e8b0209020000
+utf8mb4_unicode_ci, its first weights: value 8: 01fb40ce2dfb400209020000
+utf8mb4_unicode_ci, its first weights: value 9: 01fffd0209020000
+utf8mb4_unicode_ci, its first weights: value 10: 00
+utf8mb4_unicode_ci, its first weights, falling: value 0: fefdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 1: fefdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 2: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 3: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 4: fef1ccfdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 5: fefdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 6: fef1ccf015f015fdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 7: feef95fdf6fcf174fdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 8: fe04bf31d204bffdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 9: fe0002fdf6fdffff
+utf8mb4_unicode_ci, its first weights, falling: value 10: ff
+utf8mb4_unicode_520_ci: value 0: 01020a020000
+utf8mb4_unicode_520_ci: value 1: 01020a020000
+utf8mb4_unicode_520_ci: value 2: 01120f020a020000
+utf8mb4_unicode_520_ci: value 3: 01120f020a020000
+utf8mb4_unicode_520_ci: value 4: 01120f020a020000
+utf8mb4_unicode_520_ci: value 5: 01020a020000
+utf8mb4_unicode_520_ci: value 6: 01120f14101410020a020000
+utf8mb4_unicode_520_ci: value 7: 0114ad020a03126b020a020000
+utf8mb4_unicode_520_ci: value 8: 01fb40ce2dfb40e587020a020000
+utf8mb4_unicode_520_ci: value 9: 01fbc3f600ff020a020000
+utf8mb4_unicode_520_ci: value 10: 00
+utf8mb4_unicode_520_ci, falling: value 0: fefdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 1: fefdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 2: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 3: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 4: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 5: fefdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 6: feedf0ebefebeffdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 7: feeb52fdf5fced94fdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 8: fe04bf31d204bf1a78fdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 9: fe043c09ff00fdf5fdffff
+utf8mb4_unicode_520_ci, falling: value 10: ff
+utf8mb4_unicode_520_ci, its first characters: value 0: 01020a020000
+utf8mb4_unicode_520_ci, its first characters: value 1: 01020a020000
+utf8mb4_unicode_520_ci, its first characters: value 2: 01120f020a020000
+utf8mb4_unicode_520_ci, its first characters: value 3: 01120f020a020000
+utf8mb4_unicode_520_ci, its first characters: value 4: 01120f020a020000
+utf8mb4_unicode_520_ci, its first characters: value 5: 01020a020000
+utf8mb4_unicode_520_ci, its first characters: value 6: 01120f14101410020a020000
+utf8mb4_unicode_520_ci, its first characters: value 7: 0114ad020a020000
+utf8mb4_unicode_520_ci, its first characters: value 8: 01fb40ce2dfb40e587020a020000
+utf8mb4_unicode_520_ci, its first characters: value 9: 01fbc3f600ff020a020000
+utf8mb4_unicode_520_ci, its first characters: value 10: 00
+utf8mb4_unicode_520_ci, its first characters, falling: value 0: fefdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 1: fefdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 2: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 3: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 4: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 5: fefdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 6: feedf0ebefebeffdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 7: feeb52fdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 8: fe04bf31d204bf1a78fdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 9: fe043c09ff00fdf5fdffff
+utf8mb4_unicode_520_ci, its first characters, falling: value 10: ff
+utf8mb4_unicode_520_ci, its first weights: value 0: 01020a020000
+utf8mb4_unicode_520_ci, its first weights: value 1: 01020a020000
+utf8mb4_unicode_520_ci, its first weights: value 2: 01120f020a020000
+utf8mb4_unicode_520_ci, its first weights: value 3: 01120f020a020000
+utf8mb4_unicode_520_ci, its first weights: value 4: 01120f020a020000
+utf8mb4_unicode_520_ci, its first weights: value 5: 01020a020000
+utf8mb4_unicode_520_ci, its first weights: value 6: 01120f14101410020a020000
+utf8mb4_unicode_520_ci, its first weights: value 7: 0114ad020a03126b020a020000
+utf8mb4_unicode_520_ci, its first weights: value 8: 01fb40ce2dfb40020a020000
+utf8mb4_unicode_520_ci, its first weights: value 9: 01fbc3f600ff020a020000
+utf8mb4_unicode_520_ci, its first weights: value 10: 00
+utf8mb4_unicode_520_ci, its first weights, falling: value 0: fefdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 1: fefdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 2: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 3: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 4: feedf0fdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 5: fefdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 6: feedf0ebefebeffdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 7: feeb52fdf5fced94fdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 8: fe04bf31d204bffdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 9: fe043c09ff00fdf5fdffff
+utf8mb4_unicode_520_ci, its first weights, falling: value 10: ff
+utf8mb4_ja_0900_as_cs_ks: value 0: 0100ff00ff00ff00ff00ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 1: 01020900ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 2: 011c4700ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 3: 011c47020900ff00ff00ff2000ff2000ff00ff00ff0800ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 4: 011c4700ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 5: 0100ff00ff00ff00ff00ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 6: 011c471e711e7100ff00ff00ff2000ff2b00ff20011000ff2000ff00ff00ff0800ff0200ff0400ff0400ff0400ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 7: 011f2102091caa00ff00ff00ff2000ff2000ff2000ff2400ff00ff00ff0200ff0200ff0200ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 8: 015be35e4700ff00ff00ff2000ff2000ff00ff00ff0200ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 9: 0115fb00ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks: value 10: 00
+utf8mb4_ja_0900_as_cs_ks, falling: value 0: feff00ff00ff00ff00ff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 1: fefdf6ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 2: fee3b8ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 3: fee3b8fdf6ff00ff00ff00dfff00dfff00ff00ff00f7ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 4: fee3b8ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 5: feff00ff00ff00ff00ff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 6: fee3b8e18ee18eff00ff00ff00dfff00d4ff00dffeefff00dfff00ff00ff00f7ff00fdff00fbff00fbff00fbff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 7: fee0defdf6e355ff00ff00ff00dfff00dfff00dfff00dbff00ff00ff00fdff00fdff00fdff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 8: fea41ca1b8ff00ff00ff00dfff00dfff00ff00ff00fdff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 9: feea04ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, falling: value 10: ff
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 0: 0100ff00ff00ff00ff00ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 1: 01020900ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 2: 011c4700ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 3: 011c47020900ff00ff00ff2000ff2000ff00ff00ff0800ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 4: 011c4700ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 5: 0100ff00ff00ff00ff00ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 6: 011c471e711e7100ff00ff00ff2000ff2b00ff20011000ff2000ff00ff00ff0800ff0200ff0400ff0400ff0400ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 7: 011f21020900ff00ff00ff2000ff2000ff00ff00ff0200ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 8: 015be35e4700ff00ff00ff2000ff2000ff00ff00ff0200ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 9: 0115fb00ff00ff00ff2000ff00ff00ff0200ff00ff0000
+utf8mb4_ja_0900_as_cs_ks, its first characters: value 10: 00
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 0: feff00ff00ff00ff00ff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 1: fefdf6ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 2: fee3b8ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 3: fee3b8fdf6ff00ff00ff00dfff00dfff00ff00ff00f7ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 4: fee3b8ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 5: feff00ff00ff00ff00ff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 6: fee3b8e18ee18eff00ff00ff00dfff00d4ff00dffeefff00dfff00ff00ff00f7ff00fdff00fbff00fbff00fbff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 7: fee0defdf6ff00ff00ff00dfff00dfff00ff00ff00fdff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 8: fea41ca1b8ff00ff00ff00dfff00dfff00ff00ff00fdff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 9: feea04ff00ff00ff00dfff00ff00ff00fdff00ff00ffff
+utf8mb4_ja_0900_as_cs_ks, its first characters, falling: value 10: ff
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 0: 010000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 1: 0102090000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 2: 011c470000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 3: 011c4702090000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 4: 011c470000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 5: 010000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 6: 011c471e711e710000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 7: 011f2102091caa0000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 8: 015be35e470000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 9: 0115fb0000
+utf8mb4_ja_0900_as_cs_ks, its first weights: value 10: 00
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 0: feffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 1: fefdf6ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 2: fee3b8ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 3: fee3b8fdf6ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 4: fee3b8ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 5: feffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 6: fee3b8e18ee18effff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 7: fee0defdf6e355ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 8: fea41ca1b8ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 9: feea04ffff
+utf8mb4_ja_0900_as_cs_ks, its first weights, falling: value 10: ff

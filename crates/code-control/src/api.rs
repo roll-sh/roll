@@ -142,7 +142,7 @@ impl axum::extract::FromRequest<Arc<Code>> for Body {
 }
 
 /// A request's body, read as far as its caller may send one: past [`ANYBODYS`] only once it's known who that is.
-pub(crate) async fn body_of(code: &Code, req: axum::extract::Request) -> Result<bytes::Bytes> {
+async fn body_of(code: &Code, req: axum::extract::Request) -> Result<bytes::Bytes> {
     let (parts, mut body) = req.with_limited_body().into_parts();
     let (mut read, mut known) = (bytes::BytesMut::new(), false);
     while let Some(frame) = body.frame().await {
@@ -166,38 +166,14 @@ pub(crate) async fn body_of(code: &Code, req: axum::extract::Request) -> Result<
 }
 
 /// `json` decoded, if that takes no more than one body may, and as soon as the node has room for it.
-pub(crate) async fn decoded(json: &[u8]) -> Result<serde_json::Result<Value>> {
-    let takes = takes_decoded(json);
+async fn decoded(json: &[u8]) -> Result<serde_json::Result<Value>> {
+    let takes = budget::json::takes(json);
     if takes > DECODED {
         return Err(Error::Coded(413, "too_large", "the body has too many values for one request: send it in parts".into()));
     }
     let room = DECODING.acquire_many(((takes + json.len()) >> 10) as u32 + 1);
     let _room = tokio::time::timeout(DECODING_WAIT, room).await.ok().and_then(Result::ok).ok_or_else(|| Error::Unavailable("roll is reading as many large requests as it can just now: try again".into()))?;
     Ok(serde_json::from_slice(json))
-}
-
-/// What `json` takes once it's decoded, by its bytes alone and never too little (measured, with what an allocator adds): an object has
-/// room for eleven fields from its first on; a list doubles, and has its old room beside the new while it does; a string is a piece of
-/// its own. What stands inside a string is text.
-pub(crate) fn takes_decoded(json: &[u8]) -> usize {
-    let (mut takes, mut at) = (json.len(), 0);
-    while at < json.len() {
-        match json[at] {
-            b'"' => {
-                takes += 32;
-                at += 1;
-                while at < json.len() && json[at] != b'"' {
-                    at += 1 + usize::from(json[at] == b'\\');
-                }
-            }
-            b'{' => takes += 700,
-            b'[' => takes += 150,
-            b',' | b':' => takes += 100,
-            _ => {}
-        }
-        at += 1;
-    }
-    takes
 }
 
 /// The query string, or a JSON 400 (axum's own `Query` rejection is plain text).
@@ -394,7 +370,7 @@ pub fn router(code: Arc<Code>) -> Router {
     let calls = crate::agents::ApiRouter(all.clone(), code.relay_api.clone());
     let all = all.layer(axum::Extension(calls));
     // MCP tools call the rest of the API on the caller's behalf (so they're routed the same way).
-    let mcp = crate::mcp::routes(code.clone(), all.clone()).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
+    let mcp = crate::mcp::routes(code.clone(), all.clone());
     let health = Router::new().route("/v1/code/health", get(health)).with_state(code.clone());
     let mut out = all.merge(mcp).merge(health);
     if let Some(cluster) = code.cluster() {

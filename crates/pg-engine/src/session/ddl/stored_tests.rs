@@ -87,3 +87,186 @@ fn a_definition_keeps_its_names_beside_another_sessions_commit() {
         assert_eq!(text(&mut s, sql), want, "{sql}");
     }
 }
+
+/// Leave each definition of the database as an older build's that nobody can tell the meaning of (`catalog::old_defs`).
+fn break_definitions(s: &mut Session) {
+    use crate::catalog::{ConstraintKind, Def, IndexKey};
+    use crate::sql::binder::decisions::Decisions;
+    use std::sync::Arc;
+    fn lost(d: &mut Def, whose: &str) {
+        d.uses = Arc::new(Decisions::broken(format!("{whose}: nobody can tell")));
+    }
+    s.apply_begin();
+    s.apply_step(|ctx| {
+        let from = ctx.catalog();
+        let mut cat = (*from).clone();
+        for p in from.policies.values() {
+            let mut n = (**p).clone();
+            n.qual.iter_mut().chain(&mut n.with_check).for_each(|d| lost(d, &p.name));
+            cat.policies.insert(n.oid, Arc::new(n));
+        }
+        for t in from.tables.values() {
+            let mut n = (**t).clone();
+            n.columns.iter_mut().flat_map(|c| c.default.iter_mut().chain(&mut c.generated)).for_each(|d| lost(d, &t.name));
+            for c in &mut n.constraints {
+                if let ConstraintKind::Check { expr, .. } = &mut c.kind {
+                    lost(expr, &c.name);
+                }
+            }
+            cat.put_storage(n);
+        }
+        for x in from.indexes.values() {
+            let mut n = (**x).clone();
+            n.columns.iter_mut().filter_map(|c| if let IndexKey::Expr(d) = &mut c.key { Some(d) } else { None }).chain(&mut n.predicate).for_each(|d| lost(d, &x.name));
+            cat.put_index(n);
+        }
+        for t in from.triggers.values() {
+            let mut n = (**t).clone();
+            n.when.iter_mut().for_each(|d| lost(d, &t.name));
+            cat.triggers.insert(n.oid, Arc::new(n));
+        }
+        for r in from.rules.values() {
+            let mut n = (**r).clone();
+            n.qual.iter_mut().chain(&mut n.actions).for_each(|d| lost(d, &r.name));
+            cat.rules.insert(n.oid, Arc::new(n));
+        }
+        for v in from.views.values() {
+            let mut n = (**v).clone();
+            lost(&mut n.query, &v.name);
+            cat.put_view(n);
+        }
+        for d in from.domains.values() {
+            let mut n = (**d).clone();
+            n.default.iter_mut().chain(n.checks.iter_mut().map(|c| &mut c.1)).for_each(|x| lost(x, &d.name));
+            cat.domains.insert(n.oid, Arc::new(n));
+        }
+        for f in from.functions.values().filter(|f| f.name.starts_with("fn_")) {
+            let mut n = (**f).clone();
+            n.defaults.iter_mut().flatten().for_each(|d| lost(d, &f.name));
+            if n.sql_body.is_some() {
+                n.uses = Arc::new(Decisions::broken(format!("{}: nobody can tell", f.name)));
+            }
+            cat.functions.insert(n.oid, Arc::new(n));
+        }
+        ctx.txn.borrow_mut().set_catalog_from(cat, &from)
+    })
+    .unwrap();
+    s.apply_commit().unwrap();
+}
+
+/// What needs a definition nobody can read is refused, and says whose it is: never as if there were nothing to check.
+/// Each can be made again, and dropped, without being usable first.
+#[test]
+fn a_definition_nobody_can_read_refuses_what_needs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = Engine::open(EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+    let mut s = eng.connect(1, "postgres", "postgres", "broken-test").unwrap();
+    s.query(
+        "CREATE ROLE app; CREATE TABLE pol (a int); INSERT INTO pol VALUES (1), (2); CREATE POLICY p ON pol USING (a = 1) WITH CHECK (a < 9);
+         ALTER TABLE pol ENABLE ROW LEVEL SECURITY; GRANT ALL ON pol TO app;
+         CREATE TABLE chk (a int CONSTRAINT c CHECK (a > 0)); INSERT INTO chk VALUES (1);
+         CREATE TABLE trg (a int); INSERT INTO trg VALUES (1);
+         CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+         CREATE TRIGGER w BEFORE INSERT OR UPDATE ON trg FOR EACH ROW WHEN (NEW.a > 5) EXECUTE FUNCTION tf();
+         CREATE TABLE def (a int DEFAULT 1 + 1, b int); CREATE TABLE gen (a int, g int GENERATED ALWAYS AS (a + 1) STORED);
+         CREATE TABLE idx (a int); CREATE UNIQUE INDEX i ON idx ((a + 1)) WHERE a > 0; CREATE VIEW v AS SELECT b FROM def;
+         CREATE TABLE rul (a int); CREATE RULE r AS ON INSERT TO rul WHERE NEW.a > 0 DO ALSO INSERT INTO def VALUES (NEW.a, 1);
+         CREATE DOMAIN dom AS int DEFAULT 1 + 1 CHECK (value > 0); CREATE TABLE dt (d dom, b int);
+         CREATE FUNCTION fn_arg(x int DEFAULT 1 + 1) RETURNS int LANGUAGE sql AS 'SELECT x';
+         CREATE FUNCTION fn_body() RETURNS int BEGIN ATOMIC SELECT 1; END",
+    )
+    .unwrap();
+    break_definitions(&mut s);
+    let mut wrong = Vec::new();
+    for (role, sql, whose) in [
+        ("app", "SELECT * FROM pol", "p"),
+        ("app", "INSERT INTO pol VALUES (1)", "p"),
+        ("app", "UPDATE pol SET a = 1", "p"),
+        ("app", "DELETE FROM pol", "p"),
+        ("app", "COPY pol TO STDOUT", "p"),
+        ("postgres", "INSERT INTO chk VALUES (1)", "c"),
+        ("postgres", "UPDATE chk SET a = -1", "c"),
+        ("postgres", "ALTER TABLE chk VALIDATE CONSTRAINT c, ALTER a TYPE bigint", "c"),
+        ("postgres", "INSERT INTO trg VALUES (1)", "w"),
+        ("postgres", "INSERT INTO trg VALUES (9)", "w"),
+        ("postgres", "UPDATE trg SET a = 9", "w"),
+        ("postgres", "INSERT INTO def (b) VALUES (1)", "def"),
+        ("postgres", "INSERT INTO gen (a) VALUES (1)", "gen"),
+        ("postgres", "UPDATE gen SET a = 2", "gen"),
+        ("postgres", "INSERT INTO idx VALUES (1)", "i"),
+        ("postgres", "REINDEX INDEX i", "i"),
+        ("postgres", "SELECT * FROM v", "v"),
+        ("postgres", "INSERT INTO v VALUES (1)", "v"),
+        ("postgres", "INSERT INTO rul VALUES (1)", "r"),
+        ("postgres", "SELECT 1::dom", "dom"),
+        ("postgres", "INSERT INTO dt VALUES (1, 1)", "dom"),
+        ("postgres", "SELECT fn_arg()", "fn_arg"),
+        ("postgres", "SELECT fn_body()", "fn_body"),
+        ("postgres", "SELECT * FROM fn_body()", "fn_body"),
+    ] {
+        s.query(&format!("SET ROLE {role}")).unwrap();
+        match s.query(sql) {
+            Ok(_) => wrong.push(format!("{sql}: went through")),
+            Err(e) if e.code == "55000" && e.detail.as_deref().is_some_and(|d| d.starts_with(&format!("{whose}: "))) => {}
+            Err(e) => wrong.push(format!("{sql}: {} {} {:?}", e.code, e.message, e.detail)),
+        }
+    }
+    s.query("RESET ROLE").unwrap();
+    let again = [
+        "ALTER POLICY p ON pol USING (a = 1) WITH CHECK (a < 9)",
+        "ALTER TABLE chk DROP CONSTRAINT c",
+        "ALTER TABLE chk ADD CONSTRAINT c CHECK (a > 0)",
+        "CREATE OR REPLACE TRIGGER w BEFORE INSERT OR UPDATE ON trg FOR EACH ROW WHEN (NEW.a > 5) EXECUTE FUNCTION tf()",
+        "ALTER TABLE def ALTER a SET DEFAULT 3",
+        "ALTER TABLE gen ALTER g SET EXPRESSION AS (a + 2)",
+        "DROP INDEX i",
+        "CREATE UNIQUE INDEX i ON idx ((a + 1)) WHERE a > 0",
+        "CREATE OR REPLACE VIEW v AS SELECT b FROM def",
+        "CREATE OR REPLACE RULE r AS ON INSERT TO rul WHERE NEW.a > 0 DO ALSO INSERT INTO def VALUES (NEW.a, 1)",
+        "ALTER DOMAIN dom DROP CONSTRAINT dom_check",
+        "ALTER DOMAIN dom SET DEFAULT 2",
+        "ALTER DOMAIN dom ADD CONSTRAINT dom_check CHECK (value > 0)",
+        "CREATE OR REPLACE FUNCTION fn_arg(x int DEFAULT 2) RETURNS int LANGUAGE sql AS 'SELECT x'",
+        "CREATE OR REPLACE FUNCTION fn_body() RETURNS int BEGIN ATOMIC SELECT 1; END",
+    ];
+    let works = [
+        "INSERT INTO chk VALUES (1)",
+        "INSERT INTO trg VALUES (1)",
+        "INSERT INTO def (b) VALUES (1)",
+        "INSERT INTO gen (a) VALUES (1)",
+        "INSERT INTO idx VALUES (1)",
+        "SELECT * FROM v",
+        "INSERT INTO rul VALUES (1)",
+        "INSERT INTO dt (b) VALUES (1)",
+        "SELECT fn_arg() + fn_body()",
+        "SET ROLE app; INSERT INTO pol VALUES (1); SELECT * FROM pol; RESET ROLE",
+    ];
+    let drops = [
+        "DROP POLICY p ON pol",
+        "ALTER TABLE chk DROP CONSTRAINT c",
+        "DROP TRIGGER w ON trg",
+        "ALTER TABLE def ALTER a DROP DEFAULT",
+        "ALTER TABLE gen DROP g",
+        "DROP INDEX i",
+        "DROP VIEW v",
+        "DROP RULE r ON rul",
+        "DROP TABLE dt",
+        "DROP DOMAIN dom",
+        "DROP FUNCTION fn_arg",
+        "DROP FUNCTION fn_body",
+        "DROP TABLE pol, chk, trg, def, gen, idx, rul",
+    ];
+    for sql in again.iter().chain(&works) {
+        if let Err(e) = s.query(sql) {
+            wrong.push(format!("made again: {sql}: {} {} {:?}", e.code, e.message, e.detail));
+        }
+    }
+    s.query("RESET ROLE").unwrap();
+    break_definitions(&mut s);
+    for sql in drops {
+        if let Err(e) = s.query(sql) {
+            wrong.push(format!("dropped: {sql}: {} {} {:?}", e.code, e.message, e.detail));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
