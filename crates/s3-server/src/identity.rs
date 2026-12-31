@@ -193,6 +193,11 @@ pub(crate) fn bounding(s: &Source) -> Arc<Policy> {
     s.doc.as_deref().and_then(parsed).unwrap_or_else(nothing)
 }
 
+/// Whether a stored identity policy can be read.
+pub(crate) fn reads(doc: &str) -> bool {
+    Policy::parse_identity(doc.as_bytes(), MAX_DOC).is_ok()
+}
+
 /// The identity policies of an IAM user (its own and its groups') and its permissions boundary.
 pub(crate) fn user_sources(store: &Store, account: &str, u: &iam::User) -> Result<(Vec<Source>, Option<Source>), StoreError> {
     let mut out = Vec::new();
@@ -400,7 +405,10 @@ fn resolved(store: &Store, k: &AccessKey) -> Result<Identity, StoreError> {
 
 fn session_policies(store: &Store, account: &str, s: &Session, into: &mut Vec<Arc<Policy>>) -> Result<(), StoreError> {
     if let Some(p) = &s.policy {
-        into.push(Policy::parse_identity(p.as_bytes(), MAX_SESSION_POLICY_BYTES).map(Arc::new).unwrap_or_else(|_| nothing()));
+        into.push(Policy::parse_identity(p.as_bytes(), MAX_SESSION_POLICY_BYTES).map(Arc::new).unwrap_or_else(|_| {
+            crate::stored::session();
+            nothing()
+        }));
     }
     for arn in &s.policy_arns {
         into.push(bound(store, account, arn)?);
@@ -416,19 +424,24 @@ impl Identity {
     /// What its own side says about `action` on `resource`. `level` says whether its roll
     /// permission level (account keys, control-plane roles) allows it.
     pub fn verdict(&self, action: &str, resource: &str, cond: &dyn crate::policy::Context, level: bool) -> IdVerdict {
+        self.verdict_on(action, resource.into(), cond, level)
+    }
+
+    /// [`Identity::verdict`], also on an access point and its bucket.
+    pub(crate) fn verdict_on(&self, action: &str, on: crate::policy::On<'_>, cond: &dyn crate::policy::Context, level: bool) -> IdVerdict {
         if self.dead {
             return IdVerdict { deny: true, ..Default::default() };
         }
         let mut v = IdVerdict { bounded: true, ..Default::default() };
         for p in &self.policies {
-            match p.decide(action, resource, cond) {
+            match p.decide(action, on, cond) {
                 Decision::Deny => return IdVerdict { deny: true, ..Default::default() },
                 Decision::Allow => v.allow = true,
                 Decision::None => {}
             }
         }
-        let boundaries = self.boundaries.iter().map(|p| p.decide(action, resource, cond));
-        for decision in boundaries.chain(self.session_policies.iter().map(|p| p.decide_session(action, resource, cond))) {
+        let boundaries = self.boundaries.iter().map(|p| p.decide(action, on, cond));
+        for decision in boundaries.chain(self.session_policies.iter().map(|p| p.decide_session(action, on, cond))) {
             match decision {
                 Decision::Deny => return IdVerdict { deny: true, ..Default::default() },
                 Decision::Allow => {}
