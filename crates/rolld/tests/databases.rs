@@ -339,7 +339,7 @@ async fn without_billing_every_account_has_one_plans_limits() {
     let rolld = start_with(home.path(), &[("ROLL_PRODUCTS", "sqlite,mysql,code"), ("ROLL_DATABASES_PLAN", "free"), ("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap())]).await;
     let (ada, bob, root) = (Person::new(&rolld, &outbox, "ada", false).await, Person::new(&rolld, &outbox, "bob", false).await, Person::new(&rolld, &outbox, "root", true).await);
     for (kind, most) in [("mysql", 10i64), ("sqlite", 100)] {
-        let catalog = code_sql::Db::open_sqlite(&home.path().join(format!("{kind}.db")), code_sql::SqliteOptions::default()).unwrap();
+        let catalog = code_sql::Db::open_sqlite(&home.path().join(format!("databases/{kind}.db")), code_sql::SqliteOptions::default()).unwrap();
         // Ada has as many as she may. (All but two of them are only in the catalog.)
         let first = ada.makes(kind).await;
         let more = "INSERT INTO databases (id, name, region, tenant, history_days, protected, size_bytes, created_ms, account) SELECT ?1, ?1, region, ?1, 0, 0, 0, created_ms, account FROM databases WHERE id = ?2";
@@ -363,7 +363,7 @@ async fn without_billing_every_account_has_one_plans_limits() {
                 let no = who.makes_no_more(kind).await;
                 assert_eq!(no, format!("an account may store 500 MB in roll {kind}, and this account's databases there store 500 MB: delete what isn't needed"));
                 let no = who.grows(kind, &id).await.unwrap_err();
-                assert!(no.contains(if kind == "sqlite" { "SQLITE_FULL" } else { "1114" }) && !no.contains("plan"), "{no}");
+                assert!(no.contains(if kind == "sqlite" { "the database may not grow any further" } else { "1114" }) && !no.contains("plan"), "{no}");
             } else {
                 assert_eq!(who.may_have(kind, &id).await, Value::Null);
                 who.grows(kind, &id).await.unwrap();
