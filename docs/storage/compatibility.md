@@ -972,6 +972,22 @@ deployment's (`account_id` in `GET /v1/storage`). Point a wildcard DNS name at r
 | Create/Get/Delete/ListAccessPointsForObjectLambda, Get/PutAccessPointConfigurationForObjectLambda, Put/Get/DeleteAccessPointPolicyForObjectLambda, GetAccessPointPolicyStatusForObjectLambda | ✅ see [Object Lambda](#object-lambda) |
 | Every other S3 Control operation (Batch Operations, Storage Lens, Multi-Region Access Points, account Public Access Block, …) | `NotImplemented` |
 
+**What is done to access points, in IAM policies.** roll decides by AWS's names for it in identity policies, but doesn't take a policy
+that has one yet, to save it or for a session; the next version does. Identity policies may then name AWS's actions (`s3:CreateAccessPoint`,
+`s3:DeleteAccessPoint`, `s3:PutAccessPointPolicy`, … and those `…ForObjectLambda`) as far as roll has the operation; a bucket's
+and an access point's own policy may not. How a statement is matched:
+
+- **It names the action:** about the access point's ARN (`arn:aws:s3:<region>:<account>:accesspoint/<name>`, or
+  `arn:aws:s3-object-lambda:…`), as on AWS. So `s3:DeleteAccessPoint` on a bucket's ARN says nothing. `s3:GetAccessPoint` goes by
+  the ARN too, which on AWS has no resource.
+- **It reaches the action through a wildcard** (`s3:*`, `s3:Delete*`, `*`) or as what `NotAction` leaves: an `Allow` is about the
+  bucket the access point is on, which on AWS it isn't; a `Deny` is about either, the bucket or the access point.
+- **`NotResource`** goes by the access point's ARN if the action is named, as on AWS, and by the bucket's if it's reached through a
+  wildcard, a `Deny` too: "everything but this bucket" leaves what is done to the bucket's access points allowed, which on AWS it
+  doesn't.
+
+Listing them has no resource: only `*` matches.
+
 **Requests through an access point** work on its bucket:
 - by ARN: aws-sdk-s3, boto3 and the AWS CLI turn `arn:aws:s3:<region>:<account>:accesspoint/<name>`
   into the host `<name>-<account>.<endpoint host>` (with AWS's own domain,

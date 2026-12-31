@@ -216,6 +216,16 @@ impl Signed {
     }
 }
 
+impl Signed {
+    /// Whether the user may delete access point `name` of `bucket` (`object_lambda`: an Object Lambda one), as S3 Control asks it.
+    pub fn may_delete_access_point(&self, server: &Arc<Server>, from: Origin<'_>, bucket: &str, name: &str, object_lambda: bool) -> Result<(), ConsoleError> {
+        use crate::accesspoint::{ap_arn, olap_arn};
+        let (action, arn) = if object_lambda { ("s3:DeleteAccessPointForObjectLambda", olap_arn as fn(&str, &str, &str) -> String) } else { ("s3:DeleteAccessPoint", ap_arn as _) };
+        let point = arn(&server.cfg.region, self.account(), name);
+        self.ctx(server, from).require_identity_on(action, Some(bucket), Some(&point), false).map_err(|_| ConsoleError::new(403, "AccessDenied", format!("User: {} is not authorized to perform: {action} on resource: {point}", self.identity.caller_arn)))
+    }
+}
+
 /// Who an IAM call from the dashboard acts as.
 pub enum Caller<'a> {
     /// The operator: the account's root user.

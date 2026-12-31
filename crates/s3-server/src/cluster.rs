@@ -633,6 +633,7 @@ impl StorageNode {
             s.tenures += 1;
         }
         info!(epoch = tenure.epoch, standby = hot, took_ms = started.elapsed().as_millis() as u64, "storage: this node owns the metadata");
+        crate::stored::say(&tenure.store);
         tokio::spawn(self.clone().hold(tenure, guard));
         Ok(())
     }

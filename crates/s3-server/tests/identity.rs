@@ -330,6 +330,54 @@ async fn certificates_and_ssh_keys() {
     root.ok(&e, &[("Action", "DeleteUser"), ("UserName", "alice")]).await;
 }
 
+/// What a policy says of an access point holds for S3 Control's delete and for the simulator alike.
+#[tokio::test]
+async fn policies_about_access_points() {
+    let e = env().await;
+    let (t, root, acct) = (&e.t, Creds::root(), e.account());
+    t.client.create_bucket().bucket("doors").send().await.unwrap();
+    let by_root = control_client(t.port, ACCESS, SECRET);
+    let alice = user(&e, "alice").await;
+    let by_alice = control_client(t.port, &alice.0, &alice.1);
+    let (all, bucket) = ("*", "arn:aws:s3:::doors");
+    let (reader, other) = (format!("arn:aws:s3:{REGION}:{acct}:accesspoint/reader"), format!("arn:aws:s3:{REGION}:{acct}:accesspoint/other"));
+    const DELETE: &str = "s3:DeleteAccessPoint";
+    for (statements, decision) in [
+        (vec![("Allow", DELETE, reader.as_str())], "allowed"),
+        (vec![("Allow", DELETE, bucket)], "implicitDeny"),
+        (vec![("Allow", "s3:*", bucket)], "allowed"),
+        (vec![("Allow", "s3:*", &reader)], "implicitDeny"),
+        (vec![("Allow", "s3:*", all), ("Deny", DELETE, &reader)], "explicitDeny"),
+        (vec![("Allow", "s3:*", all), ("Deny", "s3:Delete*", &reader)], "explicitDeny"),
+        (vec![("Allow", "s3:*", all), ("Deny", "s3:*", bucket)], "explicitDeny"),
+        (vec![("Allow", "s3:*", all), ("Deny", DELETE, &other)], "allowed"),
+    ] {
+        let _ = by_root.create_access_point().account_id(&acct).name("reader").bucket("doors").send().await;
+        let doc = json!({ "Version": "2012-10-17", "Statement": statements.iter().map(|(effect, action, on)| json!({ "Effect": effect, "Action": action, "Resource": on })).collect::<Vec<_>>() }).to_string();
+        // One that names the action is read, and not taken by the API yet.
+        let put = [("Action", "PutUserPolicy"), ("UserName", "alice"), ("PolicyName", "points"), ("PolicyDocument", doc.as_str())];
+        if doc.contains(DELETE) {
+            assert_eq!(root.fail(&e, &put).await.1, "MalformedPolicyDocument", "{doc}");
+            let (acct, doc) = (acct.clone(), doc.clone());
+            let write = move |tx: &s3_store::iam::Iam<'_>| {
+                let mut u: s3_store::iam::User = tx.get(&acct, s3_store::iam::kind::USER, "alice")?.unwrap();
+                u.policies.insert("points".into(), doc);
+                tx.put(&acct, s3_store::iam::kind::USER, "alice", &u)
+            };
+            t.store.iam_write(write).await.unwrap();
+        } else {
+            root.ok(&e, &put).await;
+        }
+        let source = format!("arn:aws:iam::{acct}:user/alice");
+        let body = root.ok(&e, &[("Action", "SimulatePrincipalPolicy"), ("PolicySourceArn", &source), ("ActionNames.member.1", DELETE), ("ResourceArns.member.1", &reader)]).await;
+        let said = list(&result(&body, "SimulatePrincipalPolicy")["EvaluationResults"]).remove(0);
+        assert_eq!(said["EvalDecision"], decision, "simulated: {doc}");
+        assert_eq!(list(&said["MatchedStatements"]).is_empty(), decision == "implicitDeny", "{doc}: {said}");
+        let done = by_alice.delete_access_point().account_id(&acct).name("reader").send().await;
+        assert_eq!(done.is_ok(), decision == "allowed", "deleted: {doc}: {done:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_policy_simulator_decides_as_requests_are_decided() {
     let e = env().await;
