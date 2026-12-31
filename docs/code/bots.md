@@ -2663,10 +2663,15 @@ rollback or a restart that loses the setting leaves no running full-access turn 
 node that starts with it off sends `bot.lower` to every such turn once (`Code::start_bot_guards`;
 one whose daemon doesn't answer stays guarded, its outside text waiting for its lowering). A node
 that starts with it off keeps when it first did (`code_migrations`: `bots_full_access_seen_off`);
-on again, every turn that started since holds outside text for good (what it read while off
-wasn't all kept), and a chat going on from one says once that a fresh one runs in full access
-(`bots::lower::switch_seen`). With it off and no such turn, every path is as it was before
-any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
+on again, every turn that ran since holds outside text for good, whenever it started (what it read
+while off wasn't all kept), what it remembered since is untrusted unless an admin confirmed it, and
+a chat going on from one says once that a fresh one runs in full access
+(`bots::lower::switch_seen`). **Switching it on a fleet** takes two rules: give every node the new
+setting before you call it switched, and let the last node that opens be one that has it on. While
+some node is known to have it off, no turn starts in full access anywhere (a warning in the log
+says so), and that ends only when a node opens with it on: a node that opened last with it off and
+then went away for good keeps full access off until any other is restarted with it on. With it off
+and no such turn, every path is as it was before any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
 threads and forks, the home's move, the registry's refusal, roll's words for a turn's failures)
 runs (`bots::lower::active`, roll-access's `GrantEvents::lowering`). The daemon doesn't know the switch: what it does new (a lower mode reaching a
 running session and its agents, a steering restart on a mode change, a fork's cap, an answer's
