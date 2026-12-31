@@ -58,3 +58,35 @@ async fn who_asks_while_a_node_goes_is_answered() {
     println!("ASKS {} of 40 were stored, and their clients don't know: {lost:#?}", lost.len());
     assert!(lost.iter().all(|(waited, _)| *waited >= GRACE / 2), "{lost:#?}");
 }
+
+/// Commands that take a second, one after the other: whoever's is running when the last step of a node that goes begins has the rest
+/// of it, half of the node's time, for the answer. (rv-wire's. Stored or not: it was surely running, and the database's node may end
+/// it when its client goes.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_that_runs_when_a_nodes_last_step_begins_is_answered() {
+    let (_w, mut all, id, url) = patient_pair("mysql_runs_going").await;
+    let at = owner(&all, &id).await;
+    let mut clients = Vec::new();
+    for n in 0..10 {
+        clients.push((n, all[at].node.connect(&url).await.unwrap()));
+    }
+    let leaves = all.remove(at);
+    let asks = clients.into_iter().map(|(n, mut c)| async move {
+        // At any moment some begin, and some end.
+        sleep(MS * 100 * n as u32).await;
+        for row in n * 1000.. {
+            let asked = Instant::now();
+            if let Err(e) = c.query_drop(format!("INSERT INTO t SELECT {row} + SLEEP(1)")).await {
+                return Some((asked.elapsed(), e.to_string()));
+            }
+            sleep(MS * 100).await;
+        }
+        None
+    });
+    let (of, ()) = tokio::join!(futures::future::join_all(asks), leaves.leave());
+    // (One that asks on a connection that had ended hears so at once. And 1053 is an answer: the command failed.)
+    let ran = |waited: &Duration, e: &str| *waited > MS * 300 && *waited < GRACE / 2 && !e.contains("1053");
+    let cut: Vec<_> = of.into_iter().flatten().filter(|(waited, e)| ran(waited, e)).collect();
+    println!("CUT {} of 10 while their command ran: {cut:#?}", cut.len());
+    assert!(cut.is_empty(), "{cut:#?}");
+}
