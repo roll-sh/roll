@@ -8,6 +8,7 @@
 // It needs playwright-core (`npm i --prefix /tmp/roll-pw playwright-core`, or run it with
 // `npx -p playwright-core node …`) and Google Chrome. PNGs go to /tmp/roll-dash-shots, WebPs to
 // src/assets/marketing/dash-<name>.webp (cwebp). `deploy [dark-3…]` renders the home page's hero.
+// `orders [dark-shop…]` renders the proposal's (components/marketing/home-next/).
 // `probe <path>` renders one page and lists what it asked for that the fixtures don't answer.
 
 import { execFileSync } from "node:child_process";
@@ -51,7 +52,7 @@ async function open(browser, shot, unmatched) {
   // The day stands still, so no clock or count is caught between two digits.
   await ctx.clock.setFixedTime(NOW * 1000);
   await ctx.addInitScript(standInAcme);
-  if (shot.init) await ctx.addInitScript(shot.init);
+  if (shot.init) await ctx.addInitScript(shot.init, shot.arg);
   await ctx.route(`${API}/**`, (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -119,6 +120,9 @@ try {
   } else if (first === "deploy") {
     const { deploymentShots } = await import("./deploy.mjs");
     for (const shot of deploymentShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);
+  } else if (first === "orders") {
+    const { orderShots } = await import("./orders.mjs");
+    for (const shot of orderShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);
   } else {
     const names = first ? [first, ...rest] : Object.keys(SHOTS);
     for (const name of names) await shoot(browser, name, SHOTS[name]);

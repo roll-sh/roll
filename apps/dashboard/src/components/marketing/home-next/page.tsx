@@ -1,0 +1,21 @@
+import { End } from "./end";
+import { Grid } from "./grid";
+import { Hero } from "./hero";
+import { Night } from "./night";
+import { Preview } from "./preview";
+import { Price } from "./price";
+import "./next.css";
+
+/** The proposal for the home page, beside today's at `/` (routes/next.tsx). One shop goes through it: built, changed, broken at night, paid for. */
+export function NextHome() {
+  return (
+    <>
+      <Hero />
+      <Grid />
+      <Preview />
+      <Night />
+      <Price />
+      <End />
+    </>
+  );
+}
