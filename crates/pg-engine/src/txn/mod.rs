@@ -6316,18 +6316,28 @@ impl TxnState {
 
     /// CHECK_FOR_INTERRUPTS: a cancel, or the transaction's timeout (which ends the session).
     pub fn check_cancel(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            // (ProcessInterrupts: a termination, or a client that is gone, before a cancel.)
-            return Err(crate::exec::client_end().map_or_else(
-                || Error::new(code::QUERY_CANCELED, "canceling statement due to user request"),
-                |end| end.error,
-            ));
-        }
-        if self.limits.deadline().is_some_and(|d| Instant::now() >= d) {
-            return Err(locks::transaction_timeout());
-        }
-        Ok(())
+        interrupted(&self.cancel, &self.limits)
     }
+
+    /// `check_cancel` for who holds the transaction meanwhile: a write that goes on for long.
+    pub(crate) fn interrupts(&self) -> impl Fn() -> Result<()> + use<> {
+        let (cancel, limits) = (self.cancel.clone(), self.limits.clone());
+        move || interrupted(&cancel, &limits)
+    }
+}
+
+fn interrupted(cancel: &AtomicBool, limits: &limits::Limits) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        // (ProcessInterrupts: a termination, or a client that is gone, before a cancel.)
+        return Err(crate::exec::client_end().map_or_else(
+            || Error::new(code::QUERY_CANCELED, "canceling statement due to user request"),
+            |end| end.error,
+        ));
+    }
+    if limits.deadline().is_some_and(|d| Instant::now() >= d) {
+        return Err(locks::transaction_timeout());
+    }
+    Ok(())
 }
 
 /// The name of a system catalog whose rows are locked (lock waits' messages).

@@ -263,7 +263,7 @@ impl Gathered {
         })?);
         self.entries.data.clear();
         self.entries.ents.clear();
-        if self.entries.sized {
+        if self.keys.is_empty() {
             return Ok(());
         }
         self.key_runs.push(write_keys(dir, &mut self.keys)?);
@@ -329,13 +329,13 @@ impl MeasureKeys {
     }
 
     /// The btree's pages, and its leaves summarized (`vacuum::btree_pages_est`).
-    pub(super) fn pages(mut self, bix: &BoundIndex, types: &[DataType]) -> Result<(i32, crate::exec::sizing::btest::BtEst)> {
+    pub(super) fn pages(mut self, bix: &BoundIndex, types: &[DataType], check: &dyn Fn() -> Result<()>) -> Result<(i32, crate::exec::sizing::btest::BtEst)> {
         if self.runs.is_empty() {
             return Ok(super::vacuum::btree_pages_est(bix, types, &mut self.keys));
         }
         super::vacuum::sort_measure_keys(&mut self.keys);
         let n = self.keys.len() + self.runs.iter().map(|r| r.n).sum::<usize>();
-        pages_of_runs(bix, types, vec![std::mem::take(&mut self.keys)], &self.runs, n)
+        pages_of_runs(bix, types, vec![std::mem::take(&mut self.keys)], &self.runs, n, check)
     }
 }
 
@@ -346,13 +346,22 @@ fn pages_of_runs(
     keys: Vec<Vec<super::vacuum::MeasureKey>>,
     runs: &[RunFile],
     n: usize,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<(i32, crate::exec::sizing::btest::BtEst)> {
     let err = std::cell::RefCell::new(None);
     let mut lists: Vec<Box<dyn Iterator<Item = super::vacuum::MeasureKey>>> = keys.into_iter().map(|k| Box::new(k.into_iter()) as Box<dyn Iterator<Item = _>>).collect();
     for r in runs {
         lists.push(key_run(r, &err)?);
     }
-    let r = super::vacuum::btree_pages_sorted(bix, types, merge_runs(lists), n);
+    let (mut seen, stopped) = (0u32, &err);
+    let keys = merge_runs(lists).map_while(|k| match every_so_often(&mut seen, check) {
+        Ok(()) => Some(k),
+        Err(e) => {
+            *stopped.borrow_mut() = Some(e);
+            None
+        }
+    });
+    let r = super::vacuum::btree_pages_sorted(bix, types, keys, n);
     match err.into_inner() {
         Some(e) => Err(e),
         None => Ok(r),
@@ -490,9 +499,19 @@ impl Source<'_> {
     }
 }
 
+/// Looks for a cancel at every 4,096th entry of a merge: it goes on for as long as the build's scan did.
+#[inline]
+fn every_so_often(n: &mut u32, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    *n = n.wrapping_add(1);
+    match n.is_multiple_of(4096) {
+        true => check(),
+        false => Ok(()),
+    }
+}
+
 /// The sources' entries merged in key order, each given to `f` (sort words, key, the row's
-/// part of it, size).
-fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], RowPart, u32) -> Result<()>) -> Result<()> {
+/// part of it, size). `check`: `every_so_often`.
+fn merge_entries(mut srcs: Vec<Source<'_>>, check: &dyn Fn() -> Result<()>, f: &mut dyn FnMut([u64; 2], &[u8], RowPart, u32) -> Result<()>) -> Result<()> {
     srcs.retain(|s| s.head().is_some());
     let less = |srcs: &[Source<'_>], a: usize, b: usize| {
         let (x, y) = (srcs[a].head().unwrap(), srcs[b].head().unwrap());
@@ -520,7 +539,9 @@ fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], R
     for i in (0..heap.len() / 2).rev() {
         sift(&srcs, &mut heap, i);
     }
+    let mut n = 0u32;
     while let Some(&top) = heap.first() {
+        every_so_often(&mut n, check)?;
         {
             let (w, k, row) = srcs[top].head().unwrap();
             f(w, k, row, srcs[top].size())?;
@@ -595,9 +616,9 @@ fn duplicate_in(sorted: &[Entries]) -> Option<&[u8]> {
 }
 
 /// `duplicate_in` over spilled runs too: the entries stream by, the last checked one copied.
-fn duplicate_in_runs(srcs: Vec<Source<'_>>) -> Result<Option<Vec<u8>>> {
+fn duplicate_in_runs(srcs: Vec<Source<'_>>, check: &dyn Fn() -> Result<()>) -> Result<Option<Vec<u8>>> {
     let mut d = Dups::default();
-    merge_entries(srcs, &mut |w, k, row, _| {
+    merge_entries(srcs, check, &mut |w, k, row, _| {
         d.push(w, k, row);
         Ok(())
     })?;
@@ -1364,8 +1385,9 @@ impl SerialBuild {
                 false => d.put_runs(&start, &sorted, &runs, measure.as_mut(), &mut ()),
             }
         } else if self.stored || self.unique {
+            let check = d.ctx.interrupts();
             let mut txn = d.ctx.txn.borrow_mut();
-            merge_entries(sources(&sorted, &runs)?, &mut |w, k, row, size| {
+            merge_entries(sources(&sorted, &runs)?, &check, &mut |w, k, row, size| {
                 let at = k.len() - row.tail;
                 if self.unique {
                     dups.push(w, k, row);
@@ -1752,7 +1774,7 @@ impl Ddl<'_, '_> {
         progress.scanned_all(tuples as u64);
         let (pages, est) = match key_runs.is_empty() {
             true => super::vacuum::btree_pages_sorted(bix, &plan.ix_types, merge_sorted(keys), tuples),
-            false => pages_of_runs(bix, &plan.ix_types, keys, &key_runs, tuples)?,
+            false => pages_of_runs(bix, &plan.ix_types, keys, &key_runs, tuples, &|| self.ctx.check_now())?,
         };
         drop(key_runs);
         if ix.method == "btree" {
@@ -1978,10 +2000,11 @@ impl Ddl<'_, '_> {
             true => Err(crate::error::internal("a unique index build's duplicate")),
             false => Ok(()),
         };
+        let check = self.ctx.interrupts();
         if !runs.is_empty() {
             let mut srcs = Some(sources(sorted, runs)?);
             return self.ctx.txn.borrow_mut().put_index_run(start, &mut |emit| {
-                merge_entries(srcs.take().expect("one merge"), &mut |w, k, row, size| {
+                merge_entries(srcs.take().expect("one merge"), &check, &mut |w, k, row, size| {
                     let tail = row.tail;
                     seen.push(w, k, row);
                     if let Some(m) = measure.as_deref_mut() {
@@ -1994,6 +2017,7 @@ impl Ddl<'_, '_> {
         }
         self.ctx.txn.borrow_mut().put_index_run(start, &mut |emit| {
             let mut at = vec![0usize; sorted.len()];
+            let mut n = 0u32;
             // (Whether source `a`'s current entry sorts before source `b`'s.)
             let before = |at: &[usize], a: usize, b: usize| {
                 let (x, y) = (sorted[a].ents[at[a]], sorted[b].ents[at[b]]);
@@ -2023,6 +2047,7 @@ impl Ddl<'_, '_> {
                 });
                 let mut i = at[m];
                 loop {
+                    every_so_often(&mut n, &check)?;
                     let x = e.ents[i];
                     // (The entries lie in the rows' order, read here in their keys': fetched some ahead.)
                     if let Some(&y) = e.ents.get(i + 12) {
@@ -2055,7 +2080,7 @@ impl Ddl<'_, '_> {
     fn unique_check(&self, t: &Table, bix: &BoundIndex, ix: &Index, sorted: &[Entries], runs: &[RunFile]) -> Result<()> {
         let first = match runs.is_empty() {
             true => duplicate_in(sorted).map(<[u8]>::to_vec),
-            false => duplicate_in_runs(sources(sorted, runs)?)?,
+            false => duplicate_in_runs(sources(sorted, runs)?, &self.ctx.interrupts())?,
         };
         let Some(first) = first else { return Ok(()) };
         Err(self.duplicate_of(t, bix, ix, &first))

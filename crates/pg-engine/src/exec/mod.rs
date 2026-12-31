@@ -744,6 +744,14 @@ pub struct RoutesNow {
     pub found: HashMap<u64, Vec<Rc<crate::sql::plan::PartLeaf>>>,
 }
 
+/// statement_timeout is over.
+fn timed_out(deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(d) if Instant::now() > d => Err(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout")),
+        _ => Ok(()),
+    }
+}
+
 /// Everything a statement's execution needs.
 pub struct ExecCtx<'a> {
     pub txn: &'a RefCell<Txn>,
@@ -2083,15 +2091,16 @@ impl<'a> ExecCtx<'a> {
     #[inline(never)]
     pub(crate) fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
-        if let Some(d) = self.deadline
-            && Instant::now() > d
-        {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to statement timeout",
-            ));
+        timed_out(self.deadline)
+    }
+
+    /// `check_now` for who holds the transaction meanwhile (`Txn::interrupts`).
+    pub(crate) fn interrupts(&self) -> impl Fn() -> Result<()> + use<> {
+        let (txn, deadline) = (self.txn.borrow().interrupts(), self.deadline);
+        move || {
+            txn()?;
+            timed_out(deadline)
         }
-        Ok(())
     }
 
     pub fn param(&self, i: usize) -> Result<Value> {

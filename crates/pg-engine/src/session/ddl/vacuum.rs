@@ -2696,7 +2696,7 @@ impl Ddl<'_, '_> {
                     Some(n) => n.min(i32::MAX as u64) as i32,
                     None if own => 0,
                     None => {
-                        let (pages, est) = ix.keys.pages(&ix.bix, &ix.types)?;
+                        let (pages, est) = ix.keys.pages(&ix.bix, &ix.types, &|| self.ctx.check_now())?;
                         if ix.bix.index.method == "btree" {
                             crate::exec::sizing::btree_estimated(t.oid, ix.bix.index.oid, est, db);
                         }
