@@ -2442,12 +2442,21 @@ mod tests {
         let others = roll_keyshares::split(b"another-fake-key-for-the-rolld-test-111", 3, 2).unwrap();
         let set = roll_secrets::unseal::Sealed::set_hex(&roll_keyshares::Share::parse(1, &shares[0]).unwrap().set);
         let home = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let home_arg = home.path().display().to_string();
-        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", &format!("127.0.0.1:{port}"), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2:{}", roll_keyshares::deployment_key_check(KEY))]);
+        let (home_arg, addrs) = (home.path().display().to_string(), home.path().join("addrs.json"));
+        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", "127.0.0.1:0", "--addr-file", &addrs.display().to_string(), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2:{}", roll_keyshares::deployment_key_check(KEY))]);
         // Its own runtime: rolld's startup isn't a Send future.
         std::thread::spawn(move || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(run_with(args)));
-        let (http, api) = (reqwest::Client::new(), format!("http://127.0.0.1:{port}"));
+        let mut api = String::new();
+        for _ in 0..400 {
+            if let Ok(a) = std::fs::read(&addrs) {
+                api = format!("http://{}", serde_json::from_slice::<serde_json::Value>(&a).unwrap()["api"].as_str().unwrap());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!api.is_empty(), "the sealed API didn't come up");
+        // (A connection waits in the listener's backlog while the products start.)
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap();
         let status = async |path: &str| http.get(format!("{api}{path}")).send().await.map_or(0, |r| r.status().as_u16());
         let give = async |share: &str| -> serde_json::Value { http.post(format!("{api}/v1/secrets/unseal")).json(&serde_json::json!({ "share": share })).send().await.unwrap().json().await.unwrap() };
         let mut up = false;
