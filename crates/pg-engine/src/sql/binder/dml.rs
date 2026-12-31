@@ -2404,9 +2404,11 @@ impl Binder<'_, '_> {
                 })?;
                 self.literal_domain_check(&lit, out, c.domain)?
             } else {
+                // (Through a view the scope has the view's columns, in its order.)
+                let at = view.and_then(|v| v.cols.iter().position(|c| c.name == rt.name)).unwrap_or(col);
                 let base = match prior {
                     Some(p) => sets.remove(p).1,
-                    None => self.level().scope.rels[tgt].cols[col].expr.clone(),
+                    None => self.level().scope.rels[tgt].cols[at].expr.clone(),
                 };
                 self.in_clause(Clause::UpdateSet, |b| {
                     b.assign_path(base, &rt.indirection, e, &c.name, rt.location)
