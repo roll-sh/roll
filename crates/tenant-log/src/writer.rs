@@ -18,8 +18,11 @@ use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
-/// Stored frames kept in memory for all tenants, so that closing one doesn't read them back.
-const KEEP: usize = 16 << 20;
+/// Stored frames kept in memory for all tenants, so that a flush or a close, which moves them to objects of the tenant's own, doesn't
+/// read them back.
+const KEEP: usize = 64 << 20;
+/// Of pieces up to this size only: each spares a request, and one of megabytes would take the room of hundreds.
+const KEEP_EACH: usize = 64 << 10;
 
 /// The node's log. One a process, shared by the products. Does nothing while nothing is appended.
 pub struct Log {
@@ -869,7 +872,7 @@ impl Inner {
                             && let Ok(l) = self.local(&b.id, b.handle)
                         {
                             let place = Place::Segment { log: log.to_string(), seq, at: e.at };
-                            l.stored(Piece { first: b.first, last: b.last, ms: b.ms, bytes: b.raw.len() as u64, place, kept: Kept::new(&b.raw, kept, KEEP) });
+                            l.stored(Piece { first: b.first, last: b.last, ms: b.ms, bytes: b.raw.len() as u64, place, kept: (b.raw.len() <= KEEP_EACH).then(|| Kept::new(&b.raw, kept, KEEP)).flatten() });
                         }
                         if current {
                             self.block.entry(b.id.clone()).or_default().push((seq, e));

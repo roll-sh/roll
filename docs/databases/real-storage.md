@@ -77,18 +77,23 @@ Requests and dollars are what S3 would count; the times are this machine's, not 
 those that do. Its $0.40 for a wake is the log's part alone; with the first row it's $1.20 to $2.95. (The small mysql
 database costs more because each wake here also commits 4 KB, which the next ones replay.)
 
-**What closing costs.** The log keeps 16 MB of what was committed, for all databases of a node, so that closing one needn't read
-its history back out of the shared segments. Beyond that each commit costs a GET at the close. 64 sqlite databases that
+**What closing costs.** The log keeps 64 MB of what was committed, for all databases of a node and both products together, so that
+flushing or closing one needn't read its history back out of the shared segments: pieces of up to 64 KB, one for each segment that a
+database has frames in. Beyond that each costs a GET. This was measured while it still kept 16 MB, pieces of any size: 64 sqlite databases that
 had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 for a million commits: five times what
 the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, some 250 small commits each) took
 0.7.
 
-Nothing changes for that now (decided 2026-12-27). Both products store their state before a close, so what is read back is
-only for the history. **Calculated** from the numbers above, for commits of 6.2 KB, not measured:
+The 64 MB are since 2026-12-31, because of the time it takes: databases that move to another node keep their clients waiting while they
+close. In a test with storage that takes 20 ms, 140 mysql databases with 450 small commits each, closed at once on two cores, took
+4.0 s with 29,000 GETs, and 0.7 s when all of it was in memory.
+
+Both products store their state before a close, so what is read back is only for the history. **Calculated** from the numbers above,
+for commits of 6.2 KB, not measured:
 
 - *What it is worth.* $0.40 once for a million such commits, whose history costs $0.14 to store, every month.
-- *If it ever shows on a bill:* write history out early, once the 16 MB are full. One PUT costs as much as 12.5 GETs. With 64 busy
-  databases on a node it would hold some 40 commits: $0.12 a million. From about 200 on it holds 13 or fewer and gains
+- *If it ever shows on a bill:* write history out early, once the 64 MB are full. One PUT costs as much as 12.5 GETs. With 64 busy
+  databases on a node it would hold some 160 commits: $0.03 a million. From about 800 on it holds 13 or fewer and gains
   nothing, so there it has to stay as it is.
 - *Not worth it:* one ranged read for neighbours in a segment (a database usually has one piece in each), and
   closing the databases of a segment together ($0.006 a million, but only when a node shuts down). Leaving the
