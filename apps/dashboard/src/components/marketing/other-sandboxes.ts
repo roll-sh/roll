@@ -1,4 +1,4 @@
-import { SANDBOX_RATE } from "@/lib/marketing";
+import { HOURS_A_MONTH } from "@/lib/sandbox-sizes";
 
 /**
  * What 2 vCPUs and 4 GB cost an hour elsewhere: list prices, read on each provider's own page on
@@ -10,5 +10,5 @@ export const OTHER_SANDBOXES = [
   { name: "Modal", hourly: (0.00003942 + 4 * 0.00000667) * 3600, url: "https://modal.com/pricing" },
 ];
 
-/** How many of roll's hours, disk included, one of theirs pays for. */
-export const timesOurs = (hourly: number) => Math.floor(hourly / SANDBOX_RATE.running.price_usd);
+/** A month that never sleeps, at an hour's price. */
+export const allMonth = (hourly: number) => `$${(hourly * HOURS_A_MONTH).toFixed(2)}`;

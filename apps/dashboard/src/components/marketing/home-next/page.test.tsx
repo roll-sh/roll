@@ -57,17 +57,15 @@ test("the night plays to the morning, and the fix goes live on a person's yes", 
 test("the shop's month adds up, and every other price is counted the same way", () => {
   render(<Price />);
   const total = screen.getByLabelText("Estimated monthly cost");
-  const month = (name: string, i = 0) => screen.getAllByText(name)[i].closest("div");
-  expect(total).toHaveTextContent("$3.20");
-  expect(screen.getByText(/The same month/)).toHaveTextContent("$86.59");
+  const month = (name: string) => screen.getByRole("link", { name }).closest("div");
+  expect(total).toHaveTextContent("$1.15");
   fireEvent.click(screen.getByRole("button", { name: "Asleep" }));
-  expect(total).toHaveTextContent("$2.05");
+  expect(total).toHaveTextContent("$0.00");
   expect(month("E2B")).toHaveTextContent("$0.00");
   fireEvent.click(screen.getByRole("button", { name: "24/7" }));
-  expect(total).toHaveTextContent("$6.87");
+  expect(total).toHaveTextContent("$4.82");
   expect(month("E2B")).toHaveTextContent("$120.89");
-  expect(month("GitHub")).toHaveTextContent("$57.78");
-  expect(month("Instabox")).toHaveTextContent("$1.60");
+  expect(month("Modal")).toHaveTextContent("$173.71");
 });
 
 test("what somebody wants built is in the line their agent gets", async () => {

@@ -8,11 +8,11 @@ import { BOTS } from "../bots";
 import { useInView, useSeen } from "../in-view";
 import { H2, WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
-import { CHANGES, CI, CI_COUNTED, SANDBOXES, SANDBOX_HOUR, usd } from "./rates";
+import { OTHER_SANDBOXES } from "../other-sandboxes";
 
 const PRESETS = [["Asleep", 0], ["40 h a week", WORK_HOURS_A_MONTH], ["24/7", HOURS_A_MONTH]] as const;
-const [ROLL_CI] = CI;
-const GITHUB = CI.find((p) => p.name === "GitHub")!;
+const SANDBOX_HOUR = SANDBOX_RATE.running.price_usd;
+const usd = (n: number) => `$${n.toFixed(2)}`;
 /** A GB of disk for a month: what sleep costs past the plan's free disk. */
 const diskGb = formatMonthly(SANDBOX_RATE.stopped.price_usd / 8);
 
@@ -45,8 +45,6 @@ export function Price() {
   const [hours, setHours] = useState(WORK_HOURS_A_MONTH);
   const awake = useAwake(hours / HOURS_A_MONTH, inView && !reduced);
   const bot = hours * SANDBOX_HOUR;
-  const total = bot + ROLL_CI.month;
-  const elsewhere = hours * SANDBOXES[0].hourly + GITHUB.month;
 
   return (
     <section ref={section} id="pricing" className="relative scroll-mt-16 overflow-hidden border-t border-line">
@@ -76,10 +74,20 @@ export function Price() {
               </button>
             ))}
           </div>
-          <p className="mt-10 text-[16px] text-muted sm:text-[18px]">
-            The same month on E2B and GitHub: <b className="font-medium text-fg tabular-nums">{usd(elsewhere)}</b>
-          </p>
-          <p className="mt-2 max-w-lg text-[14px] text-pretty text-muted">
+          <h3 className="mt-10 text-[16px] text-muted sm:text-[18px]">The same bot elsewhere</h3>
+          <dl className="mt-3 grid max-w-xl grid-cols-3 gap-2">
+            {OTHER_SANDBOXES.map(({ name, url, hourly }) => (
+              <div key={name}>
+                <dt>
+                  <a href={url} target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 rounded-sm text-[14px] text-muted hover:text-fg ${FOCUS}`}>
+                    {name} <ArrowUpRight aria-hidden className="size-3.5" strokeWidth={1.5} />
+                  </a>
+                </dt>
+                <dd className="text-[22px] font-semibold tracking-[-0.03em] tabular-nums sm:text-[26px]">{usd(hours * hourly)}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-5 max-w-lg text-[14px] text-pretty text-muted">
             Databases and AI models aren’t in this.{hours === HOURS_A_MONTH && " Awake all month needs Pro, $20 a month with $20 of usage included."}
           </p>
         </div>
@@ -95,60 +103,33 @@ export function Price() {
           <div className="hn-receipt">
             <p className="hn-receipt-top"><b>The lamp shop</b><span>one month</span></p>
             <dl>
-              <Row what="A bot in its sandbox" small={`${hours} h at $${SANDBOX_HOUR.toFixed(4)}`}>{usd(bot)}</Row>
-              <Row what="The bot asleep" small={`${HOURS_A_MONTH - hours} h`}>free</Row>
-              <Row what={`Testing ${CHANGES} changes`} small={`${Math.round(CI_COUNTED.needed)} minutes each`}>{usd(ROLL_CI.month)}</Row>
+              <Row what="A bot in its sandbox" small={`2 vCPU, 4 GB RAM, awake ${hours} hours`}>{usd(bot)}</Row>
+              <Row what="The bot asleep" small={`${HOURS_A_MONTH - hours} hours`}>free</Row>
               <Row what="The shop itself" small={`up to $${APPS_FREE_USD} a month`}>free</Row>
               <div className="hn-total">
                 <dt>Total</dt>
-                <dd className="tabular-nums"><output aria-label="Estimated monthly cost">{usd(total)}</output></dd>
+                <dd className="tabular-nums"><output aria-label="Estimated monthly cost">{usd(bot)}</output></dd>
               </div>
             </dl>
           </div>
         </div>
       </div>
-      <Counted hours={hours} />
+      <Counted />
     </section>
   );
 }
 
-function Prices({ title, of }: { title: string; of: { name: string; url?: string; cost: string }[] }) {
-  return (
-    <div>
-      <h3 className="text-[14px] font-medium">{title}</h3>
-      <dl className="mt-3 text-[14px]">
-        {of.map(({ name, url, cost }) => (
-          <div key={name} className="flex items-baseline justify-between gap-4 border-t border-line py-2">
-            <dt>
-              {url ? <a href={url} target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 rounded-sm text-muted hover:text-fg ${FOCUS}`}>{name} <ArrowUpRight aria-hidden className="size-3.5" strokeWidth={1.5} /></a> : <b className="font-medium">{name}</b>}
-            </dt>
-            <dd className={`tabular-nums ${url ? "text-muted" : "font-medium"}`}>{cost}</dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
-}
-
-/** Everybody's price, and how it was counted: the whole of both comparisons, folded. */
-function Counted({ hours }: { hours: number }) {
+/** How the prices were counted, folded. */
+function Counted() {
   return (
     <details className={`hn-counted ${WRAP}`}>
-      <summary className={FOCUS}>Everybody’s price, and how we counted <ChevronDown aria-hidden className="size-4" strokeWidth={1.5} /></summary>
-      <div className="grid gap-x-20 gap-y-10 pt-6 lg:grid-cols-2">
-        <Prices
-          title={`A sandbox, ${hours} hours`}
-          of={[{ name: "roll", cost: usd(hours * SANDBOX_HOUR) }, ...SANDBOXES.map(({ name, url, hourly }) => ({ name, url, cost: usd(hours * hourly) }))]}
-        />
-        <Prices title={`Tests for ${CHANGES} changes`} of={CI.map(({ name, url, month }) => ({ name, url, cost: usd(month) }))} />
-        <div className="space-y-2 text-[13px] leading-relaxed text-pretty text-muted">
+      <summary className={FOCUS}>How we counted <ChevronDown aria-hidden className="size-4" strokeWidth={1.5} /></summary>
+      <div className="max-w-3xl space-y-2 pt-4 text-[13px] leading-relaxed text-pretty text-muted">
           <p>2 shared vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. USD list prices on Dec 31, 2026, before credits or plan fees. The others show compute only, before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.</p>
           <p>
             Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
           </p>
           <p>Running 24/7 requires Pro at $20 a month with $20 of usage included. There’s no bill for apps yet: every account has ${APPS_FREE_USD} of them a month for free. Databases and models are separate.</p>
-        </div>
-        <p className="text-[13px] leading-relaxed text-pretty text-muted">{CI_COUNTED.how}</p>
       </div>
     </details>
   );

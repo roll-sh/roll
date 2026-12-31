@@ -1,4 +1,4 @@
-import { ArrowUp, MousePointer2, Pause, Play } from "lucide-react";
+import { MousePointer2, Pause, Play } from "lucide-react";
 import { useState, type CSSProperties } from "react";
 import { Link } from "@/components/link";
 import { useMarkState } from "@/components/mark-state";
@@ -7,7 +7,7 @@ import { AgentSetup } from "../agent-setup";
 import { CREW, CrewBot, CrewLand } from "../crew";
 import { WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
-import { OTHER_SANDBOXES, timesOurs } from "../other-sandboxes";
+import { allMonth, OTHER_SANDBOXES } from "../other-sandboxes";
 import { OwnSystemMark, OwnSystemName } from "../system-marks";
 import { ASLEEP, FIRST, frame, LIVE, ORDERS, VIEW, type Order } from "./orders";
 import { Site } from "./sites";
@@ -16,14 +16,13 @@ import { useOrders } from "./use-orders";
 
 /** The actions are the same height, so they read as one row. */
 const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] sm:h-12 sm:text-[15px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
-const AWAKE = `$${SANDBOX_RATE.running.price_usd.toFixed(4)}`;
+const MONTH = allMonth(SANDBOX_RATE.running.price_usd);
 
 type Playing = ReturnType<typeof useOrders>;
 
 /** A bot at its laptop, and on the front of its box what it would build for you. */
 function Seat({ seat, playing }: { seat: number; playing: Playing }) {
   const other = OTHER_SANDBOXES[seat];
-  const times = `${timesOurs(other.hourly)}×`;
   const { order, step, running } = playing;
   const asleep = step === ASLEEP;
   const on = seat === order;
@@ -34,17 +33,14 @@ function Seat({ seat, playing }: { seat: number; playing: Playing }) {
         <CrewBot seat={seat} delay={650 + seat * 160} state={activity ? "working" : "done"} activity={activity} asleep={asleep} paused={!running} />
       </div>
       <button type="button" aria-pressed={on} onClick={() => playing.pick(seat)} className={`hn-box ${FOCUS}`}>
-        <span className="min-w-0 flex-1">
-          <span className="hn-ask">{ORDERS[seat].ask}</span>
-          <span className="hn-rate">
-            {asleep ? "Free asleep" : <>{AWAKE}/hour</>}
-            <span className={`block font-medium text-fg max-sm:text-[10px] max-sm:tracking-[-0.02em] max-[379px]:hidden ${asleep ? "invisible" : ""}`}>
-              <span className="sm:hidden">{other.name}: {times} more</span>
-              <span className="max-sm:hidden">{times} less than {other.name}</span>
-            </span>
-          </span>
+        <span className="hn-line">
+          <b>{ORDERS[seat].ask}</b>
+          <span>2 vCPU · 4 GB<span className="max-sm:hidden"> RAM</span></span>
         </span>
-        <span aria-hidden className="hn-go"><ArrowUp className="size-3.5" strokeWidth={2} /></span>
+        <span className="hn-line">
+          <span><b>{asleep ? "Free" : MONTH}</b>{asleep ? " asleep" : "/mo if 24/7"}</span>
+          <span className={asleep ? "invisible" : undefined}>{other.name} {allMonth(other.hourly)}</span>
+        </span>
       </button>
     </li>
   );

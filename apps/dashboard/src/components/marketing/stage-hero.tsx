@@ -15,7 +15,7 @@ import { SCENES, Screen } from "./deploy-demo";
 import { useInView } from "./in-view";
 import { WRAP } from "./layout";
 import { FOCUS } from "./nav-panels";
-import { OTHER_SANDBOXES, timesOurs } from "./other-sandboxes";
+import { allMonth, OTHER_SANDBOXES } from "./other-sandboxes";
 import { OwnSystemMark, OwnSystemName } from "./system-marks";
 
 const IDLE = SCENES.length - 1;
@@ -66,19 +66,18 @@ function Sky() {
 /** The actions are the same height, so they read as one row. */
 const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] sm:h-12 sm:text-[15px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
 
-const AWAKE = `$${SANDBOX_RATE.running.price_usd.toFixed(4)}`;
+const MONTH = allMonth(SANDBOX_RATE.running.price_usd);
 
 /** A bot at its laptop in its own sandbox: an open box that stands on the dashboard's top edge. */
 function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Activity | null; asleep: boolean; paused: boolean }) {
   const { name } = CREW[seat];
   const other = OTHER_SANDBOXES[seat];
-  const times = `${timesOurs(other.hourly)}×`;
   return (
     <li className="stage-box relative min-w-0 flex-1 sm:w-[10rem] sm:flex-none xl:w-[15.5rem]" style={{ animationDelay: `${250 + seat * 160}ms` }}>
       <div aria-hidden className="relative mx-auto -mb-px aspect-[100/88] w-[72%] [clip-path:inset(-30%_-30%_0)] sm:w-[68%] xl:w-[58%]">
         <CrewBot seat={seat} delay={650 + seat * 160} state={activity ? "working" : "done"} activity={activity} asleep={asleep} paused={paused} />
       </div>
-      <div className="relative rounded-t-[10px] border border-b-0 border-line-2 bg-panel px-1.5 py-2 text-left text-[10.5px] leading-[1.5] whitespace-nowrap text-muted min-[380px]:px-2 sm:rounded-t-xl sm:px-3.5 sm:text-[12px]">
+      <div className="relative rounded-t-[10px] border border-b-0 border-line-2 bg-panel px-1.5 py-2 text-left text-[10.5px] leading-[1.5] whitespace-nowrap text-muted max-[379px]:tracking-[-0.05em] min-[380px]:px-2 sm:rounded-t-xl sm:px-3.5 sm:text-[12px]">
         <p className="items-baseline justify-between xl:flex">
           <span className="block text-[11px] font-medium text-fg sm:text-[13px]">
             <span className="max-[379px]:hidden">{name}’s sandbox</span>
@@ -88,13 +87,10 @@ function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Acti
         </p>
         <p className="items-baseline justify-between xl:flex">
           <span>
-            <span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? "Free" : AWAKE}</span>
-            {asleep ? " asleep" : <>/h<span className="max-[379px]:hidden">ou</span>r</>}
+            <span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? "Free" : MONTH}</span>
+            {asleep ? " asleep" : "/mo if 24/7"}
           </span>
-          <span className={`block font-medium text-fg max-[379px]:hidden ${asleep ? "invisible" : ""}`}>
-            <span className="sm:hidden">{other.name}: {times} more</span>
-            <span className="max-sm:hidden">{times} less than {other.name}</span>
-          </span>
+          <span className={`block tabular-nums ${asleep ? "invisible" : ""}`}>{other.name} {allMonth(other.hourly)}</span>
         </p>
       </div>
     </li>
@@ -134,8 +130,8 @@ function DemoPause({ demo }: { demo: ReturnType<typeof useDemo> }) {
 
 /**
  * The home page's hero: one line, and under it the real dashboard on autopilot with the three bots
- * from its sidebar on its top edge, each in a sandbox with its size, its price and how
- * far that is below another's on the front.
+ * from its sidebar on its top edge, each in a sandbox with its size, a month's price
+ * and another's on the front.
  */
 export function StageHero() {
   const demo = useDemo();

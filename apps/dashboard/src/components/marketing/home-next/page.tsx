@@ -1,3 +1,4 @@
+import { CiPrice } from "../ci-price";
 import { End } from "./end";
 import { Grid } from "./grid";
 import { Hero } from "./hero";
@@ -15,6 +16,7 @@ export function NextHome() {
       <Preview />
       <Night />
       <Price />
+      <CiPrice />
       <End />
     </>
   );

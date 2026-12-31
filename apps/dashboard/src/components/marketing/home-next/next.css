@@ -16,9 +16,7 @@
 }
 .hn-box {
   position: relative;
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
+  display: block;
   width: 100%;
   padding: 0.55rem 0.6rem;
   border: 1px solid var(--line-2);
@@ -31,46 +29,27 @@
 }
 .hn-box:hover {
   background: var(--panel-2);
+}
+/* The one that's being built. */
+.hn-box:hover,
+.hn-box[aria-pressed="true"] {
   border-color: var(--subtle);
 }
-.hn-ask {
-  display: block;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.02em;
-  line-height: 1.3;
-  white-space: nowrap;
-}
-.hn-rate {
+.hn-line {
   display: block;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 1.5;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-/* The one that's being built has its arrow filled. */
-.hn-go {
-  display: none;
-  place-items: center;
-  flex: none;
-  width: 1.75rem;
-  height: 1.75rem;
-  border-radius: 8px;
-  background: color-mix(in oklab, var(--fg) 10%, transparent);
-  color: var(--muted);
-  transition: background-color 200ms, color 200ms;
+.hn-line > * {
+  display: block;
 }
-.hn-box:hover .hn-go,
-.hn-box[aria-pressed="true"] .hn-go {
-  background: var(--fg);
-  color: var(--bg);
-}
-.hn-box[aria-pressed="false"] .hn-ask {
-  color: var(--muted);
-}
-.hn-box:hover .hn-ask {
+.hn-line b {
   color: var(--fg);
+  font-size: 11px;
+  font-weight: 500;
 }
 .hn-invite {
   margin-bottom: 1.25rem;
@@ -92,17 +71,14 @@
     width: 12.25rem;
   }
   .hn-box {
-    padding: 0.7rem 0.75rem 0.7rem 1rem;
+    padding: 0.5rem 0.875rem;
     border-radius: 12px 12px 0 0;
   }
-  .hn-ask {
-    font-size: 15px;
-  }
-  .hn-rate {
+  .hn-line {
     font-size: 12px;
   }
-  .hn-go {
-    display: grid;
+  .hn-line b {
+    font-size: 13px;
   }
 }
 @media (min-width: 80rem) {
@@ -111,6 +87,11 @@
   }
   .hn-seat {
     width: 15.5rem;
+  }
+  .hn-line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
   }
   /* Beside the first box, and as high. */
   .hn-invite {
