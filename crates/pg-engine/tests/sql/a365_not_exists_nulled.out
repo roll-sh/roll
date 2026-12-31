@@ -1,0 +1,82 @@
+> CREATE SCHEMA a365_nn
+-- CREATE SCHEMA
+
+> SET search_path = a365_nn
+-- SET
+
+> CREATE TABLE o(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1, 2), (5, 5)
+-- INSERT 0 2
+
+> CREATE TABLE a(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a VALUES (7, 7)
+-- INSERT 0 1
+
+> CREATE TABLE b(k int)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1)
+-- INSERT 0 1
+
+> CREATE TABLE c(k int)
+-- CREATE TABLE
+
+> INSERT INTO c VALUES (1)
+-- INSERT 0 1
+
+> ANALYZE o, a, b, c
+-- ANALYZE
+
+> CREATE VIEW wa AS SELECT k, v FROM a x WHERE EXISTS (SELECT FROM a y WHERE x.k = y.k)
+-- CREATE VIEW
+
+> CREATE VIEW l AS SELECT coalesce(y.k, 2) k FROM c x LEFT JOIN c y ON x.k = y.k
+-- CREATE VIEW
+
+> SELECT * FROM o WHERE NOT EXISTS (SELECT FROM wa a LEFT JOIN (b JOIN l c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v)
+k:int4 | v:int4
+5 | 5
+-- SELECT 1
+
+> SELECT * FROM o WHERE NOT EXISTS (SELECT FROM (b JOIN l c ON coalesce(b.k, 1) = coalesce(c.k, 2)) RIGHT JOIN wa a ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v)
+k:int4 | v:int4
+5 | 5
+-- SELECT 1
+
+> SELECT * FROM o WHERE NOT EXISTS (SELECT FROM wa a LEFT JOIN (b JOIN l c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v AND coalesce(b.k, 1) = coalesce(c.k, 2))
+k:int4 | v:int4
+1 | 2
+5 | 5
+-- SELECT 2
+
+> SELECT * FROM o WHERE NOT EXISTS (SELECT FROM a LEFT JOIN (b JOIN c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v)
+k:int4 | v:int4
+5 | 5
+-- SELECT 1
+
+> SELECT * FROM o WHERE NOT EXISTS (SELECT FROM b JOIN c ON b.k = c.k WHERE b.k = o.k AND c.k = o.v) ORDER BY k
+k:int4 | v:int4
+1 | 2
+5 | 5
+-- SELECT 2
+
+> DELETE FROM o WHERE NOT EXISTS (SELECT FROM wa a LEFT JOIN (b JOIN l c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v) RETURNING *
+k:int4 | v:int4
+5 | 5
+-- DELETE 1
+
+> SELECT * FROM o
+k:int4 | v:int4
+1 | 2
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_nn CASCADE
+-- DROP SCHEMA
+

@@ -9646,7 +9646,7 @@ impl Binder<'_, '_> {
         // theirs against them as it runs.
         if record && fdef.language == "plpgsql" {
             let mut f = fdef.clone();
-            f.ret = crate::plpgsql::record_type(&cols);
+            f.ret = crate::plpgsql::record_type(&b.cat, &cols);
             let (body, _) = b.bind_user_body(&f, args)?;
             return Ok((body, cols));
         }
@@ -9662,7 +9662,7 @@ impl Binder<'_, '_> {
                 *expand = Some(cols);
                 return Ok((call, vec![whole]));
             }
-            f.ret = crate::plpgsql::record_type(&cols);
+            f.ret = crate::plpgsql::record_type(&b.cat, &cols);
             let call = Plan::PlCall { func: Arc::new(f), args: args.clone(), ncols: cols.len(), coll: coll.clone(), scan: *scan, row: *row };
             return Ok((call, cols));
         }
