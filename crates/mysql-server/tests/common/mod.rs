@@ -44,6 +44,8 @@ pub struct Counts {
     pub lost: CancellationToken,
     /// Statements that run, by connection, and what stops them.
     pub running: Mutex<BTreeMap<u32, (String, Stop)>>,
+    /// So many milliseconds it takes to say whether a database that is open is still the current one.
+    pub current_takes: AtomicU64,
     /// So long takes falling asleep, and waking.
     pub slow: Mutex<Duration>,
     /// Those that are at it now.
@@ -96,6 +98,10 @@ impl Engine for Fake {
     }
 
     async fn is_current(&self, _: &str, _: &FakeDb) -> bool {
+        match self.0.current_takes.load(Ordering::SeqCst) {
+            0 => {}
+            ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+        }
         true
     }
 

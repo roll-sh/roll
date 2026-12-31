@@ -404,6 +404,28 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     assert_eq!(counts["b"].closed.load(SeqCst), closed);
 }
 
+/// The same for one who is told late whether the database that is open is still the current one.
+#[tokio::test]
+async fn a_slow_look_at_an_open_database_doesnt_keep_it_from_leaving() {
+    let cluster = Cluster { places: Places::default(), ending: Arc::default() };
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    let s = server(Config { grace: Duration::from_secs(5), ..quick() }, None).await;
+    s.node.set_owner(Arc::new(Member("a".into(), cluster.clone())));
+    let (mut holds, mut waits) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    waits.query("get").await.unwrap();
+    holds.query("begin").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.counts.current_takes.store(5000, SeqCst);
+    waits.command(b"\x03get").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    cluster.ending.lock()["my-1"].cancel();
+    let began = std::time::Instant::now();
+    holds.query("commit").await.unwrap();
+    until("it has left", || s.node.loaded() == 0).await;
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+}
+
 /// The engine's store rolls back what nobody uses for ten minutes: the session sleeps then.
 #[tokio::test]
 async fn a_forgotten_transaction_lets_its_database_go_once_it_is_over() {

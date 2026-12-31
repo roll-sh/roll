@@ -424,7 +424,8 @@ impl<E: Engine> Node<E> {
                 State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
                     let lease = self.lease(&slot, db, round, tenure.as_ref());
                     drop(state);
-                    if self.engine.is_current(id, &lease.db).await {
+                    let Some(current) = self.still_current(id, &lease).await else { continue };
+                    if current {
                         return Ok(lease);
                     }
                     // On a task of its own too: it isn't left half closed.
@@ -460,6 +461,15 @@ impl<E: Engine> Node<E> {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether what is open is still the database. `None`: it's to leave this node meanwhile, which doesn't wait for the answer.
+    async fn still_current(&self, id: &str, lease: &Lease<E>) -> Option<bool> {
+        tokio::select! {
+            biased;
+            current = self.engine.is_current(id, &lease.db) => Some(current),
+            () = lease.leaving() => None,
         }
     }
 
@@ -517,8 +527,9 @@ impl<E: Engine> Node<E> {
                 State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
                     let lease = self.lease(&slot, db, round, tenure.as_ref());
                     drop(state);
+                    let Some(current) = self.still_current(id, &lease).await else { continue };
                     // (If it isn't, whoever opens it next sees to that.)
-                    return Ok(self.engine.is_current(id, &lease.db).await.then_some(lease));
+                    return Ok(current.then_some(lease));
                 }
                 // Moving away: gone in a moment, or it goes on here for a while.
                 State::Open { .. } => {
