@@ -30,7 +30,7 @@ test("a pass is used until it's taken back", async () => {
   render(<Pass />);
   press("Hand it over");
   await pass(1000);
-  expect(screen.getByText("Zed is at work")).toBeVisible();
+  expect(screen.getByText("Old laptop is at work")).toBeVisible();
   press("Take it back");
-  expect(screen.getByText("Zed’s next request gets a no")).toBeVisible();
+  expect(screen.getByText("Old laptop’s next request gets a no")).toBeVisible();
 });

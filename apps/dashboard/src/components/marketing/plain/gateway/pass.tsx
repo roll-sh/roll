@@ -7,15 +7,15 @@ import { useByItself, useOnScreen, useScript } from "../../secrets-page/script";
 import { Part } from "../kit";
 
 const MAY = ["Every model", "Only Claude", "Only GPT"];
-const DAILY = [{ name: "1 million tokens", n: 1_000_000 }, { name: "5 million tokens", n: 5_000_000 }, { name: "As many as they like", n: Infinity }];
+const DAILY = [{ name: "1 million tokens", n: 1_000_000 }, { name: "5 million tokens", n: 5_000_000 }, { name: "No limit", n: Infinity }];
 const UNTIL = ["Tonight", "In a week", "I say stop"];
 
 type Phase = "new" | "out" | "torn";
 
-/** A pass to the plans for somebody else: what they may use, how much a day and until when. Taking it back tears it. */
+/** A pass to the plans for another computer of yours: what it may use, how much a day and until when. Taking it back tears it. */
 export function Pass() {
   const scene = useRef<HTMLDivElement>(null);
-  const [name, setName] = useState("Zed");
+  const [name, setName] = useState("Old laptop");
   const [may, setMay] = useState(0);
   const [daily, setDaily] = useState(0);
   const [until, setUntil] = useState(1);
@@ -25,7 +25,7 @@ export function Pass() {
   const script = useScript();
   const cap = DAILY[daily].n;
   const spent = used >= cap;
-  const who = name.trim() || "Your guest";
+  const who = name.trim() || "Your laptop";
 
   useEffect(() => {
     if (phase !== "out" || !on || spent) return;
@@ -48,7 +48,7 @@ export function Pass() {
     </div>
   );
   return (
-    <Part title="Lend it for a week." lede="Make a pass for a friend, or for your other laptop. They don’t need a roll account, and they never see your passwords.">
+    <Part title="A pass for your other laptop." lede="It works off the same plans without signing in to any of them. If you lose it, take the pass back.">
       <div ref={scene} className="pl-gw-pass" data-phase={phase}>
         <div className="pl-gw-ticket">
           <label>
