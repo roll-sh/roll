@@ -22,6 +22,7 @@ use axum::http::{HeaderMap, Uri, header};
 use pg_storage::StorageConfig;
 use roll_edge::certs::{CertManager, Singleton};
 use roll_edge::http::{HttpsConfig, Routes, Target, Upstream};
+use roll_edge::leaving::Ends;
 use roll_edge::listener::{self, ListenOptions};
 use roll_edge::{CertStore, Drain, Host, Hostnames};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -333,9 +334,9 @@ impl Edge {
         // Under the supervisor the sockets are shared with the process this one takes over
         // from: it takes nothing until it has a certificate to serve.
         let opts = ListenOptions { proxy_protocol: e.proxy_protocol, until_serving: crate::listen::supervised(), ..Default::default() };
-        // Redis asks and waits: the edge knows best when a client can go. (Not Kafka's and CQL's clients, which have several requests on
-        // a connection at once.)
-        let carried = ListenOptions { between_commands: true, ..opts };
+        // Redis asks and waits: the edge knows best when a client can go. Kafka's and CQL's clients have several requests on a connection at
+        // once: there the owner does, once it reads the end.
+        let (carried, several) = (ListenOptions { ends: Ends::Quiet, ..opts }, ListenOptions { ends: Ends::Several, ..opts });
         let plain = roll_edge::tls::server_config(store.clone(), &[]);
 
         let mut served: Vec<Served> = vec![];
@@ -421,7 +422,7 @@ impl Edge {
         if let Some(b) = &p.streams {
             let l = bind(e.kafka_listen).await?;
             let b = b.clone();
-            served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
+            served.push(io(listener::serve_tls(l, plain.clone(), several, drain.clone(), move |tls, a| {
                 let advertised = a.sni.clone().map(|s| (s, a.local.port()));
                 stream_broker::server::serve_connection(b.clone(), tls, a.peer, true, advertised)
             })));
@@ -430,7 +431,7 @@ impl Edge {
         if let Some(n) = p.nosql {
             let l = bind(e.nosql_listen).await?;
             let dir: Arc<dyn nosql_server::Directory> = n.control.node.clone();
-            let opts = ListenOptions { signs_in: Some(nosql_control::cluster::SIGNS_IN), ..opts };
+            let opts = ListenOptions { signs_in: Some(nosql_control::cluster::SIGNS_IN), ..several };
             served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
                 let place = tls.place();
                 let details = nosql_server::net::tls_details(tls.get_ref().get_ref().1);

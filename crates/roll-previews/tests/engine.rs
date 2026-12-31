@@ -7032,6 +7032,78 @@ async fn a_failed_starts_output_is_kept_masked_after_its_container_and_capped() 
     assert_eq!(get(format!("/v1/previews/{}/logs?job=release&head={}", p.id, p.build())).await.0, 404, "no release ran");
 }
 
+/// What a start in a cluster does about another node's containers of its name: a web service's may still be sending answers and is left
+/// to them for a while; a worker's goes before the new one is made, or two would do its work.
+#[tokio::test]
+async fn a_worker_never_runs_beside_another_nodes() {
+    use code_preview::isolation::{Isolation, Job, Kind as JobKind};
+    use roll_previews::ports::Apps;
+    /// What was asked of it, in order. Nothing it starts stays up.
+    #[derive(Default)]
+    struct Asked(parking_lot::Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl Isolation for Asked {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn can(&self) -> code_preview::Can {
+            code_preview::Can::NOTHING
+        }
+        async fn prepare(&self, _: &Job, _: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn attach(&self, _: &str, _: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+            anyhow::bail!("not in this test")
+        }
+        async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+            Ok("127.0.0.1:9".parse().unwrap())
+        }
+        async fn running(&self, _: &str) -> bool {
+            false
+        }
+        async fn logs_tail(&self, _: &str, _: usize) -> String {
+            String::new()
+        }
+        async fn remove(&self, _: &str) {
+            self.0.lock().push("all of the name, at once".into());
+        }
+        async fn release(&self, _: &str) {}
+        async fn others(&self, _: &str) -> Vec<String> {
+            self.0.lock().push("the others, later".into());
+            Vec::new()
+        }
+        async fn remove_leftovers(&self, _: JobKind) {}
+        fn reach(&self, url: &str) -> String {
+            url.to_string()
+        }
+    }
+    struct Trees;
+    #[async_trait::async_trait]
+    impl roll_previews::runtime::Trees for Trees {
+        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
+            anyhow::bail!("not in this test")
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    *e.code.worker.lock() = true;
+    e.code.open(change("chg_wn", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_wn").unwrap().unwrap();
+    let iso = Arc::new(Asked::default());
+    let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
+    rt.attach(&e.engine);
+    let cfg = roll_cluster::ClusterConfig::for_tests("a", "http://127.0.0.1:9", "0123456789abcdef0123");
+    rt.set_cluster(roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(roll_cluster::MemoryStore::new())), cfg).unwrap());
+    for (service, does) in [("web", "the others, later"), ("jobs", "all of the name, at once")] {
+        iso.0.lock().clear();
+        let _ = rt.wake(&p.id, service).await;
+        assert_eq!(iso.0.lock().first().map(String::as_str), Some(does), "{service}");
+    }
+}
+
 /// A preview keeps its starts' and jobs' output for its newest three heads: a fourth push drops
 /// the first's.
 #[tokio::test]

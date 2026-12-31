@@ -5,6 +5,8 @@
 #
 #   git diff --name-only HEAD^1 HEAD | scripts/ci-changed.sh pull_request
 #
+# A path with `routes:` before it: lines of that file changed that say which routes there are, or what stands in front of them.
+#
 # A job that reads files of another part of the repository is named with them below: when a test
 # starts to read one more, add it here.
 set -euo pipefail
@@ -46,6 +48,10 @@ echo "terraform=$(yes 'sdk/terraform-provider-roll/')"
 # in the merge queue.
 check='{"name":"check","cargo":"check --locked --tests -p code-control -p rolld -p agent-host -p roll-mcp -p roll-access"}'
 rolld='{"name":"rolld","cargo":"test --locked -p rolld -p code-control --bins --test coverage_map"}'
+# rolld with every product in front of its gate, route by route and as people and tokens (5 minutes more): only for a change that
+# decides who may call what. The timed run on main has it too, for what a product changes in itself.
+gate='crates/(roll-auth|roll-access|roll-mcp|roll-accounts)/(src/|Cargo)|crates/rolld/(src/(auth|access|stay|products)\.rs|tests/(auth\.rs|common/))|routes:'
+if touched "$gate"; then rolld=${rolld%\}},'"then":"test --locked -p rolld -p code-control --test auth"}'; fi
 mcp='{"name":"mcp","cargo":"test --locked -p roll-mcp -p roll-access --lib --test access"}'
 if [ "$rust" = false ]; then
   echo "server=[]"

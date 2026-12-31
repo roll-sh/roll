@@ -2014,4 +2014,17 @@ mod tests {
         let m = decode_batch(7, encode_batch(1, 1, &[])).unwrap();
         assert_eq!((m.end, m.entries.len()), (8, 0));
     }
+
+    #[tokio::test]
+    async fn who_asks_after_a_log_has_closed_hears_it() {
+        let store = S3ExpressStore::new(ExpressConfig::new(Arc::new(object_store::memory::InMemory::new()), "logs"));
+        let log = store.open_log("q", 1).await.unwrap();
+        let sh = log.sh.clone();
+        drop(log);
+        // Its task has ended when nobody else has it any more.
+        while Arc::strong_count(&sh) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), store.released("q")).await.expect("it has closed");
+    }
 }

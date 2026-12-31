@@ -2488,7 +2488,12 @@ that the person asks for it themselves (403 `reveal_approval_required`).
     (`api.rs::a_deployment_whose_maker_cant_be_checked_yet_isnt_held`): what runs is kept with what
     it has, one that crashes starts again as the same instance, and nothing else starts (a data
     copy's own tools do: they get nothing of the app's). A restart is refused (409), and a visitor
-    to a sleeping one gets the "Starting up" page, which names nothing.
+    to a sleeping one gets a 503 with `Retry-After` ("Not available right now"), which names nothing.
+  - A product or a store that doesn't answer at all counts as one that can't be read after five
+    seconds (`LiveConfig::load_within`). All who come at once wait for one reading, which goes on
+    if they leave; where nothing runs, they wait for a second one too, as long at most. Nothing
+    starts then, also where only a link's product is silent: unlike one that answers with an error
+    (below), it may be back in a moment, and nobody knows yet what's missing.
   - Only a link's variables missing: they're read once more before anything starts (a database
     product is often up only a moment after roll), and if they still can't be, or the product
     hasn't answered in five seconds, an instance starts without them, so a database that was

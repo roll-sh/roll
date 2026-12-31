@@ -50,6 +50,7 @@ redis-server.workspace = true
 zeroize.workspace = true
 code-sql.workspace = true
 reqwest.workspace = true
+roll-cluster.workspace = true
 pg-storage.workspace = true
 tempfile.workspace = true
 tower.workspace = true

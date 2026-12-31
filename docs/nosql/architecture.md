@@ -180,6 +180,15 @@ node alone (the memory backend) none of this changes anything.
   included), the memtables are flushed, and only then is the lease released. Drivers see their
   connection close and reconnect to the same host name, landing on the new owner: the driver
   suites' `reconnect` check (`tests/drivers.rs`, Python, Java and Go drivers) is that.
+- **What a driver sees when a node leaves** (a deploy), on a connection to it, whoever owns the
+  database: the node stops reading from the client, what it had read is done and answered, and
+  then the connection closes (`roll_edge::leaving`). Statements the driver sent after that moment
+  were never run, up to all it had open. The node waits a bounded time for the answers to the
+  others: a slow statement that was still running then may have run. The error is the same for
+  both, that the connection closed, and also after a crash. So a driver sends a statement again
+  by itself only if it's marked idempotent. For any other the application gets the error, and has
+  to look before it runs the statement again if running it twice would matter (a counter, an
+  append to a list).
 - **Crashes.** A dead owner's leases expire (10 s) and each database's preferred live node takes
   its lease (its sweep, or the next connection) and, at the next load, replays the dead node's shipped segments. With
   `durability = async` the writes of the last ship interval (~100 ms) are lost, as on a single
