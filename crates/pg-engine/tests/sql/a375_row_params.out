@@ -1,0 +1,984 @@
+> CREATE TYPE pair AS (a int, b text)
+-- CREATE TYPE
+
+> CREATE TABLE q1 (id int PRIMARY KEY, name text, at timestamptz DEFAULT '2026-01-01', n numeric, c pair)
+-- CREATE TABLE
+
+> INSERT INTO q1 (id, name, n, c) SELECT i, 'n' || i % 3, i, ROW(i, 'x')::pair FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE q2 AS SELECT id, name FROM q1
+-- SELECT 6
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) = ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ($1, $2) = (id, name) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) <> ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+1
+3
+4
+5
+6
+-- SELECT 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) < ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) <= ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+1
+2
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) > ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+3
+4
+5
+6
+-- SELECT 4
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) >= ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+3
+4
+5
+6
+-- SELECT 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) IS DISTINCT FROM ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+1
+3
+4
+5
+6
+-- SELECT 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) IS NOT DISTINCT FROM ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) IN (($1, $2), ($3, $4)) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2', '4', 'n1')
+id:int4
+2
+4
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) NOT IN (($1, $2), ($3, $4)) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2', '4', 'n1')
+id:int4
+1
+3
+5
+6
+-- SELECT 4
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name, n) > ($1, $2, $3) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,numeric}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2', '3')
+id:int4
+3
+4
+5
+6
+-- SELECT 4
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (at, id) < ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{"timestamp with time zone",integer}
+-- SELECT 1
+
+> EXECUTE q('2027-01-01', '3')
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ROW(id) = ROW($1) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer}
+-- SELECT 1
+
+> EXECUTE q('2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ROW(id, $1) = ROW($2, name) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{text,integer}
+-- SELECT 1
+
+> EXECUTE q('n2', '2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) = ($1::int, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) = ($1, $2::text) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id::bigint, name) = ($1, $2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{bigint,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) = ($1, NULL) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer}
+-- SELECT 1
+
+> EXECUTE q('2')
+id:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) BETWEEN ($1, $2) AND ($3, $4) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2', '4', 'n1')
+id:int4
+2
+3
+4
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ($1, $2) IN (SELECT id, name FROM q2) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ($1, $2) = (SELECT id, name FROM q2 LIMIT 1) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) IN (VALUES ($1::int, $2), ($3, $4)) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2', '4', 'n1')
+id:int4
+2
+4
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ($1::int IS NULL OR (id, name) > ($1, $2)) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+3
+4
+5
+6
+-- SELECT 4
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE NOT ((id, name) = ($1, $2)) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+1
+3
+4
+5
+6
+-- SELECT 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE c = ROW($1, $2)::pair ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+id:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, id) = ($1, $1) ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer}
+-- SELECT 1
+
+> EXECUTE q('2')
+id:int4
+2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ROW($1, $2) IS NULL ORDER BY id
+ERROR 42P18: could not determine data type of parameter $1
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> EXECUTE q('2', 'n2')
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ROW(id, $1) IS NULL AND name = $1 ORDER BY id
+ERROR 42P08: could not determine data type of parameter $1 (at 46)
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> EXECUTE q(2)
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE ($1 IS NULL OR (id, name) > ($1, $2)) ORDER BY id
+ERROR 42P08: could not determine data type of parameter $1 (at 39)
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> EXECUTE q('2', 'n2')
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE c = ROW($1, $2) ORDER BY id
+ERROR 42P18: could not determine data type of parameter $1
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> EXECUTE q('2', 'n2')
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT id FROM q1 WHERE (id, name) = (SELECT $1, $2) ORDER BY id
+ERROR 42883: operator does not exist: integer = text (at 49)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> EXECUTE q('2', 'n2')
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT q1.id, q1.name FROM q1, (SELECT name AS n0 FROM q1 WHERE (id, name) = ($1, $2)) AS order_cmp WHERE q1.name >= order_cmp.n0 ORDER BY q1.name, q1.id LIMIT $3 OFFSET $4
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,bigint,bigint}
+-- SELECT 1
+
+> EXECUTE q('1', 'n1', '3', '1')
+id:int4 | name:text
+2 | n2
+4 | n1
+5 | n2
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT ROW($1, $2)::pair
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+row:user
+(2,n2)
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT ROW($1, $2)
+ERROR 42P18: could not determine data type of parameter $1
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> EXECUTE q('2', 'n2')
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT (id, name) = ($1, $2) AS same FROM q1 ORDER BY id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+same:bool
+f
+f
+f
+f
+f
+t
+-- SELECT 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT q1.id FROM q1 JOIN q2 ON (q1.id, q2.name) = (q2.id, $1) ORDER BY 1
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{text}
+-- SELECT 1
+
+> EXECUTE q('n2')
+id:int4
+2
+5
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS SELECT name, count(*) FROM q1 GROUP BY name HAVING (name, count(*)) > ($1, $2) ORDER BY 1
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{text,bigint}
+-- SELECT 1
+
+> EXECUTE q('n0', '1')
+name:text | count:int8
+n0 | 2
+n1 | 2
+n2 | 2
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS INSERT INTO q2 SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM q2 WHERE (id, name) = ($1, $2))
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('8', 'n8')
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS INSERT INTO q1 (id, c) VALUES ($1, ROW($2, $3)) RETURNING c
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,integer,text}
+-- SELECT 1
+
+> EXECUTE q('9', '5', 'five')
+c:user
+(5,five)
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS UPDATE q1 SET (name, n) = ($1, $2) WHERE (id, name) = ($3, $4) RETURNING id, name, n
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{text,numeric,integer,text}
+-- SELECT 1
+
+> EXECUTE q('new', '7', '2', 'n2')
+id:int4 | name:text | n:numeric
+2 | new | 7
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS UPDATE q1 SET c = ROW($1, $2) WHERE id = 1 RETURNING c
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2')
+c:user
+(2,n2)
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> BEGIN
+-- BEGIN
+
+> PREPARE q AS DELETE FROM q2 WHERE (id, name) IN (($1, $2), ($3, $4)) RETURNING id
+-- PREPARE
+
+> SELECT parameter_types FROM pg_prepared_statements WHERE name = 'q'
+parameter_types:2211
+{integer,text,integer,text}
+-- SELECT 1
+
+> EXECUTE q('2', 'n2', '4', 'n1')
+id:int4
+2
+4
+-- DELETE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+

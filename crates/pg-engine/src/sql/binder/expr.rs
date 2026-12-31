@@ -381,9 +381,7 @@ impl Binder<'_, '_> {
                         args.extend(self.bind_targets(&list)?.into_iter().map(|t| t.expr));
                     } else {
                         let e = self.bind_expr(a)?;
-                        if let Expr::Param(i, DataType::Unknown) = &e {
-                            self.leave_untyped(*i);
-                        }
+                        self.leave_field_untyped(&e, a);
                         args.push(e);
                     }
                 }
@@ -3427,6 +3425,8 @@ impl Binder<'_, '_> {
     }
 
     fn row_compare(&mut self, op: &str, ls: Vec<Expr>, rs: Vec<Expr>, loc: i32) -> Result<Expr> {
+        self.fields_typed(&ls);
+        self.fields_typed(&rs);
         if ls.is_empty() && rs.is_empty() {
             return Err(with_pos(
                 Error::new(code::SYNTAX_ERROR, "cannot compare rows of zero length"),
@@ -3604,6 +3604,8 @@ impl Binder<'_, '_> {
         if let (Expr::Row(ls, _), Expr::Row(rs, _)) = (&l, &r)
             && !(is_whole_row(&l) && is_whole_row(&r))
         {
+            self.fields_typed(ls);
+            self.fields_typed(rs);
             let parts = ls
                 .iter()
                 .zip(rs)

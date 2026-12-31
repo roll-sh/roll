@@ -957,6 +957,8 @@ pub(crate) struct CteDef {
 struct UnknownParam {
     location: Option<i32>,
     unresolved: bool,
+    /// Where it is a field of a row, until that row is compared or made a composite type's, which gives its fields their types.
+    in_rows: Vec<i32>,
 }
 
 /// What `Binder::leave_statement` put aside.
@@ -1983,11 +1985,35 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// The same for field `e` of a ROW(), which `n` is. (Only as long as it is a row's: `fields_typed`.)
+    fn leave_field_untyped(&mut self, e: &Expr, n: &pb::Node) {
+        if let Expr::Param(i, DataType::Unknown) = e
+            && let Some(p) = self.unknown_params.get_mut(*i)
+        {
+            let at = if let Some(NodeEnum::ParamRef(p)) = ast::inner(n) { p.location } else { -1 };
+            if !p.in_rows.contains(&at) {
+                p.in_rows.push(at);
+            }
+        }
+    }
+
+    /// The fields of a row are compared with others', or are a composite type's: each parameter among them takes its type from there, as
+    /// one that stands by itself does (transformAExprOp compares two rows' fields, the row is gone). The last row it was in is this one.
+    fn fields_typed(&mut self, items: &[Expr]) {
+        for e in items {
+            if let Expr::Param(i, DataType::Unknown) = e
+                && let Some(p) = self.unknown_params.get_mut(*i)
+            {
+                p.in_rows.pop();
+            }
+        }
+    }
+
     fn check_untyped_params(&self) -> Result<()> {
         // check_variable_parameters precedes the final check for undetermined types.
         let mut first = None;
         for (i, p) in self.unknown_params.iter().enumerate() {
-            if !p.unresolved {
+            if !p.unresolved && p.in_rows.is_empty() {
                 continue;
             }
             if !matches!(self.params[i], DataType::Unknown) {
@@ -3188,6 +3214,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // ROW(...) to a named composite: field by field.
             if let Expr::Row(items, _) = e {
+                self.fields_typed(&items);
                 let columns = tf;
                 let (tf, stale) = self.fields_then(tf)?;
                 let cannot = |more: &str| {
