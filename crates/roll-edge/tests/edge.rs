@@ -500,14 +500,19 @@ async fn a_stop_ends_connections_with_several_requests_after_the_last_answer() {
     let c = connector(&[leaf(&cert)], None);
     let mut clients = Vec::new();
     for _ in 0..20 {
-        // It reads slowly, so that the last answers are still on their way when the connection ends.
+        // With twelve requests open it needs almost two seconds for what is on its way when the connection ends.
         let tcp = tokio::net::TcpSocket::new_v4().unwrap();
         tcp.set_recv_buffer_size(8 << 10).unwrap();
         let tcp = tcp.connect(addr).await.unwrap();
         let (mut answers, mut asks) = tokio::io::split(c.connect(ServerName::try_from("db.roll.test").unwrap(), tcp).await.unwrap());
+        let free = Arc::new(tokio::sync::Semaphore::new(12));
+        let may = free.clone();
         let sends = tokio::spawn(async move {
-            while asks.write_all(&[b'?'; 10]).await.is_ok() && asks.flush().await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                may.acquire().await.unwrap().forget();
+                if asks.write_all(&[b'?'; 10]).await.is_err() || asks.flush().await.is_err() {
+                    return;
+                }
             }
         });
         clients.push(tokio::spawn(async move {
@@ -515,10 +520,13 @@ async fn a_stop_ends_connections_with_several_requests_after_the_last_answer() {
             let end = loop {
                 match answers.read(&mut b).await {
                     Ok(0) => break Ok(()),
-                    Ok(n) => got += n,
+                    Ok(n) => {
+                        free.add_permits((got + n) / ANSWER - got / ANSWER);
+                        got += n;
+                    }
                     Err(e) => break Err(e.to_string()),
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             };
             sends.abort();
             (got, end)

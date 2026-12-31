@@ -53,13 +53,17 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// clients get, which go beside it (rolld's `stop`).
 pub(crate) const GO: Duration = Duration::from_secs(10);
 
-/// How long a client gets to close its side too, once its connection was ended. What it still sends in that time is read and
-/// dropped: a socket closed over it would answer with a reset, which can take the last answer from the client.
+/// How long a client gets to close its side too, once its connection was ended, from when it last took something of what is on its
+/// way to it: a slow one gets the rest of its answers (until the edge closes what's left). What it still sends in that time is read
+/// and dropped: a socket closed over it would answer with a reset, which can take the last answer from the client.
 const GOODBYE: Duration = Duration::from_secs(1);
 
-/// A stream that can say whether something has come on its socket that nobody has read.
+/// A stream that can say what its socket holds.
 pub trait Unread {
+    /// Whether something has come that nobody has read.
     fn unread(&self) -> bool;
+    /// How much of what was written the client's machine hasn't taken yet, where the system tells.
+    fn untaken(&self) -> Option<usize>;
 }
 
 impl Unread for tokio_rustls::server::TlsStream<TcpStream> {
@@ -67,6 +71,29 @@ impl Unread for tokio_rustls::server::TlsStream<TcpStream> {
         // (Whatever the runtime last heard of the socket: the kernel is asked.)
         let mut b = [std::mem::MaybeUninit::uninit()];
         matches!(socket2::SockRef::from(self.get_ref().0).peek(&mut b), Ok(n) if n > 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn untaken(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let mut n: libc::c_int = 0;
+        // SAFETY: the socket is open for as long as it is borrowed here, and the kernel writes one int.
+        let asked = unsafe { libc::ioctl(self.get_ref().0.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+        (asked == 0).then_some(n.max(0) as usize)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn untaken(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let (mut n, mut len): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: as above.
+        let asked = unsafe { libc::getsockopt(self.get_ref().0.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut n).cast(), &mut len) };
+        (asked == 0).then_some(n.max(0) as usize)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    fn untaken(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -116,6 +143,8 @@ struct Turn {
     /// It has had a ReadyForQuery since it last spoke, whatever that says of a transaction.
     ready: bool,
     timer: Pin<Box<Sleep>>,
+    /// In the goodbye: what the client hadn't taken when that was looked at last. Only what's written there can make it more.
+    untaken: Option<usize>,
     /// Who reads, and is told of the phase: an answer written by another task makes it look again.
     reader: Option<Waker>,
     stage: Stage,
@@ -152,6 +181,7 @@ impl<S> Leaving<S> {
                 signed_in: false,
                 ready: false,
                 timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+                untaken: None,
                 reader: None,
                 stage: Stage::Open,
             })
@@ -290,6 +320,19 @@ impl Turn {
         matches!(self.stage, Stage::Open | Stage::Heard)
     }
 
+    /// Ready once the client has taken nothing for [`GOODBYE`]. Where the system doesn't tell, it has until the edge closes what's left.
+    fn poll_patience(&mut self, io: &impl Unread, cx: &mut Context<'_>) -> Poll<()> {
+        let (before, now) = (self.untaken, io.untaken());
+        self.untaken = now;
+        if now.is_none() {
+            return Poll::Pending;
+        }
+        if now < before {
+            self.timer.as_mut().reset(Instant::now() + GOODBYE);
+        }
+        self.timer.as_mut().poll(cx)
+    }
+
     fn go(&mut self, stage: Stage) {
         self.stage = stage;
         if stage == Stage::Ending {
@@ -316,31 +359,35 @@ fn over() -> io::Error {
 }
 
 /// Ends a client's connection in order. Ready once the client has closed its side too, or had its time for it.
-fn poll_goodbye<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, turn: &mut Turn, cx: &mut Context<'_>) -> Poll<()> {
+fn poll_goodbye<S: AsyncRead + AsyncWrite + Unread + Unpin>(io: &mut S, turn: &mut Turn, cx: &mut Context<'_>) -> Poll<()> {
     loop {
         match turn.stage {
-            Stage::Open | Stage::Heard => turn.go(Stage::Ending),
-            // (What was written before goes first. A client that takes nothing holds this up no longer than the goodbye.)
+            Stage::Open | Stage::Heard => {
+                turn.go(Stage::Ending);
+                turn.untaken = io.untaken();
+            }
+            // What was written before goes first, also what TLS still has of it. So that can fill the socket up again as fast as the
+            // client takes it: what it took is looked at before.
             Stage::Ending => {
-                if Pin::new(&mut *io).poll_shutdown(cx).is_pending() {
-                    ready!(turn.timer.as_mut().poll(cx));
+                let over = turn.poll_patience(io, cx);
+                let sent = Pin::new(&mut *io).poll_shutdown(cx);
+                turn.untaken = io.untaken();
+                if sent.is_pending() {
+                    ready!(over);
                 }
                 turn.go(Stage::Ended);
             }
             Stage::Ended => {
-                if Instant::now() >= turn.timer.deadline() {
+                // (Before it's read: one that sends all the time has no more time than others.)
+                if turn.poll_patience(io, cx).is_ready() {
                     turn.go(Stage::Over);
                     continue;
                 }
                 let mut dropped = [0; 1024];
                 let mut dropped = ReadBuf::new(&mut dropped);
-                match Pin::new(&mut *io).poll_read(cx, &mut dropped) {
-                    Poll::Ready(Ok(())) if !dropped.filled().is_empty() => {}
-                    Poll::Ready(_) => turn.go(Stage::Over),
-                    Poll::Pending => {
-                        ready!(turn.timer.as_mut().poll(cx));
-                        turn.go(Stage::Over);
-                    }
+                match ready!(Pin::new(&mut *io).poll_read(cx, &mut dropped)) {
+                    Ok(()) if !dropped.filled().is_empty() => {}
+                    _ => turn.go(Stage::Over),
                 }
             }
             Stage::Over => return Poll::Ready(()),
@@ -413,7 +460,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Leaving<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Leaving<S> {
+impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncWrite for Leaving<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
         self.write(cx, &[io::IoSlice::new(b)], |io, cx| io.poll_write(cx, b))
     }
@@ -454,6 +501,9 @@ mod tests {
     impl Unread for Mem {
         fn unread(&self) -> bool {
             self.1.load(Ordering::SeqCst)
+        }
+        fn untaken(&self) -> Option<usize> {
+            Some(0)
         }
     }
     impl AsyncRead for Mem {
