@@ -365,12 +365,13 @@ export function follow(data: AgentsData, threads: Iterable<ThreadId>): AgentsDat
 // ── reading ──
 
 /** A daemon's private working directory for turns without a checkout (`leads_project`).
- * A real project can have the same name. Older daemons don't report their config path. */
+ * A real project can have the same name, so its place decides (`Config::work_dir`): beside the
+ * config, or, where agents run as their own user (roll's sandboxes), under that user's home. */
 function botWorkspace(p: Project, m: Machine | undefined): boolean {
   if (p.repo || p.git || p.name !== "Bots' leads") return false;
   const path = p.path.replaceAll("\\", "/");
   const config = m?.info?.settings?.config_path.replaceAll("\\", "/");
-  return config ? path === config.replace(/\/config\.toml$/, "/leads") : path.endsWith("/roll/agent/leads");
+  return path.endsWith("/.local/share/roll/agent/leads") || path === config?.replace(/\/config\.toml$/, "/leads");
 }
 
 /** Leave the original map in place when there's nothing to hide. */

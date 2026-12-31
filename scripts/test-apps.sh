@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PATHS=(crates/apps-build crates/apps-control crates/roll-workspace crates/rolld/src/apps.rs crates/rolld/src/edge.rs crates/roll-cli/src/apps.rs crates/roll-cli/tests/apps.rs
-       crates/roll-edge
+       crates/roll-edge crates/roll-sign-in
        crates/roll-fetch apps/dashboard/src/components/apps apps/dashboard/src/lib/apps-api.ts
        apps/dashboard/src/lib/workspace-resources.ts Cargo.toml Cargo.lock scripts/test-apps.sh)
 STAMP=target/.test-apps.hash

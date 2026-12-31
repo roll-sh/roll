@@ -249,7 +249,7 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
         let mut req = Requester { account: acct.clone(), account_canonical: c.id.account.canonical.clone(), ..Default::default() };
         if rest.starts_with("user/") {
             let u: User = c.store.iam_user(&acct, name).map_err(store_error)?.filter(|u| crate::identity::user_arn(&acct, &u.path, &u.name) == source).ok_or_else(gone)?;
-            let (src, b) = user_sources(c.store, &acct, &u);
+            let (src, b) = user_sources(c.store, &acct, &u).map_err(crate::sts::store_failure)?;
             own = from_sources(src);
             bounds = from_sources(b.into_iter().collect());
             req.direct = vec![source.clone()];
@@ -257,13 +257,13 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
             sim = Principal_ { identity: id, level: None };
         } else if rest.starts_with("group/") {
             let g: Group = c.store.iam_read(|t| t.get(&acct, kind::GROUP, name)).map_err(store_error)?.ok_or_else(gone)?;
-            own = from_sources(group_sources(c.store, &acct, &g));
+            own = from_sources(group_sources(c.store, &acct, &g).map_err(crate::sts::store_failure)?);
             bounds = Vec::new();
             req.direct = vec![source.clone()];
             sim = Principal_ { identity: identity(c, Kind::Key, &source, &g.id, &[], &[], req), level: None };
         } else if rest.starts_with("role/") {
             let r = c.store.role_in(&acct, name).map_err(store_error)?.filter(|r| r.own_arn() == source).ok_or_else(gone)?;
-            let (src, b) = role_sources(c.store, &acct, &r);
+            let (src, b) = role_sources(c.store, &acct, &r).map_err(crate::sts::store_failure)?;
             own = from_sources(src);
             bounds = from_sources(b);
             req.role = Some(source.clone());
@@ -379,13 +379,13 @@ fn context_keys(c: &Call, principal: bool) -> Result<String, StsError> {
         let name = rest.rsplit('/').next().unwrap_or_default();
         if rest.starts_with("user/") {
             let u: User = c.store.iam_user(&acct, name).map_err(store_error)?.ok_or_else(gone)?;
-            docs.extend(from_sources(user_sources(c.store, &acct, &u).0));
+            docs.extend(from_sources(user_sources(c.store, &acct, &u).map_err(crate::sts::store_failure)?.0));
         } else if rest.starts_with("group/") {
             let g: Group = c.store.iam_read(|t| t.get(&acct, kind::GROUP, name)).map_err(store_error)?.ok_or_else(gone)?;
-            docs.extend(from_sources(group_sources(c.store, &acct, &g)));
+            docs.extend(from_sources(group_sources(c.store, &acct, &g).map_err(crate::sts::store_failure)?));
         } else if rest.starts_with("role/") {
             let r = c.store.role_in(&acct, name).map_err(store_error)?.ok_or_else(gone)?;
-            docs.extend(from_sources(role_sources(c.store, &acct, &r).0));
+            docs.extend(from_sources(role_sources(c.store, &acct, &r).map_err(crate::sts::store_failure)?.0));
         } else {
             return Err(gone());
         }

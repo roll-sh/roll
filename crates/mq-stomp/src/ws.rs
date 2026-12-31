@@ -50,7 +50,7 @@ pub async fn serve_ws_listener(broker: Arc<Broker>, listener: TcpListener, confi
                 Ok(Err(e)) => return debug!(%peer, error = %e, "web-stomp handshake failed"),
                 Err(_) => return debug!(%peer, "web-stomp handshake timed out"),
             };
-            if let Err(e) = conn::run(broker, WsIo { ws, rbuf: Bytes::new() }, peer, local, false, config, || signed_in.now()).await {
+            if let Err(e) = conn::serve_client(broker, WsIo { ws, rbuf: Bytes::new() }, peer, local, false, config, || signed_in.now()).await {
                 debug!(%peer, error = %e, "web-stomp connection ended");
             }
         });
