@@ -287,8 +287,8 @@ impl Db {
         }
         let more = u32::try_from(by / PAGE as u64).unwrap_or(u32::MAX);
         // (A delete may need a page before it frees some, so there are a few more, up to the next multiple: what has reached that has
-        // no more the next time it's opened.)
-        let most = self.state.lock().pages().saturating_add(more).checked_next_multiple_of(16);
+        // no more the next time it's opened. An empty one has them too: to SQLite no pages at all would be no bound.)
+        let most = self.state.lock().pages().saturating_add(more).max(1).checked_next_multiple_of(16);
         self.most.store(most.unwrap_or(u32::MAX).min(max - 1), Relaxed);
     }
 

@@ -363,7 +363,7 @@ async fn without_billing_every_account_has_one_plans_limits() {
                 let no = who.makes_no_more(kind).await;
                 assert_eq!(no, format!("an account may store 500 MB in roll {kind}, and this account's databases there store 500 MB: delete what isn't needed"));
                 let no = who.grows(kind, &id).await.unwrap_err();
-                assert!(no.contains(if kind == "sqlite" { "the database may not grow any further" } else { "1114" }) && !no.contains("plan"), "{no}");
+                assert!(no.contains(if kind == "sqlite" { "SQLITE_FULL" } else { "1114" }) && !no.contains("plan"), "{no}");
             } else {
                 assert_eq!(who.may_have(kind, &id).await, Value::Null);
                 who.grows(kind, &id).await.unwrap();
