@@ -108,8 +108,6 @@ pub struct Recheck<'p> {
     pub asked: &'p Asked,
     pub source: &'p Plan,
     pub sys: bool,
-    /// `ExecCtx::begin_recheck`'s.
-    pub twice: bool,
 }
 
 impl Recheck<'_> {
@@ -118,7 +116,7 @@ impl Recheck<'_> {
     /// (the row may come again beside other rows).
     pub fn newer(&self, src: &mut Row, target: (&Table, Option<&[Option<usize>]>, &[u8]), bytes: &bytes::Bytes, ctx: &ExecCtx) -> Result<Option<Row>> {
         let read = self.asked.quals.iter().any(finds).then(|| src.clone());
-        begin(self.asked.secure.iter().chain(&self.asked.quals), src, self.twice, ctx)?;
+        begin(self.asked.secure.iter().chain(&self.asked.quals), src, ctx)?;
         let fresh = put_newer(src, 0, self.sys, target, bytes, ctx)?;
         // (A policy is asked of the row as it is now, and so is a WITH in it.)
         for q in &self.asked.secure {
@@ -154,7 +152,7 @@ impl Recheck<'_> {
 
 /// A row is to be asked again: the InitPlans of its conditions `quals` have their values first, if they aren't there yet, the statement's
 /// (EvalPlanQualStart copies the parent's, and has it make them). In a data-modifying WITH too, though a recheck there makes its own as well.
-pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, twice: bool, ctx: &ExecCtx) -> Result<()> {
+pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, ctx: &ExecCtx) -> Result<()> {
     let mut init = Vec::new();
     quals.for_each(|q| {
         q.walk(&mut |x| {
@@ -171,7 +169,7 @@ pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, twice:
     for s in init {
         ctx.eval_subquery(s, row)?;
     }
-    ctx.begin_recheck(twice);
+    ctx.begin_recheck();
     Ok(())
 }
 
@@ -732,7 +730,7 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
     let up = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::locks_rows(plan);
     let volatile = up && crate::sql::paths::plan_volatile_deep(plan);
     let again = |tests: Vec<Test>| {
-        begin(level_exprs(plan).iter(), row, false, ctx)?;
+        begin(level_exprs(plan).iter(), row, ctx)?;
         let changed = tests.clone();
         let now = ctx.in_recheck(|| run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
         Ok(match now {
@@ -755,7 +753,7 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
         return if volatile { again(tests) } else { Ok(None) };
     };
     let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, &found));
-    begin(level_exprs(plan).iter(), row, false, ctx)?;
+    begin(level_exprs(plan).iter(), row, ctx)?;
     let now = ctx.in_recheck(|| run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true)))?;
     if volatile && now.is_some() && !partners_stand(plan, &tests, ctx)? {
         return Ok(None);

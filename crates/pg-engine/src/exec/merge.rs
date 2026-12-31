@@ -385,8 +385,8 @@ impl MergeNode {
                         let in_turn = super::epq::in_turn(&p.source, &own, true, &apart);
                         // (A row that wasn't matched has no recheck of the join.)
                         match has_source {
-                            true => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, false, ctx)?,
-                            false => ctx.begin_recheck(false),
+                            true => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, ctx)?,
+                            false => ctx.begin_recheck(),
                         }
                         let read = (!found.is_empty() || own.iter().any(super::epq::asked_in_turn)).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);

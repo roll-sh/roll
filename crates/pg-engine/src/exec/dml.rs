@@ -7227,7 +7227,7 @@ fn take_capture(after: &mut Vec<AfterRow>) -> Vec<AfterRow> {
 impl UpdateNode {
     fn recheck(&self) -> super::epq::Recheck<'_> {
         let p = &self.plan;
-        super::epq::Recheck { ncols: p.rules.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys, twice: false }
+        super::epq::Recheck { ncols: p.rules.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
     }
 
     pub fn new(plan: super::planref::PlanRef<UpdatePlan>, ctx: &ExecCtx) -> Result<Self> {
@@ -8347,10 +8347,9 @@ impl BulkDelete {
 }
 
 impl DeleteNode {
-    /// `before`: the row's BEFORE triggers had it locked and asked again.
-    fn recheck(&self, before: bool) -> super::epq::Recheck<'_> {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
         let p = &self.plan;
-        super::epq::Recheck { ncols: p.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys, twice: !before }
+        super::epq::Recheck { ncols: p.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
     }
 
     /// Whether nothing the statement runs before it ends can read the deleted rows' index
@@ -8613,7 +8612,7 @@ impl DeleteNode {
                     }
                     Locked::Newer(bytes) => {
                         let mut read = decode_table_row(&t, bulk.row(i).1)?;
-                        let recheck = self.recheck(false).newer(&mut read, (&t, None, keys[i]), &bytes, ctx)?;
+                        let recheck = self.recheck().newer(&mut read, (&t, None, keys[i]), &bytes, ctx)?;
                         if let Some(fresh) = recheck {
                             newer.push((gone.len(), fresh));
                             gone.push(i);
@@ -8798,7 +8797,7 @@ impl DeleteNode {
                 None => src[..n].to_vec(),
             },
             Locked::Newer(bytes) => {
-                let Some(fresh) = self.recheck(before).newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
                     if let Some(s) = &mut self.seen {
                         s.remove(&dkey);
                     }
