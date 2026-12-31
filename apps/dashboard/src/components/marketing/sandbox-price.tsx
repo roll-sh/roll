@@ -8,12 +8,8 @@ import { Peek } from "./crew-sides";
 import { useInView } from "./in-view";
 import { H2, WRAP } from "./layout";
 import { Halftone } from "./halftone";
+import { OTHER_SANDBOXES } from "./other-sandboxes";
 
-// Published compute rates, 22 Dec 2026. A competitor's disk may cost extra.
-const OTHERS = [
-  { name: "E2B", hourly: (0.000028 + 0.000018) * 3600, url: "https://e2b.dev/pricing" },
-  { name: "Daytona", hourly: 2 * 0.0504 + 4 * 0.0162, url: "https://www.daytona.io/pricing" },
-];
 const running = SANDBOX_RATE.running.price_usd;
 /** A GB of disk for a month: what sleep costs past the plan's free disk. */
 const diskGb = formatMonthly(SANDBOX_RATE.stopped.price_usd / 8);
@@ -44,7 +40,7 @@ export function SandboxPrice() {
   const price = month(hours);
   const comparison = [
     { name: "roll", amount: price, url: null },
-    ...OTHERS.map(({ name, hourly, url }) => ({ name, amount: hourly * hours, url })),
+    ...OTHER_SANDBOXES.map(({ name, hourly, url }) => ({ name, amount: hourly * hours, url })),
   ];
   // Asleep all month, every price is 0: the bars are empty.
   const highest = Math.max(...comparison.map((r) => r.amount)) || 1;
@@ -120,7 +116,7 @@ export function SandboxPrice() {
             ))}
           </dl>
           <div className="space-y-2 border-t border-line pt-5 text-[12.5px] leading-relaxed text-muted">
-            <p>USD list prices on Dec 22, 2026, before credits or plan fees. E2B and Daytona show compute only, before disk. CPU sharing and isolation vary.</p>
+            <p>USD list prices on Dec 31, 2026, before credits or plan fees. The others show compute only, before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.</p>
             <p>
               Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
             </p>
