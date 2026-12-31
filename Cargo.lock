@@ -6203,6 +6203,7 @@ name = "mq-stream"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "budget",
  "bytes",
  "crc32fast",
