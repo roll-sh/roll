@@ -525,3 +525,64 @@ async fn queries_nobody_waits_for_leave_their_places_to_others() {
     drop(all);
     is_answered(StatusCode::OK).await;
 }
+
+/// A node that stops lets all its databases go at once, while their clients wait: none of them asks the catalog anything. What each
+/// stores is weighed by the history it is to keep by then all the same, whoever changed that while it was open.
+#[tokio::test(flavor = "multi_thread")]
+async fn databases_close_without_asking_the_catalog() {
+    let mut shared = Shared::new("mysql_asks_nobody");
+    shared.unload_after = std::time::Duration::from_secs(600);
+    let n = shared.node("test", None).await;
+    let c = &n.mysql.control;
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        ids.push(n.create(&format!("d{i}")).await.0);
+    }
+    // What it stores of its own without any history, and with a week of it.
+    let weighs = async |id: &str| {
+        let week = std::time::Duration::from_secs(7 * 86_400);
+        let w = c.log.weigh(&c.catalog.live(id).unwrap().tenant, &[std::time::Duration::ZERO, week]).await.unwrap().1;
+        (w[0] as i64, w[1] as i64)
+    };
+    for id in &ids[..2] {
+        n.console(id, "CREATE TABLE t (a VARBINARY(1000))").await;
+        n.console(id, "INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT RANDOM_BYTES(1000) FROM n").await;
+        // (What was written over is history once it's merged, which happens while the database is open.)
+        let rewrites = async {
+            loop {
+                n.console(id, "UPDATE t SET a = RANDOM_BYTES(1000)").await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tenant_control::Engine::close(&*n.engine, id).await.unwrap();
+                let (now, all) = weighs(id).await;
+                if now * 2 < all {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), rewrites).await.expect("it has history");
+    }
+    for id in &ids {
+        n.console(id, "SELECT 1").await;
+    }
+    let stored = |id: &str| c.usage.totals(id, 1).unwrap().storage_bytes;
+    c.usage.flush().await;
+    let had = [stored(&ids[0]), stored(&ids[1])];
+    // One by its own node, and one as another node does it: that is heard of within a minute.
+    n.ok("PATCH", &format!("/v1/mysql/databases/{}", ids[0]), json!({ "history_days": 0 })).await;
+    c.catalog.sql().execute("UPDATE databases SET history_ms = 0 WHERE id = ?1", [&ids[1]]).unwrap();
+    n.console(&ids[1], "SELECT 1").await;
+    c.usage.flush().await;
+    assert_eq!(n.engine.node.loaded(), 12);
+
+    let before = c.catalog.sql().reads();
+    n.front.shutdown().await;
+    // (Something of the node's own may look just then.)
+    let asked = c.catalog.sql().reads() - before;
+    assert!(n.engine.node.loaded() == 0 && asked < 4, "12 databases closed with {asked} questions");
+    c.usage.flush().await;
+    for (id, had) in ids.iter().zip(had) {
+        let now = weighs(id).await.0;
+        // (The manifest counts too, and what it says of itself may be a digit longer.)
+        assert!((stored(id) - now).abs() < 1000 && now * 3 / 2 < had, "{} of {now}, and it had {had}", stored(id));
+    }
+}

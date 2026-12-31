@@ -257,6 +257,7 @@ impl Engine {
         };
         let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
         if let Some(o) = place.as_ref().filter(|o| o.lease == lease && o.tenant == d.tenant) {
+            o.db.store().keeps(d.keeps());
             return Ok((o.ask()?, lease, d.tenant));
         }
         if let Some(old) = place.take() {
@@ -269,6 +270,7 @@ impl Engine {
             if let Some(g) = &guard {
                 g.settle();
             }
+            store.keeps(d.keeps());
             let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store, was - d.size_bytes)?;
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
@@ -367,9 +369,6 @@ impl Engine {
         o.db.close();
         let size_bytes = size_of(o.db.store());
         let store = o.db.store();
-        if let Ok(Some(d)) = self.tokens.catalog().find(id) {
-            store.keeps(d.keeps());
-        }
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
             // (Its last write may still be on its way.)
@@ -456,6 +455,10 @@ impl tenant_control::Engine for Engine {
             tell(&o.db, room);
             Some(())
         });
+    }
+
+    fn keeps(&self, id: &str, tenant: &str, keeps: Duration) {
+        self.look(id, |o| (o.tenant == tenant).then(|| o.db.store().keeps(keeps)));
     }
 
     fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {

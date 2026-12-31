@@ -178,7 +178,8 @@ impl mysql_server::Engine for Stored {
     type Database = Open;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
-        let (tenant, counted) = self.catalog.live(id).map(|d| (d.tenant, d.size_bytes))?;
+        let d = self.catalog.live(id)?;
+        let (keeps, tenant, counted) = (d.keeps(), d.tenant, d.size_bytes);
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
         // (It is this node's while this runs. If it isn't any more, somebody else may have it: then too it is claimed. The
         // stay is read before what is known of it: only the one that this began in is settled, never one that began since.)
@@ -191,6 +192,7 @@ impl mysql_server::Engine for Stored {
         if let Some((_, Some(tenure), c, key)) = &stay {
             c.settle(key, *tenure);
         }
+        served.0.keeps(keeps);
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
@@ -206,12 +208,18 @@ impl mysql_server::Engine for Stored {
             let (usage, id) = (self.usage.clone(), id.to_string());
             Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
         };
-        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
+        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
         match self.catalog.live(id) {
-            Ok(d) => d.tenant == db.tenant,
+            Ok(d) => {
+                let same = d.tenant == db.tenant;
+                if same {
+                    db.served.0.keeps(d.keeps());
+                }
+                same
+            }
             Err(Error::NotFound(_) | Error::Conflict { .. }) => false,
             // Nobody knows: what is open goes on.
             Err(e) => {
@@ -232,7 +240,6 @@ pub struct Open {
     id: String,
     /// Where its data was when it was opened.
     tenant: String,
-    catalog: Catalog,
     usage: Arc<Usage>,
     /// Counts its statements' working time.
     works: Tells,
@@ -281,9 +288,6 @@ impl mysql_server::Database for Open {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
-        if let Ok(Some(d)) = self.catalog.find(&self.id) {
-            self.served.0.keeps(d.keeps());
-        }
         self.served.close().await?;
         self.closed.store(true, Ordering::Release);
         // How large it is, and what of what it needs, its history too, is its own.
@@ -424,6 +428,10 @@ impl tenant_control::Engine for Engine {
         if let Some(db) = self.opened(id, |_, db| Some(db)) {
             tell(&db, room);
         }
+    }
+
+    fn keeps(&self, id: &str, tenant: &str, keeps: Duration) {
+        self.opened(id, |o, db| (o.tenant == tenant).then(|| db.keeps(keeps)));
     }
 
     fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {

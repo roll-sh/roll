@@ -42,6 +42,9 @@ pub trait Engine: Send + Sync + 'static {
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
     /// What database `id` may do from now on, if it's open here. One that is opened asks [`Control::room`].
     fn room(&self, _id: &str, _room: Room) {}
+    /// The history of `tenant` is to be kept for `keeps`, if it's what database `id` has open here. Told whenever it's known anew: a
+    /// close weighs what it stores by it, and asks nobody, as its clients wait and the catalog may be slow.
+    fn keeps(&self, _id: &str, _tenant: &str, _keeps: Duration) {}
     /// How large `tenant` is now, with a history of `keeps`, if it's what database `id` has open here, and nobody else may have
     /// written to it since that was opened: without asking storage.
     fn size_now(&self, _id: &str, _tenant: &str, _keeps: Duration) -> Option<SizeNow> {
@@ -272,6 +275,7 @@ impl Control {
     /// are limits, and they grow no more once their account has all it may.
     fn used(&self, ids: &[String]) -> Result<()> {
         let used = self.catalog.sizes(ids)?;
+        used.iter().for_each(|d| self.engine.keeps(&d.id, &d.tenant, d.keeps));
         let open: Vec<_> = used.iter().filter_map(|d| Some((d, self.engine.size_now(&d.id, &d.tenant, d.keeps)?))).collect();
         self.catalog.grow(&open)?;
         if self.allowances.get().is_none() {
@@ -493,6 +497,7 @@ impl Control {
         if (&now.tenant, now.history_days, now.history_ms) != (&d.tenant, d.history_days, d.history_ms) {
             self.log.set_retention(&now.tenant, now.keeps()).await?;
         }
+        self.engine.keeps(id, &now.tenant, now.keeps());
         // What it kept longer than that counts no more from here on, though its space is free only after a collection of garbage.
         if d.history_days < old.history_days
             && let Ok((_, own)) = self.log.weigh(&now.tenant, &[now.keeps()]).await
