@@ -840,7 +840,8 @@ CREATE TABLE IF NOT EXISTS links (
 -- of a rotation rolled back): every deployment of the service made after `since` and up to
 -- `until` (unix ms, the database's clock) may hold it. `sealed` is what revoking it needs
 -- (`Minted::kept`, which can hold a key), found by its SHA-256; a pass claims a row before it
--- revokes (`claimed_at`).
+-- revokes (`claimed_at`). 0 and 0: nothing may run with it, as its link is gone or never kept it
+-- ([`Store::owe_revocation`]).
 CREATE TABLE IF NOT EXISTS link_revocations (
     service TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -1475,13 +1476,13 @@ pub struct Snapshot {
 pub type LinkRow = (LinkKind, String, String, Option<crate::integrations::Minted>);
 
 /// A link credential waiting to be revoked ([`Store::link_revocations`]): `kept` is what
-/// [`crate::integrations::Resources::unlink`] takes.
+/// [`crate::integrations::Resources::unlink`] takes (None: no key this node has opens it).
 pub struct Revocation {
     pub service: String,
     pub kind: LinkKind,
     pub r#ref: String,
     pub hash: String,
-    pub kept: String,
+    pub kept: Option<String>,
     pub since: i64,
     pub until: i64,
     /// Revoked then even if something still holds it; None: only once nothing does.
@@ -1489,6 +1490,13 @@ pub struct Revocation {
     /// Where an environment's window ends sooner than `until` (a handed-over credential: from
     /// its own move on, its deploys read the folder).
     pub windows: BTreeMap<String, i64>,
+}
+
+impl Revocation {
+    /// Whether nothing may run with it: its window is empty from the start.
+    pub fn unheld(&self) -> bool {
+        self.until == 0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2384,6 +2392,8 @@ impl Store {
         // A handed-over credential's window per environment (JSON `{env: until}`): each
         // environment's deploys read the folder from its own move on. None: `until` for every one.
         db.add_column("link_revocations", "windows", "TEXT")?;
+        // Whose credential it was, for the notice once its service is gone. None: its service's.
+        db.add_column("link_revocations", "project", "TEXT")?;
         db.add_column("environments", "wait_for_ci", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "run", "TEXT NOT NULL DEFAULT '{}'")?;
         db.add_column("environments", "hook_hash", "TEXT")?;
@@ -3023,7 +3033,8 @@ impl Store {
             let own_envs: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? ORDER BY name", [service], |r| r.get(0))?;
 
             // Links either way. Each one's own credential is revoked by the pass that revokes
-            // rotated ones (`Apps::revoke_pass`), in an empty window: nothing runs with it now.
+            // rotated ones (`Apps::revoke_pass`), with no window: nothing runs with it now. It was its
+            // old owner's, who hears if that fails.
             let links: Vec<(String, String, String, Option<String>)> =
                 c.query("SELECT service, kind, ref, minted FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1) ORDER BY service, kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             let (mut out, mut inward) = (0, 0);
@@ -3033,8 +3044,8 @@ impl Store {
                 if let Some(m) = minted {
                     let (hash, sealed) = self.revocation_row(s, kind, r, &m.kept);
                     c.execute(
-                        "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = excluded.since, until = excluded.until, next_at = 0",
-                        params![s, k, r, hash, sealed, now, now],
+                        "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until, project) VALUES (?, ?, ?, ?, ?, 0, 0, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = 0, until = 0, next_at = 0, project = excluded.project",
+                        params![s, k, r, hash, sealed, from],
                     )?;
                 }
                 if s == service {
@@ -3054,7 +3065,7 @@ impl Store {
                 dropped.push(format!("{} to it from its old owner's services", counted(inward, "link")));
             }
             // A rotation's old credential waited for its deployments to stop: they have.
-            c.execute("UPDATE link_revocations SET since = until, next_at = 0 WHERE service = ?", [service])?;
+            c.execute("UPDATE link_revocations SET since = 0, until = 0, next_at = 0, project = COALESCE(project, ?) WHERE service = ?", [from, service])?;
             // Its environments' branches of the databases it linked: deleted by the minute's
             // retry, unless another service's environment still uses one.
             let branches: Vec<(String, String, String)> = c.query("SELECT kind, ref, kept FROM env_branches WHERE service = ?", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -3308,6 +3319,8 @@ impl Store {
                  stored_gb_hours = project_usage.stored_gb_hours + excluded.stored_gb_hours",
                 [id],
             )?;
+            // Its links' credentials still to be revoked outlive it: whose they were.
+            c.execute("UPDATE link_revocations SET project = (SELECT project FROM services WHERE id = ?1) WHERE service = ?1 AND project IS NULL", [id])?;
             c.execute("DELETE FROM deploy_steps WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_restore_points WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_closed WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
@@ -5462,7 +5475,9 @@ impl Store {
 
     /// A link's credential swapped for one made with other options, if it still has the one
     /// whose handles are `was` (a compare-and-swap: two changes at once can't both replace it).
-    pub fn swap_link_minted(&self, service: &str, kind: LinkKind, r#ref: &str, was: &str, minted: &crate::integrations::Minted, options: &str) -> Result<()> {
+    /// `was`, to revoke now ([`Store::owe_revocation`]).
+    pub fn swap_link_minted(&self, service: &str, kind: LinkKind, r#ref: &str, was: &str, minted: &crate::integrations::Minted, options: &str) -> Result<Revocation> {
+        let at = self.now()?;
         let aad = format!("link:{service}:{}:{ref}", kind.as_str());
         let sealed = self.sealer.seal(&aad, &serde_json::to_string(minted).expect("JSON"));
         self.write(|c| {
@@ -5473,7 +5488,7 @@ impl Store {
                 return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
             }
             c.execute("UPDATE links SET minted = ?, options = ? WHERE service = ? AND kind = ? AND ref = ?", params![sealed, options, service, kind.as_str(), r#ref])?;
-            Ok(())
+            self.owe(c, service, kind, r#ref, was, at)
         })
     }
 
@@ -5496,8 +5511,12 @@ impl Store {
         Ok(self.execute("DELETE FROM links WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?)
     }
 
-    pub fn delete_link(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<()> {
+    /// Unlink: the credential the link made for itself, if it has one, to revoke now
+    /// ([`Store::owe_revocation`]).
+    pub fn delete_link(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<Option<Revocation>> {
+        let at = self.now()?;
         self.write(|c| {
+            let kept = self.link_kept(c, service, kind, r#ref)?;
             // Its keys left every folder before the unlink (`Apps::unlink_from_folders`).
             c.execute("DELETE FROM link_keys WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])?;
             if c.execute("DELETE FROM links WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])? == 0 {
@@ -5512,7 +5531,7 @@ impl Store {
                     c.execute(&format!("DELETE FROM {t} WHERE service = ? AND source = ?"), [service, source.as_str()])?;
                 }
             }
-            Ok(())
+            kept.map(|k| self.owe(c, service, kind, r#ref, &k, at)).transpose()
         })
     }
 
@@ -5603,6 +5622,36 @@ impl Store {
     fn revocation_row(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> (String, String) {
         let hash = Sha256::digest(kept.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         (hash, self.sealer.seal(&format!("link-revoke:{service}:{}:{ref}", kind.as_str()), kept))
+    }
+
+    /// `kept` waits to be revoked, whatever runs: its link is gone, or never kept it. Written with
+    /// what drops the link, and claimed by the caller, who revokes it now
+    /// ([`Apps::revoke_owed`](crate::Apps::revoke_owed)); what fails, or a node that ends before it
+    /// did, leaves it to the pass.
+    fn owe(&self, c: &code_sql::Conn<'_>, service: &str, kind: LinkKind, r#ref: &str, kept: &str, now: i64) -> Result<Revocation> {
+        let (hash, sealed) = self.revocation_row(service, kind, r#ref, kept);
+        c.execute(
+            "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until, claimed_at, project) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, (SELECT project FROM services WHERE id = ?1)) \
+             ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = 0, until = 0, deadline = NULL, windows = NULL, next_at = 0, claimed_at = excluded.claimed_at, project = excluded.project",
+            params![service, kind.as_str(), r#ref, hash, sealed, now],
+        )?;
+        Ok(Revocation { service: service.into(), kind, r#ref: r#ref.into(), hash, kept: Some(kept.into()), since: 0, until: 0, deadline: None, windows: BTreeMap::new() })
+    }
+
+    /// [`Store::owe`] by itself: the credential of a link whose service is being deleted for good.
+    pub fn owe_revocation(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> Result<Revocation> {
+        let at = self.now()?;
+        self.write(|c| self.owe(c, service, kind, r#ref, kept, at))
+    }
+
+    /// The same of one just made that its link didn't take (the write failed, or another request's
+    /// came first). None: the link has it after all, as a write whose answer was lost may be done.
+    pub fn owe_unless_linked(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> Result<Option<Revocation>> {
+        let at = self.now()?;
+        self.write(|c| match self.link_kept(c, service, kind, r#ref)?.as_deref() == Some(kept) {
+            true => Ok(None),
+            false => self.owe(c, service, kind, r#ref, kept, at).map(Some),
+        })
     }
 
     /// A rotation: the link's credential `old` replaced by `new` if it still has `old` (a
@@ -5715,7 +5764,8 @@ impl Store {
         )?;
         rows.into_iter()
             .map(|(service, k, r, hash, sealed, since, until, deadline, windows)| {
-                let kept = self.sealer.open(&format!("link-revoke:{service}:{k}:{r}"), &sealed)?;
+                // (One that doesn't open is no reason to leave the others: it fails by itself, and is said.)
+                let kept = self.sealer.open(&format!("link-revoke:{service}:{k}:{r}"), &sealed).ok();
                 let windows = windows.and_then(|w| serde_json::from_str(&w).ok()).unwrap_or_default();
                 Ok(Revocation { kind: LinkKind::parse(&k)?, service, r#ref: r, hash, kept, since, until, deadline, windows })
             })
@@ -5781,8 +5831,9 @@ impl Store {
     /// A claimed revocation done (`ok`: the row goes), or failed at `now`: let go, tried again
     /// after a wait that doubles from ten seconds to an hour at most, and never given up. The
     /// first time it has been failing an hour, `link.revoke_failed` (in the same write): then
-    /// `Some(tries)`, for the caller to say so.
-    pub fn finish_revocation(&self, r: &Revocation, ok: bool, now: i64) -> Result<Option<i64>> {
+    /// how many tries it had, and whether its service is still there and its project's, for the
+    /// caller to say so.
+    pub fn finish_revocation(&self, r: &Revocation, ok: bool, now: i64) -> Result<Option<(i64, bool)>> {
         let key = params![r.service, r.kind.as_str(), r.r#ref, r.hash];
         if ok {
             self.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key)?;
@@ -5805,8 +5856,24 @@ impl Store {
             }
             // Which link and how long, never the credential (nor the product's error, which
             // might echo it).
-            insert_event(c, at, "link.revoke_failed", &r.service, "", None, &serde_json::json!({ "kind": r.kind.as_str(), "ref": r.r#ref, "tries": tries, "failing_since": since }))?;
-            Ok(Some(tries))
+            let mut data = serde_json::json!({ "kind": r.kind.as_str(), "ref": r.r#ref, "tries": tries, "failing_since": since });
+            // Its project's own once the service is deleted, as nobody hears of a deleted service's, or
+            // moved to another project, whose people it doesn't concern.
+            let whose: (Option<String>, bool) = c.query_row(
+                "SELECT COALESCE(r.project, s.project), s.id IS NOT NULL AND s.deleted_at IS NULL AND s.project = COALESCE(r.project, s.project) FROM link_revocations r LEFT JOIN services s ON s.id = r.service WHERE r.service = ? AND r.kind = ? AND r.ref = ? AND r.hash = ?",
+                key,
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let theirs = whose.1;
+            match whose {
+                (Some(project), false) => {
+                    data["service"] = r.service.as_str().into();
+                    data["project"] = project.as_str().into();
+                    insert_event_of(c, at, "link.revoke_failed", Some(&project), "", "", None, &data)?;
+                }
+                _ => insert_event(c, at, "link.revoke_failed", &r.service, "", None, &data)?,
+            }
+            Ok(Some((tries, theirs)))
         })
     }
 
