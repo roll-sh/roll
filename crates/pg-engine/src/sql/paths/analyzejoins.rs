@@ -1344,12 +1344,22 @@ impl Planner<'_, '_> {
                 right,
                 cond,
                 params,
+                nleft,
                 ..
             } => {
+                // (Two constants for one expression make an equivalence class that can't hold, but an outer join's condition is
+                // in one only where it is asked of its nullable side alone, as it is read: restriction_is_constant_false sees
+                // the others for what they are, no constant.)
+                let nullable = |c: usize| match kind {
+                    JoinKind::Inner | JoinKind::Semi => true,
+                    JoinKind::Right => c < *nleft,
+                    _ => c >= *nleft,
+                };
                 let cf = constant_false(cond)
                     || cond.as_ref().is_some_and(|c| {
                         let mut parts = Vec::new();
                         conjuncts(c.clone(), &mut parts);
+                        parts.retain(|q| q.columns().into_iter().all(nullable));
                         crate::sql::binder::partprune::const_conflict(&parts)
                     });
                 match kind {
@@ -1361,9 +1371,13 @@ impl Planner<'_, '_> {
                             if let Some(f) = side_false.clone().filter(|_| *kind == JoinKind::Left && empty(right) && !cf) {
                                 prepend(cond, f);
                             }
-                            if cf && params.is_empty() && !empty(right) {
+                            // (A LATERAL one's too: it isn't run for any row.)
+                            if cf && !empty(right) {
                                 let d = dummy(right);
-                                *right = Arc::new(d);
+                                if params.is_empty() || !crate::exec::written_reads_enclosing(&d) {
+                                    params.clear();
+                                    *right = Arc::new(d);
+                                }
                             }
                             false
                         }

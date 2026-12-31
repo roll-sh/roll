@@ -1,0 +1,15 @@
+-- The LATERAL side of an outer join whose condition is false is run for no row: a function there is not called.
+CREATE TABLE a365lf_s(k int PRIMARY KEY, x int); INSERT INTO a365lf_s SELECT g, g % 5 FROM generate_series(1, 50) g; CREATE TABLE a365lf_d(k int, v int); INSERT INTO a365lf_d VALUES (1, 10), (2, 20), (3, NULL); CREATE TABLE a365lf_l(t text);
+CREATE FUNCTION a365lf_badv(OUT a int, OUT b int) LANGUAGE sql VOLATILE AS $$SELECT 1 / (count(*) - count(*))::int, 1 FROM a365lf_s$$;
+CREATE FUNCTION a365lf_badi(OUT a int, OUT b int) LANGUAGE sql STABLE AS $$SELECT 1 / (count(*) - count(*))::int, 1 FROM a365lf_s$$;
+CREATE FUNCTION a365lf_bads() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT 1 / (count(*) - count(*))::int FROM a365lf_s$$;
+CREATE FUNCTION a365lf_badk(p int, OUT a int, OUT b int) LANGUAGE sql STABLE AS $$SELECT k / 0, x FROM a365lf_s WHERE k = p$$;
+CREATE FUNCTION a365lf_n(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE NOTICE 'n %', i; RETURN i; END$$; CREATE FUNCTION a365lf_t(i int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 't %', i; RETURN NEXT i; END$$;
+SELECT count(*) FROM a365lf_d LEFT JOIN a365lf_badi() ON false; SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) ON false; SELECT count(z.a) FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) z ON NULL; SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_n(k) ON false; SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_t(k) ON 1 = 2; SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_n(k) ON k > 5;
+SELECT count(*) FROM a365lf_d x LEFT JOIN (a365lf_d y CROSS JOIN LATERAL a365lf_n(y.k) z) ON false; SELECT count(*) FROM a365lf_badv() z RIGHT JOIN a365lf_d ON false; SELECT count(*) FROM a365lf_d, LATERAL a365lf_badk(k) WHERE false;
+EXPLAIN (COSTS OFF) SELECT * FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) ON false; EXPLAIN (COSTS OFF) SELECT k, z FROM a365lf_d LEFT JOIN LATERAL a365lf_n(k) z ON false;
+-- a condition that no row of the outer side meets isn't false: the other side is run
+SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) z ON a365lf_d.k = 1 AND a365lf_d.k = 2; SELECT count(*) FROM a365lf_d d LEFT JOIN LATERAL a365lf_n(d.k) z ON d.k = 1 AND d.k = 2; SELECT count(*) FROM a365lf_d d LEFT JOIN a365lf_bads() z ON d.k = 1 AND d.k = 2; SELECT count(*) FROM a365lf_bads() z RIGHT JOIN a365lf_d d ON d.k = 1 AND d.k = 2; SELECT count(*) FROM a365lf_d d LEFT JOIN LATERAL a365lf_n(d.k) z ON d.k = 1 AND d.v = 20 AND d.k = 3;
+SELECT count(*) FROM a365lf_d d LEFT JOIN LATERAL a365lf_n(d.k) z ON d.k = z AND d.k = 1 AND z = 2; SELECT count(*) FROM a365lf_d d JOIN LATERAL a365lf_n(d.k) z ON d.k = 1 AND d.k = 2; SELECT count(*) FROM a365lf_d d WHERE NOT EXISTS (SELECT 1 FROM a365lf_n(d.k) z WHERE d.k = 1 AND d.k = 2);
+BEGIN; DELETE FROM a365lf_d d0 USING a365lf_d d LEFT JOIN LATERAL a365lf_badk(d.k) m ON d.k = 1 AND d.k = 2 WHERE d0.k = d.k; ROLLBACK; SELECT count(*) FROM a365lf_d;
+DROP FUNCTION a365lf_n, a365lf_t, a365lf_badv, a365lf_badi, a365lf_bads, a365lf_badk; DROP TABLE a365lf_s, a365lf_d, a365lf_l;
