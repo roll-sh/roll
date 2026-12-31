@@ -111,12 +111,12 @@ impl Binder<'_> {
             }
 
             A::And(list) => logic(ExprKind::And, list.iter().map(|e| {
-                self.stands = if stands == Stands::Itself { stands } else { Stands::Within };
+                self.stands = if stands == Stands::Not { Stands::Turned } else { stands };
                 self.truth(e)
             }).collect::<Bound<_>>()?),
             // (`NOT (a OR b)` is `NOT a AND NOT b`.)
             A::Or(list) => logic(or, list.iter().map(|e| {
-                self.stands = if stands == Stands::Not { stands } else { Stands::Within };
+                self.stands = if stands == Stands::Itself { Stands::Part } else { stands };
                 self.truth(e)
             }).collect::<Bound<_>>()?),
             A::Not(a) => {
@@ -169,9 +169,13 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
-                if *value == Some(true) && !*not && stands == Stands::Itself {
-                    self.stands = stands;
-                }
+                self.stands = match value {
+                    Some(true) if stands == Stands::Itself && !*not => stands,
+                    Some(true) => Stands::Part,
+                    // (`a IS NOT FALSE` is `(NOT a) IS NOT TRUE`.)
+                    Some(false) if *not => Stands::Turned,
+                    _ => Stands::Within,
+                };
                 let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
@@ -265,7 +269,7 @@ impl Binder<'_> {
                 self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
-                self.exists = if self.asks_anew() { Stands::Within } else { stands };
+                self.exists = if self.asks_anew() || matches!(stands, Stands::Part | Stands::Turned) { Stands::Within } else { stands };
                 self.which = true;
                 let found = self.subquery(q);
                 self.exists = Stands::Within;
@@ -858,15 +862,16 @@ impl Binder<'_> {
             true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
             false => left,
         };
-        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333).
+        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333). So they do
+        // for each pair where false and unknown aren't the same: in NOT IN, in the select list, in CASE.
         let is_constant = |e: &Expr| e.ty.kind == Kind::Decimal && e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
-        let by_constant = is_found && !is_union && left.len() > 1 && left.iter().any(is_constant);
-        if by_constant && calculated {
+        let by_all = is_found && !is_union && left.len() > 1 && (left.iter().any(is_constant) || matches!(stands, Stands::Within | Stands::Not | Stands::Turned));
+        if by_all && calculated {
             let its = &mut self.block().subqueries[query];
             its.shown = false;
             crate::digits::with_all(Arc::make_mut(&mut its.query), false);
         }
-        if (both || hashed) && !by_constant {
+        if (both || hashed) && !by_all {
             for (e, c) in left.iter_mut().zip(&columns) {
                 self.shows_of_derived(e);
                 crate::digits::as_shown_beside(e, &c.ty);

@@ -403,7 +403,10 @@ impl Binder<'_> {
 
         let mut having = Vec::new();
         if let Some(h) = &s.having {
-            conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
+            conjuncts(self.during("having clause", phase, |b| {
+                b.stands = Stands::Part;
+                b.truth(h)
+            })?, &mut having);
         }
 
         let varies = self.varying != varying;
@@ -839,9 +842,7 @@ impl Binder<'_> {
                         let hidden = self.hide(0..start);
                         let bound = self.during("on clause", Phase::Input, |b| {
                             // (An inner join's is as good as in WHERE.)
-                            if j.kind == JoinKind::Inner {
-                                b.stands = Stands::Itself;
-                            }
+                            b.stands = if j.kind == JoinKind::Inner { Stands::Itself } else { Stands::Part };
                             b.truth(e)
                         });
                         self.show(hidden);

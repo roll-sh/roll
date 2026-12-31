@@ -2679,3 +2679,27 @@ async fn a_change_refuses_a_set_of_texts_with_another_collation() {
         }
     }
 }
+
+/// `(g, i / 3) NOT IN (…)`: a pair that is there isn't deleted because one side has more digits than the other shows. With IN in a condition the
+/// shown ones count, as on MySQL with fresh statistics.
+#[tokio::test]
+async fn all_digits_of_a_pair_count_where_false_isnt_unknown() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, i INT); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3), (4, 2, 4), (5, 3, 5), (6, 3, 6); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    for (none, sql) in [("ok 0", "DELETE FROM t WHERE {}"), ("ok 0", "UPDATE t SET g = 9 WHERE {}"), ("0", "SELECT COUNT(*) FROM t WHERE {}"), ("0", "SELECT SUM({}) FROM t")] {
+        for pair in ["(g, i / 3) NOT IN (SELECT g, i / 3 FROM r)", "NOT ((g, i / 3) IN (SELECT DISTINCT g, i / 3 FROM r))", "(g, i / 3) <> ALL (SELECT g, i / 3 FROM r WHERE r.g = t.g)", "(id, g, i / 3) NOT IN (SELECT id, g, i / 3 FROM r)", "((g, i / 3) NOT IN (SELECT g, i / 3 FROM r) OR g > 7)"] {
+            let sql = sql.replace("{}", pair);
+            assert!(c.run(&sql).await.starts_with(none), "{sql}");
+        }
+    }
+    for (found, sql) in [
+        ("6", "SELECT SUM({}) FROM t"), ("6", "SELECT COUNT(*) FROM t WHERE CASE WHEN {} THEN 1 ELSE 0 END = 1"), ("6", "SELECT COUNT(*) FROM t WHERE ({}) = 1"),
+        ("2", "SELECT COUNT(*) FROM t WHERE NOT ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) OR id < 0"), ("4", "SELECT COUNT(*) FROM t WHERE ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) IS NOT FALSE"),
+        ("2", "SELECT COUNT(*) FROM t WHERE {} OR id < 0"), ("2", "SELECT COUNT(*) FROM (SELECT id, g, i FROM t HAVING {}) x"), ("2", "SELECT COUNT(*) FROM t WHERE IF({}, 1, 0)"),
+        ("4", "SELECT COUNT(*) FROM t WHERE ({}) IS NOT TRUE"), ("4", "SELECT COUNT(*) FROM t WHERE (NOT ({})) IS NOT FALSE"), ("2", "SELECT COUNT(*) FROM t WHERE NOT (NOT ({})) OR id < 0"), ("ok 2", "DELETE FROM t WHERE {} OR id < 0"),
+    ] {
+        let sql = sql.replace("{}", "(g, i / 3) IN (SELECT g, i / 3 FROM r)");
+        assert!(c.run(&sql).await.starts_with(found), "{sql}");
+    }
+}
