@@ -203,3 +203,34 @@ async fn routing_cors_and_errors() {
     assert_eq!(body["dialect"], "cassandra");
     assert_eq!(n.node.metrics("n2").unwrap().http_requests, 2);
 }
+
+/// Whoever has no token hears so before the body is here, and one that is still arriving keeps no database loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_is_read_once_its_token_is_known() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let n = node(nosql_server::NodeConfig::default(), nosql_server::ListenOptions::default()).await;
+    n.catalog.insert(nosql_server::DbSpec::new("n1", Dialect::Scylla).with_token("s1"));
+    let addr = nosql_server::http::start(n.node.clone() as Arc<dyn Directory>).await.unwrap();
+    let body = json!({ "query": "SELECT key FROM system.local" }).to_string();
+    let ask = |token: &'static str, len: usize| {
+        let body = body.clone();
+        async move {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!("POST /cql HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: {len}\r\n\r\n");
+            c.write_all(&[head.as_bytes(), &body.as_bytes()[..10]].concat()).await.unwrap();
+            c
+        }
+    };
+    let status = |mut c: tokio::net::TcpStream| async move {
+        let mut buf = [0; 12];
+        tokio::time::timeout(std::time::Duration::from_secs(10), c.read_exact(&mut buf)).await.expect("an answer").unwrap();
+        String::from_utf8_lossy(&buf[9..]).into_owned()
+    };
+    assert_eq!(status(ask("n1_wrong", 1_000_000).await).await, "401");
+    // One with a token is waited for, and its database isn't there until the rest came.
+    let mut c = ask("n1_s1", body.len()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(n.node.get_loaded("n1").is_none());
+    c.write_all(&body.as_bytes()[10..]).await.unwrap();
+    assert_eq!(status(c).await, "200");
+}

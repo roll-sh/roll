@@ -33,7 +33,7 @@ pub fn routes() -> Router<Arc<Api>> {
 }
 
 /// Confluent's error shape.
-struct V3Error(ApiError);
+pub(super) struct V3Error(pub(super) ApiError);
 
 impl From<ApiError> for V3Error {
     fn from(e: ApiError) -> Self {
@@ -68,13 +68,7 @@ fn cluster_stream(api: &Api, headers: &Caller, c: &str) -> ApiResult<Arc<Stream>
         Some(s) => Some(s),
         None => api.b.look_up_stream(c).map_err(crate::error::KafkaError::stored)?,
     };
-    let Some(s) = s else {
-        // Which clusters exist is for callers that may call at all.
-        if super::principal(api, headers)?.is_none() && api.b.config.http_require_auth && !headers.operator {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "an API key is required"));
-        }
-        return Err(ApiError::not_found(format!("cluster {c} not found")));
-    };
+    let s = s.ok_or_else(|| ApiError::not_found(format!("cluster {c} not found")))?;
     data_stream(api, headers, &s.id)
 }
 
@@ -118,20 +112,20 @@ fn list(kind: &str, url: String, data: Vec<Value>) -> axum::Json<Value> {
 }
 
 async fn clusters(State(api): S, headers: Caller) -> V3<axum::Json<Value>> {
-    let cred = super::principal(&api, &headers)?;
+    let cred = &headers.key;
     let anyone = headers.operator || !api.b.config.http_require_auth;
     let streams: Vec<Value> = api
         .b
         .streams()
         .iter()
-        .filter(|s| match &cred {
+        .filter(|s| match cred {
             Some(c) => c.stream_id == s.id,
             None => anyone,
         })
         .map(|s| cluster_view(&api, s))
         .collect();
     if cred.is_none() && !anyone {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "an API key is required").into());
+        return Err(super::key_required().into());
     }
     Ok(list("KafkaClusterList", format!("{}/clusters", base(&api)), streams))
 }

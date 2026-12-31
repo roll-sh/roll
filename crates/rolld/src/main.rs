@@ -1455,6 +1455,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
     // Its stdio servers run on roll apps, as services of their projects.
     let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
+    logs::watch_bodies(&access);
     let gateway = access::mcp_gateway(&access, args.deployment_key(), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
@@ -1902,6 +1903,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         tracing::error!("some roll code MCP calls' audit rows weren't written before shutdown");
         unstored.get_or_insert_with(|| anyhow::anyhow!("some roll code MCP calls' audit rows weren't written"));
     }
+    logs::stop_ends();
     info!("shut down");
     ended?;
     unstored.map_or(Ok(()), Err)
@@ -1927,8 +1929,8 @@ impl Postgres {
                 let signer = signer.clone();
                 Box::pin(async move {
                     let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
-                    let io = roll_edge::splice::connect(&to.node, &signer, &hop).await?;
-                    Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                    let (io, says) = roll_edge::splice::connect_asking(&to.node, &signer, &hop).await?;
+                    Ok(pg_control::cluster::Reached { io: Box::new(io), says })
                 })
             }),
         )
@@ -2022,6 +2024,7 @@ const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
+    logs::stop_begins(cluster.node_id());
     if handover {
         info!("handing over to the next process on this node");
         let _ = hand.send(true);

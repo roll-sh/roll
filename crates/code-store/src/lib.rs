@@ -99,7 +99,7 @@ pub(crate) type RefRow = (ChangesetId, Option<Oid>, i64, u64);
 /// Hot blobs smaller than this are cached in memory.
 const BLOB_CACHE_MAX: usize = 1 << 20;
 /// What [`Store::read_line`] reads of records at once, about: the last one may go past it.
-const LINE_BYTES: usize = 4 << 20;
+pub(crate) const LINE_BYTES: usize = 4 << 20;
 
 /// A changeset and its position in the graph.
 #[derive(Clone, Debug)]
@@ -381,8 +381,9 @@ impl Store {
 
     /// Read `from` and those before it, by first parents, into the caches of [`Self::meta`] and
     /// [`Self::git_of`]: `most` of them in one question, where a walk asks two for each. Fewer when
-    /// their records are long; whoever walks asks again where it finds none.
-    pub(crate) fn read_line(&self, repo: &str, from: &ChangesetId, most: usize) -> anyhow::Result<()> {
+    /// their records are long; whoever walks asks again where it finds none. How many it read, and how
+    /// many of them weren't there before.
+    pub(crate) fn read_line(&self, repo: &str, from: &ChangesetId, most: usize) -> anyhow::Result<(usize, usize)> {
         // A record begins with its version, how many parents it has (a byte: 32 at most) and the first
         // one's id ([`Changeset::encode`]).
         let sql = format!(
@@ -399,8 +400,10 @@ impl Store {
         type Row = (Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows: Vec<Row> = self.db.query(&sql, params![repo, &from.0[..], repo, most as i64, &[0u8][..], repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
         let repo: Arc<str> = repo.into();
+        let (read, mut new) = (rows.len(), 0);
         for (id, generation, depth, skip, data, commit, tree) in rows {
             let Some(id) = ChangesetId::from_bytes(&id) else { continue };
+            new += !self.has_meta(&repo, &id) as usize;
             // One that can't be read is `meta`'s to say, if the walk gets to it.
             if self.keep_meta((repo.clone(), id), generation, depth, skip, &data).is_err() {
                 continue;
@@ -409,7 +412,7 @@ impl Store {
                 self.git_cache.insert((repo.clone(), id), (c, t), 128);
             }
         }
-        Ok(())
+        Ok((read, new))
     }
 
     /// How long the stored record of `id` is (0: there's none), without reading it.

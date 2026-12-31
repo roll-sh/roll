@@ -888,6 +888,7 @@ mail through an SNS topic whose subscriptions are confirmed already (`TopicArn`)
 | --- | --- |
 | `roll-cloud-site-down`, `roll-cloud-api-down` | `https://roll.sh/` or `https://api.roll.sh/v1/info` fails from outside AWS (Route 53's checkers, every 30 s) |
 | `roll-cloud-crashes` | rolld or the dashboard's server died while serving, whether or not its task stopped |
+| `roll-cloud-bodies-busy` | the gate answered more than 10 requests with 503 `busy` in five minutes, as much was being read already (docs/permissions.md, "What the gate reads of a body") |
 | `roll-cloud-fleet` | `healthy-nodes`, `task-failures` or `errors` is in ALARM |
 
 `latency` isn't mailed: it goes off by itself. The stack is its own, so a change to it never touches

@@ -162,14 +162,14 @@ async fn git_round_trip() {
     assert!(diff.iter().any(|d| d.path.as_str() == "run.sh" && d.new_mode == Some(Mode::Regular) && d.old_mode == Some(Mode::Executable)));
 
     // A full fetch is exactly what `git rev-list --objects` reaches; an incremental fetch too.
-    let full: HashSet<Oid> = store.objects_for_fetch(REPO, &[main, tag], &[]).unwrap().into_iter().map(|(o, _)| o).collect();
+    let full: HashSet<Oid> = store.objects_for_fetch(REPO, &[main, tag], &[]).await.unwrap().into_iter().map(|(o, _)| o).collect();
     let mut expected = rev_list(&w, &["main"]);
     expected.insert(tag);
     assert_eq!(full, expected);
     let parent: Oid = git(&w, &["rev-parse", "main~1"]).parse().unwrap();
-    let inc: HashSet<Oid> = store.objects_for_fetch(REPO, &[main], &[parent]).unwrap().into_iter().map(|(o, _)| o).collect();
+    let inc: HashSet<Oid> = store.objects_for_fetch(REPO, &[main], &[parent]).await.unwrap().into_iter().map(|(o, _)| o).collect();
     assert_eq!(inc, rev_list(&w, &["main", &format!("^{parent}")]));
-    let none = store.objects_for_fetch(REPO, &[main], &[main]).unwrap();
+    let none = store.objects_for_fetch(REPO, &[main], &[main]).await.unwrap();
     assert!(none.is_empty());
 
     // Changesets made through the API produce objects git accepts.
@@ -186,7 +186,7 @@ async fn git_round_trip() {
         .unwrap();
     store.land(REPO, "main", cs).await.unwrap();
     let new_commit = store.refs(REPO).unwrap()[0].commit;
-    for (oid, kind) in store.objects_for_fetch(REPO, &[new_commit], &[main]).unwrap() {
+    for (oid, kind) in store.objects_for_fetch(REPO, &[new_commit], &[main]).await.unwrap() {
         let (_, data) = store.git_object(REPO, &oid).await.unwrap().unwrap();
         let written = git_stdin(&w, &["hash-object", "-t", kind.as_str(), "-w", "--stdin"], &data);
         assert_eq!(written, oid.hex(), "{kind:?}");
@@ -227,7 +227,41 @@ async fn a_fetch_across_a_change_and_its_undo_misses_nothing() {
     store.create_repo(REPO).unwrap();
     store.import_git(REPO, all_objects(&w).into_iter().map(|(_, k, d)| (k, d)).collect()).await.unwrap();
     let [tip, old]: [Oid; 2] = ["main", "main~3"].map(|r| git(&w, &["rev-parse", r]).parse().unwrap());
-    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[tip], &[old]).unwrap().into_iter().map(|(o, _)| o).collect();
+    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[tip], &[old]).await.unwrap().into_iter().map(|(o, _)| o).collect();
     let missing: Vec<Oid> = rev_list(&w, &["main", &format!("^{old}")]).difference(&sent).copied().collect();
     assert!(missing.is_empty(), "left out: {missing:?}");
+}
+
+/// A line of commits is what git's own first-parent log has, byte for byte, however far it goes, past a merge too; and a fetch over it has
+/// all of the objects between.
+#[tokio::test]
+async fn a_line_of_commits_is_read_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let w = tmp.path().join("work");
+    std::fs::create_dir_all(&w).unwrap();
+    git(&w, &["init", "-q", "-b", "main"]);
+    let commit = |mark: usize, branch: &str, from: &str, n: usize| {
+        format!("commit refs/heads/{branch}\nmark :{mark}\ncommitter A <a@x.dev> {} +0000\ndata 1\nm\n{from}M 644 inline {branch}.txt\ndata <<END\n{n}\nEND\n\n", 1_700_000_000 + mark)
+    };
+    let mut stream: String = (1..=300).map(|n| commit(n, "main", "", n)).collect();
+    stream += &(1..=5).map(|n| commit(300 + n, "side", if n == 1 { "from :250\n" } else { "" }, n)).collect::<String>();
+    stream += &commit(306, "main", "from :300\nmerge :305\n", 306);
+    git_stdin(&w, &["fast-import", "--quiet"], stream.as_bytes());
+    let objects = all_objects(&w);
+    let store = store(&tmp.path().join("store"));
+    store.create_repo(REPO).unwrap();
+    store.import_git(REPO, objects.iter().map(|(_, k, d)| (*k, d.clone())).collect()).await.unwrap();
+    let rev = |r: &str| -> Oid { git(&w, &["rev-parse", r]).parse().unwrap() };
+    let line = |n: &str, from: &str| -> HashSet<Oid> { git(&w, &["rev-list", "--first-parent", "-n", n, from]).lines().map(|l| l.parse().unwrap()).collect() };
+
+    for (from, most, n) in [("main", 256, "256"), ("main~290", 256, "256"), ("side", 3, "3"), ("main", 1, "1")] {
+        let read = store.commit_line(REPO, &rev(from), most).unwrap();
+        assert!(read.iter().all(|(id, data)| objects.iter().any(|(o, k, d)| o == id && *k == Kind::Commit && d == data)), "{from}");
+        assert_eq!(read.iter().map(|(id, _)| *id).collect::<HashSet<_>>(), line(n, from), "{from}");
+    }
+    assert!(store.commit_line(REPO, &rev("main^{tree}"), 256).unwrap().is_empty());
+
+    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[rev("main")], &[rev("main~280")]).await.unwrap().into_iter().map(|(o, _)| o).collect();
+    let missing = rev_list(&w, &["main", "^main~280"]).difference(&sent).count();
+    assert_eq!(missing, 0);
 }

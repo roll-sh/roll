@@ -295,6 +295,13 @@ pub struct Loaded {
     /// Milliseconds since the node started, at the last request.
     last_used: AtomicU64,
     in_flight: AtomicUsize,
+    /// Streamed answers being sent ([`Lease::hold`]), counted here instead of in `in_flight`.
+    streaming: AtomicUsize,
+    /// It's unloaded, maybe with answers still being sent: what they count from now on is theirs to hand on
+    /// ([`Node::carry_over`]).
+    unloaded: AtomicBool,
+    /// It moves to another node, and what still runs on it was told to end ([`Node::end_requests`]).
+    leaving: AtomicBool,
     waiting: AtomicUsize,
     permits: Arc<Semaphore>,
     /// Permits to retire as they come back (`max_in_flight` lowered while they were in use).
@@ -332,8 +339,9 @@ impl Loaded {
         self.spec.read().clone()
     }
 
+    /// Requests that run on it and answers it still sends. (In this order: one that begins to stream meanwhile counts at least once.)
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
+        self.in_flight.load(Ordering::SeqCst) + self.streaming.load(Ordering::SeqCst)
     }
 
     /// What metering and observations key the cluster by: its catalog id
@@ -606,6 +614,8 @@ pub struct Lease {
     /// A browser key's request: its running slot ([`crate::browser`]), given back when the
     /// lease ends.
     browser: Option<BrowserCharge>,
+    /// It counts in [`Loaded::streaming`] now.
+    streams: bool,
     /// Whether the request runs a search, when [`Lease::acquire_and_serve`] read it already
     /// ([`search_es::rest::OnDisconnect`]); `None`: [`Lease::run_charged`] reads it.
     searches: Option<bool>,
@@ -728,6 +738,12 @@ impl Streaming {
     fn finish(&mut self) {
         if let Some(lease) = self.lease.take() {
             lease.loaded.metrics.record(std::time::SystemTime::now(), self.kind, self.status, Some(self.since.elapsed()));
+            // Its tokens are counted by now (the body ended, or went before this). If its cluster was unloaded meanwhile (it went to
+            // another node), nobody looks at this instance any more. (Pairs with the fence in `unload_inner`: one of the two sees what was counted.)
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if lease.loaded.unloaded.load(Ordering::SeqCst) {
+                lease.node.carry_over(&lease.loaded);
+            }
         }
     }
 }
@@ -738,7 +754,8 @@ impl Drop for Streaming {
     }
 }
 
-/// A streamed body with what it holds: dropped together.
+/// A streamed body with what it holds: dropped together, the body first (fields go in this order). The body counts its tokens as it
+/// goes, and `held` hands them on if the cluster was unloaded meanwhile ([`Streaming::finish`]): the other way round they'd be lost.
 struct Held {
     body: search_es::rest::ByteStream,
     held: Streaming,
@@ -767,7 +784,8 @@ impl Drop for Lease {
                 p.forget();
             }
         }
-        self.loaded.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let counted = if self.streams { &self.loaded.streaming } else { &self.loaded.in_flight };
+        counted.fetch_sub(1, Ordering::SeqCst);
         if let Some(b) = &self.browser {
             self.loaded.browser.leave(&b.id);
         }
@@ -861,7 +879,11 @@ impl Lease {
         let kind = crate::metrics::Kind::of(&req.method, &req.uri);
         let head = EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: Vec::new(), body: bytes::Bytes::new() };
         let since = self.since.unwrap_or_else(Instant::now);
-        let resp = self.handle(req).await;
+        // What waited for its turn until now would begin after the others were told to end. Nothing of it is done.
+        let mut resp = if self.loaded.leaving.load(Ordering::SeqCst) { self.moving(&head) } else { self.handle(req).await };
+        if self.loaded.leaving.load(Ordering::SeqCst) && self.cut_by_a_move(&resp, &head) {
+            resp = self.moving(&head);
+        }
         if self.browser.is_some() && crate::browser::is_policy_refusal(resp.status, &resp.body) {
             self.browser_refused(crate::browser::Reason::Policy, None);
         }
@@ -872,6 +894,21 @@ impl Lease {
         self.hold(resp, &head, kind, since)
     }
 
+    /// The answer of a request that ends because its cluster moves to another node.
+    fn moving(&self, req: &EsRequest) -> EsResponse {
+        let why = format!("cluster [{}] is moving to another node: ask again", self.loaded.name);
+        search_es::rest::error_response(&EsError::new(503, "cluster_block_exception", why).with_header("Retry-After", "1"), req, self.dialect)
+    }
+
+    /// Whether `resp`, to `req`, is that of a search that was told to end, or of a part of it: with some of its shards or items done it's
+    /// a 200 with too few hits. Not of a request that changes something, whose answer says how far it got.
+    fn cut_by_a_move(&self, resp: &EsResponse, req: &EsRequest) -> bool {
+        const CANCELLED: &[u8] = b"task_cancelled_exception";
+        resp.stream.is_none()
+            && (!writes(req) || search_es::rest::on_disconnect(self.dialect, &req.method, &req.uri).stops)
+            && resp.body.windows(CANCELLED.len()).any(|w| w == CANCELLED)
+    }
+
     /// A streamed answer (`_inference/…/_stream`) keeps the lease until its body ends or its
     /// client goes away: the cluster's concurrency permit and in-flight count, a browser key's
     /// running slot, and the request's byte reservation, grown by the stream's buffer
@@ -879,6 +916,10 @@ impl Lease {
     /// can't take it, which closes the upstream request). The node-wide running slot goes back
     /// now: a stream waits on its upstream, it doesn't compute. Its latency is recorded when it
     /// ends.
+    ///
+    /// It doesn't keep the cluster from moving to another node ([`Node::hand_over`]): what a
+    /// [`search_es::rest::Reply::Stream`] sends comes from its upstream alone, never from the
+    /// cluster's indices or metadata.
     fn hold(mut self, mut resp: EsResponse, head: &EsRequest, kind: crate::metrics::Kind, since: Instant) -> EsResponse {
         self.end_slots();
         let Some(body) = resp.stream.take().and_then(|s| s.take()) else { return resp };
@@ -887,6 +928,9 @@ impl Lease {
             let r = self.over_budget(head, used, self.bytes.bytes() + search_es::xpack::inference::stream::MAX_EVENT_BYTES);
             return search_es::rest::error_response(&r.error, head, r.dialect);
         }
+        self.loaded.streaming.fetch_add(1, Ordering::SeqCst);
+        self.loaded.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.streams = true;
         let held = Streaming { lease: Some(self), kind, status: resp.status, since };
         resp.stream = Some(search_es::rest::Streamed::new(Box::pin(Held { body, held })));
         resp
@@ -1795,6 +1839,9 @@ impl Node {
             spec: parking_lot::RwLock::new(Arc::new(spec)),
             last_used: AtomicU64::new(self.now_ms()),
             in_flight: AtomicUsize::new(0),
+            streaming: AtomicUsize::new(0),
+            unloaded: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             permits: Arc::new(Semaphore::new(permits)),
             permit_debt: AtomicUsize::new(0),
@@ -2137,9 +2184,28 @@ impl Node {
     }
 
     /// [`Node::unload`] because the cluster's lease is moving to another node (a drain, a
-    /// rebalance): the tasks it stops report [`HANDED_OVER`] as why.
+    /// rebalance): the tasks it stops report [`HANDED_OVER`] as why. It waits for requests, not for
+    /// answers that are only being sent ([`Lease::hold`]): nobody else gets at the cluster meanwhile.
     pub async fn hand_over(&self, name: &str) -> bool {
         self.unload_for(name, true, None, HANDED_OVER).await
+    }
+
+    /// Tells what runs on cluster `name`, which moves to another node, to end: its tasks, requests that somebody waits for among them, are
+    /// cancelled, saying so, and those that wait for their turn don't begin. A write that has only to be stored isn't one that can be
+    /// told. To be said again until the cluster is unloaded: one that was just about to begin isn't a task yet.
+    pub fn end_requests(&self, name: &str) {
+        let Some(l) = self.get_loaded(name) else { return };
+        let first = !l.leaving.swap(true, Ordering::SeqCst);
+        let ended = search_es::api::tasks::cancel_all(&l.cluster, HANDED_OVER);
+        if first {
+            tracing::info!(cluster = name, tasks = ended.len(), "ending what runs on a cluster that moves");
+        }
+    }
+
+    /// [`Node::hand_over`] at once, whatever still runs ([`Node::force_unload`]): what isn't
+    /// acknowledged by now won't be.
+    pub async fn hand_over_now(&self, name: &str) -> bool {
+        self.unload_for(name, false, None, HANDED_OVER).await
     }
 
     /// Unloads `name`; with `only`, just that instance (a reload since is left alone).
@@ -2165,7 +2231,8 @@ impl Node {
             // Pairs with `enter`, which counts itself in flight before checking `closed`: mark
             // closed, then check in-flight (see the module docs).
             l.closed.store(true, Ordering::SeqCst);
-            if flush && l.in_flight() > 0 {
+            let busy = if why == HANDED_OVER { l.in_flight.load(Ordering::SeqCst) } else { l.in_flight() };
+            if flush && busy > 0 {
                 l.closed.store(false, Ordering::SeqCst);
                 return false;
             }
@@ -2186,7 +2253,8 @@ impl Node {
         if ended > 0 {
             tracing::info!(cluster = name, runs = ended, "ended the watch and monitor runs of a cluster being unloaded");
         }
-        if !cancelled.is_empty() {
+        // (By force they've been told already, and had their time.)
+        if !cancelled.is_empty() && (flush || !loaded.leaving.load(Ordering::SeqCst)) {
             // They stop between documents; a few seconds at most, so a stuck one can't hold the
             // unload (its writes find the cluster closed below).
             let ended = search_es::api::tasks::wait_for(&loaded.cluster, &cancelled, std::time::Duration::from_secs(5)).await;
@@ -2246,6 +2314,21 @@ impl Node {
             tracing::warn!(cluster = name, error = %e, "releasing the cluster's lease failed");
         }
         self.stores.release(name).await;
+        // Streams ended before their lease came back, so they've counted theirs; those that go on after this see to theirs themselves
+        // (`Streaming::finish`).
+        loaded.unloaded.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.carry_over(&loaded);
+        drop(loaded);
+        self.unloads.fetch_add(1, Ordering::Relaxed);
+        self.residency.notify_waiters();
+        release_memory();
+        tracing::debug!(cluster = name, flush, "cluster unloaded");
+        true
+    }
+
+    /// What an unloaded instance counted and nobody took yet, kept for the next metering pass.
+    fn carry_over(&self, loaded: &Loaded) {
         let left = loaded.unmetered();
         if left > 0 {
             *self.unmetered.lock().entry(loaded.id().to_string()).or_default() += left;
@@ -2256,23 +2339,16 @@ impl Node {
             let e = m.entry(loaded.id().to_string()).or_default();
             *e = e.saturating_add(cpu);
         }
-        // Streams ended before their lease came back, so they've counted theirs.
         let (i, o) = loaded.cluster.xpack.tokens.take();
         if i > 0 || o > 0 {
             let mut t = self.unmetered_tokens.lock();
             let e = t.entry(loaded.id().to_string()).or_default();
             *e = (e.0.saturating_add(i), e.1.saturating_add(o));
         }
-        let seen = Observed::take_from(&loaded);
+        let seen = Observed::take_from(loaded);
         if !seen.is_empty() {
             self.unobserved.lock().entry(loaded.id().to_string()).or_default().extend(seen);
         }
-        drop(loaded);
-        self.unloads.fetch_add(1, Ordering::Relaxed);
-        self.residency.notify_waiters();
-        release_memory();
-        tracing::debug!(cluster = name, flush, "cluster unloaded");
-        true
     }
 
     /// Drops a cluster at once, without writing (it lost its lease, or its storage failed):
@@ -3134,6 +3210,7 @@ impl Node {
             link: None,
             own_address: false,
             since: None,
+            streams: false,
             searches: None,
             browser: None,
         };
@@ -3319,6 +3396,7 @@ mod tests {
 
     /// A cluster nobody uses still sleeps at its idle timeout while a `roll_stream` connector reads
     /// a topic that never runs dry: the sync isn't a use of it, so it stops after its page.
+    /// (It has a timeout only once the sync is under way: how many pages fit into one is the machine's.)
     #[tokio::test]
     async fn a_stream_sync_never_keeps_an_idle_cluster_awake() {
         use search_es::xpack::entsearch::sync::stream::{Batch, Failure, LINK_HEADER, Link, Read, Record, RollStreams, Streams};
@@ -3340,7 +3418,7 @@ mod tests {
         }
         let endless = Arc::new(Endless(Default::default()));
         // In memory only here: the node may let what it indexed go when the cluster sleeps.
-        let cfg = NodeConfig { idle_unload: Some(Duration::from_millis(300)), streams: Some(Streams(endless.clone())), unload_memory_only: true, ..NodeConfig::default() };
+        let cfg = NodeConfig { idle_unload: None, streams: Some(Streams(endless.clone())), unload_memory_only: true, ..NodeConfig::default() };
         let (n, _) = node(cfg);
         let call = |method: &str, uri: &str, body: &str, link: bool| {
             let mut r = EsRequest::json(method, uri, body.to_string());
@@ -3353,17 +3431,36 @@ mod tests {
         assert!(n.handle(call("PUT", "/_connector/feed", r#"{"index_name":"content-feed","is_native":true,"service_type":"roll_stream"}"#, true)).await.status < 300);
         assert!(n.handle(call("PUT", "/_connector/feed/_configuration", r#"{"values":{"stream":"st","topic":"t"}}"#, false)).await.status < 300);
         assert!(n.handle(call("POST", "/_connector/_sync_job", r#"{"id":"feed"}"#, false)).await.status < 300);
-        // It reads, and the cluster goes to sleep all the same.
-        let slept = tokio::time::timeout(Duration::from_secs(10), async {
-            while endless.0.load(Ordering::SeqCst) < 3 || !n.loaded().is_empty() {
+        // (Longer than any of it takes: only a hang gets there.)
+        let hangs = Duration::from_secs(60);
+        let reads = || endless.0.load(Ordering::SeqCst);
+        tokio::time::timeout(hangs, async {
+            while reads() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("it reads: {} pages", reads()));
+        let c1 = n.get_loaded("c1").expect("nothing lets it go yet");
+        assert!(c1.cluster.xpack.connector_syncs.only_streams(), "the sync is under way");
+        // Nobody uses the cluster from here on, and it goes to sleep all the same.
+        let mut spec = ClusterSpec::new("c1").with_password("pw1");
+        spec.idle_unload = Some(Duration::from_millis(300));
+        n.update_spec(spec);
+        n.ensure_reaper();
+        let slept = tokio::time::timeout(hangs, async {
+            while !n.loaded().is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
         if slept.is_err() {
+            // (Looked at before the request below, which would wake it.)
+            let (loaded, reads) = (n.loaded(), reads());
             let jobs = n.handle(call("GET", "/_connector/_sync_job", "", false)).await;
-            panic!("still loaded {:?} after {} reads: {}", n.loaded(), endless.0.load(Ordering::SeqCst), String::from_utf8_lossy(&jobs.body));
+            panic!("still loaded {loaded:?} after {reads} reads: {}", String::from_utf8_lossy(&jobs.body));
         }
+        assert!(!c1.cluster.xpack.connector_syncs.busy(), "its sync stopped first");
     }
 
     #[tokio::test]

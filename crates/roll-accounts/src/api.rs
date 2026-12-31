@@ -502,8 +502,9 @@ async fn confirm(a: &Arc<Accounts>, me: &Me, done: Result<Finished>, method: &st
     .await
 }
 
-async fn oauth_start(State(a): S, me: Me, Path(p): Path<String>, b: Bytes) -> Result<Response> {
+async fn oauth_start(State(a): S, me: Me, ip: Ip, Path(p): Path<String>, b: Bytes) -> Result<Response> {
     let p = provider(&p)?;
+    a.may_start(ip.map(|Extension(roll_auth::ClientIp(ip))| ip))?;
     let OAuthStart { intent, invite, return_to } = body(&b)?;
     let person = person_for(me, intent.as_deref())?;
     let started = blocking(&a, move |a| a.oauth_start(p, person.as_ref().map(|(u, what)| (u.as_str(), *what)), invite.as_deref(), return_to.as_deref())).await?;
@@ -520,8 +521,9 @@ struct VisitStart {
 
 /// A visitor's sign-in (roll apps' `access.sso`): straight on to the provider, with the browser
 /// bound as a sign-in's is. No session of roll's comes of it.
-async fn oauth_visit(State(a): S, Path(p): Path<String>, Query(q): Query<VisitStart>) -> Result<Response> {
+async fn oauth_visit(State(a): S, ip: Ip, Path(p): Path<String>, Query(q): Query<VisitStart>) -> Result<Response> {
     let p = provider(&p)?;
+    a.may_start(ip.map(|Extension(roll_auth::ClientIp(ip))| ip))?;
     let orgs = q.orgs.as_deref() == Some("1");
     let started = blocking(&a, move |a| a.oauth_visit_start(p, &q.r, orgs)).await?;
     let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, HeaderValue::from_str(&started.url).map_err(|e| Error::Internal(e.to_string()))?)]).into_response();

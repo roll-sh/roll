@@ -898,7 +898,18 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
             // change holds its connections (docs/permissions.md, "When a client changes"). A
             // document roll can't read now leaves the copy it has. A site's page says nothing a
             // connection is held to, so it isn't read here.
-            if !is_site
+            // (Only one roll has: nothing is read for a client nobody ever connected.)
+            let (a3, id) = (a.clone(), client_id.clone());
+            let kept = match tokio::task::spawn_blocking(move || a3.store.client(&id)).await {
+                Ok(Ok(kept)) => kept.is_some(),
+                Ok(Err(e)) => {
+                    tracing::info!(error = %e, "looking up an OAuth client at a refresh");
+                    false
+                }
+                Err(_) => false,
+            };
+            if kept
+                && !is_site
                 && let Err(e) = known_client(&a, &client_id).await {
                 tracing::info!(error = %e, "re-reading an OAuth client's metadata document at a refresh");
             }

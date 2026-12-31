@@ -154,6 +154,8 @@ struct Mcp {
     api: Router,
     config: Arc<Config>,
     sets: Arc<Vec<Fronted>>,
+    /// What is read of bodies where no `Access` counts it ([`Config::access`]).
+    bodies: Arc<roll_access::body::Bodies>,
 }
 
 /// A fronted set and its definitions, read once when the route is made: they're static, and
@@ -182,7 +184,7 @@ impl Mcp {
 
 /// The `/v1/mcp` route. `api` is rolld's gated API router: tool calls go through it.
 pub fn routes(api: Router, config: Config, sets: Vec<Arc<dyn ToolSet>>) -> Router {
-    let state = Mcp { api, config: Arc::new(config), sets: Arc::new(sets.into_iter().map(Fronted::new).collect()) };
+    let state = Mcp { api, config: Arc::new(config), sets: Arc::new(sets.into_iter().map(Fronted::new).collect()), bodies: Arc::default() };
     Router::new()
         .route("/v1/mcp", post(handle).get(not_here).delete(not_here))
         .route("/v1/access/tokens/{id}/tools", axum::routing::get(seen_by))
@@ -266,6 +268,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         connection: None,
         names: Default::default(),
         envelope: None,
+        _place: None,
     };
     let tools = ctx.tools();
     let cost: usize = tools.iter().map(context_tokens).sum();
@@ -297,7 +300,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     let person = ext.get::<roll_auth::SignedIn>();
     let tries = person.is_none_or(|p| p.admin);
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), envelope: None };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), envelope: None, _place: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -383,6 +386,8 @@ fn unauthorized_because(c: &Config, why: &str) -> Response {
 /// Messages one POST may carry: each tool call in it is a request of its own (and counts against
 /// the token's rate limit).
 const MAX_BATCH: usize = 100;
+/// The longest body of a request to `/v1/mcp`.
+const MAX_MESSAGE: usize = 2 << 20;
 
 /// The products a connection asked to see tools for (`?toolsets=` or `X-MCP-Toolsets`, comma
 /// separated; `None`: all). The access tools (approvals, `access_check`) are always listed.
@@ -467,7 +472,7 @@ fn flag(uri: &axum::http::Uri, headers: &HeaderMap, key: &str, header: &str) -> 
     Ok(on)
 }
 
-async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, headers: HeaderMap, body: Body) -> Response {
     if !origin_ok(&m.config, &headers) {
         return http_error(StatusCode::FORBIDDEN, "Origin not allowed");
     }
@@ -546,9 +551,20 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         (Principal::Grant(_), Some(p)) => (lockdown || p.mcp_lockdown, if p.mcp_read_only { Some(ReadOnly::Policy) } else { readonly }),
         _ => (lockdown, readonly),
     };
-    let msg: Value = match serde_json::from_slice(&body) {
+    // (Only now: who isn't known has nothing read. The place is kept for as long as the messages are.)
+    let bodies = m.config.access.as_ref().map_or(&*m.bodies, |a| &a.bodies);
+    let (msg, place) = match bodies.message(&ext, body, MAX_MESSAGE).await {
         Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32700, format!("parse error: {e}")))).into_response(),
+        Err(why) => {
+            use roll_access::body::Unread;
+            let (code, says) = match &why {
+                Unread::Bad(_) => (-32700, Some("parse error: the body isn't JSON".to_string())),
+                Unread::TooLarge => (-32600, Some(format!("the body is over {} MiB, or has too many values for its length", MAX_MESSAGE >> 20))),
+                _ => (-32600, None),
+            };
+            let (status, _, why) = why.says();
+            return (status, Json(rpc_error(Value::Null, code, says.unwrap_or(why)))).into_response();
+        }
     };
     let batch = msg.is_array();
     let messages: Vec<Value> = match msg {
@@ -655,7 +671,9 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if let Some(e) = &envelope {
         e.take();
     }
-    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
+    // A stream that stays open for long keeps nothing of the messages.
+    let stays = modern && !batch && messages.len() == 1 && matches!(messages[0]["method"].as_str(), Some("subscriptions/listen" | "events/stream"));
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope, _place: (!stays).then_some(place) });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -972,6 +990,8 @@ struct Ctx {
     /// A token's request that is one tool call: its `POST /v1/mcp` row, which this server took from
     /// the gate (`roll_auth::EnvelopeRow`): the call's own rows stand for it, or [`envelope_row`].
     envelope: Option<roll_auth::EnvelopeRow>,
+    /// The room that the request's messages have.
+    _place: Option<roll_access::body::Place>,
 }
 
 impl Ctx {
@@ -1016,6 +1036,7 @@ impl Ctx {
             connection: self.connection.clone(),
             names: Default::default(),
             envelope: None,
+            _place: None,
         }
     }
 

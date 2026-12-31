@@ -622,7 +622,7 @@ async fn a_stop_waits_for_the_answers_under_way() {
 
 #[tokio::test]
 async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
-    use roll_edge::splice::{Handlers, Hop, Signer, connect};
+    use roll_edge::splice::{Handlers, Hop, Signer, connect, connect_asking};
     let signer = Signer::new("cluster-secret-0123456789").unwrap();
     let handlers = Handlers::default();
     // The owner's product: everything it reads, said back with what it was told.
@@ -638,6 +638,16 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
             })
         }),
     );
+    // One that says something before its answer to who waits for that.
+    handlers.register_saying(
+        "says",
+        Arc::new(|mut io, _, asks| {
+            Box::pin(async move {
+                let _ = io.write_u8(u8::from(asks)).await;
+                let _ = io.shutdown().await;
+            })
+        }),
+    );
     let owner = format!("http://{}", spawn_router(roll_edge::splice::router(signer.clone(), handlers)).await);
     let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: Some("t1.redis.r1.roll.test".into()), login: None, hops: 0 };
 
@@ -648,6 +658,13 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
     let mut got = String::new();
     there.read_to_string(&mut got).await.unwrap();
     assert_eq!(got, "t1 203.0.113.9:5000 Some(\"t1.redis.r1.roll.test\"): AUTH t1\r\nPING\r\n");
+
+    // Both ends know whether it does, also when one of them is from before that.
+    assert!(!connect_asking(&owner, &signer, &hop).await.unwrap().1);
+    let saying = Hop { product: "says".into(), ..hop.clone() };
+    let (mut there, says) = connect_asking(&owner, &signer, &saying).await.unwrap();
+    assert!(says && there.read_u8().await.unwrap() == 1);
+    assert_eq!(connect(&owner, &signer, &saying).await.unwrap().read_u8().await.unwrap(), 0);
 
     // A hop signed with another secret, or for a product the owner doesn't serve, is refused.
     let wrong = Signer::new("another-secret-0123456789").unwrap();

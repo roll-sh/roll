@@ -41,6 +41,8 @@ pub struct Session {
     pub sasl: Option<auth::Session>,
     /// After SaslHandshake v0 the next frames are raw SASL tokens, not Kafka requests.
     pub raw_sasl: bool,
+    /// Exchanges it began since it last signed in.
+    pub handshakes: u8,
     pub tls: bool,
     /// The broker address (host, port) metadata gives this connection: the config's, or the
     /// hostname the client connected with (the edge: one virtual broker per tenant hostname).
@@ -207,6 +209,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         mechanism: None,
         sasl: None,
         raw_sasl: false,
+        handshakes: 0,
         tls,
         advertised,
         lease: None,
@@ -255,7 +258,8 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         let mut frame = raw.clone();
 
         if session.raw_sasl {
-            match handlers::sasl::raw_token(&b, &mut session, &frame) {
+            let Some(resp) = in_time(&signing_in, handlers::sasl::raw_token(&b, &mut session, &frame)).await else { return writer.abort() };
+            match resp {
                 Some(resp) => match cut.or(in_time(&signing_in, tx.send(Out::Raw(resp)))).await {
                     Some(Some(Ok(()))) => continue,
                     Some(_) => break,
@@ -377,12 +381,13 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
             session.opened = Some((key, opened));
         }
 
-        let Handled { reply, throttle_ms } = handlers::handle(&b, &mut session, &header, api, version, frame).await;
+        let Some(Handled { reply, throttle_ms }) = in_time(&signing_in, handlers::handle(&b, &mut session, &header, api, version, frame)).await else { return writer.abort() };
         if let Some(s) = &session.stream {
             s.usage.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let close = matches!(reply, Reply::Last(_) | Reply::Close);
         let out = match reply {
-            Reply::Now(r) => Out::Response { correlation_id, api, version, body: Body::Now(r), _until: None },
+            Reply::Now(r) | Reply::Last(r) => Out::Response { correlation_id, api, version, body: Body::Now(r), _until: None },
             Reply::Later(f) => {
                 let _until = (api == ApiKey::Produce).then(|| produces.clone());
                 Out::Response { correlation_id, api, version, body: Body::Later(tokio::spawn(f)), _until }
@@ -390,7 +395,6 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
             Reply::None => continue,
             Reply::Close => Out::Close,
         };
-        let close = matches!(out, Out::Close);
         match cut.or(in_time(&signing_in, tx.send(out))).await {
             Some(Some(Ok(()))) if !close => {}
             Some(_) => break,

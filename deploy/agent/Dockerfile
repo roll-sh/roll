@@ -92,14 +92,17 @@ ARG CLAUDE_CODE_VERSION=2.1.310
 # native modules link, cmake, Python's venv and headers, and rustup, whose first `cargo` gets the
 # project's own Rust. mold is the linker: GNU ld takes over twice its memory and is what a big
 # build fills a sandbox with (`-fuse-ld=bfd` still picks GNU's). bubblewrap and socat seal a bot's
-# commands (docs/code/bots.md, "Sealed commands").
+# commands (docs/code/bots.md, "Sealed commands"). libnss-myhostname answers `localhost`, every
+# `*.localhost` and the machine's own name without a name server, on machines without /etc/hosts
+# too (the daemon writes one where it starts as root: agent_host::user).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates tini git openssh-client ripgrep curl less procps jq unzip xz-utils make python3 locales \
       build-essential mold pkg-config cmake libssl-dev zlib1g-dev protobuf-compiler \
       python3-dev python3-venv python3-pip rustup \
-      gh sqlite3 postgresql-client rsync zip wget file bubblewrap socat \
+      gh sqlite3 postgresql-client rsync zip wget file bubblewrap socat libnss-myhostname \
  && ln -s /usr/bin/mold /usr/local/bin/ld \
+ && sed -i 's/^hosts:.*/hosts:          files myhostname dns/' /etc/nsswitch.conf \
  && mkdir -p /etc/rustup \
  && printf 'version = "12"\ndefault_toolchain = "stable"\nprofile = "minimal"\n' > /etc/rustup/settings.toml \
  && sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen \

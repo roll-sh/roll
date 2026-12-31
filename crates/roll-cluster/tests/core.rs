@@ -85,6 +85,34 @@ fn a_node_that_carries_connections_is_known_until_they_end() {
     assert!(eventually(Duration::from_secs(10), || !b.is_alive(url)), "it is still there");
 }
 
+/// A key that's being handed off is still this node's while a guard is on it, for longer than one lease, and nobody else takes it. It's
+/// lost at once when it can't be renewed, handing off or not.
+#[test]
+fn a_key_that_is_handed_off_is_held_until_it_is_let_go() {
+    for backend_goes in [false, true] {
+        let env = Env::new(Kind::Memory, "held").unwrap();
+        let mut cfg = env.config("a");
+        cfg.handoff_timeout = Duration::from_secs(60);
+        let lease = cfg.lease_ttl;
+        let (a, b) = (env.join_with(cfg), env.join("b"));
+        assert!(eventually(Duration::from_secs(10), || a.nodes().len() == 2 && b.nodes().len() == 2));
+        let key = (0..).map(|i| format!("k{i}")).find(|k| a.preferred(k).is_some_and(|n| n.id == "a")).unwrap();
+        assert!(eventually(Duration::from_secs(10), || matches!(a.route(&key).unwrap(), Route::Local(_))));
+        let guard = a.guard(&key).unwrap();
+        assert!(guard.is_valid() && guard.is_held());
+        a.handoff(&key);
+        assert!(!guard.is_valid() && guard.is_held(), "no new work, but still ours");
+        if backend_goes {
+            a.fault_db(true);
+            assert!(eventually(lease * 2, || !guard.is_held()), "held without being renewed");
+            a.fault_db(false);
+            continue;
+        }
+        std::thread::sleep(lease * 2);
+        assert!(guard.is_held() && !b.owns(&key) && rec(&b, &key).unwrap().node == "a", "it's renewed until it's let go");
+    }
+}
+
 /// A joining node gets the keys it's now preferred for by handoff, a few per round, never
 /// owned by two nodes at once; a guard held on one key holds that key back until it's dropped.
 #[test]

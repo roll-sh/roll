@@ -1066,7 +1066,7 @@ pub(crate) struct CrlCache {
 impl CrlCache {
     pub(crate) fn revoked(&mut self, ca: &str) {
         *self.revoked.entry(ca.to_string()).or_default() += 1;
-        self.signed.remove(ca);
+        self.signed.retain(|kept, _| kept.split('?').next() != Some(ca));
         self.ocsp.retain(|(c, _), _| c != ca);
     }
 }
@@ -1596,10 +1596,10 @@ impl Secrets {
     /// minute rather than signed per request.
     pub fn crl(&self, id: &str, key: Option<u32>) -> Result<Arc<Vec<u8>>> {
         let now_ms = self.db.now_ms()?;
-        let kept = match key {
-            Some(g) => format!("{id}?g={g}"),
-            None => id.to_string(),
-        };
+        // Kept by the key that signs it (`Opened::generation`), whatever number was asked for.
+        let key = key.unwrap_or(1);
+        let previous: Option<i64> = self.db.read(|c| c.query_row("SELECT 1 FROM ca_previous WHERE ca_id = ? AND generation = ? AND not_after > ?", params![id, key, now_ms], |r| r.get(0)).optional())?;
+        let kept = if previous.is_some() { format!("{id}?g={key}") } else { id.to_string() };
         let generation = {
             let cache = self.crls.lock().expect("crls");
             if let Some((at, der)) = cache.signed.get(&kept)
@@ -1621,12 +1621,11 @@ impl Secrets {
 
     /// Signed by the key a leaf names (`key`, its CRL's `?g=`; the first key's without one), so
     /// its revocations check against the root that signed it.
-    fn sign_crl(&self, id: &str, key: Option<u32>, now_ms: i64) -> Result<Vec<u8>> {
+    fn sign_crl(&self, id: &str, wanted: u32, now_ms: i64) -> Result<Vec<u8>> {
         let revoked: Vec<(String, i64, Option<i64>)> =
             self.db.read(|c| Ok::<_, Error>(c.query("SELECT serial, revoked_at, reason FROM ca_certs WHERE ca_id = ? AND revoked_at IS NOT NULL AND not_after >= ? ORDER BY serial", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?))?;
         let ca = self.pki()?.open(id).map_err(|e| e.or_missing(|| format!("no CA {id}")))?;
         // Never signed by another key than the one its leaves name: a client would refuse it.
-        let wanted = key.unwrap_or(1);
         if ca.unopened.contains(&wanted) {
             return Err(Error::Unavailable(format!("CA {id}'s key {wanted} doesn't open, so the CRL for the certificates it signed can't be signed")));
         }

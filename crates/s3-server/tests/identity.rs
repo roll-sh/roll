@@ -504,17 +504,17 @@ async fn dashboard_sign_in_acts_as_the_user() {
     let s = &e.server;
     let code_of = |r: Result<console::SessionInfo, console::ConsoleError>| r.err().map(|e| e.code).unwrap_or_default();
     // No password yet: the same answer as a wrong one.
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Correct-Horse-9", None, None).await), "InvalidCredentials");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Correct-Horse-9", None, None).await), "InvalidCredentials");
     root.ok(&e, &[("Action", "CreateLoginProfile"), ("UserName", "alice"), ("Password", "Correct-Horse-9")]).await;
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "wrong-Horse-9", None, None).await), "InvalidCredentials");
-    assert_eq!(code_of(console::sign_in(s, &acct, "nobody", "Correct-Horse-9", None, None).await), "InvalidCredentials");
-    assert_eq!(code_of(console::sign_in(s, "999999999999", "alice", "Correct-Horse-9", None, None).await), "InvalidCredentials");
-    let signed = console::sign_in(s, &acct, "alice", "Correct-Horse-9", None, None).await.unwrap();
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "wrong-Horse-9", None, None).await), "InvalidCredentials");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "nobody", "Correct-Horse-9", None, None).await), "InvalidCredentials");
+    assert_eq!(code_of(console::sign_in(s, None, "999999999999", "alice", "Correct-Horse-9", None, None).await), "InvalidCredentials");
+    let signed = console::sign_in(s, None, &acct, "alice", "Correct-Horse-9", None, None).await.unwrap();
     assert_eq!((signed.user.as_str(), signed.arn.as_str(), signed.mfa), ("alice", format!("arn:aws:iam::{acct}:user/alice").as_str(), false));
     let token = signed.token.clone().unwrap();
     // By alias too.
     root.ok(&e, &[("Action", "CreateAccountAlias"), ("AccountAlias", "dash-co")]).await;
-    let by_alias = console::sign_in(s, "dash-co", "alice", "Correct-Horse-9", None, None).await.unwrap();
+    let by_alias = console::sign_in(s, None, "dash-co", "alice", "Correct-Horse-9", None, None).await.unwrap();
     assert_eq!(by_alias.account_alias.as_deref(), Some("dash-co"));
 
     // The session is the user's: no permissions until a policy gives some.
@@ -548,34 +548,34 @@ async fn dashboard_sign_in_acts_as_the_user() {
     root.ok(&e, &[("Action", "DeleteLoginProfile"), ("UserName", "alice")]).await;
     assert_eq!(console::session(s, &token).unwrap_err().code, "InvalidToken");
     root.ok(&e, &[("Action", "CreateLoginProfile"), ("UserName", "alice"), ("Password", "Correct-Horse-9"), ("PasswordResetRequired", "true")]).await;
-    let late = console::sign_in(s, &acct, "alice", "Correct-Horse-9", None, Some("Battery-Staple-1")).await.unwrap();
+    let late = console::sign_in(s, None, &acct, "alice", "Correct-Horse-9", None, Some("Battery-Staple-1")).await.unwrap();
     e.advance_s(12 * 3600 + 1);
     assert_eq!(console::session(s, late.token.as_deref().unwrap()).unwrap_err().code, "ExpiredToken");
 
     // A password that must be reset is changed at sign-in, by the policy.
     root.ok(&e, &[("Action", "UpdateLoginProfile"), ("UserName", "alice"), ("Password", "Correct-Horse-9"), ("PasswordResetRequired", "true")]).await;
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Correct-Horse-9", None, None).await), "PasswordResetRequired");
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Correct-Horse-9", None, Some("weak")).await), "PasswordPolicyViolation");
-    console::sign_in(s, &acct, "alice", "Correct-Horse-9", None, Some("Fresh-Password-77")).await.unwrap();
-    console::sign_in(s, &acct, "alice", "Fresh-Password-77", None, None).await.unwrap();
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Correct-Horse-9", None, None).await), "PasswordResetRequired");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Correct-Horse-9", None, Some("weak")).await), "PasswordPolicyViolation");
+    console::sign_in(s, None, &acct, "alice", "Correct-Horse-9", None, Some("Fresh-Password-77")).await.unwrap();
+    console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", None, None).await.unwrap();
 
     // With an MFA device, a code is needed (and used once).
     let (_, seed) = mfa_device(&e, &root, "alice-phone", Some("alice")).await;
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Fresh-Password-77", None, None).await), "MfaRequired");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", None, None).await), "MfaRequired");
     let wrong = if totp(&seed, e.now_s()) == "000000" { "111111" } else { "000000" };
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Fresh-Password-77", Some(wrong), None).await), "InvalidMfaCode");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", Some(wrong), None).await), "InvalidMfaCode");
     let code = totp(&seed, e.now_s());
-    let with_mfa = console::sign_in(s, &acct, "alice", "Fresh-Password-77", Some(&code), None).await.unwrap();
+    let with_mfa = console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", Some(&code), None).await.unwrap();
     assert!(with_mfa.mfa);
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Fresh-Password-77", Some(&code), None).await), "InvalidMfaCode", "a code works once");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", Some(&code), None).await), "InvalidMfaCode", "a code works once");
 
     // Ten wrong passwords lock signing in for five minutes, the right one too.
     for _ in 0..10 {
-        assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Wrong-Password-1", None, None).await), "InvalidCredentials");
+        assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Wrong-Password-1", None, None).await), "InvalidCredentials");
     }
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Fresh-Password-77", None, None).await), "Throttled");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", None, None).await), "Throttled");
     e.advance_s(301);
-    assert_eq!(code_of(console::sign_in(s, &acct, "alice", "Fresh-Password-77", None, None).await), "MfaRequired");
+    assert_eq!(code_of(console::sign_in(s, None, &acct, "alice", "Fresh-Password-77", None, None).await), "MfaRequired");
 }
 
 #[tokio::test]

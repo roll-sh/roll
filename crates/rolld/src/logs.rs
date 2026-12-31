@@ -16,6 +16,8 @@
 //!
 //! The cluster's lease counters ([`roll_cluster::Stats`]) go out every minute, and once more
 //! after a drain, as `Handoffs`, `HandoffFailures`, `LeaseTakeovers` and `LeasesFenced`.
+//!
+//! A process that was asked to stop says at its end how late its runtime was meanwhile (`RuntimeLate`).
 
 use axum::body::Body;
 use axum::extract::{MatchedPath, Request};
@@ -27,8 +29,8 @@ use http_body::{Frame, SizeHint};
 use serde_json::{Map, Value, json};
 use std::io::Write as _;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
@@ -563,6 +565,87 @@ impl ClusterMetrics {
     }
 }
 
+// ---- a stop ----
+
+/// How late rolld's runtime is while the process stops: a task sleeps [`Stop::NAP`] again and again, and is late when no worker is
+/// free to wake it. So a high number says that something held all of them, or that the machine had too much to do. A low one doesn't
+/// say that nothing was held up: with one worker blocked another wakes this task in time, and what the blocked one was to run next
+/// waits unseen. (A process that isn't asked to stop has none of this, and a stop that hangs before the products store their rest
+/// ends without the line.)
+struct Stop {
+    node: String,
+    began: Instant,
+    seen: Mutex<Seen>,
+}
+
+struct Seen {
+    /// When the task is to wake up next.
+    due: Instant,
+    most: Duration,
+    /// How often it was more than [`Stop::LATE`].
+    often: u32,
+    said: bool,
+}
+
+static STOP: OnceLock<Stop> = OnceLock::new();
+
+impl Stop {
+    const NAP: Duration = Duration::from_millis(5);
+    const LATE: Duration = Duration::from_millis(50);
+}
+
+impl Seen {
+    fn wakes(&mut self, now: Instant) {
+        let late = now.saturating_duration_since(self.due);
+        self.most = self.most.max(late);
+        self.often += u32::from(late > Stop::LATE);
+        self.due = now + Stop::NAP;
+    }
+}
+
+/// This process was asked to stop.
+pub fn stop_begins(node: &str) {
+    let began = Instant::now();
+    let seen = Mutex::new(Seen { due: began + Stop::NAP, most: Duration::ZERO, often: 0, said: false });
+    if STOP.set(Stop { node: node.into(), began, seen }).is_err() {
+        return;
+    }
+    tokio::spawn(async {
+        let stop = STOP.get().expect("it was set");
+        loop {
+            tokio::time::sleep(Stop::NAP).await;
+            stop.seen.lock().unwrap_or_else(|e| e.into_inner()).wakes(Instant::now());
+        }
+    });
+}
+
+/// The process ends, by itself or because its time is over: one line, if it was asked to stop.
+pub fn stop_ends() {
+    let Some(stop) = STOP.get() else { return };
+    let (most, often) = {
+        let mut seen = stop.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut seen.said, true) {
+            return;
+        }
+        // (The task may be late just now.)
+        seen.wakes(Instant::now());
+        (seen.most.as_millis() as u64, seen.often)
+    };
+    let took = stop.began.elapsed().as_millis() as u64;
+    if !json_on() {
+        tracing::info!(runtime_late_ms = most, late_over_50_ms = often, stop_ms = took, "stopped");
+        return;
+    }
+    let mut f = Map::new();
+    f.insert("node".into(), stop.node.as_str().into());
+    f.insert("service".into(), SERVICE.into());
+    f.insert("RuntimeLate".into(), most.into());
+    f.insert("late_over_50_ms".into(), often.into());
+    f.insert("stop_ms".into(), took.into());
+    f.insert("_aws".into(), emf(&[("RuntimeLate", "Milliseconds")], &[&["service"]]));
+    write_line(line("INFO", "metrics", "stopped", f));
+}
+
 // ---- roll secrets' metrics ----
 
 /// Publishes roll secrets' counters (what changed in the last minute) and gauges (JSON logs only):
@@ -762,9 +845,48 @@ impl GatewayMetrics {
     }
 }
 
+// ---- the gate's metrics ----
+
+/// Publishes how many requests' bodies this node's gate didn't read in the last minute (JSON logs only): `GateBodiesTooLarge`, and
+/// `GateBodiesBusy` where as much was being read already. Never whose they were. A minute without one writes no line.
+pub fn watch_bodies(access: &Arc<roll_access::Access>) {
+    if !json_on() {
+        return;
+    }
+    let access = Arc::downgrade(access);
+    tokio::spawn(async move {
+        let mut last = roll_access::body::Refusals::default();
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        loop {
+            tick.tick().await;
+            let Some(now) = access.upgrade().map(|a| a.bodies_refused()) else { return };
+            if now != last {
+                write_line(line("INFO", "metrics", "gate", gate_fields(now.too_large - last.too_large, now.busy - last.busy)));
+                last = now;
+            }
+        }
+    });
+}
+
+fn gate_fields(too_large: u64, busy: u64) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("service".into(), SERVICE.into());
+    f.insert("GateBodiesTooLarge".into(), too_large.into());
+    f.insert("GateBodiesBusy".into(), busy.into());
+    f.insert("_aws".into(), emf(&[("GateBodiesTooLarge", "Count"), ("GateBodiesBusy", "Count")], &[&["service"]]));
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gates_line_has_its_metrics() {
+        let f = gate_fields(2, 1);
+        check_emf(&f);
+        assert_eq!((&f["GateBodiesTooLarge"], &f["GateBodiesBusy"]), (&json!(2), &json!(1)));
+    }
 
     /// Every metric and dimension an EMF record declares is a top-level field of the right type,
     /// in the namespace the stack's alarms read.

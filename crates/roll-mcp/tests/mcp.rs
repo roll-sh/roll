@@ -1752,7 +1752,7 @@ async fn an_agent_hears_what_happens() {
         let d = Daemon::with_products(vec!["postgres".into(), "previews".into()]);
         let asker = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }])).await;
         let meta = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { "name": "t", "version": "1" }, "io.modelcontextprotocol/clientCapabilities": {} });
-        let listen = json!({ "jsonrpc": "2.0", "id": "listen:1", "method": "subscriptions/listen", "params": { "_meta": meta, "notifications": { "toolsListChanged": true, "resourcesListChanged": true, "eventsListChanged": true } } });
+        let listen = json!({ "jsonrpc": "2.0", "id": "listen:1", "method": "subscriptions/listen", "params": { "_meta": meta, "notifications": { "toolsListChanged": true, "resourcesListChanged": true, "eventsListChanged": true }, "note": "x".repeat(1_000_000) } });
         let req = Request::builder()
             .method(Method::POST)
             .uri("/v1/mcp")
@@ -1789,6 +1789,7 @@ async fn an_agent_hears_what_happens() {
         let ack = next().await;
         assert_eq!((ack["method"].as_str(), &ack["params"]["notifications"]), (Some("notifications/subscriptions/acknowledged"), &json!({ "toolsListChanged": true, "eventsListChanged": true })), "only what roll sends");
         assert_eq!(ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], "listen:1", "a client matches the ack by it");
+        assert_eq!(d.access.bodies.held(), 0, "an open stream keeps nothing of what opened it");
         let asked = d.tool(&asker, "access_request_access", json!({ "product": "previews", "action": "read", "for": "15m", "reason": "follow the previews" })).await;
         let apr = asked["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{asked}")).to_string();
         assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::OK);

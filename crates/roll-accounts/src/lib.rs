@@ -570,6 +570,8 @@ pub struct Accounts {
     sudo_ms: std::sync::atomic::AtomicI64,
     /// How long a run holds an offboarding without renewing it (`offboarding::CLAIM_MS`).
     offboarding_claim_ms: std::sync::atomic::AtomicI64,
+    /// Sign-ins with a provider started by network, on this node ([`Accounts::may_start`]).
+    starts: roll_oidc::Window,
     /// When [`Accounts::ssh_failed`] last removed stale SSH throttle rows (unix ms).
     ssh_pruned: std::sync::atomic::AtomicI64,
     /// When unverified SSH keys stop signing in ([`ssh_keys::UNVERIFIED_UNTIL_MS`]).
@@ -698,7 +700,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        let accounts = Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default(), devices: Default::default(), reseal_heartbeat: Default::default() };
+        let accounts = Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), starts: Default::default(), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default(), devices: Default::default(), reseal_heartbeat: Default::default() };
         // Every node says which key it seals with, rotating or not.
         if let Some(h) = accounts.start_heartbeat() {
             let _ = accounts.reseal_heartbeat.set(h);

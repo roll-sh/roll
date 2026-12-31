@@ -27,6 +27,8 @@ pub enum Reply {
     Later(BoxFuture<'static, ResponseKind>),
     /// `acks=0` produce: the client expects nothing back.
     None,
+    /// The answer, and then the connection closes.
+    Last(ResponseKind),
     Close,
 }
 
@@ -153,7 +155,7 @@ pub async fn handle(b: &Arc<Broker>, session: &mut Session, header: &RequestHead
     match req {
         RequestKind::ApiVersions(_) => now(api_versions()),
         RequestKind::SaslHandshake(r) => sasl::handshake(session, version, r),
-        RequestKind::SaslAuthenticate(r) => sasl::authenticate(b, session, r),
+        RequestKind::SaslAuthenticate(r) => sasl::authenticate(b, session, r).await,
         req => {
             let stream = session.stream.clone().expect("checked by the connection");
             let ctx = Ctx { b: b.clone(), stream, version, client_id: session.client_id.clone(), client_host: format!("/{}", session.peer.ip()), advertised: session.advertised.clone() };

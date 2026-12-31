@@ -63,6 +63,8 @@ struct Server {
     config: Config,
     sac: sac::Coordinator,
     store: Arc<store::Store>,
+    /// [`conn::ROOM`].
+    room: Arc<budget::Budget>,
 }
 
 /// Bind `config.listen` and serve stream connections forever.
@@ -106,7 +108,7 @@ pub async fn start(broker: Arc<Broker>, mut config: Config) -> Handle {
             }
         }
     });
-    Handle(Arc::new(Server { broker, config, sac: sac::Coordinator::default(), store }))
+    Handle(Arc::new(Server { broker, config, sac: sac::Coordinator::default(), store, room: budget::Budget::new(conn::ROOM) }))
 }
 
 impl Handle {

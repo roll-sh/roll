@@ -390,7 +390,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   `.env.example`/`.sample`/`.template`. rolld unpacks it under hostile-tree rules (roll-fetch:
   plain relative paths, no hard links, nothing written through a symlink, names and link targets
   at most 4 KiB read without trusting a header's size, PAX refused) and deletes it once its build
-  ends; a sweep removes those of deployments that never built. A build root or Dockerfile is
+  ends; a sweep removes those of deployments that never built. Uploads are counted while they arrive, for
+  each project and for the node (`uploads.rs`); one that finds no room is a 503 the CLI answers by
+  sending it again. A build root or Dockerfile is
   reached only through real directories, never a symlink in the tree.
 - **Lean Node images**: after the build, devDependencies are pruned (`npm prune --omit=dev`,
   `pnpm prune --prod`), as Heroku's Node builds do, unless the start command uses one (`ts-node`,

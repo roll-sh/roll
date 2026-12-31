@@ -214,7 +214,7 @@ async fn shallow_partial_and_incremental_fetches() {
 }
 
 /// In either version of git's protocol: a fetch into a clone with 3,000 commits of its own, which takes many rounds to find what both have,
-/// a shallow clone, and a partial one with all its files.
+/// a shallow clone, and partial ones, without files or without large ones, with all of them checked out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetches_in_both_versions_of_the_protocol() {
     let r = setup().await;
@@ -239,7 +239,8 @@ async fn fetches_in_both_versions_of_the_protocol() {
         assert_eq!(r.git(&far, &["rev-list", "--count", "own"]).trim().parse::<usize>().unwrap() - 3000, if version == "0" { 1 } else { 2 });
         r.git(&far, &["fsck", "--strict"]);
 
-        for (kind, flag, commits) in [("short", "--depth=1", 1), ("partial", "--filter=blob:none", if version == "0" { 2 } else { 3 })] {
+        let all = if version == "0" { 2 } else { 3 };
+        for (kind, flag, commits) in [("short", "--depth=1", 1), ("partial", "--filter=blob:none", all), ("limited", "--filter=blob:limit=100", all)] {
             r.git(&r.home, &["-c", &v, "clone", "-q", flag, &r.url, &format!("{kind}{version}")]);
             assert_eq!(std::fs::read_to_string(dir(kind).join(&name)).unwrap(), "api\n");
             assert_eq!(std::fs::read_to_string(dir(kind).join("README.md")).unwrap(), "# web\n");
