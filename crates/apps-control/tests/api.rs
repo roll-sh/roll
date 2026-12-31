@@ -7148,6 +7148,24 @@ async fn a_deploy_without_an_archive_has_a_limit_of_its_own() {
     }
 }
 
+/// A deployment that nobody woke its environment's worker for (whoever asked had gone) is deployed by the next minute's pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_deployment_nobody_woke_is_deployed() {
+    use apps_control::model::{DeployStatus, Trigger};
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0.is_success());
+    let d = apps_control::store::NewDeployment { trigger: Trigger::Manual, revision: None, message: String::new(), image: Some("nginx:1.27".into()), plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None, expect_vars: None };
+    let dep = w.apps.store.create_deployment(&id, "staging", d, "", None).unwrap().id;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let state = async || call(&w.api, "GET", &format!("{staging}/deploys/{dep}"), None).await.1["status"].clone();
+    assert_eq!(state().await, "queued", "nobody woke it");
+    w.apps.wake_queued().await;
+    assert_eq!(settled(&w, &id, "staging", &dep).await["status"], "active");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roll_up_deploys_an_uploaded_tree() {
     let w = world().await;
