@@ -156,7 +156,7 @@ impl ViewBase {
             .collect();
         let mut rel = derived_rel(alias, &cols, 0);
         for (i, (sc, vc)) in rel.cols.iter_mut().zip(&self.cols).enumerate() {
-            sc.expr = vc.expr.clone();
+            sc.expr = self.outside(i, vc.expr.clone());
             sc.attnum = i as i16 + 1;
             sc.src = Some(-1);
         }
@@ -183,6 +183,37 @@ impl ViewBase {
         // Its whole row (RETURNING `v`, `old`, `new`) has the view's row type.
         rel.rel = Some(self.view.oid);
         rel
+    }
+
+    /// `e`, what column `i` of the view is, as it stands in a statement that writes through the view: a COLLATE written in it is the
+    /// view's, and the column's collation an implicit one there (a Var's varcollid).
+    fn outside(&self, i: usize, e: Expr) -> Expr {
+        let mut written = false;
+        e.walk(&mut |x| written |= matches!(x, Expr::Collate(_, _, l) if *l > super::IMPLICIT_COLLATE));
+        let ty = e.ty();
+        if !written || !ty.collatable() {
+            return e;
+        }
+        let coll = match (self.view.collations.get(i), &e) {
+            (Some(Some(c)), _) => c.clone(),
+            (Some(None), _) => ty.default_collation().unwrap_or_default().to_string(),
+            (None, Expr::Collate(_, c, _)) => c.clone(),
+            _ => return e,
+        };
+        // (Written as the column's own and beside no other, it derives that as an implicit one too: the expression stays what an index is on.)
+        let mut one = true;
+        e.walk(&mut |x| match x {
+            Expr::Collate(_, c, _) => one &= *c == coll,
+            Expr::Col(i, _) => one &= self.base.columns.get(*i).is_none_or(|c| c.collation.as_ref().is_none_or(|c| *c == coll)),
+            _ => {}
+        });
+        if !one || coll == "default" && !matches!(e, Expr::Collate(..)) {
+            return Expr::Collate(Box::new(e), coll, super::IMPLICIT_COLLATE);
+        }
+        e.rewrite(&mut |x| match x {
+            Expr::Collate(x, c, l) if l > super::IMPLICIT_COLLATE => Expr::Collate(x, c, super::IMPLICIT_COLLATE),
+            x => x,
+        })
     }
 
     /// This one with the base table's system columns at `sys` in the row its columns and conditions are read from.

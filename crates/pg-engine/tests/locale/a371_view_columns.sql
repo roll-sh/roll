@@ -27,6 +27,20 @@ DELETE FROM cv WHERE cz < 'B' OR li = 'B' RETURNING k;
 MERGE INTO cv USING (VALUES (1), (3)) z(x) ON k = x WHEN MATCHED AND cz < 'B' THEN DELETE WHEN MATCHED AND li = 'C' THEN UPDATE SET k = 33 RETURNING k;
 ROLLBACK;
 UPDATE cc SET k = k RETURNING k;
+-- A COLLATE written in the view is an implicit one outside (ViewBase::outside).
+CREATE VIEW wc AS SELECT k, i, c COLLATE "default" AS d, i COLLATE "C" AS b, coalesce(c, 'z' COLLATE ci) AS ci FROM t;
+BEGIN;
+UPDATE wc SET k = k WHERE i = upper(d) RETURNING k;
+UPDATE wc SET k = k WHERE d = 'A' COLLATE ci RETURNING k;
+UPDATE wc SET k = k WHERE ci = 'A' RETURNING k;
+DELETE FROM wc WHERE i < b;
+ROLLBACK;
+CREATE INDEX t_b ON t ((i COLLATE "C"));
+BEGIN;
+SET LOCAL enable_seqscan = off;
+EXPLAIN (COSTS OFF) UPDATE wc SET k = k WHERE b = 'B';
+UPDATE wc SET k = k WHERE b = 'B' RETURNING k;
+ROLLBACK;
 -- Views with INSTEAD OF triggers, and rules on views (declared_collation).
 CREATE VIEW dv AS SELECT DISTINCT * FROM t;
 CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES (TG_OP, OLD.k); RETURN NEW; END $$;
