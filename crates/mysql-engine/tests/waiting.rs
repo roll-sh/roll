@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use budget::{Budget, Hold, Share, Who};
 use kv_store::{Store, StoreOptions};
-use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Param, Room, Session, Sink, Work, WorkOptions};
+use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Param, Process, Room, Session, Sink, Sleepers, Work, WorkOptions};
 use mysql_types::{Collation, Result, Type, Value};
 use pg_storage::{Objects, StorageConfig};
 use std::sync::Arc;
@@ -75,6 +75,11 @@ impl Node {
 
     /// Database `name` on a node whose memory it has with others.
     async fn on(all: &Arc<Budget>, name: &'static str) -> Node {
+        Node::beside(all, name, None).await
+    }
+
+    /// The same with connections that are asleep.
+    async fn beside(all: &Arc<Budget>, name: &'static str, sleepers: Option<Arc<dyn Sleepers>>) -> Node {
         let share = all.share().database;
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
@@ -85,7 +90,7 @@ impl Node {
         let store = Store::new(log, StoreOptions { spill_dir: Some(spill), ..StoreOptions::default() }).unwrap();
         store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
         let room = Arc::new(Of(all.clone(), name));
-        let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
+        let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers, room: Some(room.clone()) }).await.unwrap();
         let n = Node { engine, room, _dir: dir };
         let made = "CREATE DATABASE test; CREATE TABLE test.t (id INT PRIMARY KEY, n INT); INSERT INTO test.t VALUES (1, 1), (2, 2); CREATE TABLE test.u (id INT PRIMARY KEY, n INT)";
         assert_eq!(run(&mut n.session(None).await, made).await, "");
@@ -790,4 +795,127 @@ async fn who_has_locked_tables_or_a_job_waits_for_their_turn() {
         assert!(said == "2\n" && took > Duration::from_secs(7), "{has}: {said} after {took:?}");
     }
     want.iter().for_each(|w| w.abort());
+}
+
+/// With no byte left, neither of the node nor for its owner: whoever sees what runs can end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn show_processlist_and_kill_get_in_when_nothing_else_does() {
+    let n = Node::with(16 << 20).await;
+    let mut looks = n.session(Some("test")).await;
+    let mut idle = Vec::new();
+    for _ in 0..300 {
+        idle.push(n.session(Some("test")).await);
+    }
+    let mut sleeps = n.session(Some("test")).await;
+    let id = run(&mut sleeps, "SELECT CONNECTION_ID()").await.trim().to_string();
+    let long = format!("SELECT SLEEP(100), '{}'", "x".repeat(60_000));
+    let sleeps = tokio::spawn(async move { run(&mut sleeps, &long).await });
+    let until = Instant::now() + Duration::from_secs(10);
+    while !run(&mut looks, "SHOW PROCESSLIST").await.contains("User sleep") {
+        assert!(Instant::now() < until && !sleeps.is_finished());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(run(&mut looks, "SHOW FULL PROCESSLIST").await.len() > 60_000);
+
+    let mut others = n.room.0.nothing(&n.room.who());
+    others.must_grow(1 << 30);
+    let (began, full) = (Instant::now(), n.room.0.held());
+    let list = run(&mut looks, "SHOW PROCESSLIST").await;
+    assert_eq!((list.lines().count(), list.contains("SLEEP(100)")), (302, true), "{list}");
+    // (Each text is cut then: there is no room for long answers.)
+    let list = run(&mut looks, "/* a tool */ show full processlist;").await;
+    assert!(list.contains("SLEEP(100)") && list.lines().count() == 302 && list.len() < 60_000, "{}", list.len());
+    assert_eq!(n.room.0.held(), full, "nothing of it stays");
+    assert_eq!(run(&mut looks, &format!("KILL QUERY {id}")).await, "");
+    tokio::time::timeout(Duration::from_secs(5), sleeps).await.expect("it was killed").unwrap();
+    assert_eq!(run(&mut looks, &format!("KILL {id}")).await.split(' ').next(), Some("1094"), "that one has gone");
+    assert!(began.elapsed() < Duration::from_secs(10), "none of them waited: {:?}", began.elapsed());
+}
+
+/// Connections 10,000 to 10,299, all of them asleep, each with a hundred attributes.
+struct Asleep;
+
+impl Sleepers for Asleep {
+    fn list(&self) -> Vec<Process> {
+        (0..300).map(|n| {
+            let attributes = (0..100).map(|i| (format!("a{i}"), "v".into())).collect();
+            Process::asleep(&Login { connection_id: 10_000 + n, user: "app".into(), host: "10.0.0.1".into(), attributes, ..Login::default() }, Some("test".into()), 5)
+        }).collect()
+    }
+    fn count(&self) -> usize {
+        300
+    }
+    fn user(&self, id: u32) -> Option<String> {
+        (10_000..10_300).contains(&id).then(|| "app".into())
+    }
+    fn elsewhere(&self) -> bool {
+        false
+    }
+    fn kill(&self, _: u32) {}
+}
+
+/// A client that takes nothing: who began to send it a list.
+struct Deaf(Arc<AtomicU32>);
+
+#[async_trait]
+impl Sink for Deaf {
+    async fn columns(&mut self, _: &[Column]) -> Result<()> {
+        self.0.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    async fn rows(&mut self, _: &[Vec<Value>]) -> Result<()> {
+        std::future::pending().await
+    }
+    async fn done(&mut self, _: &Done) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Until `so`, but no longer than somebody in the queue would stay there.
+async fn until(what: &str, so: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !so() {
+        assert!(began.elapsed() < Duration::from_secs(20), "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Of lists that nobody reads sixteen get in on a full node, and KILL still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crowd_of_lists_gets_in_sixteen_at_a_time() {
+    let all = Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: 16 << 20 });
+    let n = Node::beside(&all, "a", Some(Arc::new(Asleep))).await;
+    let mut kills = n.session(Some("test")).await;
+    // (What a database's first statement reads is kept.)
+    run(&mut kills, "DO 1").await;
+    let mut crowd = Vec::new();
+    for _ in 0..40 {
+        crowd.push(n.session(Some("test")).await);
+    }
+    let mut others = n.room.0.nothing(&n.room.who());
+    others.must_grow(1 << 30);
+    let full = n.room.0.held();
+    let began = Arc::new(AtomicU32::new(0));
+    let crowd: Vec<_> = crowd.into_iter().map(|mut s| {
+        let mut sink = Deaf(began.clone());
+        tokio::spawn(async move { s.execute(b"SHOW PROCESSLIST", &mut sink).await.map_err(|e| e.code) })
+    }).collect();
+    until("sixteen got in", || began.load(Relaxed) >= 16).await;
+    let asked = Instant::now();
+    assert!(run(&mut kills, "KILL QUERY 1000000").await.starts_with("1094"));
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    // The next were asked, as any statement is. Who goes makes room for others.
+    until("the others were refused", || crowd.iter().filter(|c| c.is_finished()).count() >= 24).await;
+    assert_eq!(began.load(Relaxed), 16);
+    // (Each entry is short, whatever the client said of itself: a hundred attributes are some five KB.)
+    let of_each = (n.room.0.held() - full) / 16 / 340;
+    assert!((100..400).contains(&of_each), "{of_each} bytes for each connection");
+    crowd.iter().for_each(|c| c.abort());
+    for c in futures::future::join_all(crowd).await {
+        assert!(matches!(c, Err(_) | Ok(Err(1041))), "{c:?}");
+    }
+    assert!(run(&mut kills, "SHOW PROCESSLIST").await.lines().count() > 300);
+    // (It has a warning that this one is old, until its next statement.)
+    run(&mut kills, "DO 1").await;
+    assert_eq!(n.room.0.held(), full, "nothing of them stays");
 }
