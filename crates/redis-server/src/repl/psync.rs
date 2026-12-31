@@ -8,7 +8,7 @@
 
 use super::{Backlog, Follower};
 use crate::database::{Database, Upstream, new_replid};
-use crate::follows::{Entry, Whom};
+use crate::follows::{Entry, Position, Whom};
 use crate::persist::SnapshotCodec;
 use crate::snapshot::RdbCodec;
 use bytes::{Bytes, BytesMut};
@@ -318,7 +318,7 @@ pub async fn switch(db: &Arc<Database>, to: Option<(String, u16)>, listening_por
             }
             *last = Some(tokio::time::Instant::now());
             let s = s.upgrade().ok_or_else(|| anyhow::anyhow!("this server is stopping"))?;
-            s.follow(&me, conf.as_ref().map(|c| c.whom(None)).as_ref()).await?;
+            s.follow(&me, conf.as_ref().map(|c| c.whom(None)).as_ref(), None).await?;
         }
         let me = me.clone();
         tokio::task::spawn_blocking(move || {
@@ -340,8 +340,21 @@ pub async fn switch(db: &Arc<Database>, to: Option<(String, u16)>, listening_por
     })
 }
 
-/// After a load: go on following whom the database followed, whose stream it has up to `last_ms`.
-pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, last_ms: i64) {
+/// What a loaded database has of its primary: where that ends in the primary's stream (if that can be told),
+/// the logical database the stream is in there, and when it was (Unix ms).
+pub(crate) struct From {
+    pub position: Option<Position>,
+    pub selected: u16,
+    pub last_ms: i64,
+}
+
+/// After a load: go on following whom the database followed.
+pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, from: From) {
+    // (Whoever it follows, if that can be read or not: its snapshots say from here on where they are.)
+    if let Some(at) = &from.position {
+        db.go_on_from(at, from.selected);
+        ensure_backlog(db);
+    }
     match entry {
         Entry::Nobody => {}
         Entry::Primary(w) => {
@@ -354,8 +367,8 @@ pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, last_ms: i64) {
             let f = Follower::new(db.clone());
             if w.history.is_some() {
                 // (The day it stays awake without a primary goes on, too.)
-                f.last_contact.store(last_ms.max(0) as u64, Ordering::Relaxed);
-                f.link_changed.store(last_ms.max(0) as u64, Ordering::Relaxed);
+                f.last_contact.store(from.last_ms.max(0) as u64, Ordering::Relaxed);
+                f.link_changed.store(from.last_ms.max(0) as u64, Ordering::Relaxed);
             }
             *f.history.lock() = w.history;
             f.begin(conf);
@@ -630,10 +643,11 @@ impl Follower {
             // After a FAILOVER, it's only from here on that the target is followed.
             let _turn = self.db.following.lock().await;
             anyhow::ensure!(self.is_followed(), "this server follows somebody else, or nobody, by now");
-            let whom = conf.whom(Some(self.db.replid.lock().clone()));
+            let history = self.db.replid.lock().clone();
+            let (whom, at) = (conf.whom(Some(history)), self.db.position());
             if shipper.keeps_follows()
-                && shipper.follows(&self.db) != Entry::Primary(whom.clone())
-                && let Err(e) = shipper.follow(&self.db, Some(&whom)).await
+                && (shipper.follows(&self.db) != Entry::Primary(whom.clone()) || shipper.position(&self.db) != at)
+                && let Err(e) = shipper.follow(&self.db, Some(&whom), at).await
             {
                 // (The target is a primary by now, and wouldn't accept it again.)
                 anyhow::ensure!(failing_over, e);

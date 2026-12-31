@@ -42,8 +42,16 @@ async fn node(name: &str, o: &Objects, key: Option<u8>) -> (SocketAddr, Arc<Node
 
 async fn client(at: SocketAddr, id: &str) -> RespClient {
     let mut c = RespClient::connect(at).await.unwrap();
-    assert_eq!(c.cmd(["AUTH", &format!("{id}_p")]).await.unwrap(), Reply::Ok);
-    c
+    loop {
+        match c.cmd(["AUTH", &format!("{id}_p")]).await.unwrap() {
+            // (Its last node still writes: once more, as clients do.)
+            Reply::Error(e) if e.starts_with("LOADING") => tokio::time::sleep(Duration::from_millis(20)).await,
+            r => {
+                assert_eq!(r, Reply::Ok);
+                return c;
+            }
+        }
+    }
 }
 
 /// A server outside, which asks for a password.
@@ -173,7 +181,8 @@ async fn whom_it_follows_is_sealed() {
             let raw = zstd::decode_all(&raw[..]).unwrap_or(raw.to_vec());
             assert!(!raw.windows(14).any(|w| w == b"their-password"), "{k}");
         }
-        assert_eq!(persist::read_manifest(&o, "a").await.unwrap().unwrap().follows.is_some(), key.is_some());
+        let m = persist::read_manifest(&o, "a").await.unwrap().unwrap();
+        assert_eq!((m.follows.is_some(), m.position.is_some()), (key.is_some(), key.is_some()));
         let (at, _n) = node("n2", &o, Some(2)).await;
         let mut c = client(at, "a").await;
         let Reply::Bulk(info) = c.cmd(["INFO", "replication"]).await.unwrap() else { panic!("INFO") };
@@ -257,7 +266,13 @@ async fn a_primary_whose_keys_come_and_go_stays_the_same() {
         assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
         until("the link", || follows(&n.get_loaded("a").unwrap())).await;
         n.evict("a").await.unwrap();
-        out.engine(0).flush_all();
+        // More than its backlog keeps: going on isn't possible, and all of its data comes.
+        for i in 0..600 {
+            let args = ["SET".into(), format!("big{i}").into(), vec![b'x'; 20_000].into()];
+            assert_eq!(out.engine(0).call(&mut Client::new(1), &args).unwrap_reply(), Reply::Ok);
+        }
+        assert_eq!(out.engine(0).call(&mut Client::new(1), &["FLUSHALL".into()]).unwrap_reply(), Reply::Ok);
+        let copies = out.io.sync_full.load(SeqCst);
         if restarted {
             // (Another history, and a few keys.)
             *out.replid.lock() = redis_server::database::new_replid();
@@ -267,6 +282,7 @@ async fn a_primary_whose_keys_come_and_go_stays_the_same() {
         client(at, "a").await;
         let db = n.get_loaded("a").unwrap();
         until(&format!("the same server, restarted: {restarted}"), || follows(&db) && db.total_keys() == usize::from(restarted)).await;
+        assert_eq!(out.io.sync_full.load(SeqCst), copies + 1);
     }
 }
 
@@ -318,9 +334,9 @@ async fn following_ends_on_an_older_server() {
     assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
     until("the link", || follows(&n.get_loaded("a").unwrap())).await;
     n.evict("a").await.unwrap();
-    // As one writes it that doesn't know the field.
+    // As one writes it that doesn't know the field. (Where the database was in the other's stream is no use then.)
     let m = persist::read_manifest(&o, "a").await.unwrap().unwrap();
-    assert!(m.follows.is_some());
+    assert!(m.follows.is_some() && m.position.is_some());
     assert!(persist::replace_manifest(&o, "a", &persist::Manifest { follows: None, ..m }).await.unwrap());
     for _ in 0..2 {
         let mut c = client(at, "a").await;
@@ -328,6 +344,7 @@ async fn following_ends_on_an_older_server() {
         assert!(n.get_loaded("a").unwrap().upstream.lock().is_none());
         drop(c);
         n.evict("a").await.unwrap();
+        assert!(persist::read_manifest(&o, "a").await.unwrap().unwrap().position.is_none());
     }
 }
 
@@ -357,4 +374,161 @@ async fn after_a_failover_it_goes_on_following_the_target() {
     client(at, "a").await;
     let db = n.get_loaded("a").unwrap();
     until("goes on", || follows(&db) && db.total_keys() == 2).await;
+}
+
+/// After a load the database goes on where its log ends, in the logical database its primary's stream is in
+/// there: no copy is made, however its stay ended. What it missed comes after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_goes_on_without_a_copy() {
+    let (out, up) = outside().await;
+    let copies = || out.io.sync_full.load(SeqCst);
+    // The primary writes to one logical database, and names it once.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (out, stop) = (out.clone(), stop.clone());
+        async move {
+            let mut c = Client::new(9);
+            for n in 0.. {
+                if stop.load(SeqCst) {
+                    return;
+                }
+                if n % 700 == 0 {
+                    let db = (1 + n / 700 % 3).to_string();
+                    let _ = out.engine(0).call(&mut c, &["SELECT".into(), db.into()]);
+                }
+                let set = ["SET".into(), format!("n{n}").into(), "v".into()];
+                // (Its node may go in the middle of a transaction, too.)
+                if n % 5 == 0 {
+                    for cmd in [&["MULTI".into()][..], &set, &["INCR".into(), "count".into()], &["EXEC".into()]] {
+                        let _ = out.engine(0).call(&mut c, cmd);
+                    }
+                } else {
+                    let _ = out.engine(0).call(&mut c, &set);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    let o = persist::test_objects("goes-on");
+    let (at, mut n) = node("n0", &o, Some(1)).await;
+    assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
+    until("the link", || follows(&n.get_loaded("a").unwrap())).await;
+    let first = copies();
+    let (mut before, mut last) = (Vec::new(), at);
+    for round in 0..16u64 {
+        tokio::time::sleep(Duration::from_millis(round * 17 % 90)).await;
+        // Every other time its node is gone without a word, as far as the next one can tell.
+        if round % 2 == 0 {
+            n.evict("a").await.unwrap();
+        }
+        let (at, next) = node(&format!("n{}", round + 1), &o, Some(1)).await;
+        client(at, "a").await;
+        last = at;
+        before.push(std::mem::replace(&mut n, next));
+        let db = n.get_loaded("a").unwrap();
+        until(&format!("round {round}"), || follows(&db)).await;
+    }
+    stop.store(true, SeqCst);
+    writer.await.unwrap();
+    let db = n.get_loaded("a").unwrap();
+    until("all of it", || db.repl_offset() == out.repl_offset()).await;
+    assert_eq!(state(&db), state(&out));
+    assert_eq!(copies(), first, "a copy was made");
+    // After NO ONE nothing says where it was: what's written then isn't the primary's.
+    assert_eq!(client(last, "a").await.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+    assert!(persist::read_manifest(&o, "a").await.unwrap().unwrap().position.is_none());
+}
+
+/// The keys of each logical database, and their values.
+fn state(db: &Database) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut c = Client::new(1);
+    let mut call = |args: &[Bytes]| db.engine(0).call(&mut c, args).unwrap_reply();
+    for i in 0..5 {
+        assert_eq!(call(&["SELECT".into(), i.to_string().into()]), Reply::Ok);
+        let Reply::Array(keys) = call(&["KEYS".into(), "*".into()]) else { panic!("KEYS") };
+        for k in keys {
+            let Reply::Bulk(k) = k else { panic!("{k:?}") };
+            all.push(format!("{i} {k:?} {:?}", call(&["GET".into(), k.clone()])));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// The logical database its primary's stream is in is known after any load, also one that couldn't tell whom
+/// the database follows: a snapshot from then is where the next one goes on from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_goes_on_in_the_right_logical_database() {
+    let (out, up) = outside().await;
+    let o = persist::test_objects("selected");
+    let (at, n1) = node("n1", &o, Some(1)).await;
+    assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
+    until("the link", || follows(&n1.get_loaded("a").unwrap())).await;
+    // From here on it's in 3, and doesn't say so again.
+    let mut writer = Client::new(7);
+    let mut write = |args: &[&str]| {
+        let args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a.as_bytes())).collect();
+        assert_eq!(out.engine(0).call(&mut writer, &args).unwrap_reply(), Reply::Ok);
+    };
+    write(&["SELECT", "3"]);
+    write(&["SET", "one", "v"]);
+    let db = n1.get_loaded("a").unwrap();
+    until("the first", || db.repl_offset() == out.repl_offset()).await;
+    n1.evict("a").await.unwrap();
+    // Another key: it can't tell whom.
+    let (at, n2) = node("n2", &o, Some(2)).await;
+    let mut c = client(at, "a").await;
+    let db = n2.get_loaded("a").unwrap();
+    assert!(n2.shipper.as_ref().unwrap().snapshot(&db, i64::MAX).await.unwrap().is_some());
+    // Somebody says whom, and nothing comes from there before the database moves on.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(replicaof(&mut c, silent.local_addr().unwrap()).await, Reply::Ok);
+    drop(c);
+    n2.evict("a").await.unwrap();
+    let (at, n3) = node("n3", &o, Some(2)).await;
+    let mut c = client(at, "a").await;
+    let copies = out.io.sync_full.load(SeqCst);
+    assert_eq!(replicaof(&mut c, up).await, Reply::Ok);
+    let db = n3.get_loaded("a").unwrap();
+    until("the link", || follows(&db)).await;
+    write(&["SET", "two", "v"]);
+    until("the second", || db.repl_offset() == out.repl_offset()).await;
+    assert_eq!(state(&db), state(&out));
+    assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
+}
+
+/// What the primary runs in one go (a transaction, a script) comes as `MULTI`, its commands and `EXEC`. The log
+/// can end between any two of them: what comes after the load is the rest, and all of it is there then, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_cut_in_the_middle_is_whole_after_a_load() {
+    let (out, up) = outside().await;
+    let o = persist::test_objects("cut");
+    let all = [&["MULTI"][..], &["SET", "one", "v"], &["INCR", "count"], &["SELECT", "2"], &["SET", "two", "v"], &["EXEC"]];
+    let send = |cmds: &[&[&str]]| {
+        let mut raw = bytes::BytesMut::new();
+        for c in cmds {
+            redis_proto::encode_command(c.iter().map(|a| a.as_bytes()), &mut raw);
+        }
+        out.publish_bytes(raw.freeze(), 0);
+    };
+    let (mut at, mut n) = node("n0", &o, Some(1)).await;
+    assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
+    until("the link", || follows(&n.get_loaded("a").unwrap())).await;
+    let copies = out.io.sync_full.load(SeqCst);
+    for cut in 1..all.len() {
+        send(&[&["SELECT", "0"]]);
+        send(&all[..cut]);
+        let db = n.get_loaded("a").unwrap();
+        until("the first part", || db.repl_offset() == out.repl_offset()).await;
+        n.evict("a").await.unwrap();
+        send(&all[cut..]);
+        (at, n) = node(&format!("n{cut}"), &o, Some(1)).await;
+        client(at, "a").await;
+        let db = n.get_loaded("a").unwrap();
+        until("the rest", || follows(&db) && db.repl_offset() == out.repl_offset()).await;
+        let count = format!("0 b\"count\" Bulk(b\"{cut}\")");
+        assert_eq!(state(&db), [&count, "0 b\"first\" Bulk(b\"v\")", "0 b\"one\" Bulk(b\"v\")", "2 b\"two\" Bulk(b\"v\")"], "cut after {cut}");
+    }
+    assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
 }

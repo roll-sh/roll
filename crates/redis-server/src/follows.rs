@@ -25,6 +25,18 @@ impl std::fmt::Debug for Whom {
     }
 }
 
+/// Where a database's log is in the stream of the primary whose data it has: so long as nothing but that
+/// stream goes into the log, `distance` holds, and wherever the log ends the primary can be asked for what
+/// comes after it. It's about the data, not about whom the database follows: another server of the same
+/// history will do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    /// The history's id (`master_replid`).
+    pub history: String,
+    /// The log's position less the primary's offset.
+    pub distance: i64,
+}
+
 /// Seals what only this deployment may read, bound to one database.
 pub trait Seal: Send + Sync {
     fn seal(&self, db: &str, plain: &[u8]) -> String;

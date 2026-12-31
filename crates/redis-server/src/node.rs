@@ -462,7 +462,8 @@ impl Node {
             if let Some(shipper) = &self.shipper {
                 let started = std::time::Instant::now();
                 let m = persist::restore(&shipper.objects, &db, shipper.codec().as_deref()).await?;
-                let (follows, last_ms) = (shipper.followed(&spec.id, &m), m.last_ms);
+                let follows = shipper.followed(&spec.id, &m);
+                let from = psync::From { position: m.position.clone(), selected: m.selected, last_ms: m.last_ms };
                 if let Err(e) = shipper.attach(&db, m).await {
                     if attempt < LOAD_ATTEMPTS {
                         tracing::info!(db = spec.id, error = %e, "loading again");
@@ -471,7 +472,7 @@ impl Node {
                     return Err(e);
                 }
                 // Before anybody else is let in.
-                psync::go_on_following(&db, follows, last_ms);
+                psync::go_on_following(&db, follows, from);
                 tracing::info!(db = spec.id, keys = db.total_keys(), ms = started.elapsed().as_millis() as u64, "database loaded");
             }
             db.start_cron();
@@ -701,7 +702,7 @@ impl Node {
         if let Some(log) = &current.node {
             persist::fence_log(&shipper.objects, log, current.after_seq).await?;
         }
-        let frozen = persist::Manifest { stream: Some(current.stream.clone().unwrap_or_else(|| id.to_string())), version: None, follows: None, ..current.clone() };
+        let frozen = persist::Manifest { stream: Some(current.stream.clone().unwrap_or_else(|| id.to_string())), version: None, follows: None, position: None, ..current.clone() };
         if !persist::create_manifest(&shipper.objects, &archive, &frozen).await? && name.is_none() {
             anyhow::bail!("restore archive {archive} exists already; retry");
         }
