@@ -7,6 +7,7 @@ import { BOTS } from "@/components/marketing/bots";
 import { CiPrice } from "@/components/marketing/ci-price";
 import { CrewSides, Peek } from "@/components/marketing/crew-sides";
 import { DitherScape } from "@/components/marketing/dither-scape";
+import { Switcher } from "@/components/marketing/home-next/switcher";
 import { H2, WRAP } from "@/components/marketing/layout";
 import { PreviewChat } from "@/components/marketing/preview-chat";
 import { SandboxPrice } from "@/components/marketing/sandbox-price";
@@ -44,6 +45,7 @@ function Home() {
         <Start />
       </main>
       <MarketingFooter showInstall={false} />
+      <Switcher on="/" />
     </>
   );
 }
