@@ -15,6 +15,11 @@
 //!   looks dead and its leases can be taken, then registers a new incarnation; the old one's
 //!   heartbeats and acquisitions fail from then on ([`crate::Error::Superseded`]).
 //!
+//! - **Numbers only go up.** With every new holder a lease gets a number (its epoch) that's higher than all before, also when
+//!   its record, or the whole table, is gone or an older copy: one more than the record says, or the time in ms if that's
+//!   higher (`next_epoch`). Products store the numbers and refuse a lower one. Where there is no record only the time counts,
+//!   which two nodes may see up to about a second apart on DynamoDB.
+//!
 //! How each backend decides that a holder is gone:
 //!
 //! | backend | liveness | renewals |
@@ -35,6 +40,20 @@ pub use postgres::Postgres;
 
 use crate::{Node, Result};
 use std::time::Duration;
+
+/// No clock takes a number past this (the year 4199): some products shift it, and refuse 2^47.
+const LATEST: i64 = 1 << 46;
+
+/// The number of a lease that has a new holder, or whose holder takes it again after letting go of it: `had` is what its record
+/// says, if there is one. To be asked for once each time: what's written, remembered and answered is one number.
+fn next_epoch(had: Option<i64>, now_ms: i64) -> i64 {
+    had.map_or(1, |e| e + 1).max(now_ms.min(LATEST))
+}
+
+/// This machine's time of day, in ms since 1970.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
 
 /// What a node registers as.
 #[derive(Clone, Debug)]
@@ -137,4 +156,20 @@ pub trait Backend: Send + Sync + 'static {
     /// backends that forget the releaser) and its epoch. For diagnostics and tests; a record
     /// doesn't mean the lease is held.
     fn holder(&self, key: &str) -> Result<Option<(String, i64)>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_is_higher_than_the_last_and_not_behind_the_time() {
+        assert_eq!(next_epoch(None, 1_000), 1_000);
+        assert_eq!(next_epoch(Some(5), 1_000), 1_000);
+        assert_eq!(next_epoch(Some(1_000), 1_000), 1_001, "twice within a ms");
+        assert_eq!(next_epoch(Some(9_000), 1_000), 9_001, "the clock was ahead");
+        assert_eq!((next_epoch(None, i64::MAX), next_epoch(Some(LATEST), i64::MAX)), (LATEST, LATEST + 1));
+        const { assert!(LATEST + (1 << 40) < 1 << 47) };
+        assert_eq!(next_epoch(None, 0), 1, "never 0: that means no number");
+    }
 }

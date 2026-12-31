@@ -128,6 +128,7 @@ fn a_joining_node_gets_its_keys_by_handoff_and_a_guard_holds_one_back() {
     for k in &keys {
         assert!(matches!(a.route(k).unwrap(), Route::Local(_)));
     }
+    let had: std::collections::HashMap<String, i64> = keys.iter().map(|k| (k.clone(), a.epoch(k).unwrap())).collect();
     let (to_b, stay): (Vec<String>, Vec<String>) = keys.iter().cloned().partition(|k| placement::rendezvous(k, ["a", "b"]) == Some("b"));
     assert!(to_b.len() >= 8 && stay.len() >= 8, "{} / {}", to_b.len(), stay.len());
     let held = to_b[0].clone();
@@ -167,7 +168,7 @@ fn a_joining_node_gets_its_keys_by_handoff_and_a_guard_holds_one_back() {
 
     for k in &stay {
         assert!(a.owns(k), "{k} should have stayed");
-        assert_eq!(rec(&a, k).unwrap().epoch, 1);
+        assert_eq!(rec(&a, k).unwrap().epoch, had[k]);
     }
     let mut lost: Vec<String> = drain_events(&mut a_events)
         .into_iter()
@@ -186,7 +187,8 @@ fn a_joining_node_gets_its_keys_by_handoff_and_a_guard_holds_one_back() {
         })
         .collect();
     got.sort();
-    assert_eq!(got, to_b.iter().map(|k| (k.clone(), 2)).collect::<Vec<_>>());
+    assert_eq!(got.iter().map(|(k, _)| k).collect::<Vec<_>>(), to_b.iter().collect::<Vec<_>>());
+    assert!(got.iter().all(|(k, epoch)| *epoch > had[k]), "{had:?}, {got:?}");
 }
 
 /// A guard that's never dropped holds a handoff back for `handoff_timeout`, not forever.
@@ -369,8 +371,8 @@ fn idle_keys_are_released_and_reacquired_on_demand() {
     let before = rec(&a, &keys[0]).unwrap().epoch;
     assert!(matches!(a.route(&keys[2]).unwrap(), Route::Local(_)));
     assert!(a.owns(&keys[2]) && rec(&a, &keys[2]).is_some());
-    // Anybody may have had it in between, and only the tenure tells: the epoch began again.
-    assert!(a.epoch(&keys[2]) == Some(epoch) && a.tenure(&keys[2]).unwrap() != tenure);
+    // Anybody may have had it in between: it has another tenure, and a higher epoch.
+    assert!(a.epoch(&keys[2]).unwrap() > epoch && a.tenure(&keys[2]).unwrap() != tenure);
     let guard = a.guard(&keys[2]).unwrap();
     assert_eq!(guard.tenure(), a.tenure(&keys[2]).unwrap());
     // Given up as idle, nobody has anything left to do for it, until its holder says that it may have itself.
