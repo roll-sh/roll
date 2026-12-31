@@ -2660,9 +2660,25 @@ impl Ddl<'_, '_> {
                 }
             };
         }
+        // (ANALYZE of a table modelled with all its indexes, those on columns and of every row:
+        // the pages are the models', the tuples of each the rows. Counted, none read. A
+        // VACUUM's measure, of no index, wants the rows' xmins.)
+        let counted = !given_done && repack.is_none() && each.is_none() && indexes.is_some()
+            && modelled.is_some() && need.is_some() && ixs.iter().all(|ix| ix.modelled.is_some());
+        if counted {
+            loop {
+                self.ctx.check()?;
+                let n = scan.fill_count(&mut batch, 4096)?;
+                if n == 0 {
+                    break;
+                }
+                rows += n;
+            }
+            ixs.iter_mut().for_each(|ix| ix.tuples = rows);
+        }
         // Ordinary VACUUM never stamps rows or resolves raw TOAST
         // pointers here. Keep both tests outside its row loop.
-        match (given_done, fast, repack.is_some()) {
+        match (given_done || counted, fast, repack.is_some()) {
             (true, _, _) => {}
             (false, true, _) => measure_loop!(true, false),
             (false, false, false) => measure_loop!(false, false),
