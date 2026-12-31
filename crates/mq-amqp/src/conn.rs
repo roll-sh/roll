@@ -8,6 +8,7 @@ use anyhow::{Context, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use mq_core::broker::{Broker, ConnectionInfo, PRODUCT, RABBITMQ_VERSION};
 use mq_core::error::*;
+use mq_core::inflow::{Busy, Part, Source};
 use mq_core::message::MessageRef;
 use mq_core::queue::{Delivery, QueueHandle, QueueType};
 use mq_core::transport::send;
@@ -95,6 +96,8 @@ pub(crate) struct ConnShared {
     /// Connection-level errors raised by channels.
     pub ctl: mpsc::UnboundedSender<Ctl>,
     pub client_id: Option<String>,
+    /// How many hold the client's publishing back: the reader, and channels while there is an alarm.
+    pub blocked: Mutex<usize>,
 }
 
 pub(crate) const BACKLOG_HIGH: usize = 4096;
@@ -107,6 +110,30 @@ impl ConnShared {
 
     pub fn has_capability(&self, name: &str) -> bool {
         self.capabilities.get_bool(name).unwrap_or(false)
+    }
+
+    /// Say that publishing is held back, unless it's said already.
+    pub fn block(&self) {
+        let mut n = self.blocked.lock();
+        *n += 1;
+        if *n == 1 {
+            self.info.blocked.store(true, Ordering::Release);
+            if self.has_capability("connection.blocked") {
+                self.send(Out::Method(0, Method::ConnectionBlocked { reason: "low on memory".into() }));
+            }
+        }
+    }
+
+    /// One of those that held it back doesn't any longer.
+    pub fn unblock(&self) {
+        let mut n = self.blocked.lock();
+        *n -= 1;
+        if *n == 0 {
+            self.info.blocked.store(false, Ordering::Release);
+            if self.has_capability("connection.blocked") {
+                self.send(Out::Method(0, Method::ConnectionUnblocked {}));
+            }
+        }
     }
 
     pub fn watch_queue(&self, q: &Arc<QueueHandle>) {
@@ -184,21 +211,35 @@ impl<R: tokio::io::AsyncRead + Unpin> FrameReader<R> {
     }
 
     async fn next(&mut self, frame_max: u32) -> Result<Frame, FrameError> {
-        self.fill(7).await.map_err(FrameError::Io)?;
+        loop {
+            match self.take(frame_max) {
+                Ok(f) => return f,
+                Err(n) => self.fill(n).await.map_err(FrameError::Io)?,
+            }
+        }
+    }
+
+    /// The next frame, if all of it is in the buffer, or how much has to be there first. Nothing is read for it.
+    fn take(&mut self, frame_max: u32) -> Result<Result<Frame, FrameError>, usize> {
+        if self.buf.len() < 7 {
+            return Err(7);
+        }
         let kind = self.buf[0];
         let channel = u16::from_be_bytes([self.buf[1], self.buf[2]]);
         let size = u32::from_be_bytes([self.buf[3], self.buf[4], self.buf[5], self.buf[6]]) as usize;
         if size as u64 + 8 > frame_max as u64 && frame_max > 0 {
-            return Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, format!("frame size {size} exceeds frame_max {frame_max}"))));
+            return Ok(Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, format!("frame size {size} exceeds frame_max {frame_max}")))));
         }
-        self.fill(7 + size + 1).await.map_err(FrameError::Io)?;
+        if self.buf.len() < 7 + size + 1 {
+            return Err(7 + size + 1);
+        }
         let mut f = self.buf.split_to(7 + size + 1);
         if f[7 + size] != FRAME_END {
-            return Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, "frame end marker missing")));
+            return Ok(Err(FrameError::Protocol(AmqpError::new(FRAME_ERROR, "frame end marker missing"))));
         }
         f.advance(7);
         f.truncate(size);
-        Ok(Frame { kind, channel, payload: f.freeze() })
+        Ok(Ok(Frame { kind, channel, payload: f.freeze() }))
     }
 }
 
@@ -443,6 +484,7 @@ pub async fn serve_client<S: Stream>(
         capabilities,
         ctl: ctl_tx,
         client_id,
+        blocked: Mutex::new(0),
     });
     let writer = tokio::spawn(writer_loop(wr, out_rx, shared.clone(), heartbeat));
     let result = reader_loop(reader, shared.clone(), ctl_rx, channel_max, heartbeat).await;
@@ -456,7 +498,37 @@ struct ChannelEntry {
     tx: mpsc::Sender<ChannelCmd>,
     /// Server sent channel.close; drop frames until close-ok.
     closing: bool,
+    /// The same, but the server's channel.close is only on its way, through the mailbox.
+    failing: bool,
     pending: Option<PendingContent>,
+    /// It has selected transactions.
+    transactional: bool,
+}
+
+impl ChannelEntry {
+    /// It ends with an error: nothing more is taken for it.
+    fn fail(&mut self) {
+        (self.closing, self.failing, self.pending) = (true, true, None);
+    }
+
+    /// Hand it a command. If its mailbox is full, that's in `stuck` until there is a place, and the connection isn't read on.
+    fn send(&self, cmd: ChannelCmd, stuck: &mut Option<Stuck>, source: &Source) -> Result<(), ()> {
+        match self.tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                *stuck = Some(Stuck { tx: self.tx.clone(), cmd, _busy: source.busy() });
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A command that waits for a place in its channel's mailbox.
+struct Stuck {
+    tx: mpsc::Sender<ChannelCmd>,
+    cmd: ChannelCmd,
+    _busy: Busy,
 }
 
 struct PendingContent {
@@ -464,6 +536,48 @@ struct PendingContent {
     props: Option<Bytes>,
     size: u64,
     body: BytesMut,
+    part: Part,
+}
+
+impl PendingContent {
+    /// More of the body. The peer's word for its size isn't enough to make room for it: twice what is here at most.
+    fn add(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.keep(bytes);
+        }
+        let n = self.props.as_ref().map_or(0, Bytes::len) + self.body.len();
+        if self.body.len() as u64 == self.size { self.part.whole(n) } else { self.part.is(n) }
+    }
+
+    fn keep(&mut self, bytes: &[u8]) {
+        let needs = self.body.len() + bytes.len();
+        if needs > self.body.capacity() {
+            let to = (self.size.min(2 * needs as u64) as usize).max(needs);
+            self.body.reserve(to - self.body.len());
+        }
+        self.body.extend_from_slice(bytes);
+    }
+}
+
+/// How long publishing may be held back before the client is told.
+const TELL_AFTER: Duration = Duration::from_secs(1);
+
+/// Others wait for room, and what this connection's client doesn't end has to go: its half messages and open transactions.
+fn give_way(channels: &mut HashMap<u16, ChannelEntry>) {
+    for ch in channels.values_mut().filter(|ch| !ch.closing) {
+        let cmd = if ch.pending.is_some() {
+            ch.fail();
+            ChannelCmd::Fail(AmqpError::precondition("a message wasn't complete while others waited for room"), 60, 40)
+        } else if ch.transactional {
+            ChannelCmd::GiveWay
+        } else {
+            continue;
+        };
+        if let Err(mpsc::error::TrySendError::Full(cmd)) = ch.tx.try_send(cmd) {
+            let tx = ch.tx.clone();
+            tokio::spawn(async move { tx.send(cmd).await });
+        }
+    }
 }
 
 async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
@@ -482,51 +596,102 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
     let (mut hb_seen, mut hb_missed) = (0u64, 0u32);
     let frame_max = conn.frame_max;
     let mut closing: Option<tokio::time::Instant> = None;
+    let source = conn.broker.inflow.source(&conn.broker.whose(&conn.vhost.name), &conn.vhost.name);
+    let mut stuck: Option<Stuck> = None;
+    // It publishes: while there is an alarm it isn't read on. (One that only consumes is.)
+    let mut publishes = false;
+    // Since when there is no room for more, and whether the client knows.
+    let mut held_since: Option<tokio::time::Instant> = None;
+    let mut told = false;
 
     let result: anyhow::Result<()> = async {
         loop {
-            let frame = tokio::select! {
-                biased;
-                c = ctl.recv() => {
-                    match c {
-                        Some(Ctl::Error(e, class, method)) => {
-                            close_connection(&conn, &e, class, method);
-                            closing = Some(tokio::time::Instant::now());
+            let alarm = conn.broker.alarm.load(Ordering::Acquire);
+            publishes &= alarm;
+            let lacks = closing.is_none() && source.lacks(publishes);
+            let held = lacks || stuck.is_some();
+            if held {
+                // Its silence isn't the client's.
+                (hb_seen, hb_missed) = (reader.total, 0);
+            }
+            if !lacks {
+                held_since = None;
+                if std::mem::take(&mut told) {
+                    conn.unblock();
+                }
+            } else {
+                let since = *held_since.get_or_insert_with(tokio::time::Instant::now);
+                if !told && (publishes || since.elapsed() >= TELL_AFTER) {
+                    told = true;
+                    conn.block();
+                }
+            }
+            // A frame that is here already goes the short way, if nothing else is due. What comes up meanwhile (a close, giving way, the
+            // heartbeat's tick) is seen once the buffer has no whole frame any more. It's only filled below, so that's after what one
+            // read brought in, a few of the largest frames at most, whatever the client sends.
+            let short = !held && closing.is_none() && ctl.is_empty();
+            let frame = match if short { reader.take(frame_max).ok() } else { None } {
+                Some(f) => f,
+                None => tokio::select! {
+                    biased;
+                    c = ctl.recv() => {
+                        match c {
+                            Some(Ctl::Error(e, class, method)) => {
+                                close_connection(&conn, &e, class, method);
+                                closing = Some(tokio::time::Instant::now());
+                            }
+                            Some(Ctl::Hangup) => return Ok(()),
+                            Some(Ctl::ChannelClosing(n)) => {
+                                if let Some(ch) = channels.get_mut(&n) {
+                                    ch.closing = true;
+                                    ch.failing = false;
+                                    ch.pending = None;
+                                }
+                            }
+                            None => {}
                         }
-                        Some(Ctl::Hangup) => return Ok(()),
-                        Some(Ctl::ChannelClosing(n)) => {
-                            if let Some(ch) = channels.get_mut(&n) {
-                                ch.closing = true;
-                                ch.pending = None;
+                        continue;
+                    }
+                    _ = conn.info.close.notified() => {
+                        let reason = conn.info.close_reason.lock().clone().unwrap_or_else(|| "closed via management plugin".into());
+                        close_connection(&conn, &AmqpError::new(CONNECTION_FORCED, reason), 0, 0);
+                        closing = Some(tokio::time::Instant::now());
+                        continue;
+                    }
+                    _ = async { tokio::time::sleep_until(closing.unwrap_or_else(tokio::time::Instant::now) + Duration::from_secs(3)).await }, if closing.is_some() => {
+                        // The peer never answered close-ok.
+                        return Ok(());
+                    }
+                    _ = source.told(), if source.holds() => {
+                        warn!(conn = %conn.info.name, "gives up what is half sent: others wait for room");
+                        give_way(&mut channels);
+                        source.gave_way();
+                        continue;
+                    }
+                    place = async { stuck.as_ref().expect("it's asked first").tx.clone().reserve_owned().await }, if stuck.is_some() => {
+                        if let (Ok(place), Some(s)) = (place, stuck.take()) {
+                            place.send(s.cmd);
+                        }
+                        continue;
+                    }
+                    _ = source.room(|| publishes && conn.broker.alarm.load(Ordering::Acquire)), if lacks => continue,
+                    // (In a block, so that nothing is made for a branch that isn't asked.)
+                    _ = async { conn.broker.alarm_cleared.notified().await }, if publishes => continue,
+                    _ = async { tokio::time::sleep_until(held_since.unwrap_or_else(tokio::time::Instant::now) + TELL_AFTER).await }, if lacks && !told => continue,
+                    _ = hb_tick.tick(), if heartbeat > 0 => {
+                        if held || reader.total != hb_seen {
+                            (hb_seen, hb_missed) = (reader.total, 0);
+                        } else {
+                            hb_missed += 1;
+                            if hb_missed >= 2 {
+                                warn!(conn = %conn.info.name, "missed heartbeats from client, timeout: {heartbeat}s");
+                                return Ok(());
                             }
                         }
-                        None => {}
+                        continue;
                     }
-                    continue;
-                }
-                _ = conn.info.close.notified() => {
-                    let reason = conn.info.close_reason.lock().clone().unwrap_or_else(|| "closed via management plugin".into());
-                    close_connection(&conn, &AmqpError::new(CONNECTION_FORCED, reason), 0, 0);
-                    closing = Some(tokio::time::Instant::now());
-                    continue;
-                }
-                _ = tokio::time::sleep_until(closing.unwrap_or_else(tokio::time::Instant::now) + Duration::from_secs(3)), if closing.is_some() => {
-                    // The peer never answered close-ok.
-                    return Ok(());
-                }
-                _ = hb_tick.tick(), if heartbeat > 0 => {
-                    if reader.total != hb_seen {
-                        (hb_seen, hb_missed) = (reader.total, 0);
-                    } else {
-                        hb_missed += 1;
-                        if hb_missed >= 2 {
-                            warn!(conn = %conn.info.name, "missed heartbeats from client, timeout: {heartbeat}s");
-                            return Ok(());
-                        }
-                    }
-                    continue;
-                }
-                f = reader.next(frame_max) => f,
+                    f = reader.next(frame_max), if !held => f,
+                },
             };
             let frame = match frame {
                 Err(FrameError::Io(e)) => return Err(e),
@@ -578,6 +743,7 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
             let n = frame.channel;
             match frame.kind {
                 FRAME_METHOD => {
+                    let size = frame.payload.len();
                     let m = match Method::parse(frame.payload) {
                         Ok(m) => m,
                         Err(e) => {
@@ -605,7 +771,7 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                             continue;
                         }
                         let tx = Channel::spawn(conn.clone(), n);
-                        channels.insert(n, ChannelEntry { tx, closing: false, pending: None });
+                        channels.insert(n, ChannelEntry { tx, closing: false, failing: false, pending: None, transactional: false });
                         conn.send(Out::Method(n, Method::ChannelOpenOk { channel_id: Bytes::new() }));
                         continue;
                     }
@@ -625,6 +791,8 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                             Method::ChannelCloseOk {} => {
                                 channels.remove(&n);
                             }
+                            // (Ours has to go out first.)
+                            m @ Method::ChannelClose { .. } if ch.failing => _ = ch.send(ChannelCmd::Method(m), &mut stuck, &source),
                             Method::ChannelClose { .. } => {
                                 conn.send(Out::Method(n, Method::ChannelCloseOk {}));
                             }
@@ -639,11 +807,21 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                         continue;
                     }
                     if m.has_content() {
-                        ch.pending = Some(PendingContent { method: m, props: None, size: 0, body: BytesMut::new() });
+                        ch.pending = Some(PendingContent { method: m, props: None, size: 0, body: BytesMut::new(), part: source.part() });
+                        publishes = true;
                         continue;
                     }
                     let is_close = matches!(m, Method::ChannelClose { .. });
-                    if ch.tx.send(ChannelCmd::Method(m)).await.is_err() {
+                    ch.transactional |= matches!(m, Method::TxSelect {});
+                    // (Not acks, which are many and small.)
+                    let cmd = if size > 64 {
+                        let mut part = source.part();
+                        part.whole(size);
+                        ChannelCmd::Large(m, part)
+                    } else {
+                        ChannelCmd::Method(m)
+                    };
+                    if ch.send(cmd, &mut stuck, &source).is_err() {
                         channels.remove(&n);
                         continue;
                     }
@@ -675,19 +853,21 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                     }
                     let _weight = payload.get_u16();
                     p.size = payload.get_u64();
-                    p.props = Some(payload);
+                    // (A copy, or these few bytes would keep all that was read with them.)
+                    p.props = Some(Bytes::copy_from_slice(&payload));
+                    p.add(&[]);
                     let max = conn.broker.config.max_message_size;
                     if p.size > max {
                         let e = AmqpError::precondition(format!("message size {} is larger than configured max size {max}", p.size));
-                        ch.pending = None;
-                        let _ = ch.tx.send(ChannelCmd::Fail(e, 60, 40)).await;
+                        ch.fail();
+                        let _ = ch.send(ChannelCmd::Fail(e, 60, 40), &mut stuck, &source);
                         continue;
                     }
                     if p.size == 0 {
                         let p = ch.pending.take().unwrap();
-                        dispatch_content(ch, p).await;
-                    } else {
-                        p.body.reserve(p.size as usize);
+                        dispatch_content(ch, p, &mut stuck, &source);
+                    } else if source.too_much() {
+                        too_much(ch, &mut stuck, &source);
                     }
                 }
                 FRAME_BODY => {
@@ -700,7 +880,8 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                         closing = Some(tokio::time::Instant::now());
                         continue;
                     };
-                    p.body.extend_from_slice(&frame.payload);
+                    publishes = true;
+                    p.add(&frame.payload);
                     if p.body.len() as u64 > p.size {
                         close_connection(&conn, &AmqpError::new(FRAME_ERROR, "content body exceeds declared size"), 0, 0);
                         closing = Some(tokio::time::Instant::now());
@@ -708,7 +889,9 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
                     }
                     if p.body.len() as u64 == p.size {
                         let p = ch.pending.take().unwrap();
-                        dispatch_content(ch, p).await;
+                        dispatch_content(ch, p, &mut stuck, &source);
+                    } else if source.too_much() {
+                        too_much(ch, &mut stuck, &source);
                     }
                 }
                 k => {
@@ -720,16 +903,25 @@ async fn reader_loop<R: tokio::io::AsyncRead + Unpin>(
     }
     .await;
 
+    // What only the client could have ended ends now, whatever its channels still have to do.
+    channels.values_mut().for_each(|ch| ch.pending = None);
     for (_, ch) in channels.drain() {
         let _ = ch.tx.send(ChannelCmd::Shutdown).await;
     }
     result
 }
 
-async fn dispatch_content(ch: &mut ChannelEntry, p: PendingContent) {
+/// The connection has more under way than one may have, and none of it ends by itself.
+fn too_much(ch: &mut ChannelEntry, stuck: &mut Option<Stuck>, source: &Source) {
+    ch.fail();
+    let e = AmqpError::precondition("too many large messages at a time on one connection");
+    let _ = ch.send(ChannelCmd::Fail(e, 60, 40), stuck, source);
+}
+
+fn dispatch_content(ch: &mut ChannelEntry, p: PendingContent, stuck: &mut Option<Stuck>, source: &Source) {
     let Method::BasicPublish { exchange, routing_key, mandatory, immediate, .. } = p.method else { return };
-    let content = Content { exchange, routing_key, mandatory, immediate, props: p.props.unwrap_or_default(), body: p.body.freeze() };
-    let _ = ch.tx.send(ChannelCmd::Publish(content)).await;
+    let content = Content { part: p.part, exchange, routing_key, mandatory, immediate, props: p.props.unwrap_or_default(), body: p.body.freeze() };
+    let _ = ch.send(ChannelCmd::Publish(content), stuck, source);
 }
 
 fn close_connection(conn: &ConnShared, e: &AmqpError, class_id: u16, method_id: u16) {
@@ -868,3 +1060,86 @@ fn delivery_props(d: &Delivery) -> Bytes {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is read, however the bytes were cut on their way: each frame, and then why it ended.
+    async fn frames(bytes: &[u8], cut: usize) -> (Vec<(u8, u16, Bytes)>, String) {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let sent = async {
+            for piece in bytes.chunks(cut) {
+                if client.write_all(piece).await.is_err() {
+                    break; // it reads no further
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(client);
+        };
+        let read = async {
+            let (mut reader, mut all) = (FrameReader::new(server), Vec::new());
+            loop {
+                match reader.next(FRAME_MIN_SIZE).await {
+                    Ok(f) => all.push((f.kind, f.channel, f.payload)),
+                    Err(FrameError::Io(e)) => return (all, e.to_string()),
+                    Err(FrameError::Protocol(e)) => return (all, e.to_string()),
+                }
+            }
+        };
+        tokio::join!(sent, read).1
+    }
+
+    /// Messages count as a sign of life like heartbeats: whoever only sends those stays, and whoever stops altogether is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn who_sends_without_heartbeats_stays_until_it_stops() {
+        let broker = Broker::start(mq_core::BrokerConfig::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let at: SocketAddr = "127.0.0.1:5672".parse().unwrap();
+        tokio::spawn(serve_connection(broker.clone(), server, at, at, false, None));
+        // (Nothing has to be read before the next is said.)
+        let mut out = BytesMut::from(&PROTOCOL_HEADER[..]);
+        Method::ConnectionStartOk { client_properties: FieldTable::new(), mechanism: "PLAIN".into(), response: Bytes::from_static(b"\0guest\0guest"), locale: "en_US".into() }.frame(0, &mut out);
+        Method::ConnectionTuneOk { channel_max: 0, frame_max: 0, heartbeat: 10 }.frame(0, &mut out);
+        Method::ConnectionOpen { virtual_host: "/".into(), capabilities: String::new(), insist: false }.frame(0, &mut out);
+        Method::ChannelOpen { out_of_band: String::new() }.frame(1, &mut out);
+        client.write_all(&out).await.unwrap();
+        let mut message = BytesMut::new();
+        Method::BasicPublish { ticket: 0, exchange: String::new(), routing_key: "nowhere".into(), mandatory: false, immediate: false }.frame(1, &mut message);
+        // An empty one: its header is all there is.
+        message.extend_from_slice(&[FRAME_HEADER, 0, 1, 0, 0, 0, 14, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, FRAME_END]);
+        let many = message.repeat(100);
+        for _ in 0..90 {
+            client.write_all(&many).await.unwrap();
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(broker.connections().len(), 1);
+        let (stopped, mut answers) = (tokio::time::Instant::now(), Vec::new());
+        tokio::time::timeout(Duration::from_secs(120), client.read_to_end(&mut answers)).await.expect("it's dropped").unwrap();
+        assert!((10..=35).contains(&stopped.elapsed().as_secs()), "{:?}", stopped.elapsed());
+    }
+
+    #[tokio::test]
+    async fn frames_are_the_same_however_they_were_cut() {
+        let frame = |channel: u16, payload: &[u8]| {
+            let mut f = vec![FRAME_BODY];
+            f.extend(channel.to_be_bytes());
+            f.extend((payload.len() as u32).to_be_bytes());
+            f.extend(payload);
+            f.push(FRAME_END);
+            f
+        };
+        let good: Vec<(u16, Vec<u8>)> = [0, 1, 300, FRAME_MIN_SIZE as usize - 8].iter().enumerate().map(|(n, len)| (n as u16, vec![n as u8; *len])).collect();
+        let whole: Vec<u8> = good.iter().flat_map(|(n, p)| frame(*n, p)).collect();
+        let mut unmarked = frame(9, b"x");
+        *unmarked.last_mut().unwrap() = 0;
+        for (last, why) in [(Vec::new(), "closed by peer"), (frame(9, &[0; FRAME_MIN_SIZE as usize]), "exceeds frame_max"), (unmarked, "marker missing")] {
+            let bytes = [whole.clone(), last].concat();
+            for cut in [1, 6, 7, 8, 9, 311, 4096, bytes.len()] {
+                let (all, end) = frames(&bytes, cut).await;
+                assert_eq!(all.len(), good.len(), "{why}, cut at {cut}: {end}");
+                assert!(all.iter().zip(&good).all(|(a, g)| (a.0, a.1, &a.2[..]) == (FRAME_BODY, g.0, &g.1[..])), "{why}, cut at {cut}");
+                assert!(end.contains(why), "cut at {cut}: {end}");
+            }
+        }
+    }
+}

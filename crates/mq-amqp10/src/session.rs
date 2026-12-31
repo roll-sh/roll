@@ -14,6 +14,7 @@ use mq_core::auth::Access;
 use mq_core::broker::ChannelInfo;
 use mq_core::error::*;
 use mq_core::exchange::{Dest, ExchangeKind};
+use mq_core::inflow::Part;
 use mq_core::message::Message;
 use mq_core::queue::{ChannelId, ConfirmTicket, ConsumerSink, ConsumerSpec, Delivery, Modification, Outcome, QueueRef, QueueType};
 use mq_core::value::{FieldTable, FieldValue};
@@ -179,6 +180,7 @@ struct Partial {
     delivery_id: Option<u32>,
     settled: bool,
     payload: BytesMut,
+    part: Part,
 }
 
 struct InLink {
@@ -873,9 +875,12 @@ impl Session {
         }
         let max = self.ctx.broker.config.max_message_size;
         let Some(link) = self.incoming.get_mut(&t.handle) else {
+            if self.detaching.contains(&t.handle) {
+                return Ok(()); // sent before the client heard of it
+            }
             return Err(AmqpErr::new("amqp:session:unattached-handle", format!("transfer on unattached link handle {}", t.handle)));
         };
-        let p = link.partial.get_or_insert_with(|| Partial { delivery_id: t.delivery_id, settled: false, payload: BytesMut::new() });
+        let p = link.partial.get_or_insert_with(|| Partial { delivery_id: t.delivery_id, settled: false, payload: BytesMut::new(), part: self.ctx.source.part() });
         p.settled |= t.settled.unwrap_or(false);
         if p.delivery_id.is_none() {
             p.delivery_id = t.delivery_id;
@@ -896,11 +901,17 @@ impl Session {
         }
         p.payload.extend_from_slice(&payload);
         if t.more {
+            p.part.is(p.payload.len());
+            if p.part.too_much() {
+                self.detach_in(out, t.handle, AmqpErr::new("amqp:resource-limit-exceeded", "too many large messages at a time on one connection"));
+            }
             return Ok(());
         }
-        let Some(p) = link.partial.take() else { return Ok(()) };
+        let Some(mut p) = link.partial.take() else { return Ok(()) };
         link.delivery_count = link.delivery_count.wrapping_add(1);
         link.credit = link.credit.saturating_sub(1);
+        // It's counted until it's published.
+        p.part.whole(p.payload.len());
         let payload = p.payload.freeze();
         match link.kind {
             InKind::Management => self.management_request(t.handle, p.delivery_id, p.settled, payload, out).await,
@@ -922,6 +933,14 @@ impl Session {
     fn disposition_out(&mut self, out: &mut Out, id: u32, state: DeliveryState) {
         let d = Disposition { role: ROLE_RECEIVER, first: id, last: None, settled: true, state: Some(state), batchable: false };
         self.send_ordered(out, &Performative::Disposition(d));
+    }
+
+    /// Others wait for room: messages that have only half arrived have to go, with their links.
+    pub fn give_way(&mut self, out: &mut Out) {
+        let half: Vec<u32> = self.incoming.iter().filter(|(_, l)| l.partial.is_some()).map(|(h, _)| *h).collect();
+        for handle in half {
+            self.detach_in(out, handle, AmqpErr::new("amqp:resource-limit-exceeded", "a message wasn't complete while others waited for room"));
+        }
     }
 
     fn detach_in(&mut self, out: &mut Out, handle: u32, e: AmqpErr) {
