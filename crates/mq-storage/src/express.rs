@@ -1322,7 +1322,8 @@ async fn compactor(sh: Arc<Shared>) {
     if let Some(g) = &sh.ctx.group {
         sh.close_grouped(g).await;
     }
-    let _ = sh.done.send(true);
+    // (`send` keeps nothing when nobody waits yet.)
+    sh.done.send_replace(true);
 }
 
 async fn compact_loop(sh: &Arc<Shared>) {
