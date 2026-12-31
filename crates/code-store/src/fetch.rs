@@ -24,6 +24,46 @@ pub struct ClonePlan {
     pub blob_start: usize,
 }
 
+/// A changeset, `first`, and those before it by first parents: `line (n, before, id, data)`, the next to come by its `id` and what's known
+/// of it (its `data`, null if it isn't there). A record begins with its version, how many parents it has (a byte: 32 at most) and the first
+/// one's id ([`crate::Changeset::encode`]). Whoever asks takes from other tables by a commit's key, in a subquery of its own, as this does:
+/// written as a join, a database may begin at the other end, with all of the repo's commits.
+fn line_from(first: &str) -> String {
+    format!(
+        "WITH RECURSIVE line (n, before, id, data) AS (
+           SELECT 1, 0, {first}
+           UNION ALL
+           SELECT line.n + 1, line.before + length(line.data), substr(line.data, 3, 32), (SELECT c.data FROM changesets c WHERE c.repo = ? AND c.id = substr(line.data, 3, 32))
+           FROM line WHERE line.n < ? AND line.before + length(line.data) < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
+         )"
+    )
+}
+
+/// [`Store::commit_line`]'s question.
+fn line_of_commits() -> String {
+    let line = line_from("k.cs, (SELECT c.data FROM changesets c WHERE c.repo = ? AND c.id = k.cs) FROM git_commits k WHERE k.repo = ? AND k.oid = ?");
+    format!(
+        "{line}, named (oid) AS MATERIALIZED (
+           SELECT (SELECT g.commit_oid FROM cs_git g WHERE g.repo = ? AND g.cs = line.id) FROM line WHERE line.data IS NOT NULL
+         )
+         SELECT oid, (SELECT k.data FROM git_commits k WHERE k.repo = ? AND k.oid = named.oid) FROM named WHERE oid IS NOT NULL"
+    )
+}
+
+/// [`Store::read_line`]'s question.
+pub(crate) fn line_of_changesets() -> String {
+    let line = line_from("c.id, c.data FROM changesets c WHERE c.repo = ? AND c.id = ?");
+    let of = |table: &str, key: &str, column: &str| format!("(SELECT x.{column} FROM {table} x WHERE x.repo = ? AND x.{key} = line.id)");
+    format!(
+        "{line} SELECT line.id, {}, {}, {}, line.data, {}, {} FROM line WHERE line.data IS NOT NULL",
+        of("changesets", "id", "generation"),
+        of("changesets", "id", "depth"),
+        of("changesets", "id", "skip"),
+        of("cs_git", "cs", "commit_oid"),
+        of("cs_git", "cs", "tree_oid")
+    )
+}
+
 impl Store {
     fn git_rows<T: code_sql::FromValue>(&self, repo: &str, ids: &[Oid], table: &str, field: &str) -> anyhow::Result<HashMap<Oid, T>> {
         let mut rows = HashMap::new();
@@ -60,19 +100,8 @@ impl Store {
     /// Commit `id` as git has it, and up to `most` with those before it by first parents: one round trip, and a walk that needs them has
     /// them all. None if it's no commit of the repo's.
     pub fn commit_line(&self, repo: &str, id: &Oid, most: usize) -> anyhow::Result<Vec<(Oid, Bytes)>> {
-        // (As `read_line`: a record begins with its version, how many parents it has and the first one's id.)
-        let sql = format!(
-            "WITH RECURSIVE line (n, size, id, data) AS (
-               SELECT 1, length(c.data), c.id, c.data FROM git_commits k JOIN changesets c ON c.repo = k.repo AND c.id = k.cs WHERE k.repo = ? AND k.oid = ?
-               UNION ALL
-               SELECT line.n + 1, line.size + length(c.data), c.id, c.data
-               FROM line JOIN changesets c ON c.repo = ? AND c.id = substr(line.data, 3, 32)
-               WHERE line.n < ? AND line.size < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
-             )
-             SELECT k.oid, k.data FROM line JOIN cs_git g ON g.repo = ? AND g.cs = line.id JOIN git_commits k ON k.repo = ? AND k.oid = g.commit_oid"
-        );
-        let rows = self.db.query(&sql, params![repo, &id.0[..], repo, most as i64, &[0u8][..], repo, repo], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-        let mut line: Vec<(Oid, Bytes)> = rows.into_iter().filter_map(|(id, data)| Some((Oid::from_bytes(&id)?, Bytes::from(data)))).collect();
+        let rows = self.db.query(&line_of_commits(), params![repo, repo, &id.0[..], repo, most as i64, &[0u8][..], repo, repo], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
+        let mut line: Vec<(Oid, Bytes)> = rows.into_iter().filter_map(|(id, data)| Some((Oid::from_bytes(&id)?, Bytes::from(data?)))).collect();
         // (Two commits of git's can be one changeset: then the line has the other one.)
         if !line.iter().any(|(o, _)| o == id) {
             line.extend(self.git_rows::<Vec<u8>>(repo, &[*id], "git_commits", "data")?.into_iter().map(|(o, d)| (o, Bytes::from(d))));
@@ -337,5 +366,75 @@ impl Store {
         let size = 256 + 20 * (2 * wants.len() + plan.objects.capacity() + plan.shallow.capacity());
         self.clone_cache.insert(key, plan.clone(), size);
         Ok(Some(plan))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Changeset, Signature};
+
+    /// However many commits a repo has, a line of them costs only its own: SQLite finds each row by its whole key.
+    #[test]
+    fn a_line_looks_at_no_other_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_sqlite(&dir.path().join("code.db"), code_sql::SqliteOptions::default()).unwrap();
+        db.ensure_schema(crate::db::SCHEMA).unwrap();
+        for (sql, looks) in [(line_of_commits(), 5), (line_of_changesets(), 7)] {
+            let args = vec![Text("r"); sql.matches('?').count()];
+            let steps = db.query(&format!("EXPLAIN QUERY PLAN {sql}"), args, |r| r.get::<_, String>(3)).unwrap();
+            let (scans, searches): (Vec<&String>, Vec<&String>) = steps.iter().filter(|s| s.starts_with("SCAN") || s.starts_with("SEARCH")).partition(|s| s.starts_with("SCAN"));
+            assert!(searches.len() == looks && searches.iter().all(|s| s.contains("PRIMARY KEY (repo=? AND ")), "{steps:#?}");
+            assert!(scans.iter().all(|s| ["SCAN line", "SCAN named"].contains(&s.as_str())), "{steps:#?}");
+        }
+    }
+
+    /// A line has the commit that was asked for, also when its changeset has another one too; it ends at the first commit, before one that
+    /// isn't there, after so many, and once it's long enough; and there's none of what's no commit.
+    #[test]
+    fn a_line_has_what_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap()).unwrap();
+        let oid = |n: u8| Oid([n; 20]);
+        let mut ids: Vec<ChangesetId> = Vec::new();
+        // (From the seventh on they're large.)
+        for n in 0..12u8 {
+            let who = Signature(Bytes::from(format!("A <a@x.dev> {n} +0000")));
+            let message = Bytes::from("x".repeat(if n < 6 { 10 } else { 1 << 20 }));
+            let cs = Changeset { parents: ids.last().copied().into_iter().collect(), author: who.clone(), committer: who, message, extra: Vec::new(), files: Default::default(), git_raw: None };
+            let (id, data) = (cs.id(), cs.encode());
+            store
+                .db
+                .write(|c| {
+                    c.execute("INSERT INTO changesets (repo, id, generation, depth, skip, data, created_at) VALUES ('r', ?, ?, ?, NULL, ?, 0)", params![&id.0[..], n as i64, n as i64, &data[..]])?;
+                    c.execute("INSERT INTO cs_git (repo, cs, commit_oid, tree_oid) VALUES ('r', ?, ?, ?)", params![&id.0[..], &oid(n).0[..], &oid(100).0[..]])?;
+                    c.execute("INSERT INTO git_commits (repo, oid, cs, data) VALUES ('r', ?, ?, ?)", params![&oid(n).0[..], &id.0[..], &[n][..]])
+                })
+                .unwrap();
+            ids.push(id);
+        }
+        // Another commit of the fourth changeset.
+        store.db.write(|c| c.execute("INSERT INTO git_commits (repo, oid, cs, data) VALUES ('r', ?, ?, ?)", params![&oid(50).0[..], &ids[3].0[..], &[50u8][..]])).unwrap();
+        let line = |repo: &str, n: u8, most: usize| {
+            let mut l: Vec<u8> = store.commit_line(repo, &oid(n), most).unwrap().into_iter().map(|(o, d)| if o == oid(d[0]) { d[0] } else { panic!("{o} has {d:?}") }).collect();
+            l.sort_unstable();
+            l
+        };
+        assert_eq!(line("r", 5, 3), [3, 4, 5]);
+        assert_eq!(line("r", 5, 256), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(line("r", 50, 2), [2, 3, 50]);
+        assert_eq!(line("r", 11, 256), [8, 9, 10, 11], "long enough");
+        assert_eq!((line("r", 99, 256), line("other", 5, 256)), (vec![], vec![]));
+
+        assert_eq!(store.read_line("r", &ids[5], 3).unwrap(), (3, 3));
+        assert_eq!(store.read_line("r", &ids[5], 256).unwrap(), (6, 3));
+        assert_eq!(store.read_line("r", &ids[11], 256).unwrap(), (4, 4));
+        for (n, id) in ids.iter().enumerate().filter(|(n, _)| *n < 6 || *n > 7) {
+            assert!(store.has_meta("r", id));
+            let m = store.meta_or_404("r", id).unwrap();
+            assert_eq!((m.generation, m.depth, store.git_of("r", id).unwrap()), (n as u64, n as u64, Some((oid(n as u8), oid(100)))));
+        }
+        store.db.write(|c| c.execute("DELETE FROM changesets WHERE repo = 'r' AND id = ?", params![&ids[1].0[..]])).unwrap();
+        assert_eq!(line("r", 5, 256), [2, 3, 4, 5]);
     }
 }
