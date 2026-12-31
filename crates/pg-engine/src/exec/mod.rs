@@ -807,6 +807,10 @@ pub struct ExecCtx<'a> {
     none_joined: Cell<bool>,
     /// A data-modifying WITH's statement runs (`in_with`).
     in_with: Cell<bool>,
+    /// A recheck reads a WITH now that nothing had read before.
+    by_recheck: Cell<bool>,
+    /// The ANY / ALL sub-selects read a row at a time (`rows_in_turn`), by id; None for one that isn't.
+    in_turn: RefCell<HashMap<usize, Option<Rc<RefCell<InTurn>>>>>,
     pub ctes: RefCell<HashMap<usize, Rc<RefCell<nodes::CteState>>>>,
     /// The plans of the running WITHs' CTEs by id, with what the planner makes of a CTE Scan
     /// of each, for the estimates a run makes (`explain::cte_estimate`).
@@ -973,6 +977,12 @@ pub struct ScalarHash {
 pub struct ExistsHash {
     params: Vec<usize>,
     keys: std::collections::HashSet<Vec<Value>>,
+}
+
+/// The rows of an ANY / ALL sub-select, read as far as they were asked for (a Materialize over it).
+struct InTurn {
+    node: Option<BoxNode>,
+    rows: Vec<Rc<Row>>,
 }
 
 /// An uncorrelated `x = ANY (subquery)` of a type whose `=` is equality of the values, as
@@ -1240,6 +1250,7 @@ pub struct Run {
     cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
     exists_hash: HashMap<usize, Option<Rc<ExistsHash>>>,
+    in_turn: HashMap<usize, Option<Rc<RefCell<InTurn>>>>,
     any_hash: HashMap<usize, Option<Rc<AnyHash>>>,
     scalar_hash: HashMap<usize, Option<Rc<ScalarHash>>>,
     moved: std::collections::HashSet<Vec<u8>>,
@@ -1523,6 +1534,8 @@ impl<'a> ExecCtx<'a> {
             read_params: RefCell::new(None),
             none_joined: Cell::new(false),
             in_with: Cell::new(false),
+            by_recheck: Cell::new(false),
+            in_turn: RefCell::default(),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
             expected: RefCell::default(),
@@ -1830,6 +1843,7 @@ impl<'a> ExecCtx<'a> {
         std::mem::swap(&mut *self.enclosing_cache.borrow_mut(), &mut run.enclosing_cache);
         std::mem::swap(&mut *self.subplans.0.borrow_mut(), run.subplans.0.get_mut());
         std::mem::swap(&mut *self.exists_hash.borrow_mut(), &mut run.exists_hash);
+        std::mem::swap(&mut *self.in_turn.borrow_mut(), &mut run.in_turn);
         std::mem::swap(&mut *self.any_hash.borrow_mut(), &mut run.any_hash);
         std::mem::swap(&mut *self.scalar_hash.borrow_mut(), &mut run.scalar_hash);
     }
@@ -1846,6 +1860,7 @@ impl<'a> ExecCtx<'a> {
             && self.cte_plans.borrow().is_empty()
             && self.work.borrow().is_empty()
             && self.exists_hash.borrow().is_empty()
+            && self.in_turn.borrow().is_empty()
             && self.any_hash.borrow().is_empty()
             && self.scalar_hash.borrow().is_empty()
             && self.moved.borrow().is_empty()
@@ -1928,6 +1943,8 @@ impl<'a> ExecCtx<'a> {
             read_params: RefCell::new(None),
             none_joined: Cell::new(false),
             in_with: Cell::new(false),
+            by_recheck: Cell::new(false),
+            in_turn: RefCell::default(),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
             expected: RefCell::default(),
@@ -2690,6 +2707,61 @@ impl<'a> ExecCtx<'a> {
         }
         Ok(out)
     }
+    /// The rows of ANY / ALL sub-select `s` of no row outside where PostgreSQL makes no hash table of them, so reads them only as far as the test needs, and
+    /// that shows. Its test must be equalities of columns: `x = true` isn't, eval_const_expressions makes it `x`.
+    fn rows_in_turn(&self, s: &Subquery) -> Result<Option<Rc<RefCell<InTurn>>>> {
+        // (One of equalities that is made a join is read whole by that, whatever else is in its test; one of a `<` by a nested loop, as far as a match.)
+        let equal = s.ops.iter().all(|o| o.name == "=");
+        if equal && (!epq::read_in_part(s) || epq::made_join(s)) || s.test_op.is_some() || !s.params.is_empty() || !self.outer.borrow().is_empty() && reads_enclosing(&s.plan, 0) {
+            return Ok(None);
+        }
+        if let Some(known) = self.in_turn.borrow().get(&s.id) {
+            return Ok(known.clone());
+        }
+        let rows = match crate::sql::explain::plan_observable(&s.plan) {
+            true => Some(Rc::new(RefCell::new(InTurn { node: Some(nodes::open(&s.plan, self)?), rows: Vec::new() }))),
+            false => None,
+        };
+        self.in_turn.borrow_mut().insert(s.id, rows.clone());
+        Ok(rows)
+    }
+
+    /// `s` over `rows`, read as far as the first that decides it.
+    fn any_in_turn(&self, s: &Subquery, row: &[Value], rows: &RefCell<InTurn>, all: bool) -> Result<Value> {
+        let (mut left, mut null): (Option<Row>, bool) = (None, false);
+        let anew = s.left.iter().any(crate::sql::paths::expr_volatile_deep);
+        for i in 0.. {
+            let had = rows.borrow().rows.get(i).cloned();
+            let r = match had {
+                Some(r) => r,
+                None => {
+                    let mut rows = rows.borrow_mut();
+                    let next = match &mut rows.node {
+                        Some(n) => crate::stack::guard(|| n.next(self))?,
+                        None => None,
+                    };
+                    let Some(r) = next else {
+                        rows.node = None;
+                        break;
+                    };
+                    rows.rows.push(Rc::new(r));
+                    rows.rows[i].clone()
+                }
+            };
+            // (Not evaluated where there is no row to test.)
+            // (And for each row anew: the test expression has it.)
+            if left.is_none() || anew {
+                left = Some(s.left.iter().map(|l| eval(l, row, self)).collect::<Result<Row>>()?);
+            }
+            match self.any_row(s, left.as_deref().unwrap_or_default(), &r)? {
+                Some(held) if held != all => return Ok(Value::Bool(held)),
+                None => null = true,
+                _ => {}
+            }
+        }
+        Ok(if null { Value::Null } else { Value::Bool(all) })
+    }
+
 
     /// An uncorrelated `x = ANY (subquery)` whose `=` compares equal values of one type
     /// exactly (`hashable_type`): its values in a set, read once (the subquery's cached rows).
@@ -2951,6 +3023,9 @@ impl<'a> ExecCtx<'a> {
                 // (ExecHashSubPlan's empty table, ExecScanSubPlan's no row to test), so what
                 // fails in it doesn't fail the comparison.
                 let listed = one.is_none();
+                if listed && let Some(rows) = self.rows_in_turn(s)? {
+                    return self.any_in_turn(s, row, &rows, all);
+                }
                 let rows = match one {
                     Some(rows) => rows,
                     None => self.subquery_rows(s, row, None)?,

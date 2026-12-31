@@ -1201,6 +1201,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         node: None,
                         store: CteState::store(p, ctx),
                         dml: Some(p.clone()),
+                        asked: false,
                         failed: None,
                     }));
                     dml.push(st.clone());
@@ -1224,6 +1225,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         node: Some(node),
                         store: CteState::store(p, ctx),
                         dml: None,
+                        asked: ctx.ctes.borrow().get(id).is_some_and(|c| c.try_borrow().is_ok_and(|c| c.asked)),
                         failed: None,
                     }))
                 };
@@ -1291,6 +1293,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     started: false,
                 })
             }),
+            first_alone: None,
         }),
         Plan::WorkScan { id, .. } => {
             let rows = ctx.work.borrow().get(id).cloned().unwrap_or_default();
@@ -11977,6 +11980,8 @@ pub struct CteState {
     store: super::tuplestore::Tuplestore,
     /// A data-modifying CTE not started yet.
     dml: Option<Arc<Plan>>,
+    /// A row of it was asked for, or of the one it was opened in place of.
+    asked: bool,
     /// What it failed with: every reader's error past the rows it has given, not the end of them (a hash join asks its
     /// outer side again once its inner side has failed: `outer_empty_or`).
     failed: Option<crate::error::Error>,
@@ -12000,8 +12005,13 @@ impl CteState {
         }
         // (Read on by a recheck, it is the statement's all the same.)
         if ctx.rechecks_now() {
-            return ctx.as_statement(|| self.next(ctx));
+            // (Not one that was read before, for whatever row.)
+            let was = ctx.by_recheck.replace(!self.asked);
+            let r = ctx.as_statement(|| self.next(ctx));
+            ctx.by_recheck.set(was);
+            return r;
         }
+        self.asked = true;
         let r = self.start(ctx).and_then(|()| self.node.as_mut().map_or(Ok(None), |n| n.next(ctx)));
         match &r {
             Ok(Some(_)) => {}
@@ -12218,6 +12228,9 @@ struct RecursiveNode {
     gates: super::Gates,
     /// Under EXPLAIN ANALYZE: its two tuplestores as PostgreSQL's would hold them.
     acct: Option<Box<RecursiveAcct>>,
+    /// It was started by a recheck of a row and never read before (`ExecCtx::by_recheck`): 18.6 gives the rows of the first term alone then. Not known
+    /// before it starts.
+    first_alone: Option<bool>,
 }
 
 /// A Recursive Union's working and intermediate tables (nodeRecursiveunion.c), counted as
@@ -12290,6 +12303,7 @@ impl RecursiveNode {
 
 impl Node for RecursiveNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let first_alone = *self.first_alone.get_or_insert_with(|| ctx.by_recheck.get());
         loop {
             if let Some(base) = self.base.as_mut() {
                 match base.next(ctx)? {
@@ -12310,7 +12324,7 @@ impl Node for RecursiveNode {
                     None => self.produced = None,
                 }
             }
-            if self.working.is_empty() {
+            if self.working.is_empty() || first_alone {
                 ctx.work.borrow_mut().remove(&self.id);
                 return Ok(None);
             }
