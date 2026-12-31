@@ -1071,7 +1071,8 @@ mod turns {
     fn many_statements_that_fit_alone_are_all_answered() {
         alone(async {
             let memory = Budget::new(bytes(96 << 20));
-            let addr = real(Config { memory: memory.clone(), sleep_after: Duration::from_secs(60), ..quick() }).await;
+            // (How soon they are all in isn't what this is about: 16 of them wait for a place, on one thread that computes for the others.)
+            let addr = real(Config { memory: memory.clone(), sleep_after: Duration::from_secs(60), handshake_timeout: Duration::from_secs(60), ..quick() }).await;
             let all: Vec<_> = (0..80).map(|i| tokio::spawn(async move {
                 let mut c = Client::connect(addr, "app.my-1").await;
                 let began = Instant::now();
