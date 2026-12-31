@@ -41,6 +41,28 @@ it("Everything has the projects, their agents and every machine", () => {
   expect(keys()).toEqual(expect.arrayContaining(["p:prj_1", "p:prj_2", "t:thr_1", "t:thr_2", "t:thr_3", "m:mch_1", "m:mch_2"]));
 });
 
+it("Everything: sandboxes with nothing on them are one card, unless one is asked for, failed or runs a project", async () => {
+  const box = (n: number, over = {}) => machine({ id: `mch_box${n}`, name: `build-${n}`, sandbox: { size: "small", tier: "shared", status: "running" }, ...over });
+  const boxes = [1, 2, 3, 4, 5, 6].map((n) => box(n, n > 4 ? { online: false, sandbox: { size: "small", tier: "shared", status: "stopped", stopped_reason: "owner" } } : {}));
+  const h = agentsHarness({
+    machines: [machine({ name: "ada-mbp" }), box(7), box(8, { online: false, sandbox: { size: "small", tier: "shared", status: "failed" } }), ...boxes],
+    entities: [mirrored("project", project(), 1), mirrored("project", project({ id: "prj_7", name: "web" }), 2, "mch_box7")],
+  });
+  setAgentsView({ kind: "canvas" });
+  renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />, h);
+  const machines = () => keys().filter((k) => /^[mf]:/.test(k)).sort();
+  expect(machines()).toEqual(["f:machines", "m:mch_1", "m:mch_box7", "m:mch_box8"]);
+  expect(card("6 more sandboxes")).toHaveTextContent("4 online · 2 stopped");
+  // Its list goes to one; the card, to all of them.
+  await userEvent.click(screen.getByRole("button", { name: /List the 6 sandboxes/ }));
+  await userEvent.click(await screen.findByRole("button", { name: /build-5/ }));
+  expect(agentsSurface.get().page).toEqual({ kind: "machines", machine: "mch_box5" });
+  act(() => setAgentsView({ kind: "canvas" }));
+  await userEvent.click(screen.getByRole("button", { name: "6 more sandboxes: open Machines" }));
+  expect(agentsSurface.get().page).toEqual({ kind: "machines" });
+  await waitFor(() => expect(machines()).toHaveLength(9));
+});
+
 it("Needs you: only what's waiting, its request answered on the canvas without opening the conversation", async () => {
   const h = show({ kind: "needs" });
   expect(card("Fix the flaky queue test")).toBeNull();
