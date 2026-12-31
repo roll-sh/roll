@@ -29,7 +29,7 @@ const SLOWLY: u64 = 32 << 10;
 const QUIET: Duration = Duration::from_secs(20);
 /// The most of one that is in memory while it's stored: the parts under way to object storage (`pg_storage::Objects::upload`).
 const UNDER_WAY: u64 = 48 << 20;
-/// What uploads leave of the disk they're written to.
+/// What uploads leave of the disk they're written to, at most: of a small one a twentieth.
 const DISK_LEFT: u64 = 2 << 30;
 const FULL_DISK: Error = Error::Full("this node's disk has no room for it now");
 /// So often it's looked at while one is written.
@@ -132,15 +132,15 @@ impl Sent {
         let dir = path.parent().unwrap_or(Path::new("/"));
         tokio::fs::create_dir_all(dir).await?;
         let needs = self.size().upper().unwrap_or(most).min(most);
-        if disk_free(dir).is_some_and(|free| free < needs.saturating_add(DISK_LEFT)) {
+        if disk_room(dir).is_some_and(|room| room < needs) {
             return Err(FULL_DISK);
         }
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
-        let written = TempPath::from_path(path);
+        let written = TempPath::try_from_path(path)?;
         let mut bytes = self.arriving(most);
         // Others write to the same disk meanwhile.
         while tokio::io::copy(&mut (&mut bytes).take(LOOKS_AGAIN), &mut file).await? == LOOKS_AGAIN {
-            if disk_free(dir).is_some_and(|free| free < DISK_LEFT) {
+            if disk_room(dir) == Some(0) {
                 return Err(FULL_DISK);
             }
         }
@@ -155,8 +155,8 @@ impl Drop for Sent {
     }
 }
 
-/// How much more can be written to the disk `path` is on.
-fn disk_free(path: &Path) -> Option<u64> {
+/// How much more uploads may write to the disk `path` is on ([`DISK_LEFT`]).
+fn disk_room(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -169,7 +169,9 @@ fn disk_free(path: &Path) -> Option<u64> {
     };
     // The fields' types differ by platform.
     #[allow(clippy::unnecessary_cast)]
-    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    let (block, blocks, free) = (s.f_frsize as u64, s.f_blocks as u64, s.f_bavail as u64);
+    // (Some say nothing of their size.)
+    (blocks > 0).then(|| free.saturating_mul(block).saturating_sub(DISK_LEFT.min(blocks.saturating_mul(block) / 20)))
 }
 
 #[cfg(test)]
