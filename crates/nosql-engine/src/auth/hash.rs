@@ -380,6 +380,41 @@ mod tests {
         ));
     }
 
+    /// What `openssl passwd -6 -salt saltstring` says to one of 200 bytes, and the longest there may be.
+    #[test]
+    fn long_passwords() {
+        let long = "0123456789".repeat(20);
+        assert_eq!(sha_crypt(long.as_bytes(), "saltstring", None, Sha::S512), "$6$saltstring$n896cD8SjXqvqWr3TMwXPGDcLNPI/zPDSzIG8O958I6LjLlOb61hEgBV/.7ve3l9lTUnVKxDvoHpfxGztq13N.");
+        let longest = "a".repeat(LONGEST);
+        let made = hash(&longest, Dialect::Scylla, 4);
+        assert!(verify(&longest, &made, Dialect::Scylla));
+        // One over the limit isn't looked at.
+        assert!(!verify(&"a".repeat(1 << 20), &made, Dialect::Scylla));
+        // bcrypt's cost doesn't depend on it.
+        let made = hash(&longest, Dialect::Cassandra, 4);
+        assert!(verify(&"a".repeat(1 << 20), &made, Dialect::Cassandra));
+    }
+
+    #[test]
+    fn a_hash_has_a_highest_cost() {
+        let salt = "9tOsOB7hv7yuTpOaO0rnZ.8PkletfBblQxxL38KQdry4bTgbUyaiS";
+        for (hash, fine) in [
+            (format!("$2a$14${salt}"), true),
+            (format!("$2a$15${salt}"), false),
+            (format!("$2b$31${salt}"), false),
+            (format!("$2$30${salt}"), false),
+            ("$6$rounds=1000000$salt$x".into(), true),
+            ("$6$rounds=1000001$salt$x".into(), false),
+            ("$5$rounds=999999999$salt$x".into(), false),
+            ("$6$salt$x".into(), true),
+            ("$1$salt$x".into(), true),
+            ("x".into(), true),
+        ] {
+            assert_eq!(affordable(&hash), fine, "{hash}");
+            assert!(fine || !verify("cassandra", &hash, Dialect::Scylla) && !verify("cassandra", &hash, Dialect::Cassandra));
+        }
+    }
+
     #[test]
     fn md5_crypt_vector() {
         // `openssl passwd -1 -salt saltsalt password`.

@@ -540,3 +540,70 @@ fn phases_and_limits() {
     assert_eq!(Limits::default().max_frame_size, 256 << 20);
     assert_eq!(invalid_version_message(Dialect::Scylla, 9), "Invalid or unsupported protocol version: 9");
 }
+
+/// What a client may send until it has logged in: 64 KiB a message, as sent, unpacked and in segments.
+#[test]
+fn a_message_before_a_login() {
+    const MOST: usize = 64 << 10;
+    let before = |dialect, v| {
+        let mut d = ServerDecoder::with_limits(dialect, Limits { max_before_login: Some(MOST), ..Limits::of(dialect) });
+        d.established(v);
+        d
+    };
+    let refused = |d: &mut ServerDecoder, b: BytesMut| {
+        let r = rejection(d, b);
+        assert!(r.close, "{r:?}");
+        r
+    };
+    for dialect in [Dialect::Scylla, Dialect::Cassandra] {
+        // As sent: said by the header, before anything of it is here.
+        let mut whole = frame(4, 0, 7, 0x0f, &vec![1; MOST + 1]);
+        let head = whole.split_to(Header::LEN);
+        let r = refused(&mut before(dialect, Version::V4), head.clone());
+        assert_eq!((r.stream, r.error.message), (Some(7), format!("Request is too big: length {} exceeds maximum allowed length {MOST} before the login.", MOST + 1)));
+        accepted(&mut before(dialect, Version::V4), frame(4, 0, 7, 0x0f, &vec![1; MOST]));
+        let mut d = before(dialect, Version::V4);
+        d.logged_in();
+        assert_eq!(one(&mut d, head), None);
+        // Unpacked.
+        for c in [Compression::Lz4, Compression::Snappy] {
+            let packed = c.compress(&vec![0; 2 << 20]);
+            let small = if c == Compression::Lz4 { packed.clone() } else { c.compress(&vec![0; MOST + 1]) };
+            assert!(small.len() < MOST);
+            let sent = frame(4, Flags::COMPRESSION, 7, 0x0f, &small);
+            let mut d = before(dialect, Version::V4);
+            d.set_compression(Some(c));
+            refused(&mut d, sent.clone());
+            let mut d = before(dialect, Version::V4);
+            d.set_compression(Some(c));
+            d.logged_in();
+            assert!(accepted(&mut d, sent).body.len() > MOST);
+        }
+    }
+    // In segments.
+    let five = |lz4, login: bool| {
+        let mut d = before(Dialect::Cassandra, Version::V5);
+        d.start_segments(lz4);
+        if login {
+            d.logged_in();
+        }
+        d
+    };
+    let segments = |of: &[BytesMut], lz4| {
+        let mut wire = BytesMut::new();
+        segment::encode_envelopes(&mut wire, of.iter().map(|b| &b[..]), lz4, segment::CASSANDRA_PAYLOAD);
+        wire
+    };
+    for lz4 in [false, true] {
+        for len in [MOST + 1, 1 << 20] {
+            let wire = segments(&[frame(5, 0, 7, 0x0f, &vec![1; len])], lz4);
+            assert_eq!(rejection(&mut five(lz4, false), wire.clone()).stream, Some(7));
+            assert_eq!(accepted(&mut five(lz4, true), wire).body.len(), len);
+        }
+        accepted(&mut five(lz4, false), segments(&[frame(5, 0, 7, 0x0f, &vec![1; MOST])], lz4));
+        let many = |n| segments(&vec![frame(5, 0, 7, 5, b""); n], lz4);
+        accepted(&mut five(lz4, false), many(32));
+        refused(&mut five(lz4, false), many(33));
+        accepted(&mut five(lz4, true), many(5000));
+    }
+}
