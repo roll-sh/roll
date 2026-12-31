@@ -1,11 +1,12 @@
 //! A node: which databases are loaded here, for as long as somebody needs them.
 
 use crate::engine::{Database, Engine};
-use crate::logins::Logins;
+use crate::logins::{Logins, Stranger};
 use crate::peers::{Budgets, ByDatabase, Why, shrink};
 use crate::resume::{Rest, Resume};
 use crate::scratch::{BLOCK, Scratch};
 use crate::socket::Socket;
+use crate::together::{MOST, Together};
 use budget::cores::Cores;
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
@@ -51,9 +52,6 @@ pub struct Config {
     pub max_handshakes: usize,
     /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
     pub max_handshakes_each: usize,
-    /// How many users may be looked up at a time for sessions that wake: as many as the catalog has connections, but for one. Clients
-    /// that log in have one lookup at a time, all together.
-    pub lookups: usize,
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops. (A move keeps the database's other clients waiting for a third of it at most.)
     pub grace: Duration,
@@ -95,7 +93,6 @@ impl Default for Config {
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
             max_handshakes_each: 64,
-            lookups: 1,
             grace: Duration::from_secs(10),
             idle_grace: Duration::from_secs(3),
             spread: Duration::from_secs(2),
@@ -135,7 +132,7 @@ pub(crate) struct Account {
 impl Known {
     /// Whom a client from this address logs in as. `None`: nobody, which a client is told as if its
     /// password were wrong.
-    pub(crate) fn account(self, from: IpAddr, tls: bool) -> Option<Account> {
+    pub(crate) fn account(&self, from: IpAddr, tls: bool) -> Option<Account> {
         let l = LoginRecord::choose(&self.logins, from)?;
         let Verifier::Is(verifier) = l.verifier else { return None };
         if l.locked || l.require_tls && !tls {
@@ -152,6 +149,17 @@ pub trait Catalog: Send + Sync + 'static {
     /// What there is of `user` in the database `db`. Asked at every login and every time a session wakes:
     /// never cached.
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>>;
+
+    /// The same of several, each a database and a user, in their order: all who wait are asked for together.
+    fn lookups<'a>(&'a self, of: Vec<(String, String)>) -> BoxFuture<'a, anyhow::Result<Vec<Known>>> {
+        Box::pin(async move {
+            let mut all = Vec::with_capacity(of.len());
+            for (db, user) in &of {
+                all.push(self.lookup(db, user).await?);
+            }
+            Ok(all)
+        })
+    }
 
     /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`: it is
     /// its own. Asked once a password was right: a stranger costs no more than [`Catalog::lookup`].
@@ -337,7 +345,13 @@ pub struct Node<E: Engine> {
     owner: OnceLock<Arc<dyn Owner>>,
     loaded: Mutex<HashMap<String, Arc<Slot<E>>>>,
     pub(crate) peers: Arc<ByDatabase>,
-    pub(crate) logins: Logins,
+    pub(crate) logins: Arc<Logins>,
+    /// Users that are looked up: for those whose password nobody has checked yet, and for sessions that wake. Two lines, so that
+    /// the second never stand behind the first.
+    pub(crate) strangers: Arc<Together<(String, String), Known, Stranger>>,
+    pub(crate) customers: Arc<Together<(String, String), Known>>,
+    /// Who pays for the database of a session that wakes.
+    pub(crate) payers: Arc<Together<String, Option<Who>>>,
     /// Cursors' rows.
     pub(crate) disk: Arc<Scratch>,
     /// The node is stopping.
@@ -346,8 +360,29 @@ pub struct Node<E: Engine> {
 
 impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
+        let users = || {
+            let catalog = catalog.clone();
+            move |of| -> BoxFuture<'static, anyhow::Result<Vec<Known>>> {
+                let catalog = catalog.clone();
+                Box::pin(async move { catalog.lookups(of).await })
+            }
+        };
+        let pays = catalog.clone();
         Arc::new(Node {
-            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each).with_lookups(cfg.lookups),
+            logins: Arc::new(Logins::new(cfg.max_handshakes, cfg.max_handshakes_each)),
+            strangers: Together::new(MOST, |q| &q.0, users()),
+            customers: Together::new(MOST, |q| &q.0, users()),
+            // (One at a time: that can't be asked about several, and nobody is to wait for the others' answers.)
+            payers: Together::new(1, |db: &String| db, move |of| {
+                let pays = pays.clone();
+                Box::pin(async move {
+                    let mut all = Vec::with_capacity(of.len());
+                    for db in &of {
+                        all.push(pays.payer(db).await);
+                    }
+                    Ok(all)
+                })
+            }),
             disk: Arc::new(Scratch::new(cfg.scratch.clone())),
             peers: Arc::new(ByDatabase::new(Budgets {
                 memory: cfg.memory.clone(),

@@ -155,6 +155,13 @@ impl mysql_server::Catalog for Logins {
         })
     }
 
+    fn lookups<'a>(&'a self, of: Vec<(String, String)>) -> BoxFuture<'a, anyhow::Result<Vec<Known>>> {
+        Box::pin(async move {
+            let known = |logins: Option<_>| logins.map_or_else(Known::default, |logins| Known { logins, max_connections: MAX_CONNECTIONS });
+            Ok(self.users.records_of(&of)?.into_iter().map(known).collect())
+        })
+    }
+
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<Who>> {
         Box::pin(async move { self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent)) })
     }
