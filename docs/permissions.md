@@ -1655,7 +1655,8 @@ and roll apps). Making a project is the person's own
   allowed, anything else is decided on the same indices (a token limited to some indices of a
   cluster reaches the cluster in them). search narrows lists and checks a remote cluster with it.
 - `POST /v1/access/check` decides a person's token as the gate does: held within their session,
-  and on what the request lends.
+  and on what the request lends. What only a person does, or only their signed-in session, is a
+  `deny` there for a token too, with the gate's own `code` (`not_a_person`, `needs_session`).
 - A session's request that changes something (anything but a GET, HEAD or OPTIONS) is an audit
   row, allowed or refused (`source: "session"`, "Audit" below): who, the route, what it was
   about and how it ended. Its reads aren't rows. search also records what anyone changes on a
