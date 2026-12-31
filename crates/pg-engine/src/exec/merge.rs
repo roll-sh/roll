@@ -6,13 +6,14 @@ use super::dml::{
     Inserted, Owner, delete_row, insert_new, insert_routed, key_of, move_row, new_row,
     partition_ok, update_row_rls,
 };
-use super::scan::{Locked, NUM_SYS_COLS, Xltw, data_key, decode_table_row, lock_row, sys_values};
+use super::scan::{Locked, NUM_SYS_COLS, Xltw, data_key, decode_table_row, sys_values};
 use super::trigger::{self, AfterRow};
 use super::{BoxNode, ExecCtx, Node, Row, eval_all};
 use crate::catalog::trigger_type as tt;
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
-use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, RowMark, Wait};
+use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, Wait};
+use crate::txn::locks::RowLockMode;
 use crate::types::Value;
 use std::collections::HashSet;
 
@@ -185,6 +186,16 @@ impl MergeNode {
             _ => None,
         };
         let mut child_old: Option<Row> = None;
+        // (What was asked before a wait for the row: its policies, `asked`; its new version, and whether that was checked. All of it
+        // stands if the row is still the same after the wait.)
+        let (mut asked, mut ahead) = (false, None::<(Row, bool)>);
+        // (Its system columns too, after its own, where a policy reads them.)
+        let with_sys = |r: &Row, row: &Row| -> Row {
+            match p.sys {
+                true => r.iter().chain(&row[kpos + 1..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
+                false => r.clone(),
+            }
+        };
         loop {
             let when = match (has_target, has_source) {
                 (true, true) => MergeWhen::Matched,
@@ -312,25 +323,35 @@ impl MergeNode {
             self_modified_check(&dkey, ctx)?;
             if !locked {
                 locked = true;
-                match lock_row(
-                    &t,
-                    &dkey,
-                    if update {
-                        RowMark::NoKeyUpdate
-                    } else {
-                        RowMark::Update
-                    },
-                    Wait::Block,
-                    if update { Xltw::Update } else { Xltw::Delete },
-                    ctx,
+                let oper = if update { Xltw::Update } else { Xltw::Delete };
+                let read: Row = match member {
+                    Some(_) => {
+                        let bytes = ctx.txn.borrow().get(&dkey)?;
+                        decode_table_row(&t, &bytes.ok_or_else(|| crate::error::internal("member row not found"))?)?
+                    }
+                    None => row[off..off + n].to_vec(),
+                };
+                let mut mode = RowLockMode::Update;
+                match cmd {
+                    MergeCmd::Update { sets, rls_existing, rls_new } => {
+                        check_target_rls(rls_existing, with_sys(&read, &row), ctx)?;
+                        let mut new = read.clone();
+                        super::dml::assign(&mut new, sets, &row, ctx)?;
+                        let cols = super::dml::updated_cols(rules, sets);
+                        let (checked, by) = super::dml::check_ahead(rules, rls_new, p.route.is_some() && member.is_some(), &cols, &read, &mut new, ctx)?;
+                        mode = by;
+                        ahead = Some((new, checked));
+                    }
+                    MergeCmd::Delete { rls_existing } => check_target_rls(rls_existing, with_sys(&read, &row), ctx)?,
+                    _ => {}
+                }
+                asked = true;
+                match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, oper, true, ctx
                 // (A row moved to another partition fails as table_tuple_lock reports it,
                 // "tuple to be locked was already moved ...", before ExecMergeMatched could.)
                 )? {
                     Locked::Same => {
-                        if member.is_some() {
-                            let bytes = ctx.txn.borrow().get_latest(&dkey)?.and_then(|(_, b)| b);
-                            child_old = bytes.map(|b| decode_table_row(&t, &b)).transpose()?;
-                        }
+                        child_old = member.map(|_| read);
                     }
                     // (`self_modified_check` has looked just now.)
                     Locked::Later => return Err(super::dml::triggered_change("updated or deleted")),
@@ -343,6 +364,7 @@ impl MergeNode {
                         continue;
                     }
                     Locked::Newer(bytes) => {
+                        (asked, ahead) = (false, None);
                         // Updated concurrently: re-check the join and the WHEN clauses
                         // against the new version.
                         // (pull_up_sublinks: of an outer join's condition only what reads nothing but its nullable
@@ -459,20 +481,24 @@ impl MergeNode {
                 Some(m) => project(&p.members[m].map, r),
                 None => r.clone(),
             };
-            // (Its system columns too, after its own, where a policy reads them.)
-            let existing = |r: &Row| match p.sys {
-                true => r.iter().chain(&row[kpos + 1..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
-                false => r.clone(),
-            };
             match cmd {
                 MergeCmd::Update {
                     sets,
                     rls_existing,
                     rls_new,
                 } => {
-                    check_target_rls(rls_existing, existing(&old), ctx)?;
-                    let mut new = old.clone();
-                    super::dml::assign(&mut new, sets, &row, ctx)?;
+                    if !asked {
+                        check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
+                    }
+                    let checked = ahead.as_ref().is_some_and(|(_, checked)| *checked);
+                    let mut new = match ahead.take() {
+                        Some((new, _)) => new,
+                        None => {
+                            let mut new = old.clone();
+                            super::dml::assign(&mut new, sets, &row, ctx)?;
+                            new
+                        }
+                    };
                     if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                         let cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
                         match trigger::before_row(
@@ -491,7 +517,7 @@ impl MergeNode {
                     // Changed while the new values were computed, or by a BEFORE trigger.
                     self_modified_check(&dkey, ctx)?;
                     // A row leaving its partition moves through the partitioned target.
-                    if let (Some(routing), Some(m)) = (&p.route, member) {
+                    if let (Some(routing), Some(m), false) = (&p.route, member, checked) {
                         for (i, g) in rules.generated.iter().enumerate() {
                             if let Some(e) = g {
                                 new[i] = eval(e, &new, ctx)?;
@@ -525,7 +551,10 @@ impl MergeNode {
                             return self.returning(row, stored, &key, table, "UPDATE", ctx);
                         }
                     }
-                    let stored = update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?;
+                    let stored = match checked {
+                        true => super::dml::update_checked(rules, &dkey, &old, new, ctx)?,
+                        false => update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?,
+                    };
                     self.touched.insert(dkey.clone());
                     if self.trans {
                         self.captured.push(AfterRow {
@@ -559,7 +588,9 @@ impl MergeNode {
                     return self.returning(row, stored, &key, t.oid, "UPDATE", ctx);
                 }
                 MergeCmd::Delete { rls_existing } => {
-                    check_target_rls(rls_existing, existing(&old), ctx)?;
+                    if !asked {
+                        check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
+                    }
                     if trigger::any(&rules.triggers, true, true, tt::DELETE, ctx)
                         && !trigger::before_delete(&rules.triggers, &t, &old, ctx)?
                     {

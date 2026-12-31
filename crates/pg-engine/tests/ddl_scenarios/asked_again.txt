@@ -4332,3 +4332,167 @@ s1: BEGIN
 s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
 s2: MERGE INTO t USING src s ON t.id = s.id AND (t.id, true) IN (SELECT o.id, hs(o.id) FROM onoff o) WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'none' WHEN NOT MATCHED THEN INSERT VALUES (s.id + 100, 0, s.v)
 s1: COMMIT
+||||||| parent of d21f710e0b (pg-engine: a row's new version is computed and checked before the row is locked, and it is locked once, as strongly as the change needs)
+
+== before the wait: a CHECK fails before the wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = 99 WHERE id = 1 AND k = 1
+s1: COMMIT
+
+== before the wait: a NOT NULL fails before the wait, the row deleted
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: DELETE FROM t WHERE id = 1
+s2: UPDATE t SET k = NULL WHERE id = 1
+s1: COMMIT
+
+== before the wait: a new value fails before the wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = 1 / (k - 1) WHERE id = 1
+s1: COMMIT
+
+== before the wait: a CHECK fails for the newest version alone
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = k * 8 WHERE id = 1
+s1: COMMIT
+
+== before the wait: a trigger has the row locked before the CHECK
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); CREATE FUNCTION tb() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER tb BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION tb()
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = 99 WHERE id = 1 AND k = 1
+s1: COMMIT
+
+== before the wait: a CHECK of MERGE fails before the wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: MERGE INTO t USING s2 ON t.id = s2.z AND t.id = 1 WHEN MATCHED AND t.k = 1 THEN UPDATE SET amount = 99
+s1: COMMIT
+
+== before the wait: a new value of MERGE fails before the wait, the row deleted
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: DELETE FROM t WHERE id = 1
+s2: MERGE INTO t USING s2 ON t.id = s2.z AND t.id = 1 WHEN MATCHED AND t.k = 1 THEN UPDATE SET amount = 1 / (t.k - 1)
+s1: COMMIT
+
+== before the wait: a partition's CHECK fails before the wait
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY LIST (id); CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t DEFAULT; INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); ALTER TABLE t1 ADD CHECK (amount < 50); ALTER TABLE t2 ADD CHECK (amount < 50)
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = 99 WHERE id = 1 AND k = 1
+s1: COMMIT
+
+== before the wait: a row that moves is deleted before the CHECK
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY LIST (id); CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t DEFAULT; INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); ALTER TABLE t1 ADD CHECK (amount < 50); ALTER TABLE t2 ADD CHECK (amount < 50)
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = 99, id = 3 WHERE id = 1 AND k = 1
+s1: COMMIT
+
+== before the wait: ON CONFLICT locks before the CHECK
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: INSERT INTO t VALUES (1,1,1,'new') ON CONFLICT (id) DO UPDATE SET amount = 99
+s1: COMMIT
+
+== before the wait: the wait ends with the row as it was: new values made once
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); CREATE SEQUENCE sq
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = nextval('sq') WHERE id = 1 RETURNING *
+s1: ROLLBACK
+
+== before the wait: the wait ends with another version: new values made twice
+s0: CREATE TABLE t(id int PRIMARY KEY, k int NOT NULL, amount int CHECK (amount < 50), note text); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'); CREATE SEQUENCE sq
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1
+s2: UPDATE t SET amount = nextval('sq') WHERE id = 1 RETURNING *
+s1: COMMIT
+
+== before the wait: a changed key waits holding nothing of the row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+s1: BEGIN
+s1: INSERT INTO ch VALUES (1, NULL)
+s2: UPDATE t SET k = 5 WHERE id = 1
+s1: UPDATE t SET id = id WHERE id = 1
+s1: COMMIT
+
+== before the wait: MERGE's changed key too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+s1: BEGIN
+s1: INSERT INTO ch VALUES (1, NULL)
+s2: MERGE INTO t USING s2 ON t.id = s2.z WHEN MATCHED THEN UPDATE SET k = 5
+s1: UPDATE t SET id = id WHERE id = 1
+s1: COMMIT
+
+== before the wait: a generated key's too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+s1: BEGIN
+s1: INSERT INTO ch VALUES (NULL, 20)
+s2: UPDATE t SET amount = 7 WHERE id = 1
+s1: UPDATE t SET k = k WHERE id = 1
+s1: COMMIT
+
+== before the wait: ON CONFLICT's generated key too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+s1: BEGIN
+s1: INSERT INTO ch VALUES (NULL, 20)
+s2: INSERT INTO t VALUES (1,1,7) ON CONFLICT (id) DO UPDATE SET amount = 7
+s1: UPDATE t SET k = k WHERE id = 1
+s1: COMMIT
+
+== before the wait: the parent deleted by who holds the child
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int, g int GENERATED ALWAYS AS (amount * 2) STORED UNIQUE); INSERT INTO t VALUES (1,1,10); CREATE TABLE ch(k int REFERENCES t (k), g int REFERENCES t (g))
+s1: BEGIN
+s1: INSERT INTO ch VALUES (1, NULL)
+s2: UPDATE t SET k = 5 WHERE id = 1
+s1: DELETE FROM ch
+s1: COMMIT
+
+== before the wait: a cascade's changed key waits holding nothing of the row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int PRIMARY KEY, k int UNIQUE REFERENCES t (k) ON UPDATE CASCADE, x int); INSERT INTO mid VALUES (1,1,0); CREATE TABLE leaf(k int REFERENCES mid (k))
+s1: BEGIN
+s1: INSERT INTO leaf VALUES (1)
+s2: UPDATE t SET k = 5 WHERE id = 1
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+s1: COMMIT
+
+== before the wait: a cascade of MERGE too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int PRIMARY KEY, k int UNIQUE REFERENCES t (k) ON UPDATE CASCADE, x int); INSERT INTO mid VALUES (1,1,0); CREATE TABLE leaf(k int REFERENCES mid (k))
+s1: BEGIN
+s1: INSERT INTO leaf VALUES (1)
+s2: MERGE INTO t USING s2 ON t.id = s2.z WHEN MATCHED THEN UPDATE SET k = 5
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+s1: COMMIT
+
+== before the wait: SET NULL of a key too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int PRIMARY KEY, k int UNIQUE REFERENCES t (k) ON UPDATE SET NULL, x int); INSERT INTO mid VALUES (1,1,0); CREATE TABLE leaf(k int REFERENCES mid (k))
+s1: BEGIN
+s1: INSERT INTO leaf VALUES (1)
+s2: UPDATE t SET k = 5 WHERE id = 1
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+s1: COMMIT
+
+== before the wait: a cascade that moves a row to another partition
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int, k int REFERENCES t (k) ON UPDATE CASCADE, x int) PARTITION BY RANGE (k); CREATE TABLE mid1 PARTITION OF mid FOR VALUES FROM (0) TO (10); CREATE TABLE mid2 PARTITION OF mid FOR VALUES FROM (10) TO (99); ALTER TABLE mid1 ADD UNIQUE (id); CREATE TABLE leaf(id int REFERENCES mid1 (id)); INSERT INTO mid VALUES (1,1,0)
+s1: BEGIN
+s1: INSERT INTO leaf VALUES (1)
+s2: UPDATE t SET k = 41 WHERE id = 1
+s1: UPDATE mid SET x = x + 1 WHERE id = 1
+s1: COMMIT
+
+== a cascade that leaves a row in its partition doesn't wait
+s0: CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE, amount int); INSERT INTO t VALUES (1,1,10); CREATE TABLE mid(id int, k int REFERENCES t (k) ON UPDATE CASCADE, x int) PARTITION BY RANGE (k); CREATE TABLE mid1 PARTITION OF mid FOR VALUES FROM (0) TO (10); CREATE TABLE mid2 PARTITION OF mid FOR VALUES FROM (10) TO (99); ALTER TABLE mid1 ADD UNIQUE (id); CREATE TABLE leaf(id int REFERENCES mid1 (id)); INSERT INTO mid VALUES (1,1,0)
+s1: BEGIN
+s1: INSERT INTO leaf VALUES (1)
+s2: UPDATE t SET k = 5 WHERE id = 1
+s1: COMMIT

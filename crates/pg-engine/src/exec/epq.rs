@@ -349,19 +349,6 @@ pub(super) fn reads_alike(plan: &Plan) -> bool {
     }
 }
 
-/// Whether it shows when `e`, an UPDATE's new value, is asked for: PostgreSQL has it before it waits for the row. It calls something volatile, or a
-/// sub-select in it has a WITH that reads the row, which a recheck reads as it stands (`ExecCtx::in_recheck`).
-pub(super) fn asked_ahead(e: &Expr) -> bool {
-    let (mut seen, mut part) = (e.is_volatile() || with_by_row(e), false);
-    e.walk(&mut |x| {
-        if let Expr::Subquery(s) = x {
-            seen = seen || crate::sql::explain::plan_observable(&s.plan);
-            part = part || read_in_part(s);
-        }
-    });
-    seen && !part
-}
-
 /// Whether PostgreSQL reads the rows of ANY sub-select `s` of no row outside only as far as one that matches, keeping those (a Materialize): no hash table
 /// is made of them where the test isn't all of columns, as `true = x` isn't (it is `x`). Ours are all read at once: at a recheck, for each row anew.
 pub(super) fn read_in_part(s: &Subquery) -> bool {
