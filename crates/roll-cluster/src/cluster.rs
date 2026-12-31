@@ -122,6 +122,11 @@ struct State {
 }
 
 impl State {
+    /// This node holds no lease any more, and has given back those it had.
+    fn has_none(&self) -> bool {
+        self.held.is_empty() && self.giving.is_empty()
+    }
+
     /// Nothing is left to give back of lease `k`: the backend has it, or this node has taken it again.
     fn given(&mut self, k: &str) {
         self.release.remove(k);
@@ -506,6 +511,8 @@ impl Inner {
         for k in keys {
             self.drop_held(&mut st, &k, "this node id was taken over by another process");
         }
+        // (Those on their way back are the other process's to settle.)
+        st.giving.clear();
     }
 
     pub(crate) fn has_member(&self, url: &str) -> bool {
@@ -1618,7 +1625,7 @@ impl Cluster {
     /// Returns once this node, which drains, holds no key any more, or has left.
     pub async fn handed_over(&self) {
         let f = &self.inner.flags;
-        while !f.left.load(Ordering::SeqCst) && !(f.draining.load(Ordering::SeqCst) && self.inner.state.lock().held.is_empty()) {
+        while !f.left.load(Ordering::SeqCst) && !(f.draining.load(Ordering::SeqCst) && self.inner.state.lock().has_none()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1652,11 +1659,7 @@ impl Cluster {
         inner.wake_tick();
         let began = Instant::now();
         let (deadline, sent_by) = (began + timeout, began + timeout.min(inner.cfg.handoff_timeout));
-        let done = || {
-            let st = inner.state.lock();
-            st.held.is_empty() && st.giving.is_empty()
-        };
-        while Instant::now() < deadline && !done() {
+        while Instant::now() < deadline && !inner.state.lock().has_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // (Clients begin to go when the last key has: it may have taken nearly all of that time.)
