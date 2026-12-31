@@ -780,8 +780,10 @@ impl StorageNode {
             None => match roll_cluster::fill(body, len as usize).await {
                 Ok(Filled::Whole(b)) => Ok(b),
                 Ok(Filled::Partly(body)) => {
-                    drop((kept, held));
+                    drop(held);
+                    // What has come is in memory until somebody reads on.
                     self.wait_ready().await;
+                    drop(kept);
                     return self.once(surface, parts, body, false).await;
                 }
                 Err(e) => Err(e),

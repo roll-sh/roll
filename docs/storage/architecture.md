@@ -1774,7 +1774,9 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   request's headers and no body (`/internal/storage/{s3,api}/known`), whether they show a caller
   the owner knows: a signature, a token or a signed upload URL that holds. Such a body is kept, as
   long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. One that isn't there after
-  5 s gives its place back and goes on once, as it comes (`roll_cluster::fill`). Any other request goes to
+  5 s goes on once, as it comes, as soon as an owner takes requests, and gives its place back
+  (`roll_cluster::fill`): a client that needs longer for its small body, 4 MiB below about 7 Mbit/s,
+  doesn't ride out a move, as with a bigger one. Any other request goes to
   the owner once, its body as it's read, so one refused from its headers is answered without it.
   The owner's answer is marked (`Asked::answer`): any other (a node from before the question
   refuses it at its gate) doesn't tell, and the body is kept. The control plane's callers are known
