@@ -596,6 +596,38 @@ async fn eventually<T: std::fmt::Debug>(secs: u64, mut check: impl AsyncFnMut() 
     }
 }
 
+/// Whoever names a cluster that isn't there is refused by any node as with a wrong password, over gRPC too, and a cluster that gets that
+/// name on another node is found by the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_nobody_has_is_refused_until_a_cluster_has_it() {
+    let (a, b) = two_nodes("fleet-nobody", |_| {}).await;
+    let http = reqwest::Client::new();
+    let count = async |n: &Node, name: &str, pw: &str| call(&http, reqwest::Method::GET, format!("{}/_cat/indices?format=json", n.rest), Some((name, pw)), None).await;
+    for _ in 0..3 {
+        for n in [&a, &b] {
+            for name in ["late", "Late", "no such name"] {
+                let (s, v) = count(n, name, "secret").await;
+                assert_eq!((s, v["error"]["type"].as_str()), (401, Some("security_exception")), "{name}: {v}");
+            }
+        }
+    }
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("late:secret"));
+    let said = grpc(b.rest.trim_start_matches("http://"), "/opentelemetry.proto.collector.logs.v1.LogsService/Export", Some(&basic), None, vec![0; 5]).await;
+    assert_eq!(said.0, 16, "UNAUTHENTICATED");
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "late"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let pw = c["password"].as_str().unwrap();
+    // It sleeps, and is woken by the first request, on a node that hasn't heard of it.
+    let (s, v) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters/late/unload", a.api), None, Some(json!({}))).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(a.control.node.loaded().is_empty() && b.control.node.loaded().is_empty());
+    for n in [&b, &a] {
+        let (s, v) = count(n, "late", pw).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(count(n, "late", "secret").await.0, 401);
+    }
+}
+
 /// An answer that is still being streamed when the cluster's owner stops, to a client of the other
 /// node's REST port and to the console: the cluster moves at once, so everybody else is answered,
 /// and the owner leaves only once the answer is sent. Its tokens are metered all the same.
