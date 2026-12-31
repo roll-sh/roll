@@ -1883,6 +1883,11 @@ async fn files_go_in_and_out_of_a_previews_service_and_are_said() {
     let web = e.engine.store.services(&p.id).unwrap().into_iter().next().unwrap().name;
     let mut operator = axum::http::Extensions::new();
     assert_eq!(e.engine.write_files(&p.id, None, "/tmp", roll_uploads::Sent::new("a tar".into()), "ana", &mut operator).await.unwrap(), web);
+    // Whether its sender still may is asked once it's all there. Nobody here can say that of a
+    // person, so nothing of it is written.
+    let mut bob = axum::http::Extensions::new();
+    bob.insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    assert!(matches!(e.engine.write_files(&p.id, None, "/tmp", roll_uploads::Sent::new("another".into()), "bob", &mut bob).await, Err(roll_previews::Error::Unavailable(_))));
     let (svc, mut got) = e.engine.read_files(&p.id, Some(&web), "/tmp", "ana").await.unwrap();
     let mut read = Vec::new();
     got.read_to_end(&mut read).await.unwrap();

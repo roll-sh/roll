@@ -900,4 +900,102 @@ mod tests {
         assert_eq!(works.1.load(Ordering::Relaxed), 1, "the same in two tabs is one thing");
         assert!(lasts("/v1/x/page").await.1.is_empty());
     }
+
+    /// What a request that took a while hears once all of it is there, and what it's asked about.
+    /// Its product's own questions afterwards are about the rules as they are now. A stream's
+    /// question is another: that nobody asks about those here changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_took_a_while_is_asked_about_once_its_all_there() {
+        use crate::scope::{Action, Resource};
+        struct Knows(Mutex<Result<Still, String>>, Mutex<Vec<(LongRequest, i64)>>);
+        impl StillIn for Knows {
+            fn still_in<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Said<'a>, String>> {
+                Box::pin(async { Ok(Said::Answer(LetIn::Yes)) })
+            }
+            fn asks_about(&self, _: &Request, q: &mut Question) -> bool {
+                q.on_a_yes = true;
+                false
+            }
+            fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
+                self.1.lock().unwrap().push((r.clone(), at));
+                let answer = self.0.lock().unwrap().clone();
+                Box::pin(async move { answer })
+            }
+        }
+        let rules = |action: &str| Arc::new(serde_json::from_value::<Scope>(serde_json::json!([{ "product": "apps", "resources": "*", "actions": { action: "allow" } }])).unwrap());
+        let grant = Grant { id: "tok_1".into(), name: "ci".into(), kind: GrantKind::Token, scope: rules("reveal"), user: None, ask_otherwise: false, consented: false };
+        let knows = Arc::new(Knows(Mutex::new(Ok(Still::Yes(None))), Mutex::default()));
+        let stays = Stays::new(knows.clone(), EVERY);
+        // Says what it may, after being asked about.
+        let deploy = |mut ext: Extensions| async move {
+            if let Err(why) = still(&mut ext).await {
+                return format!("{why:?}");
+            }
+            let on = Resource { product: "apps".into(), id: Some("svc_1".into()), ..Default::default() };
+            let may = |g: Option<&Grant>, a| g.is_none_or(|g| g.allows(&on, a) == crate::scope::Outcome::Allow);
+            let all = |a| may(Grant::on(&ext), a) && may(SessionGrant::on(&ext), a);
+            format!("deploy {} reveal {}", all(Action::Deploy), all(Action::Reveal))
+        };
+        let api = Router::new().route("/v1/{id}/deploys", any(deploy));
+        let gated = api.clone().layer(axum::middleware::from_fn_with_state(stays.clone(), watch));
+        let sent = |fill: &dyn Fn(&mut Request)| {
+            let mut req = ask(Method::POST, "/v1/x/deploys?a=1", None);
+            fill(&mut req);
+            req
+        };
+        let by_token = |req: &mut Request| drop(req.extensions_mut().insert(grant.clone()));
+        let hears = async |api: &Router, req: Request| String::from_utf8(axum::body::to_bytes(api.clone().oneshot(req).await.unwrap().into_body(), 1 << 10).await.unwrap().to_vec()).unwrap();
+        let says = |answer: Result<Still, String>| *knows.0.lock().unwrap() = answer;
+
+        assert_eq!(hears(&gated, sent(&by_token)).await, "deploy false reveal true", "as the gate said");
+        says(Ok(Still::Yes(Some(Rules { scope: rules("deploy"), within: None }))));
+        assert_eq!(hears(&gated, sent(&by_token)).await, "deploy true reveal false", "as its rules are now");
+        let within = |req: &mut Request| {
+            by_token(req);
+            req.extensions_mut().insert(SessionGrant(grant.clone()));
+            req.extensions_mut().insert(AgentCall);
+            req.headers_mut().insert("x-roll-override", "1".parse().unwrap());
+            req.headers_mut().insert(header::AUTHORIZATION, "Bearer rlt_mine".parse().unwrap());
+        };
+        says(Ok(Still::Yes(Some(Rules { scope: rules("deploy"), within: Some(rules("read")) }))));
+        assert_eq!(hears(&gated, sent(&within)).await, "deploy false reveal false", "nor more than its person now");
+
+        // What was asked: the request as it came, and no credential to print.
+        let (r, at) = knows.1.lock().unwrap().pop().unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str(), r.q.route.as_str(), r.q.on_a_yes, r.agent), ("POST", "/v1/x/deploys?a=1", "/v1/{id}/deploys", true, true));
+        assert!(r.headers.len() == 1 && r.headers["x-roll-override"] == "1" && !format!("{r:?}").contains("rlt_mine"));
+        // Time counts as when it began, for an hour. Then as it is.
+        let now = now_ms();
+        assert!((0..60_000).contains(&(now - at)), "{at}");
+        for (ago, as_it_began) in [(59, true), (61, false)] {
+            let began = now - ago * 60_000;
+            stays.afterwards(&r, began).await.unwrap();
+            let (_, at) = knows.1.lock().unwrap().pop().unwrap();
+            assert_eq!(at == began, as_it_began, "{ago} minutes");
+        }
+
+        for (answer, heard) in [(Still::NotThis, "NotThis"), (Still::Gone, "Gone"), (Still::CantSay, "Unsure")] {
+            says(Ok(answer));
+            assert_eq!(hears(&gated, sent(&by_token)).await, heard);
+            assert_eq!(hears(&gated, sent(&|req| drop(req.extensions_mut().insert(ada().unwrap())))).await, heard, "a person's");
+        }
+        // No answer: it's tried for half a minute, and one that comes by then counts.
+        says(Err("the database is away".into()));
+        let began = Instant::now();
+        assert_eq!(hears(&gated, sent(&by_token)).await, "Unsure");
+        assert_eq!(began.elapsed().as_secs(), 30);
+        let back = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            says(Ok(Still::Yes(None)));
+        };
+        assert_eq!(tokio::join!(hears(&gated, sent(&by_token)), back).0, "deploy false reveal true");
+
+        // Nobody is asked about the operator. Somebody the gate knows, whom nothing can be asked
+        // about, never gets a yes; nor does a token only its product knows.
+        says(Ok(Still::CantSay));
+        assert_eq!(hears(&gated, sent(&|req| { req.extensions_mut().insert(Operator); })).await, "deploy true reveal true");
+        assert_eq!(hears(&gated, sent(&|_| {})).await, "deploy true reveal true");
+        assert_eq!(hears(&api, sent(&by_token)).await, "Unsure", "a way in without the gate's word");
+        assert_eq!(hears(&gated, sent(&|req| drop(req.headers_mut().insert(header::AUTHORIZATION, "Bearer rlc_mine".parse().unwrap())))).await, "Unsure");
+    }
 }

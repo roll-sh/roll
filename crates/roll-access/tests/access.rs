@@ -7953,6 +7953,92 @@ async fn whats_open_stays_while_it_would_be_let_in() {
     }
 }
 
+/// What roll apps asks once an upload is all there (`Access::still_lets_in`): about the very request
+/// it was, with its method and headers, and as at the moment it began where time decides (a token's
+/// end, a rule's hours, a temporary rule). What was taken away since counts whenever that was. The
+/// rules it answers with are the ones that hold now.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_is_decided_as_it_began_by_the_rights_there_are_now() {
+    use roll_access::Still;
+    use roll_auth::scope::{Outcome, Resource, Target};
+    let d = Daemon::new(50);
+    let began = code_sql::now_ms() - 600_000;
+    let plain = axum::http::HeaderMap::new();
+    let past_a_freeze = axum::http::HeaderMap::from_iter([(axum::http::HeaderName::from_static("x-roll-override"), "1".parse().unwrap())]);
+    let ask = async |who: &str, method: &str, path: &str, headers: &axum::http::HeaderMap, on_a_yes: bool, at: i64| {
+        let req = roll_access::decide::GateRequest { method, path, headers, body: None, raw: None, agent: false };
+        d.access.still_lets_in(who, None, on_a_yes, None, req, at).await.unwrap()
+    };
+    let said = |s: &Still| match s {
+        Still::Yes(_) => "yes",
+        Still::No => "no",
+        Still::Gone => "gone",
+    };
+    let deploys = |env: &str| format!("/v1/apps/services/svc_web/environments/{env}/deploys");
+    let (production, staging) = (deploys("production"), deploys("staging"));
+    let rules = |id: &str, envs: &[&str], actions: Value| json!([{ "product": "apps", "resources": [{ "id": id }], "environments": envs, "actions": actions }]);
+    let all = json!({ "read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow" });
+    let set = |id: &str, change: Value| drop(d.access.store.update(id, &serde_json::from_value(change).unwrap()).unwrap());
+
+    let (_, id) = d.token(rules("svc_web", &["production"], all.clone()), json!({})).await;
+    let now = async |path: &str| said(&ask(&id, "POST", path, &plain, false, began).await);
+    assert_eq!(now(&production).await, "yes");
+    assert_eq!(now(&staging).await, "no", "another environment");
+    assert_eq!(said(&ask(&id, "POST", &production, &past_a_freeze, false, began).await), "no", "past a freeze is an admin's");
+    // Narrowed since: to another service, another environment, to writing without deploying.
+    for narrower in [rules("svc_other", &["production"], all.clone()), rules("svc_web", &["staging"], all.clone()), rules("svc_web", &["production"], json!({ "read": "allow", "write": "allow" }))] {
+        set(&id, json!({ "rules": narrower }));
+        assert_eq!(now(&production).await, "no", "{narrower}");
+    }
+    // Or by what the product asks for itself.
+    set(&id, json!({ "rules": rules("svc_web", &["production"], json!({ "read": "allow", "deploy": "allow" })) }));
+    let Still::Yes(Some(rights)) = ask(&id, "POST", &production, &plain, false, began).await else { panic!("it may still deploy") };
+    let on = Target::One(Resource { product: "apps".into(), id: Some("svc_web".into()), environment: Some("production".into()), ..Default::default() });
+    let holds = |a| rights.scope.outcome(&on, a) == Outcome::Allow;
+    assert!(holds(roll_auth::scope::Action::Deploy) && !holds(roll_auth::scope::Action::Reveal) && rights.within.is_none());
+    // A rule that asks: only where a person said yes to this one.
+    set(&id, json!({ "rules": rules("svc_web", &["production"], json!({ "deploy": "ask" })) }));
+    assert_eq!((said(&ask(&id, "POST", &production, &plain, true, began).await), now(&production).await), ("yes", "no"));
+
+    // Its end came meanwhile: as it began it had none. An hour later (`roll_auth::stay`) it's over.
+    set(&id, json!({ "rules": rules("svc_web", &["production"], all.clone()), "expires_at": code_sql::now_ms() - 1000 }));
+    assert_eq!((now(&production).await, said(&ask(&id, "POST", &production, &plain, false, code_sql::now_ms()).await)), ("yes", "gone"));
+    // Narrowed after it ended, or revoked: no matter when it ended.
+    set(&id, json!({ "rules": rules("svc_other", &["production"], all.clone()) }));
+    assert_eq!(now(&production).await, "no");
+    d.access.store.revoke(&id).unwrap();
+    assert_eq!(now(&production).await, "gone");
+    assert_eq!(said(&ask("grt_nope", "POST", &production, &plain, false, began).await), "gone");
+    // A rule for a while, over since.
+    let (_, id) = d.token(rules("svc_other", &["production"], all.clone()), json!({})).await;
+    let rule: Vec<roll_auth::scope::Rule> = serde_json::from_value(rules("svc_web", &["production"], all.clone())).unwrap();
+    let until = code_sql::now_ms() + 60_000;
+    d.access.store.remember(&id, &rule, Some(until), "apr_1").unwrap();
+    assert_eq!((said(&ask(&id, "POST", &production, &plain, false, until - 1).await), said(&ask(&id, "POST", &production, &plain, false, until).await)), ("yes", "no"));
+
+    // A person who had more rights for a while: over by itself since it began, they count; ended
+    // by somebody, they don't.
+    for (u, h) in [("usr_ada", "ada"), ("usr_bob", "bob")] {
+        d.people.add(u, h);
+    }
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let project = p["id"].as_str().unwrap().to_string();
+    join(&d, "usr_ada", &project, "usr_bob", "bob", "developer").await;
+    let key = format!("/v1/secrets/projects/{project}/environments/production/secrets/STRIPE/totp/verify");
+    let bob = async |at: i64| said(&ask("usr_bob", "POST", &key, &plain, false, at).await);
+    assert_eq!(bob(began).await, "no", "a developer: not production");
+    let policy = format!("/v1/workspace/projects/{project}/elevation-policy");
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &policy, Some(json!({ "enabled": true, "protected_approvals": 1 }))).await.0, StatusCode::OK);
+    let (_, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": project, "role": "admin", "environment": "production", "for": "1h", "reason": "rotate a key" }))).await;
+    let elevation = e["id"].as_str().unwrap_or_else(|| panic!("{e}")).to_string();
+    assert_eq!(d.as_user("usr_ada", Method::POST, &format!("/v1/access/approvals/{elevation}/approve"), None).await.0, StatusCode::OK);
+    let (_, e) = d.as_user("usr_bob", Method::GET, &format!("/v1/access/elevations/{elevation}"), None).await;
+    let until = e["until"].as_i64().unwrap();
+    assert_eq!((bob(until - 1).await, bob(until).await), ("yes", "no"));
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/elevations/{elevation}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(bob(until - 1).await, "no", "given back");
+}
+
 /// A rotated token keeps its id, so what's open is asked about with the secret it was opened with:
 /// replaced at once, that one holds nothing open any more; kept for a while, it does until then,
 /// and has run out after. The gate says which one a request came with.
