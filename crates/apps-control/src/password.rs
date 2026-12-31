@@ -94,7 +94,7 @@ impl Apps {
         let checked = if given.is_empty() || given.len() > 200 {
             None
         } else {
-            match check(Who::Stranger, &given, hash).await {
+            match check(Who::Stranger(client), &given, hash).await {
                 Ok(c) => Some(c).filter(|c| c.matches),
                 Err(Busy) => {
                     // It wasn't looked at, so it's no try.

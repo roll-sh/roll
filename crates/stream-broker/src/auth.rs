@@ -97,7 +97,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// PLAIN passwords are checked a few at a time in the process, off the threads that serve connections. Many may wait, but not for
 /// all the time a connection has to sign in ([`crate::Config::sign_in_timeout`]).
-static CHECKS: Line = Line::new(2, 2, 1_000, Duration::from_secs(10));
+static CHECKS: Line = Line::new(2, 2, 1_000, Duration::from_secs(10), 0);
 
 /// Remembers recently verified PLAIN passwords so reconnect storms don't each pay for PBKDF2.
 #[derive(Clone, Default)]
@@ -156,7 +156,7 @@ impl PlainCache {
         let _asked = Asked::new(&self.asked, &cred.username)?;
         let (cache, cred, password) = (self.clone(), cred.clone(), password.to_string());
         CHECKS
-            .run(Who::Stranger, move || {
+            .run(Who::Stranger(None), move || {
                 // (Another of the key's clients may have been before it in the line.)
                 if let Some(ok) = cache.known(&key, &cred) {
                     return ok;
