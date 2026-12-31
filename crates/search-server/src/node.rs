@@ -752,7 +752,8 @@ impl Drop for Streaming {
     }
 }
 
-/// A streamed body with what it holds: dropped together.
+/// A streamed body with what it holds: dropped together, the body first (fields go in this order). The body counts its tokens as it
+/// goes, and `held` hands them on if the cluster was unloaded meanwhile ([`Streaming::finish`]): the other way round they'd be lost.
 struct Held {
     body: search_es::rest::ByteStream,
     held: Streaming,
