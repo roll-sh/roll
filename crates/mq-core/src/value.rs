@@ -450,6 +450,35 @@ mod tests {
         assert!(!bytes.has_remaining());
     }
 
+    /// A table with `depth` more, or arrays, in each other, as bytes. (Built from the inside: nothing here goes that deep.)
+    fn nested(depth: usize, tag: u8) -> Bytes {
+        let mut inner: Vec<u8> = Vec::new();
+        for _ in 0..depth {
+            let mut next = if tag == b'F' { vec![1, b'k', b'F'] } else { vec![b'A'] };
+            next.extend((inner.len() as u32).to_be_bytes());
+            next.extend(inner);
+            inner = next;
+        }
+        if tag == b'A' {
+            inner.splice(0..0, [1, b'k']);
+        }
+        let mut b = (inner.len() as u32).to_be_bytes().to_vec();
+        b.extend(inner);
+        b.into()
+    }
+
+    #[test]
+    fn tables_are_nested_only_so_deep() {
+        for tag in *b"FA" {
+            assert!(FieldTable::decode(&mut nested(64, tag)).is_ok());
+            assert!(FieldTable::decode(&mut nested(65, tag)).is_err());
+            // As much as fits a frame, and more.
+            assert!(FieldTable::decode(&mut nested(5_000, tag)).is_err());
+            // What was accepted before there was a limit is read.
+            assert!(FieldTable::decode_stored(&mut nested(200, tag)).is_ok());
+        }
+    }
+
     #[test]
     fn equivalence_ignores_width_and_order() {
         let a: FieldTable = [("x-max-length", FieldValue::I32(10)), ("x-q", FieldValue::str("quorum"))].into_iter().collect();

@@ -660,6 +660,64 @@ mod tests {
         assert_eq!(Value::decode(&mut b.freeze()).unwrap(), Value::List(vec![Value::Uint(0), Value::str("hi")]));
     }
 
+    /// `count` elements of the constructor `ctor`, which take no bytes, with `descriptor` in front of it.
+    fn of_nothing(count: u32, descriptor: &[u8], ctor: u8) -> Vec<u8> {
+        let mut b = BytesMut::new();
+        b.put_u8(0xf0);
+        b.put_u32(4 + descriptor.len() as u32 + 1);
+        b.put_u32(count);
+        b.put_slice(descriptor);
+        b.put_u8(ctor);
+        b.to_vec()
+    }
+
+    fn list_of(items: &[Vec<u8>]) -> Bytes {
+        let mut b = BytesMut::new();
+        b.put_u8(0xd0);
+        b.put_u32(4 + items.iter().map(Vec::len).sum::<usize>() as u32);
+        b.put_u32(items.len() as u32);
+        items.iter().for_each(|i| b.put_slice(i));
+        b.freeze()
+    }
+
+    #[test]
+    fn no_more_values_are_made_than_there_are_bytes() {
+        // A few may be: nobody has to count so exactly.
+        assert_eq!(Value::decode(&mut Bytes::from(of_nothing(20, &[], 0x41))).unwrap(), Value::Array(vec![Value::Bool(true); 20]));
+        for ctor in 0x40..=0x45 {
+            for count in [100, 1 << 20, u32::MAX] {
+                assert!(Value::decode(&mut Bytes::from(of_nothing(count, &[], ctor))).is_err(), "{count} of {ctor:#x}");
+            }
+        }
+        // Each within bounds, and not all of them together.
+        assert!(Value::decode(&mut list_of(&vec![of_nothing(60, &[], 0x40); 100])).is_err());
+        // A descriptor is sent once, and each element has it.
+        let mut descriptor = vec![0x00, 0xb3];
+        descriptor.extend(1000u32.to_be_bytes());
+        descriptor.extend([b'x'; 1000]);
+        assert!(Value::decode(&mut Bytes::from(of_nothing(50, &descriptor, 0x40))).is_err());
+        assert!(Value::decode(&mut Bytes::from(of_nothing(1, &descriptor, 0x40))).is_ok());
+        // Also if it's little by itself and much in it.
+        let mut much = vec![0x00];
+        much.extend(of_nothing(4000, &[], 0x40));
+        let mut frame = of_nothing(300, &much, 0x40);
+        frame.resize(8192, 0);
+        assert!(Value::decode(&mut Bytes::from(frame)).is_err());
+        // Several values out of one message share what it has.
+        let (one, mut budget) = (Bytes::from(of_nothing(60, &[], 0x40)), Budget::of(20));
+        assert!(Value::decode_within(&mut one.clone(), &mut budget).is_ok() && Value::decode_within(&mut one.clone(), &mut budget).is_err());
+    }
+
+    #[test]
+    fn ordinary_arrays_are_decoded() {
+        for n in [1, 200, 5000] {
+            rt(Value::Array((0..n).map(|i| Value::sym(format!("amqp:{i}"))).collect()));
+            rt(Value::Array((0..n).map(|_| Value::sym("")).collect()));
+            rt(Value::Array((0..n).map(|i| Value::Ubyte(i as u8)).collect()));
+            rt(Value::Array((0..n).map(|i| Value::described(0x24, Value::Long(i))).collect()));
+        }
+    }
+
     #[test]
     fn rejects_garbage() {
         for bad in [&[0xa1u8, 10, b'a'][..], &[0xff], &[0xd0, 0, 0, 0, 1, 0, 0, 0, 9], &[0x00], &[0xc1, 3, 1, 0x40, 0x40]] {

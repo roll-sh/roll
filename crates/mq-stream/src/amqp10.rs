@@ -1188,6 +1188,29 @@ mod tests {
     }
 
     #[test]
+    fn an_array_of_nothing_makes_no_large_header() {
+        // Application properties with a string key and an array, `count` times a constructor that takes no bytes.
+        let with = |count: u32, ctor: u8| {
+            let mut m = vec![0x00, 0x53, 0x74, 0xc1, 0, 2, 0xa1, 1, b'k', 0xf0];
+            m.extend_from_slice(&5u32.to_be_bytes());
+            m.extend_from_slice(&count.to_be_bytes());
+            m.push(ctor);
+            m[4] = (m.len() - 5) as u8;
+            m
+        };
+        for ctor in [0x40, 0x41, 0x43, 0x44, 0x45] {
+            for count in [1000, u32::MAX] {
+                let (mut p, mut b) = (BytesMut::new(), Vec::new());
+                convert_in(&with(count, ctor), "s", &mut p, &mut b).unwrap();
+                assert!(p.len() < 1000, "{count} of {ctor:#x}: {}", p.len());
+            }
+        }
+        let few = with(3, 0x41);
+        let (p, _, _, _) = view(&few);
+        assert_eq!(p.headers.unwrap().get("k"), Some(&FieldValue::Array(vec![FieldValue::Bool(true); 3])));
+    }
+
+    #[test]
     fn malformed_is_an_error() {
         let (mut p, mut b) = (BytesMut::new(), Vec::new());
         assert!(convert_in(&[0x00, 0x53], "s", &mut p, &mut b).is_err());
