@@ -1,0 +1,63 @@
+> CREATE TABLE a368_co (a int, b text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a368_co SELECT g, 'a' FROM generate_series(1, 5000) g
+-- INSERT 0 5000
+
+> ANALYZE a368_co
+-- ANALYZE
+
+> SELECT attname, correlation FROM pg_stats WHERE tablename = 'a368_co' ORDER BY 1
+attname:name | correlation:float4
+a | 1
+b | 1
+-- SELECT 2
+
+> UPDATE a368_co SET b = 'b' WHERE a % 2 = 0
+-- UPDATE 2500
+
+> ANALYZE a368_co
+-- ANALYZE
+
+> SELECT attname, correlation FROM pg_stats WHERE tablename = 'a368_co' ORDER BY 1
+attname:name | correlation:float4
+a | 0.50029993
+b | 1
+-- SELECT 2
+
+> DELETE FROM a368_co WHERE a % 4 = 1
+-- DELETE 1250
+
+> VACUUM a368_co
+-- VACUUM
+
+> INSERT INTO a368_co SELECT g, 'c' FROM generate_series(5001, 6000) g
+-- INSERT 0 1000
+
+> ANALYZE a368_co
+-- ANALYZE
+
+> SELECT attname, correlation FROM pg_stats WHERE tablename = 'a368_co' ORDER BY 1
+attname:name | correlation:float4
+a | -0.13978915
+b | 0.08304245
+-- SELECT 2
+
+> CREATE INDEX ON a368_co (a)
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN SELECT * FROM a368_co WHERE a BETWEEN 100 AND 900
+QUERY PLAN:text
+Index Scan using a368_co_a_idx on a368_co  (cost=0.28..153.80 rows=601 width=6)
+  Index Cond: ((a >= 100) AND (a <= 900))
+-- EXPLAIN
+
+> DROP TABLE a368_co
+-- DROP TABLE
+

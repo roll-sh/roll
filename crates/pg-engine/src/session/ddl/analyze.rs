@@ -363,7 +363,23 @@ impl Ddl<'_, '_> {
         }
         // (Sampled by pages: the table's rows all the same.)
         let total = if sampled { all_rows } else { total };
-        reservoir.sort_unstable_by_key(|(i, _)| *i);
+        // (In heap order, acquire_sample_rows' last step: the correlation is with a row's place,
+        // which an UPDATE moves. Rows that say no place, or not theirs: as read.)
+        let placed = !inherit && !crate::exec::sizing::heap_unstamped(t, self.ctx);
+        let place = |r: &std::result::Result<Row, Vec<u8>>| match r {
+            Err(bytes) if placed => crate::exec::scan::stored_tid(bytes),
+            _ => None,
+        };
+        match reservoir.iter().map(|(i, r)| place(r).map(|t| (t, *i))).collect::<Option<Vec<_>>>() {
+            Some(at) if !at.is_sorted() => {
+                let mut order: Vec<_> = at.into_iter().zip(0..).collect();
+                order.sort_unstable();
+                let mut rows: Vec<_> = reservoir.into_iter().map(Some).collect();
+                reservoir = order.into_iter().filter_map(|(_, i): (_, usize)| rows[i].take()).collect();
+            }
+            Some(_) => {}
+            None => reservoir.sort_unstable_by_key(|(i, _)| *i),
+        }
         let sample: Vec<Row> = reservoir
             .into_iter()
             .map(|(_, r)| match r {
