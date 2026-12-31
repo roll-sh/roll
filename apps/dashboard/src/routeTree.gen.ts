@@ -43,6 +43,7 @@ import { Route as ProductsPostgresRouteImport } from './routes/products/postgres
 import { Route as ProductsPreviewsRouteImport } from './routes/products/previews'
 import { Route as ProductsQueuesRouteImport } from './routes/products/queues'
 import { Route as ProductsRedisRouteImport } from './routes/products/redis'
+import { Route as ProductsSearchRouteImport } from './routes/products/search'
 import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
 import { Route as ProductsStorageRouteImport } from './routes/products/storage'
 import { Route as ProductsStreamsRouteImport } from './routes/products/streams'
@@ -307,6 +308,11 @@ const ProductsQueuesRoute = ProductsQueuesRouteImport.update({
 const ProductsRedisRoute = ProductsRedisRouteImport.update({
   id: '/products/redis',
   path: '/products/redis',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsSearchRoute = ProductsSearchRouteImport.update({
+  id: '/products/search',
+  path: '/products/search',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsSecretsRoute = ProductsSecretsRouteImport.update({
@@ -837,6 +843,7 @@ export interface FileRoutesByFullPath {
   '/products/previews': typeof ProductsPreviewsRoute
   '/products/queues': typeof ProductsQueuesRoute
   '/products/redis': typeof ProductsRedisRoute
+  '/products/search': typeof ProductsSearchRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
   '/products/streams': typeof ProductsStreamsRoute
@@ -967,6 +974,7 @@ export interface FileRoutesByTo {
   '/products/previews': typeof ProductsPreviewsRoute
   '/products/queues': typeof ProductsQueuesRoute
   '/products/redis': typeof ProductsRedisRoute
+  '/products/search': typeof ProductsSearchRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
   '/products/streams': typeof ProductsStreamsRoute
@@ -1099,6 +1107,7 @@ export interface FileRoutesById {
   '/products/previews': typeof ProductsPreviewsRoute
   '/products/queues': typeof ProductsQueuesRoute
   '/products/redis': typeof ProductsRedisRoute
+  '/products/search': typeof ProductsSearchRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
   '/products/streams': typeof ProductsStreamsRoute
@@ -1232,6 +1241,7 @@ export interface FileRouteTypes {
     | '/products/previews'
     | '/products/queues'
     | '/products/redis'
+    | '/products/search'
     | '/products/secrets'
     | '/products/storage'
     | '/products/streams'
@@ -1362,6 +1372,7 @@ export interface FileRouteTypes {
     | '/products/previews'
     | '/products/queues'
     | '/products/redis'
+    | '/products/search'
     | '/products/secrets'
     | '/products/storage'
     | '/products/streams'
@@ -1493,6 +1504,7 @@ export interface FileRouteTypes {
     | '/products/previews'
     | '/products/queues'
     | '/products/redis'
+    | '/products/search'
     | '/products/secrets'
     | '/products/storage'
     | '/products/streams'
@@ -1625,6 +1637,7 @@ export interface RootRouteChildren {
   ProductsPreviewsRoute: typeof ProductsPreviewsRoute
   ProductsQueuesRoute: typeof ProductsQueuesRoute
   ProductsRedisRoute: typeof ProductsRedisRoute
+  ProductsSearchRoute: typeof ProductsSearchRoute
   ProductsSecretsRoute: typeof ProductsSecretsRoute
   ProductsStorageRoute: typeof ProductsStorageRoute
   ProductsStreamsRoute: typeof ProductsStreamsRoute
@@ -1932,6 +1945,13 @@ declare module '@tanstack/react-router' {
       path: '/products/redis'
       fullPath: '/products/redis'
       preLoaderRoute: typeof ProductsRedisRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/search': {
+      id: '/products/search'
+      path: '/products/search'
+      fullPath: '/products/search'
+      preLoaderRoute: typeof ProductsSearchRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/secrets': {
@@ -2738,6 +2758,7 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsPreviewsRoute: ProductsPreviewsRoute,
   ProductsQueuesRoute: ProductsQueuesRoute,
   ProductsRedisRoute: ProductsRedisRoute,
+  ProductsSearchRoute: ProductsSearchRoute,
   ProductsSecretsRoute: ProductsSecretsRoute,
   ProductsStorageRoute: ProductsStorageRoute,
   ProductsStreamsRoute: ProductsStreamsRoute,
