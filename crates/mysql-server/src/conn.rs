@@ -410,13 +410,19 @@ impl<E: Engine> Conn<E> {
             _ = tokio::time::sleep_until(until) => self.inactive(),
             _ = stopping.cancelled() => {
                 let spread = self.node.cfg.spread.as_millis() as u64;
-                let mine = u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1);
-                tokio::select! {
-                    biased;
-                    // (Its client doesn't know, and what it asks until then is answered.)
-                    r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => return self.arrived(r),
-                    _ = close.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(mine)) => {}
+                let mut mine = Duration::from_millis(u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1));
+                loop {
+                    tokio::select! {
+                        biased;
+                        // (Its client doesn't know, and what it asks until then is answered.)
+                        r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => return self.arrived(r),
+                        _ = close.cancelled() => break,
+                        _ = tokio::time::sleep(mine) => {}
+                    }
+                    if !self.wire.output.link.has_unread() {
+                        break;
+                    }
+                    mine = Duration::from_millis(1);
                 }
                 Next::Close(None)
             }

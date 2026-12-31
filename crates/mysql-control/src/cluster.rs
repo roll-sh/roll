@@ -7,7 +7,7 @@ use crate::engine::{Engine, Stored};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use roll_crypto::ring::hmac;
-use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure, has_closed};
+use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure, has_closed, has_unread};
 use roll_cluster::{Cluster, Guard, Route};
 use roll_edge::splice::{self, Hop, Signer};
 use std::collections::HashMap;
@@ -195,8 +195,9 @@ struct Through {
     count: AtomicUsize,
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
-    /// Its time is nearly over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
-    /// be in a transaction, which is undone. But hardly anybody is left not knowing whether a commit was made.)
+    /// Half of its time is over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
+    /// be in a transaction, which is undone. But who asks something then has the other half for its answer, and nobody is left not
+    /// knowing whether a commit was made, unless that takes longer.)
     soon: CancellationToken,
     /// And now, whatever goes on.
     over: CancellationToken,
@@ -368,8 +369,13 @@ impl Front {
                         let entry = m.entries.of(&from, move |url| cluster.is_alive(url), missing(&m.cluster));
                         // The other node closes its end when the client does its own. (Whether the client takes its
                         // answer that node looks after itself.)
-                        let gone = entry.0.clone();
-                        let link = Link::new(|| Heard::All, move || gone.is_cancelled() || under.as_ref().is_some_and(|u| u.with(has_closed).unwrap_or(true)));
+                        let (gone, under) = (entry.0.clone(), Arc::new(under));
+                        let unread = under.clone();
+                        let link = Link::new(
+                            || Heard::All,
+                            move || gone.is_cancelled() || under.as_ref().as_ref().is_some_and(|u| u.with(has_closed).unwrap_or(true)),
+                            move || unread.as_ref().as_ref().is_some_and(|u| u.with(has_unread).unwrap_or(false)),
+                        );
                         me.serve(Box::new(By::new(io, entry)), resume, link, hop.hops).await
                     }
                     Ok(Ok(None)) => {}
@@ -433,7 +439,12 @@ impl Front {
                     t.soon.cancelled().await;
                     // (It has to hit the moment between an answer and the next command. The more there are the less often each looks.)
                     let look = Duration::from_millis(1 + t.count.load(SeqCst) as u64 / 200);
-                    talk.rests(Duration::ZERO, Duration::ZERO, look, link).await
+                    for silent in QUIET {
+                        if tokio::time::timeout(cfg.grace / 10, talk.rests(silent, Duration::ZERO, look, link)).await.is_ok() {
+                            return;
+                        }
+                    }
+                    talk.rests(Duration::from_millis(1), Duration::ZERO, look, link).await
                 };
                 tokio::select! {
                     () = talk.rests(cfg.idle_grace, cfg.spread, LOOK_IN, link) => {}
@@ -457,7 +468,7 @@ impl Front {
         let passing = async {
             let (began, all) = (Instant::now(), self.node.cfg.grace.min(most));
             while t.count.load(SeqCst) > 0 && began.elapsed() < all {
-                if began.elapsed() >= all * 4 / 5 {
+                if began.elapsed() >= all / 2 {
                     t.soon.cancel();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -489,6 +500,13 @@ fn some_of(long: Duration) -> Duration {
 const LOOK: Duration = Duration::from_secs(2);
 /// How often it's looked whether somebody still waits for an answer, on a connection of a node that stops.
 const LOOK_IN: Duration = Duration::from_millis(50);
+/// In the last step of a node that stops a connection has to be silent for so long to end, for a tenth of its time each, and after
+/// that for a millisecond: an answer may come in parts, and in a pause between two of them nobody seems to wait. Who asks again
+/// sooner than that has its turn later.
+const QUIET: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(10)];
+/// An answer that is longer than this is in the middle more often than at its end: after one the first of [`QUIET`] counts to the
+/// end. (What says that something is stored is short.)
+const LONG: usize = 16 << 10;
 /// So long after an owner's last byte its answer counts as whole. (What passes isn't read: its next part
 /// may be on its way.)
 const WHOLE: Duration = Duration::from_secs(30);
@@ -504,18 +522,22 @@ enum Still {
 struct Talk {
     /// The client did, so it waits for an answer.
     last: Mutex<(bool, Instant)>,
+    /// How long the answer to the client's last command is so far.
+    answer: AtomicUsize,
     said: Notify,
 }
 
 impl Talk {
     /// A connection is handed on with a command.
     fn new() -> Self {
-        let t = Talk { last: Mutex::new((true, Instant::now())), said: Notify::new() };
+        let t = Talk { last: Mutex::new((true, Instant::now())), answer: AtomicUsize::new(0), said: Notify::new() };
         t.said.notify_one();
         t
     }
 
-    fn says(&self, client: bool) {
+    fn says(&self, client: bool, bytes: usize) {
+        let answer = if client { 0 } else { self.answer.load(SeqCst).saturating_add(bytes) };
+        self.answer.store(answer, SeqCst);
         *self.last.lock() = (client, Instant::now());
         self.said.notify_one();
     }
@@ -546,7 +568,7 @@ impl Talk {
         }
     }
 
-    /// Returns when nobody waits for an answer, the client has all that was sent to it (one that reads slowly is in the middle of
+    /// Returns when nobody waits for an answer, no command of the client's is here unread, the client has all that was sent to it (one that reads slowly is in the middle of
     /// its answer), and nothing was said for `silent` (it may be in a transaction), and then some time of `spread`, so that not
     /// all come back at once. An owner that pauses for longer than that in the middle of an answer can't be told from one that
     /// is done: what passes isn't read.
@@ -554,13 +576,14 @@ impl Talk {
     async fn rests(&self, silent: Duration, spread: Duration, look: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
-            let waits = waits || client.heard() == Heard::Waiting;
+            let waits = waits || client.heard() == Heard::Waiting || client.has_unread();
+            let silent = if self.answer.load(SeqCst) > LONG { silent.max(QUIET[0]) } else { silent };
             if waits || since.elapsed() < silent {
                 tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
-            if self.last.lock().1 == since && client.heard() != Heard::Waiting {
+            if self.last.lock().1 == since && client.heard() != Heard::Waiting && !client.has_unread() {
                 return;
             }
         }
@@ -574,12 +597,12 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_owner, mut to_owner) = tokio::io::split(owner);
     let asks = async {
-        let _ = carry(&mut from_client, &mut to_owner, || talk.says(true)).await;
+        let _ = carry(&mut from_client, &mut to_owner, |n| talk.says(true, n)).await;
         let _ = to_owner.shutdown().await;
         std::future::pending::<()>().await
     };
     tokio::select! {
-        r = carry(&mut from_owner, &mut to_client, || talk.says(false)) => {
+        r = carry(&mut from_owner, &mut to_client, |n| talk.says(false, n)) => {
             if let Err(e) = r {
                 tracing::debug!(error = %e, "mysql: a connection to another node ended");
             }
@@ -589,15 +612,15 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
     }
 }
 
-/// Everything from `from` to `to`, until its end. `some`: something came.
-async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn()) -> std::io::Result<()> {
+/// Everything from `from` to `to`, until its end. `some`: so many bytes came.
+async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn(usize)) -> std::io::Result<()> {
     let mut buf = vec![0; 8 << 10];
     loop {
         let n = from.read(&mut buf).await?;
         if n == 0 {
             return Ok(());
         }
-        some();
+        some(n);
         to.write_all(&buf[..n]).await?;
         to.flush().await?;
     }
@@ -653,13 +676,41 @@ mod tests {
     #[tokio::test]
     async fn who_still_reads_an_answer_doesnt_rest() {
         let has = Arc::new(Mutex::new(Heard::Waiting));
-        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false));
+        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false, || false));
         let silent = Duration::from_millis(50);
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "it asked, and hasn't been answered");
-        talk.says(false);
+        talk.says(false, 1);
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "the answer is on its way");
         *has.lock() = Heard::All;
         tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.expect("it has all of it");
+    }
+
+    /// A node that stops looks for a moment when nobody waits. A command that has arrived is waited for, though nobody read it yet.
+    #[tokio::test]
+    async fn who_has_just_asked_doesnt_rest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut socket, link) = Socket::new(listener.accept().await.unwrap().0);
+        let (talk, soon) = (Talk::new(), Duration::from_millis(1));
+        talk.says(false, 1);
+        client.write_all(b"a command").await.unwrap();
+        assert!(tokio::time::timeout(200 * soon, talk.rests(Duration::ZERO, Duration::ZERO, soon, &link)).await.is_err(), "it has asked");
+        // (Whoever reads it says so: `carry`.)
+        socket.read_exact(&mut [0; 9]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), talk.rests(Duration::ZERO, Duration::ZERO, soon, &link)).await.expect("nobody waits");
+    }
+
+    /// A long answer comes in parts, and what follows a short pause is still its own: it isn't cut there, as it isn't after a short one.
+    #[tokio::test]
+    async fn a_long_answer_isnt_over_at_its_first_pause() {
+        let (talk, link, ms) = (Talk::new(), Link::default(), Duration::from_millis(1));
+        for (parts, least) in [(1, Duration::ZERO), (3, QUIET[0]), (1, Duration::ZERO)] {
+            talk.says(true, 10);
+            (0..parts).for_each(|_| talk.says(false, LONG / 2));
+            let began = Instant::now();
+            tokio::time::timeout(Duration::from_secs(5), talk.rests(ms, Duration::ZERO, ms, &link)).await.expect("nobody waits");
+            assert!(began.elapsed() >= least, "{parts} parts: {:?}", began.elapsed());
+        }
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an
@@ -809,9 +860,9 @@ mod tests {
         let link = Link::new(move || {
             counted.fetch_add(1, SeqCst);
             *its.lock()
-        }, || false);
+        }, || false, || false);
         let talk = Talk::new();
-        talk.says(false);
+        talk.says(false, 1);
         let ended = talk.stands_still(|| true, Duration::from_secs(1), &link);
         tokio::pin!(ended);
         // (`Instant::now` isn't tokio's here: it stands still, so what is awaited is awaited for good.)
