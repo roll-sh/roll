@@ -33,6 +33,8 @@ pub struct Grouping {
     /// The same of the values of a DISTINCT that came already, and those that came when memory was full.
     seen: Charge,
     beyond: Option<Beyond>,
+    /// With so much kept the groups are looked at again for rows that a text has no use for.
+    cut_at: usize,
     level: u32,
     later: Option<Parts>,
     pieces: Vec<(u32, Run)>,
@@ -74,7 +76,7 @@ impl Grouping {
     pub fn new(keys: &[Expr], aggregates: &[Aggregate], rollup: bool, budget: &Arc<Budget>) -> Grouping {
         let mut g = Grouping {
             budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Held::new(Charge::new(budget)), groups: Vec::new(),
-            charge: Charge::new(budget), seen: Charge::new(budget), beyond: None, level: 0, later: None, pieces: Vec::new(), out: None,
+            charge: Charge::new(budget), seen: Charge::new(budget), beyond: None, cut_at: 0, level: 0, later: None, pieces: Vec::new(), out: None,
         };
         // Without GROUP BY there is one group, of no rows too.
         if keys.is_empty() {
@@ -114,6 +116,7 @@ impl Grouping {
                 self.take(row, aggregates, env)?;
             }
         }
+        self.cut(aggregates, env).await?;
         if (self.later.is_none() || self.beyond.is_none()) && (self.charge.is_full() || self.seen.is_full() || self.by_key.charge.is_full()) {
             if self.beyond.is_none() && aggregates.iter().any(|a| a.distinct) {
                 self.beyond = Some(Beyond { values: Dedup::new(&self.budget), came: 0 });
@@ -122,6 +125,21 @@ impl Grouping {
                 self.later = Some(Parts::new(&self.budget, self.level));
             }
         }
+        Ok(())
+    }
+
+    /// When memory is full, let go of the rows that no group's text has a use for.
+    async fn cut(&mut self, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
+        if !self.charge.is_full() || self.charge.bytes() < self.cut_at || aggregates.iter().all(|a| a.order.is_empty()) {
+            return Ok(());
+        }
+        let mut pace = Pace::default();
+        for (c, a) in self.groups.iter_mut().flat_map(|g| g.2.iter_mut().zip(aggregates)) {
+            c.cut(a, env, &mut self.charge)?;
+            pace.row().await;
+        }
+        // (Not before a quarter more is there: it sorts what waits.)
+        self.cut_at = self.charge.bytes() / 4 * 5;
         Ok(())
     }
 
@@ -163,6 +181,7 @@ impl Grouping {
             for row in rows {
                 self.take(row, aggregates, cx.env)?;
             }
+            self.cut(aggregates, cx.env).await?;
         }
         Ok(())
     }
@@ -239,6 +258,7 @@ impl Grouping {
                 }
                 self.charge.clear();
                 self.seen.clear();
+                self.cut_at = 0;
                 let Some((level, run)) = self.pieces.pop() else { return Ok(None) };
                 self.level = level;
                 let (mut run, mut pace) = (run.read(), Pace::default());
@@ -357,7 +377,7 @@ impl Collected {
 
     /// Let go of the rows that a text comes to only once it is as long as it may be.
     fn cut(&mut self, a: &Aggregate, env: &mut Env, charge: &mut Charge) -> Result<()> {
-        if let (Some(State::Text { .. }), Some(f)) = (&self.state, &a.func) {
+        if let (Some(State::Text { .. }), Some(f), true) = (&self.state, &a.func, self.waiting.len() > 1) {
             in_order(&mut self.waiting, a, env)?;
             // (At least: in another character set four bytes may become one. A row with a NULL adds nothing.)
             let least = |(v, e): (&Value, &Expr)| match v {

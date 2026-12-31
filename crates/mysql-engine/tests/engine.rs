@@ -1082,6 +1082,8 @@ async fn distinct_values_and_windows_need_no_more_memory_than_there_is() {
         "SELECT id % 2000 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY k ORDER BY k",
         "SELECT MD5(GROUP_CONCAT(DISTINCT s)), MD5(GROUP_CONCAT(DISTINCT s, g ORDER BY n DESC, id SEPARATOR '')), MD5(GROUP_CONCAT(s ORDER BY n, id)), MD5(GROUP_CONCAT(DISTINCT n)) FROM t",
         "SELECT g, MD5(GROUP_CONCAT(DISTINCT LEFT(s, 12))) FROM t GROUP BY g ORDER BY g; SHOW WARNINGS",
+        // (Each group has fewer rows than it looks at by itself.)
+        "SET group_concat_max_len = 200; SELECT id % 20 k, MD5(GROUP_CONCAT(s ORDER BY n DESC, id)), MD5(GROUP_CONCAT(DISTINCT s, n ORDER BY s, id)), COUNT(*) FROM t GROUP BY k ORDER BY k",
     ].map(str::to_string).into();
     for (over, of) in [
         ("ORDER BY id", "SUM(n) OVER w a, AVG(r) OVER w b, MIN(s) OVER w c"),
