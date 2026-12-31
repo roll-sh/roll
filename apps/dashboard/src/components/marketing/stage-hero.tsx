@@ -91,7 +91,7 @@ function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Acti
             <span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? "Free" : AWAKE}</span>
             {asleep ? " asleep" : <>/h<span className="max-[379px]:hidden">ou</span>r</>}
           </span>
-          <span className={`block ${asleep ? "invisible" : ""}`}>
+          <span className={`block font-medium text-fg max-[379px]:hidden ${asleep ? "invisible" : ""}`}>
             <span className="sm:hidden">{other.name}: {times} more</span>
             <span className="max-sm:hidden">{times} less than {other.name}</span>
           </span>
