@@ -1,7 +1,7 @@
 //! Live state of a shovel or federation link, as reported by the management API.
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 /// Lifecycle state, with RabbitMQ's names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,7 @@ pub struct LinkStatus {
     pub forwarded: AtomicU64,
     /// Messages left in the source queue (-1: unknown).
     pub remaining: AtomicI64,
+    held: AtomicBool,
 }
 
 impl Default for LinkStatus {
@@ -43,6 +44,7 @@ impl Default for LinkStatus {
             inner: Mutex::new(Inner { state: State::Starting, reason: None, since_ms: mq_core::now_ms(), connection: None }),
             forwarded: AtomicU64::new(0),
             remaining: AtomicI64::new(-1),
+            held: AtomicBool::new(false),
         }
     }
 }
@@ -53,6 +55,15 @@ impl LinkStatus {
         i.state = state;
         i.reason = reason;
         i.since_ms = mq_core::now_ms();
+    }
+
+    /// It has ended until somebody starts it again.
+    pub fn hold(&self) {
+        self.held.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
     }
 
     pub fn set_connection(&self, name: Option<String>) {

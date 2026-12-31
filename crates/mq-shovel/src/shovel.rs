@@ -1,6 +1,6 @@
 //! Dynamic shovels: runtime parameters of component `shovel`, with RabbitMQ's JSON keys.
 
-use crate::endpoint::Session;
+use crate::endpoint::{HeldMessage, Session};
 use crate::pump::{AckMode, Out, Pump};
 use crate::status::{LinkStatus, State};
 use crate::uri::{self, Target};
@@ -235,9 +235,16 @@ pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDe
             }
             Err(e) => {
                 let reason = format!("{e:#}");
+                let held = e.is::<HeldMessage>();
                 warn!(%vhost, shovel = %name, error = %reason, "shovel failed");
+                if held {
+                    status.hold();
+                }
                 status.set(State::Terminated, Some(reason));
                 status.set_connection(None);
+                if held {
+                    return;
+                }
             }
         }
         if def.reconnect_delay.is_zero() {

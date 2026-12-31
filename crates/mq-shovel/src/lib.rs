@@ -10,8 +10,10 @@
 mod convert;
 pub mod endpoint;
 pub mod federation;
+mod frames;
 pub mod migrate;
 pub mod pump;
+mod share;
 pub mod shovel;
 pub mod status;
 pub mod uri;
@@ -85,7 +87,15 @@ impl Shovels {
                 };
                 let Some(me) = weak.upgrade() else { return };
                 match ev {
-                    Some(Ok(Event::ParameterChanged { component, .. })) if component == "shovel" => me.reconcile_shovels(),
+                    Some(Ok(Event::ParameterChanged { component, vhost, name })) => {
+                        // A definition put again starts what ended until then.
+                        match component.as_str() {
+                            "shovel" => me.shovels.lock().retain(|k, r| !(r.status.is_held() && k.0 == vhost && k.1 == name)),
+                            "federation-upstream" => me.links.lock().retain(|k, r| !(r.status.is_held() && k.vhost == vhost && k.upstream == name)),
+                            _ => {}
+                        }
+                        if component == "shovel" { me.reconcile_shovels() } else { me.reconcile() }
+                    }
                     Some(Ok(_)) | None => me.reconcile(),
                     Some(Err(RecvError::Lagged(_))) => me.reconcile(),
                     Some(Err(RecvError::Closed)) => return,
