@@ -51723,3 +51723,16 @@ next statements of a session stored the first one's time. `datetime::read_by_clo
 like were 2000-01-01, and `WHERE d > $1` with 'yesterday' took every row. `datetime::Clock` has no public field now: it is made `at` a transaction's start, or `NONE` for what only writes values (reading by that fails in builds with assertions, and
 takes the time it is in others). `Settings::format_ctx` asks for one. A Bind with parameters opens the transaction before it reads them (`Session::begin_input`). Tests: golden a364_clock_words, `a_clock_word_in_a_parameter_is_of_its_transaction`.
 **Open:** a named statement's literal 'now' is read anew by its first five executions (custom plans); from the sixth, the kept plan, it is the time of the Parse again, as 18.6's is from the first.
+
+## One place says how much memory the server may use (agent 375, 2027-01-01)
+
+`configuration::server_memory`, and nothing else, is asked: a GIN index's size model takes at most an eighth of it (`ginsim::model_bytes`), the caches' defaults their shares (`Profile`). It is the least of what is known:
+
+- what the starter gives the process. roll's servers run each compute as a process of a node's one container, without a cgroup of its own, and end it once its own pages (statm, resident less shared) are over its size
+  (`crates/pg-control/src/engine.rs`, `supervise`). So the cgroup and the machine are the whole node's there. They say the size in `ROLL_ENGINE_MEMORY_MB`; those that don't yet set `ROLL_ENGINE_REMOTE` and give an eighth of it as
+  `--memory-budget-mb`. For anybody else the budget is the caches' alone, and says nothing about the server.
+- the tightest cgroup limit, read again after a second, as a container's may change while it runs,
+- the machine's memory.
+
+It is set before anything asks (`set_given_memory`, first in `roll-engine`'s `profile`). The memtable alone still goes by the node (`node_memory`): by a compute's own size it would be 8 MB in place of 32 and write more; not measured yet.
+

@@ -163,7 +163,10 @@ fn profile(a: &Args) -> anyhow::Result<Profile> {
             reject_removed_mode(&name)?;
         }
     }
+    pg_engine::configuration::set_given_memory(a.memory_budget_mb);
     let mut p = Profile::new(pg_engine::configuration::server_memory());
+    // (As it was: a compute on roll's servers has its node's. By its own size it would write its L0 files four times as often.)
+    p.memtable_bytes = Profile::new(pg_engine::configuration::node_memory().0).memtable_bytes;
     if let Some(b) = a.memory_budget_mb {
         p.cache_bytes = (b * 3 / 4) << 20;
         p.plan_cache_bytes = (b / 4) << 20;
