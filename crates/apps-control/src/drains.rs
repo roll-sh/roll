@@ -186,7 +186,7 @@ impl Apps {
             let d = match made {
                 Ok(d) => d,
                 Err(e) => {
-                    let _ = self.deps.resources.unlink(crate::model::LinkKind::Bucket, b, &kept).await;
+                    self.free_drain_key(crate::model::LinkKind::Bucket, b, &kept).await;
                     return Err(e);
                 }
             };
@@ -410,7 +410,7 @@ impl Apps {
         match self.db(move |s| s.rekey_drain_for_metrics(&p, &i, &s2, &headers, &k2, grace)).await {
             Ok(()) => Ok(()),
             Err(e) => {
-                let _ = self.deps.resources.unlink(kind, &cluster, &kept).await;
+                self.free_drain_key(kind, &cluster, &kept).await;
                 Err(e)
             }
         }
@@ -424,12 +424,37 @@ impl Apps {
         options.insert("names".into(), json!(streams));
         options.insert("permission".into(), json!("append"));
         let m = self.deps.resources.link(kind, cluster, &format!("drain:{project}"), &options).await.map_err(|e| Error::Conflict(format!("a key for {}: {e:#}", streams.join(" and "))))?.ok_or_else(|| Error::Conflict("roll search made no key for the drain".into()))?;
+        self.hold_drain_key(kind, cluster, &m.kept).await?;
         match m.vars.iter().find(|(n, _)| n == "ELASTICSEARCH_API_KEY") {
             Some((_, key)) => Ok((key.clone(), m.kept)),
             None => {
-                let _ = self.deps.resources.unlink(kind, cluster, &m.kept).await;
+                self.free_drain_key(kind, cluster, &m.kept).await;
                 Err(Error::Conflict("roll search's key for the drain had no API key".into()))
             }
+        }
+    }
+
+    /// A key just made for a drain is recorded before anything is done with it ([`Store::hold_drain_key`]).
+    /// If it can't be, it's revoked at once: no drain has it.
+    ///
+    /// [`Store::hold_drain_key`]: crate::store::Store::hold_drain_key
+    async fn hold_drain_key(self: &Arc<Self>, kind: crate::model::LinkKind, r#ref: &str, kept: &str) -> Result<()> {
+        let (r, k) = (r#ref.to_string(), kept.to_string());
+        let Err(e) = self.db(move |s| s.hold_drain_key(kind.as_str(), &r, &k)).await else { return Ok(()) };
+        if let Err(why) = self.deps.resources.unlink(kind, r#ref, kept).await {
+            tracing::error!(kind = kind.as_str(), resource = %r#ref, error = %why, "apps: a key made for a drain could neither be recorded nor revoked: it works until somebody deletes it at the product");
+        }
+        Err(e)
+    }
+
+    /// A held key that no drain gets is revoked now, and tried again until it is.
+    async fn free_drain_key(self: &Arc<Self>, kind: crate::model::LinkKind, r#ref: &str, kept: &str) {
+        let (r, k) = (r#ref.to_string(), kept.to_string());
+        // (If this isn't written it comes due by itself.)
+        if self.db(move |s| s.free_drain_key(kind.as_str(), &r, &k)).await.is_ok()
+            && let Ok(now) = self.db(|s| s.now()).await
+        {
+            self.retired_drain_keys_pass(now).await;
         }
     }
 
@@ -586,7 +611,7 @@ impl Apps {
         let d = match self.audited([entry], move |s| s.add_drain_linked(&id, &pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), Some((&l2, ms.as_deref())))).await {
             Ok(d) => d,
             Err(e) => {
-                let _ = self.deps.resources.unlink(kind, cluster, &kept).await;
+                self.free_drain_key(kind, cluster, &kept).await;
                 return Err(e);
             }
         };
@@ -613,9 +638,10 @@ impl Apps {
         let (Some(endpoint), Some(name)) = (vars.get("AWS_ENDPOINT_URL"), vars.get("S3_BUCKET")) else { return Err(Error::Conflict("roll storage gave no endpoint for the bucket".into())) };
         let region = vars.get("AWS_REGION").cloned().unwrap_or_else(|| "us-east-1".into());
         let m = self.deps.resources.link(crate::model::LinkKind::Bucket, bucket, &format!("drain:{project}"), &Default::default()).await.map_err(|e| Error::Conflict(format!("a key for bucket {bucket}: {e:#}")))?.ok_or_else(|| Error::Conflict("roll storage made no key for the drain".into()))?;
+        self.hold_drain_key(crate::model::LinkKind::Bucket, bucket, &m.kept).await?;
         let get = |k: &str| m.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let (Some(id), Some(key)) = (get("AWS_ACCESS_KEY_ID"), get("AWS_SECRET_ACCESS_KEY")) else {
-            let _ = self.deps.resources.unlink(crate::model::LinkKind::Bucket, bucket, &m.kept).await;
+            self.free_drain_key(crate::model::LinkKind::Bucket, bucket, &m.kept).await;
             return Err(Error::Conflict("roll storage's key for the drain had no access key".into()));
         };
         settings.headers = vec![(S3_KEYS[0].into(), id), (S3_KEYS[1].into(), key), (S3_KEYS[2].into(), region), (OWN.into(), "1".into())];
