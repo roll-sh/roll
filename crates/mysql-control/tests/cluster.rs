@@ -23,9 +23,10 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
-    let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
-    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()) };
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases. And one that leaves has as long as a real
+    // one for the clients that go by it: with less it's gone before a slow machine has asked with each of them.)
+    let (node_ttl, lease_ttl, handoff_timeout) = (Duration::from_secs(4), Duration::from_secs(6), Duration::from_secs(30));
+    let cfg = ClusterConfig { node_ttl, lease_ttl, handoff_timeout, ..ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()) };
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
