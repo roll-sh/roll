@@ -4916,13 +4916,16 @@ async fn a_push_nothing_tested_is_tried_on_a_few_requests_first() {
     let (_, env) = call(&w.api, "GET", &base, None).await;
     let h = host(&env["url"]);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (public, going) = (w.public.clone(), stop.clone());
-    let visitors = tokio::spawn(async move {
-        while !going.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = public.clone().oneshot(Request::builder().uri("/").header("host", &h).body(Body::empty()).unwrap()).await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    // Several at once: a step that too few requests reached passes unjudged, and one visitor on a slow machine is too few.
+    let visitors = futures::future::join_all((0..8).map(|_| {
+        let (public, going, h) = (w.public.clone(), stop.clone(), h.clone());
+        tokio::spawn(async move {
+            while !going.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = public.clone().oneshot(Request::builder().uri("/").header("host", &h).body(Body::empty()).unwrap()).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    }));
     let pushed = |sha: &'static str| {
         let (w, id, base) = (&w, id.clone(), base.clone());
         async move {
@@ -4950,7 +4953,7 @@ async fn a_push_nothing_tested_is_tried_on_a_few_requests_first() {
     assert_eq!((st, &s["run"]["rollout"]["untested"]), (StatusCode::OK, &json!(false)), "{s}");
     assert_eq!(pushed("d4d4d4d4d4d4").await, ("active".into(), false, String::new()));
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    visitors.await.unwrap();
+    visitors.await.into_iter().for_each(|v| v.unwrap());
 }
 
 /// A deploy keyed like one of roll's own (a landing's, a push's, …) would be taken for the push it
@@ -12200,6 +12203,75 @@ async fn a_restart_while_variables_cant_be_read_takes_nothing_down() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(running(&w, &up.0).contains(&was), "what ran all along was never replaced");
+}
+
+/// After a restart a linked product never answers. Nobody who visits waits for long: what runs is
+/// kept and answers with the values it has, and for what sleeps there is a 503 that says to come
+/// back. It never starts without the product's variables, and does with them once it answers.
+/// Many who come at once, and leave, share one reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_product_that_never_answers_holds_up_no_visitor() {
+    let mut w = world_with(|c| (c.live.read_again, c.live.read_within, c.live.load_within) = (Duration::from_millis(20), Duration::from_secs(2), Duration::from_secs(1))).await;
+    let mut made = Vec::new();
+    for (name, min) in [("up", 1), ("asleep", 0)] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80, "min_instances": min})).await;
+        let id = svc["id"].as_str().unwrap().to_string();
+        let base = format!("/v1/apps/services/{id}/environments/production");
+        assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/goes-g"), Some(json!({}))).await.0, StatusCode::OK);
+        assert!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "REDIS_URL"}}))).await.0.is_success());
+        let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+        assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+        made.push((id, host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap().to_string()));
+    }
+    let [up, asleep]: [_; 2] = made.try_into().unwrap();
+    let has = json!("redis://default:pw@goes-g.redis.roll.test:6379");
+    let (_, body) = visit_deployment(&w, &up.1, &up.2).await;
+    let was = body["instance"].clone();
+    HANGS.lock().push(("goes-g", true));
+    w.restart().await;
+    let began = Instant::now();
+    futures::future::join_all((0..50).map(|i| tokio::time::timeout(Duration::from_millis(100), visit(&w, [&up.1, &asleep.1][i % 2], "/")))).await;
+    let (st, body) = visit(&w, &up.1, "/").await;
+    assert_eq!((st, &body["instance"], &body["vars"]["REDIS_URL"]), (StatusCode::OK, &was, &has), "{body}");
+    // (The load's second, five at most for whoever waits for the next reading, and a slow machine.)
+    assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
+    let resp = tokio::time::timeout(Duration::from_secs(12), w.public.clone().oneshot(Request::get("/").header("host", &asleep.1).body(Body::empty()).unwrap())).await.expect("it isn't waited for").unwrap();
+    assert_eq!((resp.status(), resp.headers().contains_key("retry-after")), (StatusCode::SERVICE_UNAVAILABLE, true));
+    assert!(w.fake.instances(&asleep.0).iter().all(|(_, _, s)| *s != FakeState::Running), "it never starts without them");
+    HANGS.lock().retain(|(g, _)| *g != "goes-g");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = loop {
+        match visit(&w, &asleep.1, "/").await {
+            (StatusCode::OK, body) => break body,
+            other => assert!(Instant::now() < deadline, "{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(body["vars"]["REDIS_URL"], has, "{body}");
+}
+
+/// The service goes to another node while a product that never answers is asked: all who wait hear so after that one reading. None of
+/// them asks again for a service that isn't this node's any more, one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_a_reading_hears_at_once_that_the_service_moved() {
+    let mut w = world_with(|c| c.live.load_within = Duration::from_secs(2)).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 0})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/goes-h"), Some(json!({}))).await.0, StatusCode::OK);
+    HANGS.lock().push(("goes-h", true));
+    w.restart().await;
+    let key = format!("apps:service:{id}");
+    assert!(w.apps.deps.cluster.acquire(&key).unwrap().is_some());
+    let began = Instant::now();
+    let waiting: Vec<_> = (0..20).map(|_| tokio::spawn({
+        let (apps, id) = (w.apps.clone(), id.clone());
+        async move { apps.load_live(&id, "production").await.map(drop) }
+    })).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(w.apps.deps.cluster.retire(&key));
+    let all = tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(waiting)).await.unwrap_or_else(|_| panic!("one reading, not twenty: {:?}", began.elapsed()));
+    assert!(all.into_iter().all(|r| r.unwrap().is_err()), "it's another node's");
+    HANGS.lock().retain(|(g, _)| *g != "goes-h");
 }
 
 /// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's
