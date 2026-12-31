@@ -10953,6 +10953,7 @@ impl Builder<'_, '_> {
                     c.node.total_cost += c.node.rows * per;
                 }
                 let mut n = self.modify("Insert", t, &refname, &c.node);
+                let saved = self.num_exec.replace(c.node.rows);
                 if t.foreign.is_some() {
                     self.foreign_insert_returning(&mut n, ip);
                 }
@@ -10978,6 +10979,7 @@ impl Builder<'_, '_> {
                         n.output = out;
                     }
                 }
+                self.num_exec = Some(own_rows(&returning, &c.node) * 2.0);
                 if let Some(oc) = &ip.on_conflict {
                     let names = self.table_names(t, &refname);
                     match &oc.action {
@@ -10998,17 +11000,22 @@ impl Builder<'_, '_> {
                         n.details
                             .push(Detail::List("Conflict Arbiter Indexes", ixs));
                     }
-                    if let ConflictAction::Update {
-                        filter: Some(f), ..
-                    } = &oc.action
-                    {
+                    if let ConflictAction::Update { sets, filter, .. } = &oc.action {
                         let mut both = names.clone();
                         both.extend(t.columns.iter().map(|c| Name::col("excluded", &c.name)));
                         both.extend(sys);
-                        let text = self.show(f, &both, Cx::Upper);
-                        n.details.push(Detail::Text("Conflict Filter", text));
+                        let mut sets: Vec<&(usize, Expr)> = sets.iter().filter(|(_, e)| has_subselect(e)).collect();
+                        sets.sort_by_key(|x| x.0);
+                        for (_, e) in sets {
+                            let _ = self.show(e, &both, Cx::Upper);
+                        }
+                        if let Some(f) = filter {
+                            let text = self.show(f, &both, Cx::Upper);
+                            n.details.push(Detail::Text("Conflict Filter", text));
+                        }
                     }
                 }
+                self.num_exec = saved;
                 self.returning(&mut n, &returning, t, &c.node);
                 n.children.push(c.node.child("Outer"));
                 Built::passthrough(n, Vec::new())
@@ -11022,6 +11029,8 @@ impl Builder<'_, '_> {
                 self.dml_copy_marks(&up.source);
                 let mut c = self.node(&up.source);
                 UNDER_LOCK_ROWS.with(|u| u.set(u.get() - joined as usize));
+                // (The new values are of that node's list, and RETURNING's counted by its rows: setrefs.c.)
+                let saved = self.num_exec.replace(c.node.rows);
                 let t = &up.rules.table;
                 // (No row of it read: the name the statement gives it.)
                 let refname = target_scan(&up.source, t.oid)
@@ -11249,6 +11258,7 @@ impl Builder<'_, '_> {
                 } else {
                     n.children.push(c.node.child("Outer"));
                 }
+                self.num_exec = saved;
                 Built::passthrough(n, Vec::new())
             }
             Plan::Delete(dp) => {
@@ -11258,6 +11268,7 @@ impl Builder<'_, '_> {
                 self.dml_copy_marks(&dp.source);
                 let mut c = self.node(&dp.source);
                 UNDER_LOCK_ROWS.with(|u| u.set(u.get() - joined as usize));
+                let saved = self.num_exec.replace(c.node.rows);
                 let t = &dp.table;
                 let refname = target_scan(&dp.source, t.oid)
                     .map(|s| self.refname(s))
@@ -11361,6 +11372,7 @@ impl Builder<'_, '_> {
                 if t.foreign.is_some() {
                     self.foreign_delete_child(&mut n, dp, &refname);
                 }
+                self.num_exec = saved;
                 Built::passthrough(n, Vec::new())
             }
             Plan::Merge(mp) => {
@@ -11535,6 +11547,18 @@ impl Builder<'_, '_> {
                     n.details.push(Detail::Targets(targets));
                     n
                 };
+                // RETURNING's, over the joined row and merge_action().
+                let returning = &mp.returning[..];
+                let saved = self.num_exec.replace(c.node.rows);
+                if returning.iter().any(has_subselect) {
+                    let mut names = c.exported.clone();
+                    names.push(Name::same("MERGE_ACTION()"));
+                    let names = old_new_names(names, mp.old_new.as_ref(), t);
+                    for e in returning.iter().filter(|e| has_subselect(e)) {
+                        let _ = self.show(&old_new_rows(e, mp.old_new.as_ref()), &names, Cx::Upper);
+                    }
+                    n.subplans.append(&mut self.pending);
+                }
                 // The sub-selects the actions run are the ModifyTable's SubPlans: numbered as
                 // the planner preprocesses each action (its target list, then its qual), shown
                 // the quals' first.
@@ -11546,7 +11570,9 @@ impl Builder<'_, '_> {
                         subqueries_in(e, &mut sq);
                         !sq.is_empty()
                     };
+                    let rows = own_rows(returning, &c.node);
                     for a in &mp.actions {
+                        self.num_exec = Some(rows);
                         let start = self.pending.len();
                         let exprs: Vec<&Expr> = match &a.cmd {
                             MergeCmd::Update { sets, .. } => sets.iter().map(|(_, e)| e).collect(),
@@ -11558,6 +11584,7 @@ impl Builder<'_, '_> {
                         }
                         tlists.extend(self.pending.drain(start..));
                         if let Some(q) = a.cond.as_ref().filter(|q| sub(q)) {
+                            self.num_exec = Some(rows * 2.0);
                             let start = self.pending.len();
                             let _ = self.show(q, &c.exported, Cx::Upper);
                             quals.extend(self.pending.drain(start..));
@@ -11566,6 +11593,7 @@ impl Builder<'_, '_> {
                     n.subplans.extend(quals);
                     n.subplans.extend(tlists);
                 }
+                self.num_exec = saved;
                 n.details.push(Detail::MergeTuples(addr(&mp.source)));
                 n.children.push(c.node.child("Outer"));
                 Built::passthrough(n, Vec::new())
@@ -11582,6 +11610,7 @@ impl Builder<'_, '_> {
         refname: &str,
     ) {
         let names = self.table_names(t, refname);
+        let saved = self.num_exec.replace(1.0);
         for (_, e) in checks {
             let mut sq = Vec::new();
             subqueries_in(e, &mut sq);
@@ -11589,6 +11618,7 @@ impl Builder<'_, '_> {
                 let _ = self.show(e, &names, Cx::Upper);
             }
         }
+        self.num_exec = saved;
         n.subplans.append(&mut self.pending);
     }
 
@@ -11899,6 +11929,7 @@ impl Builder<'_, '_> {
         UNDER_LOCK_ROWS.with(|u| u.set(u.get() + joined as usize));
         self.dml_copy_marks(source);
         let mut app = self.node(source);
+        let saved = self.num_exec.replace(app.node.rows);
         UNDER_LOCK_ROWS.with(|u| u.set(u.get() - joined as usize));
         // VERBOSE, one member read over a join: the join computes the new values, then the
         // other relations' row marks, then the member's row identity (tableoid, ctid), which
@@ -12093,6 +12124,7 @@ impl Builder<'_, '_> {
             self.member_wholerows(&mut child, op, &rels, &refname);
         }
         n.children.push(child.child("Outer"));
+        self.num_exec = saved;
         Built::passthrough(n, Vec::new())
     }
 
@@ -24990,6 +25022,11 @@ pub fn cursor_plan(plan: &Arc<Plan>, hidden_rtes: usize, ctx: &ExecCtx, params: 
         backward: backward_ok(&root, &scans),
         scans: reached,
     }
+}
+
+/// The rows a ModifyTable over `child` gives: none without RETURNING.
+fn own_rows(returning: &[Expr], child: &ExNode) -> f64 {
+    if returning.is_empty() { 0.0 } else { child.rows }
 }
 
 /// RETURNING's row with OLD and NEW (`exec::dml::with_old_new`): `base` padded to its
