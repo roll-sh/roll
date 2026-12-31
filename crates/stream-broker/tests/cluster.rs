@@ -546,8 +546,8 @@ async fn who_comes_while_the_owner_is_silent_is_served_by_the_next(kind: Kind) {
 }
 
 /// Draining the owner hands the stream to another node while an idempotent producer keeps going, for as
-/// long as the drain takes and on to the next owner: it reconnects, nothing fails, nothing is lost or
-/// written twice. Whatever went wrong, what's there is read back before the test says so.
+/// long as the drain takes and on to the next owner: the handoff isn't cut short, the producer reconnects,
+/// nothing fails, nothing is lost or written twice. Whatever went wrong, what's there is read back before the test says so.
 async fn a_drain_hands_off_with_only_a_reconnect(kind: Kind) {
     let Some(f) = Fleet::new(kind, "drain") else { return };
     let nodes = f.nodes(&["a", "b", "c"]).await;
@@ -571,7 +571,10 @@ async fn a_drain_hands_off_with_only_a_reconnect(kind: Kind) {
     let ok = || p.context().ok.load(Ordering::Relaxed);
     // Drain in the middle of the traffic.
     eventually("records flowing", T, || ok() >= 150).await;
+    let (before, began) = (owner.cluster.stats(), Instant::now());
     owner.cluster.drain(Duration::from_secs(20)).await;
+    let (took, after) = (began.elapsed(), owner.cluster.stats());
+    let (handed, cut_short) = (after.handoffs - before.handoffs, after.handoff_failures - before.handoff_failures);
     let moved = within(T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
     let by_then = ok();
     let went_on = within(T, || ok() >= by_then + 150).await;
@@ -586,8 +589,8 @@ async fn a_drain_hands_off_with_only_a_reconnect(kind: Kind) {
     let (lost, twice) = (which(|n| *n == 0), which(|n| *n > 1));
     let in_order = got.iter().enumerate().all(|(at, (offset, i))| (*offset, *i) == (at as i64, at));
     assert!(
-        moved && went_on && flushed.is_ok() && (ok, failed) == (sent, 0) && got.len() == sent && in_order,
-        "another owner: {moved}, records went on there: {went_on}, flushed: {flushed:?}; {sent} sent, {ok} acknowledged, {failed} failed; {} read back, in order: {in_order}, not there: {lost:?}, more than once: {twice:?}",
+        handed >= 1 && cut_short == 0 && moved && went_on && flushed.is_ok() && (ok, failed) == (sent, 0) && got.len() == sent && in_order,
+        "drained in {took:?}: {handed} handed over, {cut_short} cut short; another owner: {moved}, records went on there: {went_on}, flushed: {flushed:?}; {sent} sent, {ok} acknowledged, {failed} failed; {} read back, in order: {in_order}, not there: {lost:?}, more than once: {twice:?}",
         got.len()
     );
 }
