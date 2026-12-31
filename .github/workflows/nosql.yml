@@ -22,6 +22,7 @@ env:
 jobs:
   # What `scripts/test-nosql.sh --force --unit` runs, in parts side by side, each on a machine of its
   # own: in one job it doesn't end within an hour without a cache. A check added there goes here too.
+  # The tests go on after a red one (`--no-fail-fast`), so that it hides no other.
   unit:
     name: unit (${{ matrix.part }})
     strategy:
@@ -35,11 +36,11 @@ jobs:
               cargo clippy $CRATES --all-targets --all-features -- -D warnings
               cargo clippy -p rolld -p roll-cli --all-targets -- -D warnings
           - part: crates
-            run: cargo test $CRATES --all-features
+            run: cargo test --no-fail-fast $CRATES --all-features
           - part: cli
-            run: cargo test -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+            run: cargo test --no-fail-fast -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
           - part: rolld
-            run: cargo test -p rolld --test nosql
+            run: cargo test --no-fail-fast -p rolld --test nosql
     runs-on: ubuntu-latest
     # Without a cache the longest part takes about half of this.
     timeout-minutes: 60
@@ -133,14 +134,16 @@ jobs:
         include:
           - part: crates
             run: |
-              cargo test -p nosql-storage
-              cargo test -p nosql-server --test node --test rest --test http --test alternator --test drivers
-              cargo test -p nosql-alternator --tests
-              cargo test -p nosql-control --tests
+              failed=0
+              cargo test --no-fail-fast -p nosql-storage || failed=1
+              cargo test --no-fail-fast -p nosql-server --test node --test rest --test http --test alternator --test drivers || failed=1
+              cargo test --no-fail-fast -p nosql-alternator --tests || failed=1
+              cargo test --no-fail-fast -p nosql-control --tests || failed=1
+              exit $failed
           - part: cli
-            run: cargo test -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
+            run: cargo test --no-fail-fast -p roll-cli --features roll-server-tests --test nosql_api --test cqlsh_roll
           - part: rolld
-            run: cargo test -p rolld --test nosql
+            run: cargo test --no-fail-fast -p rolld --test nosql
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:

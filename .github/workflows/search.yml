@@ -27,6 +27,7 @@ env:
 jobs:
   # What `scripts/test-search.sh --force --unit` runs, in parts side by side, each on a machine of its
   # own: in one job it doesn't end within an hour without a cache. A check added there goes here too.
+  # The tests go on after a red one (`--no-fail-fast`), so that it hides no other.
   unit:
     name: unit (${{ matrix.part }})
     strategy:
@@ -38,11 +39,11 @@ jobs:
           - part: clippy
             run: cargo clippy $CRATES -p rolld -p roll-cli --all-targets -- -D warnings
           - part: crates
-            run: cargo test $CRATES
+            run: cargo test --no-fail-fast $CRATES
           - part: rolld
-            run: cargo test -p rolld --bins --test node --test auth
+            run: cargo test --no-fail-fast -p rolld --bins --test node --test auth
           - part: cli
-            run: cargo test -p roll-cli --bins --test search
+            run: cargo test --no-fail-fast -p roll-cli --bins --test search
     runs-on: ubuntu-latest
     # Without a cache the longest part takes about half of this.
     timeout-minutes: 60
@@ -198,7 +199,7 @@ jobs:
           for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && break; sleep 1; done
           docker exec seaweed sh -c 'echo "s3.bucket.create -name roll-e2e" | weed shell'
       - name: Storage, server and control plane on S3
-        run: cargo test -p search-store -p search-server -p search-control
+        run: cargo test --no-fail-fast -p search-store -p search-server -p search-control
 
   # A failed nightly opens an issue, or comments on the one already open, so nobody has to watch
   # the Actions tab.
