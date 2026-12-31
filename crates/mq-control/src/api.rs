@@ -503,8 +503,12 @@ async fn issue_credentials(
     capable: Option<axum::Extension<roll_auth::Capable>>,
     body: Option<Json<CredentialsBody>>,
 ) -> ApiResult {
-    if !c.broker.vhost_exists(&name) {
+    let Some((vhost, _)) = c.broker.vhost_infos().into_iter().find(|(vh, _)| vh.name == name) else {
         return Err(ApiError::not_found(format!("no vhost '{name}'")));
+    };
+    // (Whoever sets one up again would have it for a few minutes.)
+    if vhost.deleting.is_some() {
+        return Err(ApiError::new(StatusCode::CONFLICT, format!("vhost '{name}' is being deleted")));
     }
     let user = body.and_then(|b| b.0.user).unwrap_or_else(|| name.clone());
     if grant.is_some() {

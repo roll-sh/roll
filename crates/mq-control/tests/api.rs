@@ -319,4 +319,15 @@ async fn a_vhost_knows_its_maker_and_takes_its_own_user_with_it() {
     assert_eq!(made_by(&api, "three").as_deref(), Some("operator"));
     let (status, e) = api.send(reqwest::Method::POST, "/v1/queues/vhosts", json!({ "name": "vh_3" })).await;
     assert_eq!(status, 400, "{e}");
+
+    // One whose deletion was cut short is still there, but nobody makes it, deletes it or gets a password for it.
+    let b = &api.control.broker;
+    let mut row = b.meta.get("vhost", "three").await.unwrap().unwrap();
+    row["deleting"] = mq_core::now_ms().into();
+    b.meta.put("vhost", "three", &row).await.unwrap();
+    b.apply_change("vhost", "three").await.unwrap();
+    for (method, path) in [(reqwest::Method::POST, "/v1/queues/vhosts"), (reqwest::Method::DELETE, "/v1/queues/vhosts/three"), (reqwest::Method::POST, "/v1/queues/vhosts/three/credentials")] {
+        let (status, e) = api.send(method, path, json!({ "name": "three" })).await;
+        assert_eq!(status, 409, "{path}: {e}");
+    }
 }
