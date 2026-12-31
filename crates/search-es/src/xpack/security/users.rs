@@ -100,10 +100,22 @@ fn check_password(cluster: &Cluster, user: &str, password: &str, stored: &str) -
     check_password_with(cluster, user, password, stored, super::verify_password)
 }
 
+/// Whether this password was right before: it isn't hashed again.
+pub(super) fn is_verified(cluster: &Cluster, user: &str, password: &str, stored: &str) -> bool {
+    cluster.xpack.verified.lock().contains(&super::digest(&[user.as_bytes(), password.as_bytes(), stored.as_bytes()]))
+}
+
+/// The hash a user's password is checked against ([`authenticate_password`]).
+pub(super) fn stored_password(cluster: &Cluster, user: &str) -> Option<String> {
+    let st = cluster.state();
+    let kept = if is_reserved(user) { RESERVED } else { USERS };
+    st.metadata.xpack.get(kept, user)?.get("password_hash").and_then(Value::as_str).map(str::to_string)
+}
+
 /// [`check_password`] with a verifier of the stored hash's format.
 pub(super) fn check_password_with(cluster: &Cluster, user: &str, password: &str, stored: &str, verify: fn(&str, &str) -> bool) -> bool {
     let key = super::digest(&[user.as_bytes(), password.as_bytes(), stored.as_bytes()]);
-    if cluster.xpack.verified.lock().contains(&key) {
+    if is_verified(cluster, user, password, stored) {
         return true;
     }
     if !verify(password, stored) {

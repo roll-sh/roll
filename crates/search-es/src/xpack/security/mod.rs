@@ -514,6 +514,20 @@ pub fn authenticate_native(cluster: &Cluster, header: &str, client_auth: Option<
     None
 }
 
+/// Whether [`authenticate_native`] makes a slow hash for these credentials: they name a user who has a password, and this one wasn't
+/// right before. Whoever asks for people nobody knows bounds how many do so at once.
+pub fn costs_a_hash(cluster: &Cluster, header: &str) -> bool {
+    let basic = || {
+        let (scheme, value) = header.trim().split_once(' ')?;
+        let text = scheme.eq_ignore_ascii_case("basic").then(|| b64_decode(value.trim()).ok()).flatten()?;
+        let text = String::from_utf8(text).ok()?;
+        let (user, password) = text.split_once(':')?;
+        let stored = if cluster.dialect == crate::cluster::Dialect::OpenSearch { opensearch::stored_password(cluster, user) } else { users::stored_password(cluster, user) }?;
+        Some(!users::is_verified(cluster, user, password, &stored))
+    };
+    basic().unwrap_or(false)
+}
+
 /// [`authenticate_native`] for a linked remote cluster's request (`access`: its remote access
 /// header): a `cross_cluster` key of this cluster only.
 pub fn authenticate_native_link(cluster: &Cluster, header: &str, access: &str) -> Option<Principal> {

@@ -498,6 +498,8 @@ pub struct Node {
     /// search always finds the rest ([`NodeConfig::max_running`]). Granted round-robin by cluster, so one cluster alone may
     /// hold all but one of them and several writing share them evenly.
     fair_write: Option<Arc<FairScheduler>>,
+    /// Checks of passwords that have to be hashed.
+    passwords: crate::passwords::Passwords,
     leases: OnceLock<Arc<dyn Leases>>,
     /// Spec updates that arrived while their cluster was loading ([`Node::update_spec`]).
     pending_specs: Mutex<HashMap<String, ClusterSpec>>,
@@ -1390,6 +1392,10 @@ pub fn billable(dialect: Dialect, method: &str, uri: &str) -> bool {
     !(method.eq_ignore_ascii_case("DELETE") || search_es::rest::reads_only(dialect, method, uri))
 }
 
+fn too_many_passwords(later: crate::passwords::Later, dialect: Dialect) -> Refused {
+    Refused::Throttled(Rejected { error: EsError::too_many_requests("too many passwords are being checked, try again later"), dialect }, later.0)
+}
+
 /// A cluster at its spend cap takes no billable work ([`ClusterSpec::spend_capped`]), checked
 /// before it wakes: every request of its clients and of clusters linked to it is refused with 429
 /// and why, and roll's own in-process requests are refused when [`billable`] unless they only
@@ -1501,6 +1507,7 @@ impl Node {
             // the slots allow it, so one cluster's writes always leave another a slot (a 2-vCPU
             // node: 4 running, 2 for writes, as before writes were work-conserving).
             fair_write: (running != usize::MAX && running >= 2).then(|| FairScheduler::new((running / 4).max(2).min(running / 2))),
+            passwords: Default::default(),
             cfg,
             hooks,
             clusters: parking_lot::RwLock::new(HashMap::new()),
@@ -2951,7 +2958,8 @@ impl Node {
             {
                 // A `jwt` realm's keys, fetched first if due (authentication never fetches).
                 search_es::xpack::security::jwt::prepare(&loaded.cluster, native.as_deref()).await;
-                let k = match native_principal(&loaded).map(|p| browser_key(&loaded, &p, req)) {
+                let principal = self.in_turn(&loaded, native.as_deref(), origin, || native_principal(&loaded)).await?;
+                let k = match principal.map(|p| browser_key(&loaded, &p, req)) {
                     Some(Ok(k)) => k,
                     refused => {
                         count_browser_refusal(&loaded, &presented, Some(c), refused, req, origin);
@@ -3014,6 +3022,10 @@ impl Node {
                 }));
         spend_cap(&spec, req, origin, link.is_some(), verified, failed)?;
         let dialect = spec.dialect;
+        // An address whose passwords aren't checked for now wakes nothing with another.
+        if via_native && matches!(presented, Presented::Basic { .. }) {
+            self.passwords.may(origin).map_err(|l| too_many_passwords(l, dialect))?;
+        }
         loop {
             let loaded = self.open(spec.clone()).await.map_err(|e| {
                 let error = match e.downcast_ref::<OpenError>() {
@@ -3028,7 +3040,8 @@ impl Node {
             let mut key_limit = None;
             if via_native {
                 search_es::xpack::security::jwt::prepare(&loaded.cluster, native.as_deref()).await;
-                let k = match native_principal(&loaded).map(|p| browser_key(&loaded, &p, req)) {
+                let principal = self.in_turn(&loaded, native.as_deref(), origin, || native_principal(&loaded)).await?;
+                let k = match principal.map(|p| browser_key(&loaded, &p, req)) {
                     Some(Ok(k)) => k,
                     refused => {
                         count_browser_refusal(&loaded, &presented, claim.as_ref(), refused, req, origin);
@@ -3053,6 +3066,19 @@ impl Node {
                 Err(()) => tokio::task::yield_now().await,
             }
         }
+    }
+
+    /// `f`, which finds who the cluster's own credentials `native` are: once it's its turn if it has to hash a password.
+    async fn in_turn<T>(&self, loaded: &Loaded, native: Option<&str>, origin: Origin, f: impl FnOnce() -> Option<T>) -> Result<Option<T>, Refused> {
+        if !native.is_some_and(|h| search_es::xpack::security::costs_a_hash(&loaded.cluster, h)) {
+            return Ok(f());
+        }
+        let turn = self.passwords.check(&loaded.name, origin).await.map_err(|l| too_many_passwords(l, loaded.spec().dialect))?;
+        let who = turn.run(f);
+        if who.is_none() {
+            turn.refused();
+        }
+        Ok(who)
     }
 
     /// Records in cluster `name`'s audit log that the node refused `req`'s credentials: as the

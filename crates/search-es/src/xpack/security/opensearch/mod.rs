@@ -240,6 +240,11 @@ pub fn authenticate_password(cluster: &Cluster, user: &str, password: &str, nati
     super::users::check_password_with(cluster, user, password, hash, verify_hash).then(|| principal_of(&st, user, &u, false))
 }
 
+/// The hash an internal user's password is checked against.
+pub(super) fn stored_password(cluster: &Cluster, user: &str) -> Option<String> {
+    entry(&cluster.state(), Kind::Users, user)?.get("hash").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string)
+}
+
 /// Whether an internal user is a link's ([`REMOTE_LINK_ATTRIBUTE`]): it never signs in or is run
 /// as, as Elasticsearch never takes a `cross_cluster` key from a REST client.
 fn is_link_user(u: &Value) -> bool {
