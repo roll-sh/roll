@@ -79,6 +79,9 @@ export function Price() {
           <p className="mt-10 text-[16px] text-muted sm:text-[18px]">
             The same month on E2B and GitHub: <b className="font-medium text-fg tabular-nums">{usd(elsewhere)}</b>
           </p>
+          <p className="mt-2 max-w-lg text-[14px] text-pretty text-muted">
+            Databases and AI models aren’t in this.{hours === HOURS_A_MONTH && " Awake all month needs Pro, $20 a month with $20 of usage included."}
+          </p>
         </div>
 
         <div className="hn-till" data-in={seen || reduced || undefined}>
