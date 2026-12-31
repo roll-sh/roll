@@ -1903,6 +1903,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         tracing::error!("some roll code MCP calls' audit rows weren't written before shutdown");
         unstored.get_or_insert_with(|| anyhow::anyhow!("some roll code MCP calls' audit rows weren't written"));
     }
+    logs::stop_ends();
     info!("shut down");
     ended?;
     unstored.map_or(Ok(()), Err)
@@ -2023,6 +2024,7 @@ const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
+    logs::stop_begins(cluster.node_id());
     if handover {
         info!("handing over to the next process on this node");
         let _ = hand.send(true);
