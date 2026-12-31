@@ -9,7 +9,7 @@
 //! takeable once its `expires_at` passed on that clock, and the statement that takes it checks
 //! that itself.
 
-use super::{Backend, Confirmed, Holder, Member, Registration, Timing};
+use super::{Backend, Confirmed, Holder, LATEST, Member, Registration, Timing};
 use crate::{Error, Node, Result, clock};
 use code_sql::{Conn, Db, Isolation, OptionalExtension, params};
 use parking_lot::Mutex;
@@ -87,16 +87,18 @@ impl Sql {
                  RETURNING key, epoch"
             ),
             // The compare-and-swap: insert, or take over a row that expired (on the database's
-            // clock) or is already ours; the epoch goes up when the holder changes. Only this
+            // clock) or is already ours; the epoch goes up when the holder changes, or takes it again
+            // after it expired or was released ([`super::next_epoch`], by the database's clock). Only this
             // incarnation of the node may take leases (a superseded process with the same pinned
             // id can't). Returns no row if the CAS lost.
             // ?1 key, ?2 id, ?3 lease_ttl ms, ?4 started_at
             acquire: format!(
                 "INSERT INTO code_leases (key, node_id, epoch, expires_at) \
-                 SELECT CAST(?1 AS TEXT), CAST(?2 AS TEXT), 1, {now} + CAST(?3 AS BIGINT) \
+                 SELECT CAST(?1 AS TEXT), CAST(?2 AS TEXT), CASE WHEN {now} < {LATEST} THEN {now} ELSE {LATEST} END, {now} + CAST(?3 AS BIGINT) \
                  WHERE EXISTS (SELECT 1 FROM code_nodes WHERE id = ?2 AND started_at = CAST(?4 AS BIGINT)) \
                  ON CONFLICT (key) DO UPDATE SET \
-                   epoch = CASE WHEN code_leases.node_id = excluded.node_id THEN code_leases.epoch ELSE code_leases.epoch + 1 END, \
+                   epoch = CASE WHEN code_leases.node_id = excluded.node_id AND code_leases.expires_at > {now} THEN code_leases.epoch \
+                     WHEN code_leases.epoch + 1 > excluded.epoch THEN code_leases.epoch + 1 ELSE excluded.epoch END, \
                    node_id = excluded.node_id, \
                    expires_at = excluded.expires_at \
                  WHERE code_leases.expires_at <= {now} OR code_leases.node_id = excluded.node_id \

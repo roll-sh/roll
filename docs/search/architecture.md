@@ -1870,7 +1870,8 @@ applies: every cluster is this node's.
   `epoch = 1 + the highest marker present` (only the lease holder does this, so two nodes never
   pick the same epoch); every manifest, cluster state and WAL batch carries the epoch, and a node
   whose epoch is below the newest marker gets `Fenced` and stops acknowledging. roll-cluster's own
-  epochs aren't used: they restart at 1 after `release_if_idle` deletes the lease row.
+  epochs aren't used: after `release_if_idle` deletes the lease row they go by the time alone, which two
+  nodes may see a second apart.
 - **Acknowledgements** wait for the WAL batch in object storage (`--search-sync-objects`, on by
   default on a fleet) and for a valid guard (`Guard::is_valid`) at the moment of the ack.
 - **Catalog**: the shared system database (`ROLL_SYSTEM_DATABASE`, schema `search`), through

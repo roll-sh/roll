@@ -27,6 +27,8 @@ on_every_backend!(
     draining_hands_everything_over,
     a_held_node_takes_nothing_until_it_serves,
     a_pinned_node_id_waits_for_its_previous_incarnation,
+    a_number_is_higher_than_all_before_whatever_the_record_says,
+    a_lease_without_a_number_costs_no_other,
 );
 
 fn rt() -> tokio::runtime::Runtime {
@@ -40,6 +42,7 @@ fn every_node_routes_a_key_to_the_same_owner(kind: Kind) {
     let nodes = [env.join("a"), env.join("b"), env.join("c")];
     converge(&nodes);
     let keys: Vec<String> = (0..12).map(|i| format!("repo_{i}")).collect();
+    let mut numbers = HashMap::new();
     for key in &keys {
         let want = placement::rendezvous(key, ["a", "b", "c"]).unwrap();
         // A node that isn't the owner points at the preferred node.
@@ -49,10 +52,12 @@ fn every_node_routes_a_key_to_the_same_owner(kind: Kind) {
             r => panic!("{key}: {r:?}"),
         }
         let owner = nodes.iter().find(|n| n.node_id() == want).unwrap();
-        assert!(matches!(owner.route(key).unwrap(), Route::Local(_)));
+        let Route::Local(first) = owner.route(key).unwrap() else { panic!("{key}: not its owner's") };
+        assert!(is_new(first.epoch()), "{key}: {}", first.epoch());
+        numbers.insert(key, first.epoch());
         for n in &nodes {
             match n.route(key).unwrap() {
-                Route::Local(g) => assert_eq!((n.node_id(), g.epoch()), (want, 1)),
+                Route::Local(g) => assert_eq!((n.node_id(), g.epoch()), (want, first.epoch())),
                 Route::Forward(o) => assert_eq!(o.id, want),
                 r => panic!("{key}: {r:?}"),
             }
@@ -61,12 +66,12 @@ fn every_node_routes_a_key_to_the_same_owner(kind: Kind) {
     std::thread::sleep(nodes[0].config().rebalance_every * 2);
     for key in &keys {
         let want = placement::rendezvous(key, ["a", "b", "c"]).unwrap();
-        assert_eq!(record(&nodes[0], key), Some((want.to_string(), 1)), "{key}");
+        assert_eq!(record(&nodes[0], key), Some((want.to_string(), numbers[key])), "{key}");
         assert!(nodes.iter().all(|n| n.owns(key) == (n.node_id() == want)), "{key}");
     }
 }
 
-/// Contenders race for one key: exactly one wins each round, and the epoch goes up by one each
+/// Contenders race for one key: exactly one wins each round, and the epoch goes up each
 /// time the holder changes (not when the holder takes it again).
 fn exactly_one_contender_wins(kind: Kind) {
     let Some(env) = Env::new(kind, "race") else { return };
@@ -79,6 +84,7 @@ fn exactly_one_contender_wins(kind: Kind) {
     };
     let nodes: Vec<Arc<Cluster>> = (0..4).map(|i| quiet(&format!("n{i}"))).collect();
     let mut alive: Vec<usize> = (0..4).collect();
+    let mut last = 0;
     for round in 0..3 {
         let barrier = Barrier::new(alive.len());
         let results: Vec<(usize, Option<i64>)> = std::thread::scope(|s| {
@@ -97,7 +103,8 @@ fn exactly_one_contender_wins(kind: Kind) {
         let winners: Vec<&(usize, Option<i64>)> = results.iter().filter(|(_, e)| e.is_some()).collect();
         assert_eq!(winners.len(), 1, "round {round}: {results:?}");
         let (w, epoch) = (winners[0].0, winners[0].1.unwrap());
-        assert_eq!(epoch, round + 1, "round {round}: a new holder bumps the epoch by one");
+        assert!(epoch > last && is_new(epoch), "round {round}: a new holder has a higher epoch: {last}, {epoch}");
+        last = epoch;
         for &i in &alive {
             assert_eq!(nodes[i].owns("repo"), i == w, "round {round}: node n{i}");
         }
@@ -122,6 +129,7 @@ fn a_dead_nodes_keys_move_to_their_preferred_live_node(kind: Kind) {
     for k in &keys {
         assert!(matches!(a.route(k).unwrap(), Route::Local(_)));
     }
+    let had: Vec<i64> = keys.iter().map(|k| a.epoch(k).unwrap()).collect();
     // Let a renewal go through, then freeze a (its threads stop; the watchdog fences it).
     std::thread::sleep(a.config().renew_every * 2);
     let spans = Spans::watch(&[a.clone(), b.clone(), c.clone()], &keys[0]);
@@ -140,9 +148,10 @@ fn a_dead_nodes_keys_move_to_their_preferred_live_node(kind: Kind) {
     let cfg = a.config();
     let bound = cfg.lease_ttl + cfg.heartbeat + cfg.sweep_every + Duration::from_secs(1);
     assert!(taken - frozen <= bound, "taken {:?} after the freeze; a lease and a sweep is {bound:?}", taken - frozen);
-    for k in &keys {
+    for (k, had) in keys.iter().zip(had) {
         let want = placement::rendezvous(k, ["b", "c"]).unwrap();
-        assert_eq!(record(&b, k), Some((want.to_string(), 2)), "{k} went to its preferred live node");
+        let (holder, epoch) = record(&b, k).unwrap();
+        assert!(holder == want && epoch > had, "{k} went to its preferred live node: {holder}, {had}, {epoch}");
         let new = if want == "b" { &b } else { &c };
         assert_eq!(new.unheld(k), Some(false), "a may still be finishing something for {k}");
     }
@@ -177,7 +186,8 @@ fn a_node_cut_off_from_the_backend_fences_itself_first_and_recovers(kind: Kind) 
         got.extend(drain_events(&mut events));
         got.len() >= 2
     }));
-    assert_eq!(got, vec![Ownership::Acquired { key: key.clone(), epoch: 1 }, Ownership::Lost { key: key.clone() }]);
+    let [Ownership::Acquired { key: acquired, epoch: first }, Ownership::Lost { key: lost }] = &got[..] else { panic!("{got:?}") };
+    assert!(*acquired == key && *lost == key, "{got:?}");
     assert!(eventually(Duration::from_secs(15), || b.owns(&key)), "b never took over");
 
     a.fault_db(false);
@@ -185,7 +195,8 @@ fn a_node_cut_off_from_the_backend_fences_itself_first_and_recovers(kind: Kind) 
     assert!(eventually(Duration::from_secs(2), || a.is_healthy()));
     assert!(!b.owns(&key));
     spans.stop();
-    assert_eq!(drain_events(&mut events), vec![Ownership::Acquired { key: key.clone(), epoch: 3 }]);
+    let back = drain_events(&mut events);
+    assert!(matches!(&back[..], [Ownership::Acquired { key: k, epoch }] if *k == key && epoch > first), "{first}, {back:?}");
 }
 
 /// Draining hands every key to the remaining nodes, each taken by its new preferred node soon
@@ -200,6 +211,7 @@ fn draining_hands_everything_over(kind: Kind) {
         let owner = placement::rendezvous(k, ["a", "b", "c"]).unwrap();
         assert!(matches!(nodes[owner].route(k).unwrap(), Route::Local(_)), "{k}");
     }
+    let numbers: HashMap<&String, i64> = keys.iter().map(|k| (k, record(&nodes["a"], k).unwrap().1)).collect();
     let a = nodes["a"].clone();
     let a_keys: Vec<String> = keys.iter().filter(|k| a.owns(k)).cloned().collect();
     assert!(a_keys.len() >= 4, "{}", a_keys.len());
@@ -213,11 +225,12 @@ fn draining_hands_everything_over(kind: Kind) {
     assert!(took < a.config().lease_ttl * 2, "released keys are taken at once, not after they'd have expired: {took:?}");
     for k in &a_keys {
         let want = placement::rendezvous(k, ["b", "c"]).unwrap();
-        assert_eq!(record(&nodes["b"], k), Some((want.to_string(), 2)), "{k}");
+        let (holder, epoch) = record(&nodes["b"], k).unwrap();
+        assert!(holder == want && epoch > numbers[k], "{k}: {holder}, {}, {epoch}", numbers[k]);
         assert_eq!(nodes[want].unheld(k), Some(false), "{k}: handed over, which says nothing of what a still does");
     }
     for k in keys.iter().filter(|k| !a_keys.contains(k)) {
-        assert_eq!(record(&nodes["b"], k).unwrap().1, 1, "{k} didn't move");
+        assert_eq!(record(&nodes["b"], k).unwrap().1, numbers[k], "{k} didn't move");
         assert!(nodes.values().any(|n| n.unheld(k) == Some(true)), "{k}: nobody had it before");
     }
     let s = a.stats();
@@ -263,7 +276,7 @@ fn a_held_node_takes_nothing_until_it_serves(kind: Kind) {
 fn a_pinned_node_id_waits_for_its_previous_incarnation(kind: Kind) {
     let Some(env) = Env::new(kind, "pinned") else { return };
     let a1 = env.join("a");
-    assert_eq!(a1.acquire("k").unwrap(), Some(1));
+    let first = a1.acquire("k").unwrap().unwrap();
     let started = Instant::now();
     let err = Cluster::join(env.backend(), env.config("a")).unwrap_err();
     assert!(matches!(err, Error::NodeIdInUse(_)), "{err}");
@@ -272,7 +285,8 @@ fn a_pinned_node_id_waits_for_its_previous_incarnation(kind: Kind) {
     a1.fault_freeze(true);
     let a2 = env.join("a");
     assert!(eventually(Duration::from_secs(15), || a2.owns("k")));
-    assert_eq!((a2.epoch("k"), a2.unheld("k")), (Some(2), Some(false)), "a new incarnation is a new holder");
+    let second = a2.epoch("k").unwrap();
+    assert!(second > first && a2.unheld("k") == Some(false), "a new incarnation is a new holder: {first}, {second}");
     assert!(!a1.owns("k"));
 
     a1.fault_freeze(false);
@@ -280,9 +294,72 @@ fn a_pinned_node_id_waits_for_its_previous_incarnation(kind: Kind) {
     assert_eq!(a1.acquire("other").unwrap(), None, "the replaced process can't take leases");
     std::thread::sleep(a2.config().lease_ttl);
     assert!(a2.owns("k") && a2.is_healthy());
-    assert_eq!(record(&a2, "k").unwrap().1, 2);
+    assert_eq!(record(&a2, "k").unwrap().1, second);
     drop(a1);
     // The old process leaving doesn't remove the new one.
     std::thread::sleep(a2.config().heartbeat * 3);
     assert!(a2.is_healthy() && a2.nodes().iter().any(|n| n.id == "a"));
+}
+
+/// Nodes that move a key only when they're told to.
+fn quiet(env: &Env, id: &str) -> Arc<Cluster> {
+    let mut c = env.config(id);
+    c.sweep_every = Duration::from_secs(60);
+    c.rebalance_every = Duration::from_secs(60);
+    env.join_with(c)
+}
+
+/// Products store a lease's number and refuse a lower one. So with every new holder it's higher than all before: also if the key was
+/// given up for good, if the record is of an older copy, or if somebody's clock was ahead.
+fn a_number_is_higher_than_all_before_whatever_the_record_says(kind: Kind) {
+    let Some(env) = Env::new(kind, "numbers") else { return };
+    let a = quiet(&env, "a");
+    let first = a.acquire("k").unwrap().unwrap();
+    assert!(is_new(first), "{first}");
+    assert!(a.retire("k"));
+    assert!(eventually(Duration::from_secs(10), || record(&a, "k").is_none()), "it's given up");
+    let again = a.acquire("k").unwrap().unwrap();
+    assert!(again > first, "{first}, {again}");
+    let ahead = now_ms() + 3_600_000;
+    let (mut holder, mut last) = (a, again);
+    // As versions before counted; as far ahead as an hour; and one that ends in zeros, which a store of decimals could shorten.
+    for (i, (said, next)) in [(1, None), (40, None), (ahead, Some(ahead + 1)), (2_000_000_000_000, Some(2_000_000_000_001))].into_iter().enumerate() {
+        holder.leave();
+        env.set_epoch("k", Some(said));
+        // Then only the time counts, and two nodes may see DynamoDB's up to a second apart: its answers name whole seconds.
+        std::thread::sleep(Duration::from_millis(if kind == Kind::DynamoDb { 1_100 } else { 5 }));
+        // (It may take the lease by itself as soon as it's there.)
+        let b = quiet(&env, &format!("b{i}"));
+        let mut got = None;
+        assert!(eventually(Duration::from_secs(10), || {
+            got = b.acquire("k").unwrap();
+            got.is_some()
+        }));
+        let got = got.unwrap();
+        match next {
+            Some(next) => assert_eq!(got, next, "one more than {said}"),
+            None => assert!(got > last && is_new(got), "after {said}: {last}, {got}"),
+        }
+        assert_eq!(record(&b, "k").unwrap(), (format!("b{i}"), got));
+        (holder, last) = (b, got);
+    }
+}
+
+/// A record whose number can't be read: nobody takes that lease, and whoever comes across it keeps the others.
+fn a_lease_without_a_number_costs_no_other(kind: Kind) {
+    // (The others' columns take nothing else.)
+    if kind != Kind::DynamoDb {
+        return;
+    }
+    let Some(env) = Env::new(kind, "nonumber") else { return };
+    let a = quiet(&env, "a");
+    assert!(a.acquire("bad").unwrap().is_some() && a.acquire("good").unwrap().is_some());
+    a.leave();
+    env.set_epoch("bad", None);
+    let b = quiet(&env, "b");
+    assert!(eventually(Duration::from_secs(10), || b.acquire("good").unwrap().is_some()));
+    assert_eq!(b.acquire("bad").unwrap(), None);
+    std::thread::sleep(b.config().lease_ttl * 2);
+    assert!(b.owns("good") && b.is_healthy() && !b.owns("bad"));
+    assert!(b.acquire("other").unwrap().is_some());
 }

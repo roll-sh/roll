@@ -2489,3 +2489,72 @@ fn a_queues_numbers_are_right_on_every_node() {
         }
     });
 }
+
+/// The leases' store was made anew, so nobody knows how often a queue had changed hands. It opens at once all the same, with what was in
+/// it, and an owner of before that still runs can confirm nothing any more.
+#[test]
+fn a_queue_opens_after_the_lease_store_was_made_anew() {
+    let env = Env::memory();
+    let client = Runtime::new().unwrap();
+    let mut old = Node::start(&env, "old0");
+    client.block_on(async {
+        let (_c, ch) = channel(&old.url).await;
+        declare(&ch, "jobs").await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&ch, "jobs", 0..10).await.len(), 10);
+    });
+    let next = Node::start(&env, "old1");
+    old.kill();
+    old = next;
+    client.block_on(wait_until("the next one has it", Duration::from_secs(20), async || old.owns("jobs")));
+    let anew = Env { leases: Leases::Memory(MemoryStore::new()), meta: env.meta.clone(), objects: env.objects.clone(), logs: None, handoff: None, lease: None };
+    let new = Node::start(&anew, "new");
+    client.block_on(async {
+        wait_until("it's open on the new one", Duration::from_secs(5), async || new.owns("jobs")).await;
+        let (_c, ch) = channel(&new.url).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&ch, "jobs", 10..15).await.len(), 5);
+        let (_o, late) = channel(&old.url).await;
+        late.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&late, "jobs", 100..101).await, Vec::<u32>::new(), "the old owner has nothing to say any more");
+        let seen = consume_ids(&new.url, "jobs", 15, Duration::from_secs(20)).await;
+        assert_eq!(seen, (0..15).collect(), "all that was confirmed");
+    });
+}
+
+/// The same after some node's clock was six seconds ahead: the queue's log knows a higher number than the time. It stays closed, and nobody
+/// is told that a message is stored, until the time has caught up and the lease has gone to somebody else once more. Then all is there.
+#[test]
+fn a_queue_whose_last_owner_was_ahead_of_the_time_opens_once_that_has_come() {
+    let env = Env::memory();
+    let Leases::Memory(store) = &env.leases else { panic!() };
+    let client = Runtime::new().unwrap();
+    let mut first = Node::start(&env, "old0");
+    client.block_on(async {
+        let (_c, ch) = channel(&first.url).await;
+        declare(&ch, "jobs").await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&ch, "jobs", 0..10).await.len(), 10);
+    });
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let ahead = now() + 6_000;
+    store.fault_epoch(&mq_cluster::queue_key("/", "jobs", 0), ahead);
+    let mut old = Node::start(&env, "old1");
+    first.kill();
+    client.block_on(async {
+        wait_until("the next one has it", Duration::from_secs(5), async || old.owns("jobs")).await;
+        assert_eq!(old.nodes.epoch(&mq_cluster::queue_key("/", "jobs", 0)), Some(ahead + 1));
+    });
+    old.kill();
+    let anew = Env { leases: Leases::Memory(MemoryStore::new()), meta: env.meta.clone(), objects: env.objects.clone(), logs: None, handoff: None, lease: None };
+    let mut early = Node::start(&anew, "early");
+    client.block_on(async {
+        tokio::time::sleep(Duration::from_millis(ahead.saturating_sub(now()).max(0) as u64 + 1_500)).await;
+        assert!(!early.owns("jobs"), "its number is the one it had when it came");
+    });
+    let late = Node::start(&anew, "late");
+    early.kill();
+    client.block_on(wait_until("it's open", Duration::from_secs(10), async || late.owns("jobs")));
+    let seen = client.block_on(consume_ids(&late.url, "jobs", 10, Duration::from_secs(20)));
+    assert_eq!(seen, (0..10).collect(), "all that was confirmed");
+}

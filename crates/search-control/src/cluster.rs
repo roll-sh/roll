@@ -8,8 +8,8 @@
 //!   ([`Leases::validity`]). Unloading drops the guard and gives the idle lease up
 //!   ([`Cluster::release_if_idle`]), so a sleeping cluster belongs to nobody.
 //! - **Epochs** are search's own, from the ownership markers in object storage (search-store's
-//!   `claim_cluster`): roll-cluster's restart at 1 once a lease row is deleted, so they only order
-//!   the holders of one tenure.
+//!   `claim_cluster`): roll-cluster's go by the time once a lease row is deleted, which two nodes may see a
+//!   second apart, so they're only sure to order the holders while the row is there.
 //! - **Requests** for a cluster run on its owner ([`dispatch`]): here, or forwarded to the owner's
 //!   `/internal/search/rest/…` ([`REST_FORWARDED`]) and served there as if they had come in on its
 //!   own REST port. The control plane's own requests to a cluster (a link's credential, which
