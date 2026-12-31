@@ -455,6 +455,7 @@ one budget holds everything that clients make the node keep in memory:
 | What | Counted |
 | --- | --- |
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
+| A query over HTTP (`mysql-control/src/held.rs`) | its body as it arrives, and three times its length while it's read, five with escapes in it: refused at once (503 `busy`) where there's no room. Then its statements and the values of one of them, as each statement's are made when its turn comes; its rows as they come, by what they take here and not in JSON (1041, and a statement that did something answers without the rest); its answer until the client has it |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | A large value (from 256 KB) that is read | before it is read, until its row is counted |

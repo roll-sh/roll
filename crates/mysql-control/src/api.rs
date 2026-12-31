@@ -1,6 +1,6 @@
 //! `/v1/mysql` (docs/mysql/http-api.md), beside what [`tenant_control::api::routes`] serves.
 
-use crate::sql::{Answer, Params as SqlParams, Query, QueryBody, Rows, Statement, Value as Sql};
+use crate::sql::{Answer, Params as SqlParams, Query, Rows, Statement, Value as Sql};
 use crate::users::{Access, Login, MAX_USERS, NewUser, User, Users, no_such};
 use crate::{Address, Mysql, SCHEMA, USER};
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -118,7 +118,7 @@ async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBod
     Users::check_name(&b.name)?;
     // A role, or in a branch a user that its parent made in SQL, is an account of the database's alone.
     if !s.users.knows(&id, &b.name)? {
-        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ?".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
+        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ?".into(), params: SqlParams::Values(vec![Sql::Text(b.name.clone())]) };
         let there = accounts(&s, &id, asked).await?;
         if there.results.first().and_then(|r| r.rows.first()?.first()).is_some_and(|n| *n != Sql::Integer(0)) {
             return Err(Error::conflict("exists", format!("the database has a user or a role {} already, made in SQL: DROP USER or DROP ROLE frees the name", b.name)));
@@ -203,15 +203,14 @@ async fn of_account(s: &Mysql, id: &str, user: &str, sql: impl FnOnce(String) ->
 /// SQL makes users too, with passwords the caller chose, who stay when the caller's token is gone: that
 /// takes `admin`, as it does on the users' own routes. The gate says through `Capable` who has it, and the
 /// engine holds everybody else's session to it.
-async fn query(State(s): Me, Path(id): Path<String>, ext: axum::http::Extensions, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
+async fn query(State(s): Me, Path(id): Path<String>, ext: axum::http::Extensions, body: axum::body::Body) -> Result<Response> {
     let d = s.control.catalog.live(&id)?;
-    let mut q = b.query()?;
+    let mut room = s.engine.room_for(&id);
+    let mut q = room.query(body, MAX_QUERY_BYTES).await?;
     q.accounts = roll_auth::Grant::on(&ext).is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Admin));
-    if q.statements.iter().any(|s| matches!(s.params, SqlParams::Names(_))) {
-        return Err(Error::Invalid("params: a list, one value for each ? of the statement".into()));
-    }
     q.schema.get_or_insert_with(|| SCHEMA.to_string());
-    Ok(Json(s.engine.run(&d, q).await?))
+    let (answer, room) = s.engine.run_in(&d, q, room).await?;
+    Ok(room.answer(answer))
 }
 
 #[derive(Deserialize)]
@@ -223,7 +222,7 @@ struct SchemaQuery {
 async fn schema(State(s): Me, Path(id): Path<String>, Params(q): Params<SchemaQuery>) -> Result<Json<Value>> {
     const OURS: &str = "NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')";
     let d = s.control.catalog.live(&id)?;
-    let ask = |sql: String| Statement { sql, params: SqlParams::Positions(q.schema.iter().cloned().map(Sql::Text).collect()) };
+    let ask = |sql: String| Statement { sql, params: SqlParams::Values(q.schema.iter().cloned().map(Sql::Text).collect()) };
     // Every query is of the same schemas: the one asked for, or all but MySQL's own.
     let of = |column: &str| if q.schema.is_some() { format!("{column} = ? AND {column} {OURS}") } else { format!("{column} {OURS}") };
     let first = vec![

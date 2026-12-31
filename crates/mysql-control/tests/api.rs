@@ -4,6 +4,7 @@
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
+use mysql_control::held::Room;
 use mysql_control::sql::{Answer, Query, Rows, Value as Sql, refused};
 use mysql_control::users::{Access, Login};
 use mysql_engine::Verifier;
@@ -56,7 +57,11 @@ impl tenant_control::Engine for Told {
 }
 
 impl Engine for Told {
-    fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>> {
+    fn room_for(&self, id: &str) -> Room {
+        let bytes = 64 << 20;
+        Room::new(budget::Budget::new(budget::Share { node: bytes, owner: bytes, database: bytes }).nothing(&budget::Who::new(id, id)))
+    }
+    fn run_in<'a>(&'a self, d: &'a Database, q: Query, room: Room) -> Fut<'a, Result<(Answer, Room)>> {
         Box::pin(async move {
             self.asked.lock().unwrap().push((d.id.clone(), q.clone()));
             let takes = *self.takes.lock().unwrap();
@@ -74,7 +79,7 @@ impl Engine for Told {
                 let rows = self.rows.iter().find(|(part, _)| s.sql.contains(part)).ok_or_else(|| refused(format!("nothing told for {}", s.sql), 1146, "42S02", n))?;
                 results.push(Rows { rows: rows.1.clone(), ..Default::default() });
             }
-            Ok(Answer { results, ms: 0.0 })
+            Ok((Answer { results, ms: 0.0 }, room))
         })
     }
     fn users_changed<'a>(&'a self, _: &'a str) -> Fut<'a, ()> {
