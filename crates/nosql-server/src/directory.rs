@@ -259,6 +259,12 @@ impl Lease {
         Some(Lease(l.clone()))
     }
 
+    /// One more, for a user who has this one: also of a database that is closing, which waits for both.
+    pub(crate) fn another(&self) -> Lease {
+        self.0.users.fetch_add(1, Ordering::SeqCst);
+        Lease(self.0.clone())
+    }
+
     pub fn loaded(&self) -> &Arc<Loaded> {
         &self.0
     }

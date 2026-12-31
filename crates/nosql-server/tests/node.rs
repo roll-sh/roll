@@ -14,6 +14,7 @@ use nosql_engine::Dialect;
 use nosql_proto::client::{Client, ClientConfig, ClientError, TlsConfig};
 use nosql_proto::event::{EventType, StatusChangeType};
 use nosql_proto::{Event, QueryParams, ResultBody, Value, Version, code};
+use nosql_server::node::MOVE_SPREAD;
 use nosql_server::{Catalog, DbSpec, Directory, ListenOptions, Node, NodeConfig, net};
 use nosql_storage::store::{Store, StoreConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -322,6 +323,55 @@ async fn cut_off<F: Future>(f: F, n: usize) -> bool {
         }
     })
     .await
+}
+
+/// A database that moves away waits for the statements that run, and each is answered before its connection ends, also one that takes
+/// seconds. What a client doesn't take of its answers keeps the database for a moment only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_that_runs_when_its_database_moves_is_answered() {
+    let n = start(NodeConfig::default(), ListenOptions::default()).await;
+    let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await.unwrap();
+    create(&c, "srv_slow").await;
+    c.query("INSERT INTO srv_slow.t (k, v) VALUES (1, 'old')", q()).await.unwrap();
+    let token = rows(c.query("SELECT token(k) FROM srv_slow.t", q()).await.unwrap()).to_vec()[0][0].clone().unwrap();
+    let token = i64::from_be_bytes(token.as_ref().try_into().unwrap());
+    // Another statement of the row's is before it for a while.
+    let loaded = n.node.get_loaded("n1").unwrap();
+    let table = loaded.db.schema().table("srv_slow", "t").unwrap().id;
+    let before = loaded.db.lock_partition(&table, token).await;
+    let statement = c.query("UPDATE srv_slow.t SET v = 'new' WHERE k = 1 IF v = 'old'", q());
+    let moves = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let node = n.node.clone();
+        let released = tokio::spawn(async move { node.release("n1").await });
+        tokio::time::sleep(MOVE_SPREAD + Duration::from_millis(1500)).await;
+        assert!(!released.is_finished(), "it doesn't go while a statement runs");
+        drop(before);
+        released.await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(statement, moves);
+    assert_eq!(rows(answer.expect("it was done, and its client hears so")).to_vec()[0][0].as_deref(), Some(&[1u8][..]));
+    drop(loaded);
+
+    // Answers of some 60 MB, more than find a place in the connection's queue, and nobody reads them: neither a move nor an eviction (a
+    // delete, a restore) waits long for that.
+    let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await.unwrap();
+    assert_eq!(rows(c.query("SELECT v FROM srv_slow.t", q()).await.unwrap()).to_vec(), vec![vec![Some(text("new"))]]);
+    c.query(&format!("INSERT INTO srv_slow.t (k, v) VALUES (2, '{}')", "x".repeat(100 << 10)), q()).await.unwrap();
+    for moves in [true, false] {
+        let mut deaf = Raw::connect(n.addr).await;
+        deaf.send(&envelope(4, 0, 1, 1, &startup_body(&[("CQL_VERSION", "3.0.0")]))).await;
+        assert_eq!(deaf.read().await.unwrap().opcode, 3);
+        let login = b"\0cassandra@n1\0pw1";
+        deaf.send(&envelope(4, 0, 2, 15, &[&(login.len() as u32).to_be_bytes()[..], login].concat())).await;
+        assert_eq!(deaf.read().await.unwrap().opcode, 0x10);
+        for stream in 0..600 {
+            deaf.send(&envelope(4, 0, stream, 7, &query_body("SELECT v FROM srv_slow.t WHERE k = 2", 0))).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let goes = async { if moves { n.node.release("n1").await } else { assert!(n.node.evict("n1").await.expect("it has clients still")) } };
+        tokio::time::timeout(Duration::from_secs(4), goes).await.expect("it waits for a client that takes nothing");
+    }
 }
 
 /// A database asked to unload by a request whose client hangs up (a delete, a restore, a setting)
