@@ -2,6 +2,7 @@
 
 pub mod agg;
 pub(crate) mod blockfile;
+pub(crate) mod bytesort;
 pub mod derive;
 pub mod dml;
 pub mod epq;

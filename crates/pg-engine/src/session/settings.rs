@@ -2174,20 +2174,30 @@ impl Settings {
         self.get_str(name).map(str::to_string)
     }
 
+    /// A session's own value of a parameter, or its role's or database's.
+    fn own(&self, canon: &str) -> Option<&str> {
+        self.values.get(canon).or_else(|| self.defaults.get(canon)).map(String::as_str)
+    }
+
+    /// The raw value somebody gave built-in parameter `d`, whoever it was: None where its own default holds.
+    fn given_def(&self, d: &Def) -> Option<&str> {
+        self.txn_value(d.name)
+            .or_else(|| self.own(d.name))
+            .or_else(|| self.config.get(d.name).map(String::as_str))
+            .or_else(|| self.file.differing(d.name))
+    }
+
+    /// `given_def` of the built-in parameter `name`.
+    pub fn given(&self, name: &str) -> Option<&str> {
+        self.given_def(self.def(name)?)
+    }
+
     /// `get_raw`, borrowed (no allocation for a built-in parameter or a lower-case name).
     pub fn get_str(&self, name: &str) -> Option<&str> {
-        let get = |canon: &str| {
-            self.values
-                .get(canon)
-                .or_else(|| self.defaults.get(canon))
-                .map(String::as_str)
-        };
+        let get = |canon: &str| self.own(canon);
         match self.def(name) {
             Some(d) => Some(
-                self.txn_value(d.name)
-                    .or_else(|| get(d.name))
-                    .or_else(|| self.config.get(d.name).map(String::as_str))
-                    .or_else(|| self.file.differing(d.name))
+                self.given_def(d)
                     .map(|v| if guarded(d.name) { Kept::read(v).name } else { v })
                     .unwrap_or(d.default),
             ),

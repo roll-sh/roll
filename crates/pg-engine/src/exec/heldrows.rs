@@ -1,26 +1,23 @@
 //! The rows of a query that a command writes only once the query has ended (a materialized view's: a function in the query may still
-//! read the old ones): in memory up to maintenance_work_mem, all of them in a file past it. PostgreSQL writes them to the new heap as
+//! read the old ones): in memory up to `rewrite_memory`, all of them in a file past it. PostgreSQL writes them to the new heap as
 //! they come, so the file is none of its temporary files: nothing counts it, temp_file_limit doesn't stop it.
 
 use super::blockfile::BlockFile;
-use super::workmem::{maintenance_work_mem, minimal_tuple_len};
+use super::workmem::{Held, row_memory};
 use super::{ExecCtx, Row};
 use crate::error::Result;
-use crate::types::{DataType, Value};
 
 pub struct HeldRows {
-    types: Vec<DataType>,
     rows: Vec<Row>,
-    /// What `rows` take, and may take.
-    bytes: usize,
-    limit: usize,
+    /// What `rows` take.
+    held: Held,
     file: Option<BlockFile>,
     n: usize,
 }
 
 impl HeldRows {
-    pub fn new(types: Vec<DataType>, ctx: &ExecCtx) -> HeldRows {
-        HeldRows { types, rows: Vec::new(), bytes: 0, limit: maintenance_work_mem(ctx), file: None, n: 0 }
+    pub fn new(ctx: &ExecCtx) -> HeldRows {
+        HeldRows { rows: Vec::new(), held: Held::new(ctx), file: None, n: 0 }
     }
 
     pub fn push(&mut self, row: Row, ctx: &ExecCtx) -> Result<()> {
@@ -28,14 +25,15 @@ impl HeldRows {
         if let Some(f) = &mut self.file {
             return f.push(|b| crate::storage::row::encode_row_into(b, &row));
         }
-        self.bytes += size_of::<Row>() + row.len() * size_of::<Value>() + minimal_tuple_len(&row, &self.types, ctx) as usize;
+        let full = self.held.add(row_memory(&row));
         self.rows.push(row);
-        if self.bytes > self.limit {
+        if full {
             let mut f = BlockFile::create(ctx)?;
             for r in std::mem::take(&mut self.rows) {
                 f.push(|b| crate::storage::row::encode_row_into(b, &r))?;
             }
             self.file = Some(f);
+            self.held.now(0);
         }
         Ok(())
     }
@@ -44,10 +42,10 @@ impl HeldRows {
         self.n
     }
 
-    /// The rows, if they stayed in memory.
-    pub fn in_memory(self) -> std::result::Result<Vec<Row>, HeldRows> {
+    /// The rows, if they stayed in memory, and what they take there.
+    pub fn in_memory(self) -> std::result::Result<(Vec<Row>, Held), HeldRows> {
         match self.file {
-            None => Ok(self.rows),
+            None => Ok((self.rows, self.held)),
             Some(_) => Err(self),
         }
     }
@@ -56,7 +54,7 @@ impl HeldRows {
     pub fn into_rows(self) -> Result<Vec<Row>> {
         let n = self.n;
         match self.in_memory() {
-            Ok(rows) => Ok(rows),
+            Ok((rows, _)) => Ok(rows),
             Err(held) => {
                 let mut rows = Vec::with_capacity(n);
                 held.each(|r| {

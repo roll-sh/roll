@@ -1,4 +1,4 @@
-//! An ALTER TABLE that rewrites holds its rows up to maintenance_work_mem and goes row by row past it (`Ddl::rewrite_streamed`): the
+//! An ALTER TABLE that rewrites holds its rows while they are few (`workmem::rewrite_memory`) and goes row by row past that (`Ddl::rewrite_streamed`): the
 //! table is the same after it, row for row, place for place, and so is what it fails with.
 
 mod common;
@@ -43,7 +43,7 @@ fn history(mem: &str) -> Vec<(String, String)> {
     let dir = tempfile::tempdir().unwrap();
     let store = common::open_store(dir.path());
     let mut s = common::engine_session(store.clone(), "rewrites");
-    s.query(&format!("SET maintenance_work_mem = '{mem}'; CREATE SEQUENCE sq; CREATE TABLE ref (id int PRIMARY KEY); INSERT INTO ref SELECT generate_series(0, 99)")).unwrap();
+    s.query("SET maintenance_work_mem = '1MB'; CREATE SEQUENCE sq; CREATE TABLE ref (id int PRIMARY KEY); INSERT INTO ref SELECT generate_series(0, 99)").unwrap();
     s.query("CREATE FUNCTION fails_at(int, int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF $1 = $2 THEN RAISE EXCEPTION 'at %', $1; END IF; RETURN $1; END $$").unwrap();
     s.query("CREATE FUNCTION key_of(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN IF $1 > 100000 THEN RAISE EXCEPTION 'no key of %', $1; END IF; RETURN $1 % 50; END $$").unwrap();
     let mut said = Vec::new();
@@ -55,6 +55,7 @@ fn history(mem: &str) -> Vec<(String, String)> {
         "ALTER COLUMN k TYPE text USING 'k' || k, ADD CONSTRAINT longer CHECK (length(x) > 0)",
         "ALTER COLUMN big TYPE bytea USING convert_to(big, 'UTF8')",
         "ADD COLUMN u int DEFAULT nextval('sq') UNIQUE",
+        "ADD COLUMN w text DEFAULT repeat('w' || nextval('sq'), 150)",
         "ALTER COLUMN k TYPE smallint, ADD FOREIGN KEY (k) REFERENCES ref (id)",
         "SET UNLOGGED, ALTER COLUMN k TYPE bigint",
         // Failing: in a row's expression, in an index's, for a duplicate, for a NULL, in a CHECK.
@@ -66,7 +67,7 @@ fn history(mem: &str) -> Vec<(String, String)> {
     ].into_iter().enumerate() {
         let t = format!("t{i}");
         table(&mut s, &t);
-        if i == 10 {
+        if i == 11 {
             s.query(&format!("CREATE INDEX {t}_f ON {t} (key_of(id))")).unwrap();
         }
         s.query("SELECT setval('sq', 1, false)").unwrap();
@@ -82,10 +83,10 @@ fn history(mem: &str) -> Vec<(String, String)> {
         said.push((format!("{alter}: used after"), one(&mut s, &format!("UPDATE {t} SET x = 'r12 again' WHERE id = 12; DELETE FROM {t} WHERE id = 14; SELECT ctid, id, x FROM {t} WHERE id IN (12, 14, 16)"))));
     }
     // (In a store opened again.)
-    let last: Vec<String> = (0..9).map(|i| whole(&mut s, &format!("t{i}"))).collect();
+    let last: Vec<String> = (0..10).map(|i| whole(&mut s, &format!("t{i}"))).collect();
     drop((s, store));
     let mut s = common::engine_session(common::open_store(dir.path()), "rewrites");
-    for (i, was) in last.iter().enumerate().filter(|(i, _)| *i != 8) {
+    for (i, was) in last.iter().enumerate().filter(|(i, _)| *i != 9) {
         let lines = |x: &str| x.lines().next().unwrap().to_string();
         assert_eq!(lines(&whole(&mut s, &format!("t{i}"))), lines(was), "{mem}: t{i} opened again");
     }
@@ -94,17 +95,31 @@ fn history(mem: &str) -> Vec<(String, String)> {
 
 #[test]
 fn a_rewrite_leaves_the_same_whether_its_rows_fit_into_memory() {
-    use pg_engine::exec::{dml::REWRITES_STREAMED, sizing::with_max_versions};
-    let streamed_so_far = || REWRITES_STREAMED.load(std::sync::atomic::Ordering::Relaxed);
-    // (Tables too big to model their heaps; a modelled one is held in any case.)
-    let fits = with_max_versions(2000, || history("256MB"));
-    assert_eq!(streamed_so_far(), 0, "rows that fit were streamed");
-    let streamed = with_max_versions(2000, || history("1MB"));
-    assert!(streamed_so_far() >= 28, "only {} rewrites were streamed", streamed_so_far());
-    let wrong: Vec<String> = fits.iter().zip(&streamed).filter(|(a, b)| a != b).map(|(a, b)| format!("== {}\n-- held\n{}\n-- streamed\n{}", a.0, a.1, b.1)).collect();
-    assert!(wrong.is_empty(), "{} of {} differ\n{}", wrong.len(), fits.len(), wrong.join("\n"));
-    let failed = |w: &str| fits.iter().any(|(_, said)| said.contains(w));
-    for w in ["at 8707", "no key of 100001", "23505", "23502", "23514"] {
-        assert!(failed(w), "nothing failed with {w}");
+    use pg_engine::exec::{dml::{REWRITES_STREAMED, REWRITES_SWITCHED}, sizing::with_max_versions, workmem::with_rewrite_memory};
+    use std::sync::atomic::Ordering::Relaxed;
+    // (The heaps modelled, which gives the rows an order of their own after the UPDATE, and too big for it. All rows held; next to none;
+    // the old ones and some of the new ones, which go on row by row.)
+    let run = |most, mem| std::thread::scope(|s| s.spawn(move || with_max_versions(most, || with_rewrite_memory(mem, || history(&format!("{mem}, {most}"))))).join().unwrap());
+    for most in [0, 2000] {
+        let before = REWRITES_STREAMED.load(Relaxed);
+        let fits = run(most, 1 << 30);
+        assert_eq!(REWRITES_STREAMED.load(Relaxed), before, "rows that fit were streamed");
+        for (mem, switched) in [(1 << 20, false), (5 << 20, true)] {
+            let (before, turned) = (REWRITES_STREAMED.load(Relaxed), REWRITES_SWITCHED.load(Relaxed));
+            let streamed = run(most, mem);
+            let (n, turned) = (REWRITES_STREAMED.load(Relaxed) - before, REWRITES_SWITCHED.load(Relaxed) - turned);
+            assert!(if switched { turned >= 4 } else { n >= 28 && turned == 0 }, "{mem}: {n} streamed, {turned} of them after they had begun");
+            // (What fails for an index or a CHECK, with all rows made: the held way has the heap laid out again then, without its dead rows.
+            // The other one has its layout back, as if nothing had been.)
+            let late = |alter: &str| most == 0 && (alter.contains("100001") || alter.contains("more CHECK"));
+            let rows = |said: &str| said.split(',').next().map(String::from);
+            let same = |a: &(String, String), b: &(String, String)| a == b || late(&a.0) && (a.0.ends_with("used after") || rows(&a.1) == rows(&b.1));
+            let wrong: Vec<String> = fits.iter().zip(&streamed).filter(|(a, b)| !same(a, b)).map(|(a, b)| format!("== {}\n-- held\n{}\n-- streamed\n{}", a.0, a.1, b.1)).collect();
+            assert!(wrong.is_empty(), "{mem}, {most}: {} of {} differ\n{}", wrong.len(), fits.len(), wrong.join("\n"));
+        }
+        let failed = |w: &str| fits.iter().any(|(_, said)| said.contains(w));
+        for w in ["at 8707", "no key of 100001", "23505", "23502", "23514"] {
+            assert!(failed(w), "nothing failed with {w}");
+        }
     }
 }

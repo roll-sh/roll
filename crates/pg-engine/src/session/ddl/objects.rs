@@ -1800,15 +1800,14 @@ impl Ddl<'_, '_> {
         // (Its indexes' rebuilds report no CREATE INDEX progress: reindex_relation's.)
         let sess = self.ctx.sess;
         let _progress = super::idxprogress::command(&sess.index_progress, 0);
-        let types: Vec<_> = v.columns.iter().map(|c| c.1.clone()).collect();
         let rows = if s.skip_data {
-            crate::exec::heldrows::HeldRows::new(types, self.ctx)
+            crate::exec::heldrows::HeldRows::new(self.ctx)
         } else {
             let mut bq = self.binder().bind_def(&v.query)?;
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
-            let (v, query) = (v.oid, v.query.clone());
+            let (v, query, columns) = (v.oid, v.query.clone(), v.columns.len());
             bq = self.locked_query(bq, |me| {
                 // (Its text too: a column or table it reads may have another name by now.)
                 let now = me.cat.views.get(&v).map_or_else(|| query.clone(), |v| v.query.clone());
@@ -1826,7 +1825,7 @@ impl Ddl<'_, '_> {
             // (As the view's owner: the rights on what it reads are theirs.)
             crate::sql::binder::perms::check(&bq.perms, self.ctx)?;
             crate::sql::binder::perms::check_row_security(&bq.perms, self.ctx)?;
-            self.run_query_held(&bq, types)?
+            self.run_query_held(&bq, columns)?
         };
         // refresh_by_match_merge looks for the unique index again (the query may have
         // dropped it).

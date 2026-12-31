@@ -855,6 +855,7 @@ impl Database {
             commit_delay: Default::default(),
             new_storage: HashMap::new(),
             rekeyed: Vec::new(),
+            layouts: Vec::new(),
             est_undo: Vec::new(),
             si_locks: Vec::new(),
             sxact: false,
@@ -1568,6 +1569,9 @@ pub struct TxnState {
     /// PostgreSQL rewrites), and the nesting depth it ran at. Their models follow the new keys at
     /// once: an abort lays them out again from the rows, back under their old keys.
     rekeyed: Vec<(u32, usize)>,
+    /// The models of a table whose rewrite is under way, row by row, and the nesting depth: an abort before its end puts them back
+    /// (`sizing::detach`), as a rewrite that holds its rows has moved nothing until the last of them is made.
+    layouts: Vec<(u32, usize, crate::exec::sizing::Detached)>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
     /// Heavyweight relation locks pg_locks shows this transaction holding (relation oid,
     /// mode name), for the operations that record theirs (statistics import).
@@ -3193,6 +3197,7 @@ impl TxnState {
         }
         let renewed = std::mem::take(&mut self.new_storage);
         let rekeyed = std::mem::take(&mut self.rekeyed);
+        let layouts = std::mem::take(&mut self.layouts);
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
             if let Some(new) = new_seqs.filter(|n| !n.files.is_empty()) {
@@ -3217,6 +3222,7 @@ impl TxnState {
             for rel in renewed.into_keys().chain(rekeyed.into_iter().map(|(rel, _)| rel)) {
                 crate::exec::sizing::storage_rolled_back(rel, &self.db);
             }
+            layouts.into_iter().rev().for_each(|(rel, _, old)| crate::exec::sizing::put_back(rel, old, &self.db));
         }
         // (A transaction without ids, as a read's is, leaves the id table alone.)
         if self.xid == 0 && self.sub_committed.is_empty() && self.savepoints.iter().all(|sp| sp.xid == 0 && sp.committed.is_empty()) {
@@ -5629,6 +5635,7 @@ impl TxnState {
             }
         }
         self.rekeyed.iter_mut().for_each(|r| r.1 = r.1.min(i));
+        self.layouts.iter_mut().for_each(|r| r.1 = r.1.min(i));
         if let Some(d) = &mut self.ddl_reads {
             d.adopted.iter_mut().for_each(|a| a.3 = a.3.min(i));
             d.stale.iter_mut().for_each(|a| a.2 = a.2.min(i));
@@ -5669,6 +5676,16 @@ impl TxnState {
     pub fn mark_rekeyed(&mut self, rel: u32) {
         self.ssi_rewritten(rel);
         self.rekeyed.push((rel, self.savepoints.len()));
+    }
+
+    /// Table `rel`'s models are `old` again if this transaction or its current subtransaction aborts before `rewritten`.
+    pub fn rewriting(&mut self, rel: u32, old: crate::exec::sizing::Detached) {
+        self.layouts.push((rel, self.savepoints.len(), old));
+    }
+
+    /// The ALTER's rows and indexes are all there.
+    pub fn rewritten(&mut self) {
+        self.layouts.clear();
     }
 
     /// Whether `rel` was created, or given new storage, in the current subtransaction
@@ -6198,6 +6215,11 @@ impl TxnState {
             }
             d < depth
         });
+        while self.layouts.last().is_some_and(|l| l.1 >= depth) {
+            if let Some((rel, _, old)) = self.layouts.pop() {
+                crate::exec::sizing::put_back(rel, old, &self.db);
+            }
+        }
     }
 
     /// An error aborted the running (sub)transaction (AbortTransaction / AbortSubTransaction): it

@@ -7222,6 +7222,18 @@ pub fn detach(t: &Table, db: &Database) -> Detached {
     }
 }
 
+/// The models `detach` took from table `rel` put back as they were: what took its rows' place was undone.
+pub fn put_back(rel: u32, d: Detached, db: &Database) {
+    let Some(heap) = d.heap else { return };
+    heap.sizes.bump();
+    let mut rf = db.relfiles.of(rel).write();
+    rf.heaps.insert(rel, heap);
+    rf.btrees.extend(d.btrees);
+    if let Some(t) = d.toast {
+        rf.toast.insert(rel, t);
+    }
+}
+
 /// Put a table's models back, its rows now stored under new keys (old key, new key).
 /// Indexes it no longer has are dropped.
 pub fn reattach(t: &Table, d: Detached, rekey: &[(Vec<u8>, Vec<u8>)], db: &Database) {
