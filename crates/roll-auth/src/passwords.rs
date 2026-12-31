@@ -32,14 +32,18 @@ pub struct Busy;
 
 pub const RETRY_AFTER_S: u32 = 5;
 
-struct Line {
+/// Turns of one kind of check.
+pub struct Line {
     turns: Semaphore,
     /// Strangers need one of these too.
     strangers: Semaphore,
     waiting: [AtomicUsize; 2],
+    /// How many of a kind may wait, and how long.
+    most: usize,
+    wait: Duration,
 }
 
-static LINE: Line = Line::new();
+static LINE: Line = Line::new(CHECKS, CHECKS - 1, WAITING, WAIT);
 
 /// One place among those that wait.
 struct Place<'a>(&'a AtomicUsize);
@@ -51,8 +55,9 @@ impl Drop for Place<'_> {
 }
 
 impl Line {
-    const fn new() -> Self {
-        Self { turns: Semaphore::const_new(CHECKS), strangers: Semaphore::const_new(CHECKS - 1), waiting: [const { AtomicUsize::new(0) }; 2] }
+    /// `checks` run at once, of which strangers have `strangers`; `most` of either kind wait, for `wait`.
+    pub const fn new(checks: usize, strangers: usize, most: usize, wait: Duration) -> Self {
+        Self { turns: Semaphore::const_new(checks), strangers: Semaphore::const_new(strangers), waiting: [const { AtomicUsize::new(0) }; 2], most, wait }
     }
 
     async fn turn(&self, who: Who) -> Result<(Option<SemaphorePermit<'_>>, SemaphorePermit<'_>), Busy> {
@@ -66,10 +71,10 @@ impl Line {
         }
         let waiting = &self.waiting[usize::from(stranger)];
         let place = Place(waiting);
-        if waiting.fetch_add(1, Ordering::SeqCst) >= WAITING {
+        if waiting.fetch_add(1, Ordering::SeqCst) >= self.most {
             return Err(Busy);
         }
-        let turn = tokio::time::timeout(WAIT, async {
+        let turn = tokio::time::timeout(self.wait, async {
             let s = if stranger { Some(self.strangers.acquire().await.map_err(|_| Busy)?) } else { None };
             Ok((s, self.turns.acquire().await.map_err(|_| Busy)?))
         });
@@ -78,7 +83,8 @@ impl Line {
         turn
     }
 
-    async fn run<T: Send + 'static>(&'static self, who: Who, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Busy> {
+    /// Run `f`, which hashes, on the blocking pool once it's its turn.
+    pub async fn run<T: Send + 'static>(&'static self, who: Who, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Busy> {
         let turn = self.turn(who).await?;
         // The turn goes along: a caller who goes away doesn't end the work, nor the turn before it.
         tokio::task::spawn_blocking(move || {
@@ -105,7 +111,7 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
 
     fn line() -> &'static Line {
-        Box::leak(Box::new(Line::new()))
+        Box::leak(Box::new(Line::new(CHECKS, CHECKS - 1, WAITING, WAIT)))
     }
 
     /// Work that says how much of it runs at once, and goes on until it's let go.

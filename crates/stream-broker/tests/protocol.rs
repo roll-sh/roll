@@ -891,6 +891,7 @@ async fn sasl_flows_and_tenant_isolation() {
     c6.call(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await;
     let r = c6.call(1, &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(format!("\0{}\0bad", ca.username)))).await;
     assert_eq!(r.error_code, code(ResponseError::SaslAuthenticationFailed));
+    assert!(c6.recv_frame().await.is_none(), "the connection closes behind the refusal");
 }
 
 /// With the catalog away, a good key isn't refused: a Kafka login's connection ends without an
