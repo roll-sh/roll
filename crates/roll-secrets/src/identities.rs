@@ -410,6 +410,26 @@ fn identity_row(r: &code_sql::Row<'_>) -> code_sql::Result<(Identity, String, Op
     ))
 }
 
+/// Whose logins end ([`logins_to_end`]).
+pub(crate) enum Of<'a> {
+    Identity(&'a str),
+    Project(&'a str),
+}
+
+/// The tokens to revoke when `of` ends, and how many of them still work. The others ran out so
+/// lately that what they began may go on ([`roll_auth::stay::GOES_ON`]: an upload, a command):
+/// revoked, it doesn't.
+pub(crate) fn logins_to_end(c: &code_sql::Conn<'_>, of: Of<'_>, now: i64) -> Result<(Vec<String>, usize)> {
+    let (whose, id) = match of {
+        Of::Identity(id) => ("identity", id),
+        Of::Project(id) => ("project_id", id),
+    };
+    let since = now - roll_auth::stay::GOES_ON.as_millis() as i64;
+    let found: Vec<(String, i64)> = c.query(&format!("SELECT grant_id, expires_at FROM identity_logins WHERE {whose} = ? AND expires_at > ?"), params![id, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let live = found.iter().filter(|(_, end)| *end > now).count();
+    Ok((found.into_iter().map(|(id, _)| id).collect(), live))
+}
+
 /// `project`'s identities, newest first (at most `limit`), each with its pinned keys.
 pub(crate) fn of_project(c: &code_sql::Conn<'_>, project: &str, limit: i64) -> Result<Vec<(Identity, Option<String>)>> {
     Ok(c.query(&format!("SELECT {COLUMNS} FROM identities WHERE project_id = ? ORDER BY created_at DESC LIMIT ?"), params![project, limit], identity_row)?.into_iter().map(|(i, _, jwks)| (i, jwks)).collect())
@@ -644,8 +664,7 @@ impl Secrets {
             }
             c.execute("UPDATE identities SET jwks = ?, created_by = ? WHERE id = ?", params![jwks, by, id])?;
             lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "identity", id, None)?;
-            let live: Vec<String> = c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?;
-            let revoked = live.len();
+            let (live, revoked) = logins_to_end(c, Of::Identity(id), now)?;
             audit::record(c, self.keys()?, project, caller, "identity.keys", None, None, &[], &format!("identity {name} now pins {n} key{} ({revoked} live token{} revoked)", if n == 1 { "" } else { "s" }, if revoked == 1 { "" } else { "s" }), now)?;
             Ok::<_, Error>((c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [id], identity_row)?.0, live))
         })?;
@@ -701,7 +720,7 @@ impl Secrets {
             let live: Vec<String> = match change.disabled {
                 true => {
                     c.execute("UPDATE identities SET disabled_at = ?, disabled_why = NULL WHERE id = ? AND disabled_at IS NULL", params![now, id])?;
-                    c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?
+                    logins_to_end(c, Of::Identity(id), now)?.0
                 }
                 false => {
                     c.execute("UPDATE identities SET disabled_at = NULL, disabled_why = NULL, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?", params![maker, id])?;
@@ -737,13 +756,12 @@ impl Secrets {
             let found: Option<(String, Option<String>)> = c.query_row("SELECT name, gateway FROM identities WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (name, gateway) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
             c.execute("DELETE FROM identities WHERE id = ?", [id])?;
-            let live: Vec<String> = c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?;
+            let (live, n) = logins_to_end(c, Of::Identity(id), now)?;
             let chains: Vec<String> = c.query("SELECT chain FROM machine_chains WHERE identity = ?", [id], |r| r.get(0))?;
             crate::lasting::forget(c, "identity", id, None)?;
             for chain in &chains {
                 crate::lasting::forget(c, "bootstrap", chain, None)?;
             }
-            let n = live.len();
             audit::record(c, self.keys()?, project, caller, "identity.delete", None, None, &[], &format!("deleted identity {name} ({n} live token{} revoked)", if n == 1 { "" } else { "s" }), now)?;
             Ok::<_, Error>((live, gateway, chains))
         })?;

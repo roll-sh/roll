@@ -67,6 +67,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// A 401: the token or session a request came with ended before all of it was here.
+    #[error("{0}")]
+    SignedOut(String),
     /// Too many at once (roll code's comments a minute, when a person asks a bot): a 429.
     #[error("{0}")]
     TooMany(String),

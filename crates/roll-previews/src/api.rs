@@ -266,6 +266,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::RulesUnread { .. } => StatusCode::CONFLICT,
             Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
+            Error::SignedOut(_) => StatusCode::UNAUTHORIZED,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Unavailable(_) | Error::Full(..) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -274,6 +275,9 @@ impl IntoResponse for Error {
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut answer = json!({ "error": self.to_string() });
+        if let Error::SignedOut(_) = &self {
+            answer["code"] = json!("unauthorized");
+        }
         if let Error::ApprovalRequired(a) = &self {
             answer["code"] = json!(a.code);
             for (k, v) in &a.fields {
@@ -285,6 +289,17 @@ impl IntoResponse for Error {
             answer.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(*secs));
         }
         answer
+    }
+}
+
+impl From<roll_auth::stay::Refused> for Error {
+    fn from(why: roll_auth::stay::Refused) -> Error {
+        use roll_auth::stay::Refused;
+        match why {
+            Refused::Gone => Error::SignedOut(why.to_string()),
+            Refused::NotThis => Error::Forbidden(why.to_string()),
+            Refused::Unsure => Error::Unavailable(why.to_string()),
+        }
     }
 }
 
@@ -2295,10 +2310,11 @@ async fn read_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<Files
 
 /// A tar's files (at most 100 MiB) written under `path` in the service: `{service}`.
 async fn write_files(AxState(e): S, Path(id): Path<String>, Query(q): Query<FilesQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, req: axum::extract::Request) -> crate::Result<Json<Value>> {
-    let sent = roll_uploads::Sent::new(req.into_body());
+    let (mut parts, body) = req.into_parts();
+    let sent = roll_uploads::Sent::new(body);
     check_id(&id)?;
     let by = who.map_or_else(|| "the operator".to_string(), |w| w.handle.clone());
-    let svc = e.write_files(&id, q.service.as_deref(), &q.path, sent, &by).await?;
+    let svc = e.write_files(&id, q.service.as_deref(), &q.path, sent, &by, &mut parts.extensions).await?;
     Ok(Json(json!({ "service": svc, "path": q.path })))
 }
 
