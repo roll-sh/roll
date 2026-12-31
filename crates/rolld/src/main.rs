@@ -2043,6 +2043,7 @@ const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
+#[allow(clippy::too_many_arguments)]
 async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, room: &budget::room::Room, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();

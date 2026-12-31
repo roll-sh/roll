@@ -48,7 +48,7 @@ const NOT_HERE: &[&str] = &["/v1/previews/{id}/otlp", "/git", "/v2", "/v1/code",
 pub struct Unknown {
     access: Box<dyn Fn(&str) -> Access + Send + Sync>,
     /// Where a request comes from (OAuth's come here without passing the gate).
-    ip: Box<dyn Fn(&Request) -> Option<IpAddr> + Send + Sync>,
+    ip: roll_auth::ClientIpFn,
     all: Arc<Budget>,
     room: Arc<Product>,
 }
@@ -57,7 +57,7 @@ impl Unknown {
     /// `access` says who may call a route, and `ip` where a request comes from.
     pub fn new(room: &Arc<Room>, access: impl Fn(&str) -> Access + Send + Sync + 'static, ip: impl Fn(&Request) -> Option<IpAddr> + Send + Sync + 'static) -> Arc<Unknown> {
         let all = (room.size() / PART).max(LEAST);
-        Arc::new(Unknown { access: Box::new(access), ip: Box::new(ip), all: Budget::new(Share { node: all, owner: EACH, database: EACH }), room: room.product("unknown", EACH, EACH) })
+        Arc::new(Unknown { access: Box::new(access), ip: Arc::new(ip), all: Budget::new(Share { node: all, owner: EACH, database: EACH }), room: room.product("unknown", EACH, EACH) })
     }
 
     /// Whether `req` has a body, and nobody knows whose.
