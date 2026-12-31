@@ -162,12 +162,17 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     }
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
-        rf.kept.clear();
+        let rf = &mut *rf;
+        for o in rf.kept.drain() {
+            rf.saved.remove(o);
+        }
         rf.kept_stored.clear();
         rf.kept_sizes.clear();
     }
     for oid in kept {
-        db.relfiles.of(oid).write().kept.insert(oid);
+        let mut rf = db.relfiles.of(oid).write();
+        rf.kept.insert(oid);
+        rf.saved.add(oid);
     }
     for oid in stored {
         db.relfiles.of(oid).write().kept_stored.insert(oid);
@@ -180,20 +185,12 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
 
 /// The table's model is laid out again or gone: what was kept for it no longer is.
 pub(super) fn forget(rf: &mut RelFiles, oid: u32) {
-    rf.kept.remove(&oid);
-    rf.building.remove(&oid);
+    // (One being laid out has one mark for both: `start`.)
+    if rf.kept.remove(&oid) | rf.building.remove(&oid) {
+        rf.saved.remove(oid);
+    }
     rf.kept_hash.remove(&oid);
     rf.kept_sizes.remove(&oid);
-}
-
-/// What `take` found for a table.
-pub(super) enum Take<'a> {
-    /// Nothing kept (or no longer valid): its models are laid out from the rows.
-    None,
-    /// The background builder (`build_in_background`) is laying them out: wait for it.
-    Wait,
-    /// Its record, while the table is marked as being laid out (`Building`).
-    Restore(Restore, Building<'a>),
 }
 
 /// A table whose kept models are being laid out: until it is dropped, others needing them
@@ -206,7 +203,9 @@ pub(super) struct Building<'a> {
 impl Drop for Building<'_> {
     fn drop(&mut self) {
         let mut rf = self.db.relfiles.of(self.oid).write();
-        rf.building.remove(&self.oid);
+        if rf.building.remove(&self.oid) {
+            rf.saved.remove(self.oid);
+        }
         if !rf.heaps.contains_key(&self.oid) {
             rf.kept_sizes.remove(&self.oid);
         }
@@ -241,21 +240,41 @@ fn record(db: &Database, cat: &Catalog, t: &Table) -> Option<(Restore, u64)> {
     Some((r, hash(&v)))
 }
 
-/// What was kept for `t` at the last clean close, when it's still valid and has every btree
-/// index in `need`. Taken once: a later layout reads the rows.
-pub(super) fn take<'a>(t: &Table, need: &[&BoundIndex], ctx: &'a ExecCtx) -> Take<'a> {
-    let db = &ctx.sess.db;
-    let Some(building) = start(db, t.oid) else {
-        return if db.relfiles.of(t.oid).read().building.contains(&t.oid) { Take::Wait } else { Take::None };
-    };
-    let Some((r, h)) = record(db, &ctx.catalog(), t) else {
-        return Take::None;
-    };
-    if need.iter().any(|b| !r.btrees.contains_key(&b.index.oid)) {
-        return Take::None;
+/// Table `oid`'s kept models laid out now, if they aren't yet, by the catalog last committed: the definition they were kept
+/// with, whatever the asking transaction has made of it (its changes go into the models, as they do into laid out ones).
+/// Nothing when it isn't kept, or its record no longer holds: its first user reads the rows (`ensure`).
+#[cold]
+pub(super) fn load(db: &Database, oid: u32) {
+    loop {
+        if let Some(building) = start(db, oid) {
+            lay_out(db, oid, building);
+            return;
+        }
+        if !db.relfiles.of(oid).read().building.contains(&oid) {
+            return;
+        }
+        db.relfiles.wait_built(oid);
     }
-    db.relfiles.of(t.oid).write().kept_hash.insert(t.oid, h);
-    Take::Restore(r, building)
+}
+
+/// Catalog `new` is about to be committed: the kept models of the tables it changes are laid out while the definition they
+/// were kept with is still the committed one.
+pub fn catalog_changes(db: &Database, new: &Catalog) {
+    if db.relfiles.saved.is_empty() {
+        return;
+    }
+    let old = db.catalog();
+    let same = |t: &Arc<Table>| {
+        new.tables.get(&t.oid).is_none_or(|n| {
+            Arc::ptr_eq(n, t) && index_oids(t).iter().all(|i| matches!((old.indexes.get(i), new.indexes.get(i)), (Some(a), Some(b)) if Arc::ptr_eq(a, b)))
+        })
+    };
+    let kept: Vec<u32> = db.relfiles.all().flat_map(|s| { let rf = s.read(); rf.kept.iter().chain(&rf.building).copied().collect::<Vec<_>>() }).collect();
+    for oid in kept {
+        if old.tables.get(&oid).is_some_and(|t| !same(t)) {
+            load(db, oid);
+        }
+    }
 }
 
 /// Kept table `t`'s sizes from its record's header (`Sizes`), while its models aren't laid
@@ -882,8 +901,7 @@ mod tests {
             assert!(planned_heap_blocks(&t, ctx)?.is_some());
             assert!(ctx.sess.db.relfiles.of(t.oid).read().kept_sizes.contains_key(&t.oid));
             let indexes = crate::sql::binder::bound_indexes(&t, ctx)?;
-            let need: Vec<_> = indexes.iter().collect();
-            assert!(matches!(take(&t, &need, ctx), Take::None));
+            load(&ctx.sess.db, t.oid);
             assert!(!ctx.sess.db.relfiles.of(t.oid).read().kept_sizes.contains_key(&t.oid));
             assert!(sizes_read(&ctx.sess.db.relfiles.of(t.oid).read(), t.oid).is_none());
             assert!(ensure(&t, &indexes, ctx)?);

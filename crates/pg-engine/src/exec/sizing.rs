@@ -128,16 +128,57 @@ pub struct Models {
     /// The pages updates past the model changed, for all tables (`estpages`).
     /// When both locks are needed, always take the shard first.
     pages: parking_lot::RwLock<estpages::Record>,
+    /// The tables kept and not laid out yet, or being laid out (`RelFiles::kept`, `building`): what `Database::models` asks.
+    saved: std::sync::Arc<Saved>,
 }
 
 /// (A power of two: hot tables' oids are usually close together, and land in shards of
 /// their own.)
 const SHARDS: usize = 64;
+/// A set of tables that is asked before every use of a model, nearly always to say no: how many of each group of oids are in it
+/// (no lock), then the set. Its lock is its own, held for nothing else: whoever asks may hold a shard's.
+struct Saved {
+    groups: Box<[std::sync::atomic::AtomicU32]>,
+    tables: parking_lot::RwLock<FastSet<u32>>,
+}
+
+impl Default for Saved {
+    fn default() -> Saved {
+        Saved { groups: (0..1024).map(|_| Default::default()).collect(), tables: Default::default() }
+    }
+}
+
+impl Saved {
+    fn group(&self, table: u32) -> &std::sync::atomic::AtomicU32 {
+        &self.groups[table as usize % self.groups.len()]
+    }
+
+    fn has(&self, table: u32) -> bool {
+        self.group(table).load(std::sync::atomic::Ordering::Acquire) != 0 && self.tables.read().contains(&table)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tables.read().is_empty()
+    }
+
+    fn add(&self, table: u32) {
+        if self.tables.write().insert(table) {
+            self.group(table).fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn remove(&self, table: u32) {
+        if self.tables.write().remove(&table) {
+            self.group(table).fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 
 impl Default for Models {
     fn default() -> Models {
+        let saved = std::sync::Arc::<Saved>::default();
         Models {
-            shards: (0..SHARDS).map(|_| Default::default()).collect(),
+            shards: (0..SHARDS).map(|_| parking_lot::RwLock::new(RelFiles { saved: saved.clone(), ..Default::default() })).collect(),
             tids_checked: Default::default(),
             built: Default::default(),
             untracked_maybe: Default::default(),
@@ -145,7 +186,19 @@ impl Default for Models {
             locks_maybe: Default::default(),
             vm_maybe: Default::default(),
             pages: Default::default(),
+            saved,
         }
+    }
+}
+
+impl crate::txn::Database {
+    /// The shard with table `table`'s models, those kept at the last clean close laid out first: every way to a model that
+    /// reads or changes it. (Only what asks for a kept table's sizes, or for an estimate, which none has, goes past this.)
+    pub fn models(&self, table: u32) -> &parking_lot::RwLock<RelFiles> {
+        if self.relfiles.saved.has(table) {
+            kept::load(self, table);
+        }
+        self.relfiles.of(table)
     }
 }
 
@@ -261,6 +314,8 @@ pub struct RelFiles {
     kept: HashSet<u32>,
     /// Kept tables whose models are being laid out (`kept::Building`).
     building: HashSet<u32>,
+    /// `Models::saved`, for `kept` and `building`.
+    saved: std::sync::Arc<Saved>,
     /// Tables with a kept record in the store.
     kept_stored: HashSet<u32>,
     /// The kept records loaded, by table (a hash: what the close needn't write again).
@@ -868,7 +923,7 @@ pub fn is_estimated(t: u32, db: &Database) -> bool {
 /// Whether table `t` is modelled and within the model's size (a bulk load can leave a
 /// bigger table modelled until something checks it).
 pub fn within_model(t: u32, db: &Database) -> bool {
-    let rf = db.relfiles.of(t).read();
+    let rf = db.models(t).read();
     !rf.untracked.contains(&t) && rf.heaps.get(&t).is_some_and(|h| h.versions() <= max_versions())
 }
 
@@ -876,7 +931,7 @@ pub fn within_model(t: u32, db: &Database) -> bool {
 /// packed afresh: the space beyond them is free for new row versions. Its estimated pages
 /// (the file doesn't shrink), None when it is modelled.
 pub fn measured_live(t: u32, live: u32, db: &Database) -> Option<u32> {
-    let mut rf = db.relfiles.of(t).write();
+    let mut rf = db.models(t).write();
     let e = rf.estimated.get_mut(&t)?;
     e.pages = e.pages.max(live);
     e.reusable = (e.pages - live) as usize * (heapsim::BLCKSZ - heapsim::PAGE_HEADER);
@@ -956,7 +1011,7 @@ fn place_past(db: &Database, table: u32, txn: u64, past: &mut Past) {
     if past.rows.is_empty() {
         return;
     }
-    let mut rf = db.relfiles.of(table).write();
+    let mut rf = db.models(table).write();
     let RelFiles { estimated, bulk, est_btrees, .. } = &mut *rf;
     if let Some(e) = estimated.get_mut(&table) {
         let mut at = 0;
@@ -2135,7 +2190,7 @@ pub fn toast_index_rebuilt(t: &Table, ctx: &ExecCtx) {
     }
     let db = &ctx.sess.db;
     let v = vis_of(db.xids(), t, ctx);
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let RelFiles { heaps, btrees, .. } = &mut *rf;
     let Some(heap) = heaps.get(&t.toast) else { return };
     if !btrees.contains_key(&(t.toast + 1)) {
@@ -2241,12 +2296,12 @@ pub fn heap_writes(t: u32, db: &Database) -> Option<u64> {
     if is_estimated(t, db) {
         return None;
     }
-    db.relfiles.of(t).read().heaps.get(&t).map(Heap::writes)
+    db.models(t).read().heaps.get(&t).map(Heap::writes)
 }
 
 /// Resolve an index build's TIDs only against the heap the build started on.
 pub(crate) fn with_build_heap<R>(t: &Table, writes: u64, db: &Database, f: impl FnOnce(&Heap) -> Option<R>) -> Option<R> {
-    let rf = db.relfiles.of(t.oid).read();
+    let rf = db.models(t.oid).read();
     f(rf.heaps.get(&t.oid).filter(|h| h.writes() == writes)?)
 }
 
@@ -2276,7 +2331,7 @@ pub fn btree_key(t: &Table, bix: &BoundIndex, vals: Vec<Value>, row: &[Value], c
 pub fn btree_build_blocks(t: &Table, bix: &BoundIndex, keys: Vec<(Key, Vec<u8>)>, db: &Database) -> Option<u32> {
     let opts = btree_opts(bix)?;
     let oid = bix.index.oid;
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     // (The rows' TIDs first, then the keys moved: no copy of a key per row.)
     let tids: Option<Vec<Tid>> = rf.heaps.get(&t.oid).and_then(|h| keys.iter().map(|(_, row)| h.tid_of(row)).collect());
     if let Some(tids) = tids {
@@ -2381,7 +2436,7 @@ fn with_read_side<R>(
     READ_SIDES.with(|m| {
         let mut m = m.borrow_mut();
         if !m.get(&key).is_some_and(|(r, _)| r.current()) {
-            let shard = db.relfiles.of(table);
+            let shard = db.models(table);
             let rf = if wait { shard.read() } else { shard.try_read()? };
             let r = rf.heaps.get(&table)?.read_side();
             drop(rf);
@@ -2466,6 +2521,9 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     if known_modelled(db, t.oid, indexes) {
         return Ok(true);
     }
+    // (First used since its database last closed cleanly: the models that close kept, without reading the rows. An index
+    // made since is added to them below.)
+    let _ = db.models(t.oid);
     let wanted = || -> Option<(bool, Vec<&BoundIndex>)> {
         let rf = db.relfiles.of(t.oid).read();
         if rf.untracked.contains(&t.oid) {
@@ -2546,16 +2604,6 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         set_estimated(db, t, Some(EstHeap { pages, ..Default::default() }));
         return Ok(false);
     }
-    // A table first used since its database last closed cleanly: the models that close
-    // kept, without reading the rows (`kept`).
-    let (restore, _building) = match cold.then(|| kept::take(t, &missing, ctx)) {
-        Some(kept::Take::Restore(r, b)) => (Some(r), Some(b)),
-        Some(kept::Take::Wait) => {
-            db.relfiles.wait_built(t.oid);
-            return ensure(t, indexes, ctx);
-        }
-        _ => (None, None),
-    };
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     // Each row decoded as it is read, its layout and index keys taken, then dropped: the
@@ -2572,11 +2620,8 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         .collect();
     // (A model is made for whichever statement needs it first, and the functions of an index's expressions are the
     // owner's: its entries say what they gave.)
-    let stored: Vec<Option<StoredEntries>> = match restore {
-        None => missing.iter().map(|bix| StoredEntries::of(t, bix, ctx)).collect::<Result<_>>()?,
-        Some(_) => Vec::new(),
-    };
-    if restore.is_none() {
+    let stored: Vec<Option<StoredEntries>> = missing.iter().map(|bix| StoredEntries::of(t, bix, ctx)).collect::<Result<_>>()?;
+    {
         // (The scan holds no borrow of the transaction: `layout` may take one.)
         let mut it = ctx.txn.borrow().scan(&start, &end);
         let (mut tuple, mut stored_bytes) = (0usize, 0usize);
@@ -2655,17 +2700,9 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
             lens.push((k, len));
         }
     }
-    let mut exts: Vec<(Vec<u8>, Vec<NewExt>)> = exts.into_iter().map(|(_, k, e)| (k, e)).collect();
+    let exts: Vec<(Vec<u8>, Vec<NewExt>)> = exts.into_iter().map(|(_, k, e)| (k, e)).collect();
     let mut rows: Vec<(Vec<u8>, usize, Option<Tid>)> =
         lens.into_iter().zip(stored).map(|((k, len), tid)| (k, len, tid)).collect();
-    // (A kept record's btrees as their pages were, and its heap's shape.)
-    let mut trees = HashMap::new();
-    let mut kept_heap = None;
-    if let Some(r) = restore {
-        kept_heap = Some(r.heap);
-        exts = r.exts;
-        trees = r.btrees;
-    }
     // Prepared transactions' writes (a restart recovers them before any model exists): each
     // write's xid, key, and the version it made (its length and stored TID; None: a delete).
     let mut pending = Vec::new();
@@ -2702,19 +2739,10 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     }
     // Each row's TID in the heap laid out here (None: modelled already, by keys).
     let mut placed: Option<Vec<Tid>> = None;
-    let mut restored_shape = false;
     if heap_missing && !rf.heaps.contains_key(&t.oid) {
         // (Every row where its stored TID says: rows never move when a database reopens, nor
         // when a rolled-back TRUNCATE or rewrite gives the table its old storage back.)
-        let (mut h, mut moved, mut tids) = match kept_heap {
-            // A kept record already has every requested tree. There are
-            // no entries in `built` that need row numbers remapped to TIDs.
-            Some(heap) => {
-                restored_shape = true;
-                (*heap, false, Vec::new())
-            }
-            None => heapsim::restored(heap_fillfactor(t), std::mem::take(&mut rows)),
-        };
+        let (mut h, mut moved, mut tids) = heapsim::restored(heap_fillfactor(t), std::mem::take(&mut rows));
         // (A row a prepared transaction rewrote: its entries point at the version it made, as
         // its key does.)
         let mut remap = HashMap::new();
@@ -2732,10 +2760,9 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         }
         placed = Some(tids);
         h.unstamped = moved;
-        // (Kept: its pages, line pointers, visibility map and free space map as they were.
-        // Otherwise, the first model of the table since the database was opened: the pages
+        // (The first model of the table since the database was opened: the pages
         // its last VACUUM left all-visible stay so, as Postgres's visibility map keeps them.)
-        if !restored_shape && !rf.dropped.contains(&t.oid)
+        if !rf.dropped.contains(&t.oid)
             && let Some(st) = ctx.catalog().relstats.get(&t.oid)
         {
             h.seed_all_visible(st.allvisible.max(0) as u32);
@@ -2750,10 +2777,6 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         if rf.btrees.contains_key(&oid) {
             continue;
         }
-        if let Some(tree) = trees.remove(&oid) {
-            rf.btrees.insert(oid, tree);
-            continue;
-        }
         let ents: Vec<(Key, Tid)> = ents
             .into_iter()
             .filter_map(|(key, i)| {
@@ -2766,7 +2789,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
             .collect();
         rf.btrees.insert(oid, Btree::build(opts, ents));
     }
-    kept::laid_out(rf, t.oid, restored_shape);
+    kept::laid_out(rf, t.oid, false);
     Ok(true)
 }
 
@@ -3007,7 +3030,7 @@ pub fn inserted_stored_modelled(t: &Table, key: &[u8], len: usize, ctx: &ExecCtx
     let v = vis_of(xids, t, ctx);
     let big;
     let tid = {
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let RelFiles { heaps, btrees, bulk, .. } = &mut *rf;
         if !heaps.contains_key(&t.oid) {
             return Ok(StoredPlace::Modelled(None));
@@ -3086,7 +3109,7 @@ pub fn inserted_stored_run(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx, ti
     let xids = db.xids();
     let v = vis_of(xids, t, ctx);
     let (n, big) = {
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let RelFiles { heaps, bulk, .. } = &mut *rf;
         let b = bulk.get_mut(&(t.oid, txn));
         if b.as_ref().is_some_and(|b| b.defer.is_some()) {
@@ -3118,7 +3141,7 @@ pub fn inserted_stored_run(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx, ti
 pub fn inserted_stored_past(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx) -> bool {
     let txn = ctx.txn.borrow().id;
     let fillfactor = heap_fillfactor(t);
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     if !rf.untracked.contains(&t.oid) {
         return false;
     }
@@ -3242,7 +3265,7 @@ fn untracked_write(
         _ => None,
     };
     let db = &ctx.sess.db;
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let RelFiles { estimated, bulk, est_btrees, .. } = &mut *rf;
     let mut reused = false;
     let mut stats = Updated::default();
@@ -3351,7 +3374,7 @@ fn est_entries(
         return Ok(out);
     }
     let have: smallvec::SmallVec<[bool; 8]> = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        let rf = ctx.sess.db.models(t.oid).read();
         if rf.est_btrees.is_empty() {
             return Ok(out);
         }
@@ -3421,7 +3444,7 @@ type EstEntries = smallvec::SmallVec<[(u32, u128, usize, bool); 4]>;
 /// An index build measured btree `index` of a table too big to model: its leaves as the
 /// build laid them out (`btest`), what its writes then grow.
 pub fn btree_estimated(table: u32, index: u32, est: btest::BtEst, db: &Database) {
-    let mut rf = db.relfiles.of(table).write();
+    let mut rf = db.models(table).write();
     if rf.untracked.contains(&table) {
         rf.est_btrees.insert(index, est);
         if let Some(e) = rf.estimated.get_mut(&table) {
@@ -3440,7 +3463,7 @@ fn est_btree_blocks(rf: &RelFiles, index: u32) -> Option<u32> {
 /// partial index's at the share the others lose). (index, blocks, entries left).
 pub fn est_btrees_vacuumed(t: &Table, partial: &[u32], live: f64, db: &Database) -> Vec<(u32, u32, f64)> {
     let cat_partial = |oid: u32| partial.contains(&oid);
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let mut out = Vec::new();
     let mut keep: Option<f64> = None;
     let ixs: Vec<u32> = t.indexes.iter().chain(&t.pkey_index).copied().collect();
@@ -3505,7 +3528,7 @@ fn gist_entries(
         return Ok(Vec::new());
     }
     let logged: Vec<usize> = {
-        let rf = ctx.sess.db.relfiles.of(table).read();
+        let rf = ctx.sess.db.models(table).read();
         if rf.gist_logs.is_empty() {
             return Ok(Vec::new());
         }
@@ -3597,7 +3620,7 @@ pub fn inserted_with(
     let v = vis_of(xids, t, ctx);
     let big;
     let tid = {
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let RelFiles {
             heaps,
             btrees,
@@ -3750,7 +3773,7 @@ pub fn updated(
     // none either (the usual case), which its write checks under the shard's write lock:
     // no read lock before it. Otherwise they are looked up first.
     let old_toast = || -> Vec<Ext> {
-        (db.relfiles.of(t.oid).read().toast.get(&t.oid))
+        (db.models(t.oid).read().toast.get(&t.oid))
             .and_then(|tt| tt.rows.get(old_key).cloned())
             .unwrap_or_default()
     };
@@ -3790,7 +3813,7 @@ pub fn updated(
         let v = vis_of(xids, t, ctx);
         let big;
         let (tid, hot) = {
-            let mut rf = db.relfiles.of(t.oid).write();
+            let mut rf = db.models(t.oid).write();
             let RelFiles {
                 heaps,
                 btrees,
@@ -3884,7 +3907,7 @@ pub fn updated(
             ents.push((bix.index.oid, index_key(t, bix, &nv, new, ctx), unchanged));
         }
         let gist = gist_entries(t.oid, indexes, new, None, ctx)?;
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let RelFiles { heaps, btrees, gist_logs, .. } = &mut *rf;
         if let Some(heap) = heaps.get_mut(&t.oid) {
             // (The scan's pin on the updated row's page: its prune can't run there.)
@@ -3957,13 +3980,13 @@ pub(super) fn apply_xmaxes(h: &mut Heap, xmaxes: Vec<(Vec<u8>, Tid, crate::txn::
 /// The raw command id (cmin / cmax) and raw xmax of the tuple at `tid` of `table`, when
 /// modelled.
 pub fn raw_cid(table: u32, tid: Tid, db: &Database) -> Option<(u32, u64)> {
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     rf.heaps.get(&table)?.tuple(tid).map(|t| (t.cid, t.xmax))
 }
 
 /// The raw xmax and its bits of the tuple at `tid` of `table`, when modelled.
 pub fn tuple_xmax(table: u32, tid: Tid, db: &Database) -> Option<crate::txn::multixact::Xmax> {
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     rf.heaps.get(&table)?.tuple(tid).map(|t| t.xmax_of())
 }
 
@@ -4040,7 +4063,7 @@ pub fn row_locked(t: &Table, key: &[u8], mode: RowLockMode, ctx: &ExecCtx) -> Re
     let xid = ctx.txn.borrow_mut().cur_xid();
     let xids = db.xids();
     let v = vis_of(xids, t, ctx);
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let Some(heap) = rf.heaps.get_mut(&t.oid) else { return Ok(()) };
     let mine = |x: u64| ctx.txn.try_borrow().is_ok_and(|txn| txn.is_current_xid(x));
     // (The update the last version marked had: the next version must be its.)
@@ -4114,7 +4137,7 @@ pub fn row_tuple_len(t: &Table, row: &[Value], ctx: &ExecCtx) -> usize {
 fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Option<Tid>)>, ctx: &ExecCtx) {
     let xid = ctx.txn.borrow_mut().cur_xid();
     let db = &ctx.sess.db;
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let Some(e) = rf.estimated.get_mut(&t.oid) else { return };
     e.vm = None;
     let mut rec = db.relfiles.pages.write();
@@ -4144,7 +4167,7 @@ pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx
     let db = &ctx.sess.db;
     // toast_delete: a row with out-of-line values opens the TOAST relation.
     let external = t.toast != 0
-        && (db.relfiles.of(t.oid).read().toast.get(&t.oid))
+        && (db.models(t.oid).read().toast.get(&t.oid))
             .and_then(|tt| tt.rows.get(key))
             .is_some_and(|e| !e.is_empty());
     if external {
@@ -4153,7 +4176,7 @@ pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx
     let xid = ctx.txn.borrow_mut().cur_xid();
     let xids = db.xids();
     let v = vis_of(xids, t, ctx);
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let RelFiles { heaps, toast, .. } = &mut *rf;
     if let Some(heap) = heaps.get_mut(&t.oid) {
         // (The deleting command's cmax (HeapTupleHeaderAdjustCmax) and the version's xmax,
@@ -4219,7 +4242,7 @@ pub fn deleted_rows(
     let db = &ctx.sess.db;
     // toast_delete: a row with out-of-line values opens the TOAST relation.
     let external = t.toast != 0
-        && (db.relfiles.of(t.oid).read().toast.get(&t.oid))
+        && (db.models(t.oid).read().toast.get(&t.oid))
             .is_some_and(|tt| keys.iter().any(|k| tt.rows.get(*k).is_some_and(|e| !e.is_empty())));
     if external {
         lock_toast(t, ctx)?;
@@ -4229,7 +4252,7 @@ pub fn deleted_rows(
     let v = vis_of(xids, t, ctx);
     let mut kept: Vec<(usize, Tid, u64)> = Vec::new();
     {
-        let mut rf = db.relfiles.of(t.oid).write();
+        let mut rf = db.models(t.oid).write();
         let RelFiles { heaps, toast, .. } = &mut *rf;
         for (i, key) in keys.iter().enumerate() {
             if let Some(heap) = heaps.get_mut(&t.oid) {
@@ -4270,7 +4293,7 @@ pub fn toast_gone_old(t: &Table, old: &[Value], ctx: &ExecCtx) -> bool {
 /// Where the heap model has row `key`'s latest version, one another transaction is writing
 /// included (a wait for that transaction names it). None when the table isn't modelled.
 pub fn modelled_tid(table: u32, key: &[u8], ctx: &ExecCtx) -> Option<Tid> {
-    ctx.sess.db.relfiles.of(table).read().heaps.get(&table)?.tid_of(key)
+    ctx.sess.db.models(table).read().heaps.get(&table)?.tid_of(key)
 }
 
 /// A scan of an estimated heap checks each page once per visit, before
@@ -4348,7 +4371,7 @@ impl EstPrune {
 
     pub(super) fn read(&mut self, table: u32, key: &[u8], tid: Option<Tid>, ctx: &ExecCtx) {
         let db = &ctx.sess.db;
-        let shard = db.relfiles.of(table);
+        let shard = db.models(table);
         let page = match tid {
             Some((b, _)) => b,
             None => {
@@ -4406,7 +4429,7 @@ impl EstPrune {
 }
 
 fn prune_estimated(db: &Database, table: u32, page: u32, minfree: usize) -> u64 {
-    let shard = db.relfiles.of(table);
+    let shard = db.models(table);
     {
         // Another reader may have finished pruning since start().
         let Some(rf) = shard.try_read() else { return 0 };
@@ -4439,7 +4462,7 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
     // (Under the read lock first: pages with nothing to prune change nothing that shows, and
     // concurrent scans and writers of the table don't wait behind each other for them.)
     {
-        let rf = db.relfiles.of(table).read();
+        let rf = db.models(table).read();
         let Some(heap) = rf.heaps.get(&table) else { return };
         let v = vis_for(xids, table, ctx);
         let end = to.unwrap_or(heap.nblocks()).min(heap.nblocks());
@@ -4448,7 +4471,7 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
         }
     }
     // (Not while someone holds the lock: heap_page_prune_opt's conditional cleanup lock.)
-    let Some(mut rf) = db.relfiles.of(table).try_write() else { return };
+    let Some(mut rf) = db.models(table).try_write() else { return };
     let mut reclaimed = 0;
     if let Some(heap) = rf.heaps.get_mut(&table) {
         let v = vis_for(xids, table, ctx);
@@ -4466,13 +4489,13 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
 /// page the scan can reach is all-visible. A batched heap lookup can also
 /// skip a tail of empty pages. Keep the stricter check for other scans.
 pub fn fetches_change_nothing(table: u32, db: &Database, allow_empty_tail: bool) -> bool {
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks() || (allow_empty_tail && h.lookup_pages_visible()))
 }
 
 /// Can an ordered bitmap scan take its chunks in physical heap order?
 pub(super) fn bitmap_in_heap_order(table: u32, db: &Database) -> bool {
-    db.relfiles.of(table).read().heaps.get(&table).is_some_and(|h| h.bitmap_in_heap_order())
+    db.models(table).read().heaps.get(&table).is_some_and(|h| h.bitmap_in_heap_order())
 }
 
 /// Restore a forward btree scan's order within one equal key. On an
@@ -4480,7 +4503,7 @@ pub(super) fn bitmap_in_heap_order(table: u32, db: &Database) -> bool {
 /// `row_roots`, HOT updates keep the index entry at its chain's root.
 /// Leave the scan to the executor if the model changed or lacks a row.
 pub(super) fn order_lookup(db: &Database, table: u32, keys: &[u8], spans: &mut [(u32, u32)]) -> bool {
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     let Some(h) = rf.heaps.get(&table) else { return false };
     if !h.lookup_pages_visible() {
         return false;
@@ -4582,7 +4605,7 @@ impl Fetcher {
             Some(true) => {
                 // (Skipped while the models' lock is held: `fetched`.)
                 let v = self.vis();
-                if let Some(mut rf) = self.db.relfiles.of(self.table).try_write()
+                if let Some(mut rf) = self.db.models(self.table).try_write()
                     && let Some(heap) = rf.heaps.get_mut(&self.table)
                 {
                     self.reclaimed += heap.prune_opt(blk, &v, self.ff);
@@ -4591,7 +4614,7 @@ impl Fetcher {
             }
             None => {
                 // (The hints were replaced: the heap's new ones, then this row again.)
-                let hints = self.db.relfiles.of(self.table).read().heaps.get(&self.table).map(heapsim::Heap::prune_hints);
+                let hints = self.db.models(self.table).read().heaps.get(&self.table).map(heapsim::Heap::prune_hints);
                 match hints {
                     Some(h) if h.0.may_prune(blk, horizon, self.ff).is_some() => {
                         self.hints = h;
@@ -4621,7 +4644,7 @@ impl Fetcher {
             let v = self.vis();
             // (Waited for: a worker's prunes aren't left to another's reads of the model, as
             // `fetch` leaves them, which would leave pages unpruned the serial scan prunes.)
-            let mut rf = self.db.relfiles.of(self.table).write();
+            let mut rf = self.db.models(self.table).write();
             let Some(heap) = rf.heaps.get_mut(&self.table) else {
                 return keys.len() as u64;
             };
@@ -4662,7 +4685,7 @@ impl Fetcher {
         self.visible = None;
         let v = self.vis();
         {
-            let rf = self.db.relfiles.of(self.table).read();
+            let rf = self.db.models(self.table).read();
             let heap = rf.heaps.get(&self.table)?;
             if heap.all_visible_pages() >= heap.nblocks() {
                 return None;
@@ -4673,8 +4696,8 @@ impl Fetcher {
             }
         }
         // (Skipped while the models' lock is held: `fetched`.)
-        let Some(mut rf) = self.db.relfiles.of(self.table).try_write() else {
-            return self.db.relfiles.of(self.table).read().heaps.get(&self.table)?.locate(key, &v).map(|t| t.0);
+        let Some(mut rf) = self.db.models(self.table).try_write() else {
+            return self.db.models(self.table).read().heaps.get(&self.table)?.locate(key, &v).map(|t| t.0);
         };
         let heap = rf.heaps.get_mut(&self.table)?;
         let blk = heap.locate(key, &v)?.0;
@@ -4789,11 +4812,11 @@ fn identity_kills(t: &Table, index: u32, key: &[u8], ctx: &ExecCtx) {
         })
     };
     // (First under the read lock: usually nothing is dead.)
-    if dead(&db.relfiles.of(t.oid).read(), true).is_none_or(|m| m.is_empty()) {
+    if dead(&db.models(t.oid).read(), true).is_none_or(|m| m.is_empty()) {
         return;
     }
     // (While someone holds the lock, nothing is marked, as _bt_killitems marks only what it can.)
-    let Some(mut rf) = db.relfiles.of(t.oid).try_write() else { return };
+    let Some(mut rf) = db.models(t.oid).try_write() else { return };
     if let Some(marks) = dead(&rf, false)
         && let Some(bt) = rf.btrees.get_mut(&index)
     {
@@ -4808,7 +4831,7 @@ pub fn fetched(table: u32, key: &[u8], last: Option<u32>, ctx: &ExecCtx) -> Opti
     let db = &ctx.sess.db;
     let ff = fillfactor_in(table, ctx);
     {
-        let rf = db.relfiles.of(table).read();
+        let rf = db.models(table).read();
         let heap = rf.heaps.get(&table)?;
         if heap.all_visible_pages() >= heap.nblocks() {
             return None;
@@ -4817,7 +4840,7 @@ pub fn fetched(table: u32, key: &[u8], last: Option<u32>, ctx: &ExecCtx) -> Opti
     let xids = db.xids();
     let v = vis_for(xids, table, ctx);
     {
-        let rf = db.relfiles.of(table).read();
+        let rf = db.models(table).read();
         let heap = rf.heaps.get(&table)?;
         let blk = heap.locate(key, &v).map(|t| t.0);
         if blk.is_none_or(|b| last == Some(b) || !heap.prune_wanted(b, &v, ff)) {
@@ -4827,8 +4850,8 @@ pub fn fetched(table: u32, key: &[u8], last: Option<u32>, ctx: &ExecCtx) -> Opti
     // A page that needs pruning is located again under the write lock: another
     // backend may have changed its tuple after the read lock was released. (Not when
     // someone holds the lock: heap_page_prune_opt skips a page it can't lock for cleanup.)
-    let Some(mut rf) = db.relfiles.of(table).try_write() else {
-        return db.relfiles.of(table).read().heaps.get(&table)?.locate(key, &v).map(|t| t.0);
+    let Some(mut rf) = db.models(table).try_write() else {
+        return db.models(table).read().heaps.get(&table)?.locate(key, &v).map(|t| t.0);
     };
     let heap = rf.heaps.get_mut(&table)?;
     let blk = heap.locate(key, &v)?.0;
@@ -4880,7 +4903,7 @@ fn mark_passed(
     {
         // (`wait`: the entries wanted whatever the writers do; else, a scan's marks with the
         // entries they walk (`Kills`, for idx_tup_read), left as marks alone are.)
-        let rf = if wait { Some(db.relfiles.of(table).read()) } else { db.relfiles.of(table).try_read() }?;
+        let rf = if wait { Some(db.models(table).read()) } else { db.models(table).try_read() }?;
         let (Some(heap), Some(bt)) = (rf.heaps.get(&table), rf.btrees.get(&index)) else {
             return None;
         };
@@ -4899,11 +4922,11 @@ fn mark_passed(
     }
     // (While someone holds the lock, nothing is marked: _bt_killitems marks only what it
     // can. The entries returned are still each range's.)
-    let Some(mut rf) = db.relfiles.of(table).try_write() else {
+    let Some(mut rf) = db.models(table).try_write() else {
         if !wait {
             return None;
         }
-        let rf = db.relfiles.of(table).read();
+        let rf = db.models(table).read();
         let (Some(heap), Some(bt)) = (rf.heaps.get(&table), rf.btrees.get(&index)) else {
             return None;
         };
@@ -4986,7 +5009,7 @@ impl Kills {
         });
         let visible = match known.flatten() {
             Some(visible) => visible,
-            None => match db.relfiles.of(table).try_read() {
+            None => match db.models(table).try_read() {
                 Some(rf) => {
                     let bt = rf.btrees.get(&index)?;
                     note_btree_read(db, table, index, bt.sizes.watch());
@@ -5191,7 +5214,7 @@ impl Kills {
         let walked = mark_passed(&self.db, self.table, self.index, &v, &[(lo.as_deref(), hi.as_deref())], true, false);
         let Some(walked) = walked else { return };
         // (Not the scan's own command's new versions: entries its writes added behind it.)
-        let own = match (self.own, self.db.relfiles.of(self.table).try_read()) {
+        let own = match (self.own, self.db.models(self.table).try_read()) {
             (Some(xid), Some(rf)) => rf.heaps.get(&self.table).map_or(0, |h| walked.iter().filter(|(t, _)| h.own_new_version(*t, xid, self.cid)).count()),
             _ => 0,
         };
@@ -5215,7 +5238,7 @@ impl Drop for Kills {
 #[doc(hidden)]
 pub fn forget_index_models(rel: u32, db: &Database) {
     let cat = db.catalog();
-    let mut rf = db.relfiles.of(rel).write();
+    let mut rf = db.models(rel).write();
     for i in cat.tables.get(&rel).into_iter().flat_map(|t| t.indexes.iter().chain(&t.pkey_index)) {
         rf.btrees.remove(i);
     }
@@ -5226,7 +5249,7 @@ pub fn forget_index_models(rel: u32, db: &Database) {
 pub fn storage_rolled_back(rel: u32, db: &Database) {
     let cat = db.catalog();
     let owner = cat.toast_owner(rel).map_or(rel, |(t, _)| t.oid);
-    let mut rf = db.relfiles.of(owner).write();
+    let mut rf = db.models(owner).write();
     match cat.tables.get(&rel) {
         Some(t) => forget(&mut rf, t),
         None => {
@@ -5246,7 +5269,7 @@ pub fn trigger_pin(table: u32, key: &[u8], old_too: bool, ctx: &ExecCtx) -> Vec<
     }
     let db = &ctx.sess.db;
     let xids = db.xids();
-    let mut rf = db.relfiles.of(table).write();
+    let mut rf = db.models(table).write();
     let Some(heap) = rf.heaps.get_mut(&table) else {
         return Vec::new();
     };
@@ -5268,7 +5291,7 @@ pub fn trigger_unpin(table: u32, pins: &[u32], ctx: &ExecCtx) {
     if pins.is_empty() {
         return;
     }
-    let mut rf = ctx.sess.db.relfiles.of(table).write();
+    let mut rf = ctx.sess.db.models(table).write();
     if let Some(heap) = rf.heaps.get_mut(&table) {
         for b in pins {
             heap.pin(*b, false);
@@ -5296,7 +5319,7 @@ fn estimated_exts(t: &Table, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Result
     let Some(raw) = ctx.txn.borrow().get_raw(key)? else { return Ok(Vec::new()) };
     let pointers = crate::storage::toast::pointers(&raw)?;
     let node = ctx.catalog().relfilenode(t.oid).unwrap_or(t.oid);
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     let ids = &mut rf.toast.entry(t.oid).or_default().ids;
     let mut out = Vec::with_capacity(exts.len());
     for e in exts {
@@ -5330,7 +5353,7 @@ fn estimated_exts(t: &Table, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Result
 pub fn toast_chunk_id(v: &Value, ctx: &ExecCtx) -> Result<Option<u32>> {
     let Some((oid, col, (xmin, Some(key)))) = read_from(v) else { return Ok(None) };
     {
-        let rf = ctx.sess.db.relfiles.of(oid).read();
+        let rf = ctx.sess.db.models(oid).read();
         if !rf.untracked.contains(&oid) {
             let ext = rf.toast.get(&oid)
                 .and_then(|tt| tt.rows.get(&key[..]))
@@ -5366,7 +5389,7 @@ pub fn toast_chunks(t: &Table, ctx: &ExecCtx) -> Result<Vec<(u32, i32, Vec<u8>)>
     };
     if ensure(t, &indexes, ctx)? {
         let rows: Vec<_> = {
-            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            let rf = ctx.sess.db.models(t.oid).read();
             rf.toast.get(&t.oid).map_or_else(Vec::new, |tt| {
                 tt.rows.iter().map(|(k, e)| (k.clone(), e.clone())).collect()
             })
@@ -5417,7 +5440,7 @@ pub fn truncated(t: &Table, db: &Database) {
 pub fn indexes_emptied(t: &Table, ctx: &ExecCtx) {
     let est = crate::sql::costs::empty_rel_tuples(t, ctx);
     let cat = ctx.catalog();
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     for ix in &t.indexes {
         rf.hash_est.insert(*ix, est);
         if cat.index(*ix).is_none_or(|i| models_build(&i.method)) {
@@ -5757,7 +5780,7 @@ fn gin_model_of(
         let tids: Vec<Option<(u32, u16)>> = {
             let xids = ctx.sess.db.xids();
             let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
-            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            let rf = ctx.sess.db.models(t.oid).read();
             let Some(heap) = rf.heaps.get(&t.oid) else {
                 return Ok(GinMade::Not);
             };
@@ -5955,7 +5978,7 @@ fn model_pages(table: u32, index: u32, form: u64, ctx: &ExecCtx, pages: impl FnO
     // (A VACUUM or an aborted insert changes a GiST index's pages without a commit:
     // `GistLog::version`.)
     let history = {
-        let rf = ctx.sess.db.relfiles.of(table).read();
+        let rf = ctx.sess.db.models(table).read();
         rf.gin_built.get(&index).map_or(0, |h| h.len()) + (rf.gist_logs.get(&index).map_or(0, |l| l.version()) << 32)
     };
     // (The rows it reads are the snapshot's: `txn.scan`.)
@@ -5977,7 +6000,7 @@ fn model_pages(table: u32, index: u32, form: u64, ctx: &ExecCtx, pages: impl FnO
 
 /// The version of the history of GiST index `index` on `table` (None: it has none).
 pub fn gist_log_version(table: u32, index: u32, ctx: &ExecCtx) -> Option<usize> {
-    ctx.sess.db.relfiles.of(table).read().gist_logs.get(&index).map(|l| l.version())
+    ctx.sess.db.models(table).read().gist_logs.get(&index).map(|l| l.version())
 }
 
 /// kill_prior_tuple in a GiST index scan (gistkillitems): of entries `entries` (ascending,
@@ -5988,7 +6011,7 @@ pub fn gist_log_version(table: u32, index: u32, ctx: &ExecCtx) -> Option<usize> 
 pub fn gist_kill(table: u32, index: u32, version: usize, entries: &[u32], ctx: &ExecCtx) -> Option<usize> {
     let xids = ctx.sess.db.xids();
     let v = vis_for(xids, table, ctx);
-    let mut rf = ctx.sess.db.relfiles.of(table).write();
+    let mut rf = ctx.sess.db.models(table).write();
     let RelFiles { heaps, gist_logs, .. } = &mut *rf;
     let (heap, log) = (heaps.get(&table)?, gist_logs.get_mut(&index)?);
     if log.version() != version {
@@ -6194,7 +6217,7 @@ fn gist_model_from<I: Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>>(
     while next_batch(&mut raw, &mut batch)? {
         let Some(made) = super::derive::values_of(t, bix, &batch, ctx, of)? else {
             // (A value without a key: none, and that is kept too.)
-            let history = ctx.sess.db.relfiles.of(t.oid).read().gist_logs.get(&bix.index.oid).map_or(0, |l| l.number());
+            let history = ctx.sess.db.models(t.oid).read().gist_logs.get(&bix.index.oid).map_or(0, |l| l.number());
             return Ok((None, Follows { history, exact: true, ..Default::default() }));
         };
         for ((k, val), key) in batch.drain(..).zip(made) {
@@ -6210,7 +6233,7 @@ fn gist_model_from<I: Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>>(
     {
         let xids = ctx.sess.db.xids();
         let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        let rf = ctx.sess.db.models(t.oid).read();
         let Some(heap) = rf.heaps.get(&t.oid) else {
             return Ok((None, Follows::default()));
         };
@@ -6231,7 +6254,7 @@ fn gist_model_from<I: Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>>(
     // (In the order of the TIDs index entries name, as the build reads its rows.)
     rows.sort_by_key(|r| r.3);
     // The index as its history built it, while that accounts for every row.
-    let log = ctx.sess.db.relfiles.of(t.oid).read().gist_logs.get(&bix.index.oid).cloned();
+    let log = ctx.sess.db.models(t.oid).read().gist_logs.get(&bix.index.oid).cloned();
     let roots: Vec<(Tid, Vec<u8>, Option<Key>)> = rows.iter().map(|r| (r.3, r.1.clone(), r.2)).collect();
     if exact
         && let Some(log) = log
@@ -6240,7 +6263,7 @@ fn gist_model_from<I: Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>>(
         return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries(), sums: log.keys().map(|k| amkeep::sum(&k)).collect(), exact }));
     }
     // The rows the build read (all of them when it wasn't seen), then the rest.
-    let built = ctx.sess.db.relfiles.of(t.oid).read().gin_built.get(&bix.index.oid).and_then(|h| h.first().cloned());
+    let built = ctx.sess.db.models(t.oid).read().gin_built.get(&bix.index.oid).and_then(|h| h.first().cloned());
     let (first, later): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|r| built.as_ref().is_none_or(|b| b.contains(&r.1)));
     // (Its history starts again from here: with the entries, of the one there was, that name a
@@ -6250,7 +6273,7 @@ fn gist_model_from<I: Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>>(
     let mut open = Vec::new();
     if exact && roots.len() <= gistlog::MAX_ENTRIES {
         let v = Vis::new(ctx.sess.db.xids()).with_multis(&ctx.sess.db.multis);
-        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+        let mut rf = ctx.sess.db.models(t.oid).write();
         let RelFiles { heaps, gist_logs, .. } = &mut *rf;
         if let Some((heap, old)) = heaps.get(&t.oid).zip(gist_logs.get(&bix.index.oid)) {
             let known: HashSet<Tid> = follows.tids.iter().copied().collect();
@@ -6297,13 +6320,13 @@ fn gin_cleaned(t: &Table, only: Option<u32>, ctx: &ExecCtx) -> Result<()> {
         return Ok(());
     }
     let has = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        let rf = ctx.sess.db.models(t.oid).read();
         t.indexes
             .iter()
             .any(|ix| only.is_none_or(|o| o == *ix) && rf.gin_built.contains_key(ix))
     };
     let unrecorded: Vec<u32> = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        let rf = ctx.sess.db.models(t.oid).read();
         t.indexes.iter().copied().filter(|ix| only.is_none_or(|o| o == *ix) && !rf.gin_built.contains_key(ix)).collect()
     };
     unrecorded.into_iter().for_each(|ix| amkeep::gin_list_emptied(t.oid, ix, &ctx.sess.db));
@@ -6318,7 +6341,7 @@ fn gin_cleaned(t: &Table, only: Option<u32>, ctx: &ExecCtx) -> Result<()> {
         .scan(&start, &end)
         .map(|r| r.map(|(k, _)| k))
         .collect::<Result<_>>()?;
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     for ix in t.indexes.iter().filter(|ix| only.is_none_or(|o| o == **ix)) {
         if let Some(h) = rf.gin_built.get_mut(ix) {
             let new: HashSet<Vec<u8>> = keys
@@ -6577,7 +6600,7 @@ impl<'t> Loading<'t> {
             ctx.txn.borrow_mut().cur_xid()
         };
         let xids = ctx.sess.db.xids();
-        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+        let mut rf = ctx.sess.db.models(t.oid).write();
         rf.untracked.remove(&t.oid);
         if rf.estimated.remove(&t.oid).is_some() {
             estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
@@ -6615,7 +6638,7 @@ pub fn in_heap_order<T>(t: &Table, rows: &mut Vec<(Vec<u8>, T)>, ctx: &ExecCtx) 
     let txn = ctx.txn.borrow();
     let mine = |x: u64| txn.is_current_xid(x);
     let locs: Vec<Option<Tid>> = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        let rf = ctx.sess.db.models(t.oid).read();
         let Some(h) = rf.heaps.get(&t.oid) else {
             return;
         };
@@ -6743,7 +6766,7 @@ pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<
     }
     let db = &ctx.sess.db;
     let xids = db.xids();
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let Some(heap) = rf.heaps.get_mut(&t.oid) else {
         return Ok(0);
     };
@@ -6798,7 +6821,7 @@ pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<
 fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
     est.limit = max_limit();
     estlocks::loaded(&ctx.sess.db, t.oid, &mut est);
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     rf.estimated.insert(t.oid, est);
     ctx.sess.db.relfiles.pages.write().forget(t.oid);
     full_next(&ctx.sess.db, &mut rf, t.oid);
@@ -6921,7 +6944,7 @@ pub fn rewritten_given(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx)
     if !ensure(t, &indexes, ctx)? {
         // (`rewritten_estimated` of an estimate in storage order: every row placed, in turn.)
         let db = &ctx.sess.db;
-        let was = db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.order);
+        let was = db.models(t.oid).read().estimated.get(&t.oid).map(|e| e.order);
         if was != Some(EstOrder::InOrder) {
             return Ok(None);
         }
@@ -6941,7 +6964,7 @@ pub fn rewritten_given(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx)
     }
     let db = &ctx.sess.db;
     let xids = db.xids();
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let Some(heap) = rf.heaps.get_mut(&t.oid) else {
         return Ok(None);
     };
@@ -6990,7 +7013,7 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
     let ff = heap_fillfactor(t);
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
-    let was = db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.order);
+    let was = db.models(t.oid).read().estimated.get(&t.oid).map(|e| e.order);
     // The heap order's ranks of the rows in storage order, when it isn't storage order.
     let mut ranks: Option<Vec<u64>> = None;
     if order.is_none() && was == Some(EstOrder::Placed) {
@@ -7123,7 +7146,7 @@ pub struct Detached {
 
 /// Only a modelled heap uses the old-to-new key map in `reattach`.
 pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
-    db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
+    db.models(t.oid).read().heaps.contains_key(&t.oid)
 }
 
 /// Locks outlive rollback. A modelled heap records a lock by key and
@@ -7133,7 +7156,7 @@ pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
 /// table may have no estimate yet. The transaction checks pending locks.
 pub(crate) fn can_reuse_rowids(oid: u32, rows: usize, db: &Database) -> bool {
     if rows <= max_versions()
-        || db.relfiles.of(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
+        || db.models(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
     {
         return false;
     }
@@ -7155,7 +7178,7 @@ pub(crate) fn rekey_rewrite(old: &Table, new: &Table, keys: Option<&[(Vec<u8>, V
 
 /// Take a table's models out (its rows are about to be stored under new keys).
 pub fn detach(t: &Table, db: &Database) -> Detached {
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     rf.dropped.insert(t.oid);
     let heap = rf.heaps.remove(&t.oid);
     // (Its sizes aren't the model's until it is back: kept plans check again.)
@@ -7179,7 +7202,7 @@ pub fn detach(t: &Table, db: &Database) -> Detached {
 /// Put a table's models back, its rows now stored under new keys (old key, new key).
 /// Indexes it no longer has are dropped.
 pub fn reattach(t: &Table, d: Detached, rekey: &[(Vec<u8>, Vec<u8>)], db: &Database) {
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let Some(mut heap) = d.heap else {
         // Not modelled: laid out from its rows when next needed.
         rf.heaps.remove(&t.oid);
@@ -7210,7 +7233,7 @@ pub fn reattach(t: &Table, d: Detached, rekey: &[(Vec<u8>, Vec<u8>)], db: &Datab
 pub fn gin_rekeyed(t: &Table, rekey: &[(Vec<u8>, Vec<u8>)], db: &Database) {
     let renamed: HashMap<&[u8], &Vec<u8>> =
         rekey.iter().map(|(o, n)| (o.as_slice(), n)).collect();
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     for ix in t.indexes.iter().chain(&t.pkey_index) {
         if let Some(sets) = rf.gin_built.get_mut(ix) {
             for set in sets.iter_mut() {
@@ -7235,7 +7258,7 @@ pub fn models_build(method: &str) -> bool {
 /// An index made with its (empty) table: every row is inserted into it later.
 /// (`build`: `models_build`.)
 pub fn index_created(table: u32, index: u32, build: bool, ctx: &ExecCtx) {
-    let mut rf = ctx.sess.db.relfiles.of(table).write();
+    let mut rf = ctx.sess.db.models(table).write();
     rf.gist_logs.remove(&index);
     if build {
         rf.gin_built.insert(index, vec![HashSet::new()]);
@@ -7261,18 +7284,18 @@ pub fn index_built(t: &Table, index: u32, build: bool, prebuilt: Option<(Btree, 
             .scan(&start, &end)
             .map(|r| r.map(|(k, _)| k))
             .collect::<Result<_>>()?;
-        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+        let mut rf = ctx.sess.db.models(t.oid).write();
         rf.gin_built.insert(index, vec![keys]);
         rf.gist_logs.remove(&index);
     } else {
-        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+        let mut rf = ctx.sess.db.models(t.oid).write();
         rf.gin_built.remove(&index);
         if build {
             rf.gist_logs.remove(&index);
         }
     }
     {
-        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+        let mut rf = ctx.sess.db.models(t.oid).write();
         rf.btrees.remove(&index);
         // (The build's own pass laid the btree out: kept while the heap is as it saw it.)
         if let Some((tree, writes)) = prebuilt
@@ -7286,7 +7309,7 @@ pub fn index_built(t: &Table, index: u32, build: bool, prebuilt: Option<(Btree, 
     ensure(t, &indexes, ctx)?;
     // A BRIN build summarizes every range of the heap's pages (the first even when empty).
     let blocks = heap_blocks(t, ctx)?.unwrap_or(0);
-    ctx.sess.db.relfiles.of(t.oid).write().brin.insert(
+    ctx.sess.db.models(t.oid).write().brin.insert(
         index,
         BrinRanges {
             built_blocks: blocks,
@@ -7301,7 +7324,7 @@ pub fn index_built(t: &Table, index: u32, build: bool, prebuilt: Option<(Btree, 
 /// summarized). None: no record of the index's ranges.
 pub fn brin_revmap_pages(table: u32, ix: &crate::catalog::Index, db: &Database) -> Option<u32> {
     let ppr = brin_pages_per_range(ix);
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     let st = rf.brin.get(&ix.oid)?;
     let built = st.built_blocks.max(1).div_ceil(ppr);
     let last = st.added.last().copied().unwrap_or(0).max(built - 1);
@@ -7328,7 +7351,7 @@ pub fn brin_summarize(
 ) -> Result<i64> {
     let ppr = brin_pages_per_range(ix);
     let blocks = heap_blocks(t, ctx)?.unwrap_or(0);
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     let st = rf.brin.entry(ix.oid).or_insert_with(|| BrinRanges {
         built_blocks: blocks,
         ..Default::default()
@@ -7352,7 +7375,7 @@ pub fn brin_summarize(
 pub fn brin_desummarize(t: &Table, ix: &crate::catalog::Index, block: u32, ctx: &ExecCtx) -> Result<()> {
     let ppr = brin_pages_per_range(ix);
     let blocks = heap_blocks(t, ctx)?.unwrap_or(0);
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let mut rf = ctx.sess.db.models(t.oid).write();
     let st = rf.brin.entry(ix.oid).or_insert_with(|| BrinRanges {
         built_blocks: blocks,
         ..Default::default()
@@ -7476,7 +7499,7 @@ pub fn set_vacuum_index_cleanup(v: Option<bool>) {
 /// cleans their pending lists up: (index, the list pages shiftList deletes, the free pages
 /// after: those and the ones free before).
 fn gin_cleanup_pages(t: &Table, ctx: &ExecCtx) -> Result<Vec<(u32, u32, u32)>> {
-    if !t.indexes.iter().any(|ix| ctx.sess.db.relfiles.of(t.oid).read().gin_built.contains_key(ix)) {
+    if !t.indexes.iter().any(|ix| ctx.sess.db.models(t.oid).read().gin_built.contains_key(ix)) {
         return Ok(Vec::new());
     }
     let ta = Arc::new(t.clone());
@@ -7549,7 +7572,7 @@ pub(crate) fn truncate_empty(t: &Table, ctx: &ExecCtx) -> Option<VacuumReport> {
     {
         return None;
     }
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let e = rf.estimated.get_mut(&t.oid)?;
     let mut report = VacuumReport::default();
     report.heap.rel_pages = e.pages;
@@ -7571,7 +7594,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         estlocks::vacuumed(t, freeze, skip != heapsim::Skip::AllVisible, ctx)?;
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
-        if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
+        if let Some(e) = ctx.sess.db.models(t.oid).write().estimated.get_mut(&t.oid) {
             let pending = ctx.sess.db.relfiles.pages.write().vacuumed(t.oid, horizon, ctx.sess.db.xids());
             e.prune_pages = pending.len();
             e.vm = Some(pending.into());
@@ -7583,7 +7606,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
     }
     let db = &ctx.sess.db;
     let xids = db.xids();
-    let mut rf = db.relfiles.of(t.oid).write();
+    let mut rf = db.models(t.oid).write();
     let RelFiles { heaps, btrees, vacuum_kept, gist_logs, .. } = &mut *rf;
     let Some(heap) = heaps.get_mut(&t.oid) else {
         return Ok(None);
@@ -7727,7 +7750,7 @@ pub fn measured(t: &Table, ctx: &ExecCtx) -> Result<Option<(i32, i32, HashMap<u3
     if !ensure(t, &indexes, ctx)? {
         return Ok(None);
     }
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     let Some(heap) = rf.heaps.get(&t.oid) else {
         return Ok(None);
     };
@@ -7748,7 +7771,7 @@ pub fn measured(t: &Table, ctx: &ExecCtx) -> Result<Option<(i32, i32, HashMap<u3
 
 /// A btree index's root level, if modelled.
 pub fn btree_height(table: u32, index: u32, db: &Database) -> Option<u32> {
-    db.relfiles.of(table).read().btrees.get(&index).map(Btree::height)
+    db.models(table).read().btrees.get(&index).map(Btree::height)
 }
 
 /// A btree index's root level for the planner (_bt_getrootheight): the model's, else, for an
@@ -7786,7 +7809,7 @@ pub fn btree_leaf_pages(
     ranges: &[(Vec<u8>, Vec<u8>)],
     db: &Database,
 ) -> Option<Vec<u32>> {
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     let bt = rf.btrees.get(&index)?;
     let mut out: Vec<u32> = Vec::new();
     for (lo, hi) in ranges {
@@ -7802,7 +7825,7 @@ pub fn btree_leaf_pages(
 /// `f` over the size model of btree `index` of `table` (a skip scan's "Index Searches",
 /// `skipcount`), under the models' read lock. None when the index isn't modelled.
 pub fn with_btree<R>(table: u32, index: u32, db: &Database, f: impl FnOnce(&crate::catalog::btsim::Btree) -> R) -> Option<R> {
-    let rf = db.relfiles.of(table).read();
+    let rf = db.models(table).read();
     rf.btrees.get(&index).map(f)
 }
 
@@ -7855,7 +7878,7 @@ pub fn entry_pages(
                 _ => None,
             },
             _ => {
-                let rf = ctx.sess.db.relfiles.of(t.oid).read();
+                let rf = ctx.sess.db.models(t.oid).read();
                 es.iter()
                     .find(|(ix, _)| *ix == bix.index.oid)
                     .filter(|_| modelled)
@@ -7875,12 +7898,12 @@ pub fn btree_places(
     want: &std::collections::HashSet<Tid>,
     db: &Database,
 ) -> Option<std::collections::HashMap<Tid, (u32, u32)>> {
-    Some(db.relfiles.of(table).read().btrees.get(&index)?.places(want))
+    Some(db.models(table).read().btrees.get(&index)?.places(want))
 }
 
 /// Modelled btree `index`'s index tuples with key attributes `key` (`Btree::postings`).
 pub fn btree_postings(table: u32, index: u32, key: &[u8], db: &Database) -> Option<Vec<Vec<Tid>>> {
-    Some(db.relfiles.of(table).read().btrees.get(&index)?.postings(key))
+    Some(db.models(table).read().btrees.get(&index)?.postings(key))
 }
 
 /// About the bytes the database's size models hold (heaps and btrees; for the memory
@@ -7916,7 +7939,7 @@ pub fn row_locations(
     let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
     let txn = ctx.txn.borrow();
     let mine = |x: u64| txn.is_current_xid(x);
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     let h = rf.heaps.get(&t.oid)?;
     // (A version whose insert aborted leads back to the one it replaced.)
     Some(
@@ -7987,7 +8010,7 @@ pub fn end_probe(t: &Table, index: u32, lo: Option<&[u8]>, hi: Option<&[u8]>, re
         (p, marks)
     };
     let (p, marks) = {
-        let rf = db.relfiles.of(t.oid).read();
+        let rf = db.models(t.oid).read();
         walk(rf.heaps.get(&t.oid)?, rf.btrees.get(&index)?)
     };
     // (Marked again under the write lock: the entries may have moved meanwhile; the counts
@@ -7995,7 +8018,7 @@ pub fn end_probe(t: &Table, index: u32, lo: Option<&[u8]>, hi: Option<&[u8]>, re
     // marks only what it can.)
     if mark
         && !marks.is_empty()
-        && let Some(mut rf) = db.relfiles.of(t.oid).try_write()
+        && let Some(mut rf) = db.models(t.oid).try_write()
     {
         let rf = &mut *rf;
         if let (Some(heap), Some(bt)) = (rf.heaps.get(&t.oid), rf.btrees.get(&index)) {
@@ -8017,7 +8040,7 @@ pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> O
         .iter()
         .map(|(_, b)| super::scan::stored_tid(b))
         .collect();
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     let h = rf.heaps.get(&t.oid)?;
     if h.unstamped || out.iter().any(Option::is_none) {
         let xids = ctx.sess.db.xids();
@@ -8039,7 +8062,7 @@ pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> O
 pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displaced>> {
     use super::heaporder::{displaced, is_set};
     heap_blocks(t, ctx).ok().flatten()?;
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     let h = rf.heaps.get(&t.oid)?;
     // (The answer for the heap as it is, from the scan before: `Heap::displaced_kept`.)
     if let Some(kept) = h.displaced_kept() {
@@ -8076,7 +8099,7 @@ pub fn row_roots(t: &Table, keys: &[Vec<u8>], ctx: &ExecCtx) -> Option<Vec<Optio
     let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
     let txn = ctx.txn.borrow();
     let mine = |x: u64| txn.is_current_xid(x);
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     let h = rf.heaps.get(&t.oid)?;
     Some(keys.iter().map(|k| h.locate_for(k, &v, &mine).map(|tid| h.hot_root(tid))).collect())
 }
@@ -8086,7 +8109,7 @@ pub fn row_roots(t: &Table, keys: &[Vec<u8>], ctx: &ExecCtx) -> Option<Vec<Optio
 /// or is laid out afresh (`unstamped`: its places aren't the TIDs rows show).
 pub fn tid_row_keys(t: &Table, tids: &[Tid], ctx: &ExecCtx) -> Option<Vec<(Tid, Vec<u8>)>> {
     heap_blocks(t, ctx).ok().flatten()?;
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     let h = rf.heaps.get(&t.oid).filter(|h| !h.unstamped)?;
     Some(h.keys_at(tids))
 }
@@ -8103,19 +8126,19 @@ pub fn heap_modelled_or_kept(t: &Table, ctx: &ExecCtx) -> bool {
 }
 
 pub fn heap_modelled(t: &Table, ctx: &ExecCtx) -> bool {
-    matches!(heap_blocks(t, ctx), Ok(Some(_))) && ctx.sess.db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
+    matches!(heap_blocks(t, ctx), Ok(Some(_))) && ctx.sess.db.models(t.oid).read().heaps.contains_key(&t.oid)
 }
 
 /// Whether the table's modelled heap was laid out afresh (`Heap::unstamped`): its rows'
 /// places are the model's, not the TIDs they were stored with.
 pub fn heap_unstamped(t: &Table, ctx: &ExecCtx) -> bool {
-    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_none_or(|h| h.unstamped)
+    ctx.sess.db.models(t.oid).read().heaps.get(&t.oid).is_none_or(|h| h.unstamped)
 }
 
 /// Whether the table's modelled heap has its rows in key order (`Heap::in_key_order`): a
 /// scan in storage order reads them in heap order.
 pub fn heap_in_key_order(t: &Table, ctx: &ExecCtx) -> bool {
-    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(Heap::in_key_order)
+    ctx.sess.db.models(t.oid).read().heaps.get(&t.oid).is_some_and(Heap::in_key_order)
 }
 
 /// Whether a sequential scan of the table's modelled heap may read it in parallel chunks:
@@ -8127,20 +8150,20 @@ pub fn heap_in_key_order(t: &Table, ctx: &ExecCtx) -> bool {
 /// laid out afresh at a restart (`unstamped`, its TIDs the model's, not the stored ones)
 /// still reads in storage order.
 pub fn heap_scan_splits(t: &Table, tids_read: bool, ctx: &ExecCtx) -> bool {
-    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(|h| {
+    ctx.sess.db.models(t.oid).read().heaps.get(&t.oid).is_some_and(|h| {
         (if tids_read { h.in_key_order() } else { h.keys_in_heap_order() }) && !h.any_prunable()
     })
 }
 
 /// Can an ordered group scan take bitmap rows in physical tuple order?
 pub(super) fn bitmap_groups_in_heap_order(t: &Table, ctx: &ExecCtx) -> bool {
-    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(Heap::bitmap_groups_in_heap_order)
+    ctx.sess.db.models(t.oid).read().heaps.get(&t.oid).is_some_and(Heap::bitmap_groups_in_heap_order)
 }
 
 /// Whether no page of the table's modelled heap has a prunable xid: a scan reaching its
 /// pages prunes nothing (`heap_scan_splits`).
 pub fn heap_unprunable(t: &Table, ctx: &ExecCtx) -> bool {
-    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(|h| !h.any_prunable())
+    ctx.sess.db.models(t.oid).read().heaps.get(&t.oid).is_some_and(|h| !h.any_prunable())
 }
 
 /// VACUUM skips unused bulk extension pages and pages that still
@@ -8270,7 +8293,7 @@ pub fn heap_blocks(t: &Table, ctx: &ExecCtx) -> Result<Option<u32>> {
 /// before the build's scan and its progress report.
 pub fn heap_blocks_for_build(t: &Table, ctx: &ExecCtx) -> Result<Option<u32>> {
     let modelled = ensure(t, &[], ctx)?;
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     Ok(if modelled {
         rf.heaps.get(&t.oid).map(Heap::nblocks)
     } else {
@@ -8294,7 +8317,7 @@ pub fn heap_blocks_known(t: &Table, cat: &Catalog, db: &Database) -> Option<Opti
 fn heap_blocks_ensured(t: &Table, ctx: &ExecCtx) -> Result<Option<u32>> {
     let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
-        return Ok(ctx.sess.db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.pages));
+        return Ok(ctx.sess.db.models(t.oid).read().estimated.get(&t.oid).map(|e| e.pages));
     }
     Ok(ctx
         .sess
@@ -8376,7 +8399,7 @@ impl CopyLoad {
             ..InsertMode::bulk()
         };
         // (Not for a table past the model's size: its rows get no TIDs.)
-        let held = held && multi && !ctx.sess.db.relfiles.of(t.oid).read().untracked.contains(&t.oid);
+        let held = held && multi && !ctx.sess.db.models(t.oid).read().untracked.contains(&t.oid);
         let defer = (multi && !held).then(|| Defer {
             multi: true,
             ..Default::default()
@@ -8409,7 +8432,7 @@ impl CopyLoad {
         // (The load's statement's fillfactor: its rows' pages keep it free.)
         let ff = heap_fillfactor(t);
         let mode = mode.with_fillfactor(ff);
-        db.relfiles.of(t.oid).write().bulk.insert(key, Bulk { mode, defer });
+        db.models(t.oid).write().bulk.insert(key, Bulk { mode, defer });
         if let Some(batch) = batch {
             let bkey = (db.instance, t.oid, txn);
             BATCHES.with(|b| {
@@ -8451,7 +8474,7 @@ impl CopyLoad {
         if self.held.get() {
             return true;
         }
-        let rf = self.db.relfiles.of(self.key.0).read();
+        let rf = self.db.models(self.key.0).read();
         rf.untracked.contains(&self.key.0)
             || rf.bulk.get(&self.key).and_then(|b| b.defer.as_ref()).is_some_and(|d| d.deferring())
     }
@@ -8504,7 +8527,7 @@ impl CopyLoad {
         };
         let xid = ctx.txn.borrow_mut().cur_xid();
         let cid = ctx.txn.borrow_mut().output_cid();
-        let mut rf = self.db.relfiles.of(self.key.0).write();
+        let mut rf = self.db.models(self.key.0).write();
         let RelFiles { heaps, bulk, btrees, .. } = &mut *rf;
         let Some(b) = bulk.get_mut(&self.key) else {
             return;
@@ -8550,7 +8573,7 @@ impl CopyLoad {
         let table = self.key.0;
         for mut rows in batches {
             let v = Vis::new(xids).with_multis(&self.db.multis);
-            let mut rf = self.db.relfiles.of(self.key.0).write();
+            let mut rf = self.db.models(self.key.0).write();
             let RelFiles { heaps, btrees, bulk, toast, gist_logs, .. } = &mut *rf;
             let mut single = InsertMode::single().with_fillfactor(self.ff);
             let mode = bulk.get_mut(&self.key).map_or(&mut single, |b| &mut b.mode);
@@ -8663,7 +8686,7 @@ impl CopyLoad {
             return;
         }
         let v = Vis::new(self.db.xids()).with_multis(&self.db.multis);
-        let mut rf = self.db.relfiles.of(self.key.0).write();
+        let mut rf = self.db.models(self.key.0).write();
         let RelFiles { heaps, btrees, .. } = &mut *rf;
         match heaps.get(&self.key.0) {
             Some(heap) => self.place_waiting(btrees, heap, &v),
@@ -8673,7 +8696,7 @@ impl CopyLoad {
 
     /// The rows waiting, taken: (batches, multi, xid, cid).
     fn take_deferred(&self) -> Option<(Vec<Vec<Pending>>, bool, u64, u32)> {
-        let mut rf = self.db.relfiles.of(self.key.0).write();
+        let mut rf = self.db.models(self.key.0).write();
         let d = rf.bulk.get_mut(&self.key)?.defer.as_mut()?;
         if d.batches.is_empty() {
             return None;
@@ -8762,7 +8785,7 @@ fn model_keys(b: &Btree) -> FastSet<u128> {
 /// Entries the btrees' models didn't take before table `t` went past the model's size (a
 /// load's rows waiting for its end, `past_model`) go in their estimates.
 fn est_inserted(db: &Database, t: u32, entries: Vec<(u32, u128, usize, bool)>) {
-    let mut rf = db.relfiles.of(t).write();
+    let mut rf = db.models(t).write();
     // (An index the model had no entry in yet takes its tuples' size from them.)
     let empty: Vec<u32> = rf.est_btrees.iter().filter(|(_, b)| b.is_empty()).map(|(&i, _)| i).collect();
     for ix in empty {
@@ -8790,7 +8813,7 @@ impl Drop for CopyLoad {
         }
         // (A failed load's rows that went in keep their entries, as PostgreSQL's do.)
         self.finish_waiting();
-        let mut rf = self.db.relfiles.of(self.key.0).write();
+        let mut rf = self.db.models(self.key.0).write();
         rf.bulk.remove(&self.key);
         if let Some(e) = rf.estimated.get_mut(&self.key.0)
             && e.fill_owner == Some(self.key.1)
@@ -9034,7 +9057,7 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
             }
             let indexes = super::derive::sized_indexes(&t, ctx)?;
             if !ensure(&t, &indexes, ctx)? {
-                let est = ctx.sess.db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.pages);
+                let est = ctx.sess.db.models(t.oid).read().estimated.get(&t.oid).map(|e| e.pages);
                 return Ok(Some(match fork {
                     Fork::Main => match est {
                         Some(p) => p as u64,
@@ -9043,7 +9066,7 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
                     _ => 0,
                 }));
             }
-            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            let rf = ctx.sess.db.models(t.oid).read();
             let h = rf.heaps.get(&t.oid);
             h.map_or(0, |h| match fork {
                 Fork::Main => h.nblocks(),
@@ -9137,13 +9160,13 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
                 // A table too big to model: its leaves' summary as its writes grew it
                 // (`btest`), else its index as last measured (CREATE INDEX, VACUUM,
                 // ANALYZE: `btree_build_blocks`).
-                if let Some(n) = est_btree_blocks(&ctx.sess.db.relfiles.of(t.oid).read(), ix) {
+                if let Some(n) = est_btree_blocks(&ctx.sess.db.models(t.oid).read(), ix) {
                     return Ok(Some(n as u64));
                 }
                 let pages = ctx.catalog().relstats.get(&ix).map_or(1, |s| s.pages.max(1) as u64);
                 return Ok(Some(pages));
             }
-            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            let rf = ctx.sess.db.models(t.oid).read();
             match fork {
                 // (VACUUM records the deleted pages it finds recyclable: `Btree::vacuum_scan`.)
                 Fork::Fsm => rf.btrees.get(&ix).map_or(0, |b| b.fsm_blocks()) as u64,
@@ -9151,7 +9174,7 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
             }
         }
         Rel::Toast(t, is_index) => {
-            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            let rf = ctx.sess.db.models(t.oid).read();
             if is_index {
                 match fork {
                     Fork::Main => rf.btrees.get(&(t.toast + 1)).map_or(1, |b| b.nblocks()) as u64,
@@ -9181,7 +9204,7 @@ pub fn visibility(oid: u32, ctx: &ExecCtx) -> Result<Option<Vec<(bool, bool, boo
         Some(Rel::Toast(t, false)) => (t.oid, t.toast),
         _ => return Ok(None),
     };
-    let rf = ctx.sess.db.relfiles.of(owner).read();
+    let rf = ctx.sess.db.models(owner).read();
     Ok(Some(
         (0..main)
             .map(|b| match rf.heaps.get(&heap) {
@@ -9205,7 +9228,7 @@ pub fn heap_tuple_stats(oid: u32, ctx: &ExecCtx) -> Result<Option<(u64, u64, u64
     };
     let xids = ctx.sess.db.xids();
     let v = heapsim::Vis::new(xids).with_multis(&ctx.sess.db.multis);
-    let rf = ctx.sess.db.relfiles.of(owner).read();
+    let rf = ctx.sess.db.models(owner).read();
     Ok(match rf.heaps.get(&heap) {
         Some(h) => Some(h.tuple_stats(&v)),
         None if rf.untracked.contains(&heap) => None,
@@ -9218,7 +9241,7 @@ pub fn heap_tuple_stats(oid: u32, ctx: &ExecCtx) -> Result<Option<(u64, u64, u64
 /// a prune left dead. None without a model.
 pub fn analyze_dead_rows(oid: u32, ctx: &ExecCtx) -> Result<Option<u64>> {
     let Some(s) = heap_tuple_stats(oid, ctx)? else { return Ok(None) };
-    let rf = ctx.sess.db.relfiles.of(oid).read();
+    let rf = ctx.sess.db.models(oid).read();
     Ok(Some(s.2 + rf.heaps.get(&oid).map_or(0, |h| h.dead_items())))
 }
 
@@ -9229,7 +9252,7 @@ pub fn broken_hot_chain(t: &Table, ctx: &ExecCtx) -> Result<bool> {
     let xids = ctx.sess.db.xids();
     let v = heapsim::Vis::new(xids).with_multis(&ctx.sess.db.multis);
     let txn = ctx.txn.borrow();
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     Ok(rf.heaps.get(&t.oid).is_some_and(|h| h.broken_hot_chain(&v, &|x| txn.is_current_xid(x))))
 }
 
@@ -9239,7 +9262,7 @@ pub fn dead_counts(t: &Table, ctx: &ExecCtx) -> Result<Option<(u64, u64)>> {
     fork_blocks(t.oid, Fork::Main, ctx)?;
     let xids = ctx.sess.db.xids();
     let v = heapsim::Vis::new(xids).with_multis(&ctx.sess.db.multis);
-    let rf = ctx.sess.db.relfiles.of(t.oid).read();
+    let rf = ctx.sess.db.models(t.oid).read();
     Ok(rf.heaps.get(&t.oid).map(|h| h.dead_counts(&v)))
 }
 
@@ -9250,7 +9273,7 @@ pub fn btree_page_stats(ix: u32, ctx: &ExecCtx) -> Result<Option<(crate::catalog
         Some(Rel::Index(t, _) | Rel::Toast(t, _)) => t.oid,
         _ => return Ok(None),
     };
-    let rf = ctx.sess.db.relfiles.of(owner).read();
+    let rf = ctx.sess.db.models(owner).read();
     Ok(rf.btrees.get(&ix).map(|b| (b.page_stats(), b.height(), blocks)))
 }
 
@@ -9263,7 +9286,7 @@ pub fn truncate_vm(oid: u32, ctx: &ExecCtx) -> Result<()> {
         Some(Rel::Toast(t, false)) => (t.oid, t.toast),
         _ => return Ok(()),
     };
-    if let Some(h) = ctx.sess.db.relfiles.of(owner).write().heaps.get_mut(&heap) {
+    if let Some(h) = ctx.sess.db.models(owner).write().heaps.get_mut(&heap) {
         h.truncate_vm();
     }
     Ok(())
@@ -9278,7 +9301,7 @@ pub fn recorded_free_space(oid: u32, blk: u64, ctx: &ExecCtx) -> Result<i64> {
     let main = fork_blocks(oid, Fork::Main, ctx)?.unwrap_or(0);
     let cat = ctx.catalog();
     let heap = |owner: u32, h: u32| -> i64 {
-        let mut rf = ctx.sess.db.relfiles.of(owner).write();
+        let mut rf = ctx.sess.db.models(owner).write();
         rf.heaps.get_mut(&h).map_or(0, |h| h.recorded_free(blk.min(u32::MAX as u64) as u32)) as i64
     };
     Ok(match rel_of(&cat, oid) {
@@ -9370,7 +9393,7 @@ fn hash_codes(
         }
     }
     let est = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        let rf = ctx.sess.db.models(t.oid).read();
         if let Some(h) = rf.heaps.get(&t.oid) {
             for (c, k) in codes.iter_mut().zip(&keys) {
                 c.0 = h.tid_of(k);
