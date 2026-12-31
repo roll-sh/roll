@@ -175,7 +175,10 @@ impl Analyzed {
     /// (`Binder::param_consts`) is needed for these values or for any.
     pub fn bind_values(&self, vals: &[Value], ctx: &ExecCtx) -> Custom {
         match self.values_in(vals, ctx) {
-            Ok(a) => Custom::Plan(a.into_bound(ctx)),
+            Ok(a) => {
+                let _own = ctx.own_planning();
+                Custom::Plan(a.into_bound(ctx))
+            }
             Err(Bail::Rebind) => Custom::Rebind,
             Err(Bail::Never) => Custom::Never,
         }

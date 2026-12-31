@@ -13,8 +13,12 @@ const ITEM_ID: usize = 4;
 /// GinMaxItemSize.
 const MAX_ITEM_SIZE: usize = 2712;
 /// The memory one index's model may take, its keys and their TIDs as they are read included. Past it
-/// the index has none, and its size is an estimate.
-pub const MODEL_BYTES: usize = 256 << 20;
+/// the index has none, and its size is an estimate. 256 MB, or an eighth of the server's memory if that
+/// is less (`configuration::server_memory`).
+pub fn model_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| (crate::configuration::server_memory() / 8).min(256 << 20) as usize)
+}
 /// GinDataPageMaxDataSize.
 const DATA_PAGE_MAX: usize = BLCKSZ - PAGE_HEADER - 8 - OPAQUE;
 /// GinListPageSize and GIN_PAGE_FREESIZE.

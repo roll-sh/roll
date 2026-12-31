@@ -7,12 +7,12 @@
 //!   time they outgrow maintenance_work_mem, as ginbuild's BuildAccumulator does
 //!   (`catalog::ginsim`).
 //!
-//! A GIN index whose keys and TIDs would take more than `MEASURE_BYTES` is measured as far as
+//! A GIN index whose keys and TIDs would take more than `measure_bytes` is measured as far as
 //! that goes, and the rest taken to be like it: a build never fails for its size's sake.
 //!
 //! Rows' TIDs are where the measure's heap packing put them (`relsize::HeapPacker`).
 
-use crate::catalog::ginsim::{GinIndex, GinKey, MODEL_BYTES, tid_code};
+use crate::catalog::ginsim::{GinIndex, GinKey, model_bytes, tid_code};
 use crate::error::Result;
 use crate::catalog::relsize;
 use crate::sql::plan::BoundIndex;
@@ -20,7 +20,9 @@ use crate::types::{DataType, Value};
 use crate::exec::fasthash::HashMap;
 
 /// What the index as far as it is measured may take, beside the keys not in it yet.
-const MEASURE_BYTES: usize = MODEL_BYTES / 2;
+fn measure_bytes() -> usize {
+    model_bytes() / 2
+}
 
 pub(super) enum AmMeasure {
     Brin(BrinMeasure),
@@ -251,7 +253,7 @@ pub(super) struct GinMeasure {
 
 impl GinMeasure {
     fn new(ty: DataType, opclass: u32, mwm_kb: usize) -> GinMeasure {
-        GinMeasure { ty, opclass, acc: HashMap::default(), used: 0, limit: (mwm_kb.max(64) * 1024).min(MODEL_BYTES), index: GinIndex::new(), rows: 0, upto: None }
+        GinMeasure { ty, opclass, acc: HashMap::default(), used: 0, limit: (mwm_kb.max(64) * 1024).min(model_bytes()), index: GinIndex::new(), rows: 0, upto: None }
     }
 
     fn row(&mut self, vals: &[Value], (block, offset): (u32, u16), check: &dyn Fn() -> Result<()>) -> Result<()> {
@@ -270,7 +272,7 @@ impl GinMeasure {
         // maintenance_work_mem.
         if self.used >= self.limit {
             self.flush(check)?;
-            if self.index.bytes() > MEASURE_BYTES.max(self.limit) {
+            if self.index.bytes() > measure_bytes().max(self.limit) {
                 self.index.settle();
                 self.upto = Some((self.index.nblocks() as i32, self.rows));
                 self.index = GinIndex::new();
@@ -371,7 +373,7 @@ impl AmPlan {
                 let fixed = b.kinds.iter().zip(&b.types).all(|(k, ty)| matches!(k, Summary::BoxInclusion) || relsize::type_layout(ty).0 > 0);
                 (fixed && cols.len() <= 8).then_some(AmPlan::Brin { cols, kinds: b.kinds })
             }
-            AmMeasure::Gin(g) => Some(AmPlan::Gin { col: cols[0], ty: g.ty, opclass: g.opclass, limit: g.limit / participants.max(1), most: MEASURE_BYTES.max(g.limit) / participants.max(1) }),
+            AmMeasure::Gin(g) => Some(AmPlan::Gin { col: cols[0], ty: g.ty, opclass: g.opclass, limit: g.limit / participants.max(1), most: measure_bytes().max(g.limit) / participants.max(1) }),
         }
     }
 
@@ -621,7 +623,7 @@ pub(super) fn merged_pages(
                     list.sort_unstable();
                 }
                 let (entry, tree) = GinIndex::weight(&min, &list);
-                if index.bytes() <= MEASURE_BYTES.max(limit) {
+                if index.bytes() <= measure_bytes().max(limit) {
                     put += entry as u64;
                     index.insert(min, list);
                 } else {

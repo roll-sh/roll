@@ -704,6 +704,20 @@ pub struct EstWaits {
     pub end: bool,
 }
 
+/// `ExecCtx::own_planning`.
+pub(crate) struct OwnPlanning<'c> {
+    of: (&'c RefCell<Option<Error>>, &'c RefCell<Option<Error>>),
+    around: (Option<Error>, Option<Error>),
+}
+
+impl Drop for OwnPlanning<'_> {
+    fn drop(&mut self) {
+        let (est, fault) = std::mem::take(&mut self.around);
+        self.of.0.replace(est);
+        self.of.1.replace(fault);
+    }
+}
+
 /// Estimates held back (`ExecCtx::hold_estimates`).
 pub(crate) struct HeldEstimates<'a> {
     of: &'a std::cell::Cell<(bool, EstWaits)>,
@@ -728,6 +742,14 @@ pub struct RoutesNow {
     pub leaves: HashMap<(u64, usize), Rc<crate::sql::plan::PartLeaf>>,
     /// Those that weren't there when the statement was bound: their places are after the planned ones'.
     pub found: HashMap<u64, Vec<Rc<crate::sql::plan::PartLeaf>>>,
+}
+
+/// statement_timeout is over.
+fn timed_out(deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(d) if Instant::now() > d => Err(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout")),
+        _ => Ok(()),
+    }
 }
 
 /// Everything a statement's execution needs.
@@ -2069,15 +2091,16 @@ impl<'a> ExecCtx<'a> {
     #[inline(never)]
     pub(crate) fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
-        if let Some(d) = self.deadline
-            && Instant::now() > d
-        {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to statement timeout",
-            ));
+        timed_out(self.deadline)
+    }
+
+    /// `check_now` for who holds the transaction meanwhile (`Txn::interrupts`).
+    pub(crate) fn interrupts(&self) -> impl Fn() -> Result<()> + use<> {
+        let (txn, deadline) = (self.txn.borrow().interrupts(), self.deadline);
+        move || {
+            txn()?;
+            timed_out(deadline)
         }
-        Ok(())
     }
 
     pub fn param(&self, i: usize) -> Result<Value> {
@@ -2393,6 +2416,13 @@ impl<'a> ExecCtx<'a> {
     /// 18.6 doesn't plan too.
     pub(crate) fn take_plan_fault(&self) -> Option<Error> {
         self.plan_fault.borrow_mut().take()
+    }
+
+    /// While it lives, a statement of its own is analyzed and planned, a function's or a client's: what its planning keeps
+    /// (`est_error`, `plan_fault`) is that statement's alone, raised or not, and goes with it; what a planning around it keeps
+    /// is put aside, and there again afterwards.
+    pub(crate) fn own_planning(&self) -> OwnPlanning<'_> {
+        OwnPlanning { of: (&self.est_error, &self.plan_fault), around: (self.est_error.take(), self.plan_fault.take()) }
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate

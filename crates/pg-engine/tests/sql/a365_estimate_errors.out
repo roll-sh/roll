@@ -1,0 +1,287 @@
+> CREATE SCHEMA a365_ee
+-- CREATE SCHEMA
+
+> SET search_path = a365_ee
+-- SET
+
+> CREATE TABLE t(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, g FROM generate_series(1, 60) g
+-- INSERT 0 60
+
+> CREATE INDEX ON t(k)
+-- CREATE INDEX
+
+> CREATE TABLE e(k int)
+-- CREATE TABLE
+
+> CREATE TABLE lg(m text)
+-- CREATE TABLE
+
+> CREATE VIEW vt AS SELECT k, v FROM t WHERE v > 0
+-- CREATE VIEW
+
+> ANALYZE t, e
+-- ANALYZE
+
+> CREATE FUNCTION fi(int) RETURNS int LANGUAGE plpgsql STABLE STRICT AS 'BEGIN RAISE EXCEPTION ''bad fi''; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fd() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1 / (SELECT 0)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tenant() RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN IF current_setting(''my.tenant'', true) IS NULL THEN RAISE EXCEPTION ''no tenant set''; END IF; RETURN current_setting(''my.tenant'')::int; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c1() RETURNS text LANGUAGE plpgsql AS 'BEGIN PERFORM * FROM vt WHERE k = tenant(); RETURN ''done''; EXCEPTION WHEN OTHERS THEN INSERT INTO lg VALUES (SQLERRM); RETURN ''caught''; END'
+-- CREATE FUNCTION
+
+> SELECT c1(), c1()
+c1:text | c1:text
+caught | caught
+-- SELECT 1
+
+> SELECT c1()
+c1:text
+caught
+-- SELECT 1
+
+> CREATE FUNCTION c2() RETURNS text LANGUAGE plpgsql AS 'DECLARE n int; BEGIN BEGIN SELECT z.v INTO n FROM (SELECT * FROM t) z WHERE k = tenant(); EXCEPTION WHEN OTHERS THEN NULL; END; SELECT count(*) INTO n FROM t WHERE k < 9; RETURN n; END'
+-- CREATE FUNCTION
+
+> SELECT c2()
+c2:text
+8
+-- SELECT 1
+
+> SELECT c2()
+c2:text
+8
+-- SELECT 1
+
+> CREATE FUNCTION c3() RETURNS text LANGUAGE plpgsql AS 'BEGIN BEGIN PERFORM k FROM t WHERE k IN (SELECT k FROM vt WHERE v = tenant()); EXCEPTION WHEN OTHERS THEN NULL; END; INSERT INTO lg VALUES (''after''); RETURN ''ok''; END'
+-- CREATE FUNCTION
+
+> SELECT c3()
+c3:text
+ok
+-- SELECT 1
+
+> SELECT c3()
+c3:text
+ok
+-- SELECT 1
+
+> CREATE FUNCTION c4() RETURNS text LANGUAGE plpgsql AS 'BEGIN BEGIN UPDATE vt SET v = 1 WHERE k = tenant(); EXCEPTION WHEN OTHERS THEN NULL; END; UPDATE t SET v = v WHERE k < 3; DELETE FROM lg WHERE m = ''none''; RETURN ''ok''; END'
+-- CREATE FUNCTION
+
+> SELECT c4()
+c4:text
+ok
+-- SELECT 1
+
+> DO $$BEGIN PERFORM * FROM (SELECT k FROM t WHERE k = fi(5)) z; EXCEPTION WHEN OTHERS THEN PERFORM count(*) FROM t WHERE k < 9; RAISE NOTICE 'after %', SQLERRM; END$$
+NOTICE 00000: after bad fi
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$BEGIN PERFORM * FROM (SELECT k FROM t WHERE k = fd()) z; EXCEPTION WHEN OTHERS THEN PERFORM count(*) FROM t WHERE k < 9; RAISE NOTICE 'after %', SQLERRM; END$$
+NOTICE 00000: after division by zero
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE PROCEDURE c5() LANGUAGE plpgsql AS 'BEGIN BEGIN PERFORM * FROM (SELECT k FROM t WHERE k = fi(5)) z; EXCEPTION WHEN OTHERS THEN NULL; END; COMMIT; INSERT INTO lg SELECT ''proc'' FROM t WHERE k = 1; COMMIT; END'
+-- CREATE PROCEDURE
+
+> CALL c5()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> SELECT * FROM (SELECT k FROM t WHERE k = fi(5)) z
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> SELECT count(*) FROM t WHERE k < 9
+count:int8
+8
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> DO $$DECLARE n int; BEGIN WITH w AS (SELECT k FROM t WHERE k = fi(5)) SELECT 1 INTO n; SELECT count(*) INTO n FROM t WHERE k < 9; RAISE NOTICE 'n %', n; END$$
+NOTICE 00000: n 8
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE n int; BEGIN SELECT CASE WHEN n IS NULL THEN 1 ELSE (SELECT v FROM (SELECT * FROM t) z WHERE k = fi(5)) END INTO n; SELECT count(*) INTO n FROM t WHERE k < 9; RAISE NOTICE 'n %', n; END$$
+NOTICE 00000: n 8
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE n int; BEGIN SELECT coalesce(1, (SELECT v FROM (SELECT * FROM t) z WHERE k = fd())) INTO n; SELECT count(*) INTO n FROM t WHERE k < 9; RAISE NOTICE 'n %', n; END$$
+NOTICE 00000: n 8
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE n int := 1; BEGIN IF n = 5 AND EXISTS (SELECT FROM (SELECT * FROM t) z WHERE k = fi(5)) THEN NULL; END IF; n := (SELECT count(*) FROM t WHERE k < 9); RAISE NOTICE 'n %', n; END$$
+NOTICE 00000: n 8
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE FUNCTION s2() RETURNS bigint LANGUAGE sql AS 'WITH w AS (SELECT k FROM t WHERE k = fi(5)) SELECT 1; SELECT count(*) FROM t WHERE k < 9'
+-- CREATE FUNCTION
+
+> SELECT s2()
+s2:int8
+8
+-- SELECT 1
+
+> CREATE FUNCTION inner_ok() RETURNS int LANGUAGE plpgsql STABLE AS 'DECLARE n int; BEGIN WITH w AS (SELECT k FROM t WHERE k = fi(5)) SELECT 1 INTO n; SELECT count(*) INTO n FROM t WHERE k < 9; RETURN n; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inner_caught() RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN PERFORM * FROM (SELECT k FROM t WHERE k = fi(5)) z; RETURN 0; EXCEPTION WHEN OTHERS THEN RETURN (SELECT count(*) FROM t WHERE k < 4); END'
+-- CREATE FUNCTION
+
+> SELECT k FROM t WHERE k = inner_ok()
+k:int4
+8
+-- SELECT 1
+
+> SELECT k FROM t WHERE k = inner_caught()
+k:int4
+3
+-- SELECT 1
+
+> SELECT k FROM t WHERE k = inner_ok() AND v = inner_caught()
+k:int4
+-- SELECT 0
+
+> DO $$DECLARE r text := ''; n int; BEGIN BEGIN PERFORM k FROM t WHERE k = fi(5) AND v = inner_ok(); r := r || 'ran '; EXCEPTION WHEN OTHERS THEN r := r || SQLERRM || ' '; END; BEGIN PERFORM k FROM t WHERE v = inner_ok() AND k = fi(5); r := r || 'ran '; EXCEPTION WHEN OTHERS THEN r := r || SQLERRM || ' '; END; BEGIN PERFORM k FROM t WHERE v = inner_caught() AND k = fd(); r := r || 'ran '; EXCEPTION WHEN OTHERS THEN r := r || SQLERRM; END; SELECT count(*) INTO n FROM t; RAISE NOTICE '% %', r, n; END$$
+NOTICE 00000: bad fi bad fi division by zero 60
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> EXPLAIN (COSTS OFF) SELECT k FROM t WHERE k = fi(5) AND v = inner_ok()
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> EXPLAIN (COSTS OFF) SELECT k FROM t WHERE v = inner_ok() AND k = fi(5)
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> EXPLAIN (COSTS OFF) SELECT k FROM t WHERE k = inner_ok()
+QUERY PLAN:text
+Index Only Scan using t_k_idx on t
+  Index Cond: (k = inner_ok())
+-- EXPLAIN
+
+> DO $$DECLARE c CURSOR FOR SELECT k FROM t WHERE k < 4 ORDER BY k; d refcursor; r record; s text := ''; BEGIN OPEN c; FETCH c INTO r; s := s || r.k; BEGIN PERFORM * FROM (SELECT k FROM t WHERE k = fi(5)) z; EXCEPTION WHEN OTHERS THEN s := s || 'x'; END; FETCH c INTO r; s := s || r.k; OPEN d FOR SELECT v FROM t WHERE k = 9; FETCH d INTO r; s := s || r.v; FOR r IN SELECT k FROM t WHERE k < 3 ORDER BY k LOOP BEGIN EXECUTE 'SELECT k FROM (SELECT * FROM t) z WHERE k = fi(5)'; EXCEPTION WHEN OTHERS THEN s := s || 'e'; END; EXECUTE 'SELECT count(*) FROM t WHERE k < $1' INTO r USING 9; s := s || r.count; END LOOP; RAISE NOTICE '%', s; END$$
+NOTICE 00000: 1x29e8e8
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; r record; s text := ''; BEGIN BEGIN OPEN c FOR SELECT k FROM (SELECT * FROM t) z WHERE k = fi(5); FETCH c INTO r; EXCEPTION WHEN OTHERS THEN s := s || SQLERRM; END; OPEN c FOR SELECT count(*) n FROM t WHERE k < 9; FETCH c INTO r; RAISE NOTICE '% %', s, r.n; END$$
+NOTICE 00000: bad fi 8
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> BEGIN
+-- BEGIN
+
+> DECLARE cc CURSOR FOR SELECT count(*) FROM t WHERE k < 9
+-- DECLARE CURSOR
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> SELECT * FROM (SELECT k FROM t WHERE k = fi(5)) z
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> FETCH cc
+count:int8
+8
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT k FROM t WHERE k = fi(5)
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> SELECT k FROM t WHERE k = fd()
+ERROR 22012: division by zero
+CONTEXT: SQL function "fd" statement 1
+
+> SELECT * FROM vt WHERE k = tenant()
+ERROR P0001: no tenant set
+CONTEXT: PL/pgSQL function tenant() line 1 at RAISE
+
+> EXPLAIN SELECT k FROM t WHERE k = fi(5)
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> DO $$BEGIN PERFORM count(*) FROM t WHERE k < 9; PERFORM k FROM t WHERE k = fi(5); END$$
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+CONTEXT: SQL statement "SELECT k FROM t WHERE k = fi(5)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> PREPARE p AS SELECT k FROM t WHERE k = fi(5)
+-- PREPARE
+
+> EXECUTE p
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> EXECUTE p
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> EXPLAIN EXECUTE p
+ERROR P0001: bad fi
+CONTEXT: PL/pgSQL function fi(integer) line 1 at RAISE
+
+> SET my.tenant = 7
+-- SET
+
+> SELECT * FROM vt WHERE k = tenant()
+k:int4 | v:int4
+7 | 7
+-- SELECT 1
+
+> SELECT c1(), c2()
+c1:text | c2:text
+done | 8
+-- SELECT 1
+
+> RESET my.tenant
+-- RESET
+
+> SELECT m, count(*) FROM lg GROUP BY m ORDER BY m
+m:text | count:int8
+after | 2
+no tenant set | 3
+proc | 1
+-- SELECT 3
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_ee CASCADE
+-- DROP SCHEMA
+

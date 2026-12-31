@@ -672,6 +672,36 @@ enum Pass {
     Mark,
 }
 
+/// The heap TIDs whose index entries a VACUUM removes (its TidStore): a bit for each line
+/// pointer of the pages from the first with one to the last. Every entry of every index is
+/// looked up.
+pub struct DeadTids {
+    first: u32,
+    /// 64-bit words a page.
+    width: usize,
+    bits: Vec<u64>,
+}
+
+impl DeadTids {
+    pub fn new(tids: &[Tid]) -> DeadTids {
+        let first = tids.iter().map(|t| t.0).min().unwrap_or(0);
+        let pages = tids.iter().map(|t| (t.0 - first) as usize + 1).max().unwrap_or(0);
+        let width = tids.iter().map(|t| t.1 as usize / 64 + 1).max().unwrap_or(0);
+        let mut bits = vec![0; pages * width];
+        for t in tids {
+            bits[(t.0 - first) as usize * width + t.1 as usize / 64] |= 1 << (t.1 % 64);
+        }
+        DeadTids { first, width, bits }
+    }
+
+    #[inline]
+    pub fn contains(&self, (b, o): Tid) -> bool {
+        let w = o as usize / 64;
+        let Some(page) = b.checked_sub(self.first) else { return false };
+        w < self.width && self.bits.get(page as usize * self.width + w).is_some_and(|x| x & (1 << (o % 64)) != 0)
+    }
+}
+
 impl Btree {
     pub fn new(opts: BtreeOpts) -> Btree {
         Btree {
@@ -1999,7 +2029,7 @@ impl Btree {
 
     /// VACUUM's bulk delete: entries pointing at removed heap tuples go (pages stay).
     /// `tuples` becomes the heap TIDs left, as btvacuumscan counts them.
-    pub fn bulk_delete(&mut self, dead: &crate::exec::fasthash::HashSet<Tid>) -> usize {
+    pub fn bulk_delete(&mut self, dead: &DeadTids) -> usize {
         self.vacuum_scan(Some(dead), &|_| false, 0).removed
     }
 
@@ -2011,7 +2041,7 @@ impl Btree {
     /// order it deleted them, until one isn't (_bt_pendingfsm_finalize).
     pub fn vacuum_scan(
         &mut self,
-        dead: Option<&crate::exec::fasthash::HashSet<Tid>>,
+        dead: Option<&DeadTids>,
         removable: &dyn Fn(u64) -> bool,
         next_xid: u64,
     ) -> BtVacuumed {
@@ -2052,7 +2082,7 @@ impl Btree {
 
     /// The entries pointing at removed heap tuples go (pages stay). `tuples` becomes the
     /// heap TIDs left, as btvacuumscan counts them.
-    fn remove_tids(&mut self, dead: &crate::exec::fasthash::HashSet<Tid>) -> usize {
+    fn remove_tids(&mut self, dead: &DeadTids) -> usize {
         let mut removed = 0;
         let mut left = 0;
         for p in self.pages.iter_mut().flatten() {
@@ -2063,12 +2093,12 @@ impl Btree {
             if !(0..p.items.len()).any(|i| {
                 let tids = p.items.tids(i);
                 n += tids.len();
-                tids.iter().any(|t| dead.contains(&t))
+                tids.iter().any(|t| dead.contains(t))
             }) {
                 left += n;
                 continue;
             }
-            let (r, l, used) = p.items.retain_tids(|t| !dead.contains(&t));
+            let (r, l, used) = p.items.retain_tids(|t| !dead.contains(t));
             removed += r;
             left += l;
             p.used = used;
@@ -3040,6 +3070,76 @@ const _: () = assert!(size_of::<Item>() == 32);
 mod tests {
     use super::*;
 
+    /// A VACUUM's removal leaves the tree that asking a set for each entry does, byte for byte:
+    /// entries of one TID and posting lists, marked dead or not, a page losing all, some or none.
+    #[test]
+    fn dead_entries_go_as_by_a_set() {
+        let hint = InsertHint { unchanged: false, dead: &|_| false };
+        for (dedup, each, step) in [(false, 1u32, 5u32), (true, 40, 7), (true, 1, 4), (true, 300, 90)] {
+            let mut a = Btree::new(BtreeOpts { nkey: 1, unique: false, nulls_not_distinct: false, dedup, fillfactor: 90 });
+            let tid = |i: u32| (i / 180 + 5, (i % 180) as u16 + 1);
+            for i in 0..20_000u32 {
+                let k = i.wrapping_mul(2_654_435_761) % 20_000 / each;
+                a.insert(Key::new(&[k.to_be_bytes().to_vec()], &[16]), tid(i), &hint);
+            }
+            a.kill(Some(&3u32.to_be_bytes()), None, &|t: Tid| t.1 % 11 == 0, None);
+            let image = |t: &Btree| {
+                let mut out = Vec::new();
+                t.write_image(&mut out);
+                out
+            };
+            // (As a kept table's record has it, plain leaves verbatim.)
+            let kept = |t: &Btree| {
+                let mut out = Vec::new();
+                t.write_pages(&mut out, true);
+                out
+            };
+            for round in 0..3 {
+                let mut b = Btree::read_image(&mut &image(&a)[..]).unwrap();
+                let gone: Vec<Tid> = (0..20_000).filter(|i| (i / 500) % 5 == round || i % step == round).map(tid).collect();
+                let set: std::collections::HashSet<Tid> = gone.iter().copied().collect();
+                let (mut removed, mut left) = (0, 0);
+                for p in b.pages.iter_mut().flatten().filter(|p| p.leaf) {
+                    if p.items.iter().all(|it| it.tids.iter().all(|t| !set.contains(&t))) {
+                        left += p.items.iter().map(|it| it.tids.len()).sum::<usize>();
+                        continue;
+                    }
+                    let (mut items, mut used) = (Vec::new(), 0);
+                    for it in p.items.iter() {
+                        let kept: Vec<Tid> = it.tids.iter().filter(|t| !set.contains(t)).collect();
+                        (removed, left) = (removed + it.tids.len() - kept.len(), left + kept.len());
+                        if !kept.is_empty() {
+                            let dead = it.dead && kept.len() == it.tids.len();
+                            let item = Item { dead, ..Item::posting(it.key.to_key(), kept) };
+                            used += item.size();
+                            items.push(item);
+                        }
+                    }
+                    p.items.put(&items);
+                    p.used = used;
+                }
+                b.tuples = left;
+                assert_eq!(a.remove_tids(&DeadTids::new(&gone)), removed);
+                assert!(removed > 0);
+                assert_eq!(image(&a), image(&b), "dedup {dedup}, {each} rows a key, round {round}");
+                assert!(kept(&a) == kept(&b), "kept: dedup {dedup}, {each} rows a key, round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn dead_tids_are_the_ones_given() {
+        // (Pages far from the first block, line pointers either side of a word's end.)
+        for tids in [vec![], vec![(7u32, 1u16)], vec![(70_000, 64), (70_003, 63), (70_003, 128), (70_001, 291)], vec![(u32::MAX - 1, 5), (u32::MAX - 3, 291)]] {
+            let dead = DeadTids::new(&tids);
+            for b in [0u32, 6, 7, 8, 69_999, 70_000, 70_001, 70_002, 70_003, 70_004, u32::MAX - 3, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+                for o in 1..=400u16 {
+                    assert_eq!(dead.contains((b, o)), tids.contains(&(b, o)), "({b},{o}) of {tids:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn null_keys_follow_tags_not_encoding_length() {
         use crate::types::{Value, numeric::Numeric};
@@ -3111,7 +3211,7 @@ mod tests {
         let mut again = Vec::new();
         restored.write_image(&mut again);
         assert_eq!(image, again);
-        let dead = (0..300).map(|i| (i / 226, (i % 226 + 1) as u16)).collect();
+        let dead = DeadTids::new(&(0..300).map(|i| (i / 226, (i % 226 + 1) as u16)).collect::<Vec<_>>());
         assert_eq!(restored.bulk_delete(&dead), 300);
         assert_eq!(restored.tuples, 500);
     }
@@ -3362,7 +3462,7 @@ mod tests {
         };
         // Most of the start, a stretch in the middle, a few scattered leaves.
         let gone = |i: u32| i < 2500 || (3000..4200).contains(&i) || (i / 10) % 37 == 3;
-        let dead: crate::exec::fasthash::HashSet<Tid> = (0..6000).filter(|&i| gone(i)).map(tid).collect();
+        let dead = DeadTids::new(&(0..6000).filter(|&i| gone(i)).map(tid).collect::<Vec<_>>());
         let blocks = b.nblocks();
         b.bulk_delete(&dead);
         assert_eq!(b.nblocks(), blocks, "deleted blocks stay in the file");
@@ -3428,7 +3528,7 @@ mod tests {
                 b.insert(key(head / 2), (u32::MAX, 1), &hint);
             }
             if round % 101 == 77 {
-                let gone: crate::exec::fasthash::HashSet<Tid> = (0..head / 2).map(tid).collect();
+                let gone = DeadTids::new(&(0..head / 2).map(tid).collect::<Vec<_>>());
                 a.bulk_delete(&gone);
                 b.bulk_delete(&gone);
             }

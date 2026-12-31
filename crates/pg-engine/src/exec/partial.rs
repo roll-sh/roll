@@ -293,6 +293,14 @@ impl Spec {
             .then_some(*c)
     }
 
+    /// Nothing shows which order the rows came in, an error of one included: exact aggregates
+    /// (`unordered`) of plain columns, grouped by plain columns.
+    pub(super) fn shows_no_order(&self) -> bool {
+        self.unordered
+            && self.keys.iter().all(|k| matches!(k, K::Col(_)))
+            && self.aggs.iter().all(|(arg, ..)| matches!(arg, None | Some(K::Col(_))))
+    }
+
     /// `key_types`: the keys' types, which decide whether the parts' groups are words.
     pub fn new(
         keys: Vec<K>,

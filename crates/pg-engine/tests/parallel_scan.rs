@@ -4409,13 +4409,12 @@ fn counts_over_displaced_rows_match_serial() {
 }
 
 /// A bare count of a modelled heap whose rows went into earlier pages' free space, through the
-/// workers' chunks: each chunk counts its source's rows where they lie, less the rows passed over at their
-/// keys, plus the displaced rows put in it (`DisplacedFill::fill_count`), none made, and gives the
-/// serial path's count; so where the model lists rows the snapshot doesn't see (another session's,
-/// inserted after a REPEATABLE READ snapshot): nothing passed over or put for them. A full read
-/// through the chunks gives the serial path's rows in both.
+/// workers' chunks: no order of its rows shows, so none is put in its place, and it is the
+/// serial path's count; so where the model lists rows the snapshot doesn't see (another
+/// session's, inserted after a REPEATABLE READ snapshot). A full read through the chunks puts
+/// them in their places and gives the serial path's rows in both.
 fn counts_over_displaced_rows_inner() {
-    use pg_engine::exec::parscan::{DISPLACED_COUNTS, DISPLACED_COUNTS_AFTER_FILLS, DISPLACED_ROWS};
+    use pg_engine::exec::parscan::DISPLACED_ROWS;
     use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -4454,11 +4453,10 @@ fn counts_over_displaced_rows_inner() {
         let put = DISPLACED_ROWS.load(Relaxed);
         assert_eq!(&out(s, full), serial_full, "{what}: {full}");
         assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
-        let taken = DISPLACED_COUNTS.load(Relaxed);
+        let put = DISPLACED_ROWS.load(Relaxed);
         assert_eq!(&out(s, count), serial_count, "{what}: {count}");
-        assert!(DISPLACED_COUNTS.load(Relaxed) > taken, "{what}: counted through the chunks, no row made");
+        assert_eq!(DISPLACED_ROWS.load(Relaxed), put, "{what}: counted as stored");
     };
-    let after_fills = DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed);
     let as_inserted = serial(&mut s);
     check(&mut s, "as inserted", &as_inserted);
     // (Rows the model lists that the snapshot doesn't see: a REPEATABLE READ snapshot taken, then
@@ -4472,11 +4470,6 @@ fn counts_over_displaced_rows_inner() {
     check(&mut s, "rows listed, not seen", &before);
     s.query("COMMIT").unwrap();
     assert_ne!(out(&mut s, count), before.0, "the other session's rows seen after");
-    // (With column blocks a reader takes its first batch before it counts: counts begun after
-    // the fills handed rows up, the rows they left counted.)
-    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
-        assert!(DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed) > after_fills, "counts begun after fills");
-    }
 }
 
 #[test]
@@ -4616,7 +4609,7 @@ fn reordered_heaps_through_batches_inner() {
     )
     .unwrap();
     // Reordered heaps below 8 MB stay serial; padding makes these workers exercise
-    // ListFill and the column batches while the row count stays within the model cap.
+    // PlacedFill and the column batches while the row count stays within the model cap.
     assert_eq!(out(&mut s, "SELECT pg_relation_size('r') >= 8 * 1024 * 1024"), ["[Bool(true)]"]);
     let run = |s: &mut Session| -> Vec<Vec<String>> { REORDERED_QUERIES.iter().map(|q| out(s, q)).collect() };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
@@ -4625,9 +4618,9 @@ fn reordered_heaps_through_batches_inner() {
     let started = pg_engine::exec::parscan::started();
     let before = VECTOR_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let list_before = LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(out(&mut s, REORDERED_QUERIES[0]), serial[0]);
+    assert_eq!(out(&mut s, REORDERED_QUERIES[1]), serial[1]);
     assert!(pg_engine::exec::parscan::started() > started, "reordered heap ran in workers");
-    assert!(LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed) > list_before, "reordered ListFill source supplied rows");
+    assert!(LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed) > list_before, "reordered source supplied rows");
     assert!(VECTOR_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "rows went through column batches");
     let parallel = run(&mut s);
     let rows = without_vectors(|| run(&mut s));
@@ -4636,6 +4629,22 @@ fn reordered_heaps_through_batches_inner() {
         assert_eq!(c, b, "{q}: column batches");
     }
     assert!(serial[2].len() > 10, "{:?}", serial[2]);
+    // An aggregation that shows no order of its rows has them as stored, none put in heap
+    // order first; one that does (a float's sum, an error raised by a row) still has.
+    for (q, listed) in [
+        ("SELECT count(*) FROM r", false),
+        ("SELECT count(x), sum(g), avg(id), sum(x), min(d), max(id) FROM r WHERE g < 20 AND d > date '2024-02-01'", false),
+        ("SELECT sum(x::float8) FROM r", true),
+        ("SELECT sum(id / (g + 1)) FROM r", true),
+        ("SELECT count(*) FROM r WHERE id % 7 = 3", true),
+    ] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let want = out(&mut s, q);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let before = LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(out(&mut s, q), want, "{q}");
+        assert_eq!(LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, listed, "{q}");
+    }
 }
 
 /// `t_pkey`'s idx_scan, idx_tup_read, idx_tup_fetch, and the table's idx_tup_fetch.

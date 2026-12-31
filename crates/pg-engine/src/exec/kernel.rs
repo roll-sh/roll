@@ -653,6 +653,15 @@ impl StoredCmps {
         Self::make(&ks, None).is_some_and(|(_, n)| n == ks.len())
     }
 
+    /// `covers`, and no comparison can raise an error (`exact`).
+    pub fn exact_covers(k: &K) -> bool {
+        let ks = match k {
+            K::And(ks) => ks.iter().collect(),
+            k => vec![k],
+        };
+        Self::make(&ks, None).is_some_and(|(c, n)| n == ks.len() && c.exact)
+    }
+
     /// Over a nested loop's joined row (outer row `0..nleft`, the inner scan's row after it),
     /// the first of conjuncts `ks` that run over the inner row's stored values, and how many:
     /// an outer column's value is taken from the outer row `passes_with` is given.

@@ -30,16 +30,42 @@ fn connect(e: &Engine, pid: i32) -> Session {
     e.connect(pid, "postgres", "postgres", "t").unwrap()
 }
 
+/// A running server's directory as it is at one moment: copied again when a file came or went meanwhile (its background work
+/// merges and removes files).
 fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let to = to.join(e.file_name());
-        match e.file_type().unwrap().is_dir() {
-            true => copy_dir(&e.path(), &to),
-            false => drop(std::fs::copy(e.path(), &to).unwrap()),
+    fn names(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            out.push(e.path());
+            if e.file_type()?.is_dir() {
+                names(&e.path(), out)?;
+            }
         }
+        out.sort();
+        Ok(())
     }
+    let once = || -> std::io::Result<bool> {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        names(from, &mut before)?;
+        std::fs::create_dir_all(to)?;
+        for f in &before {
+            let to = to.join(f.strip_prefix(from).unwrap());
+            match f.is_dir() {
+                true => std::fs::create_dir_all(to)?,
+                false => drop(std::fs::copy(f, to)?),
+            }
+        }
+        names(from, &mut after)?;
+        Ok(before == after)
+    };
+    for _ in 0..100 {
+        if matches!(once(), Ok(true)) {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(to);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("files come and go all the time");
 }
 
 fn first(s: &mut Session, sql: &str) -> String {
