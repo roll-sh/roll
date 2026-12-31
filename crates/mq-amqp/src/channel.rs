@@ -9,6 +9,7 @@ use mq_core::auth::Access;
 use mq_core::broker::ChannelInfo;
 use mq_core::error::*;
 use mq_core::exchange::{Dest, ExchangeKind};
+use mq_core::inflow::Part;
 use mq_core::message::Message;
 use mq_core::queue::{ChannelId, ConfirmTicket, ConsumerSink, ConsumerSpec, Delivery, Outcome, QueueMeta, QueueRef, QueueType};
 use mq_core::value::{FieldTable, FieldValue};
@@ -28,11 +29,17 @@ pub(crate) struct Content {
     pub immediate: bool,
     pub props: Bytes,
     pub body: Bytes,
+    /// Counted for its connection until a queue has it.
+    pub part: Part,
 }
 
 pub(crate) enum ChannelCmd {
     Method(Method),
+    /// One of more than a few bytes, which is counted while it waits.
+    Large(Method, #[allow(dead_code)] Part),
     Publish(Content),
+    /// Others wait for room: an open transaction has to go.
+    GiveWay,
     /// Raise a channel error (from the reader or a consumer sink).
     Fail(AmqpError, u16, u16),
     /// The broker cancelled a consumer.
@@ -339,7 +346,7 @@ impl Channel {
     /// Returns true when the channel task should stop.
     async fn handle(&mut self, cmd: ChannelCmd) -> bool {
         if self.closed {
-            if let ChannelCmd::Method(Method::ChannelClose { .. }) = cmd {
+            if let ChannelCmd::Method(Method::ChannelClose { .. }) | ChannelCmd::Large(Method::ChannelClose { .. }, _) = cmd {
                 // The client's close crossed ours: answer it, then the channel is gone.
                 self.send(Method::ChannelCloseOk {});
                 return true;
@@ -347,7 +354,7 @@ impl Channel {
             return matches!(cmd, ChannelCmd::Shutdown);
         }
         let (class, method) = match &cmd {
-            ChannelCmd::Method(m) => m.ids(),
+            ChannelCmd::Method(m) | ChannelCmd::Large(m, _) => m.ids(),
             ChannelCmd::Publish(_) => (60, 40),
             ChannelCmd::Fail(_, c, m) => (*c, *m),
             ChannelCmd::Acks(_) => (60, 80),
@@ -356,6 +363,10 @@ impl Channel {
         let r = match cmd {
             ChannelCmd::Shutdown => return true,
             ChannelCmd::Fail(e, _, _) => Err(e),
+            ChannelCmd::GiveWay if self.tx.iter().flatten().any(|op| matches!(op, TxOp::Publish(_))) => {
+                Err(AmqpError::precondition("a transaction stayed open while others waited for room"))
+            }
+            ChannelCmd::GiveWay => Ok(false),
             ChannelCmd::ConsumerGone(tag) => {
                 if let Some(c) = self.consumers.remove(&tag) {
                     self.shared.info.consumers.fetch_sub(1, Ordering::Relaxed);
@@ -368,7 +379,7 @@ impl Channel {
             }
             ChannelCmd::Publish(c) => self.publish(c).await.map(|_| false),
             ChannelCmd::Acks(acks) => self.settle_acks(acks).await.map(|_| false),
-            ChannelCmd::Method(m) => self.method(m).await,
+            ChannelCmd::Method(m) | ChannelCmd::Large(m, _) => self.method(m).await,
         };
         match r {
             Ok(stop) => stop,
@@ -745,9 +756,14 @@ impl Channel {
                 self.send(Method::TxSelectOk {});
             }
             Method::TxCommit {} => {
-                let Some(ops) = self.tx.replace(Vec::new()) else {
+                let Some(mut ops) = self.tx.replace(Vec::new()) else {
                     return Err(AmqpError::precondition("channel is not transactional"));
                 };
+                for op in &mut ops {
+                    if let TxOp::Publish(c) = op {
+                        c.part.stays(false);
+                    }
+                }
                 let mut waits = Vec::new();
                 for op in ops {
                     match op {
@@ -992,12 +1008,17 @@ impl Channel {
         }
     }
 
-    async fn publish(&mut self, c: Content) -> Result<()> {
+    async fn publish(&mut self, mut c: Content) -> Result<()> {
         if c.immediate {
             return Err(AmqpError::new(NOT_IMPLEMENTED, "immediate=true"));
         }
         self.shared.info.published.fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = &mut self.tx {
+            // Its commit comes over the same connection: it isn't waited for, but it has a bound.
+            c.part.stays(true);
+            if c.part.too_much() {
+                return Err(AmqpError::precondition("the transaction is too large"));
+            }
             tx.push(TxOp::Publish(c));
             return Ok(());
         }
@@ -1083,9 +1104,7 @@ impl Channel {
 
     async fn block_until_clear(&self) {
         let broker = &self.conn.broker;
-        if self.conn.has_capability("connection.blocked") && !self.conn.info.blocked.swap(true, Ordering::AcqRel) {
-            self.conn.send(Out::Method(0, Method::ConnectionBlocked { reason: "low on memory".into() }));
-        }
+        self.conn.block();
         while broker.alarm.load(Ordering::Acquire) {
             let n = broker.alarm_cleared.notified();
             if !broker.alarm.load(Ordering::Acquire) {
@@ -1093,9 +1112,7 @@ impl Channel {
             }
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), n).await;
         }
-        if self.conn.info.blocked.swap(false, Ordering::AcqRel) {
-            self.conn.send(Out::Method(0, Method::ConnectionUnblocked {}));
-        }
+        self.conn.unblock();
     }
 }
 

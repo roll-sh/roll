@@ -171,6 +171,7 @@ impl Queues {
             default_queue_type: args.default_queue_type.clone(),
             az: zone,
             vhost_idle_suspend_ms: args.idle_suspend_s * 1000,
+            memory: mq_mgmt::total_memory(),
             vhost_publish_rate: args.vhost_publish_rate,
             vhost_publish_bytes_rate: args.vhost_publish_bytes_rate,
             ..BrokerConfig::default()

@@ -4,6 +4,7 @@
 use crate::auth::{Access, DEFAULT_EXCHANGE, Permission, RegexCache, TopicPermission, User, expand_vars};
 use crate::error::{ACCESS_REFUSED, AmqpError, INTERNAL_ERROR, NOT_ALLOWED, Result};
 use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind};
+use crate::inflow::{Bounds, Inflow};
 use crate::log::LogStore;
 use crate::meta::{self, MetaStore, kind};
 use crate::picture::Picture;
@@ -38,6 +39,8 @@ pub struct BrokerConfig {
     pub heartbeat: u16,
     /// Largest message body accepted (RabbitMQ 4 defaults to 16 MiB).
     pub max_message_size: u64,
+    /// The memory of this node, in bytes: what connections send and no queue has yet takes a part of it ([`crate::inflow`]).
+    pub memory: u64,
     /// Users that may only connect from loopback (RabbitMQ restricts `guest`).
     pub loopback_users: Vec<String>,
     /// Availability zone of this node (AZ-aware placement and routing).
@@ -67,6 +70,7 @@ impl Default for BrokerConfig {
             channel_max: 2047,
             heartbeat: 60,
             max_message_size: 16 << 20,
+            memory: 4 << 30,
             loopback_users: vec![],
             az: None,
             vhost_idle_suspend_ms: 0,
@@ -354,6 +358,8 @@ pub struct Broker {
     /// Memory/disk alarm: publishers are blocked while set (either of the two below, or set
     /// directly).
     pub alarm: AtomicBool,
+    /// What the connections have sent and no queue has yet.
+    pub inflow: Arc<Inflow>,
     pub alarm_cleared: Notify,
     pub mem_alarm: AtomicBool,
     pub disk_alarm: AtomicBool,
@@ -420,6 +426,7 @@ impl Broker {
         logs: Arc<dyn LogStore>,
         placement: Option<Arc<dyn crate::cluster::Placement>>,
     ) -> anyhow::Result<Arc<Self>> {
+        let inflow = Inflow::new(Bounds::new(config.memory, config.max_message_size));
         let broker = Arc::new_cyclic(|me| Broker {
             me: me.clone(),
             config,
@@ -445,6 +452,7 @@ impl Broker {
             listeners: RwLock::default(),
             events: broadcast::channel(1024).0,
             alarm: AtomicBool::new(false),
+            inflow,
             alarm_cleared: Notify::new(),
             mem_alarm: AtomicBool::new(false),
             disk_alarm: AtomicBool::new(false),
@@ -511,6 +519,7 @@ impl Broker {
         }
         let any = self.mem_alarm.load(Ordering::Acquire) || self.disk_alarm.load(Ordering::Acquire);
         self.alarm.store(any, Ordering::Release);
+        self.inflow.alarm(any, self.mem_alarm.load(Ordering::Acquire));
         if !any {
             self.alarm_cleared.notify_waiters();
         }
@@ -1102,6 +1111,11 @@ impl Broker {
 
     pub fn user_connections(&self, user: &str) -> usize {
         self.connections.read().values().filter(|c| c.user == user).count()
+    }
+
+    /// Whose vhost `name` is: what is shared out between customers goes by it. It's asked once for each connection.
+    pub fn whose(&self, _name: &str) -> crate::Whose {
+        crate::Whose::Operators
     }
 
     pub fn vhost_connections(&self, vhost: &str) -> usize {
