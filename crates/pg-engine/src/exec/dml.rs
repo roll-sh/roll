@@ -5631,17 +5631,9 @@ impl StoredInsert {
             .filter(|&len| len <= super::sizing::TOAST_THRESHOLD))
     }
 
-    /// An INSERT … SELECT's stored row (its bytes as the source stored them) staged to go in
-    /// with the rows staged before it (`flush`): false when it can't go in as stored, for the
-    /// caller to insert decoded once the staged rows are in.
-    fn stage(&self, t: &Table, bytes: &[u8], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
-        if crate::storage::toast::has_external(bytes) {
-            return Ok(false);
-        }
-        self.stage_data(t, super::scan::row_data(bytes)?, staged, ctx)
-    }
-
-    /// `stage` of a row's stored values, none of them out of line.
+    /// A row's stored values `data`, none of them out of line, staged to go in with the rows
+    /// staged before it (`flush`): false when it can't go in as stored, for the caller to insert
+    /// decoded once the staged rows are in.
     fn stage_data(&self, t: &Table, data: &[u8], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         let Some(len) = self.stored_len(data)? else {
             return Ok(false);
@@ -6525,9 +6517,16 @@ impl InsertNode {
         let mut staged = Staged::default();
         let mut test = RowTest::default();
         let mut each = |s: super::Stored<'_>| -> Result<bool> {
+            // (Its values as stored, if none is out of line.)
+            let data = match s {
+                super::Stored::Bytes(b) if !crate::storage::toast::has_external(b) => Some(super::scan::row_data(b)?),
+                _ => None,
+            };
             let passes = match &s {
-                super::Stored::Bytes(b) => !crate::storage::toast::has_external(b)
-                    && test.passes_stored(&plan.rules, super::scan::row_data(b)?, si, ctx)?,
+                super::Stored::Bytes(_) => match data {
+                    Some(data) => test.passes_stored(&plan.rules, data, si, ctx)?,
+                    None => false,
+                },
                 super::Stored::Row(r) => test.passes(&plan.rules, r, si, ctx)?,
                 super::Stored::Cols(..) => false,
             };
@@ -6539,8 +6538,9 @@ impl InsertNode {
                 Self::open_select_sink(sink, ctx);
             }
             match s {
-                super::Stored::Bytes(b) => {
-                    if !passes || !si.stage(&plan.rules.table, b, &mut staged, ctx)? {
+                super::Stored::Bytes(_) => {
+                    let Some(data) = data.filter(|_| passes) else { return Ok(false) };
+                    if !si.stage_data(&plan.rules.table, data, &mut staged, ctx)? {
                         return Ok(false);
                     }
                 }
