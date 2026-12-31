@@ -528,7 +528,7 @@ impl<E: Engine> Conn<E> {
                 here = lease.is_none();
             }
             // (The question before may wait for the catalog in vain, and then this one.)
-            let asked = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.customers.ask((self.db.clone(), self.user.clone()), ()));
+            let asked = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.customers.ask((self.db.clone(), self.user.clone()), None));
             tokio::select! {
                 biased;
                 _ = closed.cancelled() => return Err(Stop::Close(None)),
@@ -557,7 +557,7 @@ impl<E: Engine> Conn<E> {
         (self.most, self.max_connections) = (account.most, account.max_connections);
         let owners = account.owners;
         if !payer_known {
-            let payer = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.payers.ask(self.db.clone(), ()));
+            let payer = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.payers.ask(self.db.clone(), None));
             let payer = tokio::select! {
                 biased;
                 _ = closed.cancelled() => return Err(Stop::Close(None)),

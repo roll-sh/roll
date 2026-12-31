@@ -3,10 +3,11 @@
 //!
 //! - **An answer is never older than the question:** who comes while one is being asked isn't told what that finds.
 //! - **Whoever comes when nobody asks begins it themselves,** and is answered then and there if the catalog answers at once. On a busy
-//!   node another task has its turn late, and a network's clients are looked up a few at a time. What isn't done in that one step
-//!   goes on in a task of its own, so nobody's question depends on who began it.
-//! - **One that is asked goes on** whoever leaves: the others get their answer. Who has left before it was asked isn't in it. What
-//!   somebody brought along (a stranger's place) is kept until their question is over, also if they left.
+//!   node another task has its turn late: so nobody waits for a turn before they are in line, and the next question begins as soon
+//!   as one is over. What isn't done in that first step goes on in a task of its own, and nobody's question depends on who began it.
+//! - **One that is asked goes on** whoever leaves: the others get their answer. Who has left before it was asked isn't in it.
+//! - **A network has a bounded part of each question** ([`OF_NETWORK`]), if nobody has checked its clients' passwords yet. As only one is
+//!   asked at a time, who comes again and again from many connections has no more than that.
 //! - **An error is everybody's** who is in that question.
 //! - While nobody asks there is nothing here, no task either.
 
@@ -15,48 +16,70 @@ use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::task::Poll;
 use tokio::sync::oneshot;
 
 /// The most that are in one question about users.
 pub(crate) const MOST: usize = 256;
 /// The most of one database that are in it: the others' come sooner then.
 const OF_ONE: usize = 16;
+/// The most that are in it for strangers of one network. A customer's come from one address when they connect again all at once, and a
+/// question takes as long for sixteen as for one.
+const OF_NETWORK: usize = 16;
+/// Those who have left are swept out of the line when so many more have come than were there after the last time.
+const SWEEP: usize = 256;
 
 type Answer<A> = Result<Arc<A>, Arc<anyhow::Error>>;
 /// Answers each of what it's given, in that order.
 type Ask<Q, A> = Box<dyn Fn(Vec<Q>) -> BoxFuture<'static, anyhow::Result<Vec<A>>> + Send + Sync>;
 
-pub(crate) struct Together<Q, A, K = ()> {
+pub(crate) struct Together<Q, A> {
     ask: Ask<Q, A>,
     /// Whose a question is: its database.
     of: fn(&Q) -> &str,
     /// The most that are in one question. (Those in it are all answered at its end.)
     most: usize,
-    line: Mutex<Line<Q, A, K>>,
+    line: Mutex<Line<Q, A>>,
 }
 
-struct Line<Q, A, K> {
+struct Line<Q, A> {
     /// In the order in which they came first.
     waits: VecDeque<Q>,
-    who: HashMap<Q, Vec<Waits<A, K>>>,
+    who: HashMap<Q, Vec<Waits<A>>>,
     /// Somebody asks.
     asking: bool,
+    /// So many may still come before those who have left are swept out.
+    sweep: usize,
 }
 
-struct Waits<A, K> {
+struct Waits<A> {
     tell: oneshot::Sender<Answer<A>>,
-    _keeps: K,
+    /// A stranger's network.
+    from: Option<IpAddr>,
 }
 
-impl<Q: Clone + Eq + Hash + Send + Sync + 'static, A: Send + Sync + 'static, K: Send + 'static> Together<Q, A, K> {
+impl<Q: Eq + Hash, A> Line<Q, A> {
+    /// Who has left takes no room: in a long question many may come and go.
+    fn sweep(&mut self) {
+        self.who.retain(|_, w| {
+            w.retain(|w| !w.tell.is_closed());
+            !w.is_empty()
+        });
+        self.waits.retain(|q| self.who.contains_key(q));
+        self.sweep = SWEEP + self.who.values().map(Vec::len).sum::<usize>();
+    }
+}
+
+impl<Q: Clone + Eq + Hash + Send + Sync + 'static, A: Send + Sync + 'static> Together<Q, A> {
     pub fn new(most: usize, of: fn(&Q) -> &str, ask: impl Fn(Vec<Q>) -> BoxFuture<'static, anyhow::Result<Vec<A>>> + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Together { ask: Box::new(ask), of, most, line: Mutex::new(Line { waits: VecDeque::new(), who: HashMap::new(), asking: false }) })
+        Arc::new(Together { ask: Box::new(ask), of, most, line: Mutex::new(Line { waits: VecDeque::new(), who: HashMap::new(), asking: false, sweep: SWEEP }) })
     }
 
-    /// The answer to `q`, of a question that begins from now on. It `keeps` that until then.
-    pub async fn ask(self: &Arc<Self>, q: Q, keeps: K) -> Answer<A> {
+    /// The answer to `q`, of a question that begins from now on. `from`: the network of somebody whom nobody knows yet.
+    pub async fn ask(self: &Arc<Self>, q: Q, from: Option<IpAddr>) -> Answer<A> {
         let (tell, told) = oneshot::channel();
         let asks = {
             let mut line = self.line.lock();
@@ -64,13 +87,28 @@ impl<Q: Clone + Eq + Hash + Send + Sync + 'static, A: Send + Sync + 'static, K: 
             line.who.entry(q.clone()).or_insert_with(|| {
                 line.waits.push_back(q);
                 Vec::new()
-            }).push(Waits { tell, _keeps: keeps });
+            }).push(Waits { tell, from });
+            match line.sweep.checked_sub(1) {
+                Some(left) => line.sweep = left,
+                None => line.sweep(),
+            }
             !std::mem::replace(&mut line.asking, true)
         };
         if asks {
-            let mut all = self.clone().all().boxed();
-            if futures::poll!(&mut all).is_pending() {
-                tokio::spawn(all);
+            let this = self.clone();
+            let mut first = async move { this.one().await }.boxed();
+            // (Whoever began this goes with their answer, and doesn't ask for all who came meanwhile.)
+            match futures::poll!(&mut first) {
+                Poll::Ready(false) => {}
+                Poll::Ready(true) => _ = tokio::spawn(self.clone().others()),
+                Poll::Pending => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if first.await {
+                            this.others().await;
+                        }
+                    });
+                }
             }
         }
         told.await.unwrap_or_else(|_| Err(Arc::new(anyhow::anyhow!("the question was given up"))))
@@ -78,21 +116,26 @@ impl<Q: Clone + Eq + Hash + Send + Sync + 'static, A: Send + Sync + 'static, K: 
 
     /// Those that are asked for next, and who waits for each. `None`: nobody waits, and whoever asked this no longer asks.
     #[allow(clippy::type_complexity)]
-    fn next(&self) -> Option<(Vec<Q>, Vec<Vec<Waits<A, K>>>)> {
+    fn next(&self) -> Option<(Vec<Q>, Vec<Vec<Waits<A>>>)> {
         let mut line = self.line.lock();
         let line = &mut *line;
         let (mut all, mut who, mut each, mut later) = (Vec::new(), Vec::new(), HashMap::<String, usize>::new(), VecDeque::new());
+        let mut networks = HashMap::<IpAddr, usize>::new();
         while let Some(q) = line.waits.pop_front() {
             if line.who.get(&q).is_none_or(|w| w.iter().all(|w| w.tell.is_closed())) {
                 line.who.remove(&q);
                 continue;
             }
             let n = each.entry((self.of)(&q).to_string()).or_default();
-            if all.len() == self.most || *n == OF_ONE {
+            // It's in for any of those who ask it: for one whose network has room, if none of them is known.
+            let mut froms = line.who[&q].iter().filter(|w| !w.tell.is_closed()).map(|w| w.from);
+            let r#for = froms.find(|f| f.is_none_or(|f| networks.get(&f).is_none_or(|n| *n < OF_NETWORK)));
+            let Some(from) = r#for.filter(|_| all.len() < self.most && *n < OF_ONE) else {
                 later.push_back(q);
                 continue;
-            }
+            };
             *n += 1;
+            from.into_iter().for_each(|f| *networks.entry(f).or_default() += 1);
             who.push(line.who.remove(&q).unwrap_or_default());
             all.push(q);
         }
@@ -105,31 +148,28 @@ impl<Q: Clone + Eq + Hash + Send + Sync + 'static, A: Send + Sync + 'static, K: 
         Some((all, who))
     }
 
-    /// Ask for as long as somebody waits.
-    async fn all(self: Arc<Self>) {
-        let mut next = self.next();
-        while let Some((all, who)) = next {
-            let n = all.len();
-            // (What goes wrong in it, however badly, is an answer too.)
-            let asked = AssertUnwindSafe(async { (self.ask)(all).await }).catch_unwind().await;
-            let answers = match asked.unwrap_or_else(|_| Err(anyhow::anyhow!("the question ended in a panic"))) {
-                Ok(answers) if answers.len() == n => answers.into_iter().map(|a| Ok(Arc::new(a))).collect(),
-                Ok(_) => vec![Err(Arc::new(anyhow::anyhow!("not everybody was answered"))); n],
-                Err(e) => vec![Err(Arc::new(e)); n],
-            };
-            // (Many may have asked the same: one application behind one address.)
-            let told: usize = who.iter().map(Vec::len).sum();
-            for (who, answer) in who.into_iter().zip(answers) {
-                who.into_iter().for_each(|w| _ = w.tell.send(answer.clone()));
-            }
-            // Those whose place in the line hung on this question come first: a network's next ones, whose places are free now. Or each
-            // second question would have but the one who came before them. (And whoever began this goes with their answer. One who was
-            // alone, with nobody behind them, is answered at once.)
-            if told > 1 || !self.line.lock().waits.is_empty() {
-                tokio::task::yield_now().await;
-            }
-            next = self.next();
+    /// One question, if somebody waits. Whether there may be another: if not, whoever asked this no longer asks.
+    async fn one(&self) -> bool {
+        let Some((all, who)) = self.next() else { return false };
+        let n = all.len();
+        // (What goes wrong in it, however badly, is an answer too.)
+        let asked = AssertUnwindSafe(async { (self.ask)(all).await }).catch_unwind().await;
+        let answers = match asked.unwrap_or_else(|_| Err(anyhow::anyhow!("the question ended in a panic"))) {
+            Ok(answers) if answers.len() == n => answers.into_iter().map(|a| Ok(Arc::new(a))).collect(),
+            Ok(_) => vec![Err(Arc::new(anyhow::anyhow!("not everybody was answered"))); n],
+            Err(e) => vec![Err(Arc::new(e)); n],
+        };
+        for (who, answer) in who.into_iter().zip(answers) {
+            who.into_iter().for_each(|w| _ = w.tell.send(answer.clone()));
         }
+        let mut line = self.line.lock();
+        line.asking = !line.waits.is_empty();
+        line.asking
+    }
+
+    /// Ask for as long as somebody waits.
+    async fn others(self: Arc<Self>) {
+        while self.one().await {}
     }
 }
 
@@ -168,7 +208,7 @@ mod tests {
 
     fn asks(t: &Arc<Together<Of, usize>>, q: Of) -> tokio::task::JoinHandle<Answer<usize>> {
         let t = t.clone();
-        tokio::spawn(async move { t.ask(q, ()).await })
+        tokio::spawn(async move { t.ask(q, None).await })
     }
 
     #[tokio::test]
@@ -195,7 +235,7 @@ mod tests {
         }
         assert!(t.line.lock().who.is_empty());
         goes.add_permits(1);
-        assert_eq!(*t.ask(q("a", "x"), ()).await.unwrap(), 2);
+        assert_eq!(*t.ask(q("a", "x"), None).await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -212,7 +252,7 @@ mod tests {
                 let e = e.unwrap_err().to_string();
                 assert!(e.contains(says), "{e}");
             }
-            assert!(t.ask(q("b", "x"), ()).await.is_ok());
+            assert!(t.ask(q("b", "x"), None).await.is_ok());
         }
     }
 
@@ -256,7 +296,7 @@ mod tests {
     async fn who_comes_alone_waits_for_nobody() {
         let t: Arc<Together<Of, usize>> = Together::new(MOST, |q| &q.0, |all| Box::pin(async move { Ok(vec![7; all.len()]) }));
         for _ in 0..3 {
-            assert_eq!(*t.ask(q("a", "x"), ()).now_or_never().expect("at once").unwrap(), 7);
+            assert_eq!(*t.ask(q("a", "x"), None).now_or_never().expect("at once").unwrap(), 7);
             assert!(!t.line.lock().asking);
         }
     }
@@ -275,27 +315,73 @@ mod tests {
         }
     }
 
-    /// Who leaves while they are asked for has what they brought along kept until that is over.
+    /// Strangers of one network have a part of each question, whoever comes from elsewhere is in the next, also with the same user.
     #[tokio::test]
-    async fn what_somebody_brought_is_kept_until_their_question_is_over() {
-        let goes = Arc::new(Semaphore::new(0));
-        let go = goes.clone();
-        let t: Arc<Together<Of, (), Arc<()>>> = Together::new(MOST, |q| &q.0, move |all| {
-            let go = go.clone();
-            Box::pin(async move {
-                go.acquire().await.unwrap().forget();
-                Ok(vec![(); all.len()])
-            })
-        });
-        let (brought, kept) = (Arc::new(()), t.clone());
-        let mine = brought.clone();
-        let asked = tokio::spawn(async move { kept.ask(q("a", "x"), mine).await });
+    async fn a_network_doesnt_fill_a_question() {
+        let (t, mut told, goes) = line();
+        let ip = |n: u8| Some(IpAddr::from([198, 51, 100, n]));
+        let from = |q: Of, from: Option<IpAddr>| {
+            let t = t.clone();
+            tokio::spawn(async move { t.ask(q, from).await })
+        };
+        let first = from(q("a", "x"), ip(1));
+        told.recv().await.unwrap();
+        let mut all: Vec<_> = (0..40).map(|n| from(q(&format!("d{n}"), "x"), ip(1))).collect();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        asked.abort();
-        let _ = asked.await;
-        assert_eq!(Arc::strong_count(&brought), 2);
+        // The last that the network asks for is somebody's from elsewhere too; and one that is logged in is in no network's part.
+        all.extend([from(q("d39", "x"), ip(2)), from(q("e", "x"), ip(2)), from(q("f", "x"), None)]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
         goes.add_permits(1);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(Arc::strong_count(&brought), 1);
+        first.await.unwrap().unwrap();
+        let next = told.recv().await.unwrap();
+        assert!(next.len() == OF_NETWORK + 3 && ["d0", "d15", "d39", "e", "f"].iter().all(|d| next.contains(&q(d, "x"))), "{next:?}");
+        goes.add_permits(9);
+        for a in all {
+            a.await.unwrap().unwrap();
+        }
+    }
+
+    /// Hundreds of one network, each for another user of another database, while a look takes 200 ms: all are answered within a few
+    /// looks, and somebody from elsewhere waits for the one that goes on and for their own. A pool with one user is in at the second.
+    #[tokio::test(start_paused = true)]
+    async fn many_of_one_network_are_in_soon_and_hold_nobody_up() {
+        let long = Duration::from_millis(200);
+        for (pairs, looks) in [(200, 15), (1, 2)] {
+            let t: Arc<Together<Of, ()>> = Together::new(MOST, |q| &q.0, move |all: Vec<Of>| {
+                Box::pin(async move {
+                    tokio::time::sleep(long).await;
+                    Ok(vec![(); all.len()])
+                })
+            });
+            let began = tokio::time::Instant::now();
+            let ask = |from: u8, n: usize| {
+                let t = t.clone();
+                tokio::spawn(async move {
+                    t.ask(q(&format!("d{n}"), "app"), Some(IpAddr::from([198, 51, 100, from]))).await.unwrap();
+                    began.elapsed()
+                })
+            };
+            let many: Vec<_> = (0..200).map(|n| ask(1, n % pairs)).collect();
+            tokio::time::sleep(long * 5 / 2).await;
+            let other = ask(2, 1000).await.unwrap();
+            assert!(other <= long * 4, "{other:?}");
+            let last = futures::future::join_all(many).await.into_iter().map(|m| m.unwrap()).max().unwrap();
+            assert!(last <= long * looks, "{last:?}");
+        }
+    }
+
+    /// Who comes and goes while a question takes long leaves nothing behind.
+    #[tokio::test]
+    async fn who_has_left_takes_no_room_in_the_line() {
+        let (t, mut told, goes) = line();
+        let first = asks(&t, q("a", "x"));
+        told.recv().await.unwrap();
+        for n in 0..5000 {
+            assert!(t.ask(q("b", &format!("u{n}")), None).now_or_never().is_none());
+        }
+        let line = |t: &Together<Of, usize>| { let l = t.line.lock(); (l.waits.len(), l.who.len()) };
+        assert!(line(&t).0 <= 2 * SWEEP && line(&t).1 <= 2 * SWEEP, "{:?}", line(&t));
+        goes.add_permits(2);
+        first.await.unwrap().unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! A node: which databases are loaded here, for as long as somebody needs them.
 
 use crate::engine::{Database, Engine};
-use crate::logins::{Logins, Stranger};
+use crate::logins::Logins;
 use crate::peers::{Budgets, ByDatabase, Why, shrink};
 use crate::resume::{Rest, Resume};
 use crate::scratch::{BLOCK, Scratch};
@@ -355,7 +355,7 @@ pub struct Node<E: Engine> {
     pub(crate) logins: Arc<Logins>,
     /// Users that are looked up: for those whose password nobody has checked yet, and for sessions that wake. Two lines, so that
     /// the second never stand behind the first.
-    pub(crate) strangers: Arc<Together<(String, String), Known, Stranger>>,
+    pub(crate) strangers: Arc<Together<(String, String), Known>>,
     pub(crate) customers: Arc<Together<(String, String), Known>>,
     /// Who pays for the database of a session that wakes.
     pub(crate) payers: Arc<Together<String, Option<Who>>>,
