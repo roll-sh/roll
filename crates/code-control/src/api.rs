@@ -179,7 +179,7 @@ pub(crate) async fn decoded(json: &[u8]) -> Result<serde_json::Result<Value>> {
 /// What `json` takes once it's decoded, by its bytes alone and never too little (measured, with what an allocator adds): an object has
 /// room for eleven fields from its first on; a list doubles, and has its old room beside the new while it does; a string is a piece of
 /// its own. What stands inside a string is text.
-fn takes_decoded(json: &[u8]) -> usize {
+pub(crate) fn takes_decoded(json: &[u8]) -> usize {
     let (mut takes, mut at) = (json.len(), 0);
     while at < json.len() {
         match json[at] {
@@ -233,7 +233,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/owners/{owner}/hosts/{id}", axum::routing::delete(delete_host_connection).put(replace_host_token))
         .route("/v1/code/owners/{owner}/hosts/{id}/repos", get(host_connection_repos))
         .route("/v1/code/hosts", get(host_kinds))
-        .route("/v1/code/hosts/hooks/{repo}", post(host_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
+        .route("/v1/code/hosts/hooks/{repo}", post(host_webhook))
         .route("/v1/code/repos", get(list_repos).post(create_repo))
         .route("/v1/code/search", get(search_documents))
         .route("/v1/code/review-requests", get(my_review_requests))
@@ -311,7 +311,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/owners/{owner}/github/{installation}", axum::routing::delete(owner_github_unbind))
         .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
-        .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
+        .route("/v1/code/github/webhook", post(github_webhook))
         .route("/v1/code/github/setup", get(github_setup))
         .merge(crate::review::api::routes())
         .merge(crate::ci::api::routes())
@@ -597,8 +597,8 @@ async fn host_connection_repos(
 
 /// A host's webhook for one connected repo: verified with that repo's secret, not a roll token
 /// (Azure DevOps sends its own `Authorization`).
-async fn host_webhook(State(code): S, Path(repo): Path<String>, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Result<StatusCode> {
-    crate::hosts::inbox::webhook(code, repo, headers, body).await
+async fn host_webhook(State(code): S, Path(repo): Path<String>, req: axum::extract::Request) -> Result<StatusCode> {
+    crate::hosts::inbox::webhook(code, repo, req).await
 }
 
 // ── repos ──
@@ -1900,8 +1900,8 @@ async fn github_callback(State(code): S, Q(q): Q<crate::github::people::Callback
     crate::github::people::callback(&code, q, &headers).await
 }
 
-async fn github_webhook(State(code): S, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Result<StatusCode> {
-    crate::github::webhook(code, headers, body).await
+async fn github_webhook(State(code): S, req: axum::extract::Request) -> Result<StatusCode> {
+    crate::github::webhook(code, req).await
 }
 
 /// The App's setup URL: back to the dashboard after installing it on GitHub, where the trip

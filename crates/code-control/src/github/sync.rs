@@ -5,8 +5,8 @@ use super::{Hub, Link, link_of, linked_repos, mirror, set_import, update_link};
 use crate::hosts::ingest::{self, Endpoint, Side};
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
-use axum::http::{HeaderMap, StatusCode};
-use bytes::Bytes;
+use axum::extract::Request;
+use axum::http::StatusCode;
 use code_forge::{ChangeDraft, DraftState, HostKind, PushDraft, WorkItemDraft};
 use code_git::Credentials;
 use code_github::webhook::{InstallationAction, IssueAction, RepositoriesAction};
@@ -173,12 +173,19 @@ pub(super) async fn handle_push(code: &Arc<Code>, hub: &Hub, r: &RepoRow, link: 
 /// Events about the App are handled here; each connected repo's part is recorded
 /// ([`super::inbox`]) and handled on that repo's owner. GitHub gets 2xx only once every part
 /// is handled or recorded.
-pub async fn webhook(code: Arc<Code>, headers: HeaderMap, body: Bytes) -> Result<StatusCode> {
+pub async fn webhook(code: Arc<Code>, req: Request) -> Result<StatusCode> {
     let Some(hub) = code.github_hub().cloned() else { return Err(Error::NotFound("GitHub App".into())) };
+    let headers = req.headers().clone();
     let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
-    if !code_github::verify_signature(hub.config.webhook_secret.as_bytes(), &body, header("x-hub-signature-256")) {
+    let signature = header("x-hub-signature-256");
+    if code_github::webhook::signature(signature).is_none() {
         return Err(Error::Unauthorized);
     }
+    let body = code.intake.read(req).await?;
+    if !code_github::verify_signature(hub.config.webhook_secret.as_bytes(), &body.bytes, signature) {
+        return Err(Error::Unauthorized);
+    }
+    let body = code.intake.verified(body).await?;
     let event_name = header("x-github-event").unwrap_or("").to_string();
     let event = Event::parse(&event_name, &body).map_err(|e| Error::Invalid(e.to_string()))?;
     let delivery = header("x-github-delivery").map(str::to_string);
@@ -196,6 +203,7 @@ pub async fn webhook(code: Arc<Code>, headers: HeaderMap, body: Bytes) -> Result
     {
         listener(&event_name, &body);
     }
+    drop(body);
     let task = tokio::spawn({
         let code = code.clone();
         async move {

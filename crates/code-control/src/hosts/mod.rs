@@ -244,6 +244,8 @@ pub(crate) fn update_remote(code: &Code, repo_id: &str, mut f: impl FnMut(&mut R
 pub trait Connector: Send + Sync {
     /// A [`Forge`] for a connection (`code_forge::connect` with the hosts' guarded client).
     fn connect(&self, kind: HostKind, http: reqwest::Client, base: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>>;
+    /// What `verify` can tell before the body is here.
+    fn verify_headers(&self, kind: HostKind, headers: &code_forge::Headers<'_>, secret: &str) -> code_forge::Result<()>;
     fn verify(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8], secret: &str) -> code_forge::Result<()>;
     fn parse(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8]) -> code_forge::Result<Vec<code_forge::Event>>;
 }
@@ -254,6 +256,10 @@ struct Forges;
 impl Connector for Forges {
     fn connect(&self, kind: HostKind, http: reqwest::Client, base: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>> {
         code_forge::connect(kind, http, base, login)
+    }
+
+    fn verify_headers(&self, kind: HostKind, headers: &code_forge::Headers<'_>, secret: &str) -> code_forge::Result<()> {
+        code_forge::verify_headers(kind, headers, secret)
     }
 
     fn verify(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8], secret: &str) -> code_forge::Result<()> {
