@@ -253,15 +253,32 @@ fn mode_str(e: &DirEntry) -> String {
 }
 
 pub(crate) fn summary(info: &ChangesetInfo) -> Value {
+    with_message(info, &info.message)
+}
+
+fn with_message(info: &ChangesetInfo, message: &str) -> Value {
     json!({
         "id": cs_id(&info.id),
         "git_commit": info.git_commit.map(|g| g.hex()),
         "generation": info.generation,
         "parents": info.parents.iter().map(cs_id).collect::<Vec<_>>(),
         "author": info.author,
-        "message": info.message,
+        "message": message,
         "files_changed": info.files,
     })
+}
+
+/// The longest message in a list of commits. A commit's own page has all of it.
+const LISTED_MESSAGE: usize = 64 << 10;
+
+/// [`summary`] for a list: a longer message is cut, and says so.
+fn listed(info: &ChangesetInfo) -> Value {
+    if info.message.len() <= LISTED_MESSAGE {
+        return summary(info);
+    }
+    let mut v = with_message(info, &info.message[..info.message.floor_char_boundary(LISTED_MESSAGE)]);
+    v["message_cut"] = json!(true);
+    v
 }
 
 /// Breadth-first walk of every entry under the root, up to `limit` entries.
@@ -801,7 +818,7 @@ impl Code {
         let items = items
             .iter()
             .map(|(info, p)| {
-                let mut v = summary(info);
+                let mut v = listed(info);
                 if let Some(p) = p.as_ref().filter(|p| Some(*p) != path.as_ref()) {
                     v["path"] = json!(p);
                 }
@@ -1044,7 +1061,7 @@ impl Code {
             let mut changesets = Vec::with_capacity(line.ids.len());
             for id in &line.ids {
                 if let Some(info) = store.info(&repo, id)? {
-                    changesets.push(summary(&info));
+                    changesets.push(listed(&info));
                 }
             }
             Ok((changesets, store.compare_within(&repo, &from, &h, diff_room::LONG)?))
@@ -1147,6 +1164,19 @@ fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
 mod tests {
     use super::*;
     use code_store::{Mode, Oid, RepoPath};
+
+    /// A list has 64 KiB of a message, whole characters, and says when there's more; a commit's own page has all of it.
+    #[test]
+    fn a_list_cuts_a_long_message() {
+        let who = code_store::Signature::new("Ada", "ada@example.com", 1_790_000_000, 0);
+        let info = |message: String| ChangesetInfo { id: ChangesetId([0; 32]), short: String::new(), parents: Vec::new(), author: who.clone(), committer: who.clone(), message, summary: String::new(), generation: 1, git_commit: None, files: 1 };
+        let long = info("é".repeat(LISTED_MESSAGE));
+        let v = listed(&long);
+        assert_eq!((v["message"].as_str().unwrap().len(), v["message_cut"].as_bool()), (LISTED_MESSAGE, Some(true)));
+        assert_eq!(listed(&info(format!("a{}", "é".repeat(LISTED_MESSAGE))))["message"].as_str().unwrap().len(), LISTED_MESSAGE - 1);
+        assert_eq!(summary(&long)["message"], long.message);
+        assert_eq!(listed(&info("short".into())), summary(&info("short".into())));
+    }
 
     fn diff(path: &str, status: FileStatus, mode: Mode, content: &[u8]) -> FileDiff {
         let (oid, m) = (Some(Oid::hash_object("blob", content)), Some(mode));

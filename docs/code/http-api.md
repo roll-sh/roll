@@ -414,7 +414,8 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 `x-roll-outside: true` header. A team's own branches and changes don't.
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
-                    author: Author, message, files_changed}
+                    author: Author, message, files_changed,
+                    message_cut?: true /* in a list (the log, a compare): the message is longer than 64 KiB; the changeset has all of it */}
 Author = {name, email, time, handle? /* the roll person whose address it is, where they have a hand in the repo: they can work in it, or
           landed, opened or reviewed something there. Their account's address, their linked GitHub or Google account's, GitHub's private
           one, or roll's `<handle>@users.roll.sh`. A commit says any address it likes: it's who it says it's by, never proof. In a log,

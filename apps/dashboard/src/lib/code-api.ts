@@ -509,6 +509,8 @@ export interface ChangesetSummary {
   parents: string[];
   author: Signature;
   message: string;
+  /** In a list: the message is longer than what's here (64 KiB); the changeset has all of it. */
+  message_cut?: boolean;
   files_changed: number;
 }
 
