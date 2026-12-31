@@ -672,9 +672,15 @@ async fn patch_entries(ctx: &Ctx<'_>, kind: Kind, name: Option<&str>) -> EsResul
     if writes.is_empty() {
         return Ok(message(200, "OK", "No updates required"));
     }
+    // (A new password may have waited for its turn. Each entry is written whole, so nobody may have changed it meanwhile.)
+    let as_read: Vec<Option<Value>> = writes.iter().map(|(n, _)| entry(&st, kind, n)).collect();
     let now = ctx.now_ms;
-    ctx.cluster
+    let written = ctx
+        .cluster
         .update(move |st| {
+            if writes.iter().zip(&as_read).any(|((n, _), was)| entry(st, kind, n) != *was) {
+                return Ok(false);
+            }
             for (n, v) in writes {
                 match v {
                     Some(v) => {
@@ -683,9 +689,12 @@ async fn patch_entries(ctx: &Ctx<'_>, kind: Kind, name: Option<&str>) -> EsResul
                     None => remove(st, kind, &n, now)?,
                 }
             }
-            Ok(())
+            Ok(true)
         })
         .await?;
+    if !written {
+        return Ok(message(409, "CONFLICT", "Somebody else changed this at the same time: read it again and send the change once more."));
+    }
     Ok(match name {
         Some(n) => message(200, "OK", format!("'{n}' updated.")),
         None => message(200, "OK", "Resource updated."),
@@ -815,22 +824,28 @@ async fn account(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let current = m.get("current_password").and_then(Value::as_str).unwrap_or_default();
     let stored = user.get("hash").and_then(Value::as_str).unwrap_or_default();
+    let wrong = || message(400, "BAD_REQUEST", "Could not validate your current password.");
     if stored.is_empty() || !crate::xpack::security::turns::matches(ctx.cluster, current, stored).await? {
-        return Ok(message(400, "BAD_REQUEST", "Could not validate your current password."));
+        return Ok(wrong());
     }
     let hash = match (m.get("password").and_then(Value::as_str).filter(|s| !s.is_empty()), m.get("hash").and_then(Value::as_str).filter(|s| !s.is_empty())) {
         (Some(pw), _) => crate::xpack::security::turns::hash_password(ctx.cluster, pw).await?,
         (None, Some(h)) => h.to_string(),
         (None, None) => return Ok(message(400, "BAD_REQUEST", "Both provided password and hash cannot be null/empty.")),
     };
-    let (key, now) = (name.clone(), ctx.now_ms);
-    ctx.cluster
+    let (key, was, now) = (name.clone(), stored.to_string(), ctx.now_ms);
+    let written = ctx
+        .cluster
         .update(move |st| {
-            let Some(Value::Obj(mut u)) = entry(st, Kind::Users, &key) else { return Ok(()) };
+            // (Somebody may have given the user another password while this one waited for its turn.)
+            let Some(Value::Obj(mut u)) = entry(st, Kind::Users, &key).filter(|u| u.get("hash").and_then(Value::as_str) == Some(&*was)) else { return Ok(false) };
             u.insert("hash".into(), hash.into());
-            store::put(st, Kind::Users.family(), &key, Value::Obj(u), now).map(|_| ())
+            store::put(st, Kind::Users.family(), &key, Value::Obj(u), now).map(|_| true)
         })
         .await?;
+    if !written {
+        return Ok(wrong());
+    }
     Ok(message(200, "OK", format!("'{name}' updated.")))
 }
 
