@@ -1571,6 +1571,9 @@ async fn a_wrong_key_opens_no_stream() {
     };
     for n in &nodes {
         assert_eq!(ask(n, "wrong").await, 401);
+        // Nor for who asks as another node would, and isn't one.
+        let url = format!("{}/internal/streams/{}/topics/none/record", n.http, stream.id);
+        assert_eq!(reqwest::Client::new().post(url).body("x").send().await.unwrap().status().as_u16(), 401);
     }
     assert!(!nodes.iter().any(|n| serving(n, &stream.id)));
     assert_eq!(ask(&nodes[0], &secret).await, 404, "no such topic");
