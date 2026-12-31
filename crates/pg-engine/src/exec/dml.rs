@@ -3826,7 +3826,8 @@ fn fk_parent_action(
                 let (oper, mark) = match ev {
                     // (An action sets the columns to other values than they had: how strong a lock it needs is known before it takes any, `check_ahead`.)
                     tt::UPDATE => {
-                        let set = |i: usize| set_cols.contains(&i) || rules.generated.get(i).and_then(|g| g.as_ref()).is_some_and(|g| g.columns().iter().any(|c| set_cols.contains(c)));
+                        let all = has_before_update(&rules);
+                        let set = |i: usize| set_cols.contains(&i) || rules.generated.get(i).and_then(|g| g.as_ref()).is_some_and(|g| all || g.columns().iter().any(|c| set_cols.contains(c)));
                         let keys = ctx.with_catalog(|cat| super::scan::any_key_column(&leaf, cat, set));
                         (Xltw::Update, if keys { RowMark::Update } else { RowMark::NoKeyUpdate })
                     }
@@ -4399,7 +4400,7 @@ pub(super) fn check_ahead(
     if t.foreign.is_some() {
         return Ok((false, by(false)));
     }
-    if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
+    if has_before_update(rules) {
         return Ok((false, by(ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| cols.contains(&i))))));
     }
     if routed {
@@ -7128,13 +7129,18 @@ fn member_row(
     }
 }
 
+/// Whether a table has a BEFORE ROW UPDATE trigger, even one that is disabled (`trig_update_before_row`): ExecUpdate locks the row for it first.
+fn has_before_update(rules: &TableRules) -> bool {
+    let before = tt::ROW | tt::BEFORE | tt::UPDATE;
+    rules.triggers.iter().any(|b| b.trig.tgtype & (before | tt::INSTEAD) == before)
+}
+
 /// The columns an UPDATE assigns, with the generated columns computed from them
 /// (ExecGetAllUpdatedCols: UPDATE OF triggers on those fire too). All of those where the table has a BEFORE ROW trigger, even one that is
 /// disabled (ExecInitGenerated): it might change any column.
 pub(crate) fn updated_cols(rules: &TableRules, sets: &[(usize, crate::sql::expr::Expr)]) -> Vec<usize> {
     let mut cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
-    let before = tt::ROW | tt::BEFORE | tt::UPDATE;
-    let all = rules.triggers.iter().any(|b| b.trig.tgtype & (before | tt::INSTEAD) == before);
+    let all = has_before_update(rules);
     for (i, g) in rules.generated.iter().enumerate() {
         if let Some(g) = g
             && !cols.contains(&i)
