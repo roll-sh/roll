@@ -192,6 +192,9 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   are only as current as the node's lease: the product answers, reads and commits alike, only while
   it still holds it** (`tenant-control/src/cluster.rs`). `Log::fence` takes a tenant from whoever has
   it without a lease to go by.
+- **A database that closes asks the catalog nothing**: its clients wait meanwhile. It weighs what it stores by the history it is to
+  keep (`Tenant::keeps`), which it's told when it opens, by every look at the catalog's row, and at once by whoever changes it on
+  its node. A change on another node it hears within a minute; one that closes before that is weighed again at its next close.
 - **A node that takes a database over claims it** (`Log::open_claiming`): one write of the manifest, after
   which it's the node before that is refused, not this one. It does so unless nobody had the database, so an
   ordinary wake still writes nothing.
