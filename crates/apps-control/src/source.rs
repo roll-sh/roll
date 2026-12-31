@@ -47,16 +47,13 @@ impl Apps {
             return Err(Error::NotFound("this deployment has no kept source: a folder upload's is kept until it's pruned (a repo's is its commit, an image's has none)".into()));
         };
         let _turn = READS.acquire().await.map_err(|e| Error::Internal(e.to_string()))?;
-        let bytes = match &self.deps.objects {
-            Some(o) => o.get(&key).await.map_err(|e| Error::Internal(e.to_string()))?.ok_or_else(|| Error::NotFound("the source is gone".into()))?,
-            None => bytes::Bytes::from(tokio::fs::read(self.cfg.home.join(&key)).await.map_err(|_| Error::NotFound("the source is gone".into()))?),
-        };
+        let (bytes, _) = self.fetch_upload(&key).await.map_err(|e| Error::Internal(e.to_string()))?.ok_or_else(|| Error::NotFound("the source is gone".into()))?;
         let path = path.map(str::to_string);
         tokio::task::spawn_blocking(move || -> Result<Value> {
             let dir = tempfile::Builder::new().prefix("roll-apps-source-").tempdir().map_err(|e| Error::Internal(e.to_string()))?;
             let tree = dir.path().join("tree");
             std::fs::create_dir(&tree).map_err(|e| Error::Internal(e.to_string()))?;
-            roll_fetch::unpack(std::io::Cursor::new(bytes), &tree, &dir.path().join("env"), LIMITS).map_err(|e| Error::Internal(format!("the source doesn't unpack: {e}")))?;
+            roll_fetch::unpack(bytes, &tree, &dir.path().join("env"), LIMITS).map_err(|e| Error::Internal(format!("the source doesn't unpack: {e}")))?;
             match path {
                 Some(p) => read_one(&tree, &p),
                 None => Ok(list(&tree)),

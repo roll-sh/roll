@@ -674,10 +674,11 @@ impl Apps {
 
     /// `PUT …/files?path=&instance=` (`roll apps cp ./seed.db :/data/`): a tar's files written
     /// under `path` in an instance. Its name.
-    pub async fn write_files(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, dir: &str, tar: bytes::Bytes) -> Result<String> {
+    pub async fn write_files(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, dir: &str, tar: tempfile::TempPath) -> Result<String> {
         let dir = instance_path(dir)?;
         let target = self.shell_target(service, env, instance).await?;
-        self.deps.runtime.copy_to(&target.instance, dir, Box::new(std::io::Cursor::new(tar))).await.map_err(|e| Error::Conflict(e.to_string()))?;
+        let file = tokio::fs::File::open(&tar).await.map_err(anyhow::Error::from)?;
+        self.deps.runtime.copy_to(&target.instance, dir, Box::new(file)).await.map_err(|e| Error::Conflict(e.to_string()))?;
         Ok(target.instance.clone())
     }
 }

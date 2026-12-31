@@ -17,10 +17,10 @@ pub enum FirstAuth {
     /// The database the connection's AUTH names, and the bytes read from that command on (they
     /// go first to whoever serves it).
     Names { db: String, read: BytesMut },
-    /// Nothing named a database (bad input, a stream that went quiet): serve it here with what
-    /// was read, and let the server answer it.
+    /// Nothing named a database (another kind of AUTH, a stream that went quiet): serve it here
+    /// with what was read, and let the server answer it.
     Unknown { read: BytesMut },
-    /// The client left (or said QUIT, answered).
+    /// The client left (or said QUIT or what isn't Redis' protocol, answered), or takes no answers.
     Closed,
 }
 
@@ -47,43 +47,66 @@ fn credentials(args: &[bytes::Bytes]) -> Option<(Option<&[u8]>, &[u8])> {
 
 /// Read commands until the first AUTH (or HELLO … AUTH) and tell which database it names (as
 /// [`crate::node::route`] reads it, with `domain` the hostnames' suffix). Gives up after
-/// `timeout` without one.
+/// `timeout` without one, whatever the client sends or doesn't take meanwhile.
 pub async fn read_auth<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, domain: Option<&str>, timeout: Duration) -> FirstAuth {
     let mut buf = BytesMut::with_capacity(4096);
+    let mut answering = false;
+    match tokio::time::timeout(timeout, read_until_auth(stream, domain, &mut buf, &mut answering)).await {
+        Ok(found) => found,
+        // Part of an answer may be out: nobody can go on from there.
+        Err(_) if answering => FirstAuth::Closed,
+        Err(_) => FirstAuth::Unknown { read: buf },
+    }
+}
+
+/// `answering`: an answer is being written.
+async fn read_until_auth<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, domain: Option<&str>, buf: &mut BytesMut, answering: &mut bool) -> FirstAuth {
     let limits = Limits { authenticated: false, ..Limits::default() };
-    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let before = buf.clone();
-        match redis_proto::parse_request(&mut buf, limits) {
+        match redis_proto::parse_request(buf, limits) {
             Ok(Some(args)) if args.is_empty() => continue,
             Ok(Some(args)) => {
                 if let Some((user, password)) = credentials(&args) {
-                    let req = AuthRequest { user, password, sni: None, client: None, command: &args[0] };
-                    return match crate::node::route(&req, domain) {
-                        Some((db, _, _)) => FirstAuth::Names { db, read: before },
-                        None => FirstAuth::Unknown { read: before },
+                    let req = AuthRequest { user, password, sni: None, client: None, command: &args[0], place: None };
+                    let db = crate::node::route(&req, domain).map(|(db, _, _)| db);
+                    // Written anew for whoever serves it, with what came behind it.
+                    let mut read = BytesMut::new();
+                    redis_proto::encode_command(&args, &mut read);
+                    read.extend_from_slice(buf);
+                    return match db {
+                        Some(db) => FirstAuth::Names { db, read },
+                        None => FirstAuth::Unknown { read },
                     };
                 }
+                *answering = true;
                 let reply: &[u8] = if eq(&args[0], "quit") {
                     let _ = stream.write_all(b"+OK\r\n").await;
+                    let _ = stream.flush().await;
                     return FirstAuth::Closed;
                 } else if eq(&args[0], "hello") {
                     NOAUTH_HELLO
                 } else {
                     NOAUTH
                 };
-                if stream.write_all(reply).await.is_err() {
+                if stream.write_all(reply).await.is_err() || stream.flush().await.is_err() {
                     return FirstAuth::Closed;
                 }
+                *answering = false;
                 continue;
             }
             Ok(None) => {}
-            Err(_) => return FirstAuth::Unknown { read: before },
+            Err(e) => {
+                *answering = true;
+                let mut reply = BytesMut::new();
+                redis_engine::Reply::Error(format!("ERR {e}")).encode(2, &mut reply);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.flush().await;
+                return FirstAuth::Closed;
+            }
         }
-        match tokio::time::timeout_at(deadline, stream.read_buf(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => return FirstAuth::Closed,
-            Ok(Ok(_)) => {}
-            Err(_) => return FirstAuth::Unknown { read: buf },
+        match stream.read_buf(buf).await {
+            Ok(0) | Err(_) => return FirstAuth::Closed,
+            Ok(_) => {}
         }
     }
 }
@@ -111,6 +134,8 @@ mod tests {
         assert!(matches!(got, FirstAuth::Names { db, .. } if db == "db2"));
         let (got, answered) = first(b"HELLO 3\r\nQUIT\r\n").await;
         assert_eq!((got, answered), (FirstAuth::Closed, [NOAUTH_HELLO, b"+OK\r\n"].concat()));
+        let (got, answered) = first(b"PING\r\nSET \"a\r\nPING\r\n").await;
+        assert_eq!((got, answered), (FirstAuth::Closed, [NOAUTH, b"-ERR Protocol error: unbalanced quotes in request\r\n"].concat()));
         let (got, _) = first(b"PING\r\n").await;
         assert!(matches!(got, FirstAuth::Unknown { .. }));
     }

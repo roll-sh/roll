@@ -10,10 +10,13 @@
 mod convert;
 pub mod endpoint;
 pub mod federation;
+mod frames;
 pub mod migrate;
 pub mod pump;
+mod share;
 pub mod shovel;
 pub mod status;
+mod stopped;
 pub mod uri;
 
 pub use federation::{validate_upstream, validate_upstream_set};
@@ -23,10 +26,12 @@ pub use shovel::validate as validate_shovel;
 use federation::{LinkKey, UpstreamDef};
 use mq_core::Broker;
 use mq_core::broker::Event;
+use mq_core::meta::kind;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use shovel::ShovelDef;
-use status::{LinkStatus, State};
+use status::State;
+use stopped::{Of, Stop, Stops};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -46,7 +51,7 @@ pub fn validate_parameter(component: &str, value: &Value) -> Result<(), String> 
 
 struct Running {
     def: Value,
-    status: Arc<LinkStatus>,
+    stops: Arc<Stops>,
     task: JoinHandle<()>,
 }
 
@@ -72,6 +77,7 @@ impl Shovels {
         let mut events = broker.events.subscribe();
         me.reconcile();
         let weak: Weak<Shovels> = Arc::downgrade(&me);
+        tokio::spawn(stopped::forgets_all(broker));
         let watcher = tokio::spawn(async move {
             // Exchanges and queues appear without events, so links are also re-checked often,
             // but only while some vhost federates (otherwise the watcher just waits for events).
@@ -85,9 +91,16 @@ impl Shovels {
                 };
                 let Some(me) = weak.upgrade() else { return };
                 match ev {
-                    Some(Ok(Event::ParameterChanged { component, .. })) if component == "shovel" => me.reconcile_shovels(),
+                    Some(Ok(Event::ParameterChanged { component, vhost, name })) => {
+                        me.asks_again(&component, &vhost, &name);
+                        if component == "shovel" { me.reconcile_shovels() } else { me.reconcile() }
+                    }
+                    Some(Ok(Event::MetaChanged { kind, key })) if kind == kind::HELD_LINK => me.looks(Some(&key)),
                     Some(Ok(_)) | None => me.reconcile(),
-                    Some(Err(RecvError::Lagged(_))) => me.reconcile(),
+                    Some(Err(RecvError::Lagged(_))) => {
+                        me.reconcile();
+                        me.looks(None);
+                    }
                     Some(Err(RecvError::Closed)) => return,
                 }
             }
@@ -101,15 +114,53 @@ impl Shovels {
         self.reconcile_links();
     }
 
+    /// Links whose stop was written down, or may have been.
+    fn looks(&self, key: Option<&str>) {
+        let (shovels, links) = (self.shovels.lock(), self.links.lock());
+        for r in shovels.values().chain(links.values()) {
+            if key.is_none_or(|k| r.stops.key() == k) {
+                r.stops.looks();
+            }
+        }
+    }
+
+    /// A definition was put. A link of it that is stopped asks whether that was after its stop, and one that runs goes on with it.
+    fn asks_again(&self, component: &str, vhost: &str, name: &str) {
+        match component {
+            "shovel" => {
+                if let Some(r) = self.shovels.lock().get_mut(&(vhost.to_string(), name.to_string())) {
+                    match r.stops.now() {
+                        Some(last) => *r = self.spawn_shovel(vhost, name, r.def.clone(), Some(last)),
+                        None => r.stops.looks(),
+                    }
+                }
+            }
+            "federation-upstream" => {
+                for (k, r) in self.links.lock().iter_mut().filter(|(k, _)| k.vhost == vhost && k.upstream == name) {
+                    match r.stops.now() {
+                        Some(last) => *r = self.spawn_link(k.clone(), r.def.clone(), Some(last)),
+                        None => r.stops.looks(),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn reconcile_shovels(&self) {
         let desired: BTreeMap<(String, String), Value> =
             self.broker.parameters(Some("shovel"), None).into_iter().map(|(_, vhost, name, v)| ((vhost, name), v)).collect();
         let mut map = self.shovels.lock();
-        map.retain(|k, r| desired.get(k) == Some(&r.def));
+        map.retain(|k, r| {
+            if !desired.contains_key(k) {
+                tokio::spawn(stopped::forgets(self.broker.clone(), r.stops.key(), |_| false));
+            }
+            desired.get(k) == Some(&r.def)
+        });
         for (k, def) in desired {
             if let std::collections::btree_map::Entry::Vacant(e) = map.entry(k) {
                 let (vhost, name) = e.key().clone();
-                e.insert(self.spawn_shovel(&vhost, &name, def));
+                e.insert(self.spawn_shovel(&vhost, &name, def, None));
             }
         }
     }
@@ -117,48 +168,60 @@ impl Shovels {
     fn reconcile_links(&self) {
         let desired = federation::desired(&self.broker);
         let mut map = self.links.lock();
-        map.retain(|k, r| desired.get(k) == Some(&r.def));
+        map.retain(|k, r| {
+            if !desired.contains_key(k) {
+                // (Nothing is known of what a vhost that sleeps wants.)
+                let k = k.clone();
+                let unwanted = move |b: &Broker| b.vhost(&k.vhost).is_some() && !federation::desired(b).contains_key(&k);
+                tokio::spawn(stopped::forgets(self.broker.clone(), r.stops.key(), unwanted));
+            }
+            desired.get(k) == Some(&r.def)
+        });
         for (k, def) in desired {
             if let std::collections::btree_map::Entry::Vacant(e) = map.entry(k) {
                 let key = e.key().clone();
-                e.insert(self.spawn_link(key, def));
+                e.insert(self.spawn_link(key, def, None));
             }
         }
     }
 
-    fn spawn_shovel(&self, vhost: &str, name: &str, def: Value) -> Running {
-        let status = Arc::new(LinkStatus::default());
+    fn spawn_shovel(&self, vhost: &str, name: &str, def: Value, last: Option<Stop>) -> Running {
+        let stops = Stops::new(&self.broker, Of::Shovel { vhost: vhost.into(), name: name.into() }, &def, last);
         let task = match ShovelDef::parse(&def) {
-            Ok(parsed) => tokio::spawn(shovel::run(self.broker.clone(), vhost.into(), name.into(), parsed, status.clone())),
+            Ok(parsed) => tokio::spawn(stops.clone().attend(shovel::run(self.broker.clone(), vhost.into(), name.into(), parsed, stops.clone()))),
             Err(e) => {
-                status.set(State::Terminated, Some(e));
+                stops.status.set(State::Terminated, Some(e));
                 tokio::spawn(async {})
             }
         };
-        Running { def, status, task }
+        Running { def, stops, task }
     }
 
-    fn spawn_link(&self, key: LinkKey, def: Value) -> Running {
-        let status = Arc::new(LinkStatus::default());
+    fn spawn_link(&self, key: LinkKey, def: Value, last: Option<Stop>) -> Running {
+        let stops = Stops::new(&self.broker, Of::Federation(key.clone()), &def, last);
         let task = match UpstreamDef::parse(&def) {
-            Ok(parsed) => tokio::spawn(federation::run(self.broker.clone(), key, parsed, status.clone())),
+            Ok(parsed) => tokio::spawn(stops.clone().attend(federation::run(self.broker.clone(), key, parsed, stops.clone()))),
             Err(e) => {
-                status.set(State::Terminated, Some(e));
+                stops.status.set(State::Terminated, Some(e));
                 tokio::spawn(async {})
             }
         };
-        Running { def, status, task }
+        Running { def, stops, task }
     }
 
-    /// Restart a shovel (`DELETE /api/shovels/vhost/{vhost}/{name}/restart`). False if there
-    /// is no such shovel.
+    /// Restart a shovel (`DELETE /api/shovels/vhost/{vhost}/{name}/restart`): here, or one that is stopped on
+    /// every node. False if there is no such shovel.
     pub fn restart(&self, vhost: &str, name: &str) -> bool {
         let key = (vhost.to_string(), name.to_string());
         let mut map = self.shovels.lock();
+        if map.get(&key).is_some_and(|r| r.stops.now().is_some()) {
+            tokio::spawn(stopped::starts_again(self.broker.clone(), key.0, key.1));
+            return true;
+        }
         let Some(old) = map.remove(&key) else { return false };
         let def = old.def.clone();
         drop(old);
-        let r = self.spawn_shovel(vhost, name, def);
+        let r = self.spawn_shovel(vhost, name, def, None);
         map.insert(key, r);
         true
     }
@@ -184,19 +247,19 @@ impl Shovels {
                 o.insert("name".into(), json!(name));
                 o.insert("vhost".into(), json!(vhost));
                 o.insert("type".into(), json!("dynamic"));
-                o.insert("state".into(), json!(r.status.state().as_str()));
-                o.insert("timestamp".into(), json!(r.status.timestamp()));
-                if let Some(reason) = r.status.reason() {
+                o.insert("state".into(), json!(r.stops.status.state().as_str()));
+                o.insert("timestamp".into(), json!(r.stops.status.timestamp()));
+                if let Some(reason) = r.stops.status.reason() {
                     o.insert("reason".into(), json!(reason));
                 }
-                if r.status.state() == State::Running {
+                if r.stops.status.state() == State::Running {
                     o.insert("blocked_status".into(), json!("running"));
                 }
                 if let Ok(def) = ShovelDef::parse(&r.def) {
                     def.describe(&mut o);
                 }
-                o.insert("forwarded".into(), json!(r.status.forwarded()));
-                if let Some(n) = r.status.remaining() {
+                o.insert("forwarded".into(), json!(r.stops.status.forwarded()));
+                if let Some(n) = r.stops.status.remaining() {
                     o.insert("remaining".into(), json!(n));
                 }
                 Value::Object(o)
@@ -207,7 +270,7 @@ impl Shovels {
     /// Federation links in `/api/federation-links` format.
     pub fn federation_status(&self) -> Vec<Value> {
         let node = &self.broker.config.node_name;
-        self.links.lock().iter().map(|(k, r)| federation::link_json(node, k, &r.def, &r.status)).collect()
+        self.links.lock().iter().map(|(k, r)| federation::link_json(node, k, &r.def, &r.stops.status)).collect()
     }
 
     /// Migration shovels (`GET /v1/queues/migrate`): name, vhost, state, src, dest,
@@ -224,12 +287,12 @@ impl Shovels {
                 json!({
                     "name": name,
                     "vhost": vhost,
-                    "state": r.status.state().as_str(),
-                    "reason": r.status.reason(),
+                    "state": r.stops.status.state().as_str(),
+                    "reason": r.stops.status.reason(),
                     "src": src,
                     "dest": dest,
-                    "transferred": r.status.forwarded(),
-                    "remaining": r.status.remaining(),
+                    "transferred": r.stops.status.forwarded(),
+                    "remaining": r.stops.status.remaining(),
                 })
             })
             .collect()

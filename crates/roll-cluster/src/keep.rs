@@ -148,7 +148,7 @@ pub async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
                 add(&mut read, &data, most);
             }
             Ok(None) => return Ok(Filled::Whole(exact(read))),
-            Err(_) => return Ok(Filled::Partly(Body::new(Begun { first: exact(read), rest: body }))),
+            Err(_) => return Ok(Filled::Partly(Body::new(Begun { first: exact(read), rest: body, most: most as u64 }))),
         }
     }
 }
@@ -169,11 +169,12 @@ fn exact(mut read: Vec<u8>) -> Bytes {
     read.into()
 }
 
-/// A body of which the beginning has been read. It doesn't say how long it is, so that it isn't kept again here. (Its request may still
-/// say so: then it's forwarded with that, as any that is passed on.)
+/// A body of which the beginning has been read. It doesn't say how long it is, so that it isn't kept again here, only how long it may be.
+/// (Its request may still say so: then it's forwarded with that, as any that is passed on.)
 struct Begun {
     first: Bytes,
     rest: Body,
+    most: u64,
 }
 
 impl HttpBody for Begun {
@@ -189,6 +190,12 @@ impl HttpBody for Begun {
 
     fn is_end_stream(&self) -> bool {
         self.first.is_empty() && self.rest.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = SizeHint::new();
+        hint.set_upper(self.most);
+        hint
     }
 }
 

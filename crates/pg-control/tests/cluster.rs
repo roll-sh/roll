@@ -241,6 +241,9 @@ async fn every_node_reaches_the_owner() {
         reconciler::scale(&n.control, &mut Default::default()).await.unwrap();
     }
     assert_eq!(f.nodes[1].control.endpoint_or_404(&ep.id).unwrap().state, EndpointState::Running);
+    // What nodes ask each other is for nobody else, whatever it says.
+    let r = reqwest::Client::new().post(format!("{}/internal/postgres/sql", f.nodes[0].api)).body("x").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
 
     // A cancel request comes in on a connection of its own, at any node: here, one that has
     // nothing to do with the query's.

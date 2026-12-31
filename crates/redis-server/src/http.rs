@@ -225,7 +225,7 @@ fn cors(mut r: Response) -> Response {
 async fn authenticate(dir: &dyn Directory, token: Option<&str>) -> Result<Session, Box<Response>> {
     let unauthorized = || Box::new(error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     match token {
-        Some(t) => dir.authenticate(AuthRequest { user: None, password: t.as_bytes(), sni: None, client: None, command: b"auth" }).await.map_err(|e| match e {
+        Some(t) => dir.authenticate(AuthRequest { user: None, password: t.as_bytes(), sni: None, client: None, command: b"auth", place: None }).await.map_err(|e| match e {
             // (Not the token's fault.)
             AuthError::Unavailable(_) | AuthError::Moved => Box::new(error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
             AuthError::WrongPass | AuthError::Other(_) => unauthorized(),

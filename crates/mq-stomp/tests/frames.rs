@@ -614,3 +614,18 @@ async fn bare_and_reply_queue_destinations() {
     assert!(m.hh("message-id").starts_with("Q_/queue/noid@@"));
     c.sync("UNSUBSCRIBE", &[("destination", "/queue/noid")], b"").await;
 }
+
+/// Whoever serves a connection hears that its client has signed in, and of no other.
+#[tokio::test]
+async fn who_serves_it_hears_of_the_login() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = Harness::start().await;
+    for (pass, known) in [("guest", true), ("wrong", false)] {
+        let (mut c, io) = tokio::io::duplex(4096);
+        let (tell, told) = std::sync::mpsc::channel();
+        tokio::spawn(mq_stomp::serve_client(h.broker.clone(), io, h.addr, h.addr, true, Default::default(), move || tell.send(()).unwrap()));
+        c.write_all(format!("CONNECT\naccept-version:1.2\nhost:/\nlogin:guest\npasscode:{pass}\n\n\0").as_bytes()).await.unwrap();
+        c.read_u8().await.unwrap();
+        assert_eq!(told.try_recv().is_ok(), known, "{pass}");
+    }
+}

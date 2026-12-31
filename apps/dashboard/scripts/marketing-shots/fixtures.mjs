@@ -2,10 +2,7 @@
 // "acme", with two services, Postgres, Redis, a stream, a bucket and a search cluster, plus two
 // more projects for the sidebar. Shapes follow apps/dashboard/src/lib/*-api.ts.
 
-const NOW = Math.floor(Date.now() / 1000);
-const HOUR = 3600;
-const DAY = 86400;
-const ago = (s) => NOW - s;
+import { DAY, HOUR, NOW, ORG, accountAnswer, ago, busyAt, msAgo, numbersOf, org, spendOf } from "./account.mjs";
 
 export const SHOP = "prj_shop";
 
@@ -17,56 +14,52 @@ const SEARCH = "sc_catalog";
 const WEB = "svc_web";
 const API = "svc_api";
 
-/**
- * Where shop's cards sit: the columns' x, and how far down each card's own y goes. The shots are
- * 1360 wide, so the columns pack left and the rows close up to fit the canvas.
- */
-const LAYOUTS = { wide: { columns: [70, 420, 770], rows: 0.82 } };
-let layout = LAYOUTS.wide;
 /** catalog is asleep on the canvas, and loaded on its own page where Discover just woke it. */
 let searchLoaded = false;
 
-/** Sets what differs between shots: the canvas layout and whether catalog is loaded. */
-export function setScene({ layout = "wide", loaded = false } = {}) {
-  layout = LAYOUTS[layout];
+/** Sets what differs between shots: whether catalog is loaded. */
+export function setScene({ loaded = false } = {}) {
   searchLoaded = loaded;
 }
-/** A placed card whose x follows the layout of the moment (JSON.stringify reads the getter). */
-const place = (kind, ref, col, y, added_at) => ({
-  kind,
-  ref,
-  get x() {
-    return layout.columns[col];
-  },
-  get y() {
-    return Math.round(y * layout.rows);
-  },
-  added_at,
-});
+/** Where shop's cards sit: three columns, and rows that line up across them. */
+const [COLUMN, ROW] = [352, 208];
+const place = (kind, ref, column, row, added_at) => ({ kind, ref, x: column * COLUMN, y: row * ROW, added_at });
+
+/** Each project's own picture (96×96). */
+const ICONS = {
+  shop: "data:image/webp;base64,UklGRswCAABXRUJQVlA4IMACAADQDwCdASpgAGAAPm0yl0ekIyIhJzQKAIANiUAamMIHsf3v8dsKo+A/QD3AaYB0r7fuPjOEGUDwA0gXvb1AP6d/sPU8zxvyBRXsbAOJTnf9HuK91u2fkTNMcbL9Wbv0/+yDsCA6D+owctqYffNgP5mgIjAEV+AvlLwGlRw1q6rsRkz6qJXoEEAA/vAb3m222+L/5+ZxXD/JQARAcDiD40XhyWOoBeFFOfYW21ty/8OdnlBho4EV7ino8JrfMX9x8M9ulVUByQAeQdy8HkwUDHF4+lJynuya1k86UonVs6V8kTcX8eqxjOpMpksiLCGW1fhth8+VeDadbws7dR3yARzN7vjUB9kuZuxvZhMx6t6pLv7hmgC+SGQGLZJBxXzgDrXD1+podvOpn8z+PV3XFxzbaX3yBdrnpKt15uKA//z+/kw/EYMmHIxAeZzgG3ZwL3/ybb/Yp2LO54ISDLW50JZiFZdV/DcX8oLuLcGo1VvoxD4Skvj23kMD/Ii/c+DG92/s7hJX45H4BXqUvX43vLL/wmKF6wj2FYPDoQ8nHNYfO2a6xD5TLdhkvvR3tHF9/Lon9LFrZVucpuMMWH937d31fvI2qveDWje5mrmrZEMbUKyXxv+YcGtWtjC780fQlrItNUA6ZX9bX/4J/HNGThe37/B2aEVdDB9ml/wBInfRQMHAp4XW3IPZugbj1S5An/78dIRPKluW7oVeba1V9R4+azQMBpxKbWtiTVv1CdF6Kr1XptWFrxYcT8TZ3a91uru3iQZN+q1HR4PBbOfld1/RflOtRQJrVtkJQWYXpQafk92vSpUrt3YJeg2VHqhl7ESAPtnkgMMAePRH5nQ369n9xzslMr0P/JyYqKJYIhUWT5MwC0D6DtrAvJIMsa6pGIMU569ljtWWMw93cM/0MP+YvjYMBlf0/4/4qf3XAAAAAA==",
+  docs: "data:image/webp;base64,UklGRpQBAABXRUJQVlA4IIgBAABwCwCdASpgAGAAPm00lkckIyIhK5dosIANiWMA1BEANDN+KrXcv1m9//o/8ld/XL9ZicZ+NdQcz19kH0+9lGxW9S1H0cnrTGaIi5gU+0kw94gRD++raGRQKU3ymmOvN9AS7UwAAP7scN/6TZ9Js+k2fCDoGPDAQWPHZM0LhzWJ8RlcE8Lqo+YXg0PT+H6P98Wf4207eQf8m2b/4k9TqXPPORFbcvrNVvI4qWebb5SSAGTbf6Jjs1KwLGqdZbikZlwCTzqaczfYaUauNna0+8JKrpHWv5QtjwdP4ewsZea8YVR4I/PokM7IT3kAuwp4/jx6qY/7U6dRLqhyOpyhH69vgQH6+6QbyMy0LUAuI4GxEb5AB1kxsY0oCSxKWqHg7hufo63QFR/cuxHHdS/qTZwm+bkNatm9Ng1iVoJnz4hzfULe0HkYX0w7an883m4cBg5xAbqKpMs0Sha/gvP/GmIkV65KwO/MGe8+6wu5gzsb6L6sYIhcQu1oiyr+BLx4Syt6y2nQAAAAAA==",
+  billing: "data:image/webp;base64,UklGRugBAABXRUJQVlA4INwBAADwDQCdASpgAGAAPm0ylEakIyIhLxPIAIANiUAaxaAGgAoi2sAeoB6gPFm9dHozOoA3kv/O+aA8Ur3LMgQQHJ45qf2kpy2PuJjxUa5XWJObsNoAtVxiklmgf5/njDUjpgNW8IiVkE5kTiIEbAV9Z6sVT2qtVX4VIcAA/uuMx//qDP/IM/8gz9PABK/8TmLmEXofrzsYhvH/wc96l3dnwO4AMqjuho7JEa+f04jFcLP/6efegDqBzRdbikfv15+RSoCwa5ulItM4eLyxyQGHHRm11/bJjf+P+Gr0qeXb8t4SvZ+Kp/F6qxBB8Pin13hDeOubmVBG+oAGGjmZVfBibzhJyC3hWjV25Piw78JuXKC1xHX4+I+XrkdGnwJ6xPG1h8DltKmudEWvfxBA/0jhAMp1MahVXklJvSX5vLmcQn/o2pPJEbdOiSytZNUI7g3AbOO1YI6Or2Peb3rvKFSoM7AC8iW74kKF+8+eBvD5spyRxNKs79uFHnc+Up/XmJQf1F5t+VIUNlJVJfUR0JTwCukzyAgHtwUBsb0PYQQUx7vUqIPAG+ANNvFp/EVa222eFDvLOD5hd6oHqkS2RNHb+Dnm4t+xW2Qv5efvp0gz8I1jBIsoo78/dkG8AAAAAA==",
+};
+const icon = (name, color) => ({ kind: "image", url: ICONS[name], color });
+const ours = { owner: ORG, org: { id: ORG, name: org.name, display_name: org.display_name }, role: "owner" };
 
 const projects = [
   {
     id: SHOP,
     name: "shop",
     description: "The storefront, its API and everything they run on.",
-    icon: { kind: "monogram", color: "teal" },
+    icon: icon("shop", "teal"),
+    ...ours,
     created_at: ago(62 * DAY),
+    secrets_at: { x: 2 * COLUMN, y: 2 * ROW },
     resources: [
-      place("service", WEB, 0, 270, ago(60 * DAY)),
-      place("service", API, 0, 590, ago(60 * DAY)),
-      place("postgres", PG, 1, 160, ago(61 * DAY)),
-      place("redis", REDIS, 1, 420, ago(40 * DAY)),
-      place("stream", STREAM, 1, 680, ago(30 * DAY)),
-      place("bucket", BUCKET, 2, 250, ago(55 * DAY)),
-      place("search", SEARCH, 2, 550, ago(20 * DAY)),
+      place("service", WEB, 0, 0.5, ago(60 * DAY)),
+      place("service", API, 0, 1.5, ago(60 * DAY)),
+      place("postgres", PG, 1, 0, ago(61 * DAY)),
+      place("redis", REDIS, 1, 1, ago(40 * DAY)),
+      place("stream", STREAM, 1, 2, ago(30 * DAY)),
+      place("bucket", BUCKET, 2, 0, ago(55 * DAY)),
+      place("search", SEARCH, 2, 1, ago(20 * DAY)),
     ],
   },
-  { id: "prj_docs", name: "docs", description: "", icon: { kind: "monogram", color: "violet" }, created_at: ago(90 * DAY), resources: [] },
+  { id: "prj_docs", name: "docs", description: "", icon: icon("docs", "violet"), ...ours, created_at: ago(90 * DAY), resources: [] },
   {
     id: "prj_billing",
     name: "billing-worker",
     description: "",
-    icon: { kind: "monogram", color: "rose" },
+    icon: icon("billing", "rose"),
+    ...ours,
     created_at: ago(14 * DAY),
     resources: [],
   },
@@ -135,15 +128,15 @@ const redisDb = {
   durability: "everysec",
   idle_timeout_s: 600,
   history_retention_s: 7 * DAY,
-  status: { state: "idle", used_memory: 18_400_000, keys: 48_211 },
+  status: { state: "active", used_memory: 18_400_000, keys: 48_211 },
   replicas: [],
 };
 
-const T0 = Date.now();
+const T0 = NOW * 1000;
 
 /** Bytes keep flowing, so the page's throughput (a delta between polls) reads a steady rate. */
 const streamInfo = () => {
-  const dt = (Date.now() - T0) / 1000;
+  const dt = (NOW * 1000 - T0) / 1000;
   return {
     id: STREAM,
     name: "orders",
@@ -173,6 +166,21 @@ const streamDetail = () => ({
   ],
 });
 
+/** Who reads it: two apps' consumers, almost level with what's written, and the warehouse's hourly job. */
+const GROUPS = [
+  ["fulfilment", 2, [["orders", 6, 1], ["payments", 3, 0]]],
+  ["email-receipts", 1, [["orders", 6, 0]]],
+  ["warehouse-sync", 1, [["orders", 6, 0], ["orders.dlq", 1, 0]]],
+];
+const groupList = () => GROUPS.map(([group_id, members, on]) => ({ group_id, protocol_type: "consumer", state: "Stable", members, http_consumers: 0, lag: on.reduce((n, [, parts, lag]) => n + parts * lag, 0) }));
+function groupDetail(id) {
+  const g = GROUPS.find(([name]) => name === id);
+  if (!g) return null;
+  const offsets = g[2].flatMap(([topic, parts, lag]) => topicDetail(topic).partition_stats.slice(0, parts).map((p) => ({ topic, partition: p.partition, committed_offset: p.high_watermark - lag, high_watermark: p.high_watermark, lag, committed_at: NOW - 1 })));
+  const reader = (i) => ({ member_id: `${id}-${i + 1}`, client_id: `${id}-${i + 1}`, client_host: `/10.0.4.${17 + i}`, assigned: g[2].map(([topic, parts]) => [topic, Array.from({ length: parts }, (_, p) => p).filter((p) => p % g[1] === i)]) });
+  return { group_id: id, group: { state: "Stable", members: Array.from({ length: g[1] }, (_, i) => reader(i)) }, http_consumers: [], offsets, lag: offsets.reduce((n, o) => n + o.lag, 0) };
+}
+
 const topicDetail = (name) => {
   const t = topics.find((x) => x.name === name);
   if (!t) return null;
@@ -188,7 +196,7 @@ const topicDetail = (name) => {
     segments: 3,
     chunks: 41 + p,
     producers: 2,
-    max_timestamp: Date.now() - p * 800,
+    max_timestamp: NOW * 1000 - p * 800,
   }));
   return {
     ...t,
@@ -207,7 +215,7 @@ function tail() {
   const out = [];
   for (let i = 0; i < 22; i++) {
     const n = 48_211 + i;
-    const at = Date.now() - (22 - i) * 340;
+    const at = NOW * 1000 - (22 - i) * 340;
     const record = {
       partition: (i * 5) % 6,
       offset: 1_279_000 + i * 7,
@@ -245,7 +253,7 @@ const bucket = {
   file_size_limit: null,
   trash_bytes: 120_000_000,
   versions: 221_004,
-  version_bytes: 19_100_000_000,
+  version_bytes: 1_100_000_000,
   object_lock: null,
 };
 
@@ -281,9 +289,6 @@ const searchCluster = {
   },
   branches: [],
 };
-
-/** roll apps counts in unix ms. */
-const msAgo = (s) => (NOW - s) * 1000;
 
 const env = (name, url, revision, at) => ({
   name,
@@ -341,14 +346,35 @@ const services = [
   ),
 ];
 
+/** What the services said to each other and to the databases in the last five minutes. */
+const traffic = () => ({
+  counted: true,
+  since: NOW * 1000 - 300_000,
+  until: NOW * 1000,
+  edges: [
+    [WEB, API, 5_200, 310_000, 1_900_000],
+    [WEB, BUCKET, 640, 700_000, 88_000_000],
+    [API, PG, 12, 8_400_000, 37_000_000],
+    [API, REDIS, 9, 5_100_000, 19_000_000],
+    [API, STREAM, 4, 6_300_000, 1_100_000],
+    [API, SEARCH, 18, 1_900_000, 12_400_000],
+  ].map(([from, to, conns, bytes_in, bytes_out]) => ({ from, to, environment: "production", conns, bytes_in, bytes_out, resets: 0 })),
+});
+
+/** The month of roll apps, by service. */
+const projectUsage = () => {
+  const rows = services.map((s) => ({ service: s.id, name: s.name, environment: "production", usd: spendOf(s.id).total_usd, cpu_seconds: 412_000, gb_seconds: 690_000, requests: 21_400_000, egress_bytes: 38_000_000_000, build_seconds: 1_480 }));
+  return { month: new Date(NOW * 1000).toISOString().slice(0, 7), total_usd: rows.reduce((a, r) => a + r.usd, 0), projected_usd: services.reduce((a, s) => a + spendOf(s.id).projected_usd, 0), rows };
+};
+
 const COMMITS = [
   ["a41c9e2", "checkout: one-tap Apple Pay on mobile", "maya", 2 * HOUR, 41_200],
-  ["7d03b18", "catalog: facets for size and colour", "jonas", 9 * HOUR, 38_900],
+  ["7d03b18", "catalog: facets for size and colour", "iris", 9 * HOUR, 38_900],
   ["e5f6a90", "fix: cart badge after sign-in", "maya", 26 * HOUR, 36_100],
-  ["0c8b4d1", "orders: stream status changes to the api", "lee", 2 * DAY + 3 * HOUR, 52_400],
+  ["0c8b4d1", "orders: stream status changes to the api", "leo", 2 * DAY + 3 * HOUR, 52_400],
   ["93ab27f", "deps: next 16.1", "renovate", 3 * DAY, 47_800],
-  ["4f1e6c3", "home: new hero, lighter images", "jonas", 4 * DAY + 5 * HOUR, 39_700],
-  ["b2d7e05", "search: typo tolerance", "lee", 6 * DAY, 35_200],
+  ["4f1e6c3", "home: new hero, lighter images", "iris", 4 * DAY + 5 * HOUR, 39_700],
+  ["b2d7e05", "search: typo tolerance", "leo", 6 * DAY, 35_200],
 ];
 
 function environmentOf(id) {
@@ -550,7 +576,7 @@ function searchLog(count) {
   return Array.from({ length: count }, (_, i) => {
     const [query, results] = QUERIES[(i * 7) % QUERIES.length];
     return {
-      "@timestamp": new Date(Math.floor(Date.now() / 1000) * 1000 - i * 41_000 - ((i * 13) % 9) * 1_000).toISOString(),
+      "@timestamp": new Date(Math.floor(NOW * 1000 / 1000) * 1000 - i * 41_000 - ((i * 13) % 9) * 1_000).toISOString(),
       query,
       results,
       latency_ms: 4 + ((i * 17) % 23),
@@ -563,13 +589,32 @@ function searchLog(count) {
 /** Searches per half hour over the last day: quiet at night, busy in the evening (Berlin time). */
 function overTime() {
   const step = 30 * 60_000;
-  const end = Math.floor(Date.now() / step) * step;
+  const end = Math.floor(NOW * 1000 / step) * step;
   return Array.from({ length: 48 }, (_, i) => {
     const key = end - (47 - i) * step;
     const hour = (new Date(key).getUTCHours() + 1) % 24;
     const day = Math.max(0, Math.sin(((hour - 6) / 24) * Math.PI * 2 - 0.4)) ** 1.3;
     return { key_as_string: new Date(key).toISOString(), key, doc_count: Math.round(180 + day * 2_400 + ((i * 37) % 13) * 25) };
   });
+}
+
+/** What shoppers searched for over a day, a week or a month. */
+function searchAnalytics(range) {
+  const [step_s, count] = range === "24h" ? [HOUR, 24] : [DAY, range === "7d" ? 7 : 30];
+  const from = Math.floor(NOW / step_s) * step_s - (count - 1) * step_s;
+  const points = Array.from({ length: count }, (_, i) => {
+    const at = from + i * step_s;
+    const searches = Math.round((step_s === HOUR ? 3_900 * busyAt(at + HOUR / 2) : 31_000) * (0.9 + ((i * 37) % 11) / 55));
+    return { at, searches, no_hits: Math.round(searches * 0.021), clicks: Math.round(searches * 0.44) };
+  });
+  const total = (key) => points.reduce((n, p) => n + p[key], 0);
+  const searches = total("searches");
+  const row = ([query, hits], i) => ({ query, searches: Math.round((searches * 0.094) / (1 + i * 0.42)), no_hits: hits ? 0 : 1, avg_hits: hits, avg_latency_ms: 5 + (i % 4), clicks: Math.round((searches * 0.044) / (1 + i * 0.42)), ctr: 0.47 - i * 0.015, avg_position: 1.8 + i * 0.1 });
+  return {
+    range, index: null, from, step_s, indices: ["products"], points,
+    totals: { searches, no_hits: total("no_hits"), no_hit_rate: 0.021, clicks: total("clicks"), ctr: 0.44 },
+    top: QUERIES.filter(([, n]) => n).map(row), no_results: ["yoga mat", "rain poncho", "linen apron", "kids backpack"].map((query, i) => ({ query, searches: 41 - i * 9, no_hits: 41 - i * 9, avg_hits: 0, avg_latency_ms: 4 })), low_ctr: [],
+  };
 }
 
 /** Just enough Elasticsearch for Discover: the value it answers, or null. */
@@ -684,17 +729,17 @@ function queue() {
     batch,
     entries: [
       entry(1243, "checkout: one-tap Apple Pay on mobile", "maya", "testing", 6 * 60, { position: 1, batch: "qb_311" }),
-      entry(1244, "orders: idempotent refunds", "agent:fixer", "testing", 4 * 60, { position: 2, batch: "qb_311" }),
-      entry(1246, "catalog: size facet counts from search", "jonas", "waiting", 50, { position: 3 }),
+      entry(1244, "orders: idempotent refunds", "ada", "testing", 4 * 60, { position: 2, batch: "qb_311" }),
+      entry(1246, "catalog: size facet counts from search", "iris", "waiting", 50, { position: 3 }),
     ],
     recent: [
       entry(1241, "fix: cart badge after sign-in", "maya", "landed", 31 * 60, { finished_at: ago(22 * 60) }),
       entry(1240, "deps: next 16.1", "renovate", "landed", 48 * 60, { finished_at: ago(37 * 60) }),
-      entry(1239, "search: typo tolerance for sku codes", "lee", "ejected", 55 * 60, { finished_at: ago(44 * 60), error: "test: 1 failed (search › sku typo › exact match ranks first)" }),
-      entry(1238, "api: paginate /orders by cursor", "agent:fixer", "landed", 70 * 60, { finished_at: ago(52 * 60) }),
-      entry(1237, "web: lighter hero images", "jonas", "landed", 80 * 60, { finished_at: ago(52 * 60) }),
+      entry(1239, "search: typo tolerance for sku codes", "leo", "ejected", 55 * 60, { finished_at: ago(44 * 60), error: "test: 1 failed (search › sku typo › exact match ranks first)" }),
+      entry(1238, "api: paginate /orders by cursor", "ada", "landed", 70 * 60, { finished_at: ago(52 * 60) }),
+      entry(1237, "web: lighter hero images", "iris", "landed", 80 * 60, { finished_at: ago(52 * 60) }),
     ],
-    stats: { depth: 3, landed_1h: 4, avg_wait_s: 412, batch_size: 2, max_batch_size: 8 },
+    stats: { depth: 3, landed_1h: 4, avg_wait_s: 412, batch_size: 8, max_batch_size: 8 },
     settings: { checks: ["typecheck", "test", "e2e"], change_checks: ["typecheck", "test"], batch_size: 8, timeout_s: 1800, require_change_checks: true, auto_revert: true, error: null },
     last_green: "cs_a41c9e2",
   };
@@ -779,6 +824,8 @@ const searchUsage = (days) => ({
   inference_cpu_seconds: 0,
   input_tokens: 0,
   output_tokens: 0,
+  request_cpu_seconds: 410,
+  month_usd: spendOf(SEARCH).total_usd,
   cost: {
     memory_usd: 0.08,
     requests_usd: 0.04,
@@ -791,10 +838,25 @@ const searchUsage = (days) => ({
   },
 });
 
+/** By the hour, as it's charged, from the same numbers as everything else's. */
+const streamHours = (hours) => {
+  const ended = Math.floor(NOW / HOUR) * HOUR;
+  const at = Array.from({ length: hours }, (_, i) => ended - (hours - 1 - i) * HOUR);
+  return {
+    usage: at.map((hour) => {
+      const busy = busyAt(hour + HOUR / 2) * (0.9 + (((hour / HOUR) * 37) % 11) / 55) * (hour === ended ? (NOW - ended) / HOUR : 1);
+      return { hour, records_in: Math.round(34 * 3600 * busy), bytes_in: Math.round(21_000 * 3600 * busy), bytes_out: Math.round(63_000 * 3600 * busy) };
+    }),
+    storage: at.map((hour) => ({ at: hour, local_bytes: 390_000_000, remote_bytes: Math.round(12_700_000_000 - (NOW - hour) * 9_000) })),
+    remote: { remote_bytes: 12_700_000_000 },
+  };
+};
+
 const streamUsage = (hours) => ({
   hours,
+  ...streamHours(hours),
   estimate: {
-    monthly_usd: { s3_storage: 1.12, local_storage: 0.34, requests: 0.88, transfer: 0.56, total: 2.9 },
+    monthly_usd: { s3_storage: 1.92, local_storage: 0.54, requests: 1.38, transfer: 0.86, total: 4.7 },
     msk_monthly_usd: { brokers: 368, storage: 44, total: 412 },
     projected: { bytes_in: 41_200_000_000, bytes_out: 118_000_000_000, remote_gb: 48, local_gb: 3.2 },
   },
@@ -819,33 +881,16 @@ const appsUsage = (days, scale) => {
 
 const days = (url, fallback = 30) => Number(url.searchParams.get("days") ?? fallback);
 
-export const ORDERS_SQL = `select status, count(*) as orders, sum(total)::money as revenue
-from orders
-where created_at > now() - interval '24 hours'
-group by 1 order by 2 desc;`;
-
-const ordersByStatus = {
-  columns: ["status", "orders", "revenue"],
-  rows: [
-    ["delivered", "1284", "$96,412.80"],
-    ["shipped", "412", "$31,907.15"],
-    ["paid", "187", "$14,220.40"],
-    ["pending", "41", "$2,866.00"],
-    ["refunded", "9", "$611.25"],
-  ],
-  affected: 5,
-};
-
 /** Exact `METHOD path` answers; `null` body means 404. */
 const exact = {
+  "GET /v1/accounts/session": null,
+  "GET /v1/access/approvals": [],
   "GET /v1/info": info,
   "GET /v1/workspace/projects": projects,
   "GET /v1/health": { ok: true, version: info.version, pg_versions: [16, 17, 18], default_pg_version: 18, host_cpus: 32, proxy: "db.roll.sh:5432" },
   "GET /v1/code/owners": [
     { name: "acme", kind: "org", display_name: "Acme", bio: null, url: null, created_at: ago(120 * DAY), repos_count: 1 },
   ],
-  "GET /v1/accounts/session": null,
-  "GET /v1/access/approvals": [],
   "GET /v1/secrets/findings": [],
   "GET /v1/secrets/deleted": [],
   "GET /v1/projects": [pgProject],
@@ -879,6 +924,10 @@ const exact = {
   "GET /v1/kafka": { bootstrap: "orders.stream.roll.sh:9092", security_protocol: "SASL_SSL", default_stream: null, storage: "s3", streams: 1 },
   "GET /v1/storage/buckets": [bucket],
   "GET /v1/nosql/databases": [],
+  "GET /v1/previews": [],
+  "GET /v1/tasks/servers": [],
+  "GET /v1/mcp/upstreams": [],
+  "GET /v1/code/ci/repos": { available: true, accounts: [], repos: [] },
   "GET /v1/search/clusters": [searchCluster],
   "GET /v1/queues/vhosts": [],
   "GET /_roll/tenants": { tenants: [] },
@@ -909,12 +958,43 @@ const live = {
 
 /** Pattern answers, tried in order: [method, regex, (match, url) => body]. */
 const patterns = [
+  ["GET", /^\/v1\/(?:apps\/services|projects|redis\/databases|streams|storage\/buckets|search\/clusters)\/([^/]+)\/spend$/, (m) => spendOf(m[1])],
+  ["GET", /^\/v1\/(?:apps\/services|projects|redis\/databases|streams|search\/clusters)\/([^/]+)(?:\/(?:environments|branches)\/[^/]+)?\/numbers$/, (m, url) => numbersOf(m[1], url)],
+  ["PATCH", /^\/v1\/workspace\/projects\/[^/]+\/canvas$/, () => ({ moved: [], missing: [] })],
+  ["GET", /^\/v1\/secrets\/projects\/[^/]+\/syncs$/, () => ({ syncs: [], kinds: [] })],
+  ["GET", /^\/v1\/secrets\/projects\/[^/]+\/environments\/[^/]+\/requests$/, () => ({ requests: [] })],
+  ["GET", /^\/v1\/secrets\/projects\/[^/]+\/environments$/, () => secretsOverview.environments],
+  ["GET", /^\/v1\/apps\/projects\/[^/]+\/alerts$/, () => []],
+  ["GET", /^\/v1\/apps\/projects\/[^/]+\/traffic$/, () => traffic()],
+  ["GET", /^\/v1\/apps\/projects\/[^/]+\/usage$/, () => projectUsage()],
+  ["GET", /^\/v1\/projects\/([^/]+)$/, () => pgProject],
+  ["GET", /^\/v1\/storage\/buckets\/([^/]+)$/, () => bucket],
   ["GET", /^\/v1\/workspace\/projects\/([^/]+)$/, (m) => projects.find((p) => p.id === m[1]) ?? null],
   ["POST", /^\/v1\/search\/clusters\/[^/]+\/request$/, (_, url, headers, body) => consoleRequest(body)],
   ["POST", /^\/v1\/search\/clusters\/[^/]+\/indices\/([^/]+)\/search$/, (m, url, headers, body) => elastic({ method: "POST", path: `/${m[1]}/_search`, body })],
   ["GET", /^\/v1\/code\/repos\/acme\/shop$/, () => repo],
   ["GET", /^\/v1\/code\/repos\/acme\/shop\/queue$/, () => queue()],
+  // The repo's first page, which the picture of its queue only passes through.
+  ["GET", /^\/v1\/code\/repos\/acme\/shop\/tree\/main\/?$/, () => ({ rev: "main", changeset: repo.head, path: "", entries: [] })],
+  ["GET", /^\/v1\/code\/repos\/acme\/shop\/log$/, () => []],
   ["GET", /^\/v1\/code\/repos\/acme\/shop\/events$/, () => ({ sse: "" })],
+  ["GET", /^\/v1\/search\/clusters\/[^/]+\/analytics$/, (_, url) => searchAnalytics(url.searchParams.get("range") ?? "24h")],
+  ["GET", /^\/v1\/search\/clusters\/[^/]+\/indices$/, () => [
+    ["products", 18_240, 74e6],
+    ["search-log", 1_284_300, 236e6],
+    ["reviews", 61_870, 48e6],
+    ["categories", 412, 1.2e6],
+  ].map(([index, docs, size]) => ({ index, uuid: `u_${index}`, health: "green", status: "open", primaries: 1, replicas: 0, docs, deleted_docs: 0, size_bytes: size, primary_size_bytes: size }))],
+  ["GET", /^\/v1\/(search\/clusters|streams|storage\/buckets|projects|redis\/databases)\/[^/]+\/opened$/, () => ({ rows: [], next: null, since: ago(120 * DAY), items_hidden: false })],
+  ["GET", /^\/v1\/redis\/databases\/[^/]+\/groups$/, () => {
+    const part = ([name, keys, bytes, expiring]) => ({ name, keys, bytes, expiring });
+    const groups = [["cart:", 21_400, 96e6, 21_400], ["session:", 38_200, 61e6, 38_200], ["product:", 18_240, 52e6, 18_240], ["rate:", 6_100, 2.4e6, 6_100]].map(part);
+    const keys = groups.reduce((n, g) => n + g.keys, 0);
+    return { keys, looked_at: keys, expire_within_hour: 9_300, names_hidden: false, types: [["hash", 59_600, 157e6, 59_600], ["string", 24_340, 54e6, 24_340]].map(part), groups };
+  }],
+  ["GET", /^\/v1\/apps\/services\/[^/]+\/activity$/, () => []],
+  ["GET", /^\/v1\/projects\/[^/]+\/branches\/[^/]+\/history$/, () => ({ start: ago(7 * DAY), end: NOW, retention_s: 7 * DAY })],
+  ["GET", /^\/v1\/secrets\/projects\/[^/]+\/identities$/, () => []],
   ["GET", /^\/v1\/search\/clusters\/([^/]+)$/, (m) => (m[1] === SEARCH ? searchCluster : null)],
   ["GET", /^\/v1\/secrets\/projects\/[^/]+\/health$/, () => []],
   ["GET", /^\/v1\/secrets\/projects\/([^/]+)$/, (m) => (m[1] === SHOP ? secretsOverview : null)],
@@ -934,17 +1014,18 @@ const patterns = [
     commits: [
       { sha: "a41c9e2", summary: "checkout: one-tap Apple Pay on mobile", author: "maya" },
       { sha: "1f9d3c7", summary: "checkout: wallet button states", author: "maya" },
-      { sha: "c07e115", summary: "tests: payment sheet e2e", author: "lee" },
+      { sha: "c07e115", summary: "tests: payment sheet e2e", author: "leo" },
     ],
     complete: true,
   })],
   ["GET", /^\/v1\/apps\/projects\/[^/]+\/limits$/, () => ({ alert_usd: 25, hard_usd: 50, month_usd: 3.33, capped: false })],
   ["GET", /^\/v1\/apps\/services\/[^/]+\/changes$/, () => ({ sse: "" })],
   ["GET", /^\/v1\/streams\/([^/]+)$/, (m) => (m[1] === STREAM ? streamDetail() : null)],
+  ["GET", /^\/v1\/streams\/[^/]+\/groups$/, () => groupList()],
+  ["GET", /^\/v1\/streams\/[^/]+\/groups\/([^/]+)$/, (m) => groupDetail(decodeURIComponent(m[1]))],
   ["GET", /^\/v1\/streams\/[^/]+\/topics\/([^/]+)$/, (m) => topicDetail(decodeURIComponent(m[1]))],
   ["GET", /^\/v1\/streams\/[^/]+\/topics\/[^/]+\/tail$/, (_, url, headers) =>
     headers["last-event-id"] ? { sse: "" } : { sse: tail() }],
-  ["POST", /^\/v1\/endpoints\/[^/]+\/query$/, () => ({ results: [ordersByStatus], took_ms: 3 })],
   ["GET", /^\/v1\/projects\/[^/]+\/usage$/, (_, url) => pgUsage(days(url))],
   ["GET", /^\/v1\/redis\/databases\/[^/]+\/usage$/, (_, url) => redisUsage(days(url))],
   ["GET", /^\/v1\/storage\/buckets\/[^/]+\/usage$/, (_, url) => storageUsage(days(url))],
@@ -968,4 +1049,10 @@ export function answer(method, url, headers = {}, body = null) {
     if (match) return wrap(fn(match, url, headers, body));
   }
   return null;
+}
+
+/** The same for somebody signed in: Ada, in Acme (account.mjs). What the marketing pictures ask. */
+export function answerAda(method, url, headers, body) {
+  const account = accountAnswer(method, url, projects);
+  return account === undefined ? answer(method, url, headers, body) : { status: 200, body: account };
 }

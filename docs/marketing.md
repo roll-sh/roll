@@ -19,7 +19,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
-- A product page: eight sections, each with its own composition (see "The product pages"). Agents
+- A product page: seven sections, each with its own composition (see "The product pages"). Agents
   has a page of its own (see "The agents page").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
@@ -30,34 +30,36 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its own.
 
 - What they link to, beside the products, is `components/marketing/nav.ts`. Every link there is a
-  route or an anchor that exists. The Learn links go to `/#tour`, `/#how` and `/#previews`.
+  route or an anchor that exists.
 - The bar is the Horizon logo, the Products and Developers menus, the products in `PINNED`, Sign in
   and the one primary button. At the top of a page it's clear, so a hero's backdrop runs under it;
   once the page has moved it takes a hairline and a blurred backdrop.
-- A menu (`nav-panels.tsx`) opens as a band under the bar, one surface with it, and the page behind
-  steps back. Both menus share one grid, four columns and a tile, so moving between them only
-  changes the band's height (measured, animated; 220 ms).
-  - Products: every product by family with its icon, name and `compat`, and a tile that draws the
-    product being pointed at (its bento drawing, `what` and `insteadOf`). Until one is, it shows
-    `FEATURED`.
-  - Developers: where to start, what to read, what to wire in, the install line, and a terminal
-    whose lines are the catalogue's own (`transcript()`).
-  - The tiles are there from `xl`; between `lg` and `xl` the columns take the width.
+- The menus (`menus/doors.tsx`) are one floating panel under the bar, and the page behind steps back.
+  Going between the two only changes the panel's height (220 to 300 ms).
+  - Products: five doors named after what somebody needs, with three products each by the marks the
+    dashboard has for them (`menus/mark.tsx`). The door you're at opens wide: it shows the bento's drawing
+    of the product you point at, and a line about each. The others make room, so every name stays on screen.
+  - Developers (`SETUP`): only what a developer can't get from the bar or from Products, which is three
+    lines to copy: the sentence for a coding agent, the install line (Windows' own on Windows) and the
+    MCP server's address. No links: a page goes in the bar, in Products or in the footer.
+  - A new product goes in a door (`DOORS`), with its few words for a narrow screen (`SHORT`).
+- `MarketingHeader` holds what opens and closes a menu and the keys; the panel gets that as
+  `MenuProps` (`menus/menu.ts`).
 - It opens on hover, a click, or the keyboard (Enter, Space, the down arrow). Tab goes from a
-  trigger into its menu and out the other end to what follows in the bar; Escape closes it and
+  trigger into its menu and out the other end to what follows in the bar; the arrow keys go to the
+  nearest link that way (`toward`), and up from the first row to the trigger; Escape closes it and
   gives the focus back to its trigger. A menu opened by hover stays open through the click that
   follows. Leaving the header closes it after 140 ms.
-- Below `lg` the menus are one sheet under the bar (`MobileSheet`): every product by family, the
-  developers' links, the install line, and Sign in and the primary button pinned at the bottom.
+- Below `lg` the menus are one sheet under the bar (`DoorsSheet`): the same doors above each other, one
+  open at a time, then the lines to copy, roll's own code, and Sign in and the primary button pinned at the bottom.
   The page under it doesn't scroll; it's `inert` while closed.
 - Under reduced motion nothing slides or grows: menus and the sheet cut.
-- The footer is the logo, one sentence and the install line, then a column per family and two for
+- The footer is the logo, one sentence and the install line, then a column per family and one for
   the rest of the site (`FOOTER`), over a line with the legal pages (`LEGAL_LINKS`), and the year
   with the company's name, number and office (`COMPANY_LINE`), which UK law asks for on its site, and
   roll code's tagline. The home page already has the install line above the footer, so it passes
   `showInstall={false}`.
-- Panels are flat here like everywhere else: depth comes from the band's hairline and the page
-  dimming, never a shadow.
+- The menus' panel is `pop`, as everything that floats is (AGENTS.md, "What floats"). Everything else is flat.
 
 ## The home page's hero
 
@@ -74,7 +76,9 @@ and a month asleep.
 Don't say all of roll runs on AWS: the sandboxes run on roll's own fleet.
 
 `SCENES` in `deploy-demo.tsx` holds the steps. The pictures are the dashboard rendered by
-`scripts/marketing-shots/deploy.mjs`. The demo pauses with its button, offscreen or in a
+`scripts/marketing-shots/deploy.mjs` (`shots.mjs deploy`, or `deploy dark-3` for one), the same shop
+as the product pages'. After rendering, check each step's `cursor` and `focus` (what a phone looks
+at) against its picture. The demo pauses with its button, offscreen or in a
 hidden tab. With reduced motion it shows the live shop.
 
 "Set up with AI" copies `AGENT_PROMPT` (`lib/marketing.ts`), one sentence for a coding agent. The page
@@ -173,8 +177,8 @@ each has one picture.
 | `ProductDemo` | a `bg-panel` band | the product's demo in a `Scene` |
 | `ProductFeatures` | the heading pins on the left, a 2×2 grid on the right | each feature's icon |
 | `ProductStart` | words beside a terminal | the product's terminal, typed |
-| `ProductRelated` | a row of cards | the family's other products |
 
+- No page ends with cards of other products (the owner's request): the header's menu and the footer have them all.
 - The hero's headline is the product's `tagline`; its name sits over it with its icon. On a phone
   the stage shows the card drawing instead, whose labels are still readable at that width.
 - `ProductFacts` counts each number up once. A fact with `against` draws both sides in one unit
@@ -239,8 +243,14 @@ floor is one thing roll does with agents, and you do it there:
   `src/assets/marketing/dash-<name>.webp`, imported through Vite (never `public/`: every file there
   is a reserved owner name). Never draw a mock of a dashboard page. Run it again after a page it
   covers changes, and stop its server afterwards.
-- `components/marketing/shots.ts` lists them. Each has its tab label and its `beats`: the stops of
-  the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
+- They show one account (`account.mjs`): Ada in the org Acme, its people and bots, and what its
+  things did and cost. It should look like a month of a real, healthy shop, so numbers that show in
+  two places agree. The browser's clock stands still at `NOW` and motion is reduced: no picture
+  catches a count between two digits.
+- `shots.mjs probe <path>` renders any page and lists what it asked for that nothing answers. An
+  "unmatched" line after a render is a part of the page that may say it couldn't be read: look.
+- `components/marketing/shots.ts` lists them, one for each product page that shows its page of the
+  dashboard. Each has its label and its `beats`: the stops of the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
   in the render's own pixels (`[x, y, width, height]` of 1360×850). The first beat has no focus:
   the whole page. After re-rendering a page whose layout moved, measure its rectangles again.
 - `Tour` (`components/marketing/shot.tsx`) shows a page at a time and points at each beat's part:
@@ -253,8 +263,7 @@ floor is one thing roll does with agents, and you do it there:
   - `pin()` puts the callout beside the part (right, left, above, below: the first with room), and
     where nothing has room, where it covers the least of the part. Below 560px it sits under the
     picture.
-  - A beat's `focus` holds everything its sentence names (Postgres' "beside the connection string"
-    rings the editor and the connection string).
+  - A beat's `focus` holds everything its sentence names.
   - It goes on by itself while on screen and while the callout isn't hovered or focused. The tabs
     pick a page, the callout's bars a stop. Under reduced motion nothing moves by itself and the
     camera cuts.

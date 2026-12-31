@@ -39,6 +39,15 @@ async fn a_name_stays_its_buckets_for_a_request() {
         ("copy to it anew", s, b, put, s.copy_object_new_blob("mine", "src", b, "new", &Default::default(), None, None).await.map(drop)),
         ("rename", s, b, put, s.rename_object(b, "k", "l", &Default::default(), &Default::default()).await.map(drop)),
         ("append", s, b, put, s.append_base(b, "k", 4).map(drop)),
+        ("append's commit", s, b, put, {
+            let new = PreparedAppend { blob: Some(put.blob_id.clone()), base_blob: None, base_size: 0, size: 4, crc32c: put.crc32c, part_sizes: vec![4] };
+            s.commit_append(b, "new", new, "e".into(), None, Default::default(), None).await.map(drop)
+        }),
+        ("restore", s, b, put, s.restore(b, "k", 1).await.map(drop)),
+        ("Object Lock", s, b, put, s.put_object_lock(b, Default::default()).await.map(drop)),
+        ("retention", s, b, put, s.put_retention(b, "k", None, None, false).await.map(drop)),
+        ("legal hold", s, b, put, s.put_legal_hold(b, "k", None, true).await.map(drop)),
+        ("ACL", s, b, put, s.set_object_acl(b, "k", None, None).await),
         ("delete", s, b, put, s.delete_object(b, "k", None).await.map(drop)),
         ("delete versions", s, b, put, s.delete_versions(b, &[("k".into(), None)], false).await.map(drop)),
         ("delete prefix", s, b, put, s.delete_prefix(b, "").await.map(drop)),

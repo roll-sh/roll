@@ -24,13 +24,14 @@
 use async_trait::async_trait;
 use axum::extract::ConnectInfo;
 use search_server::Origin;
+use search_server::limits::FairScheduler;
 use std::net::{IpAddr, SocketAddr};
 use parking_lot::Mutex;
 use roll_cluster::{Cluster, Guard, Route};
 use search_server::lease::{Leases, Owner};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Lease keys of clusters: `search:cluster:<name>` (a cluster's name is unique and immutable).
 pub const KEY_PREFIX: &str = "search:cluster:";
@@ -400,6 +401,15 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
     let fleet = c.cluster_leases().map(|l| l.cluster().clone());
     let name = fleet.as_ref().and_then(|_| search_server::auth::cluster_named(req.headers(), req.uri().path(), node.domain()));
     let (Some(cluster), Some(name)) = (fleet, name) else { return local(node, req).await };
+    // Only a cluster has an owner. (The node that sent this one on has looked already.)
+    if req.extensions().get::<roll_cluster::Forwarded>().is_none() && !cluster.owns(&key(&name)) {
+        let store = c.store.clone();
+        match c.names.find(&name, origin_of(req.extensions()), move |name| store.is_live(name)).await {
+            Named::Cluster => {}
+            Named::Nobody => return NOBODY.scope(name, local(node, req)).await,
+            Named::Unsaid => return roll_cluster::unavailable(Duration::from_secs(1)),
+        }
+    }
     let original = req.uri().clone();
     let pq = original.path_and_query().map_or("/", |p| p.as_str());
     // A forward goes to the owner's internal route (roll-cluster forwards the `OriginalUri`).
@@ -436,6 +446,121 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(cluster.config().max_retry_wait);
     }
+}
+
+/// Whose a name is that a request came with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    Cluster,
+    Nobody,
+    /// The catalog can't be asked just now.
+    Unsaid,
+}
+
+/// The names of clusters that this node has asked the catalog about. A name nobody has isn't kept: it may be a cluster's by the next
+/// request, made on another node. So each of those is asked about, a few at a time, by turns between the addresses they come from.
+pub(crate) struct Names {
+    /// Clusters', and until when one isn't asked about again. (One deleted meanwhile is refused by its owner.)
+    known: Mutex<HashMap<String, Instant>>,
+    asking: Arc<FairScheduler>,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Names { known: Mutex::default(), asking: FairScheduler::new(Self::AT_ONCE) }
+    }
+}
+
+impl Names {
+    const KNOWN: Duration = Duration::from_secs(60);
+    /// While one is asked about, or couldn't be, nobody else asks for so long.
+    const AGAIN: Duration = Duration::from_secs(10);
+    const MOST: usize = 10_000;
+    const AT_ONCE: usize = 4;
+    /// How many of one address may wait for their turn, and how long.
+    const WAITING: usize = 256;
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Whose `name` is, which a request from `from` came with. `is` asks the catalog.
+    async fn find(self: &Arc<Self>, name: &str, from: Origin, is: impl FnOnce(&str) -> anyhow::Result<bool> + Send + 'static) -> Named {
+        if !crate::control::valid_name(name) {
+            return Named::Nobody;
+        }
+        let now = Instant::now();
+        let last = self.known.lock().get_mut(name).map(|until| std::mem::replace(until, (*until).max(now + Self::AGAIN)));
+        if let Some(until) = last {
+            // Nobody waits for that, not even while the catalog can't be asked: it goes on as a cluster until the catalog says no.
+            if until <= now {
+                let (me, name) = (self.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || match is(&name) {
+                    Ok(true) => me.is_known(&name),
+                    Ok(false) => drop(me.known.lock().remove(&name)),
+                    Err(e) => tracing::warn!(error = %e, "asking the catalog for a search cluster again failed"),
+                });
+            }
+            return Named::Cluster;
+        }
+        // (An IPv6 host has the whole of its /64.)
+        let from: Arc<str> = match from {
+            Origin::Client(ip) => match search_server::allow::canonical(ip) {
+                IpAddr::V6(v6) => IpAddr::from((u128::from(v6) >> 64 << 64).to_be_bytes()).to_string().into(),
+                v4 => v4.to_string().into(),
+            },
+            Origin::Internal => "roll".into(),
+            Origin::Unknown => "".into(),
+        };
+        if self.asking.waiting_of(&from) >= Self::WAITING {
+            return Named::Unsaid;
+        }
+        let asked = tokio::time::timeout(Self::WAIT, async {
+            let turn = self.asking.acquire(&from).await;
+            // (Whoever was before it in the line may have asked for the same.)
+            if self.known.lock().contains_key(name) {
+                return Ok(true);
+            }
+            let (me, name) = (self.clone(), name.to_string());
+            // (The question keeps its turn until it's answered, also when nobody waits for that any more.)
+            let asked = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let is = is(&name)?;
+                if is {
+                    me.is_known(&name);
+                }
+                anyhow::Ok(is)
+            });
+            asked.await?
+        });
+        match asked.await {
+            Ok(Ok(true)) => Named::Cluster,
+            Ok(Ok(false)) => Named::Nobody,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "asking the catalog for a search cluster failed");
+                Named::Unsaid
+            }
+            Err(_) => Named::Unsaid,
+        }
+    }
+
+    fn is_known(&self, name: &str) {
+        let (now, mut known) = (Instant::now(), self.known.lock());
+        if known.len() >= Self::MOST && !known.contains_key(name) {
+            known.retain(|_, until| *until > now);
+            if known.len() >= Self::MOST {
+                known.clear();
+            }
+        }
+        known.insert(name.to_string(), now + Self::KNOWN);
+    }
+}
+
+tokio::task_local! {
+    /// The name that a request being answered here came with, which nobody has: the catalog needn't be asked again.
+    static NOBODY: String;
+}
+
+/// Whether the catalog has just said, for the request being answered, that nobody has this name.
+pub(crate) fn is_nobodys(name: &str) -> bool {
+    NOBODY.try_with(|n| n == name).unwrap_or(false)
 }
 
 /// Bodies up to this size are kept so a request can be sent again while its cluster moves.
@@ -522,3 +647,55 @@ async fn local(node: Arc<search_server::Node>, req: axum::extract::Request) -> a
 }
 
 use axum::response::IntoResponse;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cluster that a node knows is never waited for, also while the catalog doesn't answer, and it's forgotten once that says so.
+    /// Whoever else asks waits only for so long, and few questions are asked at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_known_cluster_waits_for_no_catalog() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (names, from) = (Arc::new(Names::default()), Origin::Client("203.0.113.7".parse().unwrap()));
+        let (asked, hangs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+        let nobody = || {
+            let (asked, hangs) = (asked.clone(), hangs.clone());
+            move |_: &str| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                while hangs.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(false)
+            }
+        };
+        names.known.lock().insert("shop".into(), Instant::now());
+        let all = futures::future::join_all((0..100).map(|_| names.find("shop", from, nobody())));
+        assert!(tokio::time::timeout(Duration::from_secs(4), all).await.expect("nobody waits").iter().all(|n| *n == Named::Cluster));
+        // Eight ask for a name nobody has: four places, and they give up in time.
+        let others = futures::future::join_all((0..8).map(|_| names.find("made-up", from, nobody()))).await;
+        assert!(others.iter().all(|n| *n == Named::Unsaid), "{others:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1 + Names::AT_ONCE);
+        hangs.store(false, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(10);
+        while names.known.lock().contains_key("shop") {
+            assert!(Instant::now() < until, "it's still known");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(names.find("shop", from, nobody()).await, Named::Nobody);
+        assert_eq!(names.find("no\0name", from, |_| panic!("its shape says it")).await, Named::Nobody);
+        // The first answer serves all who wait for the same.
+        let before = asked.load(Ordering::SeqCst);
+        let is = || {
+            let asked = asked.clone();
+            move |_: &str| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(true)
+            }
+        };
+        let all = futures::future::join_all((0..100).map(|_| names.find("shop", from, is()))).await;
+        assert!(all.iter().all(|n| *n == Named::Cluster));
+        assert!(asked.load(Ordering::SeqCst) - before <= Names::AT_ONCE);
+    }
+}

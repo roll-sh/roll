@@ -8,15 +8,14 @@
 //! When the stream moves the connection closes (after a moment, on a handoff) and the client
 //! reconnects to the same hostname, which reaches the new owner.
 //!
-//! Until a connection has its stream it may name only small requests ([`sign_in::MAX_FRAME`]) and
-//! has a limited time; how many may be at that point is limited too (`sign_in.rs`).
+//! Until a connection has its stream it may name only small requests ([`SIGN_IN_FRAME`]) and
+//! has a limited time; how many may be at that point is limited too (`roll_sign_in`).
 
 use crate::auth;
 use crate::broker::{Broker, Stream};
 use crate::fleet::{Hop, Io, Lease, Reached, Routed};
 use crate::handlers::{self, Handled, Reply};
 use crate::open::{Cut, Opened};
-use crate::sign_in::{self, SigningIn};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader, ResponseKind};
@@ -24,6 +23,7 @@ use kafka_protocol::protocol::{Decodable, Encodable};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use roll_sign_in::SigningIn;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -108,7 +108,7 @@ pub async fn serve_on(broker: Arc<Broker>, listener: TcpListener) -> anyhow::Res
         tokio::spawn(async move {
             match tls {
                 Some(acceptor) => {
-                    let signing_in = b.sign_ins.enter(&b.config, peer.ip(), b.config.sign_in_timeout);
+                    let signing_in = b.sign_ins.enter(peer.ip(), b.config.sign_in_timeout);
                     match signing_in.during(acceptor.accept(sock)).await {
                         Some(Ok(s)) => {
                             let entry = default_stream(&b).map_or(Entry::New(signing_in), Entry::Open);
@@ -133,7 +133,7 @@ pub async fn serve_connection<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tl
             // Whoever did the TLS handshake gave it a time of its own: a third of the whole.
             let time = b.config.sign_in_timeout;
             let time = if tls { time * 2 / 3 } else { time };
-            Entry::New(b.sign_ins.enter(&b.config, peer.ip(), time))
+            Entry::New(b.sign_ins.enter(peer.ip(), time))
         }
     };
     run(b, io, peer, tls, advertised, entry).await
@@ -178,6 +178,9 @@ async fn read_frame(r: &mut (impl AsyncRead + Unpin), len: usize) -> std::io::Re
     Ok(buf.into())
 }
 
+/// The largest request before a connection has signed in: Apache Kafka's default
+/// `sasl.server.max.receive.size`.
+pub const SIGN_IN_FRAME: usize = 512 * 1024;
 const FIRST_READ: usize = 64 * 1024;
 
 /// Returns when the client closed its connection, if it said nothing before that which nobody has read yet. (Not in the
@@ -231,7 +234,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                 signing_in = None;
                 b.config.max_request_bytes
             }
-            None => b.config.max_request_bytes.min(sign_in::MAX_FRAME),
+            None => b.config.max_request_bytes.min(SIGN_IN_FRAME),
         };
         let len = tokio::select! {
             biased;

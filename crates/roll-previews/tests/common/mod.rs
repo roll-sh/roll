@@ -909,8 +909,8 @@ impl Apps for FakeApps {
         let got = self.files.lock().get(path).cloned().unwrap_or_default();
         Ok(Some(Box::new(std::io::Cursor::new(got))))
     }
-    async fn write_files(&self, _: &str, _: &str, dir: &str, tar: bytes::Bytes) -> anyhow::Result<bool> {
-        self.files.lock().insert(dir.to_string(), tar.to_vec());
+    async fn write_files(&self, _: &str, _: &str, dir: &str, tar: &std::path::Path) -> anyhow::Result<bool> {
+        self.files.lock().insert(dir.to_string(), std::fs::read(tar)?);
         Ok(true)
     }
     /// A forwarded port that echoes what it's sent.

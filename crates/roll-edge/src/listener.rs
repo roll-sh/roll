@@ -6,6 +6,7 @@
 use crate::drain::Drain;
 use crate::leaving::{Ends, Leaving};
 use crate::proxy_protocol;
+use roll_sign_in::{Place, SignIns};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -46,11 +47,17 @@ pub struct ListenOptions {
     /// protocol whose clients ask and wait, not for one with several requests at once on a connection, nor for a product that tells its
     /// clients in their protocol (the queues). Only [`serve_tls`]'s, and Postgres' always.
     pub between_commands: bool,
+    /// So many connections may be at the point where nobody has signed in yet ([`roll_sign_in`]). With one more, one of the
+    /// address that has the most ends.
+    pub places: usize,
+    /// So long a client has to sign in, its TLS handshake included, where the product says when it has ([`Leaving::place`]). `None`:
+    /// its place is only for the handshake.
+    pub signs_in: Option<Duration>,
 }
 
 impl Default for ListenOptions {
     fn default() -> Self {
-        Self { proxy_protocol: false, handshake_timeout: Duration::from_secs(10), until_serving: false, between_commands: false }
+        Self { proxy_protocol: false, handshake_timeout: Duration::from_secs(10), until_serving: false, between_commands: false, places: roll_sign_in::PLACES, signs_in: None }
     }
 }
 
@@ -104,24 +111,49 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let acceptor = TlsAcceptor::from(tls);
+    let sign_ins = sign_ins(&listener, &opts);
     serve_tcp(listener, opts, drain.clone(), move |sock, peer| {
         let (acceptor, handler, drain) = (acceptor.clone(), handler.clone(), drain.clone());
-        async move {
-            match tokio::time::timeout(opts.handshake_timeout, handshake(sock, peer, &acceptor)).await {
-                Ok(Ok((stream, accepted))) => {
-                    let stream = Leaving::new(stream, &drain, if opts.between_commands { Ends::Quiet } else { Ends::Served });
-                    let conn = handler(stream, accepted);
-                    // (Nobody waits for a client that the product tells: it's gone at once.)
-                    if if opts.between_commands { drain.until_cut(conn).await } else { drain.until_closing(conn).await }.is_none() {
-                        debug!(%peer, "edge: connection closed by the drain");
+        // (Here and not before: until its PROXY header is read, everybody has the load balancer's address.)
+        let place = place(&sign_ins, &opts, peer);
+        let conn = {
+            let place = place.clone();
+            async move {
+                match tokio::time::timeout(opts.handshake_timeout, handshake(sock, peer, &acceptor)).await {
+                    Ok(Ok((stream, accepted))) => {
+                        if opts.signs_in.is_none() {
+                            place.signed_in();
+                        }
+                        let stream = Leaving::new(stream, &drain, if opts.between_commands { Ends::Quiet } else { Ends::Served }).with_place(place);
+                        let conn = handler(stream, accepted);
+                        // (Nobody waits for a client that the product tells: it's gone at once.)
+                        if if opts.between_commands { drain.until_cut(conn).await } else { drain.until_closing(conn).await }.is_none() {
+                            debug!(%peer, "edge: connection closed by the drain");
+                        }
                     }
+                    Ok(Err(e)) => debug!(%peer, error = %e, "edge: TLS handshake failed"),
+                    Err(_) => debug!(%peer, "edge: TLS handshake timed out"),
                 }
-                Ok(Err(e)) => debug!(%peer, error = %e, "edge: TLS handshake failed"),
-                Err(_) => debug!(%peer, "edge: TLS handshake timed out"),
+            }
+        };
+        async move {
+            tokio::select! {
+                biased;
+                () = conn => {}
+                () = place.lost() => debug!(%peer, "edge: a client that hadn't signed in lost its place"),
             }
         }
     })
     .await
+}
+
+/// The places of a listener's clients that haven't signed in: each has its own, so that a crowd at one takes nobody's at another.
+pub(crate) fn sign_ins(listener: &TcpListener, opts: &ListenOptions) -> Arc<SignIns> {
+    SignIns::new(listener.local_addr().map_or_else(|_| "edge".into(), |a| format!("edge, port {}", a.port())), opts.places)
+}
+
+pub(crate) fn place(at: &Arc<SignIns>, opts: &ListenOptions, client: SocketAddr) -> Place {
+    at.enter(client.ip(), opts.signs_in.unwrap_or(opts.handshake_timeout)).into()
 }
 
 /// Accept until the drain stops it ([`Drain::stop_accepting`]; then the socket is closed, so

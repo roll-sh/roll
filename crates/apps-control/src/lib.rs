@@ -509,9 +509,8 @@ pub struct AppsConfig {
     pub prices: Prices,
     /// The biggest `roll up` upload.
     pub upload_max: usize,
-    /// What uploads take of this node's memory at once: all of them, and one project's. Each has room for one of
-    /// [`AppsConfig::upload_max`].
-    pub upload_room: budget::Share,
+    /// What uploads take of this node's memory at once, on their way to where they're stored (roll previews' too).
+    pub uploads: roll_uploads::Room,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
     /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
@@ -600,7 +599,7 @@ impl AppsConfig {
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,
-            upload_room: budget::Share { node: 1 << 30, owner: 512 << 20, database: 512 << 20 },
+            uploads: roll_uploads::Room::new(512 << 20),
             web_url: None,
             api_url: None,
             visitor_recheck: Duration::from_secs(300),
@@ -654,8 +653,6 @@ pub struct Apps {
     pub store: Store,
     pub deps: Deps,
     pub logs: Arc<LogHub>,
-    /// What is being uploaded ([`uploads`]).
-    uploads: Arc<budget::Budget>,
     lives: Mutex<HashMap<String, Arc<EnvLive>>>,
     queues: Mutex<HashMap<String, Arc<Notify>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
@@ -980,6 +977,11 @@ impl Default for OncallApis {
 /// ([`Apps::open_stream`]): longer than a request waits between rolld's gate and its handler.
 const STREAM_HOLD_MS: i64 = 30_000;
 
+/// Room for `key` among those counted this minute ([`budget::counts::room`]).
+pub(crate) fn room_for(seen: &mut HashMap<String, (i64, u32)>, key: &str, minute: i64) {
+    budget::counts::room(seen, key, 10_000, |(m, n)| (*m == minute).then_some(u64::from(*n)));
+}
+
 pub(crate) fn env_key(service: &str, env: &str) -> String {
     format!("{service}/{env}")
 }
@@ -1300,7 +1302,6 @@ impl ResolvedVars {
 
 impl Apps {
     pub fn new(cfg: AppsConfig, store: Store, deps: Deps) -> Arc<Apps> {
-        let uploads = uploads::budget(cfg.upload_room);
         let cfg_allow = cfg.allow_private;
         let logs = LogHub::new(deps.objects.clone());
         let (preview_lines, preview_lines_rx) = tokio::sync::mpsc::channel(drains::PREVIEW_BATCHES);
@@ -1317,7 +1318,6 @@ impl Apps {
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
             fenced: Mutex::default(),
-            uploads,
             data_rollbacks: Mutex::default(),
             follows_busy: Mutex::default(),
             follow_retry_at: Mutex::default(),

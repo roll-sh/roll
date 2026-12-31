@@ -27,11 +27,11 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header::CONTENT_TYPE};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::Json;
 use futures::future::BoxFuture;
 use pg_proxy::passed::{Said, said};
 use pg_proxy::{By, Io, Located};
-use roll_cluster::{Attached, Cluster, Forwarded, Guard, Ownership, Route};
+use roll_cluster::{Attached, Cluster, Guard, Ownership, Route};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -108,15 +108,12 @@ const MAX_ANSWER: usize = 64 << 20;
 /// What other nodes of the cluster ask this one: only a request one of them signed.
 pub fn internal_router(control: Arc<Control>) -> axum::Router {
     let Some(cluster) = control.cluster().cloned() else { return axum::Router::new() };
-    async fn sql(State(c): State<Arc<Control>>, from: Option<Extension<Forwarded>>, Json(q): Json<Sql>) -> Response {
-        match from {
-            Some(_) => c.answer(q).await,
-            None => StatusCode::NOT_FOUND.into_response(),
-        }
+    async fn sql(State(c): State<Arc<Control>>, Json(q): Json<Sql>) -> Response {
+        c.answer(q).await
     }
     axum::Router::new()
         .route(SQL, axum::routing::post(sql))
-        .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::accept_forwarded))
+        .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
         .with_state(control)
 }
 

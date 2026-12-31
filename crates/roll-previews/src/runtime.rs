@@ -4309,8 +4309,8 @@ impl Apps for Runtime {
     }
 
     /// `docker cp - <container>:<dir>` with the tar on its stdin.
-    async fn write_files(&self, preview: &str, service: &str, dir: &str, tar: bytes::Bytes) -> anyhow::Result<bool> {
-        use tokio::io::AsyncWriteExt;
+    async fn write_files(&self, preview: &str, service: &str, dir: &str, tar: &std::path::Path) -> anyhow::Result<bool> {
+        let mut tar = tokio::fs::File::open(tar).await?;
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
         let name = me.shell_container(preview, service).await?;
         let mut child = tokio::process::Command::new("docker")
@@ -4321,7 +4321,7 @@ impl Apps for Runtime {
             .kill_on_drop(true)
             .spawn()?;
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("docker cp took no input"))?;
-        stdin.write_all(&tar).await?;
+        tokio::io::copy(&mut tar, &mut stdin).await?;
         drop(stdin);
         let out = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await.map_err(|_| anyhow::anyhow!("writing the files took over 2 minutes"))??;
         self.hold(preview, service);

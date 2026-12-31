@@ -813,11 +813,10 @@ async fn a_slow_client_signs_in_and_stays() {
     assert_eq!(c.call(12, &MetadataRequest::default().with_topics(None)).await.topics.len(), 1);
 }
 
-/// When every place to sign in is taken, the address that holds the most loses its oldest, whatever
-/// that one waits for. A newcomer gets in, and whoever is signed in stays.
+/// When every place to sign in is taken, the address that holds the most loses one of its connections,
+/// whatever that one waits for. A newcomer gets in, and whoever is signed in stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crowd_that_never_signs_in_keeps_nobody_out() {
-    const SOON: Duration = Duration::from_secs(5);
     let (tb, user, secret) = signing_in("proto-places", |c| c.sign_in_places = 8).await;
     let mut inside = Conn::connect(&tb.addr).await;
     assert_eq!(scram_login(&mut inside, Mechanism::Scram256, "SCRAM-SHA-256", &user, &secret).await, 0);
@@ -831,8 +830,9 @@ async fn a_crowd_that_never_signs_in_keeps_nobody_out() {
     }
     let mut next = Conn::connect(&tb.addr).await;
     assert_eq!(scram_login(&mut next, Mechanism::Scram256, "SCRAM-SHA-256", &user, &secret).await, 0);
-    assert!(crowd.remove(0).closed_within(SOON).await, "the oldest makes room");
-    for c in &mut crowd {
+    let gone = futures::future::join_all(crowd.iter_mut().map(|c| c.closed_within(Duration::from_secs(2)))).await;
+    assert_eq!(gone.iter().filter(|g| **g).count(), 1, "one makes room");
+    for (c, _) in crowd.iter_mut().zip(gone).filter(|(_, gone)| !gone) {
         c.call(3, &ApiVersionsRequest::default()).await;
     }
     assert_eq!(inside.call(12, &MetadataRequest::default().with_topics(None)).await.topics.len(), 0, "signed in, it holds no place");

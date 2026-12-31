@@ -5,8 +5,10 @@
 //! don't keep the others out (docs/databases/README.md, "What a node gives away").
 
 pub mod cores;
+pub mod counts;
 pub mod json;
 pub mod line;
+pub mod room;
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};

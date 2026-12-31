@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 POSTGRES_IMAGE=postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
 
 MQ=($(ls -d crates/mq-* 2>/dev/null))
-PATHS=("${MQ[@]}" crates/rolld crates/roll-cli tests/queues tests/support deploy/queues Cargo.toml Cargo.lock
+PATHS=("${MQ[@]}" crates/roll-sign-in crates/rolld crates/roll-cli tests/queues tests/support deploy/queues Cargo.toml Cargo.lock
        scripts/test-queues.sh scripts/test-queues-clients.sh .github/workflows/queues.yml)
 STAMP=target/.test-queues.hash
 

@@ -26,6 +26,8 @@ pub mod kind {
     pub const TOKEN: &str = "token";
     pub const WEBHOOK: &str = "webhook";
     pub const DELAYED: &str = "delayed";
+    /// A shovel or federation link that stopped until somebody starts it again (mq-shovel's).
+    pub const HELD_LINK: &str = "held_link";
 }
 
 /// Join key parts with a separator that can't appear in AMQP names.

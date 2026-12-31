@@ -1,7 +1,7 @@
 import { RollLogo } from "@roll/brand";
 import { useLocation } from "@tanstack/react-router";
 import { ArrowUpRight, ChevronDown } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { COMPANY_LINE } from "@/lib/company";
 import { api } from "@/lib/roll-api";
@@ -11,14 +11,15 @@ import { ACTION_GO, ACTION_QUIET } from "../header-actions";
 import { useMarkState } from "../mark-state";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
+import { Doors, DoorsSheet } from "./menus/doors";
+import { stopsIn, toward, type MenuId } from "./menus/menu";
 import { FOOTER, LEGAL_LINKS, PINNED, revisitSection } from "./nav";
-import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
+import { FOCUS } from "./nav-panels";
 import { SourceLinks, useOwnStars } from "./source-links";
 import { OwnSystemMark } from "./system-marks";
 
 export { InstallCommand };
 
-type MenuId = "products" | "developers";
 const MENUS: { id: MenuId; label: string }[] = [
   { id: "products", label: "Products" },
   { id: "developers", label: "Developers" },
@@ -26,6 +27,8 @@ const MENUS: { id: MenuId; label: string }[] = [
 
 /** Ms the pointer may be outside the header before its menu closes. */
 const LINGER = 140;
+/** Ms the pointer may cross the other menu's name on its way into the open one. */
+const CROSSING = 90;
 
 const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transition-colors duration-150 ${FOCUS}`;
 
@@ -36,8 +39,8 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
  *
  * - At the top of a page it's clear, so the hero's backdrop runs under it; once the page has
  *   moved it takes a hairline and a blurred backdrop.
- * - A menu opens on hover, a click or the keyboard (Enter, Space or the down arrow), as a band
- *   under the bar that changes height between menus instead of closing and opening again. Tab
+ * - A menu opens on hover, a click or the keyboard (Enter, Space or the down arrow), in a
+ *   panel under the bar that changes height between menus instead of closing and opening again. Tab
  *   goes from a trigger into its menu and out the other end; Escape closes it and gives the
  *   focus back.
  * - Below `lg` the menus are one sheet under the bar.
@@ -48,24 +51,21 @@ export function MarketingHeader({ night = false }: { night?: boolean }) {
   const inside = useSignedInHere();
   const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const [open, setOpen] = useState<MenuId | null>(null);
+  /** `pressed` was opened by a click or a key: one opened by hover stays open through the click that follows. */
+  const [{ open, pressed }, setMenu] = useState<{ open: MenuId | null; pressed: boolean }>({ open: null, pressed: false });
   const [sheet, setSheet] = useState(false);
   const [scrolled, setScrolled] = useState(false);
-  const [heights, setHeights] = useState<Record<MenuId, number>>({ products: 0, developers: 0 });
-  /** How the open menu was opened: one opened by hover stays open through the click that follows. */
-  const via = useRef<"hover" | "press">("press");
   const linger = useRef<ReturnType<typeof setTimeout>>(undefined);
   const bar = useRef<HTMLElement>(null);
-  const panels = useRef<Record<MenuId, HTMLDivElement | null>>({ products: null, developers: null });
 
   const stay = () => clearTimeout(linger.current);
   const close = useCallback(() => {
     clearTimeout(linger.current);
-    setOpen(null);
+    setMenu((was) => (was.open ? { open: null, pressed: false } : was));
   }, []);
   const leave = () => {
     clearTimeout(linger.current);
-    linger.current = setTimeout(() => setOpen(null), LINGER);
+    linger.current = setTimeout(close, LINGER);
   };
 
   useEffect(() => {
@@ -81,20 +81,10 @@ export function MarketingHeader({ night = false }: { night?: boolean }) {
     setSheet(false);
   }, [pathname, close]);
 
-  // The band is as tall as the open menu, measured: the menus' heights differ, and change with the width.
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      setHeights({ products: panels.current.products?.offsetHeight ?? 0, developers: panels.current.developers?.offsetHeight ?? 0 });
-    });
-    for (const el of Object.values(panels.current)) if (el) ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
   useEffect(() => {
     if (!open && !sheet) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       const inside = bar.current?.contains(document.activeElement);
       if (open && inside) bar.current?.querySelector<HTMLElement>(`[data-nav-trigger="${open}"]`)?.focus();
       if (sheet) bar.current?.querySelector<HTMLElement>("[data-nav-toggle]")?.focus();
@@ -120,50 +110,70 @@ export function MarketingHeader({ night = false }: { night?: boolean }) {
     };
   }, [sheet]);
 
-  const links = (id: MenuId) => Array.from(panels.current[id]?.querySelectorAll<HTMLElement>("a[href]:not([tabindex='-1']), button") ?? []);
+  const links = (id: MenuId) => stopsIn(document.getElementById(`nav-${id}`));
+  const trigger = (id: MenuId) => bar.current?.querySelector<HTMLElement>(`[data-nav-trigger="${id}"]`);
+  const items = () => Array.from(bar.current?.querySelectorAll<HTMLElement>("[data-nav-item]") ?? []);
 
   const onTrigger = (id: MenuId) => ({
     onPointerEnter: (e: PointerEvent) => {
       if (e.pointerType !== "mouse") return;
       stay();
-      if (open !== id) via.current = "hover";
-      setOpen(id);
+      const show = () => setMenu((was) => (was.open === id ? was : { open: id, pressed: false }));
+      if (open && open !== id) linger.current = setTimeout(show, CROSSING);
+      else show();
     },
     onClick: () => {
       stay();
-      if (open === id && via.current === "press") return setOpen(null);
-      via.current = "press";
-      setOpen(id);
+      setMenu(open === id && pressed ? { open: null, pressed: false } : { open: id, pressed: true });
     },
     onKeyDown: (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        const to = MENUS[MENUS.findIndex((m) => m.id === id) + (e.key === "ArrowRight" ? 1 : -1)];
+        if (!to) return;
+        e.preventDefault();
+        trigger(to.id)?.focus();
+        if (open) setMenu({ open: to.id, pressed: true });
+        return;
+      }
       const into = e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey && open === id);
       if (!into) return;
       e.preventDefault();
-      via.current = "press";
-      setOpen(id);
-      // The menu is hidden (and so can't take the focus) until it has rendered open.
+      setMenu({ open: id, pressed: true });
+      // The menu is inert (and so can't take the focus) until it has rendered open.
       requestAnimationFrame(() => links(id)[0]?.focus());
     },
   });
 
-  /** Tab runs off either end of a menu back into the bar: before it to its trigger, after it to what follows. */
-  const onPanelKey = (id: MenuId) => (e: KeyboardEvent) => {
-    if (e.key !== "Tab") return;
+  /** Tab runs off either end of a menu back into the bar: before it to its name, after it to what follows. The arrows go to the link that way. */
+  const onMenuKey = (id: MenuId) => (e: KeyboardEvent) => {
     const all = links(id);
-    const trigger = bar.current?.querySelector<HTMLElement>(`[data-nav-trigger="${id}"]`);
-    if (e.shiftKey && document.activeElement === all[0]) {
+    const from = document.activeElement as HTMLElement;
+    if (e.key.startsWith("Arrow") && !e.defaultPrevented) {
       e.preventDefault();
-      trigger?.focus();
-    } else if (!e.shiftKey && document.activeElement === all.at(-1)) {
+      (toward(from, all, e.key) ?? (e.key === "ArrowUp" ? trigger(id) : undefined))?.focus();
+    }
+    if (e.key !== "Tab") return;
+    if (e.shiftKey && from === all[0]) {
       e.preventDefault();
-      const items = Array.from(bar.current?.querySelectorAll<HTMLElement>("[data-nav-item]") ?? []);
-      items[items.indexOf(trigger!) + 1]?.focus();
+      trigger(id)?.focus();
+    } else if (!e.shiftKey && from === all.at(-1)) {
+      e.preventDefault();
+      const bar = items();
+      bar[bar.indexOf(trigger(id)!) + 1]?.focus();
       close();
     }
   };
 
-  const solid = open !== null || sheet;
-  const surface = solid ? `bg-bg ${sheet ? "border-line" : "border-transparent"}` : scrolled ? "border-line bg-bg/80 backdrop-blur-xl" : "border-transparent bg-transparent";
+  const box = (id: MenuId) => ({
+    id: `nav-${id}`,
+    inert: open !== id,
+    onKeyDown: onMenuKey(id),
+    onClick: (e: MouseEvent) => {
+      if ((e.target as HTMLElement).closest("a")) close();
+    },
+  });
+
+  const surface = sheet ? "border-line bg-bg" : scrolled ? "border-line bg-bg/80 backdrop-blur-xl" : "border-transparent bg-transparent";
 
   return (
     <>
@@ -171,7 +181,7 @@ export function MarketingHeader({ night = false }: { night?: boolean }) {
         ref={bar}
         onPointerEnter={stay}
         onPointerLeave={(e) => e.pointerType === "mouse" && leave()}
-        onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && close()}
+        onBlur={(e) => e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && close()}
         className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ${surface} ${night ? "night" : ""}`}
       >
         <div data-titlebar="page" className={`${WRAP} flex h-16 items-center`}>
@@ -249,29 +259,8 @@ export function MarketingHeader({ night = false }: { night?: boolean }) {
           </div>
         </div>
 
-        {/* The band the menus open in: one surface with the bar, as tall as the menu that's open. */}
-        <div
-          className={`absolute inset-x-0 top-full hidden overflow-hidden border-b bg-bg transition-[height,border-color] duration-[220ms] ease-out-soft motion-reduce:transition-none lg:block ${
-            open ? "border-line" : "border-transparent"
-          }`}
-          style={{ height: open ? heights[open] : 0 }}
-        >
-          {MENUS.map((m) => (
-            <div
-              key={m.id}
-              id={`nav-${m.id}`}
-              ref={(el) => {
-                panels.current[m.id] = el;
-              }}
-              onKeyDown={onPanelKey(m.id)}
-              onClick={(e) => (e.target as HTMLElement).closest("a") && close()}
-              className={`absolute inset-x-0 top-0 transition-[opacity,translate,visibility] duration-200 ease-out-soft motion-reduce:translate-none motion-reduce:transition-none ${
-                open === m.id ? "visible translate-y-0 opacity-100" : "invisible -translate-y-1.5 opacity-0"
-              }`}
-            >
-              {m.id === "products" ? <ProductsPanel live={open === "products"} /> : <DevelopersPanel />}
-            </div>
-          ))}
+        <div className="hidden lg:block" onPointerEnter={stay}>
+          <Doors open={open} box={box} />
         </div>
       </header>
 
@@ -282,7 +271,7 @@ export function MarketingHeader({ night = false }: { night?: boolean }) {
           onClick={close}
           className={`fixed inset-0 z-40 hidden bg-bg/60 transition-opacity duration-200 motion-reduce:transition-none lg:block ${open ? "opacity-100" : "pointer-events-none opacity-0"}`}
         />
-        <MobileSheet open={sheet} id="nav-sheet" stars={stars} onNavigate={() => setSheet(false)} />
+        <DoorsSheet open={sheet} id="nav-sheet" stars={stars} onNavigate={() => setSheet(false)} />
       </div>
     </>
   );
@@ -327,7 +316,6 @@ function Deployed() {
 
 /** The marketing pages' footer: Horizon and the install line, every product by family, and the rest of the site. */
 export function MarketingFooter({ showInstall = true }: { showInstall?: boolean }) {
-  const inside = useSignedInHere();
   const { state } = useMarkState();
   return (
     <footer className="border-t border-line">
@@ -337,11 +325,11 @@ export function MarketingFooter({ showInstall = true }: { showInstall?: boolean 
             <RollLogo state={state} size={20} />
           </Link>
           <p className="mt-4 max-w-sm text-[13.5px] leading-relaxed text-muted text-pretty">
-            Serverless infrastructure for everything. One daemon, every primitive, nothing running when nothing's asked.
+            Databases, hosting, git and sandboxes in one place, for you and your agents.
           </p>
           {showInstall && <InstallCommand className="mt-6 max-w-[26rem]" />}
         </div>
-        <div className="grid grid-cols-2 gap-x-6 gap-y-12 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-x-6 gap-y-12 sm:grid-cols-3 lg:grid-cols-5">
           {GROUPS.map((g) => (
             <FooterColumn key={g.id} title={g.name}>
               {PRODUCTS.filter((p) => p.group === g.id).map((p) => (
@@ -353,24 +341,22 @@ export function MarketingFooter({ showInstall = true }: { showInstall?: boolean 
               ))}
             </FooterColumn>
           ))}
-          {FOOTER.map((col) => (
-            <FooterColumn key={col.name} title={col.name}>
-              {col.links.filter((l) => !inside || l.href !== "/signin").map((l) => (
-                <li key={l.title}>
-                  {l.external ? (
-                    <a href={l.href} target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 ${FOOT_LINK}`}>
-                      {l.title}
-                      <ArrowUpRight className="size-3 text-subtle" strokeWidth={1.5} />
-                    </a>
-                  ) : (
-                    <Link href={l.href} onClick={revisitSection} className={FOOT_LINK}>
-                      {l.title}
-                    </Link>
-                  )}
-                </li>
-              ))}
-            </FooterColumn>
-          ))}
+          <FooterColumn title="More">
+            {FOOTER.map((l) => (
+              <li key={l.title}>
+                {l.external ? (
+                  <a href={l.href} target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 ${FOOT_LINK}`}>
+                    {l.title}
+                    <ArrowUpRight className="size-3 text-subtle" strokeWidth={1.5} />
+                  </a>
+                ) : (
+                  <Link href={l.href} onClick={revisitSection} className={FOOT_LINK}>
+                    {l.title}
+                  </Link>
+                )}
+              </li>
+            ))}
+          </FooterColumn>
         </div>
       </div>
       <div className="border-t border-line">
