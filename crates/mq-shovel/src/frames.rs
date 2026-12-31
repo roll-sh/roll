@@ -1,8 +1,8 @@
 //! What another broker sends over a link, frame by frame: each is here as a whole, and known to be one that a link takes,
-//! before lapin reads it. A link takes messages of up to [`LARGEST`], as many as it asked for, and reads on when there's room for
-//! more ([`crate::share`]).
+//! before lapin reads it. A link takes messages as large as this broker's own clients may send, as many as it asked for, and
+//! reads on when there's room for more ([`crate::share`]).
 
-use crate::share::{self, DELIVERY, LARGE, LARGE_WAIT, Share};
+use crate::share::{self, DELIVERY, Share};
 use async_rs::traits::Reactor;
 use async_rs::util::RuntimeParts;
 use async_rs::{Runtime, Tokio};
@@ -21,14 +21,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
-use tokio::sync::{AcquireError, Notify, SemaphorePermit};
+use tokio::sync::Notify;
 
 /// A frame's kind, channel and length, and the byte after it.
 const AROUND: usize = 8;
 const FRAME_END: u8 = 0xce;
 const HEARTBEAT: [u8; AROUND] = [8, 0, 0, 0, 0, 0, 0, FRAME_END];
-/// The largest message a link takes: RabbitMQ's own limit before version 4.
-pub const LARGEST: u64 = 128 << 20;
 /// How deep tables may be in each other, as in what clients send.
 const DEPTH: usize = 64;
 /// What the tables of one frame may take here, and about what an entry of a table and an element of an array do, their texts aside.
@@ -45,9 +43,8 @@ const REACHING: Duration = Duration::from_secs(30);
 /// Between a link and what it reads.
 pub struct Flow {
     state: Mutex<State>,
-    /// The largest message, and from where one is large.
+    /// The largest message.
     message: u64,
-    large: u64,
     /// A message is held.
     held: Notify,
 }
@@ -69,8 +66,6 @@ struct State {
     reader: Option<Waker>,
     /// When the link left: nobody takes messages any more.
     left: Option<Instant>,
-    /// It waits until this node has room for a large message.
-    in_line: bool,
     /// While nothing is read the connection isn't dead.
     beat: bool,
 }
@@ -120,8 +115,8 @@ impl State {
 }
 
 impl Flow {
-    fn new(message: u64, large: u64) -> Arc<Flow> {
-        let flow = Arc::new(Flow { state: Mutex::default(), message, large, held: Notify::new() });
+    fn new(message: u64) -> Arc<Flow> {
+        let flow = Arc::new(Flow { state: Mutex::default(), message, held: Notify::new() });
         let weak = Arc::downgrade(&flow);
         tokio::spawn(beats(weak));
         flow
@@ -210,7 +205,7 @@ async fn beats(flow: Weak<Flow>) {
         if s.left.is_some_and(|at| at.elapsed() >= LEAVING) {
             s.broken.get_or_insert_with(|| "the other broker didn't close the connection".into());
             s.wake();
-        } else if (s.stands() || s.in_line) && s.reader.is_some() {
+        } else if s.stands() && s.reader.is_some() {
             s.beat = true;
             s.wake();
         }
@@ -233,9 +228,9 @@ impl Drop for Link {
     }
 }
 
-/// Connect with lapin. Messages of more than `large` bytes come one at a time.
-pub async fn connect(uri: AMQPUri, props: ConnectionProperties, large: u64, frame: u32) -> lapin::Result<(Connection, Link)> {
-    let flow = Link(Flow::new(LARGEST, large));
+/// Connect with lapin. `message`: the largest message a link takes.
+pub async fn connect(uri: AMQPUri, props: ConnectionProperties, message: u64, frame: u32) -> lapin::Result<(Connection, Link)> {
+    let flow = Link(Flow::new(message));
     let tokio = Tokio::current();
     let runtime = Runtime::new(RuntimeParts::new(tokio.clone(), Streams(tokio.clone())));
     let (its, limit, tokio) = (flow.0.clone(), tokio.clone(), Runtime::new(tokio));
@@ -299,43 +294,21 @@ pub struct Frames {
     given: usize,
     /// The delivery that is under way, and its channel. (A link consumes on one.)
     content: Option<(u16, Content)>,
-    /// What a large one waits for, and since when.
-    turn: Option<(Instant, Turn)>,
 }
-
-type Turn = Pin<Box<dyn Future<Output = Result<SemaphorePermit<'static>, AcquireError>> + Send>>;
 
 /// What of a delivery is still to come.
 enum Content {
     /// Its message's header. The delivery itself waits for that.
     Header(Vec<u8>),
-    /// So many bytes of its body. A large one has no share before it's its turn.
-    Body { left: u64, tag: u64, takes: usize, share: Option<Share> },
+    /// So many bytes of its body.
+    Body { left: u64, tag: u64, share: Share },
     /// The same of one that is skipped.
     Skipped(Option<u64>),
 }
 
 impl Frames {
     fn new(socket: Box<dyn Socket>, flow: Arc<Flow>, frame: usize) -> Frames {
-        Frames { socket, flow, frame, buf: vec![0; 2 * (frame + AROUND)].into(), at: 0, end: 0, out: vec![], given: 0, content: None, turn: None }
-    }
-
-    /// Whether it's a large message's turn, if there is one that waits for it.
-    fn has_its_turn(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some((_, Content::Body { takes, share: share @ None, .. })) = &mut self.content else { return true };
-        let mut place = None;
-        if self.flow.state.lock().left.is_none() {
-            let (since, turn) = self.turn.get_or_insert_with(|| (Instant::now(), Box::pin(LARGE.acquire())));
-            match turn.as_mut().poll(cx) {
-                Poll::Ready(p) => place = p.ok(),
-                // (`beats` has it asked again.)
-                Poll::Pending if since.elapsed() < LARGE_WAIT => return false,
-                Poll::Pending => {}
-            }
-        }
-        *share = Some(Share::new(*takes, place));
-        self.turn = None;
-        true
+        Frames { socket, flow, frame, buf: vec![0; 2 * (frame + AROUND)].into(), at: 0, end: 0, out: vec![], given: 0, content: None }
     }
 
     /// Look at the frames that are here as a whole now.
@@ -382,15 +355,13 @@ impl AsyncRead for Frames {
             }
             me.out.clear();
             me.given = 0;
-            let has_its_turn = me.has_its_turn(cx);
             {
                 let mut s = me.flow.state.lock();
-                s.in_line = !has_its_turn;
                 if let Some(e) = &s.broken {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e.clone())));
                 }
                 s.reader = Some(cx.waker().clone());
-                if s.stands() || s.in_line {
+                if s.stands() {
                     if std::mem::take(&mut s.beat) && out.len() >= AROUND {
                         out[..AROUND].copy_from_slice(&HEARTBEAT);
                         return Poll::Ready(Ok(AROUND));
@@ -490,8 +461,7 @@ fn frame(flow: &Flow, content: &mut Option<(u16, Content)>, kind: u8, channel: u
                         Ok(takes) => {
                             let tag = tag(&delivery)?;
                             out.extend(delivery);
-                            let takes = takes + p.len() + size as usize;
-                            Content::Body { left: size, tag, takes, share: (size <= flow.large).then(|| Share::new(takes, None)) }
+                            Content::Body { left: size, tag, share: Share::new(takes + p.len() + size as usize) }
                         }
                         Err(held) => {
                             s.held.get_or_insert(held);
@@ -506,7 +476,7 @@ fn frame(flow: &Flow, content: &mut Option<(u16, Content)>, kind: u8, channel: u
             let skipped = matches!(next, Content::Skipped(_));
             if size > 0 {
                 *content = Some((channel, next));
-            } else if let Content::Body { tag, share: Some(share), .. } = next {
+            } else if let Content::Body { tag, share, .. } = next {
                 flow.is_whole(tag, share);
             }
             if skipped {
@@ -518,8 +488,8 @@ fn frame(flow: &Flow, content: &mut Option<(u16, Content)>, kind: u8, channel: u
             *left = left.checked_sub(p.len() as u64).ok_or("a message longer than its header says")?;
             let ends = *left == 0;
             let skipped = matches!(content, Some((_, Content::Skipped(_))));
-            if ends && let Some((_, Content::Body { tag, takes, share, .. })) = content.take() {
-                flow.is_whole(tag, share.unwrap_or_else(|| Share::new(takes, None)));
+            if ends && let Some((_, Content::Body { tag, share, .. })) = content.take() {
+                flow.is_whole(tag, share);
             }
             if skipped {
                 return Ok(());
