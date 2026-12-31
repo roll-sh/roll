@@ -250,6 +250,9 @@ pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Text> {
             _ => n.to_string(),
         },
         Value::Int(n) => n.to_string(),
+        // (In a variable that was a text, or had no value yet, when its statement began.)
+        Value::Real(r) if ty.is_string() => real_text_within(*r, 22),
+        Value::Decimal(d) if ty.is_string() => d.to_string(),
         Value::Real(r) if ty.scale != NOT_FIXED => fixed_text(*r, ty.scale),
         Value::Real(r) if ty.kind == Kind::Float => float_text(*r as f32),
         Value::Real(r) => real_text(*r),

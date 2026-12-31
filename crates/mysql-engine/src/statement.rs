@@ -1687,7 +1687,7 @@ fn count(n: u64) -> (Value, Type) {
 }
 
 /// A user variable has one of a few types: integers, a double, a decimal, or text.
-fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
+pub(crate) fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
     match (&v, ty.kind) {
         (Value::Null, _) => (Value::Null, Type::new(Kind::Null)),
         (Value::Int(_), _) => (v, Type::int(Kind::BigInt, false)),

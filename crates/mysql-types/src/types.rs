@@ -191,7 +191,8 @@ impl Type {
 
     /// Of a DOUBLE or FLOAT that was calculated, or that IFNULL, GREATEST or MAX hands on as if it was.
     pub fn calculated(self) -> Type {
-        Type { calculated: self.is_real() && self.scale == NOT_FIXED, ..self }
+        // (What IF took from a column has the column's room no longer.)
+        Type { calculated: self.is_real() && self.scale == NOT_FIXED, ..self.given_out() }
     }
 
     /// Of a query's column, whose number is a FLOAT or a DOUBLE like any other.

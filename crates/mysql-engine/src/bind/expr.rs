@@ -93,7 +93,9 @@ impl Binder<'_> {
                 let v = self.types.text(v)?;
                 self.varying += 1;
                 self.assigns = true;
-                Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
+                // (A FLOAT is a DOUBLE in a variable, and so it's shown.)
+                let ty = if v.ty.is_real() { Type { length: 23, ..Type::double() }.calculated() } else { v.ty.clone() };
+                Expr { ty, nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
