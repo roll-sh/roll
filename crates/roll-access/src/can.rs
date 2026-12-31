@@ -289,6 +289,12 @@ impl Access {
         Some(Card { whole: Right { protected: marked, ..strictest(&all) }, members, environments: Some(each.into_iter().collect()), more })
     }
 
+    /// Whether this node runs `product`. What has no switch of its own (`ROLL_PRODUCTS`) always runs.
+    pub(crate) fn runs(&self, product: &str) -> bool {
+        let on = &self.config.products;
+        on.is_empty() || matches!(product, "workspace" | "access" | "mcp") || on.iter().any(|p| p == product)
+    }
+
     /// The kinds the caller may make here now: as each product's create, named in `project`, is
     /// decided. A product that decides about people itself isn't listed for them.
     fn makes(&self, asker: &Asker, project: &str) -> Vec<&'static str> {
@@ -296,8 +302,9 @@ impl Access {
         roll_workspace::Kind::ALL
             .iter()
             .filter(|k| {
-                let Some(product) = product_of(k.as_str()).filter(|p| self.config.products.is_empty() || self.config.products.iter().any(|on| on == p)) else { return false };
-                let Some(row) = crate::catalog::creates(product) else { return false };
+                let Some(product) = product_of(k.as_str()).filter(|p| self.runs(p)) else { return false };
+                // No token makes one (a Tasks server): only roll's own admins do.
+                let Some(row) = crate::catalog::creates(product) else { return asker.all && asker.one(&Target::Product { product: product.into() }, Action::Write) == Outcome::Allow };
                 let target = Target::Create { product: product.into(), project: Some(project.into()), environment: None, unprotected: row.makes_unprotected };
                 asker.one(&target, row.action_with("POST", &[], Some(&none.1), &none.0)) == Outcome::Allow
             })

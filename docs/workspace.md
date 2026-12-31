@@ -382,7 +382,7 @@ dashboard reads it with `canDo` (`lib/workspace-api.ts`), and no page reads it i
   admin's; a developer makes what `create` names, and it's placed as it's made), `admin` is for its
   people. `arrange` is whether they may move cards ([Moving cards](#moving-cards)): without it
   nothing on the canvas drags. `create` has the kinds they may make here now. A repo is never among
-  a person's: roll code decides about those.
+  a person's: roll code decides about those. A Tasks server is only among a roll admin's.
 - **`until`** beside a `can` says when each borrowed action in it ends (ms): one that came with a role
   for a while, or a token's rule for a while. It names only those, and is left out when there are
   none; what the caller has for good isn't in it. The answer's own `until` is the first moment
