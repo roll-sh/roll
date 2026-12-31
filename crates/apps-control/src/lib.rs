@@ -172,6 +172,9 @@ pub enum Error {
     /// Allowed into the route, but not to what it would show (another product's rule).
     #[error("{0}")]
     Forbidden(String),
+    /// A 401: the token or session a request came with ended before all of it was here.
+    #[error("{0}")]
+    SignedOut(String),
     /// 403 `step_up_required`: a signed-in person's session that hasn't proved who it is lately,
     /// asked for what step-up guards (`api::need_fresh`), as roll secrets answers it.
     #[error("{0}")]

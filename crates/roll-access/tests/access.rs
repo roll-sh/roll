@@ -10189,3 +10189,36 @@ async fn a_refusal_names_what_the_body_needs() {
     let (s, e) = d.call(&other, Method::POST, path, Some(long)).await;
     assert_eq!((s, &e["code"], &e["needs"], &e["widen"]), (StatusCode::FORBIDDEN, &json!("forbidden"), &Value::Null, &Value::Null), "{e}");
 }
+
+/// A form of OAuth's with a NUL in it, which no value of roll's has and Postgres can't look for, is a malformed request, whoever
+/// it names (RFC 6749 5.2); and a client that registers can't be sent back to such an address, nor show one.
+#[tokio::test]
+async fn an_oauth_request_with_a_nul_is_malformed() {
+    let d = Daemon::new(0);
+    const DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+    for (path, form) in [
+        ("token", vec![("grant_type", "refresh_token"), ("refresh_token", "x"), ("client_id", "a\0b")]),
+        ("token", vec![("grant_type", DEVICE), ("device_code", "x"), ("client_id", "a\0b")]),
+        ("token", vec![("grant_type", "client_credentials"), ("client_id", "a\0b"), ("client_secret", "x")]),
+        ("token", vec![("grant_type", "authorization_code"), ("code", "x"), ("redirect_uri", "https://a.example"), ("code_verifier", "x"), ("client_id", "a\0b")]),
+        ("device_authorization", vec![("client_id", "a\0b")]),
+    ] {
+        let (s, v) = d.form(&format!("/v1/access/oauth/{path}"), &form).await;
+        assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")), "{path} {form:?}: {v}");
+    }
+    // A machine client may name itself in HTTP Basic too: there it's a client like any other that roll doesn't know.
+    let basic = async |id: &str| {
+        use base64::Engine;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{id}:x"));
+        let req = Request::post("/v1/access/oauth/token").header("content-type", "application/x-www-form-urlencoded").header("authorization", format!("Basic {basic}"));
+        let r = d.router.clone().oneshot(req.body(Body::from("grant_type=client_credentials")).unwrap()).await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.into_body().collect().await.unwrap().to_bytes()).unwrap())
+    };
+    let (known, nul) = (basic("rlc_nobody").await, basic("a%00b").await);
+    assert_eq!((known.0, known.1["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_client")), "{}", known.1);
+    assert_eq!(known, nul);
+    let register = async |redirect: &str| d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "a", "client_uri": "https://a.example/\0", "redirect_uris": [redirect] }))).await;
+    assert_eq!(register("https://a.example/\0").await.0, StatusCode::BAD_REQUEST);
+    let (s, v) = register("https://a.example/cb").await;
+    assert!(s == StatusCode::CREATED && v.get("client_uri").is_none(), "{v}");
+}

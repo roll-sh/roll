@@ -673,3 +673,42 @@ async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true } }))).await;
     assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0002")])).await.err().unwrap()), "unauthorized");
 }
+
+/// Text with a NUL in it, which Postgres can't look for, names nobody, wherever somebody without a credential sends it: it gets the
+/// answer that any id gets that isn't there, in the protocol's own format, and never a 500.
+#[tokio::test]
+async fn an_id_with_a_nul_is_unknown_like_any_other() {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let s = Setup::new().await;
+    let ca = s.ok(Method::POST, "/cas", Some(json!({ "name": "internal", "domains": ["svc.internal"] }))).await["id"].as_str().unwrap().to_string();
+    let send = async |path: String, kind: &str, authorization: Option<String>, body: String| {
+        let mut req = Request::post(&path).header("content-type", kind);
+        if let Some(a) = authorization {
+            req = req.header("authorization", a);
+        }
+        let r = s.router.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+        let status = r.status();
+        (status, String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+    };
+    for path in ["login", "login/bootstrap", "login/refresh"] {
+        let proof = if path == "login/refresh" { "credential" } else { "token" };
+        let ask = async |id: &str| send(format!("/v1/secrets/{path}"), "application/json", None, json!({ "identity": id, proof: "x" }).to_string()).await;
+        let (known, nul) = (ask("idn_nobody").await, ask("idn_\0").await);
+        assert_eq!((known.0, nul.0), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED), "{path}: {} {}", known.1, nul.1);
+    }
+    // ACME: an account's URL, before anything of it is checked.
+    let path = format!("/v1/secrets/acme/{ca}/new-order");
+    let ask = async |id: &str| {
+        let head = json!({ "alg": "ES256", "kid": format!("{API}/v1/secrets/acme/{ca}/acct/{id}"), "nonce": "x", "url": format!("{API}{path}") });
+        send(path.clone(), "application/jose+json", None, json!({ "protected": b64(head.to_string().as_bytes()), "payload": "", "signature": b64(&[1; 64]) }).to_string()).await
+    };
+    let (known, nul) = (ask("nobody").await, ask("a\0b").await);
+    assert!(known.1.contains("acme:error:accountDoesNotExist"), "{}", known.1);
+    assert_eq!(known, nul);
+    // EST: a binding's id.
+    let ask = async |id: &str| send(format!("/v1/secrets/est/{ca}/simpleenroll"), "application/pkcs10", Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{id}:x")))), String::new()).await;
+    let (known, nul) = (ask("nobody").await, ask("a\0b").await);
+    assert_eq!(known.0, StatusCode::UNAUTHORIZED, "{}", known.1);
+    assert_eq!(known, nul);
+}

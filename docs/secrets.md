@@ -9899,7 +9899,8 @@ reach as the caller sees it (the list the confirmation showed), then:
   this project), so any of its admins cuts them off.
 - **Identities** that reach it are disabled (`disabled_at`, `disabled_why`): a login answers 403
   until an admin enables it again (`PATCH …/identities/{id}` with `{disabled: false}`). Their live
-  logins' grants go through the same bulk revoke (`logins` counts them). A login that races the
+  logins' grants go through the same bulk revoke (`logins` counts them, with those that ran
+  out in the last hour). A login that races the
   cut-off can't keep its token: it's recorded only while the identity is still enabled.
 - **Leases**: dynamic credentials issued for its keys (or the key) end, each revoked at its
   product outside the transaction, as `DELETE …/leases/{id}` does; one the product refuses goes

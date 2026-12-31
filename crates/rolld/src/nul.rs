@@ -32,3 +32,40 @@ pub async fn front(req: Request, next: Next) -> Response {
     }
     next.run(req).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nul_in_an_api_address_is_refused_and_nowhere_else() {
+        for refused in ["/v1/secrets/shares/a%00b", "/v1/code/repos/a/b/work?label=%00", "/v2/%00/manifests/x", "/git/%00/x", "/.well-known/est/%00/cacerts", "/v1?a=%00", "/v1/storages/%00", "/v1/streams/%00/topics", "/v1/tasks/queues/%00"] {
+            let (path, query) = refused.split_once('?').map_or((refused, None), |(p, q)| (p, Some(q)));
+            assert!(refuses(path, query), "{refused}");
+        }
+        for passes in ["/v1/secrets/shares/a%2500b", "/v1/secrets/shares/a", "/v1/tasks/publish/https://a.example/%00", "/v1/storage/buckets/b/objects/a%00b", "/v1/storage", "/internal/storage/s3", "/internal/x/%00", "/kafka/v3/%00", "/t/a/%00", "/v10/%00"] {
+            assert!(!refuses(passes, None), "{passes}");
+        }
+        for path in ["/v1/storage/x", "/v1/streams/s/topics/t/records"] {
+            assert!(!refuses(path, Some("key=%00")), "{path}");
+        }
+    }
+
+    /// What a body carries, these say themselves, in plain words.
+    #[tokio::test]
+    async fn what_the_database_cant_hold_is_the_callers_mistake() {
+        let unfit = || code_sql::Error::Unfit("text can't contain NUL characters");
+        for (product, r) in [
+            ("secrets", roll_secrets::Error::from(unfit()).into_response()),
+            ("access", roll_access::Error::from(unfit()).into_response()),
+            ("accounts", roll_accounts::Error::from(unfit()).into_response()),
+            ("code", code_control::Error::from(unfit()).into_response()),
+            ("code, wrapped", code_control::Error::from(anyhow::Error::from(unfit()).context("reading")).into_response()),
+        ] {
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("text can't contain NUL characters")), "{product}: {body}");
+        }
+    }
+}
