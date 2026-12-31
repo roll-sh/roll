@@ -2736,7 +2736,7 @@ async fn a_closed_environments_old_network_is_said_and_made_anew() {
     assert!(said().await);
 
     let on = docker(&["ps", "-aq", "--filter", &format!("network={network}")]).await.unwrap();
-    docker(&[&["rm", "-f"][..], &on.split_whitespace().collect::<Vec<_>>()].concat()).await.unwrap();
+    docker(&[&["rm", "-fv"][..], &on.split_whitespace().collect::<Vec<_>>()].concat()).await.unwrap();
     docker(&["network", "rm", &network]).await.unwrap();
     deploy().await;
     assert!(!said().await, "{}", get(&env).await);

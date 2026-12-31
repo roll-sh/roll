@@ -7350,7 +7350,7 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   28 goes on running there, and its `notices` say that it isn't fully closed. Updating Docker doesn't
   change a network that's there, nor does a deployment: what runs is still on it. So after the update,
   remove what's on it and the network, then deploy each of its services again (roll makes it anew; they're down in between):
-  `docker rm -f $(docker ps -aq --filter network=<network>)`, `docker network rm <network>`. The notice
+  `docker rm -fv $(docker ps -aq --filter network=<network>)`, `docker network rm <network>`. The notice
   names the network.
 - **Listed hosts through a proxy** (`runtime/egress.rs`). `hosts` (`api.stripe.com`, or
   `*.sentry.io` for its subdomains; names only, at most 20) go through a CONNECT and plain-HTTP
