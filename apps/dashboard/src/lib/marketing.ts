@@ -75,6 +75,11 @@ export const ASLEEP_FREE_GB = [
   { plan: "Scale", gb: 1000 },
 ];
 
+/** An app's dollars an hour while one of it runs, at the size it's made with: half a vCPU and 512 MB (docs/apps/README.md, "Metering"). */
+export const APP_HOUR = (0.5 * 0.000012 + 0.5 * 0.000004) * 3600;
+/** What an account's apps may use in a month at no charge before they're paused (`AppsAccountUsd`, deploy/aws). */
+export const APPS_FREE_USD = 10;
+
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 
 /** What someone pastes into their coding agent: the page it names tells the agent the rest, sign-up too. */
@@ -129,7 +134,7 @@ export interface Product {
   facts?: Fact[];
   /** Where the facts were measured, and how. */
   factsNote?: string;
-  visual?: "branch" | "zero" | "stream";
+  visual?: "branch" | "stream";
   /** What isn't there yet, said plainly. */
   status?: string;
 }
@@ -143,44 +148,35 @@ export const PRODUCTS: Product[] = [
     name: "Postgres",
     group: "data",
     icon: Database,
-    compat: "Postgres 16, 17 and 18, unmodified",
+    compat: "Postgres 18",
     what: "A Postgres database for your app.",
     insteadOf: "Amazon RDS, Neon, Supabase's database",
     connect: "any Postgres driver: psql, pgx, Prisma",
-    headline: "Your driver, your ORM, your extensions.",
-    tagline: "Real Postgres that sleeps when nobody's querying.",
-    blurb: "Every query, extension, driver and ORM works, because the engine is Postgres itself. The serverless layer around it is Rust.",
+    headline: "Change the address. Keep the code.",
+    tagline: "Give every bot its own Postgres.",
+    blurb: "A database that sleeps when nobody is connected, with a copy for every bot and every minute of the last seven days to go back to.",
+    // docs/cloud/README.md, "Postgres on the fleet": roll's own engine, version 18, no read replicas or pooled address.
     features: [
-      { icon: Moon, title: "Scale to zero, wake on connect", body: "An idle database suspends; the first connection wakes it. Compute autoscales live from 0.25 to 2 CU without a restart." },
-      { icon: GitBranch, title: "Branches", body: "Branch a database for a feature, a test run or an agent, from now or from any point in its history." },
-      { icon: History, title: "Point-in-time restore", body: "Restore to any timestamp or LSN, into a new branch or in place." },
-      { icon: Infinity, title: "Bottomless", body: "WAL and base images live on object storage. Read replicas come from the same history." },
+      { icon: GitBranch, title: "A copy for every bot", body: "All of your data at an address of its own, from now or from any minute of the last seven days." },
+      { icon: History, title: "Back to any minute", body: "Put your database back to just before it went wrong. What it was until then is kept." },
+      { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last connection closes. The next one wakes it." },
     ],
     scenes: [
       {
         label: "roll db",
         lines: [
           cmd("roll db create shop"),
-          out("shop  pg 18  ready"),
-          out(""),
-          out("postgres://roll@localhost:55432/main?options=endpoint%3Dep-shop", "accent"),
-          cmd("roll db branch shop dev --at 2026-11-28T09:00:00Z"),
-          out("branch dev in 205 ms"),
+          cmd("roll db branch shop dev --at 2026-12-30T14:31:00Z"),
           cmd("psql $(roll db url shop dev) -c 'select count(*) from orders'"),
           out(" count", "ok"),
+          out("-------", "ok"),
           out("  4821", "ok"),
         ],
       },
     ],
     dashboard: "/dashboard",
-    facts: [
-      { value: "0.66 s", label: "cold start to first query" },
-      { value: "205 ms", label: "branch from a suspended parent" },
-      { value: "10.3k", label: "pgbench -S TPS, autoscaling 0.25 → 1 CU" },
-    ],
-    factsNote: "Measured on an M-series Mac with Docker (README.md, Postgres).",
-    visual: "branch",
-    status: "Next: TLS and SNI routing, connection pooling. Branches are full copies today, not shared pages.",
+    // Only roll's own admins can make one there (`ROLL_PG_TRIAL`): delete this line once everyone can.
+    status: "You can’t make a Postgres on roll.sh yet: we’re trying it out ourselves first.",
   },
   {
     slug: "redis",
@@ -444,42 +440,31 @@ export const PRODUCTS: Product[] = [
     name: "Apps",
     group: "build",
     icon: Rocket,
-    compat: "A repo, a Dockerfile or an image",
-    what: "Hosting for your own code: web services, workers, cron.",
+    compat: "A folder, a repo, a Dockerfile or an image",
+    what: "Hosting for your own code: websites, APIs, workers, cron.",
     insteadOf: "Heroku, Railway, Fly.io",
-    connect: "git push, a Dockerfile, or a folder",
+    connect: "roll up, a repo, or an image",
     headline: "From a folder to a URL.",
-    tagline: "Your code, hosted, at zero until someone visits.",
-    blurb: "Deploy from a repo, a Dockerfile, an image or a detected build. Services sleep when idle and wake on the next request.",
+    tagline: "Put your app online. Take it back in a click.",
+    blurb: "Run one command in your folder and it has an address. The last ten versions are kept, and an app nobody visits costs nothing.",
     features: [
-      { icon: Moon, title: "Wake on request", body: "A suspended service resumes in 13 ms; a cold Node service answers in 360 ms." },
-      { icon: Layers, title: "Immutable deploys", body: "Every deploy is kept. A rollback runs an old image again, instantly, without a rebuild." },
-      { icon: Split, title: "Gradual rollouts", body: "Move traffic to a new deployment a step at a time." },
-      { icon: Cog, title: "Workers, cron and domains", body: "Background workers, scheduled jobs and your own domains, beside your web service." },
+      { icon: Moon, title: "Sleeps when nobody visits", body: "Ten minutes after the last request it stops, and costs nothing until the next one starts it again." },
+      { icon: Layers, title: "Every version kept", body: "The last ten. An old one goes back online without being built again." },
+      { icon: Cog, title: "Workers and cron", body: "Background workers and scheduled jobs, beside your website." },
     ],
     scenes: [
       {
         label: "roll up",
         mark: "deploying",
         lines: [
+          cmd("cd gelato"),
           cmd("roll up"),
-          out("detected: node (package.json)"),
-          out("building… done in 11.8 s"),
-          out("deployed dep_7c1e  https://web-shop.up.roll.site", "accent"),
-          cmd("curl -s https://web-shop.up.roll.site/health"),
-          out("ok", "ok"),
+          out("detected node (next)"),
+          out("✓ gelato is live: https://gelato.up.roll.site", "accent"),
         ],
       },
     ],
     dashboard: "/dashboard",
-    facts: [
-      { value: "13 ms", label: "resume from suspended" },
-      { value: "360 ms", label: "cold start, Node" },
-      { value: "~108 µs", label: "added by the waking proxy" },
-    ],
-    factsNote: "Measured on a shared host (docs/apps/README.md, Measured).",
-    visual: "zero",
-    status: "The AWS runtime and builder are tested against fakes so far.",
   },
   {
     slug: "previews",

@@ -1,5 +1,5 @@
 import { Search } from "lucide-react";
-import { Art, Beacon, Chip, Dither, Glyph, T, flow, pulse } from "./kit";
+import { Art, Chip, Dither, Glyph, T, flow, pulse } from "./kit";
 
 /**
  * The pictures on the data products' own pages: each card's drawing (art/data.tsx) with room to
@@ -8,106 +8,6 @@ import { Art, Beacon, Chip, Dither, Glyph, T, flow, pulse } from "./kit";
  */
 const W = 560;
 const H = 400;
-
-/** A tick every five minutes over the last two hours. */
-const TICKS = Array.from({ length: 25 }, (_, i) => 84 + i * 19);
-/** main's compute over those two hours: [from, to, height], 40 a CU. */
-const MAIN_CU = [
-  [84, 179, 20],
-  [179, 293, 40],
-  [293, 388, 20],
-  [388, 445, 10],
-  [445, 540, 20],
-];
-
-/** Postgres: three branches on one history, each with compute of its own that goes to zero and comes back on a connection. */
-export function PostgresHero() {
-  return (
-    <Art w={W} h={H}>
-      {TICKS.map((x, i) => (
-        <path key={x} d={`M${x},${i % 6 === 0 ? 24 : 29} V34`} className="stroke-line-2" />
-      ))}
-      <T x={84} y={16} tone="faint" anchor="middle">
-        −2h
-      </T>
-      <T x={312} y={16} tone="faint" anchor="middle">
-        −1h
-      </T>
-      <T x={540} y={16} tone="faint" anchor="middle">
-        now
-      </T>
-
-      <T x={16} y={104} tone="fg" size={10.5}>
-        main
-      </T>
-      <T x={16} y={119} tone="faint" size={8.5}>
-        0.5 CU
-      </T>
-      {MAIN_CU.map(([from, to, h]) => (
-        <Dither key={from} x={from + 1} y={108 - h} width={to - from - 2} height={h} level={h > 20 ? 75 : 50} />
-      ))}
-      <T x={236} y={61} tone="faint" anchor="middle" size={8.5}>
-        1 CU
-      </T>
-      <path d="M84,108 H560" className="stroke-muted" />
-      {TICKS.filter((_, i) => i % 2 === 0).map((x) => (
-        <circle key={x} cx={x} cy={108} r={2.4} className="fill-fg" />
-      ))}
-
-      <T x={16} y={192} tone="muted" size={10.5}>
-        dev
-      </T>
-      <T x={16} y={207} tone="faint" size={8.5}>
-        0.25 CU
-      </T>
-      <path d="M198,108 C222,108 222,196 246,196 H331" className="stroke-subtle" />
-      <path d="M331,196 H464" className="stroke-subtle" strokeDasharray="2 4" />
-      <path d="M464,196 H560" className="stroke-subtle" />
-      <Dither x={247} y={186} width={83} height={10} level={50} />
-      <Dither x={465} y={186} width={75} height={10} level={50} />
-      {[265, 303, 502].map((x) => (
-        <circle key={x} cx={x} cy={196} r={2.2} className="fill-muted" />
-      ))}
-      <T x={397} y={188} tone="faint" anchor="middle" size={8.5}>
-        asleep · 0 CU
-      </T>
-      <Chip x={440} y={132} w={48} h={20} size={9}>
-        psql
-      </Chip>
-      <path d="M464,152 V188" className="stroke-subtle" strokeDasharray="2 3" {...flow(1.4, 5)} />
-      <Beacon cx={464} cy={196} />
-      <T x={474} y={176} tone="accent" size={8.5}>
-        awake in 0.66 s
-      </T>
-
-      <T x={16} y={280} tone="muted" size={10.5}>
-        pr-1240
-      </T>
-      <T x={16} y={295} tone="faint" size={8.5}>
-        0.25 CU
-      </T>
-      <path d="M426,108 C450,108 450,284 474,284 H560" className="stroke-subtle" />
-      <Dither x={475} y={274} width={65} height={10} level={50} />
-      <circle cx={512} cy={284} r={2.2} className="fill-muted" />
-      <T x={438} y={288} tone="faint" anchor="end" size={8.5}>
-        branched in 205 ms
-      </T>
-
-      <T x={16} y={356} tone="faint" size={8.5}>
-        object
-      </T>
-      <T x={16} y={368} tone="faint" size={8.5}>
-        storage
-      </T>
-      {TICKS.slice(0, 24).map((x, i) => (
-        <Dither key={x} x={x + 2} y={350} width={15} height={14} rx={3} level={i < 9 ? 75 : i < 17 ? 50 : 25} />
-      ))}
-      <T x={540} y={386} tone="faint" anchor="end" size={8.5}>
-        WAL and base images: every branch restores from here
-      </T>
-    </Art>
-  );
-}
 
 const PARTITIONS = [8, 3, 10, 5, 9, 6];
 const FILLED = new Set(["0-1", "0-3", "0-6", "1-0", "2-0", "2-2", "2-5", "2-8", "3-1", "3-4", "4-2", "4-4", "4-7", "5-0", "5-3"]);

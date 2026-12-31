@@ -35,7 +35,9 @@ import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-imag
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
+import { Route as ProductsAppsRouteImport } from './routes/products/apps'
 import { Route as ProductsCodeRouteImport } from './routes/products/code'
+import { Route as ProductsPostgresRouteImport } from './routes/products/postgres'
 import { Route as ProductsRedisRouteImport } from './routes/products/redis'
 import { Route as ProductsSecretsRouteImport } from './routes/products/secrets'
 import { Route as ProductsStorageRouteImport } from './routes/products/storage'
@@ -262,9 +264,19 @@ const ProductsAgentsRoute = ProductsAgentsRouteImport.update({
   path: '/products/agents',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ProductsAppsRoute = ProductsAppsRouteImport.update({
+  id: '/products/apps',
+  path: '/products/apps',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ProductsCodeRoute = ProductsCodeRouteImport.update({
   id: '/products/code',
   path: '/products/code',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsPostgresRoute = ProductsPostgresRouteImport.update({
+  id: '/products/postgres',
+  path: '/products/postgres',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsRedisRoute = ProductsRedisRouteImport.update({
@@ -787,7 +799,9 @@ export interface FileRoutesByFullPath {
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/postgres': typeof ProductsPostgresRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -910,7 +924,9 @@ export interface FileRoutesByTo {
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/postgres': typeof ProductsPostgresRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -1035,7 +1051,9 @@ export interface FileRoutesById {
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
   '/products/$product': typeof ProductsProductRoute
   '/products/agents': typeof ProductsAgentsRoute
+  '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/postgres': typeof ProductsPostgresRoute
   '/products/redis': typeof ProductsRedisRoute
   '/products/secrets': typeof ProductsSecretsRoute
   '/products/storage': typeof ProductsStorageRoute
@@ -1161,7 +1179,9 @@ export interface FileRouteTypes {
     | '/opengraph-image/$owner'
     | '/products/$product'
     | '/products/agents'
+    | '/products/apps'
     | '/products/code'
+    | '/products/postgres'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1284,7 +1304,9 @@ export interface FileRouteTypes {
     | '/opengraph-image/$owner'
     | '/products/$product'
     | '/products/agents'
+    | '/products/apps'
     | '/products/code'
+    | '/products/postgres'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1408,7 +1430,9 @@ export interface FileRouteTypes {
     | '/opengraph-image/$owner'
     | '/products/$product'
     | '/products/agents'
+    | '/products/apps'
     | '/products/code'
+    | '/products/postgres'
     | '/products/redis'
     | '/products/secrets'
     | '/products/storage'
@@ -1533,7 +1557,9 @@ export interface RootRouteChildren {
   OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
   ProductsProductRoute: typeof ProductsProductRoute
   ProductsAgentsRoute: typeof ProductsAgentsRoute
+  ProductsAppsRoute: typeof ProductsAppsRoute
   ProductsCodeRoute: typeof ProductsCodeRoute
+  ProductsPostgresRoute: typeof ProductsPostgresRoute
   ProductsRedisRoute: typeof ProductsRedisRoute
   ProductsSecretsRoute: typeof ProductsSecretsRoute
   ProductsStorageRoute: typeof ProductsStorageRoute
@@ -1787,11 +1813,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProductsAgentsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/products/apps': {
+      id: '/products/apps'
+      path: '/products/apps'
+      fullPath: '/products/apps'
+      preLoaderRoute: typeof ProductsAppsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/products/code': {
       id: '/products/code'
       path: '/products/code'
       fullPath: '/products/code'
       preLoaderRoute: typeof ProductsCodeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/postgres': {
+      id: '/products/postgres'
+      path: '/products/postgres'
+      fullPath: '/products/postgres'
+      preLoaderRoute: typeof ProductsPostgresRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/redis': {
@@ -2590,7 +2630,9 @@ const rootRouteChildren: RootRouteChildren = {
   OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,
   ProductsProductRoute: ProductsProductRoute,
   ProductsAgentsRoute: ProductsAgentsRoute,
+  ProductsAppsRoute: ProductsAppsRoute,
   ProductsCodeRoute: ProductsCodeRoute,
+  ProductsPostgresRoute: ProductsPostgresRoute,
   ProductsRedisRoute: ProductsRedisRoute,
   ProductsSecretsRoute: ProductsSecretsRoute,
   ProductsStorageRoute: ProductsStorageRoute,

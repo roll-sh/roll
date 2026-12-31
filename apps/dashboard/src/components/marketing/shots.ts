@@ -37,9 +37,9 @@ export const SHOTS = {
     label: "Postgres",
     icon: Database,
     beats: [
-      { title: "Postgres, serverless", body: "Branches of one database, compute that follows the traffic, and what it cost this month." },
-      { title: "Compute that keeps up", body: "Up to 1 CU for the evening's orders, down to a quarter overnight. With nobody connected, zero.", focus: [262, 376, 1062, 116] },
-      { title: "Branches with their own compute", body: "main, one for a pull request and dev, which is asleep until something connects.", focus: [262, 534, 680, 294] },
+      { title: "A day of one database", body: "Every query, how big it was while they ran, and what it cost this month." },
+      { title: "Busy evening, quiet night", body: "What it used over the same day. With nobody connected it sleeps.", focus: [262, 376, 1062, 116] },
+      { title: "Every copy of it", body: "main, one for a pull request and dev, which is asleep until something connects.", focus: [262, 534, 680, 294] },
     ],
     alt: "A Postgres database on roll: a day of queries, its compute over the same day, three branches and the month's spend",
   },
@@ -63,7 +63,7 @@ export const SHOTS = {
     beats: [
       { title: "An app you can read", body: "Its requests, its instances, every deploy and what it cost, on one page." },
       { title: "Instances follow the traffic", body: "Three for the evening, one through the night. An app nobody visits sleeps.", focus: [262, 314, 1062, 114] },
-      { title: "One live, the rest kept", body: "Every deploy is kept. A rollback runs an old image again, without a rebuild.", focus: [262, 464, 544, 378] },
+      { title: "One live, the rest kept", body: "The last ten. An old one goes back online without being built again.", focus: [262, 464, 544, 378] },
     ],
     alt: "A web app on roll: a day of requests, its instances, its deployments with a button to roll back, and the month's spend",
   },

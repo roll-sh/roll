@@ -59,9 +59,10 @@ const TOUCHES = ["pointerdown", "keydown", "input"] as const;
 /**
  * Plays a scene once by itself, `after` ms into being looked at, and never once somebody has touched
  * it. `touched` hears about that touch, for a scene that has to let go of what it was showing.
+ * `share` is how much of it has to be on screen first.
  */
-export function useByItself(el: RefObject<HTMLElement | null>, after: number, show: () => void, touched?: () => void) {
-  const on = useOnScreen(el, 0.6);
+export function useByItself(el: RefObject<HTMLElement | null>, after: number, show: () => void, touched?: () => void, share = 0.6) {
+  const on = useOnScreen(el, share);
   const over = useRef(false);
   const latest = useRef({ show, touched });
   latest.current = { show, touched };

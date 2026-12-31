@@ -15,39 +15,6 @@ export interface Snippet {
 }
 
 export const SNIPPETS: Record<string, Snippet[]> = {
-  // README.md, Postgres. `roll db url <project> [branch]`; `--at` is RFC 3339 or unix seconds.
-  postgres: [
-    {
-      label: "psql",
-      lang: "sh",
-      code: `roll db create shop
-psql "$(roll db url shop)"
-
-# a branch of it, as it was this morning
-roll db branch shop dev --at 2026-11-28T09:00:00Z
-psql "$(roll db url shop dev)"`,
-    },
-    {
-      label: "Node",
-      lang: "ts",
-      code: `import pg from "pg";
-
-// DATABASE_URL="$(roll db url shop)"
-const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
-await db.connect();
-
-const { rows } = await db.query("select count(*) from orders");`,
-    },
-    {
-      label: "Python",
-      lang: "py",
-      code: `import os, psycopg
-
-# DATABASE_URL="$(roll db url shop)"
-with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-    print(db.execute("select count(*) from orders").fetchone())`,
-    },
-  ],
   // README.md, NoSQL. `roll nosql connect` prints the driver snippet with the host and credentials.
   nosql: [
     {
@@ -172,28 +139,6 @@ conn = pika.BlockingConnection(pika.URLParameters(os.environ["AMQP_URL"]))
 ch = conn.channel()
 
 ch.basic_publish(exchange="", routing_key="orders", body=b'{"id":1042}')`,
-    },
-  ],
-  // docs/apps/README.md: `roll up`, `roll logs`, `roll apps rollback`, roll.toml's `[app]`.
-  apps: [
-    {
-      label: "roll up",
-      lang: "sh",
-      code: `cd my-app
-roll up          # detects the build, deploys it, prints the URL
-roll logs
-
-# put an earlier deployment live again, without a rebuild
-roll apps rollback dep_7c1d`,
-    },
-    {
-      label: "roll.toml",
-      lang: "toml",
-      code: `# optional: the build is detected without it
-[app]
-build = "pnpm build"
-start = "node dist/server.js"
-health_path = "/health"`,
     },
   ],
   // docs/previews.md, and docs/code/README.md for roll.toml's `[preview]`.

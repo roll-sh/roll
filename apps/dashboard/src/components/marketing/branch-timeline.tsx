@@ -14,8 +14,6 @@ interface Kind {
   parent: string;
   /** Branches from any point in its history (Postgres, Redis, Search); the rest branch from now. */
   pointInTime: boolean;
-  /** Measured time to a ready branch, where a doc gives one. */
-  ms?: number;
   note: string;
   caption: string;
   /** How it branches, in a few words, for the list. */
@@ -34,11 +32,10 @@ const KINDS: Kind[] = [
     name: "Postgres",
     parent: "shop",
     pointInTime: true,
-    ms: 205,
     note: "own endpoint · wakes on connect",
     how: "from any point in its history",
     cmd: (name, at) => `roll db branch shop ${name}${at ? ` --at ${rfc3339(at)}` : ""}`,
-    caption: "Postgres branches from now or any point in its history. 205 ms is a branch from a suspended parent, measured locally (README.md).",
+    caption: "Postgres branches from now or any point in its history.",
   },
   {
     id: "redis",
@@ -352,7 +349,7 @@ export function BranchTimeline({ product, className }: { product?: string; class
       forkH: now - (1 - at) * WINDOW,
       createdH: now,
       created: performance.now(),
-      readyMs: kind.ms ?? BEAT_MS,
+      readyMs: BEAT_MS,
       forkLabel: at === 1 ? "now" : clock(agoMs),
       at: at === 1 ? null : new Date(Date.now() - agoMs),
     };
@@ -422,7 +419,6 @@ export function BranchTimeline({ product, className }: { product?: string; class
                   <span className={`block text-[12px] lg:text-[14px] lg:font-medium lg:tracking-[-0.01em] ${on ? "text-fg" : "lg:text-muted"}`}>{k.name}</span>
                   <span className={`hidden text-[12.5px] leading-snug lg:mt-0.5 lg:block ${on ? "text-muted" : "text-subtle"}`}>{k.how}</span>
                 </span>
-                {k.ms && <span className={`hidden font-mono text-[11px] tabular-nums lg:mt-0.5 lg:block ${on ? "text-fg" : "text-subtle"}`}>{k.ms} ms</span>}
               </button>
             );
           })}
@@ -528,7 +524,6 @@ export function BranchTimeline({ product, className }: { product?: string; class
                 <span className="text-fg">{kind.cmd(newest.name, newest.at)}</span>
                 <span className="text-subtle">
                   → branch {newest.name}
-                  {kind.ms ? ` in ${kind.ms} ms` : ""}
                 </span>
               </>
             ) : (
@@ -565,11 +560,11 @@ function Ready({ branch, kind, reduced }: { branch: Branch; kind: Kind; reduced:
   }, [done]);
 
   if (!done) {
-    return <span className="text-accent tabular-nums">{kind.ms ? `${Math.round(elapsed)} ms` : "branching…"}</span>;
+    return <span className="text-accent tabular-nums">branching…</span>;
   }
   return (
     <span className="text-ok tabular-nums">
-      ready{kind.ms ? ` · ${kind.ms} ms` : ""}
+      ready
     </span>
   );
 }

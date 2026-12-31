@@ -1,17 +1,15 @@
 import type { ReactNode } from "react";
-import { AppsHero, PreviewsHero } from "./hero-build";
-import { NosqlHero, PostgresHero, SearchHero } from "./hero-data";
+import { PreviewsHero } from "./hero-build";
+import { NosqlHero, SearchHero } from "./hero-data";
 import { QueuesHero, StreamsHero } from "./hero-messaging";
 import { AccessHero, GatewayHero } from "./hero-platform";
 
 /** Each product's picture on its own page. A product without one shows its card's drawing instead. */
 export const HERO: Partial<Record<string, () => ReactNode>> = {
-  postgres: PostgresHero,
   nosql: NosqlHero,
   search: SearchHero,
   streams: StreamsHero,
   queues: QueuesHero,
-  apps: AppsHero,
   previews: PreviewsHero,
   access: AccessHero,
   gateway: GatewayHero,

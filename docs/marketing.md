@@ -164,8 +164,9 @@ A product's own page shows the same idea on a bigger sheet: `art/hero.tsx` maps 
 
 ## The product pages
 
-`/products/<slug>` is `routes/products/$product.tsx`: the sections in
-`components/marketing/product-page.tsx`, in this order. No two in a row share a composition, and
+Agents, Code, Secrets, Redis and Storage have a page of their own, and Postgres and Apps are built
+from the plain pages' kit (both below). Every other `/products/<slug>` is
+`routes/products/$product.tsx`: the sections in `components/marketing/product-page.tsx`, in this order. No two in a row share a composition, and
 each has one picture.
 
 | Section | Composition | Picture |
@@ -357,6 +358,42 @@ happens at its hour:
   day follows the theme. Every class starts with `td-`.
 - It plays once by itself if nobody touches it. Under reduced motion each scene shows how it ends.
 
+## The plain product pages
+
+`/products/postgres` and `/products/apps` (`components/marketing/plain/`) are the landing page's kind
+of page: a line in the middle of a sure first screen, the bots at work under it, the real dashboard,
+something big to play with, and an end as big as the start. They're put together from `kit.tsx`:
+
+| Piece | What it is |
+| --- | --- |
+| `PlainPage` | the root; `colour` is the page's one colour (`--pl-kind`: a kind's, or a bot's where the kind is grey) |
+| `Opening` | the first screen, with the page's own scene under it and `note` for what somebody has to know first |
+| `Part` | a section: its heading left, in the middle, or left with a big number on its right (`aside`) |
+| `Look` | the dashboard's picture with the tour's camera |
+| `Logos` | a row of things to pick from by their logo |
+| `Ending` | the last word, with `Heads` (the bots coming up from below) or anything else along the bottom |
+
+A page never takes all of them in the same order. The first screen is about that product and nothing
+else, and each page has things to do that no other has:
+
+| Postgres | What you do | Apps | What you do |
+| --- | --- | --- | --- |
+| three copies on the real table (`loose.tsx`) | let a bot loose on its copy | every version of a website (`versions.tsx`) | put an older one back online |
+| the week (`week.tsx`, `wall.ts`: a dot for every order) | drag back past the mistake, restore or copy | the folder (`folder.tsx`) | pick what's in it and run `roll up` |
+| the connection (`connect.tsx`) | run your own code, which wakes the database | the traffic (`traffic.tsx`, `walk.ts`) | draw a week and see its month's cost |
+| the end | | the end (`name.tsx`) | type your app's name |
+
+- They only say what somebody gets on roll.sh today. Postgres' `status` (`lib/marketing.ts`) says
+  under the buttons that it isn't open yet: delete that line when `ROLL_PG_TRIAL` goes. The price of
+  an hour is `APP_HOUR`, the free allowance `APPS_FREE_USD` (the stack's `AppsAccountUsd`). A wake takes
+  21 to 26 seconds there, so the page says about 25: change it when that does.
+- What `folder.tsx` shows is what `crates/apps-build` detects. Never write one from memory.
+- A scene plays once by itself if nobody touches it (`secrets-page/script.ts`) and moves only on screen
+  (`building/ticker.ts`). Under reduced motion the week and the website are shown put right.
+- Every class starts with `pl-` (`plain.css`). The gelato shop's website is black and white with the
+  theme, and the ice cream is its only colour: Friday's version is a mistake by its size and its
+  turns. The week people draw is grey, and lit where the bot walks.
+
 ## Screenshots and the tour
 
 - `apps/dashboard/scripts/marketing-shots` renders the real app at 1360×850 (3×) against made-up
@@ -438,7 +475,7 @@ can't push a section past a phone's width.
 
 ## Demos
 
-`branch-timeline`, `stream-flow` and `scale-sim` follow AGENTS.md's motion rules: canvas or SVG, paused
+`branch-timeline` and `stream-flow` follow AGENTS.md's motion rules: canvas or SVG, paused
 offscreen, a still frame under reduced motion. Each product page frames its demo in “Try it”.
 
 - `branch-timeline`: what can branch and how, main's history with branches forking from where it

@@ -11,7 +11,6 @@ import { CodePanel } from "./code-panel";
 import { CountUp, Reveal } from "./fx";
 import { useInView } from "./in-view";
 import { EYEBROW, H2, WRAP } from "./layout";
-import { ScaleSim } from "./scale-sim";
 import { Scene, Versus } from "./scene";
 import { Tour } from "./shot";
 import { shotFor } from "./shots";
@@ -197,7 +196,6 @@ export function ProductDashboard({ p }: { p: Product }) {
 /** Each product's interactive picture, and the line that introduces it. */
 const DEMOS: Record<NonNullable<Product["visual"]>, { title: string; lede: string; render: (p: Product) => ReactNode }> = {
   branch: { title: "Branch it yourself", lede: "Hover main's history and click to branch from that moment. The command under it is the one you'd run.", render: (p) => <BranchTimeline product={p.slug} /> },
-  zero: { title: "Scale to zero", lede: "Send it a request, then leave it alone for a few seconds, and watch what it bills against a server that never sleeps.", render: () => <ScaleSim /> },
   stream: { title: "A topic, live", lede: "Choose how many producers to run and watch the consumers keep up. The steps under it point at each part.", render: () => <StreamFlow /> },
 };
 

@@ -1,82 +1,9 @@
 import { Database, GitPullRequest, HardDrive, Rocket, Zap, type LucideIcon } from "lucide-react";
-import { Art, Beacon, Chip, Dither, Glyph, T, Tile, flow } from "./kit";
+import { Art, Beacon, Glyph, T, Tile, flow } from "./kit";
 
 /** The pictures on the build-and-run products' own pages (see hero-data.tsx for the rules). */
 const W = 560;
 const H = 400;
-
-const BURST_1 = [16, 30, 46, 62, 78, 70, 84, 66, 76, 58, 68, 48, 56, 38, 44, 28, 20, 12];
-const BURST_2 = [8, 18, 30, 46, 60, 74, 66, 82, 72, 90, 80, 94, 86, 98, 88, 96, 84, 92, 86];
-
-/** Apps: a push becomes a deployment that's kept, and its instances follow the requests: to zero, and back. */
-export function AppsHero() {
-  return (
-    <Art w={W} h={H}>
-      <g transform="translate(0 24)">
-        <Chip x={16} y={12} w={76}>
-          git push
-        </Chip>
-        <path d="M92,23 H124" className="stroke-subtle" strokeDasharray="3 4" {...flow(1.4, 7)} />
-        <Chip x={124} y={12} w={100}>
-          build 11.8 s
-        </Chip>
-        <path d="M224,23 H256" className="stroke-subtle" strokeDasharray="3 4" {...flow(1.4, 7)} />
-        <Chip x={256} y={12} w={92} tone="fg" line="stroke-fg">
-          dep_7c1e
-        </Chip>
-        <rect x={376} y={12} width={80} height={22} rx={11} strokeDasharray="3 3" className="stroke-line-2" />
-        <T x={416} y={26.5} tone="faint" anchor="middle" size={9.5}>
-          dep_7c1d
-        </T>
-        <rect x={464} y={12} width={80} height={22} rx={11} strokeDasharray="3 3" className="stroke-line-2" />
-        <T x={504} y={26.5} tone="faint" anchor="middle" size={9.5}>
-          dep_7c1c
-        </T>
-        <T x={544} y={52} tone="faint" anchor="end" size={8.5}>
-          kept: a rollback runs one again
-        </T>
-        <T x={302} y={52} tone="muted" anchor="middle" size={8.5}>
-          live
-        </T>
-
-        <path d="M16,76 H544" className="stroke-line" />
-        <T x={16} y={102} tone="faint" size={8.5}>
-          instances
-        </T>
-        <path d="M16,126 H150 V156 H200 V186" className="stroke-muted" />
-        <path d="M200,186 H350" className="stroke-subtle" strokeDasharray="3 4" />
-        <path d="M350,186 V156 H420 V126 H560" className="stroke-fg" />
-        <T x={22} y={120} tone="muted">
-          2
-        </T>
-        <T x={428} y={120} tone="muted">
-          2
-        </T>
-        <T x={275} y={178} tone="subtle" anchor="middle">
-          0 · asleep
-        </T>
-        <Beacon cx={350} cy={186} />
-        <T x={360} y={204} tone="accent" size={8.5}>
-          resumes in 13 ms
-        </T>
-
-        <path d="M16,330 H560" className="stroke-line-2" />
-        {BURST_1.map((h, i) => (
-          <Dither key={i} x={21 + i * 10} y={330 - h} width={7} height={h} level={50} />
-        ))}
-        {BURST_2.map((h, i) => (
-          <Dither key={i} x={353 + i * 10} y={330 - h} width={7} height={h} level={75} />
-        ))}
-        <T x={16} y={350} tone="faint" size={8.5}>
-          requests
-        </T>
-        <T x={275} y={322} tone="faint" anchor="middle" size={8.5}>
-          idle: nothing billed
-        </T>
-      </g>
-    </Art>
-  );
-}
 
 const STACK: { icon: LucideIcon; dx: number }[] = [
   { icon: Rocket, dx: 34 },
