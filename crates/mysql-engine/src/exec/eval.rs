@@ -167,7 +167,8 @@ impl Scope<'_> {
                 }
                 let v = self.keep(v);
                 self.shows = true;
-                self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()))?;
+                let kept = crate::statement::kept_type(v.clone(), value.ty.clone(), self.env);
+                self.user_vars.insert(name.clone(), kept)?;
                 v
             }
             // NULL unless one side decides. A side that decides ends it: the rest isn't evaluated.

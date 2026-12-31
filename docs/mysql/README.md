@@ -263,6 +263,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   value could be another one: an expression of a TIMESTAMP, with `/` or with `WEEK(d)`, and tables on the side of an
   outer join that may be missing. It can be made all the same; a DATETIME column, or a generated column that the query
   names, is the way to have those served.
+- A generated column, virtual or stored, is worked out when its row is written, with the settings of the session that writes it (`sql_mode`,
+  `div_precision_increment`, `lc_time_names`, the time zone), and kept with the row. So its index always has what the table has. MySQL works a virtual one out
+  again for each reader, and its index can keep entries that are no row's any more. (An `UPDATE` of any column works all of them out anew here.)
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
 - `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
@@ -1006,7 +1009,7 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 
 **A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
 a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
-characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
+characters it needs, where MySQL cuts the exponent's last digit off and warns, or says nothing (`CONCAT(MAX(d) OVER ())`). What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
 column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
 
 One that lies in the middle of its two shortest texts has the one with the even last digit, as there: 4208670871.23828125 is
@@ -1021,6 +1024,9 @@ the 24 characters of its column. Two differ:
 |---|---|---|
 | `IF(id > 0, g, f)` and CASE with a FLOAT and a DOUBLE or DECIMAL | the digits of whichever was taken | a DOUBLE's |
 | `IF(1, f, 0)` out of a derived table with DISTINCT | 24 characters | 22 |
+
+Of the older forms, FLOAT(8,2) and ZEROFILL, a function keeps less than there: IF, CASE and NULLIF of a number with ZEROFILL are written without the zeros, and a FLOAT(8,2) or
+DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, where MySQL stores 19.989999771118164.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a

@@ -34,4 +34,18 @@ SELECT IFNULL(g, 1) FROM n UNION ALL SELECT 'x' FROM n ORDER BY 1;
 CREATE TABLE c AS SELECT IFNULL(g, 1) a, COALESCE(g) b, IF(1, f, 0) c, NULLIF(g, 1) d, MAX(g) e, CONCAT(IFNULL(g, 1)) h FROM n GROUP BY g, f;
 SHOW CREATE TABLE c;
 SELECT a, b, d, CONCAT(a), CONCAT(b), CONCAT(c), h FROM c ORDER BY c;
+-- A window's numbers come out of a table: they have a column's text again.
+SELECT id, CONCAT(MAX(g) OVER ()), CONCAT(MAX(f) OVER (ORDER BY id)), CONCAT(LAG(IFNULL(g, 1)) OVER (ORDER BY id)), CONCAT(FIRST_VALUE(IFNULL(g, 1)) OVER (ORDER BY id)), CONCAT(FIRST_VALUE(g) OVER (ORDER BY id)), CONCAT(SUM(g) OVER (ORDER BY id)) FROM n ORDER BY id;
+SELECT CONCAT(MAX(IF(id > 0, f, 1))), CONCAT(MIN(IF(id > 0, f, 1))), CONCAT(MIN(IF(id > 0, g, 1))), CONCAT(MIN(CASE WHEN id > 0 THEN f END)), CONCAT(IFNULL(IF(id > 5, 1, f), 1)), MIN(IF(id > 0, f, 1)) FROM n GROUP BY id ORDER BY id;
+-- A user variable keeps the number, however it was set.
+SELECT @u := IF(id > 0, f, 1), CONCAT(@u) FROM n WHERE id = 1;
+SELECT CONCAT(@u), @u;
+SELECT @w := g, CONCAT(@w) FROM n WHERE id = 1;
+SELECT @p := 19.99e0, CONCAT(@p), @p + 1, LENGTH(@p), @p LIKE '19.9%', IFNULL(@p, 'x'), @q := 2.50, CONCAT(@q), @r := 7, CONCAT(@r) FROM n WHERE id = 1;
+SELECT @s := 'x', CONCAT(@s), @s := f, CONCAT(@s), @s = f, CONCAT(@w := f) FROM n ORDER BY id;
+SELECT CONCAT(@w), @w;
+SELECT @x := IFNULL(g, 1) FROM n WHERE id = 1;
+SELECT CONCAT(@x);
+SET @y = (SELECT g FROM n WHERE id = 1);
+SELECT CONCAT(@y), @y;
 DROP TABLE n, k, t, c;

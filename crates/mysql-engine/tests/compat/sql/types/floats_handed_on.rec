@@ -272,5 +272,104 @@
   19.99 | 19.99 | 19.99 | 19.99 | 19.99 | -1.2345678901234567e-100 | 19.989999771118164
   1234570 | 1234570 | 1234570 | 1234570 | 1234570 | 0.1 | 1234567
   rows 2
+>>> 712ab433 s1 SELECT id, CONCAT(MAX(g) OVER ()), CONCAT(MAX(f) OVER (ORDER BY id)), CONCAT(LAG(IFNULL(g, 1)) OVER 
+# id long(11) charset 63 not_null no_default_value from test.n
+# CONCAT(MAX(g) OVER ()) var_string(48) charset 255
+# CONCAT(MAX(f) OVER (ORDER BY id)) var_string(88) charset 255
+# CONCAT(LAG(IFNULL(g, 1)) OVER (ORDER BY id)) var_string(92) charset 255
+# CONCAT(FIRST_VALUE(IFNULL(g, 1)) OVER (ORDER BY id)) var_string(92) charset 255
+# CONCAT(FIRST_VALUE(g) OVER (ORDER BY id)) var_string(48) charset 255
+# CONCAT(SUM(g) OVER (ORDER BY id)) var_string(88) charset 255
+  = id | CONCAT(MAX(g) OVER ()) | CONCAT(MAX(f) OVER (ORDER BY id)) | CONCAT(LAG(IFNULL(g, 1)) OVER (ORDER BY id)) | CONCAT(FIRST_VALUE(IFNULL(g, 1)) OVER (ORDER BY id)) | CONCAT(FIRST_VALUE(g) OVER (ORDER BY id)) | CONCAT(SUM(g) OVER (ORDER BY id))
+  1 | 1234570 | -1.2345678901234567e-1 | \N | 19.99 | 19.99 | 19.989999771118164
+  2 | 1234570 | 0.1 | 19.99 | 19.99 | 19.99 | 1234586.9899997711
+  rows 2
+>>> 858a2114 s1 SELECT CONCAT(MAX(IF(id > 0, f, 1))), CONCAT(MIN(IF(id > 0, f, 1))), CONCAT(MIN(IF(id > 0, g, 1))), 
+# CONCAT(MAX(IF(id > 0, f, 1))) var_string(88,31) charset 255
+# CONCAT(MIN(IF(id > 0, f, 1))) var_string(88,31) charset 255
+# CONCAT(MIN(IF(id > 0, g, 1))) var_string(92,31) charset 255
+# CONCAT(MIN(CASE WHEN id > 0 THEN f END)) var_string(88,31) charset 255
+# CONCAT(IFNULL(IF(id > 5, 1, f), 1)) var_string(88,31) charset 255
+# MIN(IF(id > 0, f, 1)) double(23,31) charset 63 binary
+  = CONCAT(MAX(IF(id > 0, f, 1))) | CONCAT(MIN(IF(id > 0, f, 1))) | CONCAT(MIN(IF(id > 0, g, 1))) | CONCAT(MIN(CASE WHEN id > 0 THEN f END)) | CONCAT(IFNULL(IF(id > 5, 1, f), 1)) | MIN(IF(id > 0, f, 1))
+  -1.23456789012346e-100 | -1.23456789012346e-100 | 19.989999771118164 | -1.23456789012346e-100 | -1.23456789012346e-100 | -1.2345678901234567e-100
+  0.1 | 0.1 | 1234567 | 0.1 | 0.1 | 0.1
+  rows 2
+>>> 3020526a s1 SELECT @u := IF(id > 0, f, 1), CONCAT(@u) FROM n WHERE id = 1
+# @u := IF(id > 0, f, 1) double(23,31) charset 63 binary
+# CONCAT(@u) long_blob(67108864,31) charset 255
+  = @u := IF(id > 0, f, 1) | CONCAT(@u)
+  -1.2345678901234567e-100 | -1.23456789012346e-100
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 17c2f7d9 s1 SELECT CONCAT(@u), @u
+# CONCAT(@u) var_string(88,31) charset 255
+# @u double(23,31) charset 63 binary
+  = CONCAT(@u) | @u
+  -1.23456789012346e-100 | -1.2345678901234567e-100
+  rows 1
+>>> b52b3db9 s1 SELECT @w := g, CONCAT(@w) FROM n WHERE id = 1
+# @w := g double(23,31) charset 63 binary
+# CONCAT(@w) long_blob(67108864,31) charset 255
+  = @w := g | CONCAT(@w)
+  19.989999771118164 | 19.989999771118164
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 1d39d68e s1 SELECT @p := 19.99e0, CONCAT(@p), @p + 1, LENGTH(@p), @p LIKE '19.9%', IFNULL(@p, 'x'), @q := 2.50, 
+# @p := 19.99e0 double(23,31) charset 63 not_null binary
+# CONCAT(@p) long_blob(67108864,31) charset 255
+# @p + 1 double(23,31) charset 63 binary
+# LENGTH(@p) longlong(10) charset 63 binary
+# @p LIKE '19.9%' longlong(1) charset 63 binary
+# IFNULL(@p, 'x') long_blob(268435440,31) charset 255 not_null
+# @q := 2.50 newdecimal(5,2) charset 63 not_null binary
+# CONCAT(@q) long_blob(67108864,31) charset 255
+# @r := 7 longlong(2) charset 63 not_null binary
+# CONCAT(@r) long_blob(67108864,31) charset 255
+  = @p := 19.99e0 | CONCAT(@p) | @p + 1 | LENGTH(@p) | @p LIKE '19.9%' | IFNULL(@p, 'x') | @q := 2.50 | CONCAT(@q) | @r := 7 | CONCAT(@r)
+  19.99 | 19.99 | 20.99 | 5 | 1 | 19.99 | 2.50 | 2.50 | 7 | 7
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> cf92231b s1 SELECT @s := 'x', CONCAT(@s), @s := f, CONCAT(@s), @s = f, CONCAT(@w := f) FROM n ORDER BY id
+# @s := 'x' var_string(4,31) charset 255 not_null
+# CONCAT(@s) long_blob(67108864,31) charset 255
+# @s := f double(23,31) charset 63 binary
+# CONCAT(@s) long_blob(67108864,31) charset 255
+# @s = f longlong(1) charset 63 binary
+# CONCAT(@w := f) var_string(88,31) charset 255
+  = @s := 'x' | CONCAT(@s) | @s := f | CONCAT(@s) | @s = f | CONCAT(@w := f)
+  x | x | -1.2345678901234567e-100 | -1.23456789012346e-100 | 1 | -1.23456789012346e-100
+  x | x | 0.1 | 0.1 | 1 | 0.1
+  rows 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> fb9b8a19 s1 SELECT CONCAT(@w), @w
+# CONCAT(@w) var_string(88,31) charset 255
+# @w double(23,31) charset 63 binary
+  = CONCAT(@w) | @w
+  0.1 | 0.1
+  rows 1
+>>> f9b63a84 s1 SELECT @x := IFNULL(g, 1) FROM n WHERE id = 1
+# @x := IFNULL(g, 1) double(23,31) charset 63 not_null binary
+  = @x := IFNULL(g, 1)
+  19.989999771118164
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 06b4bb47 s1 SELECT CONCAT(@x)
+# CONCAT(@x) var_string(88,31) charset 255
+  = CONCAT(@x)
+  19.989999771118164
+  rows 1
+>>> d75cbc9e s1 SET @y = (SELECT g FROM n WHERE id = 1)
+  ok 0
+>>> 8b491c91 s1 SELECT CONCAT(@y), @y
+# CONCAT(@y) var_string(88,31) charset 255
+# @y double(23,31) charset 63 binary
+  = CONCAT(@y) | @y
+  19.989999771118164 | 19.989999771118164
+  rows 1
 >>> b1e2e0b9 s1 DROP TABLE n, k, t, c
   ok 0
