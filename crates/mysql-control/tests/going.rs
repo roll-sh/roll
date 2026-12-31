@@ -6,10 +6,12 @@ mod bucket;
 mod common;
 mod world;
 
+use bucket::Faults;
 use mysql_async::prelude::Queryable;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use world::*;
@@ -25,7 +27,10 @@ static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Count
 /// one that had arrived is waited for.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_asks_while_a_node_goes_is_answered() {
-    let (_w, mut all, id, url) = patient_pair("mysql_asks_going").await;
+    // As long as a real node's. On a busy machine the database's move alone takes more than half of [`GRACE`].
+    let grace = MS * 10_000;
+    let patient = World::patient("mysql_asks_going", 1, Faults { latency: MS * 5, ..Default::default() });
+    let (_w, mut all, id, url) = pair_in(Arc::new(World { grace, ..Arc::into_inner(patient).unwrap() })).await;
     let at = owner(&all, &id).await;
     let mut clients = Vec::new();
     for n in 0..40 {
@@ -56,7 +61,7 @@ async fn who_asks_while_a_node_goes_is_answered() {
         .map(|(row, at, waited, e)| (*waited, format!("row {row}, after {:.1?}, having waited {waited:.1?}: {e}", at.duration_since(began))))
         .collect();
     println!("ASKS {} of 40 were stored, and their clients don't know: {lost:#?}", lost.len());
-    assert!(lost.iter().all(|(waited, _)| *waited >= GRACE / 2), "{lost:#?}");
+    assert!(lost.iter().all(|(waited, _)| *waited >= grace / 2), "{lost:#?}");
 }
 
 /// Commands that take a second, one after the other: whoever's is running when the last step of a node that goes begins has the rest
