@@ -2037,34 +2037,44 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, database
         }
         // The edge's delay came out of the same time: the task is killed at a fixed one.
         let timeout = timeout.saturating_sub(started.elapsed()).max(std::time::Duration::from_secs(30));
-        match code {
-            // roll code stops its own duties too.
-            Some(c) if c.code.cluster().is_some() => {
-                info!(timeout_s = timeout.as_secs(), "roll code: draining this node");
-                c.code.drain(timeout).await;
-                info!("roll code: drained");
-            }
-            _ => {
-                info!(timeout_s = timeout.as_secs(), "draining this node");
-                cluster.drain(timeout).await;
-                info!("drained");
-            }
-        }
-        // Behind the edge, clients of queues and of roll mysql are the edge's connections served here: both
-        // close them gradually (they reconnect to other nodes) before the edge closes what's left.
-        if args.edge.enabled {
-            let of_queues = async {
-                if let Some(q) = queues {
-                    q.close_clients(grace()).await;
+        // Until this node's clients are gone, the others know it: the owner of a database ends what comes by a node that isn't there.
+        let stay = cluster.stay();
+        let drained = async {
+            match code {
+                // roll code stops its own duties too.
+                Some(c) if c.code.cluster().is_some() => {
+                    info!(timeout_s = timeout.as_secs(), "roll code: draining this node");
+                    c.code.drain(timeout).await;
+                    info!("roll code: drained");
                 }
-            };
-            let of_databases = async {
-                if let Some(d) = databases {
-                    d.close_clients(grace()).await;
+                _ => {
+                    info!(timeout_s = timeout.as_secs(), "draining this node");
+                    cluster.drain(timeout).await;
+                    info!("drained");
                 }
-            };
-            tokio::join!(of_queues, of_databases);
-        }
+            }
+        };
+        // Behind the edge, clients of queues and of roll mysql are the edge's connections served here:
+        // both close them gradually (they reconnect to other nodes), once every queue and database is
+        // another node's. The edge itself lets the clients go that it only carries.
+        let clients = async {
+            cluster.handed_over().await;
+            if args.edge.enabled {
+                let of_queues = async {
+                    if let Some(q) = queues {
+                        q.close_clients(grace()).await;
+                    }
+                };
+                let of_databases = async {
+                    if let Some(d) = databases {
+                        d.close_clients(grace()).await;
+                    }
+                };
+                tokio::join!(of_queues, of_databases, edge::clients_went());
+            }
+            drop(stay);
+        };
+        tokio::join!(drained, clients);
     };
     let edge = edge::stopping(products, handover, timeout).await;
     if clustered && !edge && !handover {

@@ -1,0 +1,456 @@
+//! How the edge of a node that leaves lets go of the clients of a protocol it only carries (Redis, Postgres):
+//! each at a moment when it waits for nothing, one after the other, instead of all at once and in the middle of a command.
+//!
+//! The edge knows none of these protocols, only who spoke last. Once the listeners stopped accepting ([`Drain::refusing`]),
+//! a client goes when the last that moved on its connection was an answer to it, all of it written, and nothing came from it
+//! since for a while. To whoever serves the connection it looks as if the client had left: it reads its end, and the other
+//! side, if there is one, ends in order. To the client it's an orderly end of the TLS stream and of the connection.
+//!
+//! - Clients begin to go spread over [`SPREAD`], so that they don't all connect again in one moment.
+//! - Each has to be quiet for [`QUIET`]'s times, shorter the longer it is asked for: one that sends its next command a few
+//!   milliseconds after an answer goes too.
+//! - Who waits for an answer all the time (a blocking read, a stream of pipelined commands) stays until the edge closes what's
+//!   left ([`Drain::closing`]), and is cut there. The stop gives them [`GO`].
+//!
+//! Right before it ends one, it looks at the socket once more for a command that is there and hasn't been read. One that is
+//! still on its way then was never passed on: its client hears an end instead of an answer.
+//!
+//! Not for a protocol whose clients have several requests on one connection at once (Kafka, CQL): there an answer doesn't say that
+//! nothing is waited for.
+//!
+//! What it can't see: an answer that takes a break longer than that in the middle, an open transaction, a second command on
+//! the same connection that is still being worked on (a Redis client that many callers share). For those it is as it was before, a connection that ends.
+
+use crate::drain::{Client, Drain};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker, ready};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::time::{Instant, Sleep};
+
+/// Over so long the clients of a node that leaves begin to go.
+const SPREAD: Duration = Duration::from_secs(5);
+
+/// How long a client has to be quiet to go: from its turn on, for so long at a time; the last for good.
+const QUIET: [(Duration, Duration); 3] =
+    [(Duration::from_secs(1), Duration::from_millis(50)), (Duration::from_secs(1), Duration::from_millis(10)), (Duration::MAX, Duration::from_millis(3))];
+
+/// How long a stop waits for clients to go. Longer than [`SPREAD`] and the first steps of [`QUIET`]; as long as the queues'
+/// clients get, which go beside it (rolld's `stop`).
+pub(crate) const GO: Duration = Duration::from_secs(10);
+
+/// How long a client gets to close its side too, once its connection was ended. What it still sends in that time is read and
+/// dropped: a socket closed over it would answer with a reset, which can take the last answer from the client.
+const GOODBYE: Duration = Duration::from_secs(1);
+
+/// A stream that can say whether something has come on its socket that nobody has read.
+pub trait Unread {
+    fn unread(&self) -> bool;
+}
+
+impl Unread for tokio_rustls::server::TlsStream<TcpStream> {
+    fn unread(&self) -> bool {
+        // (Whatever the runtime last heard of the socket: the kernel is asked.)
+        let mut b = [std::mem::MaybeUninit::uninit()];
+        matches!(socket2::SockRef::from(self.get_ref().0).peek(&mut b), Ok(n) if n > 0)
+    }
+}
+
+/// A client's connection, which ends as the module says once its node leaves. Otherwise it is `S`.
+pub struct Leaving<S> {
+    io: S,
+    /// `None`: whoever serves it ends it (the queues tell their clients in their own protocol).
+    turn: Option<Box<Turn>>,
+}
+
+struct Turn {
+    /// Counted as long as it is here.
+    client: Client,
+    /// Returns when the listeners stopped accepting; then when the edge closes what's left.
+    phase: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// Its place in [`SPREAD`], and once the listeners stopped, the moment.
+    place: Duration,
+    begins: Option<Instant>,
+    /// When something last moved, and whether that was an answer, all of it.
+    moved: Instant,
+    answered: bool,
+    timer: Pin<Box<Sleep>>,
+    /// Who reads, and is told of the phase: an answer written by another task makes it look again.
+    reader: Option<Waker>,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Open,
+    /// The end is being sent: TLS's close_notify, then the socket's.
+    Ending,
+    /// The client is read until it closes too.
+    Ended,
+    Over,
+}
+
+impl<S> Leaving<S> {
+    /// `io`, a client's connection, on a node with `drain`. `waits`: it goes at a quiet moment.
+    pub(crate) fn new(io: S, drain: &Drain, waits: bool) -> Self {
+        let turn = waits.then(|| {
+            let d = drain.clone();
+            Box::new(Turn {
+                client: drain.client(),
+                phase: Box::pin(async move { d.clients_turn().await }),
+                place: SPREAD.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX)),
+                begins: None,
+                moved: Instant::now(),
+                // (It has asked nothing yet, and its first command may be on its way.)
+                answered: false,
+                timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+                reader: None,
+                stage: Stage::Open,
+            })
+        });
+        Self { io, turn }
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.io
+    }
+}
+
+impl Turn {
+    /// Nothing is there to read: whether the client is to go now. If not, whoever reads is woken when to ask again.
+    fn is_now(&mut self, cx: &mut Context<'_>) -> bool {
+        let same = self.reader.as_ref().is_some_and(|w| w.will_wake(cx.waker()));
+        if !same {
+            self.reader = Some(cx.waker().clone());
+        }
+        if self.begins.is_none() {
+            // (At every read of every client, so without the drain's lock once it's known whom to wake.)
+            if !self.client.is_refused() && (same || self.phase.as_mut().poll(cx).is_pending()) {
+                return false;
+            }
+            let drain = self.client.drain().clone();
+            self.begins = Some(drain.refused_at().unwrap_or_else(Instant::now) + self.place);
+            self.phase = Box::pin(async move { drain.closing().await });
+        }
+        // The edge closes what's left: at least it ends in order. (Once that has come, the phase isn't asked again.)
+        if self.client.is_over() || self.phase.as_mut().poll(cx).is_ready() {
+            return true;
+        }
+        let (now, begins) = (Instant::now(), self.begins.expect("set above"));
+        let next = if now < begins {
+            begins
+        } else if !self.answered {
+            // It waits for an answer. When that is written, this is asked again.
+            return false;
+        } else {
+            let (quiet, until) = quiet_at(now - begins);
+            if now - self.moved >= quiet {
+                return true;
+            }
+            until.map_or(self.moved + quiet, |u| (self.moved + quiet).min(begins + u))
+        };
+        self.timer.as_mut().reset(next);
+        if self.timer.as_mut().poll(cx).is_ready() {
+            cx.waker().wake_by_ref();
+        }
+        false
+    }
+
+    /// `n` of `of` bytes for the client were written.
+    fn wrote(&mut self, n: usize, of: usize) {
+        self.moved = Instant::now();
+        self.answered = n == of;
+        if self.begins.is_some()
+            && let Some(reader) = &self.reader
+        {
+            reader.wake_by_ref();
+        }
+    }
+
+    fn go(&mut self, stage: Stage) {
+        self.stage = stage;
+        if stage == Stage::Ending {
+            self.client.went();
+            self.timer.as_mut().reset(Instant::now() + GOODBYE);
+        }
+    }
+}
+
+/// How quiet a client has to be `after` its turn came, and when that changes.
+fn quiet_at(after: Duration) -> (Duration, Option<Duration>) {
+    let mut until = Duration::ZERO;
+    for (lasts, quiet) in QUIET {
+        until = until.saturating_add(lasts);
+        if after < until {
+            return (quiet, (lasts != Duration::MAX).then_some(until));
+        }
+    }
+    (QUIET[QUIET.len() - 1].1, None)
+}
+
+fn over() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "this node leaves, and has ended the client's connection")
+}
+
+impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let Self { io, turn } = &mut *self;
+        let Some(turn) = turn else { return Pin::new(io).poll_read(cx, out) };
+        loop {
+            match turn.stage {
+                // Nothing is taken any more that might not be done.
+                Stage::Open if turn.client.is_over() => turn.go(Stage::Ending),
+                Stage::Open => {
+                    let had = out.filled().len();
+                    let read = Pin::new(&mut *io).poll_read(cx, out);
+                    if read.is_ready() {
+                        if out.filled().len() > had {
+                            (turn.moved, turn.answered) = (Instant::now(), false);
+                        }
+                        return read;
+                    }
+                    if !turn.is_now(cx) {
+                        return Poll::Pending;
+                    }
+                    if !turn.client.is_over() && io.unread() {
+                        // (The runtime tells of it any moment, and then it's read.)
+                        turn.timer.as_mut().reset(Instant::now() + Duration::from_millis(1));
+                        if turn.timer.as_mut().poll(cx).is_ready() {
+                            cx.waker().wake_by_ref();
+                        }
+                        return Poll::Pending;
+                    }
+                    turn.go(Stage::Ending);
+                }
+                // (What was written before goes first. A client that takes nothing holds this up no longer than the goodbye.)
+                Stage::Ending => {
+                    if Pin::new(&mut *io).poll_shutdown(cx).is_pending() {
+                        ready!(turn.timer.as_mut().poll(cx));
+                    }
+                    turn.go(Stage::Ended);
+                }
+                Stage::Ended => {
+                    if Instant::now() >= turn.timer.deadline() {
+                        turn.go(Stage::Over);
+                        continue;
+                    }
+                    let mut dropped = [0; 1024];
+                    let mut dropped = ReadBuf::new(&mut dropped);
+                    match Pin::new(&mut *io).poll_read(cx, &mut dropped) {
+                        Poll::Ready(Ok(())) if !dropped.filled().is_empty() => {}
+                        Poll::Ready(_) => turn.go(Stage::Over),
+                        Poll::Pending => {
+                            ready!(turn.timer.as_mut().poll(cx));
+                            turn.go(Stage::Over);
+                        }
+                    }
+                }
+                Stage::Over => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Leaving<S> {
+    fn write(&mut self, cx: &mut Context<'_>, of: usize, write: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if self.turn.as_ref().is_some_and(|t| t.stage != Stage::Open) {
+            return Poll::Ready(Err(over()));
+        }
+        let wrote = write(Pin::new(&mut self.io), cx);
+        if let Some(turn) = &mut self.turn {
+            match &wrote {
+                Poll::Ready(Ok(n)) => turn.wrote(*n, of),
+                // The client doesn't take it yet.
+                Poll::Pending => turn.answered = false,
+                Poll::Ready(Err(_)) => {}
+            }
+        }
+        wrote
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Leaving<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        self.write(cx, b.len(), |io, cx| io.poll_write(cx, b))
+    }
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let of = bufs.iter().map(|b| b.len()).sum();
+        self.write(cx, of, |io, cx| io.poll_write_vectored(cx, bufs))
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.turn {
+            Some(t) if t.stage != Stage::Open => Poll::Ready(Ok(())),
+            _ => Pin::new(&mut self.io).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.turn {
+            Some(t) if t.stage != Stage::Open => Poll::Ready(Ok(())),
+            _ => Pin::new(&mut self.io).poll_shutdown(cx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    /// A client's connection in memory, whose socket may have something that nobody has read yet.
+    struct Mem(DuplexStream, Arc<AtomicBool>);
+
+    impl Unread for Mem {
+        fn unread(&self) -> bool {
+            self.1.load(Ordering::SeqCst)
+        }
+    }
+    impl AsyncRead for Mem {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, out)
+        }
+    }
+    impl AsyncWrite for Mem {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, b)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    fn pair(drain: &Drain) -> (Leaving<Mem>, DuplexStream, Arc<AtomicBool>) {
+        let (near, far) = tokio::io::duplex(1 << 10);
+        let unread = Arc::new(AtomicBool::new(false));
+        (Leaving::new(Mem(near, unread.clone()), drain, true), far, unread)
+    }
+
+    /// A client that asked for something and has its answer.
+    async fn had_an_answer(drain: &Drain) -> (Leaving<Mem>, DuplexStream, Arc<AtomicBool>) {
+        let (mut io, mut client, unread) = pair(drain);
+        client.write_all(b"?").await.unwrap();
+        io.read_u8().await.unwrap();
+        io.write_all(b"!").await.unwrap();
+        client.read_u8().await.unwrap();
+        (io, client, unread)
+    }
+
+    /// Stops a drain whose products have nothing to do; how long that took.
+    async fn stop(drain: Drain) -> Duration {
+        let began = Instant::now();
+        drain.stop(Duration::ZERO, Duration::ZERO, async {}).await;
+        began.elapsed()
+    }
+
+    /// Commands a few milliseconds after the last answer, each worked on for longer than that, or answered in two halves with a pause
+    /// between them, and passed on to another node: every client goes, at a time of its own, with an answer to all that was passed on.
+    #[tokio::test(start_paused = true)]
+    async fn clients_go_one_by_one_between_two_commands() {
+        for (work, pause, think) in [(20, 0, 5), (1, 30, 200)] {
+            let drain = Drain::new();
+            let mut ends = Vec::new();
+            for _ in 0..50 {
+                let (mut io, mut client, _) = pair(&drain);
+                let (mut hop, mut owner) = tokio::io::duplex(1 << 10);
+                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+                let taken = tokio::spawn(async move {
+                    let mut taken = 0;
+                    while owner.read_u8().await.is_ok() {
+                        taken += 1;
+                        for (after, half) in [(work, b"a"), (pause, b"b")] {
+                            tokio::time::sleep(Duration::from_millis(after)).await;
+                            let _ = owner.write_all(half).await;
+                        }
+                    }
+                    taken
+                });
+                ends.push(tokio::spawn(async move {
+                    let mut answered = 0;
+                    while client.write_all(b"?").await.is_ok() && client.read_exact(&mut [0; 2]).await.is_ok() {
+                        answered += 1;
+                        tokio::time::sleep(Duration::from_millis(think)).await;
+                    }
+                    let at = Instant::now();
+                    drop(client);
+                    (at, answered, taken.await.unwrap())
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (began, stopped) = (Instant::now(), tokio::spawn(stop(drain)));
+            let mut at = Vec::new();
+            for e in ends {
+                let (end, answered, taken) = e.await.unwrap();
+                assert_eq!(answered, taken, "answered, and passed on");
+                at.push((end - began).as_secs_f64());
+            }
+            at.sort_by(f64::total_cmp);
+            assert!(at[49] < GO.as_secs_f64(), "none is left for the end: {at:?}");
+            assert!(at[40] - at[10] > 1.0, "not all in one moment: {at:?}");
+            assert!(stopped.await.unwrap() < GO, "nobody is waited for any longer");
+        }
+    }
+
+    /// Who waits for an answer all the time stays to the end, and hears of it then; also a client that hasn't asked for anything yet. So
+    /// does one whose next command is there and hasn't been read, until it is.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_for_an_answer_stays() {
+        let drain = Drain::new();
+        let (mut io, mut client, _) = pair(&drain);
+        client.write_all(b"?").await.unwrap();
+        assert_eq!(io.read_u8().await.unwrap(), b'?');
+        let waits = tokio::spawn(async move { (io.read(&mut [0; 1]).await.unwrap(), Instant::now()) });
+        let (mut other, _client, unread) = had_an_answer(&drain).await;
+        unread.store(true, Ordering::SeqCst);
+        let has_more = tokio::spawn(async move { (other.read(&mut [0; 1]).await.unwrap(), Instant::now()) });
+        let (mut new, _new, _) = pair(&drain);
+        let is_new = tokio::spawn(async move { new.read(&mut [0; 1]).await.unwrap() });
+        // (And one where something comes in the very moment of the end.)
+        let (mut third, _third, unread_to_the_end) = had_an_answer(&drain).await;
+        unread_to_the_end.store(true, Ordering::SeqCst);
+        let at_the_end = tokio::spawn(async move { third.read(&mut [0; 1]).await.unwrap() });
+        let began = Instant::now();
+        let stopped = tokio::spawn(stop(drain));
+        tokio::time::sleep(SPREAD + Duration::from_secs(3)).await;
+        assert!(!waits.is_finished() && !has_more.is_finished() && !is_new.is_finished());
+        unread.store(false, Ordering::SeqCst);
+        let (n, at) = has_more.await.unwrap();
+        assert!(n == 0 && at - began < GO);
+        let mut end = Vec::new();
+        client.read_to_end(&mut end).await.expect("an end in order");
+        drop(client);
+        let (n, at) = waits.await.unwrap();
+        assert!(n == 0 && end.is_empty() && at - began >= GO, "{:?}", at - began);
+        assert_eq!(at_the_end.await.expect("it is told too"), 0);
+        assert_eq!(is_new.await.unwrap(), 0);
+        assert!(stopped.await.unwrap() < GO + Duration::from_secs(1));
+    }
+
+    /// An idle client goes at its turn also where the node fails its health check long before, and whoever reads from it isn't in the
+    /// task that waits for the end of the time.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_client_hears_of_its_turn_after_a_delay() {
+        let drain = Drain::new();
+        let (mut io, _client, _) = had_an_answer(&drain).await;
+        let reads = tokio::spawn(async move { io.read(&mut [0; 1]).await.unwrap() });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        let delay = Duration::from_secs(40);
+        let stopped = tokio::spawn({
+            let drain = drain.clone();
+            async move { drain.stop(delay, Duration::ZERO, async {}).await }
+        });
+        assert_eq!(reads.await.unwrap(), 0);
+        assert!(began.elapsed() < delay + SPREAD + Duration::from_secs(3), "{:?}", began.elapsed());
+        stopped.await.unwrap();
+    }
+}
