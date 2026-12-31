@@ -32,8 +32,8 @@ roll without stopping it.
 - **Following doesn't end by itself.** It goes on when the database moves to another node, as with each
   release of roll, or when its node fails: usually within a minute, also with nobody connected. So the
   database can only be read (a write is answered with `READONLY`) until you say `REPLICAOF NO ONE`, also
-  after a release. After a move it takes a new copy of your server's data, and has what it had until
-  that's there. So each release of roll costs your server one full copy, as a new replica would.
+  after a release. After a move it goes on where it was. If your server no longer has what was written in
+  between (`repl-backlog-size`), it takes a new copy, and has what it had until that's there.
 - **A copy you didn't ask for doesn't take your data away.** If your server lost its data and comes back
   empty, or has none of the keys the database has, or was out of reach for over a day and has another
   history since (`master_replid`), the database keeps what it has, and `INFO replication` says why. The

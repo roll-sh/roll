@@ -111,6 +111,7 @@ impl Env {
         rcfg.node_name = id.into();
         rcfg.flush_interval = Duration::from_millis(50);
         rcfg.gc_interval = None;
+        rcfg.keys = Some(roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(SECRET.repeat(4)), None, None).unwrap());
         rcfg.handoff_spread = Duration::from_millis(300);
         let control = Control::with_store(rcfg, self.objects.clone(), Store::open(self.catalog.clone()).unwrap()).await.unwrap();
         control.join(cluster.clone());
@@ -512,4 +513,78 @@ async fn a_copy_of_an_outside_primary_moves_with_its_database() {
         assert_eq!(c.cmd(["DBSIZE"]).await.unwrap(), Reply::Int(2000 + i64::from(own)), "{case}");
         assert_eq!(c.cmd(["GET", "k1999"]).await.unwrap(), bulk("from outside"), "{case}");
     }
+}
+
+/// A database that follows a server outside goes on with it on the next node, with nobody connected: after
+/// its node was replaced, and after it died. One that's loaded for that again and again, and nobody hears
+/// how it ended, isn't any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_goes_on_following_with_nobody_connected() {
+    let env = Env::new(Kind::Memory, "following").unwrap();
+    let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
+    let out = redis_server::Database::new("outside", Default::default(), 1);
+    let at = redis_server::start_single(out.clone(), None).await.unwrap();
+    let mut o = RespClient::connect(at).await.unwrap();
+    let (id, token) = create(&nodes[0], "moving-in", "sync");
+    {
+        let mut c = client(nodes[0].resp, &token).await;
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+    }
+    let on = |not: &[String]| nodes.iter().filter(|n| !not.contains(&n.id)).find(|n| n.loaded(&id));
+    let mut gone = Vec::new();
+    for how in ["told to", "replaced", "dead"] {
+        if how != "told to" {
+            let owner = on(&gone).unwrap();
+            gone.push(owner.id.clone());
+            match how {
+                "dead" => owner.kill(),
+                _ => _ = owner.cluster.drain(Duration::from_secs(20)).await,
+            }
+        }
+        assert_eq!(o.cmd(["SET", how, "v"]).await.unwrap(), Reply::Ok);
+        // (It was loaded for that just now, and isn't again for two minutes.)
+        env.catalog.execute("UPDATE redis_following SET next = 0", ()).unwrap();
+        let began = Instant::now();
+        loop {
+            for n in nodes.iter().filter(|n| !gone.contains(&n.id)) {
+                n.control.look_after_followers().await.unwrap();
+            }
+            if let Some(db) = on(&gone).and_then(|n| n.control.node.get_loaded(&id))
+                && db.total_keys() == out.total_keys()
+            {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(30), "{how}: nobody goes on with it");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let last = on(&gone).unwrap();
+    let listed = || last.control.store.sql().query("SELECT db_id, tries FROM redis_following", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap();
+    // Its link is up: that went well, and nothing counts from before.
+    assert!(wait_for(Duration::from_secs(10), || redis_server::repl::psync::went_well(&last.control.node.get_loaded(&id).unwrap())).await);
+    last.control.look_after_followers().await.unwrap();
+    assert_eq!(listed(), [(id.clone(), 0)]);
+    // Something in the way of loading it.
+    last.control.node.evict(&id).await.unwrap();
+    let manifest = redis_server::persist::manifest_key(&id);
+    let whole = env.objects.get(&manifest).await.unwrap().unwrap();
+    env.objects.put(&manifest, bytes::Bytes::from_static(b"{")).await.unwrap();
+    for _ in 0..20 {
+        // (The time of the next try has come.)
+        last.control.store.sql().execute("UPDATE redis_following SET next = 0", ()).unwrap();
+        last.control.look_after_followers().await.unwrap();
+    }
+    // (Each said why not: nothing went down with it.)
+    assert_eq!(listed(), [(id.clone(), 0)]);
+    // Three that nobody heard the end of are enough.
+    env.objects.put(&manifest, whole.clone()).await.unwrap();
+    last.control.store.sql().execute("UPDATE redis_following SET next = 0, tries = 3", ()).unwrap();
+    last.control.look_after_followers().await.unwrap();
+    assert!(!last.loaded(&id));
+    // A client loads it all the same. NO ONE takes it off.
+    let mut c = client(last.resp, &token).await;
+    assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+    last.control.look_after_followers().await.unwrap();
+    assert!(listed().is_empty());
 }

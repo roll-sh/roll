@@ -701,6 +701,22 @@ impl Database {
         self.feed.lock().primarys = primarys;
     }
 
+    /// Where it is in the stream of the primary that it has the data of.
+    pub(crate) fn position(&self) -> Option<crate::follows::Position> {
+        let history = self.replid.lock().clone();
+        let f = self.feed.lock();
+        f.attached.then_some(crate::follows::Position { history, distance: f.delta })
+    }
+
+    /// Loaded, the database is at `at` in its primary's stream, which is in logical database `selected`
+    /// there. Before a backlog is attached, which goes on from that.
+    pub(crate) fn go_on_from(&self, at: &crate::follows::Position, selected: u16) {
+        *self.replid.lock() = at.history.clone();
+        let mut f = self.feed.lock();
+        f.repl = f.offset.saturating_add_signed(-at.distance);
+        f.followed_db = selected;
+    }
+
     /// The logical database the stream is in, if it's a followed primary's: that one doesn't name it
     /// again for a snapshot taken here.
     pub fn followed_db(&self) -> u16 {
