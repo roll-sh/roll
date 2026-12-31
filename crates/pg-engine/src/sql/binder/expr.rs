@@ -5463,6 +5463,18 @@ impl Binder<'_, '_> {
                     c.ty.clone()
                 }
             };
+            // (Each column compares under its collation, as a scalar subquery's: `T::ExprSublink`. One that has none leaves it to the row's.)
+            for (i, c) in cols.iter().enumerate() {
+                let ty = ty(c);
+                if ty.collatable() {
+                    let coll = self.out_col_collation(c, &ty).implicit();
+                    if one {
+                        self.sub_colls.insert(id, coll);
+                    } else {
+                        self.sub_field_colls.insert((id, i), coll);
+                    }
+                }
+            }
             let sq = Expr::Subquery(Box::new(Subquery {
                 id,
                 kind: SubqueryKind::Scalar,
