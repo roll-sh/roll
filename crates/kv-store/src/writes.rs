@@ -40,6 +40,8 @@ pub struct Writes {
     /// The last savepoint's: a key changed twice since needs only one undo.
     mark: u64,
     bytes: usize,
+    /// How many rows that is, with [`OVERHEAD`] for each.
+    rows: usize,
     /// In files, of values that are too large to be here ([`Large::local`]).
     pub beside: u64,
     /// On disk, oldest first, with how often each was merged.
@@ -99,15 +101,22 @@ impl Writes {
         self.bytes
     }
 
+    /// About how much larger the database is once these are stored. (Files count whole, also what was undone since.)
+    pub fn row_bytes(&self) -> u64 {
+        (self.bytes - self.rows * OVERHEAD) as u64 + self.disk_bytes()
+    }
+
     pub fn put(&mut self, key: Bytes, value: Value) {
         self.n += 1;
         self.bytes += key.len() + value.size() + OVERHEAD;
+        self.rows += 1;
         self.beside += beside(&value);
         let before = self.map.insert(key.clone(), Slot { n: self.n, value });
         match before {
             // Its undo is there already.
             Some(b) if b.n > self.mark => {
                 self.bytes -= key.len() + b.value.size() + OVERHEAD;
+                self.rows -= 1;
                 self.beside -= beside(&b.value);
             }
             before => self.undo.push(Undo { n: self.n, key, before }),
@@ -128,6 +137,7 @@ impl Writes {
             };
             if let Some(g) = gone {
                 self.bytes -= u.key.len() + g.value.size() + OVERHEAD;
+                self.rows -= 1;
                 self.beside -= beside(&g.value);
             }
         }
@@ -216,7 +226,7 @@ impl Writes {
     /// Its keys in memory are in `run` now.
     pub fn spilled(&mut self, run: Run) -> Old {
         self.runs.push((0, run));
-        self.bytes = 0;
+        (self.bytes, self.rows) = (0, 0);
         self.beside = 0;
         self.moves += 1;
         Old { _map: std::mem::take(&mut self.map), _undo: std::mem::take(&mut self.undo) }

@@ -18,7 +18,7 @@ use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
 use tenant_log::{Log, Opened, State, Tenant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
@@ -162,6 +162,8 @@ impl Store {
             meter: OnceLock::new(),
             room: OnceLock::new(),
             owner: OnceLock::new(),
+            most: AtomicU64::new(u64::MAX),
+            until: AtomicI64::new(0),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
@@ -303,6 +305,10 @@ pub(crate) struct DbInner {
     pub room: OnceLock<Room>,
     /// [`Db::owned_by`].
     owner: OnceLock<Box<dyn Fn() -> Who + Send + Sync>>,
+    /// The size that it may have ([`Db::may_grow`]).
+    most: AtomicU64,
+    /// So many bytes may be written before anybody looks again how large it is: that goes through all of its tables.
+    until: AtomicI64,
 }
 
 /// What [`DbInner::state`] makes.
@@ -334,6 +340,20 @@ struct Merging {
 }
 
 impl DbInner {
+    /// Whether `bytes` more, which a transaction has among its changes already, don't make it larger than it may be. What open
+    /// transactions have changed counts as if it was stored. Not to be asked with any of their states locked.
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        let most = self.most.load(Relaxed);
+        if most == u64::MAX || self.until.fetch_sub(bytes as i64, Relaxed) >= bytes as i64 {
+            return true;
+        }
+        let open: Vec<_> = self.txs.lock().values().filter_map(Weak::upgrade).collect();
+        let size = open.iter().map(|t| t.changed_bytes()).fold(self.tree().size(), u64::saturating_add);
+        let left = most.checked_sub(size);
+        self.until.store(left.map_or(0, |n| n.min(i64::MAX as u64) as i64), Relaxed);
+        left.is_some()
+    }
+
     pub(crate) fn count(&self, used: Used) {
         if let Some(meter) = self.meter.get()
             && used != Used::default()
@@ -423,6 +443,13 @@ impl Db {
     /// Old versions of rows count until a merge drops them, and rows in memory as they are before packing.
     pub fn size_now(&self) -> u64 {
         self.0.tree().size()
+    }
+
+    /// It may get so many bytes larger than it is now; `None`: any. That holds for transactions that say so ([`crate::Tx::grows`]),
+    /// from their next change on, and until this is said again.
+    pub fn may_grow(&self, by: Option<u64>) {
+        self.0.most.store(by.map_or(u64::MAX, |n| self.size_now().saturating_add(n).min(u64::MAX - 1)), Relaxed);
+        self.0.until.store(0, Relaxed);
     }
 
     /// What it needs of its own making by now, with so much history, though it's open ([`Tenant::stores_now`]).

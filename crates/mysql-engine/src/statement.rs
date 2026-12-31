@@ -1155,6 +1155,8 @@ impl Session {
         };
         Session::reads_as(&mut inner, cx.lock_reads);
         cx.inner = inner.as_deref_mut();
+        // (Whatever a DELETE does to other tables is done, however full the database is. Its triggers' statements say it for themselves.)
+        let grew = tx.grows(!matches!(s.kind, S::Delete(_)));
         let out = match (&meant, &s.kind) {
             (Meant::Insert(b), S::Insert(i)) => {
                 let mode = match () {
@@ -1169,7 +1171,12 @@ impl Session {
             (Meant::Target(t), S::Delete(d)) => deep(dml::delete(&mut cx, t, &family, d.ignore)).await,
             _ => unreachable!("bound as what it is"),
         };
-        let out = undone(tx, start, out);
+        tx.grows(grew);
+        let out = undone(tx, start, out).map_err(crate::error::full_of(match &meant {
+            Meant::Insert(i) => &i.table.name,
+            Meant::Target(t) => t.tables.first().map_or("", |t| &t.table.name),
+            _ => "",
+        }));
         if let Ok(c) = &out {
             self.transaction.stored |= !temporary && c.affected > 0;
             // Over a join it isn't said whose rows they were: of each as many at most.

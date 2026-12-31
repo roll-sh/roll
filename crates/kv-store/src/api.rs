@@ -32,6 +32,9 @@ pub enum Error {
     /// is to be rolled back; the transaction can go on.
     #[error("Out of memory: {0}")]
     NoMemory(budget::Full),
+    /// The database may not get any larger ([`crate::Db::may_grow`]). The statement is to be rolled back; the transaction can go on.
+    #[error("the database is full")]
+    Full,
     /// 1041 of a commit: this node, the owner's databases, or this one have too much in memory that isn't in tables yet, and it
     /// didn't become less in time. Nothing was committed, and the transaction is rolled back.
     #[error("Out of memory: {0}. The transaction was rolled back")]

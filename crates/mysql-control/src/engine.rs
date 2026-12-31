@@ -137,7 +137,7 @@ impl Engine {
 
 /// What a database may do from now on.
 fn tell(db: &mysql_engine::Engine, room: Room) {
-    db.may_grow(room.grows);
+    db.may_grow(room.left);
     db.may_write(room.writes);
 }
 
@@ -178,7 +178,7 @@ impl mysql_server::Engine for Stored {
     type Database = Open;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
-        let tenant = self.catalog.live(id)?.tenant;
+        let (tenant, counted) = self.catalog.live(id).map(|d| (d.tenant, d.size_bytes))?;
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
         // (It is this node's while this runs. If it isn't any more, somebody else may have it: then too it is claimed. The
         // stay is read before what is known of it: only the one that this began in is settled, never one that began since.)
@@ -195,10 +195,11 @@ impl mysql_server::Engine for Stored {
         served.0.meter(move |u| {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
+        let was = served.0.size_now() as i64;
         if let (Some(pays), Some(rooms)) = (self.pays.get(), self.rooms.get()) {
-            tell(&served.0, rooms(&pays(id).account));
+            tell(&served.0, rooms(&pays(id).account).after(was - counted));
         }
-        let here = Here { db: Arc::downgrade(&served.0), was: served.0.size_now() as i64, tenant: tenant.clone(), stay: stay.map_or(Some(0), |s| s.1) };
+        let here = Here { db: Arc::downgrade(&served.0), was, tenant: tenant.clone(), stay: stay.map_or(Some(0), |s| s.1) };
         self.opened.lock().insert(id.to_string(), here);
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
         let works: Tells = {

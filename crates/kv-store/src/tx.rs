@@ -87,6 +87,8 @@ pub(crate) struct TxInner {
     writes_began: AtomicBool,
     /// Its commit goes on by itself, also if nobody waits for it.
     commits: AtomicBool,
+    /// [`Tx::grows`].
+    grows: AtomicBool,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
@@ -174,6 +176,7 @@ impl TxInner {
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
             writes_began: AtomicBool::new(false),
             commits: AtomicBool::new(false),
+            grows: AtomicBool::new(false),
             db,
             counters: Mutex::default(),
         })
@@ -443,6 +446,10 @@ impl TxInner {
         if saw > self.db.visible() { self.db.stored(saw).await } else { Ok(()) }
     }
 
+    pub fn changed_bytes(&self) -> u64 {
+        self.state.lock().writes.row_bytes()
+    }
+
     pub fn spilled(&self) -> u64 {
         self.state.lock().writes.disk_bytes()
     }
@@ -574,6 +581,7 @@ impl TxInner {
     async fn write(self: &Arc<Self>, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
+        let more = key.len() + value.size();
         let bytes = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
@@ -585,11 +593,12 @@ impl TxInner {
                 Err(_) if may(AT_ONCE) => true,
                 Err(full) => return Err(Error::NoMemory(full)),
             };
-            if bytes <= options.tx_memory && !spills {
-                return Ok(());
-            }
-            bytes as u64
+            (bytes > options.tx_memory || spills).then_some(bytes as u64)
         };
+        if self.grows.load(Relaxed) && !self.db.has_room(more) {
+            return Err(Error::Full);
+        }
+        let Some(bytes) = bytes else { return Ok(()) };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
@@ -749,6 +758,12 @@ impl Tx {
 
     pub fn savepoint(&self) -> Savepoint {
         Savepoint(self.0.state.lock().writes.savepoint())
+    }
+
+    /// Whether what it changes from now on is held to what the database may be ([`crate::Db::may_grow`]); it isn't until this is said.
+    /// Returns what was said before.
+    pub fn grows(&self, yes: bool) -> bool {
+        self.0.grows.swap(yes, Relaxed)
     }
 
     /// Undo every change made since. As in InnoDB, locks stay.

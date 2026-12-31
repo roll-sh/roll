@@ -239,34 +239,61 @@ async fn an_account_has_what_its_plan_gives() {
     let mut c = n.connect(&url).await.unwrap();
     c.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a LONGBLOB)").await.unwrap();
     // (Bytes that don't pack.)
-    let row = "INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 750) SELECT RANDOM_BYTES(1000) FROM n";
-    for _ in 0..4 {
-        c.query_drop(row).await.unwrap();
+    let rows = |many: u32| format!("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {many}) SELECT RANDOM_BYTES(1000) FROM n");
+    for _ in 0..2 {
+        c.query_drop(rows(750)).await.unwrap();
     }
-    // (It goes to sleep in between here, and while it's closed nobody can say how large it is. The next time it has said so itself.)
+    // It knows how much is left, and what doesn't fit isn't there at all.
+    let full = |e: mysql_async::Error| assert!(matches!(&e, mysql_async::Error::Server(e) if e.code == 1114), "{e}");
+    full(c.query_drop(rows(750)).await.unwrap_err());
+    assert_eq!(n.console(&a, "SELECT COUNT(*) FROM t").await, json!([[1500]]));
+    c.query_drop(rows(400)).await.unwrap();
+    // The other one, which is opened only now, grows as little, once that is counted. (It goes to sleep in between here, and while it's
+    // closed nobody can say how large it is. The next time it has said so itself.)
     let counted = async {
-        while n.mysql.control.catalog.held("usr_a").unwrap().stored_bytes < 2_000_000 {
+        while n.mysql.control.catalog.held("usr_a").unwrap().stored_bytes < 1_900_000 {
             n.mysql.control.usage.flush().await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(20), counted).await.expect("what it stores is counted");
-    let no = c.query_drop(row).await.unwrap_err();
-    assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1114), "{no}");
-    assert_eq!(n.console(&a, "SELECT COUNT(*) FROM t").await, json!([[3000]]));
-    // The other one, which is opened only now, grows as little.
-    let (status, no) = n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await;
+    let large = json!({ "sql": "CREATE TABLE u AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) SELECT RANDOM_BYTES(1000) AS a FROM n" });
+    let (status, no) = n.call("POST", &format!("{all}/{b}/query"), large.clone()).await;
     assert!(status == 400 && no.to_string().contains("1114"), "{status} {no}");
     // What makes room goes on, and then all does.
     // (When its rows are out of memory too: at the latest when the database closes.)
     c.query_drop("DROP TABLE t").await.unwrap();
     let again = async {
-        while n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await.0 != StatusCode::OK {
+        while n.call("POST", &format!("{all}/{b}/query"), large.clone()).await.0 != StatusCode::OK {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             n.mysql.control.usage.flush().await;
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("there is room again");
+}
+
+/// What is left is said of what was there when it was counted, about once a minute. A database that closes and opens again before the next
+/// time has what it wrote since still taken off.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_left_is_left_once_however_often_it_opens() {
+    use tenant_control::{Allowance, Limits, Payer};
+    let shared = Shared::new("mysql_left_once");
+    let n = shared.node("a", None).await;
+    let limits = Some(Limits::new(2, 2_000_000, 10));
+    n.mysql.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    n.mysql.control.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let (id, _) = n.create("a").await;
+    n.console(&id, "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a BLOB)").await;
+    let rows = |many: u32| json!({ "sql": format!("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {many} / 2) SELECT CONCAT(RANDOM_BYTES(1000), RANDOM_BYTES(1000)) FROM n") });
+    let path = format!("/v1/mysql/databases/{id}/query");
+    for (many, fits) in [(1_200, true), (1_200, false), (500, true), (500, false)] {
+        n.closed().await;
+        let (status, said) = n.call("POST", &path, rows(many)).await;
+        assert!(if fits { status == StatusCode::OK } else { status == 400 && said.to_string().contains("1114") }, "{many}: {status} {said}");
+    }
+    // Nothing was counted in between: the catalog says nothing of all this yet.
+    assert_eq!(n.mysql.control.catalog.held("usr_a").unwrap().stored_bytes, 0);
 }
 
 /// A client that never lets a database close: what it stores counts all the same, also where nobody set limits or pays for it.

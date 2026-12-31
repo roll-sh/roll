@@ -708,6 +708,7 @@ impl Session {
         held.retain(|h| h.name() != name);
 
         let into = engine.db.begin(TxOptions::default()).map_err(from_store)?;
+        into.grows(true);
         let (rows, count) = {
             let mut cx = Cx::new(&into, env, &mut none, &self.killer, engine);
             m.all(&mut cx, &made.moments[0].tx, &into).await?
@@ -729,6 +730,7 @@ impl Session {
             keys.extend(std::mem::take(&mut made.waiting));
             made.moments.push(Moment::now(engine, &self.killer)?);
             let into = engine.db.begin(TxOptions::default()).map_err(from_store)?;
+            into.grows(true);
             let mut cx = Cx::new(&into, env, &mut none, &self.killer, engine);
             made.renew(&m, &mut cx, keys, &into, false).await?;
             into.commit().await.map_err(from_store)?;
