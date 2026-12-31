@@ -734,3 +734,38 @@ async fn token_routing() {
     assert!(dir.route_token(Some("n2_tok1")).await.unwrap().is_none(), "n2 has no tokens");
     assert!(dir.route_token(None).await.unwrap().is_none());
 }
+
+/// A client has its place until its login: one that doesn't log in is let go when that is lost, and one that did stays.
+#[tokio::test]
+async fn who_does_not_log_in_is_let_go() {
+    let n = start(NodeConfig::default(), ListenOptions::default()).await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let node = n.node.clone();
+    tokio::spawn(async move {
+        let places = roll_sign_in::SignIns::new("test", 10);
+        while let Ok((sock, peer)) = l.accept().await {
+            let accepted = nosql_server::conn::Accepted { peer, sni: None, shard_aware: false, tls: None, certificate: None };
+            tokio::spawn(nosql_server::conn::serve_placed(Box::new(sock), accepted, node.clone(), places.enter(peer.ip(), Duration::from_millis(1500)).into()));
+        }
+    });
+    let mut c = ClientConfig::new(addr.to_string()).version(Version::V4);
+    c.credentials = Some(("cassandra@n1".into(), "pw1".into()));
+    let logged_in = Client::connect(c).await.unwrap();
+    let mut asks = Raw::connect(addr).await;
+    asks.send(&envelope(4, 0, 1, 5, &[])).await;
+    assert_eq!(asks.read().await.unwrap().opcode, 6);
+    assert!(tokio::time::timeout(Duration::from_secs(5), asks.closed()).await.expect("let go"));
+    logged_in.query("SELECT key FROM system.local", q()).await.unwrap();
+
+    // Nor is anything left of one that doesn't take what it asked for.
+    use tokio::io::AsyncWriteExt;
+    let (mut takes_nothing, theirs) = tokio::io::duplex(64);
+    let accepted = nosql_server::conn::Accepted { peer: addr, sni: None, shard_aware: false, tls: None, certificate: None };
+    let place = roll_sign_in::SignIns::new("test", 10).enter(addr.ip(), Duration::from_millis(300)).into();
+    let served = tokio::spawn(nosql_server::conn::serve_placed(Box::new(theirs), accepted, n.node.clone(), place));
+    takes_nothing.write_all(&envelope(4, 0, 1, 5, &[])).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), served).await.expect("let go").unwrap();
+    let gone = async { while takes_nothing.write_all(&[0]).await.is_ok() {} };
+    tokio::time::timeout(Duration::from_secs(5), gone).await.expect("its connection is closed");
+}

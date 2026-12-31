@@ -704,3 +704,74 @@ async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
     let (kind, took) = waits(mute.local_addr().unwrap()).await;
     assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(7), "{kind:?} after {took:?}");
 }
+
+/// A client that doesn't sign in loses its connection when its time is over, or when others need the place and its address has the most
+/// of them; one that has signed in keeps it.
+#[tokio::test]
+async fn who_has_not_signed_in_has_a_place_for_a_while() {
+    let cert = roll_edge::tls::self_signed(&["db.roll.test".to_string()]).unwrap();
+    let store = CertStore::new();
+    store.install(&cert.parse().unwrap());
+    let l = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let opts = ListenOptions { places: 4, signs_in: Some(Duration::from_secs(3)), ..Default::default() };
+    // It signs in with an `s`; and answers.
+    tokio::spawn(roll_edge::listener::serve_tls(l, roll_edge::tls::server_config(store, &[]), opts, Drain::new(), |mut s, _| async move {
+        let place = s.place().expect("the edge gives one");
+        while let Ok(b) = s.read_u8().await {
+            if b == b's' {
+                place.signed_in();
+            }
+            let _ = s.write_all(&[b]).await;
+            let _ = s.flush().await;
+        }
+    }));
+    let c = connector(&[leaf(&cert)], None);
+    let connect = |from: &'static str, says: u8| {
+        let c = c.clone();
+        async move {
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            sock.bind(format!("{from}:0").parse().unwrap()).unwrap();
+            let tcp = sock.connect(format!("127.0.0.1:{port}").parse().unwrap()).await.unwrap();
+            let mut io = c.connect(ServerName::try_from("db.roll.test").unwrap(), tcp).await.unwrap();
+            io.write_all(&[says]).await.unwrap();
+            assert_eq!(io.read_u8().await.unwrap(), says);
+            io
+        }
+    };
+    let ends = |mut io: tokio_rustls::client::TlsStream<TcpStream>| async move { io.read_u8().await.is_err() };
+    let soon = Duration::from_millis(500);
+    // Signed in, and more of them than there are places.
+    let mut signed = Vec::new();
+    for _ in 0..6 {
+        signed.push(connect("127.0.0.1", b's').await);
+    }
+    let began = std::time::Instant::now();
+    let honest = connect("127.0.0.2", b'?').await;
+    let mut crowd = Vec::new();
+    for _ in 0..3 {
+        crowd.push(connect("127.0.0.3", b'?').await);
+    }
+    crowd.push(connect("127.0.0.4", b'?').await);
+    // One of the crowd made room for the newcomer.
+    let mut there = Vec::new();
+    for mut io in crowd.drain(..3) {
+        if !matches!(tokio::time::timeout(soon / 2, io.read_u8()).await, Ok(Err(_))) {
+            there.push(io);
+        }
+    }
+    assert_eq!(there.len(), 2);
+    crowd.extend(there);
+    let honest = tokio::spawn(ends(honest));
+    tokio::time::sleep(soon).await;
+    assert!(!honest.is_finished() && began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    // Until their time is over.
+    for io in crowd {
+        assert!(tokio::time::timeout(Duration::from_secs(5), ends(io)).await.unwrap());
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(5), honest).await.unwrap().unwrap());
+    for io in &mut signed {
+        io.write_all(b"x").await.unwrap();
+        assert_eq!(io.read_u8().await.unwrap(), b'x');
+    }
+}
