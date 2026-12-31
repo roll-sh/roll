@@ -1040,3 +1040,34 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{}", kept["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
 }
+
+/// Who asks is known before a body is read whole, and a body becomes at most so much when it's decoded, however short it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_is_read_as_far_as_its_caller_may_send_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let a = app(Some(ADMIN));
+    let (acme, _) = two_owners(&a).await;
+    let post = |path: &str, token: Option<&str>, body: Body| {
+        let mut r = Request::post(path).header("content-type", "application/json").header("accept", "application/json");
+        if let Some(t) = token {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        a.send(r.body(body).unwrap())
+    };
+    for path in ["/v1/code/owners", "/v1/code/mcp"] {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let (piece, counts) = (axum::body::Bytes::from(" ".repeat(16 << 10)), taken.clone());
+        let pieces = futures::stream::iter((0..1024).map(move |_| {
+            counts.fetch_add(piece.len(), SeqCst);
+            Ok::<_, std::io::Error>(piece.clone())
+        }));
+        assert_eq!(post(path, Some("rlc_unknown"), Body::from_stream(pieces)).await.status(), StatusCode::UNAUTHORIZED, "{path}");
+        // (Some of what is left is read and dropped, so that the client reads its answer.)
+        assert!(taken.load(SeqCst) < 5 << 20, "{path}: {} bytes", taken.load(SeqCst));
+    }
+    let changes = "/v1/code/repos/acme/pub/changesets";
+    let long = json!({ "message": "long", "files": { "a.txt": { "content": "{[,:".repeat(2 << 20) } } });
+    assert_eq!(post(changes, Some(&acme), Body::from(long.to_string())).await.status(), StatusCode::CREATED);
+    let many = format!("{{\"files\":{{}},\"x\":[{}0]}}", r#"{"a":0},"#.repeat(1 << 20));
+    assert_eq!(post(changes, Some(&acme), Body::from(many)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

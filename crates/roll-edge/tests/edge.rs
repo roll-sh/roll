@@ -454,6 +454,62 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
 }
 
+/// The clients of a protocol that the edge only carries, on a node that leaves: each ends between two commands, in order (TLS's
+/// close_notify, no reset), and none that was passed on goes without its answer.
+#[tokio::test]
+async fn a_stop_ends_carried_connections_between_two_commands() {
+    let cert = roll_edge::tls::self_signed(&["db.roll.test".to_string()]).unwrap();
+    let store = CertStore::new();
+    store.install(&cert.parse().unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (drain, unanswered) = (Drain::new(), Arc::new(AtomicUsize::new(0)));
+    let opts = ListenOptions { between_commands: true, ..Default::default() };
+    let count = unanswered.clone();
+    tokio::spawn(roll_edge::listener::serve_tls(l, roll_edge::tls::server_config(store, &[]), opts, drain.clone(), move |mut s, _| {
+        let count = count.clone();
+        async move {
+            while let Ok(n) = s.read_u8().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if s.write_all(&[n; 3000]).await.is_err() || s.flush().await.is_err() {
+                    return;
+                }
+                count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }));
+    let c = connector(&[leaf(&cert)], None);
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut io = c.connect(ServerName::try_from("db.roll.test").unwrap(), tcp).await.unwrap();
+        clients.push(tokio::spawn(async move {
+            let mut answer = [0; 3000];
+            loop {
+                // (Its command may cross the end, and then nobody has taken it.)
+                let _ = io.write_all(b"?").await;
+                match io.read_exact(&mut answer[..1]).await {
+                    Ok(_) => {}
+                    Err(e) => return (e.to_string(), io.read(&mut [0; 1]).await, io.get_ref().0.take_error().unwrap()),
+                }
+                io.read_exact(&mut answer[1..]).await.expect("the rest of an answer that began");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    drain.stop(Duration::ZERO, Duration::ZERO, async {}).await;
+    assert!(began.elapsed() < Duration::from_secs(10), "nobody was left for the end");
+    assert_eq!(unanswered.load(Ordering::SeqCst), 0);
+    for client in clients {
+        let (how, then, reset) = client.await.unwrap();
+        // (Without the close_notify, rustls says "peer closed connection without sending TLS close_notify".)
+        assert!(!how.contains("close_notify") && matches!(then, Ok(0)) && reset.is_none(), "{how}, {then:?}, {reset:?}");
+    }
+}
+
 /// What asks for something to be done is answered however long it takes, within the time a stop has. So is an answer
 /// under way. An event stream isn't waited for, nor is a read that hasn't begun its answer.
 #[tokio::test]
@@ -566,7 +622,7 @@ async fn a_stop_waits_for_the_answers_under_way() {
 
 #[tokio::test]
 async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
-    use roll_edge::splice::{Handlers, Hop, Signer, connect};
+    use roll_edge::splice::{Handlers, Hop, Signer, connect, connect_asking};
     let signer = Signer::new("cluster-secret-0123456789").unwrap();
     let handlers = Handlers::default();
     // The owner's product: everything it reads, said back with what it was told.
@@ -582,6 +638,16 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
             })
         }),
     );
+    // One that says something before its answer to who waits for that.
+    handlers.register_saying(
+        "says",
+        Arc::new(|mut io, _, asks| {
+            Box::pin(async move {
+                let _ = io.write_u8(u8::from(asks)).await;
+                let _ = io.shutdown().await;
+            })
+        }),
+    );
     let owner = format!("http://{}", spawn_router(roll_edge::splice::router(signer.clone(), handlers)).await);
     let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: Some("t1.redis.r1.roll.test".into()), login: None, hops: 0 };
 
@@ -592,6 +658,13 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
     let mut got = String::new();
     there.read_to_string(&mut got).await.unwrap();
     assert_eq!(got, "t1 203.0.113.9:5000 Some(\"t1.redis.r1.roll.test\"): AUTH t1\r\nPING\r\n");
+
+    // Both ends know whether it does, also when one of them is from before that.
+    assert!(!connect_asking(&owner, &signer, &hop).await.unwrap().1);
+    let saying = Hop { product: "says".into(), ..hop.clone() };
+    let (mut there, says) = connect_asking(&owner, &signer, &saying).await.unwrap();
+    assert!(says && there.read_u8().await.unwrap() == 1);
+    assert_eq!(connect(&owner, &signer, &saying).await.unwrap().read_u8().await.unwrap(), 0);
 
     // A hop signed with another secret, or for a product the owner doesn't serve, is refused.
     let wrong = Signer::new("another-secret-0123456789").unwrap();

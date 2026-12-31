@@ -266,9 +266,7 @@ impl Apps {
                 let swapped = self.db(move |s| s.rotate_link_minted(&sid, kind, &r, &was, &n, until)).await;
                 if let Err(e) = swapped {
                     // Not kept: what was just made goes again.
-                    if let Err(e) = self.deps.resources.unlink(kind, r#ref, &new.kept).await {
-                        tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation's unused credential couldn't be revoked");
-                    }
+                    self.end_untaken(service, kind, r#ref, &new.kept).await;
                     return Err(e);
                 }
                 (Some(Credential::Minted { old, new: new.kept }), until)
@@ -546,8 +544,9 @@ impl Apps {
 
     /// Revoke each link credential due for a try at `now` (the database's clock;
     /// [`Store::link_revocations`]) that nothing runs with any more, on the service's owner (what
-    /// runs is known there); a deleted service's, on one node. Every ten seconds from the reaper;
-    /// how many it revoked.
+    /// runs is known there); a deleted service's, and those nothing may run with (unlinked:
+    /// [`Revocation::unheld`]; a service nobody calls has no owner), on one node. Every ten seconds
+    /// from the reaper; how many it revoked.
     ///
     /// [`Store::link_revocations`]: crate::store::Store::link_revocations
     pub async fn revoke_pass(self: &Arc<Self>, now: i64) -> usize {
@@ -556,12 +555,12 @@ impl Apps {
         for r in rows {
             let sid = r.service.clone();
             let gone = matches!(self.db(move |s| s.service_any(&sid)).await, Err(Error::NotFound(_)));
-            if !(self.owns(&r.service) || (gone && self.deps.cluster.singleton("apps:link-revocations"))) {
+            if !(self.owns(&r.service) || ((gone || r.unheld()) && self.deps.cluster.singleton("apps:link-revocations"))) {
                 continue;
             }
             // Past its grace it goes whatever runs: no hold is open-ended.
             let due = r.deadline.is_some_and(|d| d <= now);
-            if !gone && !due {
+            if !gone && !due && !r.unheld() {
                 match self.holding(&r).await.map(|h| !h.is_empty()) {
                     Ok(false) => {}
                     Ok(true) => continue,
@@ -576,33 +575,8 @@ impl Apps {
             if !self.db(move |s| s.claim_revocation(&claim, now)).await.unwrap_or(false) {
                 continue;
             }
-            let ok = match Retire::of(&row.kept) {
-                // roll secrets' to end, as whoever rotated it. Whatever it answers, its own grace
-                // ends it anyway, so the row goes: a refusal (they can't reach it any more, the
-                // key changed or went) is in the log.
-                Some(ret) => {
-                    let sid = row.service.clone();
-                    if let Ok(svc) = self.db(move |s| s.service(&sid)).await
-                        && let Err(e) = self.deps.secrets.retire_previous(&svc.project, &ret.env, &row.service, &ret.key, ret.version, &ret.by).await
-                    {
-                        tracing::info!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, env = %ret.env, error = %e, "apps: roll secrets didn't retire a link key's previous credential early; its grace ends it");
-                    }
-                    true
-                }
-                None => match self.deps.resources.unlink(row.kind, &row.r#ref, &row.kept).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, error = %e, "apps: a link's old credential couldn't be revoked; tried again");
-                        false
-                    }
-                },
-            };
-            let done = row.clone();
-            match self.db(move |s| s.finish_revocation(&done, ok, now)).await {
-                Ok(_) if ok => revoked += 1,
-                Ok(Some(tries)) => self.say_revoke_failing(&row, tries).await,
-                Ok(None) => {}
-                Err(e) => tracing::warn!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, error = %e, "apps: a link revocation's try wasn't recorded"),
+            if self.try_revocation(row, now).await {
+                revoked += 1;
             }
         }
         // And templates' rotated passwords, as their own (`template_rotate.rs`).
@@ -612,10 +586,86 @@ impl Apps {
         revoked
     }
 
+    /// One try at a claimed revocation, and what came of it recorded: whether it's revoked.
+    async fn try_revocation(self: &Arc<Self>, row: Arc<Revocation>, now: i64) -> bool {
+        let (service, kind, r#ref) = (row.service.as_str(), row.kind, row.r#ref.as_str());
+        let tried = match &row.kept {
+            None => Err(anyhow::anyhow!("no key this node has opens what was kept of it")),
+            Some(kept) => match Retire::of(kept) {
+                // roll secrets' to end, as whoever rotated it. Whatever it answers, its own grace
+                // ends it anyway, so the row goes: a refusal (they can't reach it any more, the
+                // key changed or went) is in the log.
+                Some(ret) => {
+                    let sid = service.to_string();
+                    if let Ok(svc) = self.db(move |s| s.service(&sid)).await
+                        && let Err(e) = self.deps.secrets.retire_previous(&svc.project, &ret.env, service, &ret.key, ret.version, &ret.by).await
+                    {
+                        tracing::info!(service, kind = kind.as_str(), r#ref, env = %ret.env, error = %e, "apps: roll secrets didn't retire a link key's previous credential early; its grace ends it");
+                    }
+                    Ok(())
+                }
+                None => self.deps.resources.unlink(kind, r#ref, kept).await,
+            },
+        };
+        if let Err(e) = &tried {
+            tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a link's credential couldn't be revoked; tried again");
+        }
+        let (done, ok) = (row.clone(), tried.is_ok());
+        match self.db(move |s| s.finish_revocation(&done, ok, now)).await {
+            Ok(Some((tries, theirs))) => self.say_revoke_failing(&row, tries, theirs).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a link revocation's try wasn't recorded"),
+        }
+        ok
+    }
+
+    /// Revoke now what a store call just claimed for this ([`Store::owe_revocation`]). What fails
+    /// is tried again by [`Apps::revoke_pass`].
+    ///
+    /// [`Store::owe_revocation`]: crate::store::Store::owe_revocation
+    pub(crate) async fn revoke_owed(self: &Arc<Self>, owed: Revocation) {
+        let now = self.db(|s| s.now()).await.unwrap_or_else(|_| code_sql::now_ms());
+        self.try_revocation(Arc::new(owed), now).await;
+    }
+
+    /// End a credential just made that its link didn't take ([`Store::owe_unless_linked`]): recorded
+    /// first, then revoked as [`Apps::revoke_owed`] does. While the store can't say whether the link
+    /// has it, it isn't touched: that is asked again for some minutes, by nobody's request.
+    ///
+    /// [`Store::owe_unless_linked`]: crate::store::Store::owe_unless_linked
+    pub(crate) async fn end_untaken(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, kept: &str) {
+        let (sid, r, k) = (service.to_string(), r#ref.to_string(), kept.to_string());
+        let owed = move |this: Arc<Self>| {
+            let (sid, r, k) = (sid.clone(), r.clone(), k.clone());
+            async move { this.db(move |s| s.owe_unless_linked(&sid, kind, &r, &k)).await }
+        };
+        match owed(self.clone()).await {
+            Ok(Some(o)) => return self.revoke_owed(o).await,
+            Ok(None) => return,
+            Err(e) => tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a credential its link didn't take couldn't be recorded to be revoked; tried again"),
+        }
+        let (this, service, r#ref) = (self.clone(), service.to_string(), r#ref.to_string());
+        tokio::spawn(async move {
+            for wait in [1, 5, 30, 120, 600] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                match owed(this.clone()).await {
+                    Ok(Some(o)) => return this.revoke_owed(o).await,
+                    Ok(None) => return,
+                    Err(_) => {}
+                }
+            }
+            tracing::error!(service, kind = kind.as_str(), r#ref, "apps: a credential its link didn't take couldn't be recorded: it works until somebody deletes it at the product");
+        });
+    }
+
     /// A revocation failing for an hour (its `link.revoke_failed` is written): said in the log of
-    /// each environment that uses the link, and to the operator. It's still tried, hourly.
-    async fn say_revoke_failing(self: &Arc<Self>, r: &Revocation, tries: i64) {
+    /// each environment that uses the link (`theirs`: the service is still its project's), and to
+    /// the operator. It's still tried, hourly.
+    async fn say_revoke_failing(self: &Arc<Self>, r: &Revocation, tries: i64, theirs: bool) {
         tracing::error!(service = %r.service, kind = r.kind.as_str(), r#ref = %r.r#ref, tries, "apps: a link's old credential has failed to be revoked for an hour; still tried hourly");
+        if !theirs {
+            return;
+        }
         let sid = r.service.clone();
         let envs = self
             .db(move |s| {
@@ -645,7 +695,7 @@ impl Apps {
     /// in its window, whatever its deployment (an old one's template made again while it slept;
     /// no deployment named). Empty: nothing.
     async fn holding(self: &Arc<Self>, r: &Revocation) -> Result<Vec<(String, Option<String>)>> {
-        self.holding_in(&r.service, r.since, r.until, r.windows.clone(), Retire::of(&r.kept).map(|x| x.env)).await
+        self.holding_in(&r.service, r.since, r.until, r.windows.clone(), r.kept.as_deref().and_then(Retire::of).map(|x| x.env)).await
     }
 
     /// [`Apps::holding`] of `service` for a credential current from `since` to `until` (each

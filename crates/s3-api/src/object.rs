@@ -259,7 +259,6 @@ pub(crate) async fn write_body(r: &Req, b: &Bucket, key: &str, owner: Option<Str
     limits.check(key, Some(len), headers.content_type.as_deref())?;
     store.meter.request(&b.id, Class::A);
     let meta = s3_server::put_object(store, b, key, headers, stream, len, &cond).await.map_err(bad_body)?;
-    store.meter.bytes_in(&b.id, len);
     Ok(meta)
 }
 

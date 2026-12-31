@@ -152,10 +152,45 @@ async fn referrers_list_with_a_filter() {
     let only = a.json();
     assert_eq!(only["manifests"].as_array().unwrap().len(), 1);
     assert_eq!(only["manifests"][0]["artifactType"], "application/spdx+json");
+    // A page ends early once its manifests are large, and the filter goes along to the next.
+    let m = |i: usize, fill: usize| {
+        json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "artifactType": "application/x-many",
+            "config": { "mediaType": "application/vnd.oci.empty.v1+json", "digest": empty, "size": 2 },
+            "layers": [{ "mediaType": "application/octet-stream", "digest": empty, "size": 2 }],
+            "subject": { "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": subject, "size": size },
+            "annotations": { "n": i.to_string() },
+            "unknown": "x".repeat(fill),
+        })
+    };
+    let pages = async |kind: &str| {
+        let (mut at, mut pages, mut seen) = (format!("/v2/acme/api/referrers/{subject}?artifactType={kind}"), Vec::new(), std::collections::BTreeSet::new());
+        loop {
+            let a = e.get(&at, Some(&tok)).await;
+            let list = a.json()["manifests"].as_array().unwrap().clone();
+            pages.push(list.len());
+            seen.extend(list.iter().map(|m| m["digest"].as_str().unwrap().to_string()));
+            match a.header("link") {
+                Some(l) => at = l.trim_start_matches('<').split('>').next().unwrap().to_string(),
+                None => return (pages, seen.len()),
+            }
+        }
+    };
+    for (kind, n, fill, want) in [("application/x-many", 101, 0, vec![101]), ("application/x-large", 5, 4_000_000, vec![5]), ("application/x-large", 7, 4_000_000, vec![5, 2])] {
+        for i in 0..n {
+            let mut m = m(i, fill);
+            m["artifactType"] = json!(kind);
+            let d = digest(&serde_json::to_vec(&m).unwrap());
+            assert_eq!(e.put_manifest(&tok, "acme/api", &d, &m).await.status, StatusCode::CREATED);
+        }
+        assert_eq!(pages(&kind.replace('/', "%2F")).await, (want, n), "{kind}");
+    }
     // A referrer isn't a version.
     let v = e.api(Method::GET, "/v1/packages/owners/acme/packages/api/versions", Some("rlc_acme"), None).await.json();
     assert_eq!(v.as_array().unwrap().len(), 1);
-    assert_eq!(v[0]["referrers"].as_array().unwrap().len(), 2);
+    assert_eq!(v[0]["referrers"].as_array().unwrap().len(), 4, "by kind");
 }
 
 #[tokio::test]

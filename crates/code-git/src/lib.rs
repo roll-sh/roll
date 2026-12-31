@@ -3,6 +3,7 @@
 //! This crate knows nothing about how repositories are stored. The server is generic over
 //! [`GitBackend`]; code-control implements it over code-store. See docs/code/architecture.md.
 
+pub mod arrivals;
 pub mod backend;
 pub mod budget;
 pub mod client;
@@ -15,14 +16,15 @@ pub mod pktline;
 pub mod server;
 pub mod walk;
 
+pub use arrivals::Arrivals;
 pub use backend::{
     Access, Credentials, FetchPlan, FetchRequest, Filter, GitBackend, GitError, GitResult, ReceiveOutcome, ReceiveRequest, Ref,
-    RefList, RefStatus, RefUpdate, Vouched,
+    RefList, RefStatus, RefUpdate, Vouched, headers,
 };
 pub use budget::{BudgetError, Lease, MemoryBudget};
 pub use client::{Client, FetchArgs, Fetched, PushReport, too_large};
 pub use history::{Batch, History};
 pub use object::{CommitInfo, Kind, Object, ObjectId, TreeEntry, mode, parse_commit, parse_tag, tree_entries};
 pub use pack::Limits;
-pub use places::{Asked, Who};
+pub use places::{Asked, Planned, Who};
 pub use server::{ServerConfig, router};

@@ -22,32 +22,37 @@ const SMALL: usize = 64 << 10;
 pub(crate) struct Room {
     all: Arc<Semaphore>,
     large: Arc<Semaphore>,
+    /// A quarter: 12 MB of the 48 are 6 KB for each of the 2,000 that may wait ([`crate::ClusterConfig::waits`]), which most of what a
+    /// browser sends fits in, and three quarters stay for roll's customers' own requests, whoever visits their apps.
+    visitors: Arc<Semaphore>,
 }
 
 /// What one body has of it, until it's dropped.
 pub(crate) struct Place {
     all: OwnedSemaphorePermit,
     large: Option<OwnedSemaphorePermit>,
+    visitors: Option<OwnedSemaphorePermit>,
 }
 
 impl Room {
     pub(crate) fn new(bytes: usize) -> Room {
         let bytes = bytes.min(Semaphore::MAX_PERMITS);
-        Room { all: Arc::new(Semaphore::new(bytes)), large: Arc::new(Semaphore::new(bytes / 4 * 3)) }
+        Room { all: Arc::new(Semaphore::new(bytes)), large: Arc::new(Semaphore::new(bytes / 4 * 3)), visitors: Arc::new(Semaphore::new(bytes / 4)) }
     }
 
-    /// Room for `n` bytes, now or not at all.
-    pub(crate) fn take(&self, n: usize) -> Option<Place> {
+    /// Room for `n` bytes, now or not at all. `visitor`: a [`Visitor`]'s, who have a quarter of it together.
+    pub(crate) fn take(&self, n: usize, visitor: bool) -> Option<Place> {
         let of = |room: &Arc<Semaphore>| room.clone().try_acquire_many_owned(n.try_into().ok()?).ok();
         let large = if n > SMALL { Some(of(&self.large)?) } else { None };
-        Some(Place { all: of(&self.all)?, large })
+        let visitors = if visitor { Some(of(&self.visitors)?) } else { None };
+        Some(Place { all: of(&self.all)?, large, visitors })
     }
 }
 
 impl Place {
     /// It turned out to be only `n` bytes.
     fn shrink_to(&mut self, n: usize) {
-        for room in [Some(&mut self.all), self.large.as_mut()].into_iter().flatten() {
+        for room in [Some(&mut self.all), self.large.as_mut(), self.visitors.as_mut()].into_iter().flatten() {
             let over = room.num_permits().saturating_sub(n);
             drop(room.split(over));
         }
@@ -57,6 +62,11 @@ impl Place {
 /// On a request whose body is kept and counted by who sends it: a forward keeps the same bytes, and doesn't count them again.
 #[derive(Clone, Copy, Debug)]
 pub struct Counted;
+
+/// On a request of somebody who is no customer of roll's, and whom anybody can be: a visitor of an app. What they send can't take the
+/// room that other requests' bodies need.
+#[derive(Clone, Copy, Debug)]
+pub struct Visitor;
 
 /// A body in memory, to be sent as often as it takes.
 pub struct Kept {
@@ -83,8 +93,13 @@ pub enum Keep {
 impl Cluster {
     /// Read `body` into memory, if it says that it's no longer than `most`, there is room for it, and it's there within [`ARRIVES`].
     pub async fn keep(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
+        self.keep_of(body, most, false).await
+    }
+
+    /// [`Cluster::keep`]; `visitor`: a [`Visitor`]'s.
+    pub(crate) async fn keep_of(&self, body: Body, most: usize, visitor: bool) -> Result<Keep, axum::Error> {
         match body.size_hint().exact() {
-            Some(n) if n <= most as u64 => self.read(body, n as usize).await,
+            Some(n) if n <= most as u64 => self.read(body, n as usize, visitor).await,
             _ => Ok(Keep::Once(body)),
         }
     }
@@ -93,11 +108,11 @@ impl Cluster {
     /// is longer.
     pub async fn keep_any(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
         let n = body.size_hint().exact().map_or(most, |n| n.min(usize::MAX as u64) as usize);
-        if n > most { Ok(Keep::Once(body)) } else { self.read(body, n).await }
+        if n > most { Ok(Keep::Once(body)) } else { self.read(body, n, false).await }
     }
 
-    async fn read(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
-        let Some(mut place) = self.inner.room.take(most) else { return Ok(Keep::Once(body)) };
+    async fn read(&self, body: Body, most: usize, visitor: bool) -> Result<Keep, axum::Error> {
+        let Some(mut place) = self.inner.room.take(most, visitor) else { return Ok(Keep::Once(body)) };
         Ok(match fill(body, most).await? {
             Filled::Whole(bytes) => {
                 place.shrink_to(bytes.len());
@@ -112,14 +127,16 @@ impl Cluster {
 /// A body that takes longer to arrive isn't kept: it goes on as it comes.
 const ARRIVES: Duration = Duration::from_secs(5);
 
-pub(crate) enum Filled {
+/// What became of a body ([`fill`]).
+pub enum Filled {
     Whole(Bytes),
     /// It takes long: all of it, to be read once.
     Partly(Body),
 }
 
-/// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`].
-pub(crate) async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
+/// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`]; it fails if it's longer. For whoever has a room of their own for
+/// what they keep: nothing is counted here, so they hold a place for `most` before. ([`Cluster::keep`] has one.)
+pub async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
     let (mut read, until) = (Vec::new(), tokio::time::Instant::now() + ARRIVES);
     loop {
         match tokio::time::timeout_at(until, body.frame()).await {
@@ -256,18 +273,34 @@ mod tests {
     }
 
     #[test]
+    fn visitors_leave_room_for_everybody_else() {
+        let room = Room::new(1 << 20);
+        for size in [1 << 10, 100 << 10] {
+            let theirs: Vec<_> = std::iter::from_fn(|| room.take(size, true)).collect();
+            assert!(theirs.len() * size <= 256 << 10 && theirs.len() * size > 128 << 10, "{}", theirs.len());
+            let others: Vec<_> = std::iter::from_fn(|| room.take(SMALL, false)).collect();
+            assert!(others.len() >= 12, "{}", others.len());
+        }
+        let mut one = room.take(200 << 10, true).unwrap();
+        one.shrink_to(10);
+        assert!(room.take(200 << 10, true).is_some());
+        drop(one);
+        assert_eq!(room.visitors.available_permits(), 256 << 10);
+    }
+
+    #[test]
     fn large_ones_leave_room_for_small_ones() {
         let room = Room::new(1 << 20);
-        let mut large: Vec<_> = std::iter::from_fn(|| room.take(256 << 10)).collect();
+        let mut large: Vec<_> = std::iter::from_fn(|| room.take(256 << 10, false)).collect();
         assert_eq!(large.len(), 3);
-        let small: Vec<_> = std::iter::from_fn(|| room.take(SMALL)).collect();
+        let small: Vec<_> = std::iter::from_fn(|| room.take(SMALL, false)).collect();
         assert_eq!(small.len(), 4);
-        assert!(room.take(0).is_some() && room.take(1).is_none());
+        assert!(room.take(0, false).is_some() && room.take(1, false).is_none());
         drop(small);
         large[0].shrink_to(10);
-        assert!(room.take(255 << 10).is_some());
+        assert!(room.take(255 << 10, false).is_some());
         drop(large);
         assert_eq!((room.all.available_permits(), room.large.available_permits()), (1 << 20, 3 << 18));
-        assert!(room.take(5 << 30).is_none());
+        assert!(room.take(5 << 30, false).is_none());
     }
 }

@@ -52,13 +52,16 @@ jobs:
           kill %1
           mkdir -p deploy/cloud/.prebuilt
           for b in rolld roll-fetch; do strip --strip-debug -o "deploy/cloud/.prebuilt/$b" "target/debug/$b"; done
-      # The images deploy/cloud/Dockerfile builds from, as it names them.
-      - name: Pull the base images
-        run: |
-          mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
-          scripts/ci-pull.sh "${images[@]}"
+      # The images deploy/cloud/Dockerfile builds from come first, by whichever name they are given.
       - name: Build the image
-        run: docker build --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
+        run: |
+          mapfile -t bases < <(sed -n 's/^ARG \([A-Z]*_IMAGE=.*\)/\1/p' deploy/cloud/Dockerfile)
+          args=()
+          for base in "${bases[@]}"; do
+            image=$(scripts/ci-pull.sh "${base#*=}")
+            args+=(--build-arg "${base%%=*}=$image")
+          done
+          docker build "${args[@]}" --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
       # What runs a tenant's SQL, as the kernel sees it in this image: before the suite, so that it answers first.
       - name: Check roll sqlite's worker
         run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
@@ -93,7 +96,7 @@ jobs:
           confined=$(cargo test --no-run -p sqlite-worker -p sqlite-server -p sqlite-control --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable')
           image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
-          scripts/ci-pull.sh "$image"
+          image=$(scripts/ci-pull.sh "$image")
           uname -a && docker info -f '{{.SecurityOptions}}'
           in_one() { docker run --rm --user 10001:10001 -v "$confined:/confined:ro" "$image" "$@"; }
           in_one /confined --nocapture --test-threads=2

@@ -203,10 +203,12 @@ fn bucket_row(r: &rusqlite::Row) -> rusqlite::Result<BucketRow> {
     })
 }
 
+/// The bucket `name`: within a request, the one it found by it first ([`crate::named`]).
 pub(crate) fn find_bucket(c: &Connection, name: &str) -> Result<BucketRow> {
     c.prepare_cached(&format!("SELECT {BUCKET_COLS} FROM buckets WHERE name = ?1"))?
         .query_row([name], bucket_row)
         .optional()?
+        .filter(|b| crate::named::is(name, &b.id))
         .ok_or_else(|| StoreError::NoSuchBucket(name.to_string()))
 }
 
@@ -531,6 +533,7 @@ impl Store {
                 &format!("INSERT INTO buckets ({BUCKET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, 0, 0, 0, ?7, ?8, 0, 0, ?9)"),
                 params![id, name, region, now, public as i64, recover_days as i64, versioning, lock, account],
             )?;
+            crate::named::made(name, &id);
             Ok(())
         })
         .await?;
@@ -650,6 +653,7 @@ impl Store {
                 params![id, name, now, p.id, policy.is_none()],
             )?;
             crate::config::copy_bucket_config(c, &p.id, &id, denied.as_deref())?;
+            crate::named::made(name, &id);
             Ok(())
         })
         .await?;
@@ -659,6 +663,12 @@ impl Store {
     /// Delete a bucket. Without `force` its view must be empty (S3's rule); with it, every
     /// object (and the trash) goes. Buckets with branches can't be deleted.
     pub async fn delete_bucket(&self, name: &str, force: bool) -> Result<()> {
+        self.delete_bucket_with(name, force, &[]).await.map(drop)
+    }
+
+    /// [`Store::delete_bucket`], and its own account's access points that `with` names, in the same write as the bucket. Any other
+    /// keeps it. Says which went.
+    pub async fn delete_bucket_with(&self, name: &str, force: bool, with: &[crate::Attached]) -> Result<Vec<crate::Attached>> {
         let b = self.read(|c| find_bucket(c, name))?;
         if !self.read(|c| rows::children(c, &b.id))?.is_empty() {
             return Err(StoreError::BucketHasBranches(name.to_string()));
@@ -672,6 +682,7 @@ impl Store {
         if self.read(|c| holds_locked(c, &b.id, now))? {
             return Err(StoreError::ObjectLocked(format!("bucket {name} holds versions under Object Lock")));
         }
+        self.read(|c| crate::access_points::going(c, &b.account_id, &b.name, with))?;
         // Uploads first (each aborts its backend upload), then rows in batches, then the bucket.
         loop {
             let uploads: Vec<String> = self.read(|c| {
@@ -701,6 +712,7 @@ impl Store {
                     if !force && !bucket_empty(c, &b.id)? {
                         return Err(StoreError::BucketNotEmpty(name.to_string()));
                     }
+                    let points = crate::access_points::going(c, &b.account_id, &b.name, with)?;
                     let own = c
                         .prepare(&format!("SELECT {} FROM objects WHERE bucket_id = ?1 LIMIT ?2", rows::COLS))?
                         .query_map(params![&b.id, batch], |r| rows::row_at(r, 0))?
@@ -748,14 +760,15 @@ impl Store {
                         }
                         crate::cdn::purge_bucket(c, &b, now)?;
                         crate::config::drop_bucket_config(c, &b.id)?;
+                        crate::access_points::delete(c, &b.account_id, &points)?;
                         c.execute("DELETE FROM buckets WHERE id = ?1", [&b.id])?;
-                        return Ok(true);
+                        return Ok(Some(points));
                     }
-                    Ok(false)
+                    Ok(None)
                 })
                 .await?;
-            if done {
-                return Ok(());
+            if let Some(points) = done {
+                return Ok(points);
             }
         }
     }
@@ -1022,7 +1035,7 @@ impl Store {
     }
 
     /// [`Self::put_blob`] with server-side encryption; commit it with
-    /// [`Self::commit_put_sse`].
+    /// [`Self::commit_put_sse`]. Reads the metadata before its first wait only: it may move while the bytes arrive.
     #[allow(clippy::too_many_arguments)]
     pub async fn put_blob_sse(&self, blob: &str, bucket_id: &str, key: &str, body: ByteStream, len: u64, content_type: Option<&str>, sse: Option<&crate::backend::BlobSse>) -> Result<Uploaded> {
         if let Err(e) = self.check_sse_supported(sse) {
@@ -1065,12 +1078,36 @@ impl Store {
     /// [`Self::open_blob`] with the request's SSE-C key: an SSE-C object can only be read with
     /// its own key (`InvalidArgument` otherwise).
     pub async fn open_blob_sse(&self, meta: &ObjectMeta, range: Option<std::ops::Range<u64>>, sse: Option<&crate::backend::BlobSse>) -> Result<(u64, ByteStream)> {
-        let key = crate::sse::key_for(self.blob_encryption(&meta.blob_id)?.as_ref(), sse, &meta.key)?;
-        match self.backend.get_blob(&ids::blob_key(&meta.blob_id), range, key.as_ref()).await? {
+        self.blob_reader(meta, self.blob_encryption(&meta.blob_id)?.as_ref(), sse)?.open(range).await
+    }
+
+    /// What an answer reads an object's bytes with, as often as it needs to. `enc`: how its blob is encrypted
+    /// ([`Self::get_version_encryption`]); `sse`: the request's SSE-C key, as [`Self::open_blob_sse`] takes it.
+    pub fn blob_reader(&self, meta: &ObjectMeta, enc: Option<&crate::sse::Encryption>, sse: Option<&crate::backend::BlobSse>) -> Result<BlobReader> {
+        let sse = crate::sse::key_for(enc, sse, &meta.key)?;
+        Ok(BlobReader { backend: self.backend.clone(), blob: meta.blob_id.clone(), key: meta.key.clone(), sse })
+    }
+}
+
+/// An object's bytes, read from object storage alone: everything the metadata says of them is in here. A blob never
+/// changes, and one that nothing references any more stays for [`StoreConfig::quarantine`].
+#[derive(Clone)]
+pub struct BlobReader {
+    backend: Arc<dyn Backend>,
+    blob: String,
+    /// The object's (for errors).
+    key: String,
+    sse: Option<crate::backend::BlobSse>,
+}
+
+impl BlobReader {
+    /// The bytes (or `range` of them, clamped to the blob's size), and how many there are.
+    pub async fn open(&self, range: Option<std::ops::Range<u64>>) -> Result<(u64, ByteStream)> {
+        match self.backend.get_blob(&ids::blob_key(&self.blob), range, self.sse.as_ref()).await? {
             Some(x) => Ok(x),
             None => {
-                tracing::error!(blob = meta.blob_id, key = meta.key, "blob missing from object storage");
-                Err(StoreError::internal(format!("the data of {} is missing from object storage", meta.key)))
+                tracing::error!(blob = self.blob, key = self.key, "blob missing from object storage");
+                Err(StoreError::internal(format!("the data of {} is missing from object storage", self.key)))
             }
         }
     }

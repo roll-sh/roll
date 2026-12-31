@@ -591,8 +591,12 @@ impl World {
     /// [`World::restart`], with `before` done to the new `Apps` before it starts (what rolld sets
     /// up once, such as who may still make what they made).
     async fn restart_with(&mut self, before: impl FnOnce(&Arc<Apps>)) {
+        self.restart_on(|_| {}, before).await;
+    }
+
+    async fn restart_on(&mut self, deps_setup: impl FnOnce(&mut Deps), before: impl FnOnce(&Arc<Apps>)) {
         self.apps.shutdown().await;
-        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {}, before);
+        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), deps_setup, before);
         (self.api, self.public) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()));
         self.apps = apps;
     }
@@ -802,8 +806,12 @@ async fn sidecars_run_beside_each_instance_with_only_what_they_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn traces_sent_by_instances_read_back() {
     let w = world().await;
-    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    // (Slow enough to start that whoever wakes it waits: a wait of no millisecond has no span.)
+    let made = json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "variables": {"FAKE_BOOT_MS": "5"} });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     let env = format!("/v1/apps/services/{id}/environments/production");
     let (st, e) = call(&w.api, "PUT", &env, Some(json!({"traces": true}))).await;
     assert_eq!((st, &e["traces"]), (StatusCode::OK, &json!(true)), "{e}");
@@ -1699,6 +1707,12 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
     assert_eq!(d1["status"], "active", "{d1}");
     assert_eq!(d1["revision"], "a1a1a1a1a1a1");
     assert_eq!(d1["plan"]["provider"], "node", "{d1}");
+    // A list and one environment say what it's made with, for its logo, and nothing else of the plan.
+    let made = json!({"provider": "node", "framework": d1["plan"]["framework"]});
+    let (_, list) = call(&w.api, "GET", &format!("/v1/apps/services?project={}", w.project), None).await;
+    assert!(list.as_array().unwrap().iter().any(|s| s["id"] == id.as_str() && s["environments"][0]["plan"] == made), "{list}");
+    let (_, one) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(one["plan"], made, "{one}");
     let steps: Vec<&str> = d1["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
     assert_eq!(steps, ["build", "rollout", "live"], "{d1}");
     // Its build's steps, read from BuildKit's lines: how long each took, which its cache answered.
@@ -2235,6 +2249,162 @@ async fn a_get_to_a_vanished_instance_goes_to_a_fresh_one() {
     let st = w.public.clone().oneshot(post).await.unwrap().status();
     assert!(matches!(st, StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY | StatusCode::OK), "{st}");
     assert_eq!(resent(), before, "not sent again: {:?}", log());
+}
+
+/// roll moves what runs to another deployment of the same image by itself (`model::ROLL`): no push
+/// is held back after it, one that waits isn't replaced by it, and one that was being built stays
+/// live over what the move was made of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_move_changes_nothing_but_where_the_version_runs() {
+    let w = world().await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let first = svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", &first).await;
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let pkg = ("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#);
+    let moves = async |of: &str| w.apps.rollback(&id, "production", of, Some("roll".into()), true, false, None).await.unwrap().id;
+    let live = async || call(&w.api, "GET", &env, None).await.1["active"].clone();
+    let deploys = async || call(&w.api, "GET", &format!("{env}/deploys"), None).await.1;
+    // A push's deployment once it's `status`.
+    let push_is = async |rev: &str, status: &str| {
+        let mut all = Value::Null;
+        for _ in 0..2000 {
+            all = deploys().await;
+            if let Some(d) = all.as_array().unwrap().iter().find(|d| d["revision"] == rev && d["trigger"] == "push" && d["status"] == status) {
+                return d["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{rev} is never {status}: {all}")
+    };
+    // Nothing waits any more: what's live stays so.
+    let quiet = async || {
+        for _ in 0..2000 {
+            if !deploys().await.as_array().unwrap().iter().any(|d| ["queued", "building", "deploying"].iter().any(|s| d["status"] == *s)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{}", deploys().await)
+    };
+
+    // Moved: the next push goes live.
+    let moved = moves(&first).await;
+    assert_eq!(settled(&w, &id, "production", &moved).await["status"], "active");
+    let (_, e) = call(&w.api, "GET", &env, None).await;
+    assert_eq!(e["held_after"], Value::Null, "{e}");
+    w.code.push("b2b2b2b2b2b2", "next", &[pkg]);
+    let pushed = push_is("b2b2b2b2b2b2", "active").await;
+
+    // Moved while a push is built: that one is live in the end, however the move's turn comes.
+    w.code.push("c3c3c3c3c3c3", "built meanwhile", &[pkg, ("SLOW_BUILD", "500")]);
+    push_is("c3c3c3c3c3c3", "building").await;
+    let late = moves(&pushed).await;
+    push_is("c3c3c3c3c3c3", "active").await;
+    quiet().await;
+    let (now, all) = (live().await, deploys().await);
+    assert_eq!(now["revision"], "c3c3c3c3c3c3", "{all}");
+    let made = push_is("c3c3c3c3c3c3", "inactive").await;
+    assert_eq!(w.apps.store.live_deployment(&id, "production").unwrap().map(|(of, _)| of), Some(made), "it was under way before the move, so it's moved in turn: {all}");
+    assert_eq!(settled(&w, &id, "production", &late).await["status"], "superseded");
+
+    // Moved while a deploy waits behind another: it's neither replaced nor put back.
+    // (Other files than the push before, or there's nothing to build.)
+    w.code.push("d4d4d4d4d4d4", "before it", &[pkg, ("SLOW_BUILD", "700")]);
+    push_is("d4d4d4d4d4d4", "building").await;
+    let (_, waits) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"revision": "d4d4d4d4d4d4", "message": "waits"}))).await;
+    let waits = waits["id"].as_str().unwrap();
+    moves(now["id"].as_str().unwrap()).await;
+    quiet().await;
+    let all = deploys().await;
+    // (Moved in turn, as it began right after the move was made.)
+    assert_eq!(w.apps.store.live_deployment(&id, "production").unwrap().map(|(made, _)| made).as_deref(), Some(waits), "{all}");
+}
+
+/// However often roll moved what runs, "the version before" is the one somebody deployed before it,
+/// and a deploy that waits for an approval hasn't been passed by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_roll_moved_is_still_the_version_somebody_deployed() {
+    let w = world().await;
+    let (svc, first) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let moves_twice = async |of: &str| {
+        let mut of = of.to_string();
+        for _ in 0..2 {
+            of = w.apps.rollback(&id, "production", &of, Some("roll".into()), true, false, None).await.unwrap().id;
+            assert_eq!(settled(&w, &id, "production", &of).await["status"], "active");
+        }
+        of
+    };
+    let as_person = async |path: &str, user: &str| {
+        let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        let resp = w.api.clone().oneshot(req).await.unwrap();
+        (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    };
+    let (_, second) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await;
+    let second = second["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", &second).await;
+    moves_twice(&second).await;
+    let (st, back) = call(&w.api, "POST", &format!("{env}/rollback"), Some(json!({}))).await;
+    assert!(st.is_success(), "{back}");
+    assert_eq!(back["rollback_of"], first["id"], "{back}");
+    let back = back["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &back).await["status"], "active");
+
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 1}))).await.0, StatusCode::OK);
+    let (_, d) = as_person(&format!("{env}/deploys"), "usr_ada").await;
+    let dep = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+    moves_twice(&back).await;
+    let (st, a) = as_person(&format!("{env}/deploys/{dep}/approve"), "usr_grace").await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    let live = a["live"].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+    assert_eq!(settled(&w, &id, "production", &live).await["status"], "active");
+
+    // Back to a version by the deployment that roll had moved it to: what came before is another.
+    let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
+    let moved = all.as_array().unwrap().iter().find(|d| d["actor"] == "roll" && d["rollback_of"] == json!(second)).unwrap()["id"].clone();
+    let (st, back) = call(&w.api, "POST", &format!("{env}/deploys/{}/rollback", moved.as_str().unwrap()), Some(json!({}))).await;
+    assert!(st.is_success(), "{back}");
+    settled(&w, &id, "production", back["id"].as_str().unwrap()).await;
+    let (st, before) = call(&w.api, "POST", &format!("{env}/rollback"), Some(json!({}))).await;
+    assert!(st.is_success(), "{before}");
+    assert_eq!(before["rollback_of"], first["id"], "{before}");
+}
+
+/// A hold that a move of roll's own set is lifted; one after somebody's rollback stays, given back
+/// to it if roll moved that one since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_somebodys_rollback_holds_pushes() {
+    let w = world().await;
+    let (svc, was) = image_service(&w, "api", json!({"port": 80})).await;
+    let (id, was) = (svc["id"].as_str().unwrap().to_string(), was["id"].as_str().unwrap().to_string());
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let held = async || call(&w.api, "GET", &env, None).await.1["held_after"].clone();
+    let moves = async |of: &str| {
+        let moved = w.apps.rollback(&id, "production", of, Some("roll".into()), true, false, None).await.unwrap().id;
+        assert_eq!(settled(&w, &id, "production", &moved).await["status"], "active");
+        moved
+    };
+    let moved = moves(&was).await;
+    w.apps.store.set_hold(&id, "production", Some(&moved)).unwrap();
+    let hour = code_sql::now_ms() + 3_700_000;
+    w.apps.cron_pass(hour).await;
+    assert_eq!(held().await, Value::Null, "nobody rolled back");
+
+    let (_, back) = call(&w.api, "POST", &format!("{env}/deploys/{was}/rollback"), Some(json!({}))).await;
+    let back = back["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", &back).await;
+    assert_eq!(held().await, json!(back));
+    let moved = moves(&back).await;
+    assert_eq!(held().await, json!(back), "a move leaves it");
+    w.apps.store.set_hold(&id, "production", Some(&moved)).unwrap();
+    w.apps.cron_pass(hour + 3_700_000).await;
+    assert_eq!(held().await, json!(back));
 }
 
 /// A newer push stops a push's build that's still running (superseded, its minutes saved); the
@@ -6962,6 +7132,44 @@ async fn a_function_on_a_schedule_is_a_cron_and_takes_no_image() {
     let req = Request::post(format!("{base}/deploys")).header("content-type", "application/x-docker-image").body(Body::from("fake image")).unwrap();
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
     assert_eq!(call(&w.api, "GET", &format!("{base}/deploys"), None).await.1.as_array().unwrap().len(), 1, "nothing queued");
+}
+
+/// A deploy that brings no archive has at most 64 KiB, and one that's longer is told so before all of it is read. An archive is read
+/// whole, up to the upload limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_without_an_archive_has_a_limit_of_its_own() {
+    let w = world().await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+    let deploys = format!("/v1/apps/services/{}/environments/production/deploys", svc["id"].as_str().unwrap());
+    for (kind, archive) in [("application/json", false), ("text/plain", false), ("application/gzip", true)] {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (piece, counts) = (bytes::Bytes::from(vec![b' '; 64 << 10]), read.clone());
+        let pieces = futures::stream::iter((0..64).map(move |_| {
+            counts.fetch_add(piece.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(piece.clone())
+        }));
+        let req = Request::post(&deploys).header("content-type", kind).body(Body::from_stream(pieces)).unwrap();
+        let (status, read) = (w.api.clone().oneshot(req).await.unwrap().status(), read.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!((status == StatusCode::PAYLOAD_TOO_LARGE, read == 4 << 20), (!archive, archive), "{kind}: {status}, {read} bytes read");
+    }
+}
+
+/// A deployment that nobody woke its environment's worker for (whoever asked had gone) is deployed by the next minute's pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_deployment_nobody_woke_is_deployed() {
+    use apps_control::model::{DeployStatus, Trigger};
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0.is_success());
+    let d = apps_control::store::NewDeployment { trigger: Trigger::Manual, revision: None, message: String::new(), image: Some("nginx:1.27".into()), plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None, expect_vars: None };
+    let dep = w.apps.store.create_deployment(&id, "staging", d, "", None).unwrap().id;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let state = async || call(&w.api, "GET", &format!("{staging}/deploys/{dep}"), None).await.1["status"].clone();
+    assert_eq!(state().await, "queued", "nobody woke it");
+    w.apps.wake_queued().await;
+    assert_eq!(settled(&w, &id, "staging", &dep).await["status"], "active");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -15076,8 +15284,9 @@ async fn logs_past_their_retention_are_deleted() {
 /// placeholder in a closed environment and the value elsewhere, an interception for the project
 /// environment, and its end (what was asked, kept).
 #[derive(Default)]
-/// What it was asked, in order, and the CA it answers (a test swaps it: a renewal).
-struct FakeVault(Mutex<Vec<String>>, Mutex<String>);
+/// What it was asked, in order, the CA it answers (a test swaps it: a renewal; empty: none), and
+/// the one service that has a key (none said: each).
+struct FakeVault(Mutex<Vec<String>>, Mutex<String>, Mutex<Option<String>>);
 
 /// Its CA's name answers `covers("ca:<name>")`: which CA a network's proxy serves. It counts the
 /// connections it was asked about (`live`) and the leaves it made.
@@ -15117,7 +15326,10 @@ impl apps_control::integrations::SecretSource for FakeVault {
     }
     /// As roll secrets does: each placeholder made is new random text (and a record), made only
     /// when asked to mint; otherwise a marker with its binding.
-    async fn resolve_closed(&self, _project: &str, _env: &str, _service: &str, maker: Option<&str>, mint: bool) -> anyhow::Result<apps_control::integrations::ClosedSecrets> {
+    async fn resolve_closed(&self, _project: &str, _env: &str, service: &str, maker: Option<&str>, mint: bool) -> anyhow::Result<apps_control::integrations::ClosedSecrets> {
+        if self.2.lock().as_deref().is_some_and(|s| s != service) {
+            return Ok(apps_control::integrations::ClosedSecrets { vars: Vec::new(), notice: None });
+        }
         let value = match mint {
             true => {
                 self.0.lock().push(format!("closed by {}", maker.unwrap_or("-")));
@@ -15132,6 +15344,9 @@ impl apps_control::integrations::SecretSource for FakeVault {
     async fn intercept(&self, project: &str, env: &str, _hosts: &[String]) -> anyhow::Result<Option<apps_control::integrations::Intercept>> {
         self.0.lock().push(format!("intercept {project}/{env}"));
         let ca = self.1.lock().clone();
+        if ca.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(apps_control::integrations::Intercept { ca_pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----"), expires_at: code_sql::now_ms() + 86_400_000, interception: Arc::new(FakeInterception::new(ca)) }))
     }
     async fn end_intercept(&self, project: &str, env: &str) -> anyhow::Result<()> {
@@ -15151,7 +15366,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
 /// was deployed closed, or the environment is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_environment_uses_its_keys_without_seeing_them() {
-    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into())));
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into()), Default::default()));
     let v2 = vault.clone();
     let w = world_full(|_| {}, false, move |d| d.secrets = v2).await;
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
@@ -15311,6 +15526,89 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
     assert!(vault.0.lock().contains(&format!("end {}/staging", w.project)), "{:?}", vault.0.lock());
 }
 
+/// A service without a key of its own trusts the interception CA of the ones beside it on its
+/// closed network, so it moves when that's gone: once the next process has made a new one, and
+/// once more when there's none any more. Then it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_beside_one_with_keys_moves_with_their_ca() {
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into()), Default::default()));
+    let v2 = vault.clone();
+    let mut w = world_full(|_| {}, false, move |d| d.secrets = v2).await;
+    let mut ids = Vec::new();
+    for name in ["keys", "beside"] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80, "min_instances": 1})).await;
+        ids.push(svc["id"].as_str().unwrap().to_string());
+    }
+    let [keys, beside]: [String; 2] = ids.try_into().unwrap();
+    *vault.2.lock() = Some(keys.clone());
+    let staging = |id: &str| format!("/v1/apps/services/{id}/environments/staging");
+    let deploy = async |w: &World, id: &str, egress: Value| {
+        assert!(call(&w.api, "PUT", &staging(id), Some(json!({ "egress": egress }))).await.0.is_success());
+        let (_, d) = call(&w.api, "POST", &format!("{}/deploys", staging(id)), Some(json!({}))).await;
+        assert_eq!(settled(w, id, "staging", d["id"].as_str().unwrap()).await["status"], "active");
+    };
+    let active = async |w: &World| call(&w.api, "GET", &staging(&beside), None).await.1["active"]["id"].clone();
+    let ca = async |w: &World| {
+        let live = w.apps.load_live(&beside, "staging").await.unwrap();
+        let t = live.template().unwrap();
+        assert!(t.intercept_hosts.is_empty(), "it has no key");
+        t.spec.files.iter().find(|(p, _)| p == apps_control::deploy::INTERCEPT_CA).map(|(_, c)| c.clone()).unwrap_or_default()
+    };
+    for id in [&keys, &beside] {
+        deploy(&w, id, json!({"mode": "roll", "hosts": ["api.stripe.com"]})).await;
+    }
+    assert!(ca(&w).await.contains("FAKECA\n"));
+
+    // The next process: the CA's key was the last one's alone. The one beside is asked for first.
+    let was = active(&w).await;
+    *vault.1.lock() = "FAKECA2".into();
+    let v3 = vault.clone();
+    w.restart_on(move |d| d.secrets = v3, |_| {}).await;
+    let trusts = ca(&w).await;
+    assert!(trusts.contains("FAKECA2"), "{trusts}");
+    let e = get_until(&w.api, &staging(&beside), |e| e["active"]["id"].is_string() && e["active"]["id"] != was).await;
+    assert_ne!(e["active"]["id"], was, "its instances trusted the one before: {e}");
+
+    // The service with keys is open now, and nothing is intercepted there any more.
+    deploy(&w, &keys, json!({"mode": "open"})).await;
+    let was = active(&w).await;
+    vault.1.lock().clear();
+    let now = code_sql::now_ms();
+    w.apps.cron_pass(now + 11 * 60_000).await;
+    let e = get_until(&w.api, &staging(&beside), |e| e["active"]["id"].is_string() && e["active"]["id"] != was).await;
+    assert_ne!(e["active"]["id"], was, "{e}");
+    assert_eq!(ca(&w).await, "");
+    let network = w.apps.live(&beside, "staging").template().unwrap().spec.network.clone().unwrap();
+    assert_eq!(w.fake.intercepted.lock().get(&network).copied(), Some(false), "its proxies don't intercept");
+    let moved = active(&w).await;
+    for minutes in [22, 33, 44] {
+        w.apps.cron_pass(now + minutes * 60_000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(active(&w).await, moved, "once");
+}
+
+/// A closed environment without a key bound to a host has no interception CA: however long its
+/// instances run, they stay as they were deployed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_environment_without_keys_for_a_host_stays_as_deployed() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert!(call(&w.api, "PUT", &staging, Some(json!({"egress": {"mode": "roll", "hosts": ["api.stripe.com"]}}))).await.0.is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{staging}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "staging", d["id"].as_str().unwrap()).await["status"], "active");
+    let now = code_sql::now_ms();
+    for minutes in [2, 13, 24, 35] {
+        w.apps.cron_pass(now + minutes * 60_000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(w.apps.live(&id, "staging").awake() > 0, "it runs");
+    }
+    let (_, all) = call(&w.api, "GET", &format!("{staging}/deploys"), None).await;
+    assert_eq!(all.as_array().unwrap().iter().map(|x| &x["id"]).collect::<Vec<_>>(), [&d["id"]], "{all}");
+}
+
 /// A closed environment whose linked database is gone moves to its next interception CA too: not
 /// at once (what runs has the database's address, what it would move to hasn't, and it may be
 /// back in a moment), without a failed deploy, and before the CA it trusts ends, since every
@@ -15318,7 +15616,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
 /// replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_environment_whose_database_is_gone_moves_before_its_ca_ends() {
-    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into())));
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into()), Default::default()));
     let v2 = vault.clone();
     let w = world_full(|c| c.live.read_again = Duration::from_millis(20), false, move |d| d.secrets = v2).await;
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;

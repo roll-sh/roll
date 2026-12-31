@@ -6,7 +6,8 @@
 //!   computes and their data, which this process's own locks keep apart.
 //! - **HTTP**: `/v1/projects/{id}/…` and `/v1/endpoints/{id}/…` run on the owner ([`route`]).
 //! - **Connections** reaching another node are spliced to the owner's proxy over roll-edge's
-//!   signed hop (product `pg`; [`crate::control::ProxyRouter`]).
+//!   signed hop (product `pg`; [`crate::control::ProxyRouter`]). A node may remember for a moment an
+//!   owner that isn't it any more: that one says so, and the first asks again ([`pg_proxy::passed`]).
 //! - **SQL other products run in process** (roll secrets' links, search connectors) goes to the
 //!   owner too ([`internal_router`]).
 //! - **Computes** ([`crate::engine`]) hold a guard of their project's lease while they run
@@ -28,8 +29,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use futures::future::BoxFuture;
-use pg_proxy::{Io, Located};
-use roll_cluster::{Cluster, Forwarded, Guard, Ownership, Route};
+use pg_proxy::passed::{Said, said};
+use pg_proxy::{By, Io, Located};
+use roll_cluster::{Attached, Cluster, Forwarded, Guard, Ownership, Route};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -56,8 +58,27 @@ pub struct HopTo {
     pub client: SocketAddr,
 }
 
+/// A hop to another node's proxy.
+pub struct Reached {
+    pub io: Box<dyn Io>,
+    /// That node says whether it's the owner ([`pg_proxy::passed`]). One from before that doesn't.
+    pub says: bool,
+}
+
 /// Opens a signed hop to another node's proxy (roll-edge's splice in rolld).
-pub type Connector = Arc<dyn Fn(HopTo) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>> + Send + Sync>;
+pub type Connector = Arc<dyn Fn(HopTo) -> BoxFuture<'static, std::io::Result<Reached>> + Send + Sync>;
+
+/// How long a connection from a node that doesn't hear whether this is the owner waits for this to be it.
+const DISAGREE: Duration = Duration::from_secs(3);
+
+/// What became of a start that was passed on.
+enum PassedOn {
+    Taken(Attached<Box<dyn Io>>),
+    /// The node isn't the owner.
+    NotThere,
+    /// The node can't be reached, or was gone before it said anything for the client.
+    Lost(std::io::Error),
+}
 
 /// This node's part in a cluster ([`Control::join`]); nothing on a node alone.
 #[derive(Default)]
@@ -241,8 +262,9 @@ impl Control {
         Ok(())
     }
 
-    /// For the proxy: the node `endpoint` is served by.
-    pub(crate) async fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, spliced: bool) -> Located {
+    /// For the proxy: the node `endpoint` is served by. For a client all of it takes no longer than a move may
+    /// ([`Cluster::ride_out`]), but for the time that the owner's compute takes to start.
+    pub(crate) async fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, by: By, start: &[u8]) -> Located {
         let Some((cluster, connect)) = self.fleet.joined.get() else { return Located::Here };
         let project = match self.store.endpoint(endpoint) {
             Ok(Some(e)) => e.project_id,
@@ -254,23 +276,38 @@ impl Control {
             }
         };
         let key = key(&project);
-        let deadline = tokio::time::Instant::now() + cluster.ride_out();
+        if by != By::Client {
+            // (Another node takes this one for the owner: what it remembers may be older than that.)
+            cluster.forget_now(&key);
+        }
+        let deadline = tokio::time::Instant::now() + if by == By::Node { DISAGREE } else { cluster.ride_out() };
+        let mut refused = 0;
         loop {
             let wait = match cluster.route_async(&key).await {
                 Ok(Route::Local(_)) => return Located::Here,
+                _ if by == By::Asking => return Located::NotHere,
                 // Sent here, and it moved on meanwhile (or the two nodes disagree for a moment).
-                Ok(Route::Forward(_)) if spliced => {
+                Ok(Route::Forward(_)) if by == By::Node => {
                     cluster.forget_now(&key);
                     Duration::from_millis(50)
                 }
-                Ok(Route::Forward(n)) => match connect(HopTo { node: n.url.clone(), host: host.to_string(), client: somewhere(peer) }).await {
-                    Ok(io) => return Located::Elsewhere(Box::new(cluster.attach(&n.url, io))),
-                    Err(e) => {
-                        tracing::debug!(endpoint, node = n.url, error = %e, "reaching an endpoint's node failed");
-                        cluster.forget(&key);
-                        Duration::from_millis(200)
+                Ok(Route::Forward(n)) => {
+                    let to = HopTo { node: n.url.clone(), host: host.to_string(), client: somewhere(peer) };
+                    match pass_on(cluster, connect(to).await, &n.url, start, deadline).await {
+                        PassedOn::Taken(io) => return Located::Elsewhere(Box::new(io)),
+                        PassedOn::NotThere => {
+                            tracing::debug!(endpoint, node = n.url, "an endpoint's node isn't its owner any more");
+                            cluster.forget_now(&key);
+                            refused += 1;
+                            Duration::from_millis(50 * refused.min(4))
+                        }
+                        PassedOn::Lost(e) => {
+                            tracing::debug!(endpoint, node = n.url, error = %e, "reaching an endpoint's node failed");
+                            cluster.forget(&key);
+                            Duration::from_millis(200)
+                        }
                     }
-                },
+                }
                 Ok(Route::Unavailable { retry_after }) => retry_after,
                 Err(e) => {
                     warn!(endpoint, error = %e, "routing an endpoint failed");
@@ -289,7 +326,31 @@ impl Control {
         let Some((cluster, connect)) = self.fleet.joined.get() else { return Vec::new() };
         let others = cluster.nodes().into_iter().filter(|n| n.id != cluster.node_id());
         let opened = others.map(|n| connect(HopTo { node: n.url, host: String::new(), client: somewhere(None) }));
-        futures::future::join_all(opened).await.into_iter().flatten().collect()
+        futures::future::join_all(opened).await.into_iter().flatten().map(|r| r.io).collect()
+    }
+}
+
+/// Hand `start` to the node that was `reached`, and hear whether it takes it. Whatever this returns but `Taken`, nothing of the client's
+/// went to a compute.
+async fn pass_on(cluster: &Cluster, reached: std::io::Result<Reached>, node: &str, start: &[u8], deadline: tokio::time::Instant) -> PassedOn {
+    let r = match reached {
+        Ok(r) => r,
+        Err(e) => return PassedOn::Lost(e),
+    };
+    let mut io = cluster.attach(node, r.io);
+    let taken = async {
+        pg_proxy::protocol::write_all(&mut io, start).await?;
+        if r.says { said(&mut io).await } else { Ok(Said::Goes) }
+    };
+    let mut says = tokio::time::timeout_at(deadline, taken).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+    if let Ok(Said::Here) = says {
+        // (Its compute starts, for as long as that takes.)
+        says = said(&mut io).await;
+    }
+    match says {
+        Ok(Said::Goes) => PassedOn::Taken(io),
+        Ok(Said::NotHere | Said::Here) => PassedOn::NotThere,
+        Err(e) => PassedOn::Lost(e),
     }
 }
 

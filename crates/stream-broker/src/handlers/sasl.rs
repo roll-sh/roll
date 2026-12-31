@@ -5,14 +5,23 @@
 use super::{Handled, Reply, now, s};
 use crate::auth::{self, Mechanism, Step};
 use crate::broker::Broker;
+use crate::names::NotAsked;
 use crate::server::Session;
+use crate::store::Credential;
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::{SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse};
-use std::cell::Cell;
 use std::sync::Arc;
 
+/// So many exchanges a connection may begin until it has signed in. (Clients begin one, or another when they don't get the mechanism
+/// they asked for.)
+const HANDSHAKES: u8 = 3;
+
 pub fn handshake(session: &mut Session, version: i16, req: SaslHandshakeRequest) -> Handled {
+    if session.handshakes >= HANDSHAKES {
+        return Handled { reply: Reply::Close, throttle_ms: 0 };
+    }
+    session.handshakes += 1;
     let mechanisms = auth::MECHANISMS.iter().map(|m| s(*m)).collect();
     let mut resp = SaslHandshakeResponse::default().with_mechanisms(mechanisms);
     match Mechanism::parse(&req.mechanism) {
@@ -30,30 +39,38 @@ enum Outcome {
     Continue(Vec<u8>),
     Done(Vec<u8>),
     Fail(String),
-    /// The catalog can't be asked. Kafka's clients give up for good on a refused login (the Java
+    /// The catalog can't be asked, or too many are signing in. Kafka's clients give up for good on a refused login (the Java
     /// client throws `SaslAuthenticationException`), and connect again when the connection just ends.
     Away,
 }
 
-fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
-    let Some(sasl) = session.sasl.as_mut() else { return Outcome::Fail("SaslHandshake required first".into()) };
-    let away = Cell::new(false);
-    let lookup = |u: &str| {
-        b.credential(u).unwrap_or_else(|e| {
+async fn look_up(b: &Broker, name: &str, from: std::net::IpAddr) -> Result<Option<Credential>, Outcome> {
+    b.credential_from(name, from).await.map_err(|e| {
+        if let NotAsked::Failed(e) = e {
             tracing::warn!(error = %format!("{e:#}"), "looking up an API key failed");
-            away.set(true);
-            None
-        })
+        }
+        Outcome::Away
+    })
+}
+
+async fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
+    let from = session.peer.ip();
+    let Some(sasl) = session.sasl.as_mut() else { return Outcome::Fail("SaslHandshake required first".into()) };
+    let found = match sasl.names(token) {
+        Some(name) => match look_up(b, &name, from).await {
+            Ok(found) => found,
+            Err(away) => return away,
+        },
+        None => None,
     };
-    let next = sasl.step(token, lookup, &b.plain);
-    if away.get() {
-        return Outcome::Away;
-    }
-    match next {
+    match sasl.step(token, |name| found.clone().filter(|c| c.username == name), &b.plain).await {
         Step::Continue(c) => Outcome::Continue(c),
         Step::Done { username, response } => {
-            let Some(cred) = lookup(&username) else {
-                return if away.get() { Outcome::Away } else { Outcome::Fail("Authentication failed: invalid credentials".into()) };
+            // (Again: SCRAM takes a while, and the key may be gone.)
+            let cred = match look_up(b, &username, from).await {
+                Ok(Some(cred)) => cred,
+                Ok(None) => return Outcome::Fail("Authentication failed: invalid credentials".into()),
+                Err(away) => return away,
             };
             let Some(stream) = b.stream(&cred.stream_id) else {
                 // The fleet reads a stream it hasn't seen from the catalog too: refused only when the
@@ -72,8 +89,10 @@ fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
             session.principal = Some(username);
             session.sasl = None;
             session.raw_sasl = false;
+            session.handshakes = 0;
             Outcome::Done(response)
         }
+        Step::Busy => Outcome::Away,
         Step::Fail(msg) => {
             tracing::debug!(peer = %session.peer, %msg, "SASL authentication failed");
             session.sasl = None;
@@ -82,18 +101,17 @@ fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
     }
 }
 
-pub fn authenticate(b: &Arc<Broker>, session: &mut Session, req: SaslAuthenticateRequest) -> Handled {
+pub async fn authenticate(b: &Arc<Broker>, session: &mut Session, req: SaslAuthenticateRequest) -> Handled {
     let mut resp = SaslAuthenticateResponse::default();
-    match step(b, session, &req.auth_bytes) {
+    match step(b, session, &req.auth_bytes).await {
         Outcome::Continue(c) => resp.auth_bytes = Bytes::from(c),
         Outcome::Done(r) => resp.auth_bytes = Bytes::from(r),
         Outcome::Fail(msg) => {
             resp.error_code = ResponseError::SaslAuthenticationFailed.code();
             resp.error_message = Some(s(msg));
-            // Kafka sends the error and then closes; the connection drops the session's stream
-            // so nothing else gets through either way.
+            // As Kafka: the error, and then the connection closes.
             session.stream = None;
-            return Handled { reply: Reply::Now(resp.into()), throttle_ms: 0 };
+            return Handled { reply: Reply::Last(resp.into()), throttle_ms: 0 };
         }
         Outcome::Away => {
             session.stream = None;
@@ -104,8 +122,8 @@ pub fn authenticate(b: &Arc<Broker>, session: &mut Session, req: SaslAuthenticat
 }
 
 /// A raw (SASL v0) token: the reply to frame back, or `None` to close the connection.
-pub fn raw_token(b: &Broker, session: &mut Session, frame: &[u8]) -> Option<Bytes> {
-    match step(b, session, frame) {
+pub async fn raw_token(b: &Broker, session: &mut Session, frame: &[u8]) -> Option<Bytes> {
+    match step(b, session, frame).await {
         Outcome::Continue(c) | Outcome::Done(c) => Some(Bytes::from(c)),
         Outcome::Fail(_) | Outcome::Away => None,
     }

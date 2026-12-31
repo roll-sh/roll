@@ -446,15 +446,20 @@ async fn api_keys_guard_the_data_plane() {
     let (st, _) = status(c.post(&url).bearer_auth(format!("{}:{osecret}", ocred.username)).json(&json!({ "value": 1 }))).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "keys only work for their own stream");
     // A body is read once its key was checked: the answer doesn't wait for one that never comes.
-    for path in ["topics/sec/records", "groups/g/commit"] {
+    for path in ["/v1/streams/test/topics/sec/records", "/v1/streams/test/groups/g/commit", "/kafka/v3/clusters/test/topics", "/kafka/v3/clusters/test/topics/sec/records"] {
         for key in ["", "Authorization: Bearer nobody:wrong\r\n"] {
             let mut tcp = tokio::net::TcpStream::connect(tb.http.trim_start_matches("http://")).await.unwrap();
-            let head = format!("POST /v1/streams/test/{path} HTTP/1.1\r\nHost: roll\r\n{key}Content-Type: application/json\r\nContent-Length: 50000000\r\n\r\n");
+            let head = format!("POST {path} HTTP/1.1\r\nHost: roll\r\n{key}Content-Type: application/json\r\nContent-Length: 50000000\r\n\r\n");
             tcp.write_all(head.as_bytes()).await.unwrap();
             let mut start = [0; 12];
             tokio::time::timeout(T, tcp.read_exact(&mut start)).await.expect("an answer").unwrap();
             assert_eq!(&start, b"HTTP/1.1 401", "{path} {key}");
         }
+    }
+    // Which streams there are is told nobody without a key.
+    for path in ["/v1/streams/none/topics/sec/records", "/kafka/v3/clusters/none"] {
+        assert_eq!(status(c.get(format!("{}{path}", tb.http))).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(status(c.get(format!("{}{path}", tb.http)).basic_auth(&tb.username, Some(&tb.secret))).await.0, StatusCode::NOT_FOUND, "{path}");
     }
     ok(c.post(&url).bearer_auth(format!("{}:{}", tb.username, tb.secret)).json(&json!({ "value": 1 }))).await;
     let r = ok(c.get(format!("{}/v1/streams/test/topics/sec/partitions/0/records", tb.http)).basic_auth(&tb.username, Some(&tb.secret))).await;
@@ -464,6 +469,43 @@ async fn api_keys_guard_the_data_plane() {
     let clusters = ok(c.get(format!("{}/kafka/v3/clusters", tb.http)).basic_auth(&ocred.username, Some(&osecret))).await;
     assert_eq!(clusters["data"].as_array().unwrap().len(), 1);
     assert_eq!(clusters["data"][0]["cluster_id"], other.cluster_id.as_str());
+}
+
+/// An address that names keys nobody has is asked to try again later. Keys that work go on there, one that was just made works at once,
+/// and one that is deleted ends at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_nobody_has_are_looked_up_so_often_and_no_more() {
+    let tb = TestBroker::start_with("http-names", |c| c.http_require_auth = true).await;
+    let (c, nobodys) = (client(), |n: usize| format!("rk_{n:016}"));
+    let get = async |user: &str, secret: &str| c.get(format!("{}/kafka/v3/clusters", tb.http)).basic_auth(user, Some(secret)).send().await.unwrap();
+    assert!(get(&tb.username, &tb.secret).await.status().is_success());
+    for n in 0..60 {
+        assert_eq!(get(&nobodys(n), "x").await.status(), StatusCode::UNAUTHORIZED, "{n}");
+    }
+    let r = get(&nobodys(60), "x").await;
+    assert_eq!((r.status(), r.headers().contains_key("retry-after")), (StatusCode::TOO_MANY_REQUESTS, true));
+    assert_eq!(get(&nobodys(59), "x").await.status(), StatusCode::UNAUTHORIZED, "it's remembered");
+    assert!(get(&tb.username, &tb.secret).await.status().is_success(), "whoever works goes on");
+
+    // Many at once from one address, and one each from many.
+    let (b, at) = (&tb.broker, |n: u32| std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(n)));
+    let one = futures::future::join_all((0..1000).map(|n| async move { b.credential_from(&nobodys(1000 + n), at(1)).await })).await;
+    let asked = one.iter().filter(|r| matches!(r, Ok(None))).count();
+    assert!((60..=64).contains(&asked), "{asked} of 1000 were looked up");
+    let many = futures::future::join_all((0..5000).map(|n| async move { b.credential_from(&nobodys(10_000 + n as usize), at(100 + n)).await }));
+    let works = async {
+        for _ in 0..50 {
+            assert!(b.credential_from(&tb.username, at(1)).await.unwrap().is_some());
+            tokio::task::yield_now().await;
+        }
+    };
+    assert!(tokio::join!(many, works).0.iter().any(|r| r.is_err()), "the line has an end");
+
+    let stream = b.find_stream("test").unwrap();
+    let (key, _) = b.create_key(&stream, "new").unwrap();
+    assert!(b.credential_from(&key.username, at(2)).await.unwrap().is_some());
+    assert!(b.delete_key(&stream, &key.username).unwrap());
+    assert!(b.credential_from(&key.username, at(2)).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

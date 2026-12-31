@@ -314,7 +314,6 @@ impl Secrets {
             for t in ["shares", "value_requests"] {
                 c.execute(&format!("DELETE FROM {t} WHERE env_id = ?"), [&env.id])?;
             }
-            c.execute("DELETE FROM leases WHERE env_id = ? AND revoked_at IS NOT NULL", [&env.id])?;
             // What it issued is due now: the sweeper revokes whatever isn't revoked below.
             c.execute("UPDATE leases SET expires_at = ? WHERE env_id = ? AND revoked_at IS NULL AND expires_at > ?", params![now, env.id, now])?;
             let mut due: Vec<String> = c.query("SELECT id FROM leases WHERE env_id = ? AND revoked_at IS NULL", [&env.id], |r| r.get(0))?;

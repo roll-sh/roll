@@ -540,7 +540,7 @@ export function NewServiceSheet({
               {folders.length > 0 && (
                 <>
                   <Label>
-                    Folders <span className="font-normal">a monorepo: one, or several for a service each</span>
+                    Folders <span className="font-normal">a monorepo: one, or several for an app each</span>
                   </Label>
                   <div className="flex flex-wrap gap-1.5" aria-label="Folders that build">
                     {folders.map((c) => {

@@ -423,7 +423,7 @@ impl Secrets {
     /// the answer claimed in that transaction.
     pub fn answer_value_request(&self, token: &str, a: Answer, ip: Option<String>) -> Result<()> {
         // Before any work: answering is public.
-        if ip.as_ref().is_some_and(|ip| !self.answers.allow(&format!("ip:{ip}"), ANSWERS_PER_IP)) {
+        if ip.as_deref().is_some_and(|ip| !self.answers.allow(&format!("ip:{}", crate::acme::rate_key(Some(ip))), ANSWERS_PER_IP)) {
             return Err(Error::TooMany("too many answers: try again in a minute".into()));
         }
         let hash = lookup(token)?;

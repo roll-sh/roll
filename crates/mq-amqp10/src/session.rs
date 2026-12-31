@@ -1040,7 +1040,7 @@ impl Session {
 
     async fn management_request(&mut self, handle: u32, delivery_id: Option<u32>, settled: bool, payload: Bytes, out: &mut Out) {
         let Some(name) = self.incoming.get(&handle).map(|l| l.name.clone()) else { return };
-        let req = match Amqp1Message::decode(payload) {
+        let mut req = match Amqp1Message::decode_request(payload) {
             Ok(m) => m,
             Err(e) => {
                 if let (false, Some(id)) = (settled, delivery_id) {
@@ -1057,7 +1057,7 @@ impl Session {
         }
         let ctx = self.ctx.clone();
         let mctx = mgmt::Ctx { broker: &ctx.broker, vhost: &ctx.vhost, user: &ctx.user, conn: ctx.info.id };
-        let resp = mgmt::handle(&mctx, &req).await;
+        let resp = mgmt::handle(&mctx, &mut req).await;
         // RabbitMQ pairs by link name; clients that cannot reuse a name get the session's
         // only management receiver.
         let mgmt_links: Vec<(u32, bool)> =
@@ -1362,7 +1362,7 @@ impl Session {
         message::from_core(&d.msg.props, &d.msg.body, &info, &mut payload);
         let payload = payload.freeze();
         if let Some(f) = &filter
-            && !Amqp1Message::decode(payload.clone()).is_ok_and(|m| f.matches(&m))
+            && !Amqp1Message::decode_stored(payload.clone()).is_ok_and(|m| f.matches(&m))
         {
             // Filtered out: the client never sees it, so the credit is still theirs.
             {

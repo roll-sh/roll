@@ -4,7 +4,7 @@
 
 use crate::frames::{AmqpErr, FRAME_AMQP, FRAME_SASL, Open, Performative, SASL_AUTH, SASL_OK, Sasl, parse_frame, write_frame};
 use crate::session::{Event, Session};
-use crate::types::Value;
+use crate::types::{Budget, Value};
 use anyhow::{Context, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use mq_amqp::Stream;
@@ -27,6 +27,8 @@ pub const AMQP_HEADER: [u8; 8] = *b"AMQP\x00\x01\x00\x00";
 pub const SASL_HEADER: [u8; 8] = *b"AMQP\x03\x01\x00\x00";
 /// The smallest max-frame-size a peer may ask for (spec 2.7.1).
 const MIN_MAX_FRAME: u32 = 512;
+/// The largest frame accepted from somebody who hasn't signed in yet.
+const MAX_FRAME_BEFORE_SIGN_IN: u32 = 8192;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// AMQP 1.0 server settings.
@@ -191,6 +193,11 @@ fn amqp_frame(p: &Performative) -> BytesMut {
     b
 }
 
+/// What stands at the front of a frame. (A frame is no longer than `max_frame_size`, and what it says is a few names and numbers.)
+fn performative(body: &mut Bytes) -> crate::types::CodecResult<Value> {
+    Value::decode_within(body, &mut Budget::within(body.len(), 1 << 20))
+}
+
 fn decode_body<T>(f: Bytes, kind: u8, parse: impl FnOnce(Value) -> crate::types::CodecResult<T>) -> anyhow::Result<T> {
     let raw = parse_frame(f)?;
     if raw.kind != kind {
@@ -200,7 +207,7 @@ fn decode_body<T>(f: Bytes, kind: u8, parse: impl FnOnce(Value) -> crate::types:
     if body.is_empty() {
         bail!("unexpected empty frame");
     }
-    Ok(parse(Value::decode(&mut body)?)?)
+    Ok(parse(performative(&mut body)?)?)
 }
 
 fn server_properties(broker: &Broker) -> Value {
@@ -242,7 +249,8 @@ pub async fn serve_connection<S: Stream>(
     config: Config,
 ) -> anyhow::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = FrameReader { rd, buf: BytesMut::with_capacity(64 * 1024), max: config.max_frame_size.max(MIN_MAX_FRAME) };
+    let max_frame_size = config.max_frame_size.max(MIN_MAX_FRAME);
+    let mut reader = FrameReader { rd, buf: BytesMut::with_capacity(64 * 1024), max: max_frame_size.min(MAX_FRAME_BEFORE_SIGN_IN) };
     if broker.draining.load(Ordering::Relaxed) {
         wr.shutdown().await.ok();
         bail!("draining");
@@ -314,6 +322,7 @@ pub async fn serve_connection<S: Stream>(
             bail!("unsupported AMQP 1.0 protocol header {header:?}");
         }
     };
+    reader.max = max_frame_size;
     send(&mut wr, &AMQP_HEADER).await?;
 
     // ── open ──
@@ -585,7 +594,7 @@ impl Conn {
             return Err(AmqpErr::new("amqp:connection:framing-error", format!("unexpected frame type {}", raw.kind)));
         }
         let mut body = raw.body;
-        let v = Value::decode(&mut body).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
+        let v = performative(&mut body).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
         let p = Performative::decode(v).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
         let ch = raw.channel;
         match p {

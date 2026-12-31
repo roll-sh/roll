@@ -13,6 +13,7 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// The most files and folders a checkout has, and the most its files hold together.
 const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
@@ -834,7 +835,7 @@ impl Store {
     /// not reachable from any have (a generation-ordered walk), plus, for each, the trees and
     /// blobs its tree adds over its first parent's. Unknown haves are ignored. Commits come
     /// first, newest first.
-    pub fn objects_for_fetch(&self, repo: &str, wants: &[Oid], haves: &[Oid]) -> anyhow::Result<Vec<(Oid, Kind)>> {
+    pub async fn objects_for_fetch(&self, repo: &str, wants: &[Oid], haves: &[Oid]) -> anyhow::Result<Vec<(Oid, Kind)>> {
         let mut out = Vec::new();
         let mut want_cs = Vec::new();
         for w in wants {
@@ -859,12 +860,7 @@ impl Store {
                 return Err(not_found(format!("object {w}")));
             }
         }
-        let mut have_cs = Vec::new();
-        for h in haves {
-            if let Some(cs) = self.changeset_of_git(repo, h)? {
-                have_cs.push(cs);
-            }
-        }
+        let have_cs: Vec<ChangesetId> = self.changesets_of_git(repo, haves)?.into_values().collect();
         // Paint down in generation order. A node's color is final when it's popped (all its
         // descendants were popped before it). WANT-only nodes are sent; the walk stops once no
         // WANT-only node is queued.
@@ -873,10 +869,17 @@ impl Store {
         let mut color: HashMap<ChangesetId, u8> = HashMap::new();
         let mut heap: BinaryHeap<(u64, ChangesetId)> = BinaryHeap::new();
         let mut want_only = 0usize;
+        // Read at once: more the longer it walks, for as long as they're new to it. (0: one for each that's named.)
+        let ahead = std::sync::atomic::AtomicUsize::new(0);
         let paint = |id: ChangesetId, c: u8, heap: &mut BinaryHeap<(u64, ChangesetId)>, color: &mut HashMap<ChangesetId, u8>, want_only: &mut usize| -> anyhow::Result<()> {
             match color.get(&id).copied() {
                 None => {
                     color.insert(id, c);
+                    let most = ahead.load(Relaxed);
+                    if most > 0 && !self.has_meta(repo, &id) {
+                        let (read, new) = self.read_line(repo, &id, most)?;
+                        ahead.store(if new * 2 > read { (most * 2).min(256) } else { (most / 2).max(1) }, Relaxed);
+                    }
                     heap.push((self.meta_or_404(repo, &id)?.generation, id));
                     if c == WANT {
                         *want_only += 1;
@@ -899,8 +902,16 @@ impl Store {
             paint(*id, WANT, &mut heap, &mut color, &mut want_only)?;
         }
         let mut send: Vec<ChangesetId> = Vec::new();
-        while want_only > 0 {
+        ahead.store(8, Relaxed);
+        for looked in 1u64.. {
+            if want_only == 0 {
+                break;
+            }
             let Some((_, id)) = heap.pop() else { break };
+            if looked % 64 == 0 {
+                // Whoever waits for it may have gone: then it ends here.
+                tokio::task::yield_now().await;
+            }
             let c = color[&id];
             if c == WANT {
                 want_only -= 1;
@@ -929,6 +940,7 @@ impl Store {
                 None => None,
             };
             self.new_objects(repo, parent_tree, tree, &mut seen, &mut objects)?;
+            tokio::task::yield_now().await;
         }
         out.extend(objects);
         Ok(out)

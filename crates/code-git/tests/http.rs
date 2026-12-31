@@ -211,6 +211,7 @@ async fn gzip_bodies_and_protocol_errors() {
         (vec!["want zzzz".into(), "done".into()], "invalid object id"),
         (vec![format!("want {main}"), "frobnicate".into(), "done".into()], "unexpected fetch argument"),
         (vec![format!("want {main}"), "deepen x".into(), "done".into()], "invalid deepen"),
+        (vec!["x".repeat(65_000)], "unexpected fetch argument xxx"),
     ] {
         let (s, resp) = post(&up, fetch(&args).into_bytes(), false).await;
         assert_eq!(s, 200);
@@ -254,6 +255,41 @@ async fn request_limits() {
     // And the server is still there.
     let (s, _) = post(&format!("{url}/r.git/git-upload-pack"), (pkt("command=ls-refs\n") + "0000").into_bytes(), false).await;
     assert_eq!(s, 200);
+}
+
+/// What git sends at once is answered: 20,000 commits a client has, and 100,000 files that a partial clone lacks. Beyond what one request
+/// may name, git prints why; commits a client has are left out then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_names_so_many_objects_and_no_more() {
+    let mem = Mem::with_repo("r");
+    let blob = code_git::Object::new(code_git::Kind::Blob, b"small\n".to_vec());
+    let want = pkt(&format!("want {}\n", blob.id));
+    let known = blob.id;
+    mem.update("r", |r| { r.objects.insert(blob.id, blob); });
+    let url = serve(mem.clone()).await;
+    let up = format!("{url}/r.git/git-upload-pack");
+    let fetch = |lines: String| (pkt("command=fetch\n") + "0001" + &lines + "0000").into_bytes();
+    let many = |what: &str, n: usize| (0..n).map(|i| pkt(&format!("{what} {i:040x}\n"))).collect::<String>();
+
+    let (s, resp) = post(&up, fetch(want.clone() + &many("have", 20_000) + &pkt(&format!("have {known}\n"))), false).await;
+    let l = lines(&resp);
+    assert!(s == 200 && l[..3] == ["acknowledgments".to_string(), format!("ACK {known}"), "ready".into()], "{:?}", &l[..l.len().min(3)]);
+    let (s, resp) = post(&up, fetch(want.clone() + &many("have", 128 << 10) + &pkt(&format!("have {known}\n"))), false).await;
+    assert_eq!((s, lines(&resp)), (200, vec!["acknowledgments".to_string(), "NAK".into()]));
+
+    let files: Vec<_> = (0..100_000).map(|i| code_git::Object::new(code_git::Kind::Blob, format!("{i}\n").into_bytes())).collect();
+    let wants: String = files.iter().map(|f| pkt(&format!("want {}\n", f.id))).collect();
+    mem.update("r", |r| r.objects.extend(files.into_iter().map(|f| (f.id, f))));
+    // (Each asked for twice.)
+    let (s, resp) = post(&up, fetch(wants.repeat(2) + &pkt("done\n")), false).await;
+    assert!(s == 200 && resp.ends_with(b"0000") && lines(&resp)[0] == "packfile", "{:?}", String::from_utf8_lossy(&resp[..resp.len().min(200)]));
+    assert_eq!(mem.last_plan(), 100_000);
+
+    for (what, n, why) in [("want", 512 << 10, "objects it wants"), ("shallow", 128 << 10, "commits at which its history ends")] {
+        let (s, resp) = post(&up, fetch(many(what, n + 1)), false).await;
+        let l = lines(&resp);
+        assert!(s == 200 && l.len() == 1 && l[0].starts_with(&format!("ERR this fetch names more than {n} {why}")), "{what}: {l:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -417,6 +453,26 @@ async fn a_client_that_stops_reading_is_given_up() {
     assert!(r.bytes().await.is_err(), "it hears that this wasn't all");
 }
 
+/// A long list of refs is counted until the client took it all; one that takes nothing is given up, and hears that this wasn't all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_of_refs_is_counted_until_it_is_taken() {
+    let mem = Mem::with_repo("r");
+    let blob = code_git::Object::new(code_git::Kind::Blob, b"x".to_vec());
+    // (More than the system keeps on the way to a client.)
+    mem.update("r", |r| r.refs.extend((0..300_000).map(|i| (format!("refs/heads/{i:0100}"), blob.id))));
+    let budget = ServerConfig::default().budget();
+    let config = ServerConfig { memory_budget: Some(budget.clone()), takes_within: std::time::Duration::from_secs(2), ..ServerConfig::default() };
+    let url = serve_with(mem, config).await;
+    let refs = format!("{url}/r.git/info/refs?service=git-upload-pack");
+    let whole = get(&refs, false).await.bytes().await.unwrap();
+    assert!(whole.len() > 40 << 20 && whole.ends_with(b"0000"));
+    until("given back", || budget.used() == 0).await;
+    let stopped = get(&refs, false).await;
+    until("counted", || budget.used() > 40 << 20).await;
+    until("given up", || budget.used() == 0).await;
+    assert!(stopped.bytes().await.is_err());
+}
+
 /// Whoever finds no place waits for one, for as long as the line lasts. A client that goes away in line, while its pack is prepared, or
 /// while it's sent leaves nothing behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -460,6 +516,63 @@ async fn a_fetch_waits_in_line_for_a_place() {
     assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
 }
 
+/// A repo whose history is `n` commits, each with its place before its parents, and the last one.
+fn history(n: usize, parents: impl Fn(usize) -> Vec<usize>) -> (std::sync::Arc<Mem>, String) {
+    let mem = Mem::with_repo("r");
+    let tree = code_git::Object::new(code_git::Kind::Tree, Vec::new());
+    let mut ids: Vec<String> = Vec::new();
+    mem.update("r", |r| {
+        for i in 0..n {
+            let from: String = parents(i).into_iter().map(|p| format!("parent {}\n", ids[p])).collect();
+            let c = code_git::Object::new(code_git::Kind::Commit, format!("tree {}\n{from}author a <a@x.dev> {i} +0000\ncommitter a <a@x.dev> {i} +0000\n\n{i}\n", tree.id).into_bytes());
+            ids.push(c.id.to_string());
+            r.objects.insert(c.id, c);
+        }
+        r.objects.insert(tree.id, tree);
+    });
+    (mem, ids.pop().unwrap())
+}
+
+fn whole(tip: &str) -> String {
+    pkt("command=fetch\n") + "0001" + &pkt(&format!("want {tip}\n")) + &pkt("done\n") + "0000"
+}
+
+/// A plan reads commits a line at a time, and hardly any of them twice: on a straight history, and on one of small merges, where each side
+/// branch runs into what was read already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_reads_each_commit_about_once() {
+    // (Of three: one on main, one beside it, and their merge.)
+    let merges = |i: usize| match (i, i % 3) {
+        (0, _) => vec![],
+        (_, 0) => vec![i - 1],
+        (_, 1) => vec![i - 1],
+        _ => vec![i - 2, i - 1],
+    };
+    let (straight, merged) = (history(1500, |i| i.checked_sub(1).into_iter().collect()), history(1500, merges));
+    for ((mem, tip), most) in [(straight, 1510), (merged, 3000)] {
+        let url = serve(mem.clone()).await;
+        assert!(fetch(&url, &whole(&tip)).await.bytes().await.unwrap().ends_with(b"0000"));
+        assert_eq!(mem.last_plan(), 1501);
+        let read = mem.in_lines.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1400..=most).contains(&read), "{read} read of 1500");
+    }
+}
+
+/// A fetch that's being planned ends when its client goes away, however long the history is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_ends_with_its_client() {
+    let (mem, tip) = history(5000, |i| i.checked_sub(1).into_iter().collect());
+    mem.read_ms.store(200, std::sync::atomic::Ordering::Relaxed);
+    let budget = ServerConfig::default().budget();
+    let url = serve_with(mem.clone(), ServerConfig { memory_budget: Some(budget.clone()), ..ServerConfig::default() }).await;
+    let r = fetch(&url, &whole(&tip)).await;
+    until("being planned", || budget.gate().plans.count().0 == 1).await;
+    let began = std::time::Instant::now();
+    drop(r);
+    until("ended", || budget.gate().plans.count().0 == 0 && budget.used() == 0).await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(2) && mem.plans.lock().unwrap().is_empty(), "{:?}", began.elapsed());
+}
+
 /// A client that takes next to nothing keeps its place while there's room, and gives it to whoever waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_client_makes_room_when_others_wait() {
@@ -471,6 +584,12 @@ async fn a_slow_client_makes_room_when_others_wait() {
     while budget.gate().sends.count().0 < 10 {
         let mut r = fetch(&url, &big).await;
         r.chunk().await.unwrap().unwrap();
+        // It was quick at first: that counts for nothing once it takes nothing any more.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut took = 0;
+        while took < 1 << 20 {
+            took += r.chunk().await.unwrap().unwrap().len();
+        }
         sent.push(r);
     }
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;

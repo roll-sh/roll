@@ -88,6 +88,23 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref TopicArn]
 
+  # ── Requests refused for want of room to read them (docs/permissions.md, "What the gate reads of a body") ──
+  BodiesBusyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-bodies-busy
+      AlarmDescription: The gate answered 503 busy to more than a few requests, as much was being read already. The audit log says whose they were.
+      Namespace: RollCloud
+      MetricName: GateBodiesBusy
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+
   # ── The fleet's own alarms, which only roll deploys back. Not latency's: it goes off by itself ──
   FleetAlarm:
     Type: AWS::CloudWatch::CompositeAlarm

@@ -44,7 +44,7 @@ type Space = Scope | typeof NEW_ORG;
 const NEW_ORG = "+new";
 
 /** As Add names them. */
-const NAMES: Partial<Record<ResourceKind, string>> = { service: "Your code", queue: "Queue" };
+const NAMES: Partial<Record<ResourceKind, string>> = { queue: "Queue" };
 
 /** Who else opens an organisation's project, by the role its members have on every one. */
 const OPENS: Record<BaseProjectRole, (org: string) => string> = {

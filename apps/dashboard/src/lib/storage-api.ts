@@ -852,7 +852,7 @@ export const storageApi = {
   updateBucket: (name: string, patch: BucketPatch) => call<Bucket>("PATCH", bucket(name), patch),
   /** Access points of its own account keep it, except the ones in `points`: they go with it. */
   deleteBucket: (name: string, force = false, points: readonly AccessPoint[] = []) =>
-    call<{ deleted: string; named_by: NamedBy }>("DELETE", `${bucket(name)}${q({ force: force ? "true" : undefined, access_points: points.map((p) => p.name).join(), object_lambda: points.flatMap((p) => p.object_lambda).join() })}`),
+    call<{ deleted: string; named_by: NamedBy; /** Those that went with it. */ access_points?: AccessPoint[] }>("DELETE", `${bucket(name)}${q({ force: force ? "true" : undefined, access_points: points.map((p) => p.name).join(), object_lambda: points.flatMap((p) => p.object_lambda).join() })}`),
   branch: (name: string, branch: string) => call<Bucket & { /** Kinds of settings the branch didn't get, since whoever made it may not set them there: `public`, `policy`, `acl`, `logging`, `inventory`, `replication`. */ left_out?: string[] }>("POST", `${bucket(name)}/branches`, { name: branch }),
 
   objects: (name: string, opts: { prefix?: string; delimiter?: string; cursor?: string | null; limit?: number } = {}) =>

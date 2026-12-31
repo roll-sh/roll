@@ -15,9 +15,11 @@
 //! is the compute's.
 
 pub mod decoy;
+pub mod passed;
 pub mod protocol;
 
 use bytes::BytesMut;
+use passed::Passed;
 use protocol::{Startup, error_response, read_message, read_startup, take_endpoint_option, write_all};
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,6 +37,8 @@ pub enum RouteError {
     NotFound(String),
     /// The endpoint exists but could not be started.
     Unavailable(String),
+    /// It's another node's by now, or on its way there.
+    Moved(String),
     /// The pooled URL of an endpoint whose compute has no pooler (an image without one).
     NoPooler(String),
 }
@@ -56,18 +60,30 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 pub enum Located {
     /// This one.
     Here,
-    /// Another: a stream to its proxy ([`Proxy::serve_spliced`]).
+    /// Another, which has the connection's start already: a stream to its proxy ([`Proxy::serve_spliced`]).
     Elsewhere(Box<dyn Io>),
+    /// Another, or none right now: for a connection [`By::Asking`].
+    NotHere,
     /// None right now (it's moving, or its node can't be reached).
     Unavailable(String),
+}
+
+/// Who brought a connection here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Client,
+    /// Another node, which sent it to its owner. It's served here or nowhere.
+    Node,
+    /// The same, and that node asks elsewhere if it hears that this isn't the owner ([`passed`]).
+    Asking,
 }
 
 /// Resolves endpoints to live compute addresses. Implemented by the control plane.
 pub trait Router: Send + Sync + 'static {
     /// Where `endpoint` is served. `host`: how the connection names it (`<id>`, `<id>-pooler`).
-    /// `spliced`: another node sent the connection here, so it's served here or nowhere.
-    fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, spliced: bool) -> impl Future<Output = Located> + Send {
-        let _ = (endpoint, host, peer, spliced);
+    /// `start`: its startup packet, for the node it's passed on to.
+    fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, by: By, start: &[u8]) -> impl Future<Output = Located> + Send {
+        let _ = (endpoint, host, peer, by, start);
         async { Located::Here }
     }
     /// Streams to every other node's proxy: a cancel request says nothing of whose query it's
@@ -177,9 +193,10 @@ impl<R: Router> Proxy<R> {
     }
 
     /// Serve a connection another node's proxy sent here ([`Located::Elsewhere`]); `named` is what
-    /// it was told as `host` (empty for a cancel request).
-    pub async fn serve_spliced<S: Io>(&self, client: S, named: String, peer: SocketAddr) -> anyhow::Result<()> {
-        self.serve_from(client, Some(named).filter(|n| !n.is_empty()), Some(peer), true).await
+    /// it was told as `host` (empty for a cancel request); `asks`: it waits for what [`passed`] says.
+    pub async fn serve_spliced<S: Io>(&self, client: S, named: String, peer: SocketAddr, asks: bool) -> anyhow::Result<()> {
+        let by = if asks { By::Asking } else { By::Node };
+        self.serve_from(Passed::new(client, asks), Some(named).filter(|n| !n.is_empty()), Some(peer), by).await
     }
 
     /// Serve a connection whose transport is already set up (the edge's TLS stream).
@@ -187,15 +204,15 @@ impl<R: Router> Proxy<R> {
     /// TLS server name); a client may name one in `options=endpoint=` instead, but not another.
     /// `peer`: the client's address (after a PROXY header), for a decoy's alert.
     pub async fn serve_connection<S: Io>(&self, client: S, named: Option<String>, peer: Option<SocketAddr>) -> anyhow::Result<()> {
-        self.serve_from(client, named, peer, false).await
+        self.serve_from(Passed::new(client, false), named, peer, By::Client).await
     }
 
-    async fn serve_from<S: Io>(&self, mut client: S, named: Option<String>, peer: Option<SocketAddr>, spliced: bool) -> anyhow::Result<()> {
+    async fn serve_from<S: Io>(&self, mut client: Passed<S>, named: Option<String>, peer: Option<SocketAddr>, by: By) -> anyhow::Result<()> {
         let (version, mut params) = loop {
             match read_startup(&mut client).await? {
                 // Plain listener: no TLS here (roll-edge terminates it in front). Inside TLS: already encrypted.
                 Startup::Ssl | Startup::GssEnc => write_all(&mut client, b"N").await?,
-                Startup::Cancel { pid, key } => return self.forward_cancel(pid, key, spliced).await,
+                Startup::Cancel { pid, key } => return self.forward_cancel(pid, key, by != By::Client).await,
                 Startup::Params { version, params } => break (version, params),
             }
         };
@@ -241,10 +258,14 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         }
         let host = if pooled { format!("{endpoint}-pooler") } else { endpoint.clone() };
-        match self.router.locate(&endpoint, &host, peer, spliced).await {
-            Located::Here => {}
+        let start = protocol::encode_startup(version, &params);
+        match self.router.locate(&endpoint, &host, peer, by, &start).await {
+            Located::Here => client.here().await?,
+            Located::NotHere => {
+                client.not_here().await?;
+                return Ok(());
+            }
             Located::Elsewhere(mut node) => {
-                write_all(&mut node, &protocol::encode_startup(version, &params)).await?;
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut node).await;
                 return Ok(());
             }
@@ -277,10 +298,12 @@ impl<R: Router> Proxy<R> {
         let asked = Instant::now();
         let addr = match self.router.wake(&endpoint, path).await {
             Ok(addr) => addr,
+            // (It was here a moment ago: the node that has the client asks where it is now.)
+            Err(RouteError::Moved(_)) if client.not_here().await? => return Ok(()),
             Err(e) => {
                 let (code, m) = match e {
                     RouteError::NotFound(m) => ("3D000", m),
-                    RouteError::Unavailable(m) => ("57P03", m),
+                    RouteError::Unavailable(m) | RouteError::Moved(m) => ("57P03", m),
                     RouteError::NoPooler(m) => ("0A000", m),
                 };
                 write_all(&mut client, &error_response(code, &m)).await?;
@@ -298,7 +321,8 @@ impl<R: Router> Proxy<R> {
             }
         };
         backend.set_nodelay(true)?;
-        write_all(&mut backend, &protocol::encode_startup(version, &params)).await?;
+        client.goes().await?;
+        write_all(&mut backend, &start).await?;
 
         let _guard = (path == Path::Direct).then(|| {
             self.router.connection_opened(&endpoint);

@@ -4,6 +4,8 @@ set -euo pipefail
 # shellcheck source=deploy/cloud/deploy.sh
 source "$(dirname "$0")/deploy.sh"
 PROVISION=$(cd "$(dirname "$0")/builder" && pwd)/provision.sh
+DEPLOY=$(cd "$(dirname "$0")" && pwd)/deploy.sh
+PULL=$(cd "$(dirname "$0")/../../scripts" && pwd)/ci-pull.sh
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 cd "$ROOT"
@@ -94,6 +96,106 @@ CURL
   docker() { cat >/dev/null; return 124; }
   if export_image fixture image "$ROOT/export" "FROM fixture"; then exit 1; fi
 )
+# What one registry refuses is taken from the other, under the same digest. A push that breaks off is tried
+# again, three times in all. No other failure is.
+(
+  BASES_PAUSE=0
+  docker() {
+    echo "$*" >>builds
+    case "$refuses" in
+      nobody) ;;
+      aws) [[ $* == *docker.io/library/* ]] || { echo "429 Too Many Requests - Server message: toomanyrequests: Data limit exceeded" >&2; return 1; } ;;
+      both) echo "toomanyrequests: Rate exceeded" >&2; return 1 ;;
+      broken) echo "a RUN that fails: failed to push" >&2; return 7 ;;
+      push*) [[ $(wc -l <builds) -le ${refuses#push} ]] || return 0
+        echo "ERROR: failed to build: failed to solve: failed to push $CACHE:x: unknown: The upload with id 'e7' does not exist" >&2; return 1 ;;
+      taken) echo "ERROR: failed to build: failed to solve: failed to push $REPO:x: the tag exists and the repository is immutable" >&2; return 1 ;;
+    esac
+  }
+  digests() { grep -o 'sha256:[0-9a-f]*' <<<"$1" | sort; }
+  refuses=nobody
+  build_image one 2>/dev/null
+  [[ $(cat builds) == "buildx build one" ]]
+  rm builds
+  refuses=aws
+  build_image two 2>/dev/null
+  [[ $(wc -l <builds) -eq 2 ]]
+  pinned=$(sed -n 's/^ARG [A-Z]*_IMAGE=//p' "$BASES_DOCKERFILE")
+  [[ $(wc -l <<<"$pinned") -eq 3 && $(digests "$(tail -1 builds)") == "$(digests "$pinned")" ]]
+  # The next build begins with the one that gave them.
+  build_image three 2>/dev/null
+  [[ $(wc -l <builds) -eq 3 ]]
+  rm builds
+  refuses=both
+  if build_image four 2>/dev/null; then exit 1; fi
+  [[ $(wc -l <builds) -eq 4 ]]
+  rm builds
+  refuses=broken rc=0
+  build_image five 2>/dev/null || rc=$?
+  [[ $rc -eq 7 && $(wc -l <builds) -eq 1 ]]
+  rm builds
+  refuses=push2
+  build_image six 2>/dev/null
+  [[ $(wc -l <builds) -eq 3 && $(sort -u builds | wc -l) -eq 1 ]]
+  rm builds
+  for refuses in push9:3 taken:1; do
+    tries=${refuses#*:} refuses=${refuses%:*}
+    if build_image seven 2>/dev/null; then exit 1; fi
+    [[ $(wc -l <builds) -eq $tries ]]
+    rm builds
+  done
+)
+# A push that never ends is stopped and made again.
+(
+  mkdir stubs
+  cat >stubs/docker <<'STUB'
+#!/bin/sh
+echo "$*" >>"$BUILDS"
+[ "$(wc -l <"$BUILDS")" -gt 1 ] || exec sleep 60
+STUB
+  chmod +x stubs/docker
+  export PATH=$ROOT/stubs:$PATH BUILDS=$ROOT/builds
+  BUILD_SECONDS=1 build_image eight 2>/dev/null
+  [[ $(cat builds) == $'buildx build eight\nbuildx build eight' ]]
+  rm -r stubs builds
+)
+# So is a sign-in to the registry.
+(
+  eval "$(sed -n '/^ecr_login() {$/,/^}$/p' "$DEPLOY")"
+  aws() { echo password; }
+  sleep() { :; }
+  bounded() { cat >/dev/null; echo "$4" >>logins; [[ $(wc -l <logins) -ge $answers ]]; }
+  answers=3
+  ecr_login
+  answers=9
+  : >logins
+  if ecr_login; then exit 1; fi
+  [[ $(wc -l <logins) -eq 3 ]]
+  rm logins
+)
+# The same for an image that is pulled ahead, which has to be used by the name it came by.
+(
+  mkdir stubs
+  cat >stubs/docker <<'STUB'
+#!/bin/sh
+echo "$3" >>"$PULLS"
+case "$3" in "$REFUSED"*) echo "toomanyrequests: Data limit exceeded" >&2; exit 1 ;; esac
+STUB
+  printf '#!/bin/sh\n' >stubs/sleep
+  chmod +x stubs/docker stubs/sleep
+  export PATH=$ROOT/stubs:$PATH PULLS=$ROOT/pulls REFUSED
+  at=@sha256:$(printf '%064d' 1)
+  REFUSED=public.ecr.aws/
+  [[ $("$PULL" "public.ecr.aws/vend/moby/buildkit:x$at" 2>/dev/null) == "docker.io/moby/buildkit:x$at" ]]
+  [[ $("$PULL" "public.ecr.aws/docker/library/debian:x$at" 2>/dev/null) == "docker.io/library/debian:x$at" ]]
+  REFUSED=docker.io/
+  [[ $("$PULL" "docker.io/library/debian:x$at" 2>/dev/null) == "public.ecr.aws/docker/library/debian:x$at" ]]
+  [[ $(wc -l <pulls) -eq 6 ]]
+  # Without a digest another registry's image may be another one.
+  if "$PULL" docker.io/library/debian:x 2>/dev/null; then exit 1; fi
+  if grep -q '^public.ecr.aws/docker/library/debian:x$' pulls; then exit 1; fi
+  rm -r stubs pulls
+)
 saved=none
 plan=$(cmd_plan)
 grep -qx build=true <<<"$plan"
@@ -115,14 +217,18 @@ RUSTFLAGS=-Copt-level=1 cmd_plan | grep -qx build=true
   docker() {
     [[ $2 == inspect ]] && return 0
     echo "$*" >>builds
-    [[ $* != *"--target fetch"* || ${FAIL:-} != fetch ]]
+    [[ -z ${FAIL:-} || $* != *"--target $FAIL "* ]]
   }
+  bounded() { [[ $3 != docker ]] || echo "$1" >>limits; shift 2; "$@"; }
   ensure_push_release() { return 1; }
   ensure_assets() { [[ ${FAIL:-} != assets ]]; }
   cmd_push "$GITHUB_SHA"
   grep -Fq "ROLLD_STAGE=$REPO@$FLEET_ROLLD" builds
   grep -Fq "FETCH_STAGE=$REPO@$FLEET_FETCH" builds
   grep -q -- '--target dashboard-assets' builds
+  [[ $(cat limits) == $'600\n150\n150' ]]
+  # The assets of this build would be missing from the next images.
+  if (FAIL=dashboard-assets; cmd_push "$GITHUB_SHA"); then exit 1; fi
   (
     unset FLEET_ROLLD FLEET_FETCH
     mkdir "$PREBUILT"
@@ -151,7 +257,7 @@ RUSTFLAGS=-Copt-level=1 cmd_plan | grep -qx build=true
     if (cmd_push "$GITHUB_SHA"); then exit 1; fi
     if grep -q -- '--target dashboard-assets' builds; then exit 1; fi
   done
-  rm builds
+  rm builds limits
 )
 echo edit >crates/main.rs
 if (cmd_plan); then exit 1; fi
@@ -193,6 +299,7 @@ cmd_plan | grep -qx build=true
   BUCKET=fixture
   assets_wanted() { return 0; }
   bounded() {
+    if [[ $3 == aws ]]; then shift 2; "$@"; return; fi
     grep -q '^FROM registry.example.org/roll:alias AS image'
     local dest="${*: -2:1}" i
     dest=${dest#type=local,dest=}

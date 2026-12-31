@@ -419,6 +419,7 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
     let cache = var(&spec, "FAKE_CACHE").and_then(|v| axum::http::HeaderValue::from_str(v).ok());
     let log_auth = var(&spec, "FAKE_LOG_AUTH").is_some();
     let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked: Arc<Mutex<HashMap<String, u64>>> = Arc::default();
     let echo: Vec<(String, String)> = var(&spec, "FAKE_ECHO")
         .map(|names| names.split(',').filter_map(|n| var(&spec, n).map(|v| (n.to_string(), v.to_string()))).collect())
         .unwrap_or_default();
@@ -428,7 +429,7 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
     log.line(format!("listening on {}", spec.port.unwrap_or(0)));
     let (name, dep, kill, port) = (spec.name.clone(), spec.deployment.clone(), killed.clone(), spec.port);
     let app = axum::Router::new().fallback(move |req: Request| {
-        let (name, dep, echo, sick, missing, killed, cache, answered, out) = (name.clone(), dep.clone(), echo.clone(), sick.clone(), missing.clone(), kill.clone(), cache.clone(), answered.clone(), log.clone());
+        let (name, dep, echo, sick, missing, killed, cache, answered, asked, out) = (name.clone(), dep.clone(), echo.clone(), sick.clone(), missing.clone(), kill.clone(), cache.clone(), answered.clone(), asked.clone(), log.clone());
         async move {
             use axum::response::IntoResponse;
             // `FAKE_LOG_AUTH`: the bearer a request carried, said (`bearer <path> <token>`).
@@ -445,6 +446,13 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
                 let n = answered.load(std::sync::atomic::Ordering::SeqCst);
                 return format!("# TYPE fake_requests_total counter\nfake_requests_total{{route=\"/\"}} {n}\n# TYPE fake_queue_depth gauge\nfake_queue_depth 3\n").into_response();
             }
+            // `/count?of=<path>`: how often that one was asked for.
+            if req.uri().path() == "/count"
+                && let Some(of) = req.uri().query().and_then(|q| q.strip_prefix("of="))
+            {
+                return asked.lock().get(of).copied().unwrap_or(0).to_string().into_response();
+            }
+            *asked.lock().entry(req.uri().path().to_string()).or_default() += 1;
             if req.uri().path() == "/count" {
                 return answered.load(std::sync::atomic::Ordering::SeqCst).to_string().into_response();
             }
@@ -465,6 +473,35 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if missing.as_deref().is_some_and(|m| req.uri().path().starts_with(m)) {
                 return (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "path": req.uri().path() }))).into_response();
+            }
+            // `/drip/<ms>`: an answer that comes in twenty pieces over that long.
+            if let Some(ms) = req.uri().path().strip_prefix("/drip/").and_then(|ms| ms.parse::<u64>().ok()) {
+                let pieces = futures::stream::unfold(0u8, move |n| async move {
+                    if n == 20 {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(ms / 20)).await;
+                    Some((Ok::<_, std::convert::Infallible>(bytes::Bytes::from(format!("{n} "))), n + 1))
+                });
+                return axum::response::Response::new(axum::body::Body::from_stream(pieces));
+            }
+            // `/ws`: a WebSocket that says everything back.
+            if req.uri().path() == "/ws" {
+                use axum::extract::{FromRequest, WebSocketUpgrade};
+                return match WebSocketUpgrade::from_request(req, &()).await {
+                    Ok(up) => up.on_upgrade(|mut s| async move {
+                        while let Some(Ok(m)) = s.recv().await {
+                            if s.send(m).await.is_err() {
+                                return;
+                            }
+                        }
+                    }),
+                    Err(e) => e.into_response(),
+                };
+            }
+            // `/says/<status>`: that status, marked as if a node of roll had said it.
+            if let Some(status) = req.uri().path().strip_prefix("/says/").and_then(|s| s.parse::<u16>().ok()).and_then(|s| axum::http::StatusCode::from_u16(s).ok()) {
+                return (status, [("x-roll-code-unavailable", "10")], "the app's own").into_response();
             }
             if req.uri().path() == "/page" {
                 return ([(axum::http::header::CONTENT_TYPE, "text/html")], format!("<html><head><title>{dep}</title></head><body><h1>{dep}</h1></body></html>")).into_response();

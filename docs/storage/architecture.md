@@ -489,6 +489,9 @@ source's.
   deletes it, so a write that lands during the delete fails the delete (`BucketNotEmpty`)
   instead of being deleted with it. With `force`, current, noncurrent and trashed rows go in
   batches. Either way, a bucket with any version under Object Lock isn't deleted.
+- **A request's bucket.** Requests name buckets; the store keeps to the one that a request found first by a name
+  (`s3_store::named`), and compares its id in every read and in the write that commits. Work that isn't a request's (lifecycle,
+  inventory, logs) does the same for each bucket. URLs that roll presigns itself are for the bucket that was there.
 - **Orphan scan (daily).** A blob without a `blobs` row, an active upload or any version row
   pointing at it is left when a crash hits between the blob upload and its metadata commit.
   That write was never acknowledged. Deletion takes two scans, so a node that lost the log to another one (and
@@ -786,6 +789,9 @@ object is served without an S3 GET.
   A chunk reaches disk on its second fetch, or when memory evicts it after it was served from
   memory, so scans don't churn the disk either. Objects over `ROLL_S3_CACHE_MAX_OBJECT`
   (256 MiB) bypass the cache.
+- **An answer needs the metadata only to begin.** Its request finds the object, checks who asks and how the blob is
+  encrypted; all its bytes are then read with that (`s3_store::BlobReader`), from the cache or from object storage. A blob
+  that loses its last reference meanwhile stays for the quarantine (24 h).
 - **Checked disk entries.** A disk entry is `<dir>/<2 chars>/<blob>-<chunk>-<generation>`: a
   header with its CRC32C and length, then the bytes. Every read verifies it; a mismatch drops
   the entry (and the file) and the read falls through to S3: bad bytes are never served. What
@@ -824,8 +830,8 @@ and `s3-store/src/cdn.rs`.
   `/render/image/sign/` and `/v/` (immutable), and `/storage/v1/` itself as `none`, so
   authenticated requests (a user's JWT), uploads and lists never touch the edge. Signed-URL
   tokens are checked at the edge with the API's signed-URL key (`ROLL_CDN_JWT_SECRET`,
-  `hex:…`), and what a valid one binds besides its object (a rendition's `transformations`, a
-  `versionId`) is part of the cache key (internal `roll-cdn-*` parameters, which clients can't
+  `hex:…`), and what a valid one binds besides its path (the `bucketId`, a rendition's `transformations`,
+  a `versionId`) is part of the cache key (internal `roll-cdn-*` parameters, which clients can't
   set). Rendition routes (`vary_accept`) and any request asking for a transformation are keyed
   by whether the client accepts WebP, and the origin sees only that as `Accept` (Cloudflare's
   cache ignores `Vary`). At the origin (`s3-api`), a request with the shared secret is
@@ -1446,7 +1452,12 @@ PATCH  /v1/storage/buckets/{name}  { public?, recover_days?, cors?: [CorsRule], 
                                      allowed_mime_types?: [string] /* "image/*" wildcards */ | null /* developer API limits; null removes */,
                                      send_to_new?: { kind, id?, bucket, now } /* an entry of not_sent; 409: another
                                                                                 bucket has the name by then */ } → Bucket
-DELETE /v1/storage/buckets/{name}?force=true     → { deleted }   (force: delete all objects first)
+DELETE /v1/storage/buckets/{name}?force=true&access_points=a,b&object_lambda=c
+                                                 → { deleted, access_points?: [AccessPoint] }
+                                                   (force: delete all objects first. A bucket with access
+                                                   points of its own account is a 409 that names them,
+                                                   unless each is named here: they go in the same write,
+                                                   and the answer says which went)
 POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket & { left_out?: ["public" | "policy"] }
                                                    (left_out: only of a parent with a policy. "public": the
                                                    parent is public, the branch starts private; "policy":
@@ -1534,6 +1545,8 @@ GET    /v1/storage/sends[?after=]                → { sends: [{ kind: "logging"
 ```ts
 Bucket = { id, name, region, public, recover_days, created_at,
            parent: { id, name, at } | null, branches: [string],
+           access_points?: [{ name, object_lambda: [string] /* those built on it */ }]
+                           /* of its own account; only in GET /buckets/{name}, and not for an IAM user */,
            objects, bytes, trash_bytes, cors: CorsRule[], lifecycle: LifecycleRule[],
            tags: Record<string,string>, website: Website | null,
            versioning: "Enabled" | "Suspended" | null,
@@ -1767,7 +1780,10 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
 - **Small bodies.** Before a node reads a body of up to 4 MiB it asks the owner, with the
   request's headers and no body (`/internal/storage/{s3,api}/known`), whether they show a caller
   the owner knows: a signature, a token or a signed upload URL that holds. Such a body is kept, as
-  long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. Any other request goes to
+  long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. One that isn't there after
+  5 s goes on once, as it comes, as soon as an owner takes requests, and gives its place back
+  (`roll_cluster::fill`): a client that needs longer for its small body, 4 MiB below about 7 Mbit/s,
+  doesn't ride out a move, as with a bigger one. Any other request goes to
   the owner once, its body as it's read, so one refused from its headers is answered without it.
   The owner's answer is marked (`Asked::answer`): any other (a node from before the question
   refuses it at its gate) doesn't tell, and the body is kept. The control plane's callers are known
@@ -1816,7 +1832,19 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   timeout), `Store::hand_off` flushes the meter, commits everything and writes a `handoff`
   entry, then the guard goes, the lease is released and the next node takes it over from its
   copy. Only the tenure holds a guard, not each request, so one that runs on after the store
-  closed doesn't keep the lease from moving. A request that waits for the store to open holds
+  closed doesn't keep the lease from moving. An upload gives its place back while its body arrives (`s3-server/src/uploads.rs`):
+  the bytes go to object storage and need no metadata, so a move doesn't wait for them. If the store has closed when they are
+  there, the commit goes to the next owner in a signed call (`/internal/storage/commit`, `s3_store::handed`), and the client gets
+  that owner's answer once its log has it. The next owner decides everything: the bucket's id, conditions, limits, Object Lock,
+  the version. It takes the commit only while the key, or the part, is what the last owner knew, so nothing newer is replaced; and
+  it keeps the answer in the same write (a `state` row, for a day), so asking again never commits twice. Nobody hands over a write
+  that the closing store may have taken. A single node's uploads keep their places. Not handed over: appends, copies,
+  CompleteMultipartUpload, resumable uploads' parts, the developer API's uploads without a length while they're spooled, and
+  replicas from other deployments. What is left of the rest is its answer: a node that stops stays a member of the
+  cluster until the last of those is handed over to be sent (some MB of it may still be on their way), for up to
+  `handoff_timeout` (30 s), as other nodes end what they pass on from one that is gone. An answer that takes longer is cut (through the edge 30 s after a swap began, about 70 s after a stop did): its
+  client sees the connection end before `Content-Length` bytes came, and goes on from there with `Range`, and `If-Match` with
+  the ETag it was given. The SDKs' transfer managers load large objects in parts anyway. A request that waits for the store to open holds
   one, and lets go when the lease starts moving. Nothing acknowledged is lost and no request fails: requests that arrive meanwhile ride
   it out (tested with a client that doesn't retry, `tests/cluster.rs`). Relaxed writes (usage,
   key `last_used_at`, outbox bookkeeping) are committed too.
@@ -1842,7 +1870,8 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
 - **Local files.** Each copy of the metadata lives in `<home>/storage/meta-<n>/`; a new copy
   removes the others. The spool and the cache directories are unchanged.
 - Tested by `crates/s3-server/tests/cluster.rs` (several nodes in one process, on the memory
-  backend and on DynamoDB Local), the real tools (`tests/tools.rs`, through a node that doesn't
+  backend and on DynamoDB Local), `tests/uploads.rs` (uploads that are still arriving when the
+  metadata moves), the real tools (`tests/tools.rs`, through a node that doesn't
   own the metadata, the AWS CLI uploading across a drain) and `s3-store/tests/durability.rs`
   (`a_standby_follows_the_log_and_takes_over_from_its_copy`).
 

@@ -465,7 +465,7 @@ export function needsOf({ service, env, deploys, events, alerts, pending, unset 
       id: "withheld",
       bad: !withheld.deploy,
       title: "It gets none of the project's Secrets",
-      text: withheld.deploy ? "It's from before roll kept which project a service belongs to. Deploy it once and it gets them." : sentence(withheld.why).replace(/\.?$/, "."),
+      text: withheld.deploy ? "It's from before roll kept which project an app belongs to. Deploy it once and it gets them." : sentence(withheld.why).replace(/\.?$/, "."),
       // The same version again will do.
       buttons: withheld.deploy && env.active ? [{ do: "again", name: "Deploy it", main: true }] : [],
     });

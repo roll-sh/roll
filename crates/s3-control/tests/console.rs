@@ -32,6 +32,10 @@ async fn start() -> T {
     T { api, store, http: Client::new(), _dir: dir }
 }
 
+/// Passwords are checked a few at a time in the whole process, so the tests that sign in take turns: beside a crowd, one may be told
+/// that it's busy.
+static SIGNS_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl T {
     async fn call(&self, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
         let mut req = self.http.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}{path}", self.api));
@@ -105,6 +109,7 @@ async fn iam_errors_and_documents() {
 
 #[tokio::test]
 async fn signed_in_users_act_as_themselves() {
+    let _turn = SIGNS_IN.lock().await;
     let t = start().await;
     let acct = t.store.default_account_id();
     t.call("POST", "/v1/storage/buckets", None, Some(json!({"name": "dash"}))).await;
@@ -189,4 +194,66 @@ async fn signed_in_users_act_as_themselves() {
     t.iam_ok(None, json!({"Action": "DeleteLoginProfile", "UserName": "alice"})).await;
     let (s, v) = t.call("GET", "/v1/storage/buckets", tok, None).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("InvalidToken")));
+}
+
+/// Many sign-ins at once: a few are checked at a time, and who finds no room is told so at once, the same for a user who is there
+/// and one who isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_ins_are_checked_a_few_at_a_time() {
+    let _turn = SIGNS_IN.lock().await;
+    let t = start().await;
+    t.iam_ok(None, json!({"Action": "CreateUser", "UserName": "alice"})).await;
+    t.iam_ok(None, json!({"Action": "CreateLoginProfile", "UserName": "alice", "Password": "Correct-Horse-9"})).await;
+    let acct = t.store.default_account_id();
+    let url = format!("{}/v1/storage/console/signin", t.api);
+    let sign_in = |user: &str, password: &str| {
+        let req = t.http.post(&url).json(&json!({"account": acct, "user": user, "password": password}));
+        async move {
+            let r = req.send().await.unwrap();
+            let (status, wait) = (r.status().as_u16(), r.headers().get("retry-after").map(|v| v.to_str().unwrap().to_string()));
+            (status, wait, r.json::<Value>().await.unwrap())
+        }
+    };
+    let users = ["alice", "nobody"].into_iter().cycle().take(200);
+    let answers = futures::future::join_all(users.map(|u| async move { (u, sign_in(u, "wrong-Horse-9").await) })).await;
+    let mut refused = [None, None];
+    for (user, (status, wait, body)) in answers {
+        match body["code"].as_str().unwrap() {
+            "InvalidCredentials" => assert_eq!((status, wait), (401, None)),
+            // (After so many wrong ones.)
+            "Throttled" => assert_eq!(status, 429),
+            "Busy" => {
+                assert_eq!((status, wait.as_deref()), (429, Some("5")));
+                refused[usize::from(user == "alice")] = Some(body);
+            }
+            _ => panic!("{user}: {status} {body}"),
+        }
+    }
+    assert!(refused[0].is_some(), "nobody was refused");
+    assert!(refused[1].is_none() || refused[0] == refused[1], "{refused:?}");
+    // There is room again.
+    assert_eq!(sign_in("nobody-else", "wrong-Horse-9").await.0, 401);
+}
+
+/// Wrong passwords for a user who is there, for one who has none, for one who isn't there and in an account that isn't: each is told the
+/// same, as often as it's tried.
+#[tokio::test]
+async fn a_sign_in_doesnt_say_who_is_there() {
+    let _turn = SIGNS_IN.lock().await;
+    let t = start().await;
+    t.iam_ok(None, json!({"Action": "CreateUser", "UserName": "bob"})).await;
+    t.iam_ok(None, json!({"Action": "CreateLoginProfile", "UserName": "bob", "Password": "Correct-Horse-9"})).await;
+    t.iam_ok(None, json!({"Action": "CreateUser", "UserName": "robot"})).await;
+    let acct = t.store.default_account_id();
+    let mut told = Vec::new();
+    for (account, user) in [(acct.as_str(), "bob"), (&acct, "robot"), (&acct, "bobby"), ("999999999999", "bob"), ("no-such-alias", "bob")] {
+        let mut answers = Vec::new();
+        for _ in 0..12 {
+            let (status, body) = t.call("POST", "/v1/storage/console/signin", None, Some(json!({"account": account, "user": user, "password": "wrong-Horse-9"}))).await;
+            answers.push((status.as_u16(), body));
+        }
+        told.push(answers);
+    }
+    assert_eq!((told[0][9].0, told[0][10].0, told[0][10].1["code"].as_str()), (401, 429, Some("Throttled")));
+    assert!(told.iter().all(|a| *a == told[0]), "{told:#?}");
 }

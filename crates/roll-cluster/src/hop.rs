@@ -7,8 +7,9 @@
 //! ([`Cluster::attach`]), and with it the client's, which comes back and reaches the next owner. (A node that left in
 //! order is no member any more, and still carries what it has until it ends.)
 
-use crate::cluster::{Cluster, Inner};
+use crate::cluster::{Cluster, Inner, Stay};
 use axum::body::{Body, HttpBody};
+use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use hyper::body::{Frame, SizeHint};
 use parking_lot::Mutex;
@@ -145,6 +146,42 @@ impl HttpBody for Answer {
             }
             r => r,
         }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Stay {
+    /// `resp`, for which this is kept until the last of it is handed over to be sent (some MB may still be on their way) or it's dropped.
+    /// A node that drains waits for it no longer than a handoff may take (`handoff_timeout`, from the drain's start), so an answer that
+    /// doesn't end by itself (an event stream) holds the node for that long.
+    pub fn until_sent(self, resp: Response) -> Response {
+        if resp.body().is_end_stream() {
+            return resp;
+        }
+        resp.map(|body| Body::new(Sending { body, stay: Some(self) }))
+    }
+}
+
+struct Sending {
+    body: Body,
+    stay: Option<Stay>,
+}
+
+impl HttpBody for Sending {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let r = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(r, Poll::Ready(None)) {
+            self.stay = None;
+        }
+        r
     }
     fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()

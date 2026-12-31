@@ -23,7 +23,7 @@
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use s3_store::{ByteStream, Encryption, ObjectMeta, Store, StoreError};
+use s3_store::{BlobReader, ByteStream, Encryption, ObjectMeta, StoreError};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -212,8 +212,9 @@ impl BlobCache {
     }
 
     /// Bytes `range` of an object (eligible: [`Self::eligible`]). The first chunk is read
-    /// before this returns, so a missing blob fails the request rather than its body.
-    pub async fn open(self: &Arc<Self>, store: &Arc<Store>, meta: &ObjectMeta, range: Range<u64>) -> Result<ByteStream, StoreError> {
+    /// before this returns, so a missing blob fails the request rather than its body. The rest is read with `bytes`, and
+    /// asks nothing of the metadata.
+    pub async fn open(self: &Arc<Self>, bytes: BlobReader, meta: &ObjectMeta, range: Range<u64>) -> Result<ByteStream, StoreError> {
         let cs = self.cfg.chunk_bytes;
         let end = range.end.min(meta.size);
         let start = range.start.min(end);
@@ -221,7 +222,7 @@ impl BlobCache {
         if start == end {
             return Ok(futures::stream::empty().boxed());
         }
-        let mut r = Reader { cache: self.clone(), store: store.clone(), meta: Arc::new(meta.clone()), blob: meta.blob_id.as_str().into(), next: start / cs, last: (end - 1) / cs, start, end, pending: HashMap::new(), gets: 0 };
+        let mut r = Reader { cache: self.clone(), bytes: Arc::new(bytes), size: meta.size, blob: meta.blob_id.as_str().into(), next: start / cs, last: (end - 1) / cs, start, end, pending: HashMap::new(), gets: 0 };
         let first = r.next_slice().await.transpose().map_err(|e| StoreError::Internal(anyhow::anyhow!("{e}")))?;
         let head = futures::stream::iter(first.map(Ok));
         let rest = futures::stream::unfold(r, |mut r| async move { r.next_slice().await.map(|x| (x, r)) });
@@ -247,17 +248,17 @@ impl BlobCache {
     }
 
     /// Fetch chunks `first..=last` of a blob with one GET, publishing each as it's in.
-    async fn fetch_run(self: Arc<Self>, store: Arc<Store>, meta: Arc<ObjectMeta>, blob: Arc<str>, first: u64, last: u64, slots: Vec<watch::Sender<Slot>>) {
+    async fn fetch_run(self: Arc<Self>, bytes: Arc<BlobReader>, size: u64, blob: Arc<str>, first: u64, last: u64, slots: Vec<watch::Sender<Slot>>) {
         let cs = self.cfg.chunk_bytes;
         add(&self.stats.s3_gets, 1);
         let mut slots = slots.into_iter();
-        let mut body = match store.open_blob_sse(&meta, Some(first * cs..((last + 1) * cs).min(meta.size)), None).await {
+        let mut body = match bytes.open(Some(first * cs..((last + 1) * cs).min(size))).await {
             Ok((_, s)) => s,
             Err(e) => return self.fail(&blob, first, slots, e.to_string().into()),
         };
         let mut buf = BytesMut::new();
         for index in first..=last {
-            let want = (((index + 1) * cs).min(meta.size) - index * cs) as usize;
+            let want = (((index + 1) * cs).min(size) - index * cs) as usize;
             while buf.len() < want {
                 match body.next().await {
                     Some(Ok(b)) => buf.extend_from_slice(&b),
@@ -289,8 +290,8 @@ impl BlobCache {
 /// One read through the cache.
 struct Reader {
     cache: Arc<BlobCache>,
-    store: Arc<Store>,
-    meta: Arc<ObjectMeta>,
+    bytes: Arc<BlobReader>,
+    size: u64,
     blob: Arc<str>,
     next: u64,
     last: u64,
@@ -412,7 +413,7 @@ impl Reader {
         let n = slots.len() as u64;
         add(&c.stats.misses, n);
         self.gets += 1;
-        tokio::spawn(c.clone().fetch_run(self.store.clone(), self.meta.clone(), self.blob.clone(), i, i + n - 1, slots));
+        tokio::spawn(c.clone().fetch_run(self.bytes.clone(), self.size, self.blob.clone(), i, i + n - 1, slots));
         let mut rxs = rxs.into_iter();
         let first = rxs.next();
         for (j, rx) in (i + 1..).zip(rxs) {

@@ -1094,7 +1094,7 @@ static TOOLS: &[Tool] = &[
     t("storage_list_buckets", "List buckets", "S3-compatible buckets.", "storage", "GET", "/v1/storage/buckets", &[]),
     t("storage_get_bucket", "Get a bucket", "A bucket's settings.", "storage", "GET", "/v1/storage/buckets/{bucket}", &[BUCKET]),
     t("storage_create_bucket", "Create a bucket", "A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock).", "storage", "POST", "/v1/storage/buckets", &[breq("name", Ty::Str, "Bucket name"), b("public", Ty::Bool, "Anyone may read its objects"), b("recover_days", Ty::Int, "Days deleted objects stay in the trash"), b("object_lock", Ty::Bool, "Object Lock (and the versioning it needs) from the start; it can't be turned off"), IN_PROJECT]),
-    t("storage_delete_bucket", "Delete a bucket", "Delete an empty bucket (force deletes every object too, irreversibly).", "storage", "DELETE", "/v1/storage/buckets/{bucket}", &[BUCKET, q("force", Ty::Bool, "Delete every object and the trash too")]),
+    t("storage_delete_bucket", "Delete a bucket", "Delete an empty bucket (force deletes every object too, irreversibly). Access points on it (storage_get_bucket's access_points) keep it unless they are named to go with it.", "storage", "DELETE", "/v1/storage/buckets/{bucket}", &[BUCKET, q("force", Ty::Bool, "Delete every object and the trash too"), q("access_points", Ty::Str, "Names of its access points to delete with it, with commas"), q("object_lambda", Ty::Str, "Names of the Object Lambda access points built on those, with commas")]),
     t(
         "storage_list_objects",
         "List objects (show a bucket's files)",

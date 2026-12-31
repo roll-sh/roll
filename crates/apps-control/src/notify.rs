@@ -1134,6 +1134,17 @@ impl Apps {
                 format!("{what}: {} was removed", e.data["hostname"].as_str().unwrap_or("a domain")),
                 "It stayed unverified for 7 days, so the name is free again; add it again once its DNS is set.".to_string(),
             ),
+            "link.revoke_failed" => {
+                let of = match e.data["service"].as_str() {
+                    Some(id) => format!("{id} (deleted, or moved to another project)"),
+                    None => name,
+                };
+                let (kind, r) = (e.data["kind"].as_str().unwrap_or(""), e.data["ref"].as_str().unwrap_or(""));
+                (
+                    format!("{of}: an old login still works"),
+                    format!("What {of} used for {kind} {r} was to be ended an hour ago and couldn't be ({} tries). It works until it is. roll keeps trying hourly; to end it now, delete it at {kind} {r}.", e.data["tries"]),
+                )
+            }
             other => (format!("{what}: {other}"), String::new()),
         }
     }

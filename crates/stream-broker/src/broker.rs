@@ -33,6 +33,7 @@ pub struct Broker {
     pub groups: Groups,
     pub txns: Txns,
     pub plain: PlainCache,
+    pub(crate) names: crate::names::Names,
     /// Connections that haven't signed in yet.
     pub(crate) sign_ins: Arc<SignIns>,
     /// What's open here with a stream's key, to end when the key is deleted.
@@ -375,6 +376,7 @@ impl Broker {
             groups: Groups::default(),
             txns: Txns::default(),
             plain: PlainCache::default(),
+            names: Default::default(),
             sign_ins: Arc::default(),
             open: Default::default(),
             streams: RwLock::default(),
@@ -629,8 +631,7 @@ impl Broker {
     /// The key `username` names, and with it the stream it belongs to. An error isn't "no such key":
     /// the catalog can't be asked, and whoever signs in is to try again.
     pub fn credential(&self, username: &str) -> anyhow::Result<Option<Credential>> {
-        // Postgres takes no NUL in a text and would answer an error: no key has one.
-        if username.contains('\0') {
+        if !auth::is_key_name(username) {
             return Ok(None);
         }
         self.store.credential(username)

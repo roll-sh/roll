@@ -25,6 +25,94 @@ fn rec(n: &Cluster, k: &str) -> Option<Lease> {
     record(n, k).map(|(node, epoch)| Lease { node, epoch })
 }
 
+/// A node that drains hands its keys over at once, and leaves once the answers it still sends are sent, or a handoff's time is over.
+#[test]
+fn a_node_that_drains_stays_until_its_answers_are_sent() {
+    use axum::body::{Body, HttpBody};
+    let env = Env::new(Kind::Memory, "sending").unwrap();
+    for (id, patience, is_read) in [("a", 60, true), ("b", 2, false)] {
+        let mut cfg = env.config(id);
+        cfg.handoff_timeout = Duration::from_secs(patience);
+        let node = env.join_with(cfg);
+        // (The node before it may just have left.)
+        assert!(eventually(Duration::from_secs(10), || matches!(node.route("k").unwrap(), Route::Local(_))));
+        let answer = node.guard("k").unwrap().let_go().until_sent(axum::response::Response::new(Body::from("abc")));
+        assert_eq!(answer.body().size_hint().exact(), Some(3), "its length is still known");
+        rt().block_on(async {
+            let drain = tokio::spawn({
+                let node = node.clone();
+                async move { node.drain(Duration::from_secs(60)).await }
+            });
+            let began = Instant::now();
+            while node.owns("k") {
+                assert!(began.elapsed() < Duration::from_secs(10), "its key waits for the answer");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!drain.is_finished(), "it left with an answer to send");
+            let unread = if is_read {
+                assert_eq!(axum::body::to_bytes(answer.into_body(), 10).await.unwrap(), "abc");
+                None
+            } else {
+                Some(answer)
+            };
+            tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves").unwrap();
+            drop(unread);
+        });
+    }
+}
+
+/// A node that drains is alive to the others for as long as it carries connections ([`Cluster::stay`]), and gone soon after.
+#[test]
+fn a_node_that_carries_connections_is_known_until_they_end() {
+    let env = Env::new(Kind::Memory, "carrying").unwrap();
+    let (mut cfg, url) = (env.config("a"), "http://127.0.0.1:19");
+    cfg.advertise_url = url.into();
+    let (a, b) = (env.join_with(cfg), env.join("b"));
+    assert!(eventually(Duration::from_secs(10), || b.is_alive(url)));
+    let stay = a.stay();
+    rt().block_on(async {
+        let drain = tokio::spawn({
+            let a = a.clone();
+            async move { a.drain(Duration::from_secs(60)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), a.handed_over()).await.expect("it holds nothing any more");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!drain.is_finished() && b.is_alive(url), "it left under a connection");
+        drop(stay);
+        tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves").unwrap();
+    });
+    assert!(eventually(Duration::from_secs(10), || !b.is_alive(url)), "it is still there");
+}
+
+/// A key that's being handed off is still this node's while a guard is on it, for longer than one lease, and nobody else takes it. It's
+/// lost at once when it can't be renewed, handing off or not.
+#[test]
+fn a_key_that_is_handed_off_is_held_until_it_is_let_go() {
+    for backend_goes in [false, true] {
+        let env = Env::new(Kind::Memory, "held").unwrap();
+        let mut cfg = env.config("a");
+        cfg.handoff_timeout = Duration::from_secs(60);
+        let lease = cfg.lease_ttl;
+        let (a, b) = (env.join_with(cfg), env.join("b"));
+        assert!(eventually(Duration::from_secs(10), || a.nodes().len() == 2 && b.nodes().len() == 2));
+        let key = (0..).map(|i| format!("k{i}")).find(|k| a.preferred(k).is_some_and(|n| n.id == "a")).unwrap();
+        assert!(eventually(Duration::from_secs(10), || matches!(a.route(&key).unwrap(), Route::Local(_))));
+        let guard = a.guard(&key).unwrap();
+        assert!(guard.is_valid() && guard.is_held());
+        a.handoff(&key);
+        assert!(!guard.is_valid() && guard.is_held(), "no new work, but still ours");
+        if backend_goes {
+            a.fault_db(true);
+            assert!(eventually(lease * 2, || !guard.is_held()), "held without being renewed");
+            a.fault_db(false);
+            continue;
+        }
+        std::thread::sleep(lease * 2);
+        assert!(guard.is_held() && !b.owns(&key) && rec(&b, &key).unwrap().node == "a", "it's renewed until it's let go");
+    }
+}
+
 /// A joining node gets the keys it's now preferred for by handoff, a few per round, never
 /// owned by two nodes at once; a guard held on one key holds that key back until it's dropped.
 #[test]

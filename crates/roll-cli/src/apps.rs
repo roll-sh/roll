@@ -2509,11 +2509,11 @@ async fn function(api: &Api, json_out: bool, file: &Path, name: Option<String>, 
     let mut bundle = Vec::new();
     roll_fetch::pack(&mut bundle, &Default::default(), Some(staging.path()), roll_fetch::Limits::default())?;
     let message = format!("{} with roll apps function", file.file_name().and_then(|n| n.to_str()).unwrap_or("index"));
-    let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, env))).header("content-type", "application/gzip").header("x-roll-message", urlencoding::encode(&message).into_owned()).body(bundle);
+    let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, env))).header("content-type", "application/gzip").header("x-roll-message", urlencoding::encode(&message).into_owned()).body(bytes::Bytes::from(bundle));
     if let Some(k) = &api.key {
         req = req.roll_auth(k);
     }
-    let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+    let res = send_upload(req).await.with_context(|| format!("can't reach {}", api.base))?;
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -3619,7 +3619,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     write_link(&dir, &json!({ "service": svc["id"], "project": svc["project"], "name": svc["name"] }))?;
     let bundle = tokio::task::spawn_blocking(move || pack(&dir)).await??;
     eprintln!("uploading {} KiB", bundle.len() / 1024);
-    let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
+    let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bytes::Bytes::from(bundle));
     if let Some(k) = &api.key {
         req = req.roll_auth(k);
     }
@@ -3632,7 +3632,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     if u.override_freeze {
         req = req.header("x-roll-override", "1");
     }
-    let res = with_git(req, u.message.as_ref(), git.as_ref()).send().await.with_context(|| format!("can't reach {}", api.base))?;
+    let res = send_upload(with_git(req, u.message.as_ref(), git.as_ref())).await.with_context(|| format!("can't reach {}", api.base))?;
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -3969,7 +3969,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
             (Some(root), _) if entry_kind(a) == "upload" => {
                 let tree = dir.join(root);
                 let bundle = tokio::task::spawn_blocking(move || pack(&tree)).await??;
-                let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
+                let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bytes::Bytes::from(bundle));
                 if let Some(k) = &api.key {
                     req = req.roll_auth(k);
                 }
@@ -3983,7 +3983,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                     req = req.header("x-roll-override", "1");
                 }
                 let git = git_head(&dir.join(root));
-                let res = with_git(req, u.message.as_ref(), git.as_ref()).send().await.with_context(|| format!("can't reach {}", api.base))?;
+                let res = send_upload(with_git(req, u.message.as_ref(), git.as_ref())).await.with_context(|| format!("can't reach {}", api.base))?;
                 let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
                 anyhow::ensure!(ok, "{n}: {}", v["error"].as_str().unwrap_or("the upload failed"));
                 Some(v)
@@ -4137,6 +4137,45 @@ async fn local_image(api: &Api, svc: &Value, d: &Deploy) -> anyhow::Result<Value
     upload_archive(api, &env, d, &archive).await
 }
 
+/// So often an upload is sent again, and so long one waits for that at most.
+const UPLOAD_TRIES: u32 = 8;
+/// So often the connection may break: whatever breaks it may do so every time.
+const UPLOAD_BREAKS: u32 = 2;
+const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Send an upload. Where roll has no room for it just now (a 503 that says when to come again), or the connection breaks, it goes
+/// again: under one `Idempotency-Key`, so that whatever arrived twice is deployed once.
+async fn send_upload(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let mut once = [0u8; 16];
+    roll_crypto::random(&mut once);
+    let req = req.header("idempotency-key", once.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    let mut wait = std::time::Duration::from_secs(1);
+    let mut breaks = 0;
+    for _ in 1..UPLOAD_TRIES {
+        let Some(again) = req.try_clone() else { break };
+        let sent = again.send().await;
+        let asked = match &sent {
+            Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                let after = r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
+                match after {
+                    Some(s) => std::time::Duration::from_secs(s),
+                    None => return sent,
+                }
+            }
+            Err(e) if !e.is_connect() && !e.is_builder() && !e.is_timeout() && breaks < UPLOAD_BREAKS => {
+                breaks += 1;
+                std::time::Duration::ZERO
+            }
+            _ => return sent,
+        };
+        let pause = wait.max(asked).min(UPLOAD_WAIT);
+        eprintln!("roll didn't take the upload just now: trying again in {} s", pause.as_secs());
+        tokio::time::sleep(pause).await;
+        wait = (wait * 2).min(UPLOAD_WAIT);
+    }
+    req.send().await
+}
+
 /// `docker save`'s archive as it is, in the deploy's body.
 async fn upload_archive(api: &Api, env: &str, d: &Deploy, archive: &Path) -> anyhow::Result<Value> {
     const MAX: u64 = 512 << 20;
@@ -4144,14 +4183,14 @@ async fn upload_archive(api: &Api, env: &str, d: &Deploy, archive: &Path) -> any
     anyhow::ensure!(len <= MAX, "the image is {} MiB: at most {} MiB goes up this way (push it to a registry and deploy it with --image)", len >> 20, MAX >> 20);
     let bytes = tokio::fs::read(archive).await.with_context(|| format!("can't read {}", archive.display()))?;
     eprintln!("uploading {} MiB…", bytes.len() >> 20);
-    let mut req = api.http.post(format!("{}{env}/deploys", api.base)).header("content-type", "application/x-docker-image").body(bytes);
+    let mut req = api.http.post(format!("{}{env}/deploys", api.base)).header("content-type", "application/x-docker-image").body(bytes::Bytes::from(bytes));
     if d.override_freeze {
         req = req.header("x-roll-override", "1");
     }
     if let Some(k) = &api.key {
         req = req.roll_auth(k);
     }
-    let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+    let res = send_upload(req).await.with_context(|| format!("can't reach {}", api.base))?;
     let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
     anyhow::ensure!(ok, "{}", v["error"].as_str().unwrap_or("the upload failed"));
     Ok(v)
@@ -7009,7 +7048,12 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 println!("cold starts   {}", sum("cold_starts"));
                 println!("cold start    {:.0} ms (slowest minute)", max("cold_start_ms"));
                 println!("instances     {} (most)", max("instances"));
-                println!("memory        {} (most)", crate::bytes(max("memory_bytes")));
+                let memory = max("memory_bytes");
+                if memory == 0.0 && max("instances") > 0.0 {
+                    println!("memory        not measured here");
+                } else {
+                    println!("memory        {} (most)", crate::bytes(memory));
+                }
                 return Ok(());
             }
             v

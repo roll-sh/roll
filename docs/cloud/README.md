@@ -271,7 +271,8 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   copies both ways. A node waits a bounded time for the owner: 1 s for the connection, 5 s for
   the hop. Until then nothing of the client's was sent, so the product asks again who the owner
   is, for about a lease, and then closes the connection; after the first byte it is never sent
-  to another. A connection that was passed on ends once the owner's node is gone
+  to another. (Postgres' owner says first whether it takes a connection, `pg_proxy::passed`: until a compute may have had
+  the client's start, it can go to the next.) A connection that was passed on ends once the owner's node is gone
   (`roll_cluster::Cluster::attach`: no member, and no answer from it, 9 to 14 s after it died),
   and the client comes back. However many wait for an owner, a node asks the lease store for it once at
   a time and each answer holds for a tenth of a second or a little longer (`Cluster::route_async`). The owner hands the stream to the handler its product registered:
@@ -850,6 +851,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
+| `RuntimeLate` | Milliseconds | `service` | the most that rolld's runtime was late while a process stopped, for every product on it: one line at the end of a stop, which also says how often it was more than 50 ms (`late_over_50_ms`) and how long the stop took (`stop_ms`). Hundreds of milliseconds mean that something held all of its workers, or that the machine had too much to do. A low number doesn't rule out that one worker was held |
 | `SystemDatabaseAway` | Milliseconds | `service` | of the last minute, how long the system database answered nobody on this node ("Shared state"), once a minute |
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
@@ -859,6 +861,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
+| `GateBodiesTooLarge`, `GateBodiesBusy` | Count | `service` | requests whose body the gate didn't read (docs/permissions.md, "What the gate reads of a body"): too long, or while as much was being read already. A minute without one has no line |
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 

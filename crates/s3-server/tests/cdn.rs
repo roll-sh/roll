@@ -205,23 +205,23 @@ async fn cache_latency() {
         }
         // Through the cache, warm.
         let cache = s.cache.clone().unwrap();
-        let _ = futures::StreamExt::collect::<Vec<_>>(cache.open(&t.store, &meta, 0..meta.size).await.unwrap()).await;
+        let _ = futures::StreamExt::collect::<Vec<_>>(cache.open(t.store.blob_reader(&meta, None, None).unwrap(), &meta, 0..meta.size).await.unwrap()).await;
         let mut hit = Vec::new();
         for _ in 0..n {
             let at = std::time::Instant::now();
-            let st = cache.open(&t.store, &meta, 0..meta.size).await.unwrap();
+            let st = cache.open(t.store.blob_reader(&meta, None, None).unwrap(), &meta, 0..meta.size).await.unwrap();
             let _: Vec<_> = futures::StreamExt::collect::<Vec<_>>(st).await;
             hit.push(at.elapsed());
         }
         // From disk (memory dropped each time).
         let mut disk = Vec::new();
         cache.clear_memory();
-        let _ = futures::StreamExt::collect::<Vec<_>>(cache.open(&t.store, &meta, 0..meta.size).await.unwrap()).await;
+        let _ = futures::StreamExt::collect::<Vec<_>>(cache.open(t.store.blob_reader(&meta, None, None).unwrap(), &meta, 0..meta.size).await.unwrap()).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         for _ in 0..n {
             cache.clear_memory();
             let at = std::time::Instant::now();
-            let st = cache.open(&t.store, &meta, 0..meta.size).await.unwrap();
+            let st = cache.open(t.store.blob_reader(&meta, None, None).unwrap(), &meta, 0..meta.size).await.unwrap();
             let _: Vec<_> = futures::StreamExt::collect::<Vec<_>>(st).await;
             disk.push(at.elapsed());
         }

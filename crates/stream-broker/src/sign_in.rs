@@ -45,7 +45,7 @@ pub(crate) struct SigningIn {
 }
 
 /// Who an address counts as: an IPv6 host usually has a whole /64 to itself.
-fn who(ip: IpAddr) -> IpAddr {
+pub(crate) fn who(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
         v4 => v4,

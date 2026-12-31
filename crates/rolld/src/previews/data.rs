@@ -1073,7 +1073,10 @@ impl Brancher for Bucket {
         };
         anyhow::ensure!(b["parent"]["name"] == parent, "refusing to delete bucket {branch}: it isn't a branch of {parent}");
         // `force` empties the branch: only its own rows (the parent's objects are the parent's).
-        self.0.delete(&format!("/v1/storage/buckets/{}?force=true", seg(branch))).await?;
+        let points = b["access_points"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let names = |all: Vec<&Value>| all.into_iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+        let (on_it, on_those) = (names(points.iter().map(|p| &p["name"]).collect()), names(points.iter().flat_map(|p| p["object_lambda"].as_array().into_iter().flatten()).collect()));
+        self.0.delete(&format!("/v1/storage/buckets/{}?force=true&access_points={on_it}&object_lambda={on_those}", seg(branch))).await?;
         self.drop_keys(branch).await
     }
 

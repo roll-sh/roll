@@ -219,13 +219,15 @@ pub fn access_key_id(req: &HttpRequest) -> Option<String> {
         .map(|a| a.access_key)
 }
 
-/// Verifies a request's signature; returns the authenticated role.
-pub async fn verify(
-    req: &HttpRequest,
-    body: &[u8],
-    creds: &dyn Credentials,
-    max_skew_secs: i64,
-) -> Result<String> {
+/// What a request says of who signed it.
+struct Signed {
+    auth: AuthHeader,
+    amz_date: String,
+    secret: RoleSecret,
+}
+
+/// Everything about a request's signature but whether it's right: that takes the body.
+async fn signed(req: &HttpRequest, creds: &dyn Credentials, max_skew_secs: i64) -> Result<Signed> {
     let Some(h) = req.header("authorization") else {
         return Err(Error::new(
             ErrorKind::MissingAuthenticationToken,
@@ -274,6 +276,34 @@ pub async fn verify(
             format!("User {} has login=false", auth.access_key),
         ));
     }
+    Ok(Signed {
+        auth,
+        amz_date,
+        secret,
+    })
+}
+
+/// Whether a request's headers alone say that it can't be let in ([`verify`] is asked once its body is here).
+pub async fn admissible(
+    req: &HttpRequest,
+    creds: &dyn Credentials,
+    max_skew_secs: i64,
+) -> Result<()> {
+    signed(req, creds, max_skew_secs).await.map(drop)
+}
+
+/// Verifies a request's signature; returns the authenticated role.
+pub async fn verify(
+    req: &HttpRequest,
+    body: &[u8],
+    creds: &dyn Credentials,
+    max_skew_secs: i64,
+) -> Result<String> {
+    let Signed {
+        auth,
+        amz_date,
+        secret,
+    } = signed(req, creds, max_skew_secs).await?;
     let expected = sign(
         req,
         body,

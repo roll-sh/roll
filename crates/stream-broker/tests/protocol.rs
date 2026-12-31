@@ -838,6 +838,20 @@ async fn a_crowd_that_never_signs_in_keeps_nobody_out() {
     assert_eq!(inside.call(12, &MetadataRequest::default().with_topics(None)).await.topics.len(), 0, "signed in, it holds no place");
 }
 
+/// A connection may begin three exchanges until it has signed in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_begins_so_many_exchanges_and_no_more() {
+    let tb = TestBroker::start("handshakes").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    for _ in 0..3 {
+        assert_eq!(c.call(1, &SaslHandshakeRequest::default().with_mechanism(s("SCRAM-SHA-256"))).await.error_code, 0);
+        let first = Bytes::from(format!("n,,n={},r=abc", tb.username));
+        assert_eq!(c.call(2, &SaslAuthenticateRequest::default().with_auth_bytes(first)).await.error_code, 0);
+    }
+    c.send(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await;
+    assert!(c.closed_within(Duration::from_secs(5)).await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sasl_flows_and_tenant_isolation() {
     // No default stream: authentication is mandatory.
@@ -891,6 +905,7 @@ async fn sasl_flows_and_tenant_isolation() {
     c6.call(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await;
     let r = c6.call(1, &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(format!("\0{}\0bad", ca.username)))).await;
     assert_eq!(r.error_code, code(ResponseError::SaslAuthenticationFailed));
+    assert!(c6.recv_frame().await.is_none(), "the connection closes behind the refusal");
 }
 
 /// With the catalog away, a good key isn't refused: a Kafka login's connection ends without an

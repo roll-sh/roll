@@ -120,6 +120,7 @@ pub struct State {
     /// When this process last wrote each role's `salted_hash`, on the (skewed) clock of the
     /// rate limit; roles not written since open fall back to `writetime(salted_hash)`.
     pub(crate) hash_written: Mutex<HashMap<String, i64>>,
+    pub(crate) turns: super::Turns,
 }
 
 impl State {

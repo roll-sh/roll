@@ -17,6 +17,8 @@ use tokio::time::Instant;
 /// Requests of a read that start at once (refs, negotiation), of them one address's, and those for addresses that have none. They take
 /// milliseconds.
 const ASKS: (usize, usize, usize) = (8, 6, 2);
+/// Requests that have long lists looked up, of them one caller's, and those for callers who have none.
+pub(crate) const LOOKUPS: (usize, usize, usize) = (4, 2, 1);
 /// Packs sent at once. One holds up to about 25 MiB: 400 MiB for all of them, within the memory budget.
 const SENDS: usize = 16;
 /// Of them one caller's: more clones of one build wait for each other.
@@ -34,6 +36,8 @@ const PASSES: (usize, usize, usize) = (64, 32, 16);
 const PLANS: (usize, usize, usize) = (4, 2, 3);
 /// Waiting for one kind of place, and of them one caller's. (Each has a thread.)
 const LINE: (usize, usize) = (64, 16);
+/// A pull stands in line as if it had come this much earlier: past the clones that came just before it, but not past them for good.
+pub(crate) const AHEAD: Duration = Duration::from_secs(5);
 /// How long one computes before whoever waits for the processor has a turn.
 const TURN: Duration = Duration::from_millis(5);
 /// Whoever waits this long for one goes before those who had less.
@@ -42,6 +46,7 @@ const PATIENT: Duration = Duration::from_secs(1);
 /// Everything a node's git server has places for.
 pub struct Gate {
     pub asks: Places,
+    pub lookups: Places,
     pub sends: Places,
     pub passes: Places,
     pub plans: Places,
@@ -55,6 +60,7 @@ impl Gate {
         let processors = std::thread::available_parallelism().map_or(1, |n| (n.get() - 1).max(1));
         Gate {
             asks: Places::new(ASKS.0, ASKS.2),
+            lookups: Places::new(LOOKUPS.0, LOOKUPS.2),
             sends: Places(Arc::new(Inner { unsigned: SENDS_UNSIGNED, ..Inner::new(SENDS, SENDS_FIRST) })),
             passes: Places::new(PASSES.0, PASSES.2),
             plans: Places::new(PLANS.0, 0),
@@ -66,7 +72,7 @@ impl Gate {
     /// Nobody begins to wait in line any more, and whoever does is refused now: this node stops.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        [&self.asks, &self.sends, &self.passes].into_iter().for_each(Places::close);
+        [&self.asks, &self.lookups, &self.sends, &self.passes].into_iter().for_each(Places::close);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -120,6 +126,10 @@ impl Asked {
     }
 }
 
+/// In a fetch's extensions: what its host does once its pack is planned. Everything after that reads only what can't change.
+#[derive(Clone)]
+pub struct Planned(pub Arc<dyn Fn() + Send + Sync>);
+
 /// So many places, and the line for them.
 #[derive(Clone)]
 pub struct Places(Arc<Inner>);
@@ -145,6 +155,8 @@ struct State {
 
 struct Next {
     id: u64,
+    /// When it came, or as if it had come then.
+    since: Instant,
     who: Who,
     most: usize,
     tell: oneshot::Sender<Place>,
@@ -215,6 +227,11 @@ impl Places {
 
     /// A place for `who`, who may have `most`, waiting for it until `until`. `None`: there was none, or too many wait already.
     pub async fn enter(&self, who: &Who, most: usize, until: Instant) -> Option<Place> {
+        self.enter_ahead(who, most, until, Duration::ZERO).await
+    }
+
+    /// The same, in line as if it had come `ahead` earlier.
+    pub async fn enter_ahead(&self, who: &Who, most: usize, until: Instant, ahead: Duration) -> Option<Place> {
         let (id, told) = {
             let mut st = self.0.lock();
             // (Nobody who could go on is in line: a place that comes free is given on at once.)
@@ -227,14 +244,21 @@ impl Places {
             }
             st.came += 1;
             let (id, (tell, told)) = (st.came, oneshot::channel());
-            st.line.push_back(Next { id, who: who.clone(), most, tell });
+            let now = Instant::now();
+            let since = now.checked_sub(ahead).unwrap_or(now);
+            let at = st.line.partition_point(|n| n.since <= since);
+            st.line.insert(at, Next { id, since, who: who.clone(), most, tell });
             (id, told)
         };
         let _leaves = Leaves(&self.0, id);
         tokio::time::timeout_at(until, told).await.ok()?.ok()
     }
 
-    fn close(&self) {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().closed
+    }
+
+    pub(crate) fn close(&self) {
         let line = {
             let mut st = self.0.lock();
             st.closed = true;
@@ -467,6 +491,36 @@ mod tests {
         assert_eq!(p.count(), (3, 0));
         drop((a, a3, c));
         assert_eq!((p.count(), p.callers().len()), ((0, 0), 0));
+    }
+
+    /// A pull goes past the clones that came just before it, and not past one that has waited longer.
+    #[tokio::test]
+    async fn a_pull_goes_past_clones_that_just_came() {
+        let p = Places::new(1, 0);
+        let held = p.enter(&who("a"), 1, soon()).await.unwrap();
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let enter = |name: &'static str, ahead: u64| {
+            let (p, tell) = (p.clone(), tell.clone());
+            tokio::spawn(async move {
+                let until = Instant::now() + Duration::from_secs(60);
+                let place = p.enter_ahead(&who(name), 1, until, Duration::from_secs(ahead)).await;
+                tell.send(name).unwrap();
+                drop(place);
+            })
+        };
+        for (n, (name, ahead)) in [("early", 0), ("clone", 0), ("pull", 2), ("next", 2)].into_iter().enumerate() {
+            enter(name, ahead);
+            while p.count().1 != n + 1 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(if n == 0 { 2_100 } else { 1 })).await;
+        }
+        drop(held);
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            order.push(told.recv().await.unwrap());
+        }
+        assert_eq!(order, ["early", "pull", "next", "clone"]);
     }
 
     /// The last places are for callers who have none, however many the others would like.

@@ -85,6 +85,8 @@ pub enum Raises {
     From(Action),
     /// As the body says; none when it does nothing else.
     By(fn(&[u8]) -> Option<Action>),
+    /// The same of a JSON body.
+    ByJson(fn(&Value) -> Option<Action>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -358,7 +360,7 @@ pub struct Lent {
 /// Apps' `links: [{kind, ref}]`: each linked resource's credentials go to the service (reveal).
 /// An entry that isn't `{kind, ref}` names a kind roll doesn't know, so it's refused.
 fn apps_links(b: &Value) -> Vec<Lent> {
-    items(b, &LINKS).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
+    items(b, &LINKS).take(PAST_NAMED).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
 }
 
 /// The queues, topics, schedules and functions roll tasks keeps, by the name a request gives one.
@@ -449,6 +451,7 @@ fn apps_push(b: &Value) -> Vec<Lent> {
             let action = if r.get("dead_letter").is_some_and(|d| !d.is_null()) { Action::Write } else { Action::Read };
             Some(Lent { kind: "stream".into(), r#ref: s.into(), action, folder: None, key: None })
         })
+        .take(PAST_NAMED)
         .collect()
 }
 
@@ -486,7 +489,7 @@ fn apps_dns_token(b: &Value) -> Vec<Lent> {
 fn apps_repo(b: &Value) -> Vec<Lent> {
     let source = inside(b, &SOURCE);
     let from_source = source["repo"].as_str().filter(|_| source["kind"] == "repo");
-    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(PAST_NAMED);
     b.get("repo").and_then(Value::as_str).or(from_source).into_iter().chain(subs).map(|r| Lent { kind: "repo".into(), r#ref: r.into(), action: Action::Read, folder: None, key: None }).collect()
 }
 
@@ -702,6 +705,13 @@ fn word(v: &Value) -> Option<&str> {
     v.as_str().or_else(|| v.as_object().filter(|o| o.len() == 1)?.iter().find(|(_, v)| v.is_null()).map(|(k, _)| k.as_str()))
 }
 
+/// So many links, repos to build with or folders to import from a request names at most: more than any product takes at once
+/// (roll secrets 20 imports, roll apps 32 submodules).
+pub(crate) const MAX_NAMED: usize = 100;
+/// What is read of a longer list: enough to see that it's too long ([`Row::check_body`] refuses it). It counts what names something:
+/// a list is never cut before that, or what comes after it would be let through unseen.
+const PAST_NAMED: usize = MAX_NAMED + 1;
+
 impl Row {
     /// Whether the gate reads the request's body before it decides: for what the row is about and
     /// does ([`Row::needs_body`]), or for what it needs beside that ([`Row::needs_too`]).
@@ -711,6 +721,11 @@ impl Row {
 
     pub fn needs_body(&self) -> bool {
         matches!(self.takes_out, Some(TakesOut::Service | TakesOut::Repo | TakesOut::OrgName)) || self.publishes.is_some() || self.fetches.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_) | Lend::Own(_)))
+    }
+
+    /// Whether the path alone says what it's about: no part of that is in the body.
+    pub(crate) fn path_decides(&self) -> bool {
+        matches!(self.target, Tgt::Param(..)) && !matches!(self.env, EnvFrom::Body(_)) && self.path_body.is_none() && self.project_in_body.is_none() && !matches!(self.act, Act::Pinned(_) | Act::GitPush)
     }
 
     /// Whether what it names beside its target is its own product's ([`Lend::Own`]), so nothing of
@@ -732,36 +747,39 @@ impl Row {
         }
     }
 
-    /// The JSON body a request to this row is decided by, `None` for an empty one: the one way the
-    /// gate reads a body, called once it knows it needs one. One it can't read is an error, never
-    /// an empty body.
-    pub fn body(&self, bytes: &[u8]) -> Result<Option<Value>, String> {
-        let body = match serde_json::from_slice(bytes) {
-            Ok(v) => Some(v),
-            Err(_) if !self.reads_json() || bytes.trim_ascii().is_empty() => None,
-            Err(_) => return Err("the body isn't JSON roll can read".into()),
-        };
-        self.check_body(body.as_ref()).map(|()| body)
-    }
-
     /// Whether a JSON body has the shape this row decides from: an object (an array of them where
-    /// the row says so), and an [`Inside`] of this route's as it's read.
+    /// the row says so), and an [`Inside`] of this route's as it's read; and names no more than [`MAX_NAMED`] others.
     pub fn check_body(&self, body: Option<&Value>) -> Result<(), String> {
         let Some(b) = body.filter(|_| self.reads_json()) else { return Ok(()) };
         if self.array_body && b.is_array() {
-            return if objects(b) { Ok(()) } else { Err("the body is a JSON array of objects".into()) };
-        }
-        if !b.is_object() {
+            if !objects(b) {
+                return Err("the body is a JSON array of objects".into());
+            }
+        } else if !b.is_object() {
             return Err(if self.array_body { "the body is a JSON array of objects" } else { "the body is a JSON object" }.into());
         }
         match INSIDE.iter().find(|f| f.routes.contains(&self.route) && !f.fits(b)) {
             Some(f) => Err(format!("{} is {}", f.at.join("."), if f.list { "a list of objects" } else { "an object" })),
+            None if self.names(b) > MAX_NAMED => Err(format!("the body names more than {MAX_NAMED} other resources")),
             None => Ok(()),
         }
     }
 
+    /// How many resources beside its own a body names, each of which is looked up. (Not its own product's: roll tasks' batch has a
+    /// limit of its own.)
+    fn names(&self, b: &Value) -> usize {
+        let lent = match self.lends {
+            Some(Lend::Each(f)) => f(b).len(),
+            _ => 0,
+        };
+        lent + match self.copies_from {
+            Some(CopyFrom::Each(f)) => f(b).len(),
+            _ => 0,
+        }
+    }
+
     /// Whether its body is JSON to the gate, not commands or a push it reads as bytes.
-    fn reads_json(&self) -> bool {
+    pub(crate) fn reads_json(&self) -> bool {
         !matches!(self.act, Act::Raw(_) | Act::GitPush)
     }
 
@@ -885,6 +903,12 @@ impl Row {
         self
     }
 
+    /// The same of a row that JSON decides: the body as the gate decoded it.
+    const fn also_if(mut self, f: fn(&Value) -> Option<Action>) -> Row {
+        self.raises = Some(Raises::ByJson(f));
+        self
+    }
+
     /// The action with the request's headers: `admin` when [`Row::admin_if`]'s is `1`.
     pub fn action_with(&self, method: &str, params: &[(String, String)], body: Option<&Value>, headers: &axum::http::HeaderMap) -> Action {
         let action = match (self.admin_if, self.admin_if_field) {
@@ -907,6 +931,7 @@ impl Row {
         };
         let own = match (action, self.raises) {
             (Action::Admin | Action::Delete, Some(Raises::By(f))) => raw.map_or(Some(Action::Write), f)?,
+            (Action::Admin | Action::Delete, Some(Raises::ByJson(f))) => body.map_or(Some(Action::Write), f)?,
             (Action::Admin, Some(Raises::From(a))) => a,
             (Action::Admin, None) => self.action(method, params, body),
             _ => return None,
@@ -1695,7 +1720,7 @@ fn hides_mysql(b: &Value) -> bool {
 
 /// SQL that deletes may write as well ([`Row::raises`]): the word that says so can be in one of several
 /// statements, or only in a value (`INSERT INTO t VALUES ('drop')`).
-fn sql_writes_too(_: &[u8]) -> Option<Action> {
+fn sql_writes_too(_: &Value) -> Option<Action> {
     Some(Action::Write)
 }
 
@@ -1754,8 +1779,7 @@ fn redis_action(b: &Value) -> Action {
 
 /// What a Redis command does besides its action ([`Row::raises`]): a script can write as well as
 /// flush, a restore writes a key, and a migration takes its keys out of this database.
-fn redis_also(b: &[u8]) -> Option<Action> {
-    let body: Value = serde_json::from_slice(b).ok()?;
+fn redis_also(body: &Value) -> Option<Action> {
     let cmd = body["command"].as_array().map_or(&body["command"], |a| a.first().unwrap_or(&Value::Null)).as_str()?;
     match cmd.split_whitespace().next()?.to_ascii_uppercase().as_str() {
         "EVAL" | "EVALSHA" | "FCALL" | "RESTORE" | "RESTORE-ASKING" => Some(Action::Write),
@@ -1811,9 +1835,8 @@ fn cql_grants_access(text: &str) -> bool {
 }
 
 /// `write` when one of its statements writes, a grant among them ([`Row::raises`]).
-fn cql_also(b: &[u8]) -> Option<Action> {
-    let body: Value = serde_json::from_slice(b).ok()?;
-    let text = uncommented(cql_text(&body), Lang::Cql)?;
+fn cql_also(body: &Value) -> Option<Action> {
+    let text = uncommented(cql_text(body), Lang::Cql)?;
     (cql_statements(&text).contains(&Action::Write) || cql_grants_access(&text)).then_some(Action::Write)
 }
 
@@ -1839,9 +1862,7 @@ fn changes(_: &[u8]) -> Option<Action> {
 /// (`ctx.op = 'delete'` deletes), or when a line isn't JSON (it fails closed); else `write`.
 fn bulk_action(b: &[u8]) -> Action {
     for line in b.split(|c| *c == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(v) = serde_json::from_slice::<Value>(line) else { return Action::Delete };
-        let Some(o) = v.as_object() else { return Action::Delete };
-        if o.contains_key("delete") || o.contains_key("script") {
+        if !line.trim_ascii_start().starts_with(b"{") || any_key(line, |k, top| top == Some(0) && matches!(k, "delete" | "script")) {
             return Action::Delete;
         }
     }
@@ -1851,7 +1872,12 @@ fn bulk_action(b: &[u8]) -> Action {
 /// `write` when a line does anything but delete a document, or can't be read ([`Row::raises`]).
 fn bulk_also(b: &[u8]) -> Option<Action> {
     let only_deletes = b.split(|c| *c == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).all(|line| {
-        serde_json::from_slice::<Value>(line).ok().and_then(|v| v.as_object().map(|o| o.len() == 1 && o.contains_key("delete"))).unwrap_or(false)
+        let deletes = std::cell::Cell::new(false);
+        let other = any_key(line, |k, top| {
+            deletes.set(deletes.get() || top == Some(0) && k == "delete");
+            top == Some(0) && k != "delete"
+        });
+        line.trim_ascii_start().starts_with(b"{") && deletes.get() && !other
     });
     (!only_deletes).then_some(Action::Write)
 }
@@ -1863,10 +1889,7 @@ fn update_by_query_action(b: &[u8]) -> Action {
     if b.iter().all(u8::is_ascii_whitespace) {
         return Action::Write;
     }
-    let mut keys = Vec::new();
-    let mut de = serde_json::Deserializer::from_slice(b);
-    let read = serde::de::DeserializeSeed::deserialize(KeyPaths { prefix: String::new(), out: &mut keys }, &mut de).and_then(|()| de.end());
-    if read.is_err() || keys.iter().any(|k| k.split('.').next() == Some("script")) { Action::Delete } else { Action::Write }
+    if any_key(b, |k, top| top.is_some() && k.split('.').next() == Some("script")) { Action::Delete } else { Action::Write }
 }
 
 /// Writing an index's settings: `delete` when the body names a lifecycle (ILM's
@@ -1875,47 +1898,50 @@ fn update_by_query_action(b: &[u8]) -> Action {
 /// read, duplicates included, in every form a settings body takes (`{"index": {"lifecycle": …}}`,
 /// `"index.lifecycle.name"`, under `settings`).
 fn index_settings_action(b: &[u8]) -> Action {
-    let mut keys = Vec::new();
-    let mut de = serde_json::Deserializer::from_slice(b);
-    let read = serde::de::DeserializeSeed::deserialize(KeyPaths { prefix: String::new(), out: &mut keys }, &mut de).and_then(|()| de.end());
-    let lifecycle = |k: &String| {
+    let lifecycle = |k: &str, _| {
         let k = k.to_ascii_lowercase();
         k.contains("lifecycle") || k.contains("index_state_management")
     };
-    if read.is_err() || keys.iter().any(lifecycle) { Action::Delete } else { Action::Write }
+    if any_key(b, lifecycle) { Action::Delete } else { Action::Write }
 }
 
-/// Collects every key of a JSON document as a dotted path, as it's parsed: a duplicate key is
-/// seen as often as it appears (a `Value` would keep only the last).
-struct KeyPaths<'a> {
-    prefix: String,
-    out: &'a mut Vec<String>,
+/// Whether `is` holds of a key of the JSON document `b`, or `b` isn't JSON. Each key is looked at as it's parsed: a duplicate as
+/// often as it appears (a `Value` would keep only the last). `is` is told where it is ([`Keys::top`]).
+fn any_key(b: &[u8], is: impl Fn(&str, Option<usize>) -> bool) -> bool {
+    let (mut de, mut found) = (serde_json::Deserializer::from_slice(b), false);
+    let read = serde::de::DeserializeSeed::deserialize(Keys { top: Some(0), is: &is, found: &mut found }, &mut de).and_then(|()| de.end());
+    read.is_err() || found
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for KeyPaths<'_> {
+/// See [`any_key`].
+struct Keys<'a, F> {
+    /// While the objects around it have no name that isn't empty: how many they are.
+    top: Option<usize>,
+    is: &'a F,
+    found: &'a mut bool,
+}
+
+impl<'de, F: Fn(&str, Option<usize>) -> bool> serde::de::DeserializeSeed<'de> for Keys<'_, F> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for KeyPaths<'_> {
+impl<'de, F: Fn(&str, Option<usize>) -> bool> serde::de::Visitor<'de> for Keys<'_, F> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("JSON")
     }
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> Result<(), M::Error> {
-        let out = self.out;
         while let Some(k) = m.next_key::<String>()? {
-            let path = if self.prefix.is_empty() { k } else { format!("{}.{k}", self.prefix) };
-            out.push(path.clone());
-            m.next_value_seed(KeyPaths { prefix: path, out: &mut *out })?;
+            *self.found |= (self.is)(&k, self.top);
+            m.next_value_seed(Keys { top: self.top.filter(|_| k.is_empty()).map(|n| n + 1), is: self.is, found: &mut *self.found })?;
         }
         Ok(())
     }
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut s: S) -> Result<(), S::Error> {
-        let out = self.out;
-        while s.next_element_seed(KeyPaths { prefix: self.prefix.clone(), out: &mut *out })?.is_some() {}
+        while s.next_element_seed(Keys { top: self.top, is: self.is, found: &mut *self.found })?.is_some() {}
         Ok(())
     }
     fn visit_bool<E>(self, _: bool) -> Result<(), E> {
@@ -1953,6 +1979,7 @@ fn secrets_import_sources(b: &Value) -> Sources {
     list.iter()
         .filter(|i| i.get("project").is_none_or(Value::is_null))
         .filter_map(|i| Some((i.get("environment")?.as_str()?.to_string(), i.get("path").and_then(Value::as_str).map(str::to_string))))
+        .take(PAST_NAMED)
         .collect()
 }
 
@@ -2646,7 +2673,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/redis/databases/{id}/unload", "redis", W, one(PG, "database")),
     // A command can carry a value (`["SET", "session:1", "<value>"]`, `AUTH`, `CONFIG SET
     // requirepass`): whole on an approval, its length elsewhere, as SQL's.
-    row("POST", "/v1/redis/databases/{id}/command", "redis", Act::Body(redis_action), one(PG, "database")).also_by(redis_also).redacts_body(&["command"]),
+    row("POST", "/v1/redis/databases/{id}/command", "redis", Act::Body(redis_action), one(PG, "database")).also_if(redis_also).redacts_body(&["command"]),
     row("DELETE", "/v1/redis/replicas/{id}", "redis", D, one(PG, "replica")),
     row("POST", "/v1/redis/replicas/{id}/unload", "redis", W, one(PG, "replica")),
     // ── streams ──
@@ -2846,7 +2873,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/sqlite/databases/{id}/query", "sqlite", Act::Body(sqlite_action), one(PG, "sqlite-database"))
         .redacts_body(&["sql", "params", "statements"])
         .reads_with("read_only", "`roll sqlite query --read-only`, the sqlite_query tool, or `\"read_only\": true` in the body")
-        .also_by(sql_writes_too),
+        .also_if(sql_writes_too),
     row("GET", "/v1/sqlite/databases/{id}/schema", "sqlite", R, one(PG, "sqlite-database")),
     row("GET", "/v1/sqlite/databases/{id}/dump", "sqlite", R, one(PG, "sqlite-database")),
     // SQL text can drop tables: sqlite asks for `delete` beside it (a file only goes into an empty database).
@@ -2873,7 +2900,7 @@ static ROWS: &[Row] = &[
         .redacts_body(&["sql", "params", "statements"])
         .capable(&[Action::Admin])
         .reads_with("read_only", "`roll mysql query --read-only`, the mysql_query tool, or `\"read_only\": true` in the body")
-        .also_by(sql_writes_too),
+        .also_if(sql_writes_too),
     row("GET", "/v1/mysql/databases/{id}/schema", "mysql", R, one(PG, "mysql-database")),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -2891,7 +2918,7 @@ static ROWS: &[Row] = &[
     // A new superuser password: admin, with reveal for the answer (`capable`), as redis's.
     row("POST", "/v1/nosql/databases/{id}/password", "nosql", ADMIN, one(PG, "nosql-database")).capable(&[Action::Reveal]),
     // CQL text can carry a value too: kept whole only for the approver, as SQL's is.
-    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")).also_by(cql_also).redacts_body(&["query"]),
+    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")).also_if(cql_also).redacts_body(&["query"]),
     row("GET", "/v1/nosql/databases/{id}/schema", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/usage", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/alternator", "nosql", REVEAL, one(PG, "nosql-database")),
@@ -4319,34 +4346,16 @@ pub const UNREAD_PUSH: [Action; 3] = [Action::Write, Action::Delete, Action::Dep
 /// `delete` when it deletes a ref, else `write`. A push needs every action its updates take:
 /// actions don't imply each other.
 pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
-    let mut rest = prefix;
+    let mut commands = Commands::default();
     let mut out = Vec::new();
     loop {
-        let Some(head) = rest.get(..4) else { return Push::More };
-        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Push::Bad };
-        if len == 0 {
-            return if out.is_empty() { Push::Bad } else { Push::Commands(out) };
-        }
-        if len < 4 {
-            return Push::Bad;
-        }
-        if rest.len() < len {
-            return Push::More;
-        }
-        let line = &rest[4..len];
-        rest = &rest[len..];
-        let line = line.split(|b| *b == 0).next().unwrap_or(line);
-        let Ok(text) = std::str::from_utf8(line) else { return Push::Bad };
-        let text = text.trim_end_matches('\n');
-        // A shallow client says which commits it has the history of before its commands.
-        if out.is_empty() && text.strip_prefix("shallow ").is_some_and(is_oid) {
-            continue;
-        }
-        let mut parts = text.split(' ');
-        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Push::Bad };
-        if !is_oid(old) || !is_oid(new) || name.is_empty() {
-            return Push::Bad;
-        }
+        let (old, new, name) = match commands.next(prefix) {
+            Line::More => return Push::More,
+            Line::Bad => return Push::Bad,
+            Line::End => return Push::Commands(out),
+            Line::Shallow => continue,
+            Line::Update { old, new, name } => (old, new, name),
+        };
         let onto = name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/land/"));
         let ships = match (onto, default_branch) {
             (Some(b), Some(d)) => b == d,
@@ -4364,13 +4373,72 @@ pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
     }
 }
 
+/// How far a push's commands were read: more of them may arrive, and none is read twice.
+#[derive(Default)]
+pub(crate) struct Commands {
+    at: usize,
+    any: bool,
+}
+
+enum Line<'a> {
+    More,
+    Bad,
+    End,
+    /// Which commits a shallow client has the history of: it says so before its commands.
+    Shallow,
+    Update { old: &'a str, new: &'a str, name: &'a str },
+}
+
+impl Commands {
+    /// Whether the commands go on after `prefix`, which is what was there the last time and more.
+    pub(crate) fn go_on(&mut self, prefix: &[u8]) -> bool {
+        loop {
+            match self.next(prefix) {
+                Line::More => return true,
+                Line::Bad | Line::End => return false,
+                Line::Shallow | Line::Update { .. } => {}
+            }
+        }
+    }
+
+    fn next<'a>(&mut self, prefix: &'a [u8]) -> Line<'a> {
+        let rest = &prefix[self.at..];
+        let Some(head) = rest.get(..4) else { return Line::More };
+        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Line::Bad };
+        if len == 0 {
+            return if self.any { Line::End } else { Line::Bad };
+        }
+        if len < 4 {
+            return Line::Bad;
+        }
+        if rest.len() < len {
+            return Line::More;
+        }
+        let line = &rest[4..len];
+        let line = line.split(|b| *b == 0).next().unwrap_or(line);
+        let Ok(text) = std::str::from_utf8(line) else { return Line::Bad };
+        let text = text.trim_end_matches('\n');
+        if !self.any && text.strip_prefix("shallow ").is_some_and(is_oid) {
+            self.at += len;
+            return Line::Shallow;
+        }
+        let mut parts = text.split(' ');
+        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Line::Bad };
+        if !is_oid(old) || !is_oid(new) || name.is_empty() {
+            return Line::Bad;
+        }
+        (self.at, self.any) = (self.at + len, true);
+        Line::Update { old, new, name }
+    }
+}
+
 /// A git object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
 fn is_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use roll_auth::scope::{Resource, Target};
 
@@ -4714,6 +4782,17 @@ mod tests {
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/main\0caps\n"))]), Some("main"))), [Action::Deploy]);
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/feature\0caps\n"))]), None)), [Action::Deploy]);
         assert_eq!(git_push(b"00", Some("main")), Push::More);
+        // In pieces of one byte they end where they do in one.
+        let commands = [pkt(&format!("shallow {a}")), pkt(&format!("shallow {b}\n", b = a.replace('a', "b"))), pkt(&format!("{z} {a} refs/heads/x\0caps\n")), pkt(&format!("{a} {z} refs/tags/v1\n"))];
+        for sent in [push(&commands), (commands.join("") + "0009oops\n0000").into_bytes(), b"0000PACK".to_vec()] {
+            let (mut commands, mut pieces) = (Commands::default(), 0);
+            while pieces < sent.len() && commands.go_on(&sent[..pieces]) {
+                assert_eq!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+                pieces += 1;
+            }
+            assert_ne!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+            assert_eq!(git_push(&sent[..pieces], None), git_push(&sent, None));
+        }
         assert_eq!(git_push(b"0000", Some("main")), Push::Bad);
         assert_eq!(git_push(pkt(&format!("{z} {a}")).as_bytes(), Some("main")), Push::Bad);
         assert_eq!(action("POST", "/v1/previews/projects/{p}/bypass", "/v1/previews/projects/prj_a/bypass"), Some(Action::Reveal));
@@ -4848,7 +4927,7 @@ mod tests {
     /// What a row decides from a body, in words: its action, what the request is besides
     /// ([`Row::raises`]) and needs too, what it lends or copies from, the environment, project and
     /// folder it names, and whether it makes something public or sends data out.
-    fn decided(row: &Row, method: &str, b: &Value) -> String {
+    pub(crate) fn decided(row: &Row, method: &str, b: &Value) -> String {
         let mut said = vec![row.action_with(method, &[], Some(b), &axum::http::HeaderMap::new()).as_str().to_string()];
         said.extend(row.raised(method, &[], Some(b), Some(b.to_string().as_bytes()), &axum::http::HeaderMap::new()).map(|a| format!("with {}", a.as_str())));
         said.extend(row.needs_too.map(|f| f(b)).unwrap_or_default().iter().map(|a| format!("and {}", a.as_str())));
@@ -4885,12 +4964,9 @@ mod tests {
         said.join(", ")
     }
 
-    /// Every row its body decides is decided right for bodies its product documents
-    /// (`src/body-rows.txt`), one of them decided otherwise than an empty one, and one that's
-    /// something besides where the row says so.
-    #[test]
-    fn every_row_a_body_decides_reads_its_products_body() {
-        let lines: Vec<(&str, &str, Value, &str)> = include_str!("body-rows.txt")
+    /// The bodies of `src/body-rows.txt`: method, path, body, and what's decided from it.
+    pub(crate) fn documented() -> Vec<(&'static str, &'static str, Value, &'static str)> {
+        include_str!("body-rows.txt")
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(|l| {
@@ -4899,7 +4975,15 @@ mod tests {
                 let (method, path) = parts[0].split_once(' ').unwrap();
                 (method, path, serde_json::from_str(parts[1]).unwrap_or_else(|e| panic!("body-rows.txt: {l}: {e}")), parts[2])
             })
-            .collect();
+            .collect()
+    }
+
+    /// Every row its body decides is decided right for bodies its product documents
+    /// (`src/body-rows.txt`), one of them decided otherwise than an empty one, and one that's
+    /// something besides where the row says so.
+    #[test]
+    fn every_row_a_body_decides_reads_its_products_body() {
+        let lines = documented();
         let (mut told, mut besides) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for (method, path, body, want) in &lines {
             let row = by_path(method, path).unwrap_or_else(|| panic!("no row: {method} {path}")).row;
@@ -4922,11 +5006,42 @@ mod tests {
         assert!(missing.is_empty(), "list a body from the product's documentation in body-rows.txt that decides each, its fields where the product has them:\n{}", missing.join("\n"));
     }
 
+    /// The gate looks up nothing that a refused request names beside its own resource. A person's list isn't refused, it's
+    /// narrowed: so none may name others.
+    #[test]
+    fn no_list_names_other_resources() {
+        let naming: Vec<_> = ROWS.iter().filter(|r| matches!(r.target, Tgt::List { .. }) && (r.lends.is_some() || r.copies_from.is_some())).map(|r| r.route).collect();
+        assert!(naming.is_empty(), "{naming:?}");
+    }
+
+    /// Whatever stands in a list beside what names something, no name is missed.
+    #[test]
+    fn a_body_names_so_many_and_no_more() {
+        let row = |method, path| by_path(method, path).unwrap().row;
+        let (service, imports) = (row("POST", "/v1/apps/services"), row("PUT", "/v1/secrets/projects/prj_1/environments/staging/imports"));
+        let links = |n: usize| serde_json::json!({ "links": vec![serde_json::json!({ "kind": "redis", "ref": "rds_1" }); n] });
+        let subs = |n: usize| {
+            let mut all = vec![serde_json::json!(1); 200];
+            all.extend(vec![serde_json::json!("acme/lib"); n]);
+            serde_json::json!({ "build": { "submodule_repos": all } })
+        };
+        let folders = |n: usize| {
+            let mut all = vec![serde_json::json!({ "project": "prj_2", "environment": "base" }); 200];
+            all.extend(vec![serde_json::json!({ "environment": "base" }); n]);
+            Value::Array(all)
+        };
+        for (row, body) in [(service, &links as &dyn Fn(usize) -> Value), (service, &subs), (imports, &folders)] {
+            assert_eq!(row.check_body(Some(&body(MAX_NAMED))), Ok(()));
+            assert!(row.check_body(Some(&body(MAX_NAMED + 1))).is_err(), "{}", row.route);
+            assert_eq!(row.names(&body(3)), 3);
+        }
+    }
+
     /// A field's own fields are read through [`inside`] and [`items`] alone, and on a route that
     /// says so, so [`Row::check_body`] holds the shape of each.
     #[test]
     fn a_field_read_inside_has_its_shape_checked() {
-        let text = include_str!("catalog.rs").split_once("\nmod tests").unwrap().0;
+        let text = include_str!("catalog.rs").split_once("\n#[cfg(test)]\n").unwrap().0;
         assert_eq!(text.lines().filter(|l| l.contains(": Inside = ")).count(), INSIDE.len(), "each `Inside` is in INSIDE");
         for (i, line) in text.lines().enumerate() {
             // What follows each field of the body it names, `b["field"]` or `b.get("field")`.

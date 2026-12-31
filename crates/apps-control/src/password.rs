@@ -7,6 +7,7 @@
 use crate::Apps;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use roll_auth::passwords::{self, Busy, Who};
 use std::sync::Arc;
 
 /// Whose tries are counted: an environment and a client's address.
@@ -18,20 +19,27 @@ const DAYS: i64 = 7;
 const TRIES: u32 = 10;
 const WINDOW_MS: i64 = 10 * 60 * 1000;
 
-pub async fn hash(password: &str) -> Result<String, String> {
+/// Hash a password for somebody who may set one, once it's its turn ([`passwords`]).
+pub async fn hash(password: &str) -> Result<Result<String, String>, Busy> {
     let pw = zeroize::Zeroizing::new(password.to_string());
-    tokio::task::spawn_blocking(move || roll_crypto::password::hash(pw.as_bytes())).await.map_err(|e| e.to_string())?
+    passwords::run(Who::Known, move || roll_crypto::password::hash(pw.as_bytes())).await
 }
 
-/// Whether `password` is the one `hash` was made from, and whether to store a new hash.
-pub(crate) async fn check(password: &str, hash: &str) -> roll_crypto::password::Check {
+/// Whether `password` is the one `hash` was made from, and whether to store a new hash, once it's its turn.
+pub(crate) async fn check(who: Who, password: &str, hash: &str) -> Result<roll_crypto::password::Check, Busy> {
     let pw = zeroize::Zeroizing::new(password.to_string());
     let hash = hash.to_string();
-    tokio::task::spawn_blocking(move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await.unwrap_or(roll_crypto::password::Check { matches: false, rehash: false })
+    passwords::run(who, move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await
 }
 
-pub(crate) async fn verify(password: &str, hash: &str) -> bool {
-    check(password, hash).await.matches
+pub(crate) async fn verify(password: &str, hash: &str) -> Result<bool, Busy> {
+    Ok(check(Who::Known, password, hash).await?.matches)
+}
+
+impl From<Busy> for crate::Error {
+    fn from(_: Busy) -> Self {
+        Self::TooSoon(passwords::RETRY_AFTER_S.into(), "Too many passwords are being checked right now. Try again in a few seconds.".into())
+    }
 }
 
 pub fn cookie(env: &str) -> String {
@@ -83,7 +91,22 @@ impl Apps {
             }
             t.1 += 1;
         }
-        let checked = if given.is_empty() || given.len() > 200 { None } else { Some(check(&given, hash).await).filter(|c| c.matches) };
+        let checked = if given.is_empty() || given.len() > 200 {
+            None
+        } else {
+            match check(Who::Stranger(client), &given, hash).await {
+                Ok(c) => Some(c).filter(|c| c.matches),
+                Err(Busy) => {
+                    // It wasn't looked at, so it's no try.
+                    if let Some(t) = self.password_tries.lock().get_mut(&key) {
+                        t.1 = t.1.saturating_sub(1);
+                    }
+                    let mut r = page(StatusCode::TOO_MANY_REQUESTS, &to, "Too many people are signing in right now. Try again in a few seconds.");
+                    r.headers_mut().insert(header::RETRY_AFTER, passwords::RETRY_AFTER_S.into());
+                    return r;
+                }
+            }
+        };
         let Some(checked) = checked else {
             return page(StatusCode::UNAUTHORIZED, &to, "Wrong password. Try again.");
         };
@@ -93,12 +116,12 @@ impl Apps {
         // Two visitors at that moment both rehash; the one whose write lost signs over the winner's.
         let mut hash = hash.to_string();
         if checked.rehash
-            && let Ok(new) = self::hash(&given).await
+            && let Ok(Ok(new)) = self::hash(&given).await
         {
             let (sid, e, old, h) = (service.to_string(), env.to_string(), hash.clone(), new.clone());
             if let Ok(Some(stored)) = self.db(move |s| s.rehash_password(&sid, &e, &old, &h)).await
                 && stored != hash
-                && (stored == new || check(&given, &stored).await.matches)
+                && (stored == new || verify(&given, &stored).await.unwrap_or(false))
             {
                 self.set_access_cache(service, env, None);
                 hash = stored;

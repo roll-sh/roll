@@ -390,7 +390,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   `.env.example`/`.sample`/`.template`. rolld unpacks it under hostile-tree rules (roll-fetch:
   plain relative paths, no hard links, nothing written through a symlink, names and link targets
   at most 4 KiB read without trusting a header's size, PAX refused) and deletes it once its build
-  ends; a sweep removes those of deployments that never built. A build root or Dockerfile is
+  ends; a sweep removes those of deployments that never built. Uploads are counted while they arrive, for
+  each project and for the node (`uploads.rs`); one that finds no room is a 503 the CLI answers by
+  sending it again. A build root or Dockerfile is
   reached only through real directories, never a symlink in the tree.
 - **Lean Node images**: after the build, devDependencies are pruned (`npm prune --omit=dev`,
   `pnpm prune --prod`), as Heroku's Node builds do, unless the start command uses one (`ts-node`,
@@ -1851,8 +1853,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   OpenSearch), instead of the resource's own password. Its variables are kept sealed with the
   link (AAD names the service, kind and resource) and are what deploys and listings read;
   setting the link's prefix again keeps the same credential. Unlinking, or deleting the service,
-  revokes it (`Resources::unlink`; a revoke that fails is logged, and the link is gone either
-  way). A link that can't be stored revokes what it just made. Kinds that don't (Postgres and
+  revokes it at once, whatever still runs with it (`Resources::unlink`). The write that drops the
+  link records the credential in `link_revocations` first (window 0 to 0: nothing holds it), so a
+  revoke that fails, or a node that ends before it, is tried again as a rotated one's is ("Rotating
+  a link's credential"), on one node, also once the service is deleted. After an hour of failing,
+  `link.revoke_failed`: a deleted service's, or one that moved since, is its former project's own
+  event (`data.service`, `data.project`). A link that can't be stored revokes what
+  it just made the same way. Kinds that don't (Postgres and
   Redis today) read the resource's variables fresh at each deploy. A `search` link makes its own: it goes
   through roll secrets' search provider like a bucket's (rolld's `secrets::Search`, through search's
   keys route with `access: "data"`): an API key with a data-only role, or on an OpenSearch-flavor
@@ -2536,7 +2543,13 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   as failed when the service leaves the node before it has stopped.
 - Every catalog write that belongs to a service is a `code_sql` write closure; the switch of an
   environment's active deployment is a compare-and-swap on the previous pointer, so two nodes
-  that briefly both think they own a service can't both switch it.
+  that briefly both think they own a service can't both switch it. An owner first raises the
+  service's fence to its lease's epoch (`Apps::fence`), then reads what it acts on: a switch an
+  earlier owner sent has landed by then, or is refused
+  (`cluster.rs::a_switch_that_lands_after_a_takeover_is_refused`). Where the fence can't be raised
+  (the cluster's table was made anew, so its epochs are lower than the fences), the service is
+  loaded and serves as ever, and only its deploys wait, with a warning in the node's log
+  (`cluster.rs::a_fence_that_cant_be_raised_stops_deploys_and_nothing_else`).
 - The store is `code_sql`: SQLite at `<home>/apps.db` on one node, the system database's `apps`
   schema in a cluster.
 
@@ -8571,7 +8584,8 @@ key appends to both.
   own, within about 10 s of the minute's end), as gauges:
   `roll_apps_requests_per_minute`, `roll_apps_errors_per_minute` (5xx answers),
   `roll_apps_latency_p50_ms`, `_p95_ms` and `_p99_ms` (only a minute with requests),
-  `roll_apps_cpu_cores` (cores used on average), `roll_apps_memory_bytes`, `roll_apps_instances`,
+  `roll_apps_cpu_cores` (cores used on average) and `roll_apps_memory_bytes` (only where the
+  runtime measures them: Fargate doesn't), `roll_apps_instances`,
   `roll_apps_cold_starts_per_minute`, `roll_apps_cold_start_ms` (only a minute with cold starts),
   `roll_apps_egress_bytes_per_minute` and `roll_apps_over_capacity_per_minute`. And each
   instance's minute: `roll_apps_instance_cpu_cores` and `roll_apps_instance_memory_bytes`

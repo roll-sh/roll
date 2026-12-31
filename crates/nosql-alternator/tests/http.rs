@@ -626,6 +626,15 @@ async fn signature_failures() {
             "{h}"
         );
     }
+    // Whoever isn't let in hears that, whatever the body is, and it isn't unpacked.
+    for (mut r, want) in [
+        (api("ListTables", "{}"), "MissingAuthenticationTokenException"),
+        (signed("ListTables", "{}", "alice", "wrong", &now), "UnrecognizedClientException"),
+        (signed("ListTables", "{}", "alice", "s3cret", &now), "InternalServerError"),
+    ] {
+        r.headers.push(("Content-Encoding".into(), "gzip".into()));
+        assert_eq!(error_type(&a.handle(r).await), want);
+    }
     // The health check needs no signature.
     assert_eq!(a.handle(req("GET", "/", &[], "")).await.status, 200);
 }
@@ -871,4 +880,32 @@ async fn keys_only_on(kind: common::Kind) {
     )
     .await;
     assert!(g.get("Item").is_none());
+}
+
+/// What a request holds is said before it does: what its body can unpack to, what it did, and what that is parsed to.
+#[tokio::test]
+async fn what_a_request_holds_is_counted() {
+    struct Said(Vec<usize>, usize);
+    #[async_trait::async_trait]
+    impl nosql_alternator::service::Room for Said {
+        async fn holds(&mut self, bytes: usize) -> nosql_alternator::Result<()> {
+            self.0.push(bytes);
+            if bytes > self.1 { Err(nosql_alternator::Error::new(nosql_alternator::ErrorKind::RequestLimitExceeded, "no room")) } else { Ok(()) }
+        }
+    }
+    let a = alt();
+    let target = ("X-Amz-Target", "DynamoDB_20120810.ListTables");
+    let text = format!("{{\"x\":[{}]}}", vec!["[1]"; 100_000].join(","));
+    let packed = gzip(text.as_bytes());
+    let parsed = nosql_alternator::json::takes(text.as_bytes());
+    assert!(parsed > 40 * text.len());
+    let mut all = Said(Vec::new(), usize::MAX);
+    a.handle_in(req("POST", "/", &[target], text.clone()), &mut all).await;
+    assert_eq!(all.0, [text.len() + parsed]);
+    let mut all = Said(Vec::new(), usize::MAX);
+    a.handle_in(req("POST", "/", &[target, ("Content-Encoding", "gzip")], packed.clone()), &mut all).await;
+    assert_eq!(all.0, [packed.len() + (packed.len() * 1032).min(16 << 20), packed.len() + text.len() + parsed]);
+    // Without room it's answered, and not parsed.
+    let r = a.handle_in(req("POST", "/", &[target], text), &mut Said(Vec::new(), 1 << 20)).await;
+    assert_eq!((r.status, error_type(&r).as_str()), (400, "RequestLimitExceeded"));
 }

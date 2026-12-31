@@ -217,7 +217,7 @@ pub struct Checksum {
     pub value: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectMeta {
     pub key: String,
     #[serde(skip)]
@@ -291,7 +291,7 @@ pub struct DeleteOutcome {
 }
 
 /// A new object version whose blob is already uploaded.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewObject {
     pub blob_id: String,
     pub size: u64,
@@ -302,7 +302,7 @@ pub struct NewObject {
 }
 
 /// Conditions checked atomically with a write (`If-Match` / `If-None-Match`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteCondition {
     /// The current object must have this ETag (`*` = must exist).
     pub if_match: Option<String>,
@@ -367,7 +367,7 @@ pub struct Upload {
     pub lock: ObjectLock,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
     pub part_number: u32,
     pub size: u64,

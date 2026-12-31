@@ -10,6 +10,7 @@ publish.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 libc.workspace = true
 mq-core.workspace = true

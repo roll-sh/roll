@@ -32,7 +32,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use roll_cluster::{Backend, Cluster, ClusterConfig, Guard, Keep, Ownership};
+use roll_cluster::{Backend, Cluster, ClusterConfig, Guard, Keep, Ownership, Stay};
 use code_sql::OptionalExtension;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -479,6 +479,7 @@ impl Code {
         let Some(c) = self.cluster() else { return };
         self.duties.draining.store(true, std::sync::atomic::Ordering::SeqCst);
         // Whoever waits in line for git goes on to the node that has the repo next: it's only handed over once its requests are answered.
+        self.git_arrivals.close();
         self.git_budget.gate().close();
         c.drain(timeout).await;
     }
@@ -749,7 +750,23 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
     let local = move |code: Arc<Code>, next: Next| {
         move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(grace) = grace else { return hold(next.run(req).await, guard) };
+            let Some(grace) = grace else {
+                let fetches = req.uri().path().ends_with("/git-upload-pack");
+                let guard = keep(guard);
+                if fetches {
+                    // A planned pack may take minutes to send, and needs its repo no more: that may move meanwhile, and a node
+                    // that stops stays for the packs it's still sending.
+                    let kept = guard.clone();
+                    let planned = move || {
+                        let mut kept = kept.lock();
+                        if let Some(guard) = kept.0.take() {
+                            kept.1 = Some(guard.let_go());
+                        }
+                    };
+                    req.extensions_mut().insert(code_git::Planned(Arc::new(planned)));
+                }
+                return held(next.run(req).await, guard, None);
+            };
             let answered = Answered::default();
             req.extensions_mut().insert(answered.clone());
             hold_briefly(next.run(req), guard, grace, answered).await.unwrap_or_else(|| roll_cluster::unavailable(Duration::from_millis(50)))
@@ -806,7 +823,7 @@ pub(crate) fn grace(cluster: &Cluster) -> Duration {
     cluster.config().handoff_timeout / 15
 }
 
-/// [`hold`] for a request that waits for a machine: a command, a model's answer, a page on a
+/// [`held`] for a request that waits for a machine: a command, a model's answer, a page on a
 /// sandbox. It may take minutes, and holding a handoff that long turns away everything else the
 /// owner asks and counts a failure, which undoes a deploy: calls to a model held two for 30 s
 /// (2026-12-27). So it has `grace` from when the handoff starts: `None` when nothing was answered by
@@ -828,7 +845,7 @@ pub(crate) async fn hold_briefly(work: impl Future<Output = Response>, guard: Gu
         () = cut => return None,
     };
     let over = Box::pin(over(guard.ending()));
-    Some(held(resp, guard, Some(over)))
+    Some(held(resp, keep(guard), Some(over)))
 }
 
 /// Request bodies up to this size are kept so the request can be routed again.
@@ -843,19 +860,21 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
-/// Keep `guard` for as long as the response body is being sent. An event stream also ends when
-/// the repo starts moving to another node (its client reconnects there).
-pub(crate) fn hold(resp: Response, guard: Guard) -> Response {
-    held(resp, guard, None)
+/// A request's guard, and what is left of it once its key may move while its answer is sent ([`Guard::let_go`]).
+type Kept = Arc<Mutex<(Option<Guard>, Option<Stay>)>>;
+
+fn keep(guard: Guard) -> Kept {
+    Arc::new(Mutex::new((Some(guard), None)))
 }
 
 type Ending = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// [`hold`], and a body that isn't an event stream breaks off at `cut`.
-fn held(resp: Response, guard: Guard, cut: Option<Ending>) -> Response {
+/// Keep `guard` for as long as the response body is being sent. An event stream also ends when
+/// the repo starts moving to another node (its client reconnects there), and another body breaks off at `cut`.
+fn held(resp: Response, guard: Kept, cut: Option<Ending>) -> Response {
     let stream = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
     let (parts, inner) = resp.into_parts();
-    let end: Option<Ending> = if stream { Some(Box::pin(guard.ending())) } else { cut };
+    let end = if stream { guard.lock().0.as_ref().map(|g| Box::pin(g.ending()) as Ending) } else { cut };
     Response::from_parts(parts, Body::new(Held { inner, end, whole: stream, _guard: guard }))
 }
 
@@ -864,7 +883,7 @@ struct Held {
     end: Option<Ending>,
     /// Whether ending there is a whole answer (an event stream's reader opens it again).
     whole: bool,
-    _guard: Guard,
+    _guard: Kept,
 }
 
 impl http_body::Body for Held {

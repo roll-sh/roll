@@ -34,6 +34,8 @@ struct Fake {
     one_name: std::sync::atomic::AtomicBool,
     /// The product doesn't answer.
     down: std::sync::atomic::AtomicBool,
+    /// The node dies the next time it's asked to end a credential.
+    node_dies: std::sync::atomic::AtomicBool,
     /// Every resource it was asked to read or issue for, in order.
     asked: Mutex<Vec<String>>,
     /// Its rotation changes the password, then fails (a 5xx after the swap).
@@ -97,6 +99,7 @@ impl LinkProvider for Fake {
         Ok(Issued { expires_at: None, parts, handle: json!({ "id": id }) })
     }
     fn revoke(&self, _: &str, handle: &Value) -> roll_secrets::Result<()> {
+        assert!(!self.node_dies.swap(false, std::sync::atomic::Ordering::SeqCst), "the node dies here");
         self.live_keys.lock().unwrap().retain(|k| Some(k.as_str()) != handle["id"].as_str());
         Ok(())
     }
@@ -3292,6 +3295,11 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     let renewed = api.ok(Method::POST, &format!("/leases/{lease}/renew"), Some(json!({ "ttl_minutes": 120 }))).await;
     assert!(renewed["expires_at"].as_i64().unwrap() > before + 60 * 60_000);
     assert_eq!(api.fake.live_keys.lock().unwrap().len(), 3);
+    // One that is to end and couldn't yet isn't kept alive, though its product is asked again only later.
+    let failing = |n: Option<i64>| api.db.write(|c| c.execute("UPDATE leases SET revoke_failures = ? WHERE id = ?", code_sql::params![n, lease])).unwrap();
+    failing(Some(1));
+    assert_eq!(api.call(Method::POST, &format!("/leases/{lease}/renew"), Some(json!({ "ttl_minutes": 180 }))).await.0, StatusCode::CONFLICT);
+    failing(None);
     // A reader ends its own lease (Terraform's ephemeral reads close theirs with a read token), but
     // not another's: that would drop a running service's credential.
     // A roll-access token reading staging, as rolld's gate passes its requests on.
@@ -5416,6 +5424,108 @@ async fn a_scan_finds_values_only_its_caller_may_reveal() {
     assert_eq!((rows.as_array().unwrap().len(), rows[0]["keys"].clone()), (1, json!(["STRIPE_KEY"])));
 }
 
+/// What can't be read of a lease says nothing of its credential, which may still work: it isn't counted as revoked, and is tried again.
+#[tokio::test]
+async fn a_lease_that_cant_be_read_isnt_counted_as_revoked() {
+    let api = Api::new().await;
+    let r = api.ok(Method::POST, "/rotators", Some(json!({ "name": "stripe", "url": "https://rotator.example/stripe?token=t" }))).await;
+    let link = json!({ "kind": "rotator", "ref": r["id"], "field": "value", "mode": "managed" });
+    api.ok(Method::PUT, "/environments/production/secrets/STRIPE_KEY", Some(json!({ "link": link }))).await;
+    // Every lease that isn't revoked is due, with this in `column`; and how many there are after the next sweep.
+    let sweep_with = async |column: &'static str, value: String| {
+        let p = api.project.clone();
+        api.db.write(move |c| c.execute(&format!("UPDATE leases SET {column} = ?, expires_at = 0 WHERE project_id = ? AND revoked_at IS NULL"), [value.as_str(), p.as_str()])).unwrap();
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+        api.db.query_row("SELECT COUNT(*) FROM leases WHERE project_id = ? AND revoked_at IS NULL", [api.project.as_str()], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    for column in ["handle", "link"] {
+        // The key before goes when its grace is over.
+        api.ok(Method::POST, "/environments/production/secrets/STRIPE_KEY/rotate", None).await;
+        let was: String = api.db.query_row(&format!("SELECT {column} FROM leases WHERE project_id = ? AND revoked_at IS NULL"), [api.project.as_str()], |r| r.get(0)).unwrap();
+        assert_eq!(sweep_with(column, "{".into()).await, 1, "{column}: it may still work");
+        assert_eq!(sweep_with(column, was).await, 0, "{column}: readable again, it's revoked");
+    }
+}
+
+/// A node that dies while a product ends a credential leaves it to the next one, and until then nobody takes it for ended.
+#[tokio::test]
+async fn a_credential_whose_node_died_is_ended_by_the_next() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 60 } } }))).await;
+    let a = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "app:web" }))).await;
+    let id = a["leases"][0].as_str().unwrap().to_string();
+    let (secrets, lease) = (api.secrets.clone(), id.clone());
+    api.fake.node_dies.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (p, caller) = (api.project.clone(), roll_secrets::Caller::operator());
+    tokio::task::spawn_blocking(move || secrets.revoke_lease(&p, &lease, &caller)).await.unwrap_err();
+    let state = || api.db.query_row("SELECT revoked_at, claimed_until, expires_at FROM leases WHERE id = ?", [id.as_str()], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?))).unwrap();
+    let (revoked, claimed, due) = state();
+    assert!(revoked.is_none() && claimed.is_some_and(|c| c > code_sql::now_ms()) && due <= code_sql::now_ms(), "{revoked:?} {claimed:?} {due}");
+    assert_eq!(api.fake.live_keys.lock().unwrap().len(), 1, "it still works");
+    let sweep = async || {
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap()
+    };
+    // While it may still be at it.
+    sweep().await;
+    assert!(state().0.is_none() && api.fake.live_keys.lock().unwrap().len() == 1);
+    let (s, v) = api.call(Method::DELETE, &format!("/leases/{id}"), None).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("being ended just now"), "{s} {v}");
+    let lease = id.clone();
+    api.db.write(move |c| c.execute("UPDATE leases SET claimed_until = 1 WHERE id = ?", [lease.as_str()])).unwrap();
+    sweep().await;
+    assert!(state().0.is_some() && api.fake.live_keys.lock().unwrap().is_empty(), "{:?}", state());
+}
+
+/// A credential whose product doesn't end it is tried again, less and less often: after a minute, then two, up to an hour. The
+/// project's feed hears of it once. Whoever ends it by hand doesn't wait for that, and nobody renews it.
+#[tokio::test]
+async fn a_credential_that_isnt_ended_is_tried_less_and_less_often() {
+    let api = Api::new().await;
+    let r = api.ok(Method::POST, "/rotators", Some(json!({ "name": "stripe", "url": "https://rotator.example/stripe?token=t" }))).await;
+    let link = json!({ "kind": "rotator", "ref": r["id"], "field": "value", "mode": "managed" });
+    api.ok(Method::PUT, "/environments/production/secrets/STRIPE_KEY", Some(json!({ "link": link }))).await;
+    api.ok(Method::POST, "/environments/production/secrets/STRIPE_KEY/rotate", None).await;
+    let of = |sql: &str| sql.replace("{}", "WHERE project_id = ? AND revoked_at IS NULL");
+    let id: String = api.db.query_row(&of("SELECT id FROM leases {}"), [api.project.as_str()], |r| r.get(0)).unwrap();
+    api.sent.2.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut waits = vec![];
+    for _ in 0..9 {
+        let (p, sql) = (api.project.clone(), of("UPDATE leases SET expires_at = 0 {}"));
+        api.db.write(move |c| c.execute(&sql, [p.as_str()])).unwrap();
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+        let next: i64 = api.db.query_row(&of("SELECT expires_at FROM leases {}"), [api.project.as_str()], |r| r.get(0)).unwrap();
+        waits.push((next - code_sql::now_ms() + 30_000) / 60_000);
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    let told = api.ok(Method::GET, "/audit?action=lease.revoke_failed", None).await;
+    assert!(told.as_array().unwrap().len() == 1 && told[0].to_string().contains("connection refused"), "{told}");
+    // A deleted project that waits for its last credential takes no notices any more, as its log is closed: the credential waits all the same.
+    let set = |closed: Option<i64>, failures: i64| {
+        let (p, id) = (api.project.clone(), id.clone());
+        api.db.write(move |c| {
+            c.execute("UPDATE projects SET closed_at = ?, purged_at = ? WHERE project_id = ?", code_sql::params![closed, closed, p])?;
+            c.execute("UPDATE leases SET revoke_failures = ?, expires_at = 0 WHERE id = ?", code_sql::params![failures, id])
+        }).unwrap()
+    };
+    set(Some(1), 4);
+    let s = api.secrets.clone();
+    tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+    let (failures, next): (i64, i64) = api.db.query_row("SELECT revoke_failures, expires_at FROM leases WHERE id = ?", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((failures, (next - code_sql::now_ms() + 30_000) / 60_000), (5, 16));
+    set(None, 9);
+    // By hand it's tried at once: first in vain, then not.
+    assert_eq!(api.call(Method::DELETE, &format!("/leases/{id}"), None).await.0, StatusCode::BAD_GATEWAY);
+    api.sent.2.store(false, std::sync::atomic::Ordering::Relaxed);
+    api.ok(Method::DELETE, &format!("/leases/{id}"), None).await;
+    assert_eq!(api.call(Method::DELETE, &format!("/leases/{id}"), None).await.0, StatusCode::CONFLICT, "it's ended");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(!health.to_string().contains("revoke_failing"), "{health}");
+}
+
 #[tokio::test]
 async fn a_rotator_outside_roll_issues_and_rotates_a_keys_value() {
     let api = Api::new().await;
@@ -7328,13 +7438,20 @@ async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
     assert_eq!(api.call(Method::PATCH, &at, Some(json!({ "token": "not-the-admin-token" }))).await.0, StatusCode::BAD_REQUEST);
     let replaced = api.ok(Method::PATCH, &at, Some(json!({ "token": "fake-admin-token-2" }))).await;
     assert_eq!(replaced["namespaces"], json!(["ci"]), "{replaced}");
-    assert!(api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await["values"]["KUBE_TOKEN"].is_string(), "its links issue with the new token");
+    let again = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await;
+    assert!(again["values"]["KUBE_TOKEN"].is_string(), "its links issue with the new token");
 
     // Ending the lease can't end the token: the audit row says so.
     api.ok(Method::DELETE, &format!("/leases/{lease_id}"), None).await;
     let listed = api.ok(Method::GET, "/kubernetes", None).await;
     let audit = api.ok(Method::GET, "/audit", None).await;
     assert!(audit.to_string().contains("works until it expires"), "{audit}");
+    // One whose account roll can't name isn't counted as ended.
+    let other = again["leases"][0].as_str().unwrap().to_string();
+    let id = other.clone();
+    api.db.write(move |c| c.execute("UPDATE leases SET handle = '{}' WHERE id = ?", [id.as_str()])).unwrap();
+    assert!(api.call(Method::DELETE, &format!("/leases/{other}"), None).await.0.is_server_error());
+    assert!(api.db.query_row("SELECT revoked_at FROM leases WHERE id = ?", [other.as_str()], |r| r.get::<_, Option<i64>>(0)).unwrap().is_none());
     for shown in [&k, &listed, &audit] {
         assert!(!shown.to_string().contains("fake-admin-token") && !shown.to_string().contains("fake-cluster-ca"), "never the admin token or the CA: {shown}");
     }
@@ -8716,6 +8833,9 @@ async fn a_renewed_root_keeps_its_old_leaves_verifying() {
         let (_, root) = parse_x509_certificate(&root.contents).unwrap();
         crl.verify_signature(root.public_key()).expect("signed by the key whose leaves it lists");
     }
+    // A number that's no key's is the current key's list, not one more.
+    let current = api.secrets.crl(&id, Some(2)).unwrap();
+    assert!((3..20).all(|g| std::sync::Arc::ptr_eq(&api.secrets.crl(&id, Some(g)).unwrap(), &current)));
     let audit = api.ok(Method::GET, "/audit", None).await.to_string();
     assert!(audit.contains("renewed root CA mesh on the same key") && audit.contains("renewed root CA mesh with a new key (its key 2)"), "{audit}");
 
@@ -14827,6 +14947,10 @@ async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is
     api.ok(Method::PUT, "/environments/staging/imports?path=/", Some(json!([{ "environment": "development", "path": "/" }]))).await;
     let p = api.project.clone();
     let id: String = api.db.read(move |c| c.query_row("SELECT id FROM environments WHERE project_id = ? AND slug = 'staging'", [p.as_str()], |r| r.get(0))).unwrap();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic" } }))).await;
+    let lease = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "app:web" }))).await["leases"][0].as_str().unwrap().to_string();
+    api.ok(Method::DELETE, &format!("/leases/{lease}"), None).await;
     api.ok(Method::DELETE, "/environments/staging?confirm=staging", None).await;
     let sweep = || {
         let s = api.secrets.clone();
@@ -14837,7 +14961,8 @@ async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is
         api.db.read(move |c| c.query_row(&sql, [e.as_str()], |r| r.get::<_, i64>(0))).unwrap()
     };
     sweep().await;
-    assert_eq!((count("secrets"), count("environments")), (1, 1), "nothing goes within the window");
+    assert_eq!((count("secrets"), count("environments"), count("leases")), (2, 1, 1), "nothing goes within the window");
+    assert_eq!(api.ok(Method::GET, "/leases", None).await, json!([]), "nor is what ended with it shown");
     let e = id.clone();
     api.db.write(move |c| c.execute("UPDATE environments SET purge_at = 0 WHERE id = ?", [e.as_str()])).unwrap();
     sweep().await;

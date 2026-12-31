@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 /// How a blob is encrypted, as the metadata records it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "algorithm")]
 pub enum Encryption {
     /// SSE-C: the base64 MD5 of the customer's key (never the key).

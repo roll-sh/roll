@@ -29,11 +29,11 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/integrations/{platform}/install", post(install))
         .route("/v1/code/agents/{owner}/integrations/{platform}/{id}", patch(update).delete(remove))
         .route("/v1/code/chat/slack/oauth", get(slack_oauth))
-        .route("/v1/code/chat/slack/events", post(slack_events))
-        .route("/v1/code/chat/slack/commands", post(slack_commands))
-        .route("/v1/code/chat/slack/interactions", post(slack_interactions))
+        .route("/v1/code/chat/slack/events", post(slack_events).layer(axum::extract::DefaultBodyLimit::max(super::MAX_INBOUND)))
+        .route("/v1/code/chat/slack/commands", post(slack_commands).layer(axum::extract::DefaultBodyLimit::max(super::MAX_INBOUND)))
+        .route("/v1/code/chat/slack/interactions", post(slack_interactions).layer(axum::extract::DefaultBodyLimit::max(super::MAX_INBOUND)))
         .route("/v1/code/chat/discord/oauth", get(discord_oauth))
-        .route("/v1/code/chat/discord/interactions", post(discord_interactions))
+        .route("/v1/code/chat/discord/interactions", post(discord_interactions).layer(axum::extract::DefaultBodyLimit::max(super::MAX_INBOUND)))
         .merge(super::product::routes())
 }
 

@@ -317,7 +317,7 @@ pub(crate) async fn upload(ctx: &mut Ctx, body: Body) -> Reply {
     let mut out = tokio::fs::File::from_std(spool.reopen().map_err(|_| S3Error::new(Code::InternalError))?);
     let mut hasher = BodyHasher::new(Some(Algorithm::Crc64Nvme), false);
     let max = policy.content_length_range.map_or(MAX_PUT, |(_, hi)| hi.min(MAX_PUT));
-    let len = form.copy_file(&mut out, &mut hasher, max).await?;
+    let len = crate::uploads::body(form.copy_file(&mut out, &mut hasher, max)).await?;
     if let Some((lo, hi)) = policy.content_length_range {
         if len < lo {
             return Err(S3Error::msg(Code::EntityTooSmall, "Your proposed upload is smaller than the minimum allowed size").with("ProposedSize", len.to_string()).with("MinSizeAllowed", lo.to_string()));
@@ -342,13 +342,12 @@ pub(crate) async fn upload(ctx: &mut Ctx, body: Body) -> Reply {
     let store = ctx.store().clone();
     let guard = InflightBlob::new(&store);
     let blob = guard.id.clone();
-    let up = store.put_blob_sse(&blob, &bucket.id, &key, stream, len, headers.content_type.as_deref(), target.sse.as_ref()).await.map_err(store_error)?;
+    let up = crate::uploads::body(store.put_blob_sse(&blob, &bucket.id, &key, stream, len, headers.content_type.as_deref(), target.sse.as_ref())).await.map_err(store_error)?;
     drop(spool);
-    store.meter.bytes_in(&bucket.id, len);
     let checksum = finished.checksum.map(|(a, v)| Checksum { algorithm: a.as_str().into(), kind: "FULL_OBJECT".into(), value: v });
     let enc = target.encryption();
     let obj = NewObject { blob_id: blob, size: up.size, crc32c: up.crc32c, etag: crate::sse::etag(enc.as_ref(), finished.digest.etag()), headers, checksum };
-    let meta = store.commit_put_full(&bucket.name, &key, obj, &WriteCondition::none(), &lock, enc.as_ref()).await.s3()?;
+    let meta = crate::uploads::commit_put(&store, &bucket, &key, obj, &WriteCondition::none(), &lock, enc.as_ref(), len).await.s3()?;
     drop(guard);
     let version = bucket.versioning.is_some().then(|| meta.version_id.clone());
 

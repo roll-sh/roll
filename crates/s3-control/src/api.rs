@@ -120,6 +120,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .merge(crate::devapi::routes())
         // A signed-in dashboard user's requests act as that IAM user (`console.rs`).
         .route_layer(axum::middleware::from_fn_with_state(control.clone(), crate::console::guard))
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| s3_store::named::one_bucket_a_name(next.run(req))))
         .with_state(control)
 }
 
@@ -193,8 +194,14 @@ async fn create_bucket(State(c): State<AppState>, Acct(a): Acct, JsonBody(r): Js
     Ok(Json(c.bucket_view(&b)))
 }
 
-async fn show_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>) -> ApiResult<Value> {
-    Ok(Json(c.bucket_view(&c.bucket_in(&a, &name)?)))
+async fn show_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, Path(name): Path<String>) -> ApiResult<Value> {
+    let b = c.bucket_in(&a, &name)?;
+    let mut v = c.bucket_view(&b);
+    // (An IAM user may see the bucket and not its access points.)
+    if user.is_none() {
+        v["access_points"] = json!(c.store.attached(&b.account_id, &b.name)?);
+    }
+    Ok(Json(v))
 }
 
 /// `PATCH /buckets/{name}`: the store's settings, the bucket's tags (replaced whole; `{}`
@@ -260,18 +267,30 @@ async fn update_bucket(State(c): State<AppState>, Acct(a): Acct, crate::sends::S
 }
 
 #[derive(Deserialize)]
-struct ForceQuery {
+struct DeleteQuery {
     #[serde(default)]
     force: bool,
+    /// The access points that go with the bucket, by name, with commas; and the Object Lambda ones built on them.
+    #[serde(default)]
+    access_points: String,
+    #[serde(default)]
+    object_lambda: String,
 }
 
-async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>, Params(q): Params<ForceQuery>) -> ApiResult<Value> {
+async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
     c.bucket_in(&a, &name)?;
     if q.force && c.mfa_delete(&name)? {
         return Err(ControlError::Conflict(format!("bucket {name} has MFA Delete on: its versions can only be deleted through the S3 API with x-amz-mfa")));
     }
-    c.store.delete_bucket(&name, q.force).await?;
-    Ok(Json(json!({ "deleted": name })))
+    let names = |s: &str| s.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let object_lambda = names(&q.object_lambda);
+    let with: Vec<_> = names(&q.access_points).into_iter().map(|name| s3_store::Attached { name, object_lambda: object_lambda.clone() }).collect();
+    let went = c.store.delete_bucket_with(&name, q.force, &with).await?;
+    let mut v = json!({ "deleted": name });
+    if !went.is_empty() {
+        v["access_points"] = json!(went);
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

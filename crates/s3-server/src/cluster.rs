@@ -30,8 +30,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::future::BoxFuture;
 use roll_auth::{Grant, Operator};
-use roll_cluster::{Cluster, Forwarded, Guard, Route, placement};
-use s3_store::{Backend, Follower, Store, StoreConfig};
+use roll_cluster::{Cluster, Filled, Forwarded, Guard, Route, placement};
+use crate::uploads::Lost;
+use s3_store::handed::{Answer, Handed};
+use s3_store::{Backend, Follower, Store, StoreConfig, StoreError};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -57,6 +59,15 @@ const LENGTH_HEADER: &str = "x-roll-storage-content-length";
 /// Who reads a bucket, or whether a policy would let others, asked of the metadata's owner
 /// (`?bucket=`; roll's flow guard).
 const PUBLIC_PATH: &str = "/internal/storage/public";
+
+/// A commit that the metadata's last owner hands to this one (`?sha256=` of the body: a hop's signature covers the address, not
+/// the body).
+const COMMIT_PATH: &str = "/internal/storage/commit";
+/// An object's headers, tags and grants fit in this.
+const COMMIT_BODY: usize = 256 << 10;
+
+/// Hands a commit to the metadata's next owner.
+pub(crate) type Away = Arc<dyn Fn(Handed) -> BoxFuture<'static, Result<Answer, Lost>> + Send + Sync>;
 
 /// Request bodies up to this size are kept so the request can be sent again while the metadata
 /// moves.
@@ -190,6 +201,11 @@ pub struct StorageNode {
     held: watch::Sender<usize>,
 }
 
+fn sum(body: &[u8]) -> String {
+    use roll_crypto::sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(body))
+}
+
 /// How long a body is, if it's one a node can keep to send again.
 fn small(body: &Body) -> Option<u64> {
     http_body::Body::size_hint(body).exact().filter(|n| *n <= RETRY_BODY)
@@ -205,9 +221,9 @@ impl Drop for HeldHere<'_> {
 }
 
 /// One tenure as the metadata's owner.
-struct Tenure {
+pub(crate) struct Tenure {
     epoch: i64,
-    store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
     services: Services,
     inflight: AtomicUsize,
     closing: AtomicBool,
@@ -217,10 +233,22 @@ struct Tenure {
 impl Tenure {
     /// Count a request in, unless the tenure is closing (the closer either sees it or it sees
     /// the closer: both sides use sequentially consistent operations).
-    fn enter(self: &Arc<Self>) -> Option<Entered> {
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<Entered> {
         self.inflight.fetch_add(1, Ordering::SeqCst);
         let entered = Entered(self.clone());
         (!self.closing.load(Ordering::SeqCst) && self.store.is_open()).then_some(entered)
+    }
+
+    /// Wait until its store has closed, which it's about to. `false`: not within `limit`.
+    pub(crate) async fn closed(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while self.store.is_open() {
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
     }
 
     /// Stop taking requests and wait (up to `limit`) for the ones in flight.
@@ -301,7 +329,7 @@ impl http_body::Body for Passing {
     }
 }
 
-struct Entered(Arc<Tenure>);
+pub(crate) struct Entered(Arc<Tenure>);
 
 impl Drop for Entered {
     fn drop(&mut self) {
@@ -405,6 +433,16 @@ impl StorageNode {
                 node.ask_public(req).await
             }
         });
+        let node = self.clone();
+        let commit = axum::routing::post(move |req: Request| {
+            let node = node.clone();
+            async move {
+                if node.bounced(from(&req)).await {
+                    return roll_cluster::unavailable(Duration::from_millis(50));
+                }
+                node.pass_commit(req).await
+            }
+        });
         Router::new()
             .route(Surface::S3.internal_path(), h(self.clone(), Surface::S3))
             .route(Surface::Api.internal_path(), h(self.clone(), Surface::Api))
@@ -412,6 +450,7 @@ impl StorageNode {
             .route(Surface::S3.asked_path(), asked(self.clone(), Surface::S3))
             .route(Surface::Api.asked_path(), asked(self.clone(), Surface::Api))
             .route(PUBLIC_PATH, public)
+            .route(COMMIT_PATH, commit)
             .route_layer(axum::middleware::from_fn_with_state(self.cluster.clone(), roll_cluster::require_signed))
     }
 
@@ -628,6 +667,23 @@ impl StorageNode {
         info!(epoch = t.epoch, clean, fenced, "storage: this node gave the metadata up");
         drop(guard);
         self.wake.notify_one();
+        if !self.cfg.single {
+            tokio::spawn(self.count_late(t));
+        }
+    }
+
+    /// Answers that began under a tenure may go on after it: what they send is counted by the metadata's next owner.
+    async fn count_late(self: Arc<Self>, t: Arc<Tenure>) {
+        let until = Instant::now() + self.cluster.config().handoff_timeout * 2;
+        while Instant::now() < until {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(late) = t.store.left_over()
+                && let Err(Lost::Unasked(e) | Lost::Unheard(e)) = self.clone().hand_over(late).await
+            {
+                // (It may be counted all the same: rather lost than counted twice.)
+                warn!(error = %e, "storage: traffic after the metadata moved isn't counted");
+            }
+        }
     }
 
     /// The tenure serving under `guard`'s lease, waiting a little for it to open. Not once the
@@ -684,7 +740,8 @@ impl StorageNode {
     /// died and whose lease hasn't run out), or when the owner's store closed before it took the
     /// request's write ([`Self::local`]), for as long as [`Self::patience`]. A request with a
     /// bigger body is sent once, after an owner said it takes requests; so is one whose caller
-    /// isn't known from its headers, or that finds no room ([`NodeConfig::keep`]).
+    /// isn't known from its headers, that finds no room ([`NodeConfig::keep`]), or whose body takes
+    /// long to arrive: it gives its place to others and goes on as it comes.
     async fn ride(self: &Arc<Self>, surface: Surface, req: Request) -> Response {
         let Some(len) = small(req.body()) else {
             self.wait_ready().await;
@@ -708,18 +765,30 @@ impl StorageNode {
             Surface::Control if len <= DOOR_BODY => (Some(&self.door), Some(DOOR_TIME)),
             _ => (None, None),
         };
-        let Some(_kept) = room.and_then(|r| r.try_acquire_many(len as u32).ok()) else {
+        // A client that waits to be told to send is told as the body is asked for: a forward asks at
+        // once.
+        let waits = parts.headers.contains_key(header::EXPECT);
+        let Some(kept) = room.and_then(|r| r.try_acquire_many(len as u32).ok()) else {
             if surface == Surface::Control {
                 self.wait_ready().await;
             }
             drop(held);
-            return self.once(surface, parts, body).await;
+            return self.once(surface, parts, body, waits).await;
         };
         let reading = Instant::now();
-        let read = axum::body::to_bytes(body, RETRY_BODY as usize);
         let read = match within {
-            None => read.await,
-            Some(t) => match tokio::time::timeout(t, read).await {
+            None => match roll_cluster::fill(body, len as usize).await {
+                Ok(Filled::Whole(b)) => Ok(b),
+                Ok(Filled::Partly(body)) => {
+                    drop(held);
+                    // What has come is in memory until somebody reads on.
+                    self.wait_ready().await;
+                    drop(kept);
+                    return self.once(surface, parts, body, false).await;
+                }
+                Err(e) => Err(e),
+            },
+            Some(t) => match tokio::time::timeout(t, axum::body::to_bytes(body, RETRY_BODY as usize)).await {
                 Ok(r) => r,
                 Err(_) => return (StatusCode::REQUEST_TIMEOUT, axum::Json(serde_json::json!({ "error": "the request body took too long" }))).into_response(),
             },
@@ -788,11 +857,8 @@ impl StorageNode {
     }
 
     /// Send a request with a small body as the body is read, keeping none of it: refused from its
-    /// headers, it's answered without the body.
-    async fn once(self: &Arc<Self>, surface: Surface, parts: Parts, body: Body) -> Response {
-        // A client that waits to be told to send is told as the body is asked for: a forward asks at
-        // once.
-        let waits = parts.headers.contains_key(header::EXPECT);
+    /// headers, it's answered without the body. `waits`: its sender still waits to be told to send it.
+    async fn once(self: &Arc<Self>, surface: Surface, parts: Parts, body: Body, waits: bool) -> Response {
         let (pass, body) = Passing::of(body, false, waits);
         let resp = self.dispatch(surface, Request::from_parts(parts, body)).await;
         // It may still be on its way to the owner, which reads what's left ([`Self::forwarded`]),
@@ -943,6 +1009,91 @@ impl StorageNode {
         axum::Json(serde_json::json!({ "readers": readers, "public": readers.map(|r| r != crate::Readers::Account) })).into_response()
     }
 
+    /// Run a commit from the metadata's last owner where the metadata is.
+    async fn pass_commit(self: &Arc<Self>, req: Request) -> Response {
+        let node = self.clone();
+        self.cluster.dispatch(KEY, req, move |req, guard| node.take_commit(req, guard)).await
+    }
+
+    async fn take_commit(self: Arc<Self>, req: Request, guard: Guard) -> Response {
+        let retry = self.cluster.config().sweep_every;
+        let bad = |why: &str| (StatusCode::BAD_REQUEST, why.to_string()).into_response();
+        let said = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()).find(|(k, _)| k == "sha256").map(|(_, v)| v.into_owned());
+        let Ok(body) = axum::body::to_bytes(req.into_body(), COMMIT_BODY).await else { return bad("a commit that is too large") };
+        if said != Some(sum(&body)) {
+            return bad("not the commit that was signed");
+        }
+        let Ok(handed) = serde_json::from_slice::<Handed>(&body) else { return bad("a commit this version can't read") };
+        let Some(t) = self.tenure_for(&guard).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
+        let Some(_entered) = t.enter() else { return roll_cluster::unavailable(retry) };
+        if !guard.is_valid() {
+            return roll_cluster::unavailable(retry);
+        }
+        let _stay = guard.let_go();
+        match t.store.commit_handed(&handed).await {
+            Ok(answer) => axum::Json(answer).into_response(),
+            Err(e) => {
+                warn!(error = %e, "storage: a commit from the metadata's last owner wasn't taken");
+                // It may be written. Not `unavailable`, on which `dispatch` asks another owner by itself: whoever handed it over
+                // has to hear that one had it.
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+
+    /// Asks the metadata's next owner for a commit until it answers, or until it wouldn't take it any more.
+    fn away(self: &Arc<Self>) -> Away {
+        let node = self.clone();
+        Arc::new(move |h: Handed| {
+            let node = node.clone();
+            Box::pin(async move { node.hand_over(h).await })
+        })
+    }
+
+    async fn hand_over(self: Arc<Self>, h: Handed) -> Result<Answer, Lost> {
+        let lost = |why: &str| StoreError::Unavailable(format!("the metadata moved during an upload: {why}"));
+        let body = bytes::Bytes::from(serde_json::to_vec(&h).map_err(|e| Lost::Unasked(StoreError::Internal(e.into())))?);
+        if body.len() > COMMIT_BODY {
+            return Err(Lost::Unasked(lost("its commit is too large to hand over")));
+        }
+        let uri: Uri = format!("{COMMIT_PATH}?sha256={}", sum(&body)).parse().expect("an address");
+        // A second longer than it's taken for, so that what the client hears is so.
+        let until = Instant::now() + crate::uploads::ASKS + Duration::from_secs(1);
+        // Whether an owner may have taken it already.
+        let mut asked = false;
+        loop {
+            let mut req = Request::post(uri.clone()).header(header::CONTENT_TYPE, "application/json").body(Body::from(body.clone())).expect("a request");
+            req.extensions_mut().insert(roll_cluster::Counted);
+            let resp = self.pass_commit(req).await;
+            let wait = match resp.status() {
+                StatusCode::OK => match axum::body::to_bytes(resp.into_body(), COMMIT_BODY).await.map(|b| serde_json::from_slice::<Answer>(&b)) {
+                    Ok(Ok(answer)) => {
+                        info!(id = h.id, "storage: a commit went to the metadata's next owner");
+                        return Ok(answer);
+                    }
+                    // (Lost on its way: it says the same when asked again.)
+                    _ => {
+                        asked = true;
+                        Duration::from_millis(100)
+                    }
+                },
+                s if s.is_client_error() => {
+                    let e = lost("its next owner is of a version from before this");
+                    return Err(if asked { Lost::Unheard(e) } else { Lost::Unasked(e) });
+                }
+                _ => {
+                    // (An owner that is unavailable hasn't taken it, or not for sure.)
+                    asked = true;
+                    self.pause(unavailable_for(&resp).unwrap_or(Duration::from_millis(100)))
+                }
+            };
+            if Instant::now() + wait >= until {
+                return Err(Lost::Unheard(lost("nobody took its commit in time")));
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// Serve a request here, as the owner (`guard`: that this node still is).
     async fn local(self: Arc<Self>, surface: Surface, req: Request, guard: Guard) -> Response {
         let retry = self.cluster.config().sweep_every;
@@ -952,8 +1103,9 @@ impl StorageNode {
             return roll_cluster::unavailable(retry);
         }
         // The tenure holds a guard of its own until its store has closed. This one would keep the
-        // lease, with nobody serving, for a request that runs on after that.
-        drop(guard);
+        // lease, with nobody serving, for a request that runs on after that. A node that stops stays
+        // in the cluster for the answer, though, until it's sent: another one may be passing it on.
+        let stay = guard.let_go();
         let router = match surface {
             Surface::S3 => Some(t.services.s3.clone()),
             Surface::Api => t.services.api.clone(),
@@ -964,21 +1116,22 @@ impl StorageNode {
             Ok(r) => r,
             Err(r) => return *r,
         };
-        let (resp, refused) = s3_store::log::refused_unwritten(router.oneshot(req)).await;
+        let place = crate::uploads::Place { tenure: t, entered: Mutex::new(Some(entered)), away: (!self.cfg.single).then(|| self.away()) };
+        let (resp, refused) = s3_store::log::refused_unwritten(crate::uploads::within(place, router.oneshot(req))).await;
         let resp = match resp {
             Ok(r) => r,
             Err(never) => match never {},
         };
-        // The response's head is ready: whatever its body still streams (an object's bytes,
-        // from an immutable blob) doesn't need the log.
-        drop(entered);
+        // The response's head is ready, and its place given back: whatever its body still streams (an
+        // object's bytes, from an immutable blob) doesn't need the log.
         // The store closed under it (a handoff that couldn't wait any longer) and took nothing of
         // it: the next owner runs it from the start, its conditions judged there.
         if refused && resp.status().is_server_error() {
             info!("storage: a request the closing metadata turned away goes to its next owner");
             return roll_cluster::unavailable(retry);
         }
-        resp
+        // (None of storage's answers goes on for ever.)
+        stay.until_sent(resp)
     }
 }
 

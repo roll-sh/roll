@@ -12,7 +12,7 @@
 //! `x-amqp-1.0-properties` header (as RabbitMQ 3.x did) and are restored for 1.0 consumers.
 
 use crate::frames::{code, descriptor_code};
-use crate::types::{CodecError, CodecResult, Value};
+use crate::types::{Budget, CodecError, CodecResult, Value};
 use bytes::{BufMut, Bytes, BytesMut};
 use mq_core::message::Properties;
 use mq_core::value::{FieldTable, FieldValue};
@@ -59,9 +59,12 @@ pub struct Amqp1Message {
     pub body_raw: Bytes,
     /// `Some(payload)` when the body is only `data` sections.
     pub data: Option<Bytes>,
-    /// The body when it is a single `amqp-value` section.
+    /// The body of a request when it's a single `amqp-value` section ([`Amqp1Message::decode_request`]), and of a message made here.
     pub value: Option<Value>,
 }
+
+/// What a message's properties and annotations may take here, and the body of a request.
+const ROOM: usize = 4 << 20;
 
 fn bad(m: impl Into<String>) -> CodecError {
     CodecError(m.into())
@@ -80,25 +83,48 @@ impl Amqp1Message {
         self.message_annotations.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v)
     }
 
-    /// Parse the sections of a transfer payload.
+    /// Parse the sections of a transfer payload. Its body stays as it is: it's only looked at.
     pub fn decode(payload: Bytes) -> CodecResult<Self> {
+        Self::read(payload, ROOM).map(|(m, _)| m)
+    }
+
+    /// The same of one that was taken before.
+    pub fn decode_stored(payload: Bytes) -> CodecResult<Self> {
+        Self::read(payload, usize::MAX).map(|(m, _)| m)
+    }
+
+    /// The same with the value in its body.
+    pub fn decode_request(payload: Bytes) -> CodecResult<Self> {
+        let (mut m, one_value) = Self::read(payload, ROOM)?;
+        if one_value {
+            let mut body = m.body_raw.clone();
+            let mut budget = Budget::within(body.len(), ROOM);
+            m.value = Some(Value::described_within(&mut body, &mut budget, |_| true)?.1);
+        }
+        Ok(m)
+    }
+
+    /// `room`: for all but the body. Also whether the body is one `amqp-value` section.
+    fn read(payload: Bytes, room: usize) -> CodecResult<(Self, bool)> {
         let mut m = Amqp1Message::default();
         let total = payload.len();
         let mut buf = payload.clone();
         let mut body_start = None;
         let mut body_end = 0;
-        let mut datas: Vec<Bytes> = Vec::new();
-        let mut other_body = false;
+        let (mut datas, mut data_bytes, mut data) = (0, 0, Bytes::new());
+        let mut values = 0;
         let mut body_sections = 0;
+        let mut budget = Budget::within(total, room);
         while !buf.is_empty() {
             let start = total - buf.len();
-            let v = Value::decode(&mut buf)?;
+            // (A `data` section is a part of what came: nothing is made of it.)
+            let kept = |d: &Value| !matches!(descriptor_code(d), None | Some(code::AMQP_SEQUENCE | code::AMQP_VALUE | code::DELIVERY_ANNOTATIONS | code::FOOTER));
+            let (d, body) = Value::described_within(&mut buf, &mut budget, kept)?;
             let end = total - buf.len();
-            let Value::Described(d, body) = v else { return Err(bad("message section is not a described type")) };
             let c = descriptor_code(&d).ok_or_else(|| bad("unknown message section"))?;
             match c {
                 code::HEADER => {
-                    let Value::List(f) = *body else { return Err(bad("header is not a list")) };
+                    let Value::List(f) = body else { return Err(bad("header is not a list")) };
                     let at = |i: usize| f.get(i).unwrap_or(&Value::Null);
                     m.header = Some(Header {
                         durable: at(0).as_bool(),
@@ -110,17 +136,17 @@ impl Amqp1Message {
                 }
                 code::DELIVERY_ANNOTATIONS => {}
                 code::MESSAGE_ANNOTATIONS => {
-                    if let Value::Map(a) = *body {
+                    if let Value::Map(a) = body {
                         m.message_annotations = a;
                     }
                 }
                 code::PROPERTIES => {
-                    let Value::List(mut f) = *body else { return Err(bad("properties is not a list")) };
+                    let Value::List(mut f) = body else { return Err(bad("properties is not a list")) };
                     f.resize(prop::COUNT, Value::Null);
                     m.properties = Some(f);
                 }
                 code::APPLICATION_PROPERTIES => {
-                    if let Value::Map(a) = *body {
+                    if let Value::Map(a) = body {
                         m.application_properties = a;
                     }
                 }
@@ -128,40 +154,28 @@ impl Amqp1Message {
                     body_start.get_or_insert(start);
                     body_end = end;
                     body_sections += 1;
-                    match (c, *body) {
-                        (code::DATA, Value::Binary(b)) => datas.push(b),
-                        (code::DATA, _) => return Err(bad("data section is not binary")),
-                        (code::AMQP_VALUE, v) => {
-                            other_body = true;
-                            m.value = Some(v);
+                    match (c, body) {
+                        (code::DATA, Value::Binary(b)) => {
+                            datas += 1;
+                            data_bytes += b.len();
+                            data = b;
                         }
-                        _ => other_body = true,
+                        (code::DATA, _) => return Err(bad("data section is not binary")),
+                        (code::AMQP_VALUE, _) => values += 1,
+                        _ => {}
                     }
                 }
                 code::FOOTER => {}
                 _ => return Err(bad(format!("unexpected message section 0x{c:02x}"))),
             }
         }
-        if body_sections != 1 {
-            m.value = None;
-        }
         if let Some(s) = body_start {
             m.body_raw = payload.slice(s..body_end);
         }
-        if !other_body {
-            m.data = Some(match datas.len() {
-                0 => Bytes::new(),
-                1 => datas.pop().unwrap_or_default(),
-                _ => {
-                    let mut b = BytesMut::new();
-                    for d in datas {
-                        b.extend_from_slice(&d);
-                    }
-                    b.freeze()
-                }
-            });
+        if datas == body_sections {
+            m.data = Some(if datas > 1 { joined(m.body_raw.clone(), data_bytes)? } else { data });
         }
-        Ok(m)
+        Ok((m, values == 1 && body_sections == 1))
     }
 
     /// Encode as a transfer payload.
@@ -186,6 +200,19 @@ impl Amqp1Message {
             Value::described(code::AMQP_VALUE, v.clone()).encode(out);
         }
     }
+}
+
+/// The `data` sections of a body that was read before, together `bytes` long. (Others may stand between them.)
+fn joined(mut body: Bytes, bytes: usize) -> CodecResult<Bytes> {
+    let (mut all, mut budget) = (BytesMut::with_capacity(bytes), Budget::within(body.len(), ROOM));
+    while !body.is_empty() {
+        if let (d, Value::Binary(b)) = Value::described_within(&mut body, &mut budget, |d| descriptor_code(d) == Some(code::DATA))?
+            && descriptor_code(&d) == Some(code::DATA)
+        {
+            all.extend_from_slice(&b);
+        }
+    }
+    Ok(all.freeze())
 }
 
 fn header_value(h: &Header) -> Value {
@@ -498,7 +525,11 @@ pub fn from_core(props: &Properties, body: &Bytes, d: &DeliveryInfo<'_>, out: &m
     }
     Value::described(code::MESSAGE_ANNOTATIONS, Value::Map(ma)).encode(out);
 
-    let restored = extra_props.and_then(|mut b| Value::decode(&mut b).ok()).filter(|v| matches!(v.descriptor(), Some((d, _)) if descriptor_code(d) == Some(code::PROPERTIES)));
+    let read = |mut b: Bytes| {
+        let mut budget = Budget::within(b.len(), ROOM);
+        Value::decode_within(&mut b, &mut budget).ok()
+    };
+    let restored = extra_props.and_then(read).filter(|v| matches!(v.descriptor(), Some((d, _)) if descriptor_code(d) == Some(code::PROPERTIES)));
     match restored {
         Some(v) => v.encode(out),
         None => {
@@ -522,11 +553,12 @@ pub fn from_core(props: &Properties, body: &Bytes, d: &DeliveryInfo<'_>, out: &m
 fn is_body_sections(b: &Bytes) -> bool {
     let mut buf = b.clone();
     let mut n = 0;
+    let mut budget = Budget::within(buf.len(), ROOM);
     while !buf.is_empty() {
-        let Ok(Value::Described(d, _)) = Value::decode(&mut buf) else { return false };
-        match descriptor_code(&d) {
-            Some(code::DATA | code::AMQP_SEQUENCE | code::AMQP_VALUE) => n += 1,
-            Some(code::FOOTER) if buf.is_empty() && n > 0 => {}
+        let Ok((d, v)) = Value::described_within(&mut buf, &mut budget, |d| descriptor_code(d) == Some(code::DATA)) else { return false };
+        match (descriptor_code(&d), v) {
+            (Some(code::DATA), Value::Binary(_)) | (Some(code::AMQP_SEQUENCE | code::AMQP_VALUE), _) => n += 1,
+            (Some(code::FOOTER), _) if buf.is_empty() && n > 0 => {}
             _ => return false,
         }
     }
@@ -601,7 +633,7 @@ mod tests {
         assert_eq!(p.delivery_mode, None);
         let mut out = BytesMut::new();
         from_core(&p, &body, &DeliveryInfo { exchange: "", routing_key: "q", redelivered: false, delivery_count: 0, stream_offset: None }, &mut out);
-        let back = Amqp1Message::decode(out.freeze()).unwrap();
+        let back = Amqp1Message::decode_request(out.freeze()).unwrap();
         assert_eq!(back.prop(prop::SUBJECT), &Value::str("subj"));
         assert_eq!(back.prop(prop::MESSAGE_ID), &Value::Ulong(42));
         assert_eq!(back.value, Some(Value::Map(vec![(Value::str("a"), Value::Int(1))])));

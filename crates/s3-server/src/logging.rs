@@ -55,24 +55,26 @@ struct Line {
 #[derive(Default)]
 pub(crate) struct Logs {
     buf: Mutex<Vec<Line>>,
+    /// By the source bucket's id.
     targets: Mutex<HashMap<String, (Instant, Option<LoggingConfig>)>>,
     pub dropped: AtomicU64,
 }
 
 impl Logs {
     fn target(&self, server: &Server, bucket: &str) -> Option<LoggingConfig> {
-        if let Some((at, t)) = self.targets.lock().unwrap().get(bucket)
+        let id = s3_store::named::found(bucket).or_else(|| server.store.bucket(bucket).ok().map(|b| b.id))?;
+        if let Some((at, t)) = self.targets.lock().unwrap().get(&id)
             && at.elapsed() < CONFIG_TTL
         {
             return t.clone();
         }
         let t = server.store.bucket_config(bucket, kind::LOGGING, "").ok().flatten().and_then(|v| serde_json::from_str(&v).ok());
-        self.targets.lock().unwrap().insert(bucket.to_string(), (Instant::now(), t.clone()));
+        self.targets.lock().unwrap().insert(id, (Instant::now(), t.clone()));
         t
     }
 
-    pub(crate) fn forget(&self, bucket: &str) {
-        self.targets.lock().unwrap().remove(bucket);
+    pub(crate) fn forget(&self, bucket_id: &str) {
+        self.targets.lock().unwrap().remove(bucket_id);
     }
 }
 
@@ -132,7 +134,7 @@ pub(crate) async fn put_config(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Re
         }
     };
     crate::config::save(ctx, bucket, kind::LOGGING, value.as_deref()).await?;
-    ctx.server.logs.forget(&bucket.name);
+    ctx.server.logs.forget(&bucket.id);
     Ok(response::empty(StatusCode::OK))
 }
 
@@ -276,6 +278,10 @@ fn unique() -> String {
 /// Write the buffered lines to their target buckets: one object per target (and source
 /// bucket, for partitioned keys). Returns how many objects were written.
 pub(crate) async fn flush(server: &Server) -> usize {
+    s3_store::named::one_bucket_a_name(write(server)).await
+}
+
+async fn write(server: &Server) -> usize {
     let lines = std::mem::take(&mut *server.logs.buf.lock().unwrap());
     if lines.is_empty() {
         return 0;
@@ -328,7 +334,6 @@ pub(crate) async fn flush(server: &Server) -> usize {
         match crate::put_object(store, &bucket, &key, headers, s3_store::bytes_body(bytes::Bytes::from(body)), len, &WriteCondition::none()).await {
             Ok(_) => {
                 store.meter.request(&bucket.id, Class::A);
-                store.meter.bytes_in(&bucket.id, len);
                 written += 1;
             }
             Err(e) => tracing::warn!(target, key, error = %e, "delivering access logs failed; they're dropped (best effort)"),

@@ -389,31 +389,102 @@ fn utf8(b: Bytes) -> CodecResult<String> {
     String::from_utf8(b.to_vec()).map_err(|_| CodecError("invalid UTF-8 in string".into()))
 }
 
-impl Value {
-    /// Decode one value from the front of `buf`.
-    pub fn decode(buf: &mut Bytes) -> CodecResult<Value> {
-        decode_value(buf, 0)
+/// About what a value takes, in a list that grows.
+const VALUE: usize = 2 * size_of::<Value>();
+/// A text's own place, beside its length.
+const TEXT: usize = 16;
+/// A descriptor is a number or a name.
+const DESCRIPTOR: usize = 1 << 10;
+
+/// How many values may still be read of something, and what those that are kept may take.
+pub struct Budget {
+    values: usize,
+    room: usize,
+}
+
+impl Budget {
+    pub fn within(bytes: usize, room: usize) -> Budget {
+        Budget { values: bytes + 64, room }
+    }
+
+    fn spend(&mut self, n: usize) -> CodecResult<()> {
+        self.values = self.values.checked_sub(n).ok_or(CodecError("AMQP value too large".into()))?;
+        Ok(())
+    }
+
+    fn keep(&mut self, n: usize) -> CodecResult<()> {
+        self.room = self.room.checked_sub(n).ok_or(CodecError("AMQP values take too much room".into()))?;
+        Ok(())
     }
 }
 
-fn decode_value(buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
+impl Value {
+    /// Decode one value from the front of `buf`.
+    #[cfg(test)]
+    pub fn decode(buf: &mut Bytes) -> CodecResult<Value> {
+        let mut budget = Budget::within(buf.len(), usize::MAX);
+        Self::decode_within(buf, &mut budget)
+    }
+
+    /// One of several that share a budget.
+    pub fn decode_within(buf: &mut Bytes, budget: &mut Budget) -> CodecResult<Value> {
+        decode_value::<true>(buf, 0, budget)
+    }
+
+    /// Read one described value: its descriptor, and with `keep` what it describes, which else is only looked at (and is `Null`
+    /// here): it's refused if it can't be decoded.
+    pub fn described_within(buf: &mut Bytes, budget: &mut Budget, keep: impl FnOnce(&Value) -> bool) -> CodecResult<(Value, Value)> {
+        need(buf, 1)?;
+        if buf.get_u8() != 0x00 {
+            return err("not a described type");
+        }
+        budget.spend(1)?;
+        let room = std::mem::replace(&mut budget.room, DESCRIPTOR);
+        let d = decode_value::<true>(buf, 1, budget)?;
+        // (Nobody keeps the descriptor, and bytes are a part of what came.)
+        budget.room = room;
+        let v = if keep(&d) { decode_value::<true>(buf, 1, budget)? } else { decode_value::<false>(buf, 1, budget)? };
+        if matches!(v, Value::Binary(_)) {
+            budget.room = room;
+        }
+        Ok((d, v))
+    }
+}
+
+/// Without `KEEP` the value is only looked at: what comes back stands for nothing.
+fn decode_value<const KEEP: bool>(buf: &mut Bytes, depth: usize, budget: &mut Budget) -> CodecResult<Value> {
     need(buf, 1)?;
     let code = buf.get_u8();
     if code == 0x00 {
         if depth > MAX_DEPTH {
             return err("AMQP value nested too deeply");
         }
-        let d = decode_value(buf, depth + 1)?;
-        let v = decode_value(buf, depth + 1)?;
-        return Ok(Value::Described(Box::new(d), Box::new(v)));
+        budget.spend(1)?;
+        if KEEP {
+            budget.keep(VALUE)?;
+        }
+        let d = decode_value::<KEEP>(buf, depth + 1, budget)?;
+        let v = decode_value::<KEEP>(buf, depth + 1, budget)?;
+        return Ok(if KEEP { Value::Described(Box::new(d), Box::new(v)) } else { Value::Null });
     }
-    decode_with(code, buf, depth)
+    decode_with::<KEEP>(code, buf, depth, budget)
 }
 
-fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
+fn decode_with<const KEEP: bool>(code: u8, buf: &mut Bytes, depth: usize, budget: &mut Budget) -> CodecResult<Value> {
     if depth > MAX_DEPTH {
         return err("AMQP value nested too deeply");
     }
+    budget.spend(1)?;
+    if KEEP {
+        budget.keep(VALUE)?;
+    }
+    let text = |b: Bytes, budget: &mut Budget| {
+        if !KEEP {
+            return std::str::from_utf8(&b).map(|_| String::new()).map_err(|_| CodecError("invalid UTF-8 in string".into()));
+        }
+        budget.keep(TEXT + b.len())?;
+        utf8(b)
+    };
     macro_rules! fixed {
         ($n:expr, $e:expr) => {{
             need(buf, $n)?;
@@ -473,19 +544,19 @@ fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
         }
         0xa1 => {
             let n = fixed!(1, buf.get_u8() as usize);
-            Value::String(utf8(take(buf, n)?)?)
+            Value::String(text(take(buf, n)?, budget)?)
         }
         0xb1 => {
             let n = fixed!(4, buf.get_u32() as usize);
-            Value::String(utf8(take(buf, n)?)?)
+            Value::String(text(take(buf, n)?, budget)?)
         }
         0xa3 => {
             let n = fixed!(1, buf.get_u8() as usize);
-            Value::Symbol(utf8(take(buf, n)?)?)
+            Value::Symbol(text(take(buf, n)?, budget)?)
         }
         0xb3 => {
             let n = fixed!(4, buf.get_u32() as usize);
-            Value::Symbol(utf8(take(buf, n)?)?)
+            Value::Symbol(text(take(buf, n)?, budget)?)
         }
         0x45 => Value::List(vec![]),
         0xc0 | 0xd0 | 0xc1 | 0xd1 => {
@@ -503,9 +574,12 @@ fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
             if count > body.len() {
                 return err("compound count exceeds its size");
             }
-            let mut items = Vec::with_capacity(count);
+            let mut items = Vec::with_capacity(if KEEP { count.min(64) } else { 0 });
             for _ in 0..count {
-                items.push(decode_value(&mut body, depth + 1)?);
+                let v = decode_value::<KEEP>(&mut body, depth + 1, budget)?;
+                if KEEP {
+                    items.push(v);
+                }
             }
             if code & 0x01 == 0 {
                 Value::List(items)
@@ -513,7 +587,7 @@ fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
                 if count % 2 != 0 {
                     return err("map with an odd number of elements");
                 }
-                let mut pairs = Vec::with_capacity(count / 2);
+                let mut pairs = Vec::with_capacity(items.len() / 2);
                 let mut it = items.into_iter();
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
                     pairs.push((k, v));
@@ -534,19 +608,27 @@ fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
             let mut body = take(buf, size)?;
             need(&body, 1)?;
             let mut ctor = body.get_u8();
-            let mut descriptor = None;
+            let (mut descriptor, mut each, mut each_keeps) = (None, 0, 0);
             if ctor == 0x00 {
-                descriptor = Some(decode_value(&mut body, depth + 1)?);
+                let (before, left, room) = (body.len(), budget.values, budget.room);
+                descriptor = Some(decode_value::<KEEP>(&mut body, depth + 1, budget)?);
+                each = 1 + (before - body.len()).max(left - budget.values);
+                each_keeps = VALUE + room - budget.room;
                 need(&body, 1)?;
                 ctor = body.get_u8();
             }
             let zero_width = matches!(ctor, 0x40..=0x45);
-            if (zero_width && count > 1 << 20) || (!zero_width && count > body.len()) {
+            if !zero_width && count > body.len() {
                 return err("array count exceeds its size");
             }
-            let mut items = Vec::with_capacity(count.min(4096));
+            let mut items = Vec::with_capacity(if KEEP { count.min(64) } else { 0 });
             for _ in 0..count {
-                let v = decode_with(ctor, &mut body, depth + 1)?;
+                budget.spend(each)?;
+                let v = decode_with::<KEEP>(ctor, &mut body, depth + 1, budget)?;
+                if !KEEP {
+                    continue;
+                }
+                budget.keep(each_keeps)?;
                 items.push(match &descriptor {
                     Some(d) => Value::Described(Box::new(d.clone()), Box::new(v)),
                     None => v,

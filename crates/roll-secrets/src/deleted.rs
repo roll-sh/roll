@@ -288,7 +288,6 @@ impl Secrets {
             for t in AT_DELETE {
                 c.execute(&format!("DELETE FROM {t} WHERE project_id = ?"), [project])?;
             }
-            c.execute("DELETE FROM leases WHERE project_id = ? AND revoked_at IS NOT NULL", [project])?;
             for (link, handle) in &failed {
                 c.execute(
                     "INSERT INTO leases (id, project_id, env_id, key, kind, link, handle, consumer, issued_at, expires_at, revoked_at) VALUES (?, ?, '', '', 'retired', ?, ?, 'roll:forget', ?, ?, NULL)",

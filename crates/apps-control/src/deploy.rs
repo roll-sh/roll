@@ -581,8 +581,10 @@ impl Apps {
         // person's own hold stays theirs: putting a held build live is a rollback to it, and so
         // is an approved one, whose environment's pushes wait at ready anyway).
         let (sid, e, rid) = (service.to_string(), env.to_string(), dep.id.clone());
+        // (Nor after roll's own move: [`crate::model::ROLL`].)
         let approved = needed > 0 && old.status == DeployStatus::Ready;
-        if !approved && self.held(service, env).await.as_deref() != Some(MANUAL_HOLD) && self.db(move |s| s.set_hold(&sid, &e, Some(&rid))).await.unwrap_or(false) {
+        let moves = dep.actor.as_deref() == Some(crate::model::ROLL);
+        if !approved && !moves && self.held(service, env).await.as_deref() != Some(MANUAL_HOLD) && self.db(move |s| s.set_hold(&sid, &e, Some(&rid))).await.unwrap_or(false) {
             self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("deploys held after the rollback: pushes, hooks and tag moves aren't put live until you deploy or resume them");
         }
         self.kick(service, env);
@@ -726,7 +728,7 @@ impl Apps {
             if active.id != from {
                 return Err(Error::Refused(Code::Stale, format!("{from} isn't what's live in {env} any more ({} is): nothing was rolled back", active.id)));
             }
-            let coming: Vec<String> = all.iter().filter(|d| d.status.pending() && d.trigger == Trigger::Rollback).map(|d| d.id.clone()).collect();
+            let coming: Vec<String> = all.iter().filter(|d| d.status.pending() && d.trigger == Trigger::Rollback && !crate::model::is_move(d.trigger, d.actor.as_deref())).map(|d| d.id.clone()).collect();
             // (A view of a deployment at its own URL, `no_traffic`, rolls nothing back.)
             let coming = self
                 .db(move |s| {
@@ -742,8 +744,20 @@ impl Apps {
                 return Err(Error::Refused(Code::Stale, format!("a rollback is on its way already ({p})")));
             }
         }
-        // What the live image is: a rollback's (or promotion's) original, else itself.
-        let base = active.rollback_of.as_ref().and_then(|o| all.iter().find(|d| &d.id == o)).unwrap_or(&active);
+        // What the live image is: what roll moved it from, and of that a rollback's (or promotion's)
+        // original, else itself. What came before it, however often roll moved it since.
+        let (sid, e, a) = (service.to_string(), env.to_string(), active.id.clone());
+        let (base, all) = self
+            .db(move |s| {
+                let (made, of) = s.original_of(&a)?;
+                let base = match of.map(|o| s.deployment(&o)) {
+                    Some(Ok(o)) if o.service == sid && o.environment == e => o,
+                    _ => made,
+                };
+                let before = s.deployments(&sid, &e, 100, Some(base.created_at))?;
+                Ok((base, before))
+            })
+            .await?;
         let target = all
             .iter()
             .filter(|d| d.id != active.id && d.id != base.id && d.image.is_some() && d.created_at < base.created_at)
@@ -998,8 +1012,8 @@ impl Apps {
     /// it's a rollback to): putting `d` live would put an older build back over it.
     async fn newer_live(self: &Arc<Self>, d: &Deployment, row: &crate::store::EnvRow) -> Result<Option<String>> {
         let Some(a) = row.active.clone() else { return Ok(None) };
-        let live = self.db(move |s| s.deployment(&a)).await?;
-        let since = live.rollback_of.clone().unwrap_or(live.id.clone());
+        let (live, of) = self.db(move |s| s.original_of(&a)).await?;
+        let since = of.unwrap_or(live.id);
         let (s_id, dc) = (since.clone(), d.created_at);
         let newer = since != d.id && self.db(move |s| s.deployment(&s_id)).await.is_ok_and(|o| o.created_at > dc);
         Ok(newer.then_some(since))
@@ -1125,13 +1139,24 @@ impl Apps {
             if self.stop.is_cancelled() {
                 break;
             }
+            // What waits is read once no earlier owner can put any of it live any more.
+            let fenced = match self.owns(&service) {
+                true => self.fence(&service).await.map(|()| true),
+                false => Ok(false),
+            };
             // Deploys waiting at `ready` for a leader's release: what the store says now.
-            let waiting = self.owns(&service) && self.settle_releases(&service, &env).await;
+            let waiting = matches!(fenced, Ok(true)) && self.settle_releases(&service, &env).await;
             let (s, e) = (service.clone(), env.clone());
-            let next = self.db(move |st| Ok(st.pending_deployments(&s)?.into_iter().find(|d| d.environment == e))).await;
+            let next = match fenced {
+                Ok(true) => self.db(move |st| Ok(st.pending_deployments(&s)?.into_iter().find(|d| d.environment == e))).await,
+                Ok(false) => Ok(None),
+                Err(e) => Err(e),
+            };
             match next {
                 Ok(Some(d)) if self.owns(&service) => {
-                    self.run(d).await;
+                    if !self.gave_way(&d).await {
+                        self.run(d).await;
+                    }
                     continue;
                 }
                 Ok(_) => {}
@@ -1145,6 +1170,51 @@ impl Apps {
                 _ = self.stop.cancelled() => break,
             }
         }
+    }
+
+    /// roll's own move whose turn has come, of a deployment that isn't live any more
+    /// ([`crate::model::ROLL`]): it doesn't run. What went live instead has all that the move was
+    /// for if it was begun well after it was made; if not, it's moved in turn.
+    async fn gave_way(self: &Arc<Self>, d: &Deployment) -> bool {
+        /// A deploy reads its service and environment a moment before `started_at` says it began.
+        const BEGAN_MS: i64 = 60_000;
+        if !crate::model::is_move(d.trigger, d.actor.as_deref()) {
+            return false;
+        }
+        let (sid, e) = (d.service.clone(), d.environment.clone());
+        let read = self.db(move |s| {
+            let Some(active) = s.environment(&sid, &e)?.active else { return Ok(None) };
+            s.deployment(&active).map(Some)
+        });
+        let live = match read.await {
+            Ok(Some(l)) if d.rollback_of.as_deref() != Some(l.id.as_str()) => l,
+            Ok(_) => return false,
+            // Never run without knowing: it stays queued, and is read again.
+            Err(err) => {
+                warn!(service = %d.service, env = %d.environment, deployment = %d.id, error = %err, "apps: what's live couldn't be read before roll's move");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return true;
+            }
+        };
+        let log = self.deploy_log(&d.id).stream(Stream::System);
+        log.line(format!("passed over: {} went live meanwhile", live.id));
+        // The next one first: stopped in between, there are two, and one gives way.
+        if live.started_at.is_none_or(|at| at <= d.created_at + BEGAN_MS) {
+            match self.rollback(&d.service, &d.environment, &live.id, Some(crate::model::ROLL.into()), true, true, None).await {
+                Ok(next) => log.line(format!("it may have begun before: it's moved in turn ({})", next.id)),
+                Err(err) => {
+                    log.line(format!("it may have begun before, and moving it didn't start: {err}"));
+                    warn!(service = %d.service, env = %d.environment, deployment = %live.id, error = %err, "apps: a deployment that went live before roll's move wasn't moved in turn");
+                }
+            }
+        }
+        let id = d.id.clone();
+        if let Err(err) = self.db(move |s| s.set_status(&id, &UNDER_WAY, DeployStatus::Superseded, Some("another deployment went live first"))).await {
+            warn!(service = %d.service, env = %d.environment, deployment = %d.id, error = %err, "apps: a move that gave way wasn't ended");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        self.changed(&d.service);
+        true
     }
 
     /// An environment's deploys waiting at `ready` for their leaders' releases
@@ -1708,7 +1778,7 @@ impl Apps {
         }
         // roll's own move of what's live, made though a link's variables can't be read
         // ([`Self::renew_intercept`]).
-        let of_live = d.trigger == Trigger::Rollback && d.actor.as_deref() == Some("roll") && d.rollback_of.is_some() && d.rollback_of == env.active;
+        let of_live = crate::model::is_move(d.trigger, d.actor.as_deref()) && d.rollback_of.is_some() && d.rollback_of == env.active;
         let same = of_live && self.intercept_renewing.lock().get(&crate::env_key(&svc.id, &env.name)).is_some_and(|(_, u)| u.is_some());
         // Read before the instances' values are (a change in between then says "changed", the
         // safe side, never that nothing did): the secrets' digest, the environment's own
@@ -1895,14 +1965,9 @@ impl Apps {
         // A preview's first deployment: its seed's record goes with the switch.
         let seed = (crate::preview_seed::seeds(&env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
         let switched: anyhow::Result<()> = async {
-            // Epochs only grow on a backend that outlives the process; the in-memory one starts
-            // again at 1, and a fence kept in the store would then refuse every later switch.
-            // A node whose lease lapsed mid-rollout has no epoch: it isn't the owner any more and
-            // never switches (the node that took the service over does).
-            let epoch = match Some(&self.deps.cluster).filter(|c| c.backend_name() != "memory") {
-                Some(c) => Some(c.epoch(&crate::lease_key(&svc.id)).ok_or_else(|| anyhow::anyhow!("this node no longer holds the service; the node that took it over deploys"))?),
-                None => None,
-            };
+            // A node whose lease lapsed mid-rollout never switches (the one that took the service
+            // over does).
+            let epoch = self.fencing_epoch(&svc.id)?;
             let ready = (!made.is_empty()).then_some(took.as_millis() as i64);
             let ok = self
                 .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap), seed: seed.as_deref() }))
@@ -3198,6 +3263,12 @@ impl Apps {
         if self.db(move |s| s.service(&sid)).await.is_err() {
             return;
         }
+        // Before anything of it is read ([`Apps::fence`]). Refused though it's this node's, it goes on
+        // as ever, but for its deploys (the worker's). Lost again already: nothing here is this
+        // node's to decide.
+        if self.fence(service).await.is_err() && !self.owns(service) {
+            return;
+        }
         // A transfer accepted here whose after-steps a crash left: finished first, so what ran
         // with its old project's secrets is stopped before anything of it is kept.
         self.settle_transfers(service).await;
@@ -3311,6 +3382,7 @@ impl Apps {
     async fn release_service(self: &Arc<Self>, service: &str) {
         // Its cached answers: the next owner's deploys never clear this node's.
         self.responses.clear_service(service);
+        self.fenced.lock().remove(service);
         // Another node owns it now: what this one cached may change there, and its shells go.
         {
             let mut cache = self.access.lock();
@@ -3370,13 +3442,30 @@ impl Apps {
         }
     }
 
+    /// Whoever asked for a deployment wakes its environment's worker once it's written. Gone by then (their connection broke),
+    /// nobody did: each minute, the service's owner wakes those that have something queued.
+    pub async fn wake_queued(self: &Arc<Self>) {
+        for (service, env) in self.db(|s| s.queued_environments()).await.unwrap_or_default() {
+            if self.owns(&service) {
+                self.kick(&service, &env);
+            }
+        }
+    }
+
     /// Uploads of owned services that no build will read: of deploys that ended (canceled,
     /// replaced or failed, their environment removed) with nobody left who built from them. Each
     /// minute, on the service's owner; a deleted service's go with it.
-    async fn sweep_uploads(self: &Arc<Self>) {
-        let Ok(spent) = self.db(|s| s.spent_uploads(100)).await else { return };
-        for (_, id, key) in spent.into_iter().filter(|(service, _, _)| self.owns(service)) {
-            self.drop_upload(&id, &key).await;
+    pub async fn sweep_uploads(self: &Arc<Self>) {
+        // All of them, a page at a time: other nodes' stay in the list for as long as they do.
+        let mut after = String::new();
+        loop {
+            let from = after.clone();
+            let Ok(spent) = self.db(move |s| s.spent_uploads(&from, 100)).await else { return };
+            let Some((_, last, _)) = spent.last() else { break };
+            after = last.clone();
+            for (_, id, key) in spent.into_iter().filter(|(service, _, _)| self.owns(service)) {
+                self.drop_upload(&id, &key).await;
+            }
         }
         // Pruned deployments' sources whose delete failed: again.
         let Ok(left) = self.db(|s| s.pruned_sources(100)).await else { return };
@@ -3833,6 +3922,7 @@ impl Apps {
             }
             if n.is_multiple_of(60) {
                 self.sweep_uploads().await;
+                self.wake_queued().await;
                 for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
                     self.judge_alerts(&l).await;
                     self.note_new_errors(&l).await;
@@ -4394,11 +4484,14 @@ impl Apps {
                 let key = crate::env_key(&l.service, &l.env);
                 let tpl = l.template();
                 // No live placeholder (they ended: their two days, a revoke) while it still has
-                // keys bound to hosts: made again, never taken for "nothing bound". A template that
+                // keys bound to hosts: made again, never taken for "nothing bound". One that only
+                // trusts the CA of another service's keys is moved too, once: until a template is
+                // made without it, the network's proxy goes on with the CA that ended and refuses
+                // the hosts it names. With no CA at all there's nothing to move. A template that
                 // doesn't trust the CA roll secrets has now, or instances that may not trust the
                 // one served: moved.
                 let moved = match &current {
-                    None => true,
+                    None => tpl.as_ref().is_some_and(|t| has_ca(t)),
                     Some(pem) => !tpl.as_ref().is_some_and(|t| trusts(t, pem)) || stale.contains(&key),
                 };
                 if moved {
@@ -4482,7 +4575,7 @@ impl Apps {
                 return;
             }
         }
-        let roll = async |why: &str| match self.rollback(&svc.id, &row.name, &active, Some("roll".into()), true, false, None).await {
+        let roll = async |why: &str| match self.rollback(&svc.id, &row.name, &active, Some(crate::model::ROLL.into()), true, false, None).await {
             Ok(d) => log.line(format!("{why}: moving its instances ({}) to trust the next before its proxy serves it", d.id)),
             Err(e) => {
                 self.intercept_renewing.lock().insert(key.to_string(), (now + 60 * 60_000, None));
@@ -4566,6 +4659,10 @@ impl Apps {
         self.restart_every_pass(now).await;
         if now - self.logs_expired.load(std::sync::atomic::Ordering::Relaxed) >= 3_600_000 {
             self.logs_expired.store(now, std::sync::atomic::Ordering::Relaxed);
+            for (service, env) in self.db(|s| s.lift_moves_holds()).await.unwrap_or_default() {
+                self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("deploys resumed: they were held after a move of roll's own, which nobody had rolled back. Pushes made meanwhile weren't deployed: push again, or deploy");
+                self.changed(&service);
+            }
             self.expire_logs_pass(&services, now).await;
             self.build_cache_pass(&services, now).await;
             self.layer_cache_pass(&services, now).await;
@@ -5031,6 +5128,12 @@ pub(crate) struct Serving {
 fn ca_digest(pem: &str) -> String {
     use roll_crypto::sha2::Digest;
     hex::encode(&roll_crypto::sha2::Sha256::digest(pem.as_bytes())[..12])
+}
+
+/// Whether an interception CA concerns a template: for keys of its own, whose placeholders may
+/// have ended since, or for another service's on its network, which its instances trust.
+pub(crate) fn has_ca(t: &Template) -> bool {
+    !t.intercept_hosts.is_empty() || t.spec.files.iter().any(|(p, _)| p == INTERCEPT_CA)
 }
 
 /// The host's roots (the instance's own may be older or missing) and the interception CA.

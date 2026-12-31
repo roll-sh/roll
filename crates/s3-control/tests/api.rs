@@ -256,6 +256,28 @@ async fn virtual_host_urls_use_the_domain_and_port() {
 }
 
 #[tokio::test]
+async fn a_buckets_access_points_go_with_it_when_named() {
+    use s3_store::{AccessPointKind, NewAccessPoint};
+    let t = start().await;
+    t.bucket("doors").await;
+    let account = t.store.account_id();
+    let new = |name: &str, bucket: &str| NewAccessPoint { account: account.clone(), name: name.into(), bucket: bucket.into(), ..Default::default() };
+    assert_eq!(t.ok("GET", "/v1/storage/buckets/doors", None).await["access_points"], json!([]));
+    t.store.create_access_point(AccessPointKind::Standard, new("reader", "doors")).await.unwrap();
+    t.store.create_access_point(AccessPointKind::Standard, new("writer", "doors")).await.unwrap();
+    t.store.create_access_point(AccessPointKind::ObjectLambda, new("upper", "reader")).await.unwrap();
+    let points = json!([{ "name": "reader", "object_lambda": ["upper"] }, { "name": "writer", "object_lambda": [] }]);
+    assert_eq!(t.ok("GET", "/v1/storage/buckets/doors", None).await["access_points"], points);
+    for q in ["", "?force=true", "?access_points=reader,writer", "?access_points=reader&object_lambda=upper"] {
+        let (status, v) = t.call("DELETE", &format!("/v1/storage/buckets/doors{q}"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{q}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("reader (Object Lambda: upper), writer"), "{q}: {v}");
+    }
+    let gone = t.ok("DELETE", "/v1/storage/buckets/doors?access_points=reader,writer&object_lambda=upper", None).await;
+    assert_eq!(gone, json!({ "deleted": "doors", "access_points": points }));
+}
+
+#[tokio::test]
 async fn branches_are_copy_on_write() {
     let t = start().await;
     t.bucket("main").await;

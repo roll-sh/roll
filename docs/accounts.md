@@ -706,7 +706,7 @@ over SCIM 2.0 (RFC 7643 and 7644), so someone who leaves loses roll at once.
   - A person taken out of a group loses its roles on their next request, on every node; their
     tokens confined to a project they no longer reach are revoked after the write, and what they
     made stops by `maker_reaches`.
-  - Bounds: a body is read up to 1 MiB (413 `tooLarge` past it, nothing parsed); at most 1,000
+  - Bounds: a body is read up to 256 KiB (413 `tooLarge` past it, nothing parsed); at most 1,000
     member values of at most 64 bytes in one request, 100 operations in a `PATCH` and 256 bytes a
     path (400 `tooMany` or `invalidValue`; a path that isn't `members`, `members[value eq "…"]`,
     `displayName` or `externalId` is 400 `invalidPath`); a group holds at most 10,000 people (400

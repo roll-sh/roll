@@ -1961,6 +1961,9 @@ async fn shell_resize(AxState(e): S, Path((id, sh)): Path<(String, String)>, b: 
 /// Trace bodies read and parsed at once on this node ([`otlp_traces`]).
 static OTLP_PARSES: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
+/// How long one of them has to arrive.
+const OTLP_BODY: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// OTLP/HTTP `…/v1/traces` from a preview's service: protobuf or JSON (its `Content-Type`), gzip
 /// or not (its `Content-Encoding`). OTLP's success answer: an empty partial success.
 async fn otlp_traces(AxState(e): S, Path((id, token)): Path<(String, String)>, headers: axum::http::HeaderMap, body: axum::body::Body) -> crate::Result<Json<Value>> {
@@ -1974,7 +1977,9 @@ async fn otlp_traces(AxState(e): S, Path((id, token)): Path<(String, String)>, h
     // At most a few bodies read and parsed at once on a node, whatever every preview's services
     // send: a parse can hold many times its body's bytes, and one waiting here holds no body yet.
     let _parsing = OTLP_PARSES.acquire().await.map_err(|err| Error::Internal(err.to_string()))?;
-    let b = axum::body::to_bytes(body, 8 << 20).await.map_err(|_| Error::BadRequest("traces are at most 8 MiB a request".into()))?;
+    // (Nor does a body that hardly comes keep the others' waiting.)
+    let b = tokio::time::timeout(OTLP_BODY, axum::body::to_bytes(body, 8 << 20)).await.map_err(|_| Error::BadRequest("the traces didn't arrive in time".into()))?;
+    let b = b.map_err(|_| Error::BadRequest("traces are at most 8 MiB a request".into()))?;
     // Parsed off the async workers: a large request is CPU, not waiting.
     let spans = tokio::task::spawn_blocking(move || reader.spans(&b, json, gzip)).await.map_err(|err| Error::Internal(err.to_string()))?.map_err(|err| Error::BadRequest(err.to_string()))?;
     e.keep_spans(&id, &token, spans)?;

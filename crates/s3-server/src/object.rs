@@ -176,7 +176,7 @@ async fn put(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
     let result = incoming.result();
     let guard = InflightBlob::new(&store);
     let blob = guard.id.clone();
-    let uploaded = store.put_blob_sse(&blob, &bucket.id, &key, incoming.into_stream(), len, headers.content_type.as_deref(), target.sse.as_ref()).await;
+    let uploaded = crate::uploads::body(store.put_blob_sse(&blob, &bucket.id, &key, incoming.into_stream(), len, headers.content_type.as_deref(), target.sse.as_ref())).await;
     let (up, finished) = match (uploaded, result.get()) {
         (Ok(u), Ok(f)) => (u, f),
         (Err(e), body) => return Err(body.err().unwrap_or_else(|| store_error(e))),
@@ -185,11 +185,10 @@ async fn put(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
             return Err(e);
         }
     };
-    store.meter.bytes_in(&bucket.id, len);
     let checksum = finished.checksum.map(|(a, v)| Checksum { algorithm: a.as_str().into(), kind: "FULL_OBJECT".into(), value: v });
     let enc = target.encryption();
     let obj = NewObject { blob_id: blob, size: up.size, crc32c: up.crc32c, etag: sse::etag(enc.as_ref(), finished.digest.etag()), headers, checksum };
-    let meta = store.commit_put_full(&bucket.name, &key, obj, &cond, &lock, enc.as_ref()).await.s3()?;
+    let meta = crate::uploads::commit_put(&store, bucket, &key, obj, &cond, &lock, enc.as_ref(), len).await.s3()?;
     drop(guard);
     let mut r = response::empty(StatusCode::OK);
     set(&mut r, "etag", &quote_etag(&meta.etag));
@@ -399,10 +398,11 @@ pub(crate) async fn get(ctx: &mut Ctx, bucket: &Bucket, head: bool) -> Reply {
     if head || len == 0 {
         return Ok(r);
     }
+    let bytes = ctx.store().blob_reader(&meta, enc.as_ref(), key.as_ref()).s3()?;
     let stream = match &ctx.server.cache {
         // Hot objects come from the gateway's cache (blobs never change, so it's never stale).
-        Some(c) if c.eligible(&meta, enc.as_ref()) => c.open(ctx.store(), &meta, range.map_or(0..meta.size, |(a, b)| a..b + 1)).await.s3()?,
-        _ => ctx.store().open_blob_sse(&meta, range.map(|(a, b)| a..b + 1), key.as_ref()).await.s3()?.1,
+        Some(c) if c.eligible(&meta, enc.as_ref()) => c.open(bytes, &meta, range.map_or(0..meta.size, |(a, b)| a..b + 1)).await.s3()?,
+        _ => bytes.open(range.map(|(a, b)| a..b + 1)).await.s3()?.1,
     };
     let metered = Metered { inner: stream, store: ctx.store().clone(), bucket_id: bucket.id.clone(), internal: ctx.internal(), sent: 0, payer: ctx.payer(&bucket.id), cdn: ctx.cdn.is_some() };
     let headers = std::mem::take(r.headers_mut());

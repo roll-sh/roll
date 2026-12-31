@@ -1455,6 +1455,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
     // Its stdio servers run on roll apps, as services of their projects.
     let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
+    logs::watch_bodies(&access);
     let gateway = access::mcp_gateway(&access, args.deployment_key(), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
@@ -1800,7 +1801,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             biased;
             r = &mut api => (None, r.map_err(anyhow::Error::from)),
             (r, ..) = futures::future::select_all(serving) => (None, r),
-            (grace, left, since) = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
+            (grace, left, since) = stop(code.as_ref(), queues.as_ref(), databases.as_ref(), &cluster, &args, &hand, &mut signals) => {
                 metrics.flush();
                 // Queue clients go while the API finishes its requests: gradually, so they don't
                 // all reconnect at once (a node alone closes them quickly, as it always did).
@@ -1902,6 +1903,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         tracing::error!("some roll code MCP calls' audit rows weren't written before shutdown");
         unstored.get_or_insert_with(|| anyhow::anyhow!("some roll code MCP calls' audit rows weren't written"));
     }
+    logs::stop_ends();
     info!("shut down");
     ended?;
     unstored.map_or(Ok(()), Err)
@@ -1927,8 +1929,8 @@ impl Postgres {
                 let signer = signer.clone();
                 Box::pin(async move {
                     let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
-                    let io = roll_edge::splice::connect(&to.node, &signer, &hop).await?;
-                    Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                    let (io, says) = roll_edge::splice::connect_asking(&to.node, &signer, &hop).await?;
+                    Ok(pg_control::cluster::Reached { io: Box::new(io), says })
                 })
             }),
         )
@@ -2019,9 +2021,10 @@ const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
-async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
+async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
+    logs::stop_begins(cluster.node_id());
     if handover {
         info!("handing over to the next process on this node");
         let _ = hand.send(true);
@@ -2037,26 +2040,44 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster:
         }
         // The edge's delay came out of the same time: the task is killed at a fixed one.
         let timeout = timeout.saturating_sub(started.elapsed()).max(std::time::Duration::from_secs(30));
-        match code {
-            // roll code stops its own duties too.
-            Some(c) if c.code.cluster().is_some() => {
-                info!(timeout_s = timeout.as_secs(), "roll code: draining this node");
-                c.code.drain(timeout).await;
-                info!("roll code: drained");
+        // Until this node's clients are gone, the others know it: the owner of a database ends what comes by a node that isn't there.
+        let stay = cluster.stay();
+        let drained = async {
+            match code {
+                // roll code stops its own duties too.
+                Some(c) if c.code.cluster().is_some() => {
+                    info!(timeout_s = timeout.as_secs(), "roll code: draining this node");
+                    c.code.drain(timeout).await;
+                    info!("roll code: drained");
+                }
+                _ => {
+                    info!(timeout_s = timeout.as_secs(), "draining this node");
+                    cluster.drain(timeout).await;
+                    info!("drained");
+                }
             }
-            _ => {
-                info!(timeout_s = timeout.as_secs(), "draining this node");
-                cluster.drain(timeout).await;
-                info!("drained");
+        };
+        // Behind the edge, clients of queues and of roll mysql are the edge's connections served here:
+        // both close them gradually (they reconnect to other nodes), once every queue and database is
+        // another node's. The edge itself lets the clients go that it only carries.
+        let clients = async {
+            cluster.handed_over().await;
+            if args.edge.enabled {
+                let of_queues = async {
+                    if let Some(q) = queues {
+                        q.close_clients(grace()).await;
+                    }
+                };
+                let of_databases = async {
+                    if let Some(d) = databases {
+                        d.close_clients(grace()).await;
+                    }
+                };
+                tokio::join!(of_queues, of_databases, edge::clients_went());
             }
-        }
-        // Behind the edge, queue clients are the edge's connections served here: queues closes
-        // them gradually (they reconnect to other nodes) before the edge closes what's left.
-        if args.edge.enabled
-            && let Some(q) = queues
-        {
-            q.close_clients(grace()).await;
-        }
+            drop(stay);
+        };
+        tokio::join!(drained, clients);
     };
     let edge = edge::stopping(products, handover, timeout).await;
     if clustered && !edge && !handover {
@@ -2434,12 +2455,21 @@ mod tests {
         let others = roll_keyshares::split(b"another-fake-key-for-the-rolld-test-111", 3, 2).unwrap();
         let set = roll_secrets::unseal::Sealed::set_hex(&roll_keyshares::Share::parse(1, &shares[0]).unwrap().set);
         let home = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let home_arg = home.path().display().to_string();
-        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", &format!("127.0.0.1:{port}"), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2:{}", roll_keyshares::deployment_key_check(KEY))]);
+        let (home_arg, addrs) = (home.path().display().to_string(), home.path().join("addrs.json"));
+        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", "127.0.0.1:0", "--addr-file", &addrs.display().to_string(), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2:{}", roll_keyshares::deployment_key_check(KEY))]);
         // Its own runtime: rolld's startup isn't a Send future.
         std::thread::spawn(move || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(run_with(args)));
-        let (http, api) = (reqwest::Client::new(), format!("http://127.0.0.1:{port}"));
+        let mut api = String::new();
+        for _ in 0..400 {
+            if let Ok(a) = std::fs::read(&addrs) {
+                api = format!("http://{}", serde_json::from_slice::<serde_json::Value>(&a).unwrap()["api"].as_str().unwrap());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!api.is_empty(), "the sealed API didn't come up");
+        // (A connection waits in the listener's backlog while the products start.)
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap();
         let status = async |path: &str| http.get(format!("{api}{path}")).send().await.map_or(0, |r| r.status().as_u16());
         let give = async |share: &str| -> serde_json::Value { http.post(format!("{api}/v1/secrets/unseal")).json(&serde_json::json!({ "share": share })).send().await.unwrap().json().await.unwrap() };
         let mut up = false;

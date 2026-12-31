@@ -2,9 +2,9 @@ import type { BotPlatform } from "./bots-api";
 
 /** What a bot may use of roll (docs/code/bots.md §5.14), in the profile's words. */
 
-/** What a product is called in a list of them ("Redis, Postgres and services"). */
+/** What a product is called in a list of them ("Redis, Postgres and apps"). */
 const PRODUCT: Record<string, string> = {
-  apps: "Services",
+  apps: "Apps",
   postgres: "Postgres",
   redis: "Redis",
   sqlite: "SQLite",

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::password;
+use roll_auth::passwords::{Busy, Who};
 use s3_store::iam::{self as si, LoginProfile, PasswordPolicy, User, kind};
 
 pub(super) async fn run(c: &Call<'_>, action: &str) -> Result<Option<String>, StsError> {
@@ -40,16 +41,23 @@ pub(crate) async fn check_new(store: &Store, account: &s3_store::Account, passwo
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     password::check(policy.as_ref(), password, &names).map_err(violation)?;
     if let Some(n) = policy.as_ref().and_then(|p| p.reuse_prevention)
-        && password::reused(password, &previous[..previous.len().min(n as usize)]).await
+        && password::reused(password, &previous[..previous.len().min(n as usize)]).await.map_err(busy)?
     {
         return Err(violation(format!("Password should not be one of your {n} previous passwords")));
     }
     Ok(policy)
 }
 
+const BUSY: &str = "Throttling";
+
+/// Nobody could check a password now. (SDKs wait for a moment on this code and ask again.)
+fn busy(_: Busy) -> StsError {
+    StsError::new(BUSY, 400, "Rate exceeded")
+}
+
 /// A new login profile's (or a changed password's) record.
 pub(crate) async fn set_password(lp: Option<&LoginProfile>, password: &str, reset_required: bool, keep: usize, now: i64) -> Result<LoginProfile, StsError> {
-    let hash = password::hash(password).await.map_err(|e| {
+    let hash = password::hash(Who::Known, password).await.map_err(busy)?.map_err(|e| {
         tracing::error!(error = e, "hashing a password failed");
         StsError::new("ServiceFailure", 500, "The request processing has failed because of an unknown error, exception or failure.")
     })?;
@@ -204,7 +212,7 @@ async fn change_password(c: &Call<'_>) -> Result<(), StsError> {
     if c.store.throttled(&c.account, &key, MAX_PASSWORD_FAILS, PASSWORD_WINDOW_MS).map_err(store_error)? {
         return Err(StsError::new("EntityTemporarilyUnmodifiable", 409, "Too many wrong passwords: try again in a few minutes."));
     }
-    if !password::verify(old, &lp.hash).await {
+    if !password::verify(Who::Known, old, &lp.hash).await.map_err(busy)? {
         c.store.record_failure(&c.account, &key, PASSWORD_WINDOW_MS).map_err(store_error)?;
         return Err(access_denied("The old password is incorrect."));
     }
@@ -373,7 +381,81 @@ pub(crate) enum SignInError {
     PasswordExpired,
     Policy(String),
     Throttled,
+    /// Too many sign in right now, whoever they are.
+    Busy,
     Failed(StsError),
+}
+
+impl From<Busy> for SignInError {
+    fn from(_: Busy) -> Self {
+        Self::Busy
+    }
+}
+
+/// The tries at names that aren't there. They are counted as those of users are ([`Store::record_failure`]), but in this process's
+/// memory and so many at most: whoever makes names up writes nothing. (A user's outlive a move of the metadata, these don't.)
+mod nobody {
+    use super::{MAX_PASSWORD_FAILS, PASSWORD_WINDOW_MS};
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::{LazyLock, Mutex};
+
+    /// Every try counted here costs a check, of which strangers have two at a time (`roll_auth::passwords`): that's fewer than this in
+    /// a window, so no name is pushed out while its tries count. (Some 3 MB.) With more checks at once it has to grow.
+    pub(super) const MOST: usize = 100_000;
+
+    struct Tries {
+        /// Names are kept as this only, whatever their length.
+        hasher: RandomState,
+        /// How often, and since when.
+        of: Mutex<HashMap<u64, (u32, i64)>>,
+    }
+
+    static TRIES: LazyLock<Tries> = LazyLock::new(|| Tries { hasher: RandomState::new(), of: Mutex::default() });
+
+    pub(super) fn name(account: &str, user: &str) -> u64 {
+        TRIES.hasher.hash_one((account, super::password_key(user)))
+    }
+
+    pub(super) fn throttled(name: u64, now: i64) -> bool {
+        TRIES.of.lock().unwrap().get(&name).is_some_and(|(n, since)| *n >= MAX_PASSWORD_FAILS && now - since < PASSWORD_WINDOW_MS)
+    }
+
+    pub(super) fn record_failure(name: u64, now: i64) {
+        let mut of = TRIES.of.lock().unwrap();
+        if of.len() >= MOST && !of.contains_key(&name) {
+            of.retain(|_, (_, since)| now - *since < PASSWORD_WINDOW_MS);
+            if of.len() >= MOST {
+                // The older half goes.
+                let mut since: Vec<i64> = of.values().map(|(_, s)| *s).collect();
+                let half = since.len() / 2;
+                let (_, middle, _) = since.select_nth_unstable(half);
+                let middle = *middle;
+                of.retain(|_, (_, s)| *s > middle);
+            }
+        }
+        let t = of.entry(name).or_insert((0, now));
+        if now - t.1 >= PASSWORD_WINDOW_MS {
+            *t = (0, now);
+        }
+        t.0 += 1;
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn made_up_names_are_counted_and_only_so_many_kept() {
+        let one = name("1", "somebody");
+        assert_eq!(one, name("1", "SomeBody"));
+        for n in 0..MAX_PASSWORD_FAILS {
+            assert!(!throttled(one, i64::from(n)));
+            record_failure(one, i64::from(n));
+        }
+        assert!(throttled(one, 100) && !throttled(name("2", "somebody"), 100) && !throttled(one, PASSWORD_WINDOW_MS));
+        for n in 0..3 * MOST as i64 {
+            record_failure(name("1", &n.to_string()), 1_000 + n / 1_000);
+        }
+        assert!(TRIES.of.lock().unwrap().len() <= MOST);
+    }
 }
 
 /// Who signed in.
@@ -383,18 +465,11 @@ pub(crate) struct SignedIn {
     pub mfa_at: Option<i64>,
 }
 
-/// A hash to verify against when there's no user, so a sign-in takes as long either way (no
-/// telling which user names exist).
-async fn dummy_verify(pw: &str) {
-    static DUMMY: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-    let h = DUMMY.get_or_init(|| async { password::hash("roll: no such user").await.unwrap_or_default() }).await;
-    let _ = password::verify(pw, h).await;
-}
-
 /// Check an IAM user's password (and MFA code, if the user has a device), as the AWS console's
 /// sign-in does. `account` is the 12-digit id or the account's alias. With `new_password`, a
 /// password that must be reset (or has expired) is changed first.
-pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, mfa_code: Option<&str>, new_password: Option<&str>) -> Result<SignedIn, SignInError> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sign_in(store: &Store, client: Option<std::net::IpAddr>, account: &str, user: &str, pw: &str, mfa_code: Option<&str>, new_password: Option<&str>) -> Result<SignedIn, SignInError> {
     let fail = |e: StoreError| SignInError::Failed(store_error(e));
     let account = account.trim();
     let id = if account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit()) { Some(account.to_string()) } else { store.account_by_alias(&account.to_ascii_lowercase()).map_err(fail)? };
@@ -406,19 +481,23 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
         Some(a) if valid_name(user, 64) => store.iam_user(&a.id, user).map_err(fail)?,
         _ => None,
     };
-    let (Some(acct), Some(u)) = (acct, found) else {
-        dummy_verify(pw).await;
-        return Err(SignInError::InvalidCredentials);
-    };
-    let Some(lp) = u.login.clone() else {
-        dummy_verify(pw).await;
+    let who = Who::Stranger(client);
+    let within = acct.as_ref().map_or(account, |a| &a.id).to_ascii_lowercase();
+    let (Some(acct), Some(u), Some(lp)) = (acct, found.clone(), found.and_then(|u| u.login)) else {
+        // Somebody who isn't there, or has no password, is told the same as somebody who is, at the same number of tries.
+        let name = nobody::name(&within, user);
+        if nobody::throttled(name, store.now()) {
+            return Err(SignInError::Throttled);
+        }
+        password::verify_nobody(who, pw).await?;
+        nobody::record_failure(name, store.now());
         return Err(SignInError::InvalidCredentials);
     };
     let key = password_key(&u.name);
     if store.throttled(&acct.id, &key, MAX_PASSWORD_FAILS, PASSWORD_WINDOW_MS).map_err(fail)? {
         return Err(SignInError::Throttled);
     }
-    let checked = password::verified(pw, &lp.hash).await;
+    let checked = password::verified(who, pw, &lp.hash).await?;
     if !checked.matches {
         store.record_failure(&acct.id, &key, PASSWORD_WINDOW_MS).map_err(fail)?;
         return Err(SignInError::InvalidCredentials);
@@ -455,8 +534,12 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
         }
         let mut prev = vec![lp.hash.clone()];
         prev.extend(lp.previous.iter().cloned());
-        let policy = check_new(store, &acct, new, &prev).await.map_err(|e| if e.code == "PasswordPolicyViolation" { SignInError::Policy(e.message) } else { SignInError::Failed(e) })?;
-        lp = set_password(Some(&lp), new, false, keep(&policy), store.now()).await.map_err(SignInError::Failed)?;
+        let policy = check_new(store, &acct, new, &prev).await.map_err(|e| match e.code {
+            "PasswordPolicyViolation" => SignInError::Policy(e.message),
+            BUSY => SignInError::Busy,
+            _ => SignInError::Failed(e),
+        })?;
+        lp = set_password(Some(&lp), new, false, keep(&policy), store.now()).await.map_err(|e| if e.code == BUSY { SignInError::Busy } else { SignInError::Failed(e) })?;
         let (a, n, saved) = (acct.id.clone(), u.name.clone(), lp.clone());
         store
             .iam_write(move |t| {
@@ -471,7 +554,7 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
     // password just changed or changes meanwhile; the old hash keeps working until then.
     let verified = u.login.as_ref().map(|l| l.hash.clone()).unwrap_or_default();
     let rehash = match checked.rehash && lp.hash == verified {
-        true => password::hash(pw).await.ok(),
+        true => password::hash(Who::Known, pw).await.ok().and_then(Result::ok),
         false => None,
     };
     // When the password was last used (the credential report): a relaxed write.

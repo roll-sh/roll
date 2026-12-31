@@ -118,6 +118,7 @@ pub mod vulns;
 pub mod checks;
 pub mod forms;
 pub mod track;
+mod uploads;
 pub mod traffic;
 pub mod flows;
 
@@ -188,6 +189,9 @@ pub enum Error {
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),
+    /// Nothing was done, as there is no room just now: it may be asked again in so many seconds.
+    #[error("{1}")]
+    Full(u64, String),
     /// Too soon after the last time (a link's run within its floor): a 429, its `Retry-After` the
     /// seconds to wait.
     #[error("{1}")]
@@ -487,6 +491,9 @@ pub struct AppsConfig {
     /// What custom domains point a CNAME at (default: the environment's own hostname).
     pub cname_target: Option<String>,
     pub build_timeout: Duration,
+    /// The cluster's epochs outlive its nodes though it's kept in memory: a test's fleet. (A
+    /// single node's begin again at 1 with every start, and fence nothing.)
+    pub epochs_kept: bool,
     /// How often a push's build looks for a newer push that replaces it.
     pub supersede_every: Duration,
     /// How often the notifier queues and sends what's due (2 s).
@@ -502,6 +509,9 @@ pub struct AppsConfig {
     pub prices: Prices,
     /// The biggest `roll up` upload.
     pub upload_max: usize,
+    /// What uploads take of this node's memory at once: all of them, and one project's. Each has room for one of
+    /// [`AppsConfig::upload_max`].
+    pub upload_room: budget::Share,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
     /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
@@ -581,6 +591,7 @@ impl AppsConfig {
             reserved: Vec::new(),
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
+            epochs_kept: false,
             supersede_every: Duration::from_secs(3),
             notify_every: Duration::from_secs(2),
             host_ttl: Duration::from_secs(1),
@@ -589,6 +600,7 @@ impl AppsConfig {
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,
+            upload_room: budget::Share { node: 1 << 30, owner: 512 << 20, database: 512 << 20 },
             web_url: None,
             api_url: None,
             visitor_recheck: Duration::from_secs(300),
@@ -642,6 +654,8 @@ pub struct Apps {
     pub store: Store,
     pub deps: Deps,
     pub logs: Arc<LogHub>,
+    /// What is being uploaded ([`uploads`]).
+    uploads: Arc<budget::Budget>,
     lives: Mutex<HashMap<String, Arc<EnvLive>>>,
     queues: Mutex<HashMap<String, Arc<Notify>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
@@ -653,6 +667,8 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// The stay each service's fence was raised for ([`Apps::fence`]).
+    fenced: Mutex<HashMap<String, u64>>,
     /// The rollbacks with their data this process is driving (`data_rollback.rs`): one driver each.
     data_rollbacks: Mutex<std::collections::HashSet<String>>,
     /// Followed copies (`data_follow`) whose cutover or end runs in this process now: the
@@ -1284,6 +1300,7 @@ impl ResolvedVars {
 
 impl Apps {
     pub fn new(cfg: AppsConfig, store: Store, deps: Deps) -> Arc<Apps> {
+        let uploads = uploads::budget(cfg.upload_room);
         let cfg_allow = cfg.allow_private;
         let logs = LogHub::new(deps.objects.clone());
         let (preview_lines, preview_lines_rx) = tokio::sync::mpsc::channel(drains::PREVIEW_BATCHES);
@@ -1299,6 +1316,8 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            fenced: Mutex::default(),
+            uploads,
             data_rollbacks: Mutex::default(),
             follows_busy: Mutex::default(),
             follow_retry_at: Mutex::default(),
@@ -1461,6 +1480,36 @@ impl Apps {
     /// decides what becomes of the work begun then.
     pub(crate) fn still_here(&self, service: &str, stay: Option<u64>) -> bool {
         stay.is_some() && self.stay(service) == stay
+    }
+
+    /// The epoch of this node's lease on the service, which fences its switches; None where epochs
+    /// don't outlive the process (a single node's: a fence kept in the store would then refuse
+    /// every later switch). A node whose lease lapsed has none: it isn't the owner any more.
+    pub(crate) fn fencing_epoch(&self, service: &str) -> Result<Option<i64>> {
+        let c = &self.deps.cluster;
+        if c.backend_name() == "memory" && !self.cfg.epochs_kept {
+            return Ok(None);
+        }
+        c.epoch(&lease_key(service)).map(Some).ok_or_else(|| Error::Unavailable("this node no longer holds the service; the node that took it over deploys".into()))
+    }
+
+    /// Before an owner reads what it acts on: a switch that an earlier owner sent has landed by
+    /// then, or never does. Once a stay.
+    pub(crate) async fn fence(self: &Arc<Self>, service: &str) -> Result<()> {
+        let stay = self.stay(service);
+        let Some(epoch) = self.fencing_epoch(service)? else { return Ok(()) };
+        if stay.is_some() && self.fenced.lock().get(service).copied() == stay {
+            return Ok(());
+        }
+        let sid = service.to_string();
+        if !self.db(move |s| s.raise_fence(&sid, epoch)).await? {
+            return Err(Error::Unavailable("the service is another node's; try again in a moment".into()));
+        }
+        // (Only for the stay whose epoch it was.)
+        if let Some(n) = stay.filter(|_| self.still_here(service, stay)) {
+            self.fenced.lock().insert(service.to_string(), n);
+        }
+        Ok(())
     }
 
     /// How a job or a cron run that ran here since `stay` is stored as ended, asked once it's out
@@ -2275,8 +2324,8 @@ impl Apps {
         let (sid, env, active) = (e.service.clone(), e.name.clone(), e.active.clone());
         let (svc_row, latest, active) = self
             .db(move |s| {
-                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { id: d.id, status: d.status });
-                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at });
+                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { made: MadeWith::of(&d), id: d.id, status: d.status });
+                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { made: MadeWith::of(&d), id: d.id, revision: d.revision, created_at: d.created_at });
                 Ok((s.service(&sid).ok(), latest, active))
             })
             .await?;
@@ -2323,7 +2372,8 @@ impl Apps {
             _ => false,
         };
         let region = self.cfg.regions.of(&e.run, &svc_row.map(|s| s.run.clone()).unwrap_or_default()).0;
-        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral, region })
+        let plan = active.as_ref().and_then(|a| a.made.clone()).or_else(|| latest.as_ref().and_then(|l| l.made.clone()));
+        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, plan, attention, needs_deploy, ephemeral: e.ephemeral, region })
     }
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>, gate: ProductionCode<'_>) -> Result<Service> {
@@ -2800,7 +2850,9 @@ impl Apps {
         let sid = id.to_string();
         for (kind, r, _, minted) in self.db(move |s| s.links_minted(&sid)).await? {
             if let Some(m) = minted {
-                self.revoke_link(id, kind, &r, &m.kept).await;
+                let (sid, r) = (id.to_string(), r.clone());
+                let owed = self.db(move |s| s.owe_revocation(&sid, kind, &r, &m.kept)).await?;
+                self.revoke_owed(owed).await;
             }
         }
         let sid = id.to_string();
@@ -3896,8 +3948,8 @@ impl Apps {
                 // sessions are signed over it, and only a new password ends them.
                 let password_hash = match (password, stored.as_ref().and_then(|a| a.password_hash.as_deref())) {
                     (None, _) => None,
-                    (Some(p), Some(h)) if crate::password::verify(p, h).await => Some(h.to_string()),
-                    (Some(p), _) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
+                    (Some(p), Some(h)) if crate::password::verify(p, h).await? => Some(h.to_string()),
+                    (Some(p), _) => Some(crate::password::hash(p).await?.map_err(Error::Internal)?),
                 };
                 // A preview's key (`ROLL_PREVIEW_KEY`, its services calling each other) and whether
                 // its code is from outside the repo: roll previews' (the API lets only the operator
@@ -4929,6 +4981,13 @@ impl Apps {
         if let Some(live) = known.filter(|l| l.template().is_some()) {
             return Ok(live);
         }
+        // Refused, what's live is loaded and served all the same: only deploys stop on it (the
+        // worker). A cluster table made anew counts epochs from 1 again, and the fences stay.
+        if let Err(e) = self.fence(service).await
+            && self.owns(service)
+        {
+            tracing::warn!(service, env, error = %e, "apps: a service's fence couldn't be raised; it's loaded as it is, and nothing deploys until it can be");
+        }
         // Only an environment that exists gets live state.
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
@@ -4953,6 +5012,8 @@ impl Apps {
             u.once = true;
         }
         let unread = tpl.unread.clone();
+        // Only where there is one. (Which keys it has isn't known while they can't be read.)
+        let unknown_ca = unknown_ca && (deploy::has_ca(&tpl) || unread.is_some());
         if !live.adopt(Arc::new(tpl)).await {
             // Another call was first, or a deploy went live meanwhile.
             return Ok(live);
@@ -4979,7 +5040,7 @@ impl Apps {
             let (this, sid, en, active) = (self.clone(), service.to_string(), env.to_string(), row.active.clone().unwrap_or_default());
             tokio::spawn(async move {
                 let log = this.logs.sink(format!("env:{sid}/{en}"), crate::logs::Stream::System);
-                match this.rollback(&sid, &en, &active, Some("roll".into()), true, false, None).await {
+                match this.rollback(&sid, &en, &active, Some(model::ROLL.into()), true, false, None).await {
                     Ok(d) => log.line(format!("taken over with instances that trust an interception CA this node never had: moving them ({}) to the one its proxy serves", d.id)),
                     Err(e) => log.line(format!("taken over with instances that trust an interception CA this node never had, and moving them didn't start: {e}")),
                 }
@@ -6580,11 +6641,13 @@ impl Apps {
         if let Some(old) = had.as_ref().filter(|_| had_opts.as_deref().unwrap_or("{}") != opts_text) {
             let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
-            if let Err(e) = self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await {
-                let _ = self.deps.resources.unlink(kind, r#ref, &new.kept).await;
-                return Err(e);
+            match self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await {
+                Ok(old) => self.revoke_owed(old).await,
+                Err(e) => {
+                    self.end_untaken(service, kind, r#ref, &new.kept).await;
+                    return Err(e);
+                }
             }
-            self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
         let (sid, r) = (service.to_string(), r#ref.to_string());
         let (had, handed_over) = self.db(move |s| Ok((s.links_minted(&sid)?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m), s.links_handed_over(&sid)?.contains(&(kind, r))))).await?;
@@ -6622,7 +6685,7 @@ impl Apps {
             // and what this one made goes again.
             Ok(false) => {
                 if let Some(m) = minted.as_ref().filter(|_| fresh) {
-                    self.revoke_link(service, kind, r#ref, &m.kept).await;
+                    self.end_untaken(service, kind, r#ref, &m.kept).await;
                 }
                 let (sid, r) = (service.to_string(), r#ref.to_string());
                 self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m).map_or(vars, |m| m.vars)
@@ -6630,7 +6693,7 @@ impl Apps {
             Err(e) => {
                 // Not kept: what was just made for it goes again.
                 if let Some(m) = minted.as_ref().filter(|_| fresh) {
-                    let _ = self.deps.resources.unlink(kind, r#ref, &m.kept).await;
+                    self.end_untaken(service, kind, r#ref, &m.kept).await;
                 }
                 return Err(e);
             }
@@ -6772,10 +6835,10 @@ impl Apps {
             Ok(true) => return Ok(Some(m)),
             // Not kept, nor another's: what was just made goes again.
             Err(e) => {
-                self.revoke_link(&svc.id, kind, r#ref, &m.kept).await;
+                self.end_untaken(&svc.id, kind, r#ref, &m.kept).await;
                 return Err(e.into());
             }
-            Ok(false) => self.revoke_link(&svc.id, kind, r#ref, &m.kept).await,
+            Ok(false) => self.end_untaken(&svc.id, kind, r#ref, &m.kept).await,
         }
         let (sid, r) = (svc.id.clone(), r#ref.to_string());
         Ok(self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m))
@@ -6783,17 +6846,15 @@ impl Apps {
 
     pub async fn delete_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, audit: Audit) -> Result<()> {
         let kind = LinkKind::parse(kind)?;
-        let sid = service.to_string();
-        let minted = self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && rr == r#ref).and_then(|(_, _, _, m)| m);
         let (sid, r) = (service.to_string(), r#ref.to_string());
-        self.audited([audit], move |s| s.delete_link(&sid, kind, &r)).await?;
+        let owed = self.audited([audit], move |s| s.delete_link(&sid, kind, &r)).await?;
         // Each environment's branch of it goes too.
         let sid = service.to_string();
         for e in self.db(move |s| s.environments(&sid)).await.unwrap_or_default() {
             self.drop_branches(service, &e.name, Some((kind, r#ref.to_string()))).await;
         }
-        if let Some(m) = minted {
-            self.revoke_link(service, kind, r#ref, &m.kept).await;
+        if let Some(owed) = owed {
+            self.revoke_owed(owed).await;
         }
         Ok(())
     }
@@ -7068,13 +7129,6 @@ impl Apps {
             self.db(move |s| s.put_link_keys(&sid, &e, kind, &r, &crate::store::LinkKeys::default())).await?;
         }
         Ok(())
-    }
-
-    /// Revoke a link's own credentials (a failure is in the log: the link is gone either way).
-    async fn revoke_link(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, kept: &str) {
-        if let Err(e) = self.deps.resources.unlink(kind, r#ref, kept).await {
-            tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a link's credentials couldn't be revoked");
-        }
     }
 
     // ── domains ──
@@ -8110,8 +8164,10 @@ impl Apps {
         for (q, v) in [("0.5", r.p50_ms), ("0.95", r.p95_ms), ("0.99", r.p99_ms)] {
             gauge("roll_apps_latency_ms", "Request latency in the last finished minute, by quantile.", v, &format!(",quantile=\"{q}\""));
         }
-        gauge("roll_apps_cpu_seconds_per_minute", "CPU time its instances used in the last finished minute.", r.cpu, "");
-        gauge("roll_apps_memory_bytes", "Memory its instances held.", r.memory_bytes as f64, "");
+        if r.measured() {
+            gauge("roll_apps_cpu_seconds_per_minute", "CPU time its instances used in the last finished minute.", r.cpu, "");
+            gauge("roll_apps_memory_bytes", "Memory its instances held.", r.memory_bytes as f64, "");
+        }
         gauge("roll_apps_instances", "Instances that were up.", r.instances as f64, "");
         gauge("roll_apps_cold_starts_per_minute", "Cold starts in the last finished minute.", r.cold_starts as f64, "");
         gauge("roll_apps_cold_start_ms", "Their mean time to answer.", r.cold_start_ms, "");
@@ -8321,8 +8377,9 @@ impl Apps {
             out.entry("p50_ms").or_default().push(r.p50_ms.into());
             out.entry("p95_ms").or_default().push(r.p95_ms.into());
             out.entry("p99_ms").or_default().push(r.p99_ms.into());
-            out.entry("cpu").or_default().push(r.cpu.into());
-            out.entry("memory_bytes").or_default().push(r.memory_bytes.into());
+            // Null where instances ran and nothing could measure them.
+            out.entry("cpu").or_default().push(r.measured().then_some(r.cpu).into());
+            out.entry("memory_bytes").or_default().push(r.measured().then_some(r.memory_bytes).into());
             out.entry("instances").or_default().push(r.instances.into());
             out.entry("cold_starts").or_default().push(r.cold_starts.into());
             out.entry("cold_start_ms").or_default().push(r.cold_start_ms.into());

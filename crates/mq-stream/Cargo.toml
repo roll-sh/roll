@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true

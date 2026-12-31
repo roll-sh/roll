@@ -423,8 +423,10 @@ enum Frame {
     },
 }
 
-/// A WebSocket publish: `ref`, `exchange` and the message fields.
-type PublishFrame = (Option<Value>, Option<String>, Map<String, Value>);
+/// A WebSocket publish: `ref`, `exchange`, the message fields, and the room they take until they're published.
+type PublishFrame = (Option<Value>, Option<String>, Map<String, Value>, Option<budget::Hold>);
+/// A frame up to so long isn't counted: an `ack` or a `credit` has some 50 bytes.
+const SHORT_FRAME: usize = 512;
 
 fn yes() -> bool {
     true
@@ -454,13 +456,13 @@ pub async fn websocket(
     }
     let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
     let o = open(&api, &auth, &vhost, &queue, "WebSocket", &opts, last_event_id).await?;
-    Ok(ws.on_upgrade(move |socket| run_ws(api, auth, o, opts, socket)))
+    Ok(ws.max_message_size(api.body_limit()).on_upgrade(move |socket| run_ws(api, auth, o, opts, socket)))
 }
 
 /// Publishes from a WebSocket go through one task, so they reach the queue in order; their
 /// confirms are awaited concurrently.
 async fn ws_publisher(api: Arc<HttpApi>, auth: Auth, vh: Arc<VHost>, queue: String, mut rx: mpsc::Receiver<PublishFrame>, out: mpsc::UnboundedSender<Value>) {
-    while let Some((reference, exchange, mut fields)) = rx.recv().await {
+    while let Some((reference, exchange, mut fields, _room)) = rx.recv().await {
         let exchange = exchange.map(|e| if e == crate::auth::DEFAULT_EXCHANGE { String::new() } else { e }).unwrap_or_default();
         if exchange.is_empty() && !fields.contains_key("routing_key") {
             fields.insert("routing_key".into(), queue.clone().into());
@@ -494,7 +496,7 @@ async fn run_ws(api: Arc<HttpApi>, auth: Auth, o: Opened, opts: Opts, socket: We
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let (pub_tx, pub_rx) = mpsc::channel(256);
-    let publisher = tokio::spawn(ws_publisher(api.clone(), auth, vh, session.queue.meta.name.clone(), pub_rx, out_tx.clone()));
+    let publisher = tokio::spawn(ws_publisher(api.clone(), auth.clone(), vh, session.queue.meta.name.clone(), pub_rx, out_tx.clone()));
     let mut stop = api.stop_rx();
     let mut ping = tokio::time::interval(api.config.heartbeat);
     ping.tick().await;
@@ -548,12 +550,22 @@ async fn run_ws(api: Arc<HttpApi>, auth: Auth, o: Opened, opts: Opts, socket: We
                 };
                 info.recv_oct.fetch_add(text.len() as u64, Ordering::Relaxed);
                 info.recv_cnt.fetch_add(1, Ordering::Relaxed);
-                if let Some(reply) = handle_frame(&session, &mut tags, next_tag, &text, &pub_tx).await
-                    && sink.send(send(reply)).await.is_err()
-                {
-                    break;
+                let room = match text.len() {
+                    0..=SHORT_FRAME => Ok(None),
+                    _ => publish::room(&api, &auth, text.as_bytes()).await.map(Some),
+                };
+                match room {
+                    Ok(room) => {
+                        if let Some(reply) = handle_frame(&session, &mut tags, next_tag, &text, room, &pub_tx).await
+                            && sink.send(send(reply)).await.is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    // It wasn't read, so nobody can say which message is missing: the client begins again after its last confirm.
+                    Err(e) => close(if e.status == axum::http::StatusCode::PAYLOAD_TOO_LARGE { 1009 } else { 1013 }, &e.message),
                 }
-                continue;
             }
             v = out_rx.recv() => {
                 if let Some(v) = v && sink.send(send(v)).await.is_err() { break }
@@ -582,6 +594,7 @@ async fn handle_frame(
     tags: &mut BTreeMap<u64, u64>,
     last_tag: u64,
     text: &str,
+    room: Option<budget::Hold>,
     publish: &mpsc::Sender<PublishFrame>,
 ) -> Option<Value> {
     let frame: Frame = match serde_json::from_str(text) {
@@ -617,7 +630,7 @@ async fn handle_frame(
             None
         }
         Frame::Publish { reference, exchange, message } => {
-            let _ = publish.send((reference, exchange, message)).await;
+            let _ = publish.send((reference, exchange, message, room)).await;
             None
         }
     }

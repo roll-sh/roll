@@ -11,9 +11,11 @@ publish.workspace = true
 roll-tls.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+budget = { path = "../budget" }
 base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
+http-body-util.workspace = true
 libc.workspace = true
 libmimalloc-sys.workspace = true
 parking_lot.workspace = true

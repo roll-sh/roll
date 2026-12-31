@@ -21,7 +21,7 @@ use crate::api::JsonBody;
 use crate::control::Control;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, MatchedPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -50,7 +50,11 @@ pub(crate) fn routes() -> axum::Router<AppState> {
 
 fn error(e: ConsoleError) -> Response {
     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
-    (status, Json(json!({ "error": e.message, "code": e.code }))).into_response()
+    let mut r = (status, Json(json!({ "error": e.message, "code": e.code }))).into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS && e.code == "Busy" {
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, roll_auth::passwords::RETRY_AFTER_S.into());
+    }
+    r
 }
 
 fn err(status: u16, code: &str, message: &str) -> Response {
@@ -87,9 +91,14 @@ struct SignIn {
     new_password: Option<String>,
 }
 
-async fn signin(State(c): State<AppState>, JsonBody(r): JsonBody<SignIn>) -> Response {
+async fn signin(State(c): State<AppState>, req: Request) -> Response {
+    let client = s3_server::console::client(&req);
+    let JsonBody(r) = match JsonBody::<SignIn>::from_request(req, &c).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
     let Some(s) = c.server.get() else { return unavailable() };
-    match s3_server::console::sign_in(s, &r.account, &r.user, &r.password, r.mfa_code.as_deref(), r.new_password.as_deref()).await {
+    match s3_server::console::sign_in(s, client, &r.account, &r.user, &r.password, r.mfa_code.as_deref(), r.new_password.as_deref()).await {
         Ok(i) => Json(i).into_response(),
         Err(e) => error(e),
     }
@@ -223,6 +232,11 @@ pub(crate) fn checks(method: &Method, route: &str, path: &str, query: &[(String,
             if q("force") == Some("true") {
                 v.push(check("s3:DeleteObject", b, Some("*")));
             }
+            for (points, action) in [("access_points", "s3:DeleteAccessPoint"), ("object_lambda", "s3:DeleteAccessPointForObjectLambda")] {
+                if q(points).is_some_and(|p| !p.is_empty()) {
+                    v.push(Check { identity: true, ..check(action, b, None) });
+                }
+            }
             v
         }
         ("POST", "/v1/storage/buckets/{name}/branches") => vec![check("s3:ListBucket", b, None), Check { identity: true, ..check("s3:CreateBucket", Some(field("name").unwrap_or_default()), None) }],
@@ -348,6 +362,10 @@ mod tests {
         assert!(checks(&get, "/v1/storage/keys", "/v1/storage/keys", &[], None).is_none());
         assert!(checks(&get, "/v1/storage/usage", "/v1/storage/usage", &q("accounts=true"), None).is_none());
         assert!(checks(&get, "/v1/storage/usage", "/v1/storage/usage", &q("days=30"), None).is_some());
+        // Access points that go with a bucket are deletes of their own.
+        let gone = |query: &str| checks(&Method::DELETE, "/v1/storage/buckets/{name}", "/v1/storage/buckets/b", &q(query), None).unwrap().into_iter().map(|c| c.action).collect::<Vec<_>>();
+        assert_eq!(gone("access_points="), ["s3:DeleteBucket"]);
+        assert_eq!(gone("force=true&access_points=a&object_lambda=o"), ["s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteAccessPoint", "s3:DeleteAccessPointForObjectLambda"]);
         let del = json!({"keys": ["x", "y"], "prefix": "p/"});
         let c = checks(&Method::POST, "/v1/storage/buckets/{name}/delete", "/v1/storage/buckets/b/delete", &[], Some(&del)).unwrap();
         assert_eq!(c.iter().map(|c| c.key.clone().unwrap()).collect::<Vec<_>>(), vec!["x", "y", "p/*"]);

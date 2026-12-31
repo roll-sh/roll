@@ -248,6 +248,11 @@ impl Assembler {
         Assembler { max_envelope, large: None }
     }
 
+    /// Another bound, for the envelopes from the next one on.
+    pub fn set_max(&mut self, max_envelope: usize) {
+        self.max_envelope = max_envelope;
+    }
+
     pub fn in_progress(&self) -> bool {
         self.large.is_some()
     }

@@ -2,7 +2,7 @@
 
 use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
-use crate::keep::{Counted, Filled, Keep, Passed, Place, fill, read_off};
+use crate::keep::{Counted, Filled, Keep, Passed, Place, Visitor, fill, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -16,7 +16,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Forwards a request may take at most; the next one answers 508 Loop Detected.
+/// Forwards a request may take at most; the next one answers [`unavailable`]: nodes disagree for a
+/// moment about who the owner is, and nothing ran.
 pub const MAX_HOPS: u8 = 3;
 
 /// Set on requests that arrived signed from another node (by [`accept_forwarded`] or
@@ -165,6 +166,44 @@ pub fn hops(req: &Request) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indexing;
 
+/// Requests that wait for the next owner of their key ([`Cluster::dispatch_waiting`]), by key.
+#[derive(Default)]
+pub(crate) struct Waits(parking_lot::Mutex<(usize, std::collections::HashMap<String, usize>)>);
+
+impl Waits {
+    /// A place among them, unless as many wait as may, on this node or for this key.
+    fn enter<'a>(&'a self, key: &str, cfg: &crate::ClusterConfig) -> Option<Waiting<'a>> {
+        let mut w = self.0.lock();
+        let (all, keys) = &mut *w;
+        let its = keys.get(key).copied().unwrap_or(0);
+        if *all >= cfg.waits || its >= cfg.waits_for_one {
+            return None;
+        }
+        *all += 1;
+        keys.insert(key.to_string(), its + 1);
+        Some(Waiting(self, key.to_string()))
+    }
+}
+
+struct Waiting<'a>(&'a Waits, String);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.0.lock();
+        let (all, keys) = &mut *w;
+        *all -= 1;
+        if let Some(n) = keys.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                keys.remove(&self.1);
+            }
+        }
+        if keys.is_empty() {
+            *keys = Default::default();
+        }
+    }
+}
+
 /// Request bodies up to this size are kept so a request can be routed again.
 const RETRY_BODY: usize = 4 << 20;
 
@@ -183,7 +222,7 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 pub fn unavailable(retry_after: Duration) -> Response {
     let ms = retry_after.as_millis().max(1) as u64;
     let secs = ms.div_ceil(1000);
-    let mut r = (StatusCode::SERVICE_UNAVAILABLE, "this repository is moving between nodes; retry shortly\n").into_response();
+    let mut r = (StatusCode::SERVICE_UNAVAILABLE, "what this is for is moving between nodes; retry shortly\n").into_response();
     r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
     r.headers_mut().insert(UNAVAILABLE_HEADER, HeaderValue::from(ms));
     r
@@ -247,7 +286,7 @@ impl Cluster {
     /// error or an Unavailable answer if the body was small enough to buffer.
     pub async fn forward(&self, to: &Node, req: Request, hops: u8) -> Response {
         if hops >= MAX_HOPS {
-            return loop_detected();
+            return disagree();
         }
         let carry = Carry::of(req.extensions());
         let (parts, body) = req.into_parts();
@@ -264,10 +303,10 @@ impl Cluster {
             }
             return unavailable(self.inner.cfg.sweep_every);
         }
-        let counted = parts.extensions.get::<Counted>().is_some();
+        let (counted, visitor) = (parts.extensions.get::<Counted>().is_some(), parts.extensions.get::<Visitor>().is_some());
         let mut body = Body2::Fresh(body);
         for attempt in 0..2 {
-            let (rb, replayable) = match self.body_for_send(&mut body, counted).await {
+            let (rb, replayable) = match self.body_for_send(&mut body, counted, visitor).await {
                 Ok(b) => b,
                 Err(r) => return *r,
             };
@@ -303,7 +342,7 @@ impl Cluster {
         let from = req.extensions().get::<Forwarded>().map(|f| f.node.clone());
         let (parts, body) = req.into_parts();
         let pq = path_and_query(&parts.uri, &parts.extensions);
-        let counted = parts.extensions.get::<Counted>().is_some();
+        let (counted, visitor) = (parts.extensions.get::<Counted>().is_some(), parts.extensions.get::<Visitor>().is_some());
         // (Who expects to be told to go on sends nothing until it's asked for.)
         let waits = parts.headers.contains_key(header::EXPECT);
         let mut body = Body2::Fresh(body);
@@ -320,8 +359,9 @@ impl Cluster {
                     }
                 };
                 // Back to the node that sent it: what this node remembered is stale. Ask the backend
-                // instead (the lease free mid-handoff is taken by its preferred node, maybe this one),
-                // rather than bounce it until the hop limit.
+                // instead (the lease free mid-handoff is taken by its preferred node, maybe this one).
+                // If that names the sender too, one of the two will know better in a moment: the first
+                // node is told to ask again, which it does afresh. Never passed round.
                 if let (Route::Forward(n), Some(f)) = (&route, &from)
                     && n.id == *f
                 {
@@ -331,6 +371,9 @@ impl Cluster {
                         Ok(Ok(r)) => r,
                         _ => return unavailable(Duration::from_secs(1)),
                     };
+                    if matches!(&route, Route::Forward(n) if n.id == *f) {
+                        return disagree();
+                    }
                 }
                 let wait = match route {
                     Route::Local(guard) => {
@@ -352,7 +395,7 @@ impl Cluster {
                     }
                     Route::Forward(node) => {
                         if hops >= MAX_HOPS {
-                            return loop_detected();
+                            return disagree();
                         }
                         let p = parts.as_ref().expect("parts are taken only on return");
                         if is_upgrade(&p.headers) {
@@ -377,7 +420,7 @@ impl Cluster {
                                 }
                             }
                         }
-                        let (rb, replayable) = match self.body_for_send(&mut body, counted).await {
+                        let (rb, replayable) = match self.body_for_send(&mut body, counted, visitor).await {
                             Ok(b) => b,
                             Err(r) => return *r,
                         };
@@ -414,17 +457,33 @@ impl Cluster {
         resp
     }
 
-    /// How long a request waits for a tenant that's moving: a lease, two sweeps and a margin.
+    /// How long a request waits for a tenant that's moving: a lease (its holder died), or a handoff
+    /// that waits for what's under way there, two sweeps and a margin.
     pub fn ride_out(&self) -> Duration {
         let c = self.config();
-        c.lease_ttl + c.sweep_every * 2 + Duration::from_secs(1)
+        c.lease_ttl.max(c.handoff_timeout) + c.sweep_every * 2 + Duration::from_secs(1)
     }
 
     /// [`Cluster::dispatch`], riding out moves ([`Cluster::ride_out`]) when the request's body is
-    /// small enough to send again.
+    /// small enough to send again. Only the nodes' own [`unavailable`] is waited out: any other
+    /// answer, a 508 too, is `local`'s, and whatever it answers ran once.
     pub async fn dispatch_waiting<F, Fut>(&self, key: &str, req: Request, local: F) -> Response
     where
         F: FnOnce(Request) -> Fut + Clone,
+        Fut: Future<Output = Response>,
+    {
+        let held = |req, guard: Guard| async move {
+            let resp = local(req).await;
+            drop(guard);
+            resp
+        };
+        self.dispatch_waiting_with(key, req, held).await
+    }
+
+    /// The same for a `local` that decides itself how long it needs the key ([`Guard::let_go`]).
+    pub async fn dispatch_waiting_with<F, Fut>(&self, key: &str, req: Request, local: F) -> Response
+    where
+        F: FnOnce(Request, Guard) -> Fut + Clone,
         Fut: Future<Output = Response>,
     {
         if let Some(from) = req.extensions().get::<Forwarded>().map(|f| f.node.clone()) {
@@ -437,36 +496,31 @@ impl Cluster {
                 return unavailable(Duration::from_millis(50));
             }
         }
-        let run = |local: F| {
-            move |req: Request, guard: Guard| async move {
-                let resp = local(req).await;
-                drop(guard);
-                resp
-            }
-        };
         let small = req.body().size_hint().exact().is_some_and(|n| n <= RETRY_BODY as u64);
         if hops(&req) > 0 || !small {
-            return self.dispatch(key, req, run(local)).await;
+            return Box::pin(self.dispatch(key, req, local)).await;
         }
         let (parts, body) = req.into_parts();
-        let kept = match self.keep(body, RETRY_BODY).await {
+        let kept = match self.keep_of(body, RETRY_BODY, parts.extensions.get::<Visitor>().is_some()).await {
             Ok(Keep::Whole(kept)) => kept,
-            Ok(Keep::Once(body)) => return self.dispatch(key, Request::from_parts(parts, body), run(local)).await,
+            Ok(Keep::Once(body)) => return Box::pin(self.dispatch(key, Request::from_parts(parts, body), local)).await,
             Err(e) => return plain(StatusCode::BAD_REQUEST, format!("reading the request body: {e}")),
         };
         let deadline = tokio::time::Instant::now() + self.ride_out();
+        let mut waits = None;
         loop {
-            let resp = self.dispatch(key, kept.request(&parts), run(local.clone())).await;
-            let wait = match unavailable_for(&resp) {
-                Some(w) => w,
-                None if resp.status() == StatusCode::LOOP_DETECTED => {
-                    self.forget_now(key);
-                    Duration::from_millis(50)
-                }
-                None => return resp,
-            };
+            // Boxed: what runs here is a deep future already, and a debug build's stack is small.
+            let resp = Box::pin(self.dispatch(key, kept.request(&parts), local.clone())).await;
+            let Some(wait) = unavailable_for(&resp) else { return resp };
             if tokio::time::Instant::now() + wait >= deadline {
                 return resp;
+            }
+            // (As many as may wait do already: whoever comes now is told at once to come back.)
+            if waits.is_none() {
+                waits = self.inner.waits.enter(key, self.config());
+                if waits.is_none() {
+                    return resp;
+                }
             }
             tokio::time::sleep(wait.min(self.config().max_retry_wait).max(Duration::from_millis(20))).await;
         }
@@ -500,7 +554,7 @@ impl Cluster {
 
     /// The body to send this attempt, and whether it can be sent again.
     /// `counted`: who sends the request keeps its body, and has room for it ([`Counted`]).
-    async fn body_for_send(&self, body: &mut Body2, counted: bool) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
+    async fn body_for_send(&self, body: &mut Body2, counted: bool, visitor: bool) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
         // Streamed, and not again.
         let once = |b: Body| (reqwest::Body::wrap_stream(Passed::on(b).into_data_stream()), false);
         match std::mem::replace(body, Body2::Spent) {
@@ -509,7 +563,7 @@ impl Cluster {
                 Ok((reqwest::Body::from(b), true))
             }
             Body2::Fresh(b) => match b.size_hint().exact().filter(|n| *n <= self.inner.cfg.forward_buffer as u64).and_then(|n| {
-                let place = if counted { None } else { Some(self.inner.room.take(n as usize)?) };
+                let place = if counted { None } else { Some(self.inner.room.take(n as usize, visitor)?) };
                 Some((place, n as usize))
             }) {
                 Some((place, n)) => match fill(b, n).await {
@@ -798,8 +852,9 @@ fn into_response(resp: reqwest::Response, gone: impl Future<Output = ()> + Send 
     out
 }
 
-fn loop_detected() -> Response {
-    plain(StatusCode::LOOP_DETECTED, format!("the request was forwarded {MAX_HOPS} times without reaching its owner\n"))
+/// Nodes have different ideas of who the owner is, as while a key moves.
+fn disagree() -> Response {
+    unavailable(Duration::from_millis(50))
 }
 
 fn node_unreachable(to: &Node, e: &str) -> Response {

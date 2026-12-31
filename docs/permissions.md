@@ -1587,6 +1587,23 @@ take only signed requests, so nobody outside the cluster can put a path there. O
   `through_mcp_server` holds on the owner, and a route only a person's own session may call
   refuses it there too. A hop without it is unmarked, and an unsigned one is a 401.
 
+### What the gate reads of a body
+
+Some requests are decided by what's in their body: SQL, a command, the links of a new service. The
+gate reads such a body once (`roll-access/src/body.rs`), and only when the path leaves something to
+decide: whoever may do nothing with what it names is refused first.
+
+- Of its fields those that can decide a route are read whole (`body::READ`), and short ones (4 KiB).
+  Of any other the gate sees that it's there. The product reads the body as it came.
+- A body is up to 4 MiB, else 413 `too_large`. It has a minute to arrive, and a second more for each
+  32 KiB. Lists that name other resources have 100 entries at most.
+- A node reads so much at a time for all, and for one person with all of their tokens. A grant without a
+  person (a bot's turn nobody asked for) counts as the project's that its rules name. The operator has
+  room of their own. While there's no room a request waits up to 5 seconds, then it's a 503 `busy`: send it again.
+
+A new field that a route is decided by goes in `body::READ`: `what_the_code_names_is_read` and
+`what_decides_is_read` (every body of `body-rows.txt`) fail until it does.
+
 ### People's sessions
 
 A signed-in person who isn't an admin (D9: roll's admin accounts stay the operator) is a grant too

@@ -66,6 +66,23 @@ async fn handle(alt: &Alternator, req: Request) -> Response {
 // The error is the response to send (axum's `Response` is large by design).
 #[allow(clippy::result_large_err)]
 pub async fn read_request(req: Request) -> Result<HttpRequest, Response> {
+    let (mut r, body) = head(req)?;
+    r.body = axum::body::to_bytes(body, MAX_REQUEST_BYTES)
+        .await
+        .map_err(|_| too_large())?;
+    Ok(r)
+}
+
+/// The answer to a body over [`MAX_REQUEST_BYTES`].
+pub fn too_large() -> Response {
+    let mut r = HttpResponse::error(&payload_too_large());
+    r.headers.push(("Date".into(), crate::http::http_date()));
+    to_axum(r)
+}
+
+/// [`read_request`] without the body, which is still to be read.
+#[allow(clippy::result_large_err)]
+pub fn head(req: Request) -> Result<(HttpRequest, Body), Response> {
     let (parts, body) = req.into_parts();
     let headers: Vec<(String, String)> = parts
         .headers
@@ -77,11 +94,6 @@ pub async fn read_request(req: Request) -> Result<HttpRequest, Response> {
             )
         })
         .collect();
-    let too_large = || {
-        let mut r = HttpResponse::error(&payload_too_large());
-        r.headers.push(("Date".into(), crate::http::http_date()));
-        to_axum(r)
-    };
     let declared = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -90,19 +102,17 @@ pub async fn read_request(req: Request) -> Result<HttpRequest, Response> {
     if declared.is_some_and(|n| n > MAX_REQUEST_BYTES as u64) {
         return Err(too_large());
     }
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
-        return Err(too_large());
-    };
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    Ok(HttpRequest {
+    let head = HttpRequest {
         method: parts.method.as_str().to_string(),
         path: parts.uri.path().to_string(),
         query: parts.uri.query().unwrap_or("").to_string(),
         headers,
-        body: bytes,
+        body: bytes::Bytes::new(),
         peer,
-    })
+    };
+    Ok((head, body))
 }

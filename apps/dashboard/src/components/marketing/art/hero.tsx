@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AgentsHero, AppsHero, CodeHero, PreviewsHero } from "./hero-build";
+import { AppsHero, CodeHero, PreviewsHero } from "./hero-build";
 import { NosqlHero, PostgresHero, RedisHero, SearchHero, StorageHero } from "./hero-data";
 import { QueuesHero, StreamsHero, TasksHero } from "./hero-messaging";
 import { AccessHero, GatewayHero, SecretsHero } from "./hero-platform";
@@ -17,7 +17,6 @@ export const HERO: Partial<Record<string, () => ReactNode>> = {
   apps: AppsHero,
   previews: PreviewsHero,
   code: CodeHero,
-  agents: AgentsHero,
   secrets: SecretsHero,
   access: AccessHero,
   gateway: GatewayHero,

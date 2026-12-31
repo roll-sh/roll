@@ -812,14 +812,25 @@ impl Secrets {
             .collect())
     }
 
+    /// Counts a login for `identity` from `ip`, before anything is looked up. The address first: what else is counted is what the caller
+    /// says it is.
+    fn login_counted(&self, identity: &str, ip: Option<&str>) -> Result<()> {
+        let many = || Error::TooMany("too many logins: try again in a minute".into());
+        if ip.is_some_and(|ip| !self.logins.allow(&format!("ip:{}", crate::acme::rate_key(Some(ip))), LOGINS_PER_IP)) {
+            return Err(many());
+        }
+        // (An id has 16 characters.)
+        if identity.len() > 64 {
+            return Err(Error::Unauthorized("no identity has that id".into()));
+        }
+        if self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) { Ok(()) } else { Err(many()) }
+    }
+
     /// `POST /v1/secrets/login` (public): an OIDC token or a signed `GetCallerIdentity` for
     /// `identity` in, a scoped token out.
     pub fn login(&self, identity: &str, proof: Proof, ip: Option<String>) -> Result<Login> {
         // Before any work: a login is public, and verifying one can mean fetching keys.
-        let busy = !self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) || ip.as_ref().is_some_and(|ip| !self.logins.allow(&format!("ip:{ip}"), LOGINS_PER_IP));
-        if busy {
-            return Err(Error::TooMany("too many logins: try again in a minute".into()));
-        }
+        self.login_counted(identity, ip.as_deref())?;
         let denied = || Error::Unauthorized(format!("no identity {identity} takes this token"));
         let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [identity], identity_row).optional())?;
         let (i, project, jwks) = found.ok_or_else(denied)?;
@@ -1170,10 +1181,7 @@ impl Secrets {
     /// machine identity's bootstrap token, or its current machine credential, for the next machine
     /// credential. The one presented is spent; a spent one presented again revokes its chain.
     pub fn machine_credential(&self, identity: &str, secret: &str, from_bootstrap: bool, ip: Option<String>) -> Result<MachineSecret> {
-        let busy = !self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) || ip.as_ref().is_some_and(|ip| !self.logins.allow(&format!("ip:{ip}"), LOGINS_PER_IP));
-        if busy {
-            return Err(Error::TooMany("too many logins: try again in a minute".into()));
-        }
+        self.login_counted(identity, ip.as_deref())?;
         let denied = || Error::Unauthorized(format!("no identity {identity} takes this credential"));
         let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [identity], identity_row).optional())?;
         let (i, project, _) = found.ok_or_else(denied)?;

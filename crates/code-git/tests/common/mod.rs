@@ -27,6 +27,10 @@ pub struct Mem {
     pub plans: Mutex<Vec<usize>>,
     pub stall_search: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub pause_plan: Mutex<Option<PlannerPause>>,
+    /// What reading an object takes, in milliseconds.
+    pub read_ms: std::sync::atomic::AtomicU64,
+    /// Commits read a line at a time, all together.
+    pub in_lines: std::sync::atomic::AtomicUsize,
     /// Each push's options and pusher.
     pub pushes: Mutex<Vec<(Vec<String>, Option<String>)>>,
 }
@@ -82,7 +86,21 @@ impl GitBackend for Mem {
     }
 
     async fn read_object(&self, repo: &str, oid: &ObjectId) -> GitResult<Option<Object>> {
+        // (As a call to a database does: it holds its thread.)
+        std::thread::sleep(std::time::Duration::from_millis(self.read_ms.load(std::sync::atomic::Ordering::Relaxed)));
         Ok(self.repos.lock().unwrap().get(repo).and_then(|r| r.objects.get(oid).cloned()))
+    }
+
+    async fn line_of(&self, repo: &str, id: &ObjectId, most: usize) -> GitResult<Vec<(ObjectId, code_git::CommitInfo)>> {
+        let mut line = Vec::new();
+        let mut next = self.read_object(repo, id).await?;
+        while let Some(o) = next.take().filter(|o| o.kind == code_git::Kind::Commit && line.len() < most) {
+            let info = code_git::headers(&o.id, &o.data)?;
+            next = info.parents.first().and_then(|p| self.update(repo, |r| r.objects.get(p).cloned()));
+            line.push((o.id, info));
+        }
+        self.in_lines.fetch_add(line.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(line)
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {

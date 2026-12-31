@@ -127,7 +127,8 @@ impl Writer {
             }
             let objects = code
                 .store
-                .objects_for_fetch(&r.id, &[tip], &[base.tip])?
+                .objects_for_fetch(&r.id, &[tip], &[base.tip])
+                .await?
                 .into_iter()
                 .map(|(oid, _)| oid)
                 .collect();

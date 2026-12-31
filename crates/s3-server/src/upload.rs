@@ -70,8 +70,12 @@ impl Stream for Hashing {
 
 /// Store `body` (exactly `len` bytes) as `bucket/key`, the way PutObject does: a fresh blob,
 /// committed only once it's fully uploaded and hashed. A body of the wrong length is an
-/// `InvalidArgument`, and nothing is committed.
+/// `InvalidArgument`, and nothing is committed (its bytes are counted here); nor is anything once `bucket` is gone, whatever has its name.
 pub async fn put_object(store: &Arc<Store>, bucket: &Bucket, key: &str, headers: ObjectHeaders, body: ByteStream, len: u64, cond: &WriteCondition) -> Result<ObjectMeta, StoreError> {
+    s3_store::named::with_bucket(&bucket.name, &bucket.id, put(store, bucket, key, headers, body, len, cond)).await
+}
+
+async fn put(store: &Arc<Store>, bucket: &Bucket, key: &str, headers: ObjectHeaders, body: ByteStream, len: u64, cond: &WriteCondition) -> Result<ObjectMeta, StoreError> {
     s3_store::validate::key(key)?;
     s3_store::validate::headers(&headers)?;
     let outcome: Outcome = Arc::new(Mutex::new(None));
@@ -79,7 +83,7 @@ pub async fn put_object(store: &Arc<Store>, bucket: &Bucket, key: &str, headers:
     let guard = InflightBlob::new(store);
     let blob = guard.id.clone();
     let sse = crate::sse::default_sse(store, bucket);
-    let uploaded = store.put_blob_sse(&blob, &bucket.id, key, stream, len, headers.content_type.as_deref(), sse.as_ref()).await;
+    let uploaded = crate::uploads::body(store.put_blob_sse(&blob, &bucket.id, key, stream, len, headers.content_type.as_deref(), sse.as_ref())).await;
     let result = outcome.lock().unwrap().take();
     let (up, digest) = match (uploaded, result) {
         (Ok(u), Some(Ok(d))) => (u, d),
@@ -93,7 +97,7 @@ pub async fn put_object(store: &Arc<Store>, bucket: &Bucket, key: &str, headers:
     let checksum = digest.checksum_b64().map(|(a, v)| Checksum { algorithm: a.as_str().into(), kind: "FULL_OBJECT".into(), value: v });
     let enc = sse.as_ref().map(s3_store::Encryption::of);
     let obj = NewObject { blob_id: blob, size: up.size, crc32c: up.crc32c, etag: crate::sse::etag(enc.as_ref(), digest.etag()), headers, checksum };
-    let meta = store.commit_put_sse(&bucket.name, key, obj, cond, enc.as_ref()).await?;
+    let meta = crate::uploads::commit_put(store, bucket, key, obj, cond, &s3_store::ObjectLock::default(), enc.as_ref(), len).await?;
     drop(guard);
     Ok(meta)
 }

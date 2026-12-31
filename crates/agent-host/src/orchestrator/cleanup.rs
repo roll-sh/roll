@@ -11,6 +11,8 @@ use super::{Fail, Host, Res, Rt, now};
 use crate::git;
 use agent_proto::*;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
+use std::time::{Duration, Instant};
 
 const MINUTE: Millis = 60_000;
 const DAY: Millis = 86_400_000;
@@ -19,6 +21,32 @@ pub(crate) const IDLE_SESSION: Millis = 30 * MINUTE;
 /// A thread settled (or archived) this recently keeps its worktree, whatever the rules say:
 /// an undo is still likely (T3's 60 s).
 const GRACE: Millis = MINUTE;
+
+/// Keeps `agent.db` small ([`crate::store::Store::tidy`]): while there's work, step after step with
+/// three times as long between them as one took, so that it holds the store a quarter of the time
+/// at most; then a look a minute.
+pub(super) fn spawn_tidier(host: Weak<Host>) {
+    const LOOK_EVERY: Duration = Duration::from_secs(60);
+    tokio::spawn(async move {
+        let mut wait = Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(host) = host.upgrade() else { return };
+            let step = tokio::task::spawn_blocking(move || {
+                let began = Instant::now();
+                host.store.tidy().map(|more| more.then(|| began.elapsed()))
+            });
+            wait = match step.await {
+                Ok(Ok(Some(took))) => (took * 3).max(Duration::from_millis(5)),
+                Ok(Ok(None)) | Err(_) => LOOK_EVERY,
+                Ok(Err(e)) => {
+                    tracing::warn!("keeping agent.db small: {e:#}");
+                    LOOK_EVERY
+                }
+            };
+        }
+    });
+}
 
 /// Since when a thread has been off the inbox for good: settled or archived.
 fn parked_since(t: &Thread) -> Option<Millis> {
