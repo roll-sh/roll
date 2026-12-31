@@ -238,6 +238,17 @@ impl MetaStore for MemMeta {
         i.log.push(Change { version: v, kind: kind.into(), key: key.into(), value: Some(value.clone()) });
         Ok(Some(v))
     }
+    async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
+        let (mut i, row) = (self.inner.lock(), (kind.to_string(), key.to_string()));
+        if i.rows.get(&row).is_none_or(|(_, v)| *v != version) {
+            return Ok(false);
+        }
+        i.rows.remove(&row);
+        i.version += 1;
+        let v = i.version;
+        i.log.push(Change { version: v, kind: row.0, key: row.1, value: None });
+        Ok(true)
+    }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         Ok(self.inner.lock().rows.get(&(kind.into(), key.into())).cloned())
     }
@@ -351,6 +362,16 @@ impl MetaStore for SqliteMeta {
         tx.commit()?;
         Ok(Some(v))
     }
+    async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let was = tx.execute("DELETE FROM meta WHERE kind = ?1 AND key = ?2 AND version = ?3", params![kind, key, version])? > 0;
+        if was {
+            Self::bump(&tx, kind, key, None)?;
+        }
+        tx.commit()?;
+        Ok(was)
+    }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         let db = self.db.lock();
         let row: Option<(String, i64)> = db
@@ -392,6 +413,10 @@ mod tests {
         assert!(m.cas("q", "a", Some(v), &json!(3)).await.unwrap().is_some());
         assert!(m.cas("q", "a", Some(v), &json!(4)).await.unwrap().is_none());
         assert!(m.cas("q", "new", None, &json!(5)).await.unwrap().is_some());
+        let at = m.get_versioned("q", "b").await.unwrap().unwrap().1;
+        assert!(!m.delete_at("q", "b", at - 1).await.unwrap() && m.delete_at("q", "b", at).await.unwrap() && !m.delete_at("q", "b", at).await.unwrap());
+        assert!(m.get("q", "b").await.unwrap().is_none());
+        m.put("q", "b", &json!(1)).await.unwrap();
         m.delete("q", "b").await.unwrap();
         let (changes, latest) = m.changes_since(0).await.unwrap();
         assert_eq!(changes.last().unwrap().value, None);

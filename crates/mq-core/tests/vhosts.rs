@@ -23,7 +23,11 @@ type Late = Arc<parking_lot::Mutex<Option<(&'static str, String)>>>;
 #[async_trait::async_trait]
 impl MetaStore for Meta {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
-        self.0.get(kind, key).await
+        let row = self.0.get(kind, key).await;
+        if self.1.lock().take_if(|(k, x)| *k == kind && x == key).is_some() {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        row
     }
     async fn put(&self, kind: &str, key: &str, value: &Value) -> anyhow::Result<i64> {
         self.0.put(kind, key, value).await
@@ -62,9 +66,14 @@ impl std::ops::Deref for Node {
 
 impl Node {
     async fn start(meta: &Arc<MemMeta>) -> Node {
+        Node::start_with(meta, 0).await
+    }
+
+    /// `idle`: after how many ms it lets go of a vhost that nobody uses. It loads those only when somebody comes.
+    async fn start_with(meta: &Arc<MemMeta>, idle: u64) -> Node {
         let from = meta.changes_since(0).await.unwrap().1;
         let late = Late::default();
-        Node(Broker::start(BrokerConfig::default(), Arc::new(Meta(meta.clone(), late.clone())), MemStore::new()).await.unwrap(), from, late)
+        Node(Broker::start(BrokerConfig { vhost_idle_suspend_ms: idle, ..Default::default() }, Arc::new(Meta(meta.clone(), late.clone())), MemStore::new()).await.unwrap(), from, late)
     }
 
     /// What `mq-cluster` does with the feed.
@@ -167,29 +176,101 @@ async fn vhosts_from_before_get_an_id_and_nobody_notices() {
     assert_eq!((a.id("late").as_deref(), b.id("late").as_deref()), (late["id"].as_str(), late["id"].as_str()));
 }
 
-/// A vhost is deleted and made again between two looks at the changes: it's another one, with nothing of the first.
+/// A vhost is deleted and made again between two looks at the changes: it's another one, with nothing of the first. So it is on a node
+/// that loads vhosts at once, and on one that waits until somebody comes.
 #[tokio::test(start_paused = true)]
 async fn a_vhost_made_again_is_another_one_on_every_node() {
+    for idle in [0, 300_000] {
+        let meta = MemMeta::new();
+        let (a, mut b) = (Node::start(&meta).await, Node::start_with(&meta, idle).await);
+        let may = || Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() };
+        let (first, _) = a.make_vhost(named("shop"), None).await.unwrap();
+        queue(&first, "jobs").await;
+        queue(&first, "old").await;
+        for user in ["ann", "guest"] {
+            a.set_permission("shop", user, may()).await.unwrap();
+        }
+        b.follow().await;
+        let had = b.open_vhost("shop").await.unwrap();
+        send(&had, "jobs").await;
+        a.delete_vhost("shop").await.unwrap();
+        let (second, new) = a.make_vhost(named("shop"), None).await.unwrap();
+        assert!(new);
+        queue(&second, "jobs").await;
+        a.set_permission("shop", "guest", may()).await.unwrap();
+        // It takes long until b hears that ann's right is gone.
+        *b.2.lock() = Some((kind::PERMISSION, key(&["shop", "ann"])));
+        let hears = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let id = b.0.vhost_info("shop").and_then(|vh| vh.id);
+            assert_eq!((id, b.0.permission("shop", "ann").is_some()), (a.id("shop"), false), "idle {idle}: ann had a right in the first one only");
+            assert!(b.0.permission("shop", "guest").is_some());
+        };
+        let changes = meta.changes_since(b.1).await.unwrap().0;
+        tokio::join!(b.0.apply_changes(changes), hears);
+        let has = b.open_vhost("shop").await.unwrap();
+        assert!(!Arc::ptr_eq(&had, &has));
+        assert_eq!((b.id("shop"), has.queues().len()), (a.id("shop"), 1));
+        let jobs = has.queue("jobs").unwrap();
+        assert_eq!((jobs.shared.messages(), &jobs.meta.generation), (0, &second.queue("jobs").unwrap().meta.generation));
+    }
+}
+
+/// A vhost is about to be let go of for want of clients when it's deleted, or is another one already. The one that was isn't put back.
+#[tokio::test(start_paused = true)]
+async fn a_vhost_that_goes_to_sleep_too_late_stays_gone() {
+    let meta = MemMeta::new();
+    let (a, mut b) = (Node::start(&meta).await, Node::start_with(&meta, 300_000).await);
+    a.make_vhost(named("shop"), None).await.unwrap();
+    b.follow().await;
+    b.open_vhost("shop").await.unwrap();
+    a.delete_vhost("shop").await.unwrap();
+    // (b reads the row, which takes long, with the vhost's lock.)
+    *b.2.lock() = Some((kind::VHOST, "shop".into()));
+    let sleeps = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        b.0.suspend_vhost("shop").await
+    };
+    let changes = meta.changes_since(b.1).await.unwrap().0;
+    let (_, slept) = tokio::join!(b.0.apply_changes(changes), sleeps);
+    assert!(!slept && b.vhost_info("shop").is_none());
+}
+
+/// Whoever asks for a vhost, or for its end, may not wait for it: it's done all the same.
+#[tokio::test(start_paused = true)]
+async fn nobody_has_to_wait_for_a_vhosts_making_or_end() {
+    let meta = MemMeta::new();
+    let a = Node::start(&meta).await;
+    // (Each answer about a row takes 5 ms: the first, and the second.)
+    assert!(tokio::time::timeout(Duration::from_millis(2), a.make_vhost(named("shop"), None)).await.is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let shop = a.vhost("shop").unwrap();
+    assert!(row(&meta, "shop").await["deleting"].is_null());
+    queue(&shop, "jobs").await;
+    assert!(tokio::time::timeout(Duration::from_millis(7), a.delete_vhost("shop")).await.is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((row(&meta, "shop").await, a.vhost_info("shop").is_none()), (Value::Null, true));
+}
+
+/// Whoever made a vhost came only half way: what the last one of that name has left behind may still be there. No node has it, and
+/// after a while it's deleted.
+#[tokio::test(start_paused = true)]
+async fn a_vhost_that_is_half_made_is_nobodys() {
     let meta = MemMeta::new();
     let (a, mut b) = (Node::start(&meta).await, Node::start(&meta).await);
-    let (first, _) = a.make_vhost(named("shop"), None).await.unwrap();
-    queue(&first, "jobs").await;
-    queue(&first, "old").await;
-    b.follow().await;
-    let had = b.vhost("shop").unwrap();
-    send(&had, "jobs").await;
+    a.make_vhost(named("shop"), None).await.unwrap();
+    let mut half = row(&meta, "shop").await;
     a.delete_vhost("shop").await.unwrap();
-    let (second, new) = a.make_vhost(named("shop"), None).await.unwrap();
-    assert!(new);
-    queue(&second, "jobs").await;
-    a.set_permission("shop", "guest", Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
     b.follow().await;
-    let has = b.vhost("shop").unwrap();
-    assert!(!Arc::ptr_eq(&had, &has));
-    assert_eq!((b.id("shop"), has.queues().len()), (a.id("shop"), 1));
-    let jobs = has.queue("jobs").unwrap();
-    assert_eq!((jobs.shared.messages(), &jobs.meta.generation), (0, &second.queue("jobs").unwrap().meta.generation));
-    assert!(b.permission("shop", "guest").is_some(), "what was given for the second one is there");
+    half["deleting"] = half["made_at"].clone();
+    meta.put(kind::VHOST, "shop", &half).await.unwrap();
+    meta.put(kind::PERMISSION, &key(&["shop", "ann"]), &json!({ "configure": "", "write": "", "read": ".*" })).await.unwrap();
+    b.follow().await;
+    let c = Node::start(&meta).await;
+    assert!(b.vhost_info("shop").is_none() && c.vhost_info("shop").is_none());
+    assert_eq!(a.make_vhost(named("shop"), None).await.err().unwrap().code, RESOURCE_LOCKED);
+    tokio::time::sleep(Duration::from_secs(360)).await;
+    assert_eq!((row(&meta, "shop").await, meta.list_vhost(kind::PERMISSION, "shop").await.unwrap().len()), (Value::Null, 0));
 }
 
 /// Rows that are still there when the vhost they were for is long gone (a client declared something at the last moment): the next one of
@@ -257,8 +338,9 @@ async fn a_deletion_that_is_cut_short_is_ended_by_another_node() {
     let mut marked = row(&meta, "shop").await;
     marked["deleting"] = 1.into();
     meta.put(kind::VHOST, "shop", &marked).await.unwrap();
+    drop((a, b));
     let c = Node::start(&meta).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(360)).await;
     assert_eq!((row(&meta, "shop").await, c.vhost("shop").is_none()), (Value::Null, true));
 }
 
@@ -313,7 +395,7 @@ async fn names_with_the_keys_separator_are_names_like_others() {
     let has = |n: &Node, vhost: &str| {
         let Some(vh) = n.vhost(vhost) else { return [false; 6] };
         let bound = vh.bindings().iter().any(|b| b.source == "x\u{1e}\u{1f}" && b.dest == Dest::queue("q\u{1f}q") && b.routing_key == "x\u{1f}y");
-        let policy = n.policies(Some(vhost)).iter().any(|p| p.name == "p\u{1f}");
+        let policy = n.policies.read().iter().any(|p| p.vhost == vhost && p.name == "p\u{1f}");
         [vh.queue("q\u{1f}q").is_some() && vh.queues().len() == 1, vh.exchange("x\u{1e}\u{1f}").is_some(), bound, n.permission(vhost, "u\u{1e}s").is_some(), policy, n.parameter("c", vhost, "n\u{1f}").is_some()]
     };
     for (node, n) in [("a", &a), ("b", &b), ("c", &c)] {

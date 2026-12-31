@@ -104,6 +104,11 @@ impl Picture {
         self.state.lock().missed.get_mut(&(kind.into(), key.into())).is_some_and(|m| !std::mem::replace(&mut m.unfit, true))
     }
 
+    /// Whether this change is still to be applied.
+    pub(crate) fn waits_for(&self, change: &(String, String)) -> bool {
+        self.state.lock().missed.contains_key(change)
+    }
+
     pub(crate) fn wrote(&self, version: i64) {
         self.wrote.fetch_max(version.max(0) as u64, Ordering::AcqRel);
     }

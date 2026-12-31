@@ -50,9 +50,16 @@ pub struct VHostInfo {
     /// In ms since 1970, if that's known.
     #[serde(default)]
     pub made_at: Option<u64>,
-    /// Since when it's being deleted.
+    /// Since when it's being deleted. One that's being made has this too until it's done, the same as `made_at`: it's nobody's yet, and if
+    /// whoever makes it doesn't come so far it's deleted again.
     #[serde(default)]
     pub deleting: Option<u64>,
+}
+
+impl VHostInfo {
+    pub(crate) fn is_being_made(&self) -> bool {
+        self.deleting.is_some() && self.deleting == self.made_at
+    }
 }
 
 /// [`VHostInfo::made_by`]: a request with roll's own operator token.
@@ -1703,14 +1710,20 @@ impl VHost {
     }
 
     /// Delete everything (the vhost is being deleted).
-    pub async fn destroy(&self) {
+    /// Delete all queues, and what delayed exchanges hold that were declared before `version`.
+    pub(crate) async fn destroy(&self, version: i64) {
         for q in self.queues() {
             let _ = self.delete_queue(&q.meta.name.clone(), false, false, None).await;
         }
         // Their rows first: they look whether they're really deleted.
         let delayed: Vec<String> = self.delayed.lock().keys().cloned().collect();
         for name in delayed {
-            let _ = self.broker().meta.delete(kind::EXCHANGE, &meta::key(&[&self.name, &name])).await;
+            let (meta, key) = (&self.broker().meta, meta::key(&[&self.name, &name]));
+            if let Ok(Some((_, at))) = meta.get_versioned(kind::EXCHANGE, &key).await
+                && at < version
+            {
+                let _ = meta.delete_at(kind::EXCHANGE, &key, at).await;
+            }
         }
         self.forget_delayed();
     }
