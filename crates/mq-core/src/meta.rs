@@ -23,6 +23,10 @@ pub mod kind {
     pub const PARAMETER: &str = "parameter";
     pub const GLOBAL_PARAMETER: &str = "global_parameter";
     pub const STREAM_OFFSET: &str = "stream_offset";
+    /// The last number of a stream's named publisher (mq-stream's).
+    pub const STREAM_PUBLISHER: &str = "stream_publisher";
+    /// A retained message (mq-mqtt's).
+    pub const MQTT_RETAINED: &str = "mqtt_retained";
     pub const TOKEN: &str = "token";
     pub const WEBHOOK: &str = "webhook";
     pub const DELAYED: &str = "delayed";

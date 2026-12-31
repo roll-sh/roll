@@ -205,6 +205,9 @@ async fn a_new_vhost_has_nothing_that_an_earlier_one_left_behind() {
             (kind::PARAMETER, key(&["shovel", vhost, "s"]), json!({})),
             (kind::WEBHOOK, key(&[vhost, "hook"]), hook),
             (kind::TOKEN, format!("token of {vhost}"), json!({ "vhost": vhost, "user": "ann" })),
+            (kind::STREAM_OFFSET, key(&[vhost, "s", "reader"]), json!({ "offset": 7 })),
+            (kind::STREAM_PUBLISHER, key(&[vhost, "s", "writer"]), json!({ "sequence": 7 })),
+            (kind::MQTT_RETAINED, key(&[vhost, "a/b"]), json!({ "vhost": vhost, "topic": "a/b" })),
         ]
     };
     let left = async |vhost: &str| {
@@ -220,13 +223,13 @@ async fn a_new_vhost_has_nothing_that_an_earlier_one_left_behind() {
         }
     }
     a.make_vhost(named("shop"), None).await.unwrap();
-    assert_eq!((left("shop").await, left("shop2").await), (0, 5));
+    assert_eq!((left("shop").await, left("shop2").await), (0, 8));
     // Its own go with it.
     for (kind, key, row) in rows("shop") {
         meta.put(kind, &key, &row).await.unwrap();
     }
     a.delete_vhost("shop").await.unwrap();
-    assert_eq!((left("shop").await, left("shop2").await), (0, 5));
+    assert_eq!((left("shop").await, left("shop2").await), (0, 8));
 }
 
 /// While a vhost is being deleted nobody deletes, changes or makes it. If whoever does it is gone, another node ends it after a while.

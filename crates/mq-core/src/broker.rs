@@ -951,7 +951,8 @@ impl Broker {
     async fn clear_rows(&self, vhost: &str, version: i64) -> anyhow::Result<()> {
         let m = &self.meta;
         let mut rows = Vec::new();
-        for k in [kind::EXCHANGE, kind::QUEUE, kind::BINDING, kind::PERMISSION, kind::TOPIC_PERMISSION, kind::POLICY, kind::OPERATOR_POLICY, kind::WEBHOOK] {
+        let topology = [kind::EXCHANGE, kind::QUEUE, kind::BINDING, kind::PERMISSION, kind::TOPIC_PERMISSION, kind::POLICY, kind::OPERATOR_POLICY];
+        for k in topology.into_iter().chain([kind::WEBHOOK, kind::STREAM_OFFSET, kind::STREAM_PUBLISHER, kind::MQTT_RETAINED]) {
             rows.extend(m.list_vhost(k, vhost).await?.into_iter().map(|(key, _)| (k, key)));
         }
         rows.extend(m.list(kind::PARAMETER).await?.into_iter().filter(|(key, _)| meta::split_key(key).get(1) == Some(&vhost)).map(|(key, _)| (kind::PARAMETER, key)));
