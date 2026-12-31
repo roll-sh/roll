@@ -5,7 +5,7 @@ use crate::auth::{Access, DEFAULT_EXCHANGE, Permission, RegexCache, TopicPermiss
 use crate::error::{ACCESS_REFUSED, AmqpError, INTERNAL_ERROR, NOT_ALLOWED, Result};
 use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind};
 use crate::log::LogStore;
-use crate::meta::{self, MetaStore, kind};
+use crate::meta::{self, Change, MetaStore, kind};
 use crate::picture::Picture;
 use crate::policy::{self, Policy};
 use crate::queue::{ChannelId, ConnId, unopened};
@@ -82,6 +82,8 @@ const RECOVER_PARALLEL: usize = 32;
 
 /// After that long in vain the other changes are left for the next time.
 const IN_VAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// After so many tries nobody waits any more for a row that can't be applied.
+const UNFIT_AFTER: u32 = 3;
 /// Whoever wakes a vhost waits that long for the changes that came in meanwhile.
 const APPLIED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -156,8 +158,13 @@ impl Work {
     async fn apply(&self, change: &(String, String), last: u64, bindings: &mut Bindings) -> bool {
         let ((kind, key), picture) = (change, &self.b.picture);
         if let Err(e) = self.b.apply(kind, key, bindings).await {
-            if picture.miss(kind, key, true) == 1 {
+            let tries = picture.miss(kind, key, true);
+            if tries == 1 {
                 warn!(%kind, %key, error = %e, "a metadata change can't be applied yet; trying again");
+            }
+            // The row was read, and this version can't do anything with it.
+            if tries >= UNFIT_AFTER && e.is::<AmqpError>() && picture.is_unfit(kind, key) {
+                error!(%kind, %key, error = %e, "a metadata row can't be applied; messages go on without it");
             }
             return false;
         }
@@ -363,6 +370,8 @@ pub struct Broker {
     pub draining: AtomicBool,
     /// Signalled when draining starts.
     pub drain_started: Notify,
+    /// What delayed exchanges hold is run one at a time per log.
+    delayed_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Where queues run in a cluster (`None`: all local).
     placement: RwLock<Option<Arc<dyn crate::cluster::Placement>>>,
     /// Background loops park on this while the broker is quiet (see [`Broker::is_quiet`]).
@@ -429,6 +438,7 @@ impl Broker {
             asleep: RwLock::default(),
             waking: Mutex::default(),
             picture: Arc::default(),
+            delayed_turns: Mutex::default(),
             wake_locks: Mutex::default(),
             users: RwLock::default(),
             permissions: RwLock::default(),
@@ -586,7 +596,7 @@ impl Broker {
             let kind_name = v["type"].as_str().unwrap_or("direct");
             let Ok(kind) = ExchangeKind::parse(kind_name, &args) else { continue };
             if matches!(kind, ExchangeKind::Delayed(_)) {
-                delayed.push(name.to_string());
+                delayed.push((name.to_string(), meta::generation_of(&v).to_string()));
             }
             vh.restore_exchange(Exchange::new(
                 name,
@@ -597,8 +607,8 @@ impl Broker {
                 args,
             ));
         }
-        for name in delayed {
-            vh.restore_delayed(&name).await?;
+        for (name, generation) in delayed {
+            vh.start_delayed(&name, true, &generation);
         }
         // Queues open their logs in parallel: waking a vhost costs about one log open, not one
         // per queue.
@@ -1211,8 +1221,11 @@ impl Broker {
         let in_scope = |vh: &str| only_vhost.is_none_or(|x| x == vh);
         let m = &self.meta;
         let mut exchanges = Vec::new();
-        for (_, v) in m.list(kind::EXCHANGE).await? {
+        for (_, mut v) in m.list(kind::EXCHANGE).await? {
             if in_scope(v["vhost"].as_str().unwrap_or("")) {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("generation");
+                }
                 exchanges.push(v);
             }
         }
@@ -1563,12 +1576,12 @@ impl Broker {
         self.placement.read().clone()
     }
 
-    /// Apply what other nodes changed (kind and key, oldest first), and try again what failed
+    /// Apply what other nodes changed (oldest first; the rows are read when it's done), and try again what failed
     /// earlier. Each vhost's changes are gone through by themselves: none waits for another's. This doesn't wait for any.
-    pub fn take_changes(self: &Arc<Self>, new: Vec<(String, String)>) {
+    pub fn take_changes(self: &Arc<Self>, new: Vec<Change>) {
         // Kept until it's applied: whoever does that here may be gone before it's through.
-        for (kind, key) in &new {
-            self.picture.miss(kind, key, false);
+        for c in &new {
+            self.picture.note(&c.kind, &c.key, c.version.max(0) as u64, false);
         }
         for of in self.picture.start_on() {
             tokio::spawn(Work { b: self.clone(), of, at: None, ended: false }.run());
@@ -1576,8 +1589,14 @@ impl Broker {
         self.picture.passed();
     }
 
+    pub(crate) fn delayed_turn(&self, log: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.delayed_turns.lock();
+        turns.retain(|_, t| Arc::strong_count(t) > 1);
+        turns.entry(log.into()).or_default().clone()
+    }
+
     /// [`Broker::take_changes`], and wait until each was tried.
-    pub async fn apply_changes(self: &Arc<Self>, new: Vec<(String, String)>) {
+    pub async fn apply_changes(self: &Arc<Self>, new: Vec<Change>) {
         self.take_changes(new);
         self.picture.at_rest(|w| w.is_empty()).await;
     }
@@ -1659,6 +1678,7 @@ impl Broker {
                                 p.forget(key, &q.meta.name);
                             }
                         }
+                        vh.forget_delayed();
                         self.permissions.write().retain(|(v, _), _| v != key);
                         self.topic_permissions.write().retain(|(v, _), _| v != key);
                         self.policies.write().retain(|p| p.vhost != key);
@@ -1742,16 +1762,20 @@ impl Broker {
                         let args = FieldTable::from_json(&v["arguments"]);
                         let kind = ExchangeKind::parse(v["type"].as_str().unwrap_or("direct"), &args)?;
                         let delayed = matches!(kind, ExchangeKind::Delayed(_));
+                        let generation = meta::generation_of(&v);
                         let bindings = bindings.of(self, &vh, |b| b.source == name).await?;
-                        if vh.exchange(name).is_none() {
+                        let other = vh.is_other_exchange(name, &kind, generation);
+                        if vh.exchange(name).is_none() || other {
                             let auto_delete = v["auto_delete"].as_bool().unwrap_or(false);
                             let internal = v["internal"].as_bool().unwrap_or(false);
                             vh.restore_exchange(Exchange::new(name, kind, true, auto_delete, internal, args));
                         }
                         // Those that came while the exchange wasn't here had nothing to hold on to.
                         bindings.into_iter().for_each(|b| vh.restore_binding(b));
-                        if delayed && !vh.has_delayed(name) {
-                            vh.restore_delayed(name).await?;
+                        if delayed {
+                            vh.start_delayed(name, true, generation);
+                        } else if other {
+                            vh.end_delayed(name);
                         }
                     }
                     None => vh.forget_exchange(name),

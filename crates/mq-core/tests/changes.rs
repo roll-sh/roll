@@ -142,7 +142,7 @@ impl Nodes {
     /// What `mq-cluster` does with the feed.
     async fn follow(&mut self) {
         let (changes, latest) = self.meta.changes_since(self.from).await.unwrap();
-        self.b.apply_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect()).await;
+        self.b.apply_changes(changes).await;
         self.from = latest;
     }
 
@@ -277,7 +277,7 @@ async fn a_change_that_came_while_the_vhost_woke_up_is_tried_again() {
     queue(&there, "jobs").await;
     bind(&there, "all", "jobs").await;
     let changes = meta.changes_since(from).await.unwrap().0;
-    b.apply_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect()).await;
+    b.apply_changes(changes).await;
     meta.fail("get", kind::BINDING, "jobs", 1);
     meta.fail("get", kind::QUEUE, "jobs", 1);
     let here = waking.await.unwrap();
@@ -320,14 +320,15 @@ impl LogStore for Logs {
 /// on at once.
 #[tokio::test(start_paused = true)]
 async fn a_delayed_exchange_whose_log_opens_later_delays() {
-    let logs = Arc::new(Logs { all: MemStore::new(), slow: "none", fails: Mutex::new(("d/", 1)) });
-    let mut n = Nodes::start_with(logs).await;
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "none", fails: Mutex::new(("d/", usize::MAX)) });
+    let mut n = Nodes::start_with(logs.clone()).await;
     exchange(&n.there, "later", "x-delayed-message").await;
     queue(&n.there, "jobs").await;
     bind(&n.there, "later", "jobs").await;
     n.follow().await;
     assert!(!publish(&n.here, "later", Some(5_000)).await.1);
     assert_eq!(n.here.queue("jobs").unwrap().shared.messages(), 0);
+    logs.fails.lock().1 = 0;
     n.settle().await;
     assert!(publish(&n.here, "later", Some(5_000)).await.1);
 }
@@ -515,7 +516,7 @@ async fn a_deletion_the_metadata_does_not_answer_is_not_confirmed() {
 /// What `mq-cluster` does with the feed: it goes on reading while changes are applied.
 fn take(n: &mut Nodes, changes: Vec<Change>) {
     n.from = changes.last().map_or(n.from, |c| c.version);
-    n.b.take_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect());
+    n.b.take_changes(changes);
 }
 
 async fn new(n: &Nodes) -> Vec<Change> {

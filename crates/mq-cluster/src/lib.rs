@@ -31,7 +31,7 @@ use mq_core::cluster::{Placement, QueueStart};
 use mq_core::log::LogStore;
 use mq_core::meta::MetaStore;
 use mq_core::queue::stream::{ChunkSubscription, NativePublish};
-use mq_core::queue::{ConfirmTicket, ConsumerSpec, Outcome, PublishResult, QueueCmd, QueueRef, QueueShared};
+use mq_core::queue::{ConfirmTicket, ConsumerSpec, Outcome, Passed, PublishResult, QueueCmd, QueueRef, QueueShared};
 use mq_core::{AmqpError, Broker, FieldTable, Message};
 use parking_lot::{Mutex, RwLock};
 use roll_cluster::{Guard, Ownership, Route};
@@ -147,6 +147,17 @@ pub fn queue_key(vhost: &str, name: &str, partition: u32) -> String {
         0 => format!("{KEY_PREFIX}{}/{}", escape(vhost), escape(name)),
         p => format!("{KEY_PREFIX}{}/{}#{p}", escape(vhost), escape(name)),
     }
+}
+
+/// The lease of what a delayed exchange holds: `mq:<vhost>//<exchange>`. No queue's looks like that.
+pub fn exchange_key(vhost: &str, exchange: &str) -> String {
+    format!("{KEY_PREFIX}{}//{}", escape(vhost), escape(exchange))
+}
+
+/// `(vhost, exchange)` of an [`exchange_key`].
+fn parse_exchange_key(key: &str) -> Option<(String, String)> {
+    let (vhost, exchange) = key.strip_prefix(KEY_PREFIX)?.split_once("//")?;
+    Some((unescape(vhost)?, unescape(exchange)?))
 }
 
 /// `(vhost, queue, partition)` of a [`queue_key`].
@@ -277,6 +288,16 @@ impl Cluster {
         }
     }
 
+    /// The version of the metadata that this node's clients may count on: what they changed here counts at once.
+    pub(crate) fn seen(&self) -> u64 {
+        self.version.load(Ordering::Acquire).max(self.broker().map_or(0, |b| b.picture.last_written()))
+    }
+
+    /// Whether this node has followed the metadata of the vhost up to there.
+    pub(crate) fn knows(&self, vhost: &str, seen: u64) -> bool {
+        self.version.load(Ordering::Acquire) >= seen && self.broker().is_some_and(|b| !b.picture.lacks(vhost, seen))
+    }
+
     /// Queues this node runs.
     pub fn owned_count(&self) -> usize {
         self.owned.read().len()
@@ -372,7 +393,9 @@ impl Cluster {
         if self.routers.read().get(key).is_some_and(|r| r.ctl.send(Ctl::Retarget).is_ok()) {
             return;
         }
-        let Some((vhost, name, _)) = parse_key(key) else { return };
+        use mq_core::meta::kind;
+        let row = parse_exchange_key(key).map(|(v, n)| (kind::EXCHANGE, v, n)).or_else(|| parse_key(key).map(|(v, n, _)| (kind::QUEUE, v, n)));
+        let Some((kind, vhost, name)) = row else { return };
         let Some(broker) = self.broker() else { return };
         let (c, key) = (self.clone(), key.to_string());
         tokio::spawn(async move {
@@ -382,7 +405,7 @@ impl Cluster {
             }
             // Deleted queues only: a queue's log refuses lease epochs older than its last owner's,
             // and a deleted lease starts over at 1 (a new queue of that name has a new log).
-            if let Ok(None) = c.meta.get(mq_core::meta::kind::QUEUE, &mq_core::meta::key(&[&vhost, &name])).await {
+            if let Ok(None) = c.meta.get(kind, &mq_core::meta::key(&[&vhost, &name])).await {
                 debug!(queue = %key, "giving up the lease of a deleted queue");
                 c.nodes.retire(&key);
             }
@@ -460,7 +483,7 @@ impl Cluster {
             };
             // Those that fail stay with the broker, which tries them again the next time.
             if missed || !changes.is_empty() {
-                broker.take_changes(changes.into_iter().map(|ch| (ch.kind, ch.key)).collect());
+                broker.take_changes(changes);
             }
             self.version.store(latest.max(from) as u64, Ordering::Release);
         }
@@ -684,7 +707,7 @@ impl Cluster {
         let q = owned.inner.clone();
         let reply = conn.clone();
         match req {
-            Req::Publish { wait, confirm, passed, .. } => {
+            Req::Publish { wait, confirm, passed, seen, generation, .. } => {
                 let Some(mut b) = blobs.into_iter().next() else { return };
                 let Ok(msg) = Message::decode(&mut b) else {
                     conn.reply(rpc::err_frame(id, &AmqpError::command_invalid("bad message")));
@@ -697,7 +720,8 @@ impl Cluster {
                     })
                 });
                 let (rtx, rrx) = oneshot::channel();
-                if q.send(QueueCmd::Publish { msg: Arc::new(msg), confirm: ticket, reply: wait.then_some(rtx), passed: rpc::number_in(passed) }).await.is_err() {
+                let passed = rpc::number_in(passed).map(|p| Box::new(Passed { seen: seen.unwrap_or(p.seen), generation, ..*p }));
+                if q.send(QueueCmd::Publish { msg: Arc::new(msg), confirm: ticket, reply: wait.then_some(rtx), passed }).await.is_err() {
                     conn.reply(rpc::moved_frame(id));
                     return;
                 }
@@ -999,7 +1023,10 @@ struct ClusterPlacement(Arc<Cluster>);
 impl Placement for ClusterPlacement {
     async fn start(&self, start: QueueStart) -> mq_core::Result<QueueRef> {
         let c = &self.0;
-        let key = queue_key(&start.meta.vhost, &start.meta.name, start.partition);
+        let key = match start.delayed {
+            Some(_) => exchange_key(&start.meta.vhost, &start.meta.name),
+            None => queue_key(&start.meta.vhost, &start.meta.name, start.partition),
+        };
         // It stays there until it has ended, for whoever starts the queue should this be given up.
         let old = c.routers.read().get(&key).cloned();
         if let Some(old) = old {
@@ -1024,6 +1051,19 @@ impl Placement for ClusterPlacement {
         for (_, r) in self.0.routers.read().iter().filter(|(k, _)| **k == key || k.starts_with(&parts)) {
             let _ = r.ctl.send(Ctl::Renamed(generation.into()));
         }
+    }
+
+    fn forget_delayed(&self, vhost: &str, exchange: &str) {
+        let gone = self.0.routers.write().remove(&exchange_key(vhost, exchange));
+        if let Some(r) = gone {
+            r.shared.gone();
+            let _ = r.ctl.send(Ctl::Forget { deleted: true });
+            r.shared.give_up();
+        }
+    }
+
+    fn runs_delayed(&self, vhost: &str, exchange: &str) -> bool {
+        self.0.owned.read().contains_key(&exchange_key(vhost, exchange))
     }
 
     fn forget(&self, vhost: &str, name: &str) {

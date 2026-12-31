@@ -9,7 +9,7 @@ pub mod config;
 pub mod engine;
 pub mod letters;
 pub mod partitioned;
-mod passed;
+pub(crate) mod passed;
 pub mod stream;
 pub(crate) mod unopened;
 

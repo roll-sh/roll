@@ -35,6 +35,18 @@ pub trait QueueHost: Send + Sync + 'static {
     fn gate(&self) -> Gate {
         Gate::default()
     }
+    /// Whether it's still this node that runs it.
+    fn owns(&self) -> bool {
+        true
+    }
+    /// How far this node's clients may know the metadata, as a version, and whether what runs here goes by at
+    /// least that.
+    fn seen(&self) -> u64 {
+        0
+    }
+    fn knows(&self, _seen: u64) -> bool {
+        true
+    }
     /// How fast they may be.
     fn pace(&self) -> Arc<Pace> {
         Arc::default()
@@ -1961,7 +1973,7 @@ mod tests {
     }
 
     fn number(n: u64, open: u64) -> Option<Box<Passed>> {
-        Some(Box::new(Passed { number: Number { from: 9, n, open }, held: None }))
+        Some(Box::new(Passed { number: Number { from: 9, n, open }, held: None, seen: 0, generation: String::new() }))
     }
 
     async fn passed_on(q: &QueueRef, msg: MessageRef, passed: Option<Box<Passed>>) -> PublishResult {
