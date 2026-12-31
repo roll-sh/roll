@@ -836,6 +836,9 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   it up until they are told again, so several together can go past it, each by as much as was left. A large statement
   that was refused counts until its transaction is over, or idle for ten minutes: until then others may be refused too early. (Not
   bound by this, but by what an account may have with its history: a branch that writes over what it shares with its parent. Its size stays.)
+- An account's limits hold for a database from its first statement. If its project went to another account while a MySQL database slept,
+  and nobody has heard of that when it's opened, the old account's hold for up to about a minute and a half more, never none
+  (`Stored::room` in `mysql-control/src/engine.rs`).
 
 ## Bills and the spend cap
 
