@@ -591,7 +591,7 @@ mod tests {
     /// A Postgres client with two queries under way gets both answers, whether they came together or one after the other.
     #[tokio::test(start_paused = true)]
     async fn a_postgres_client_with_two_queries_gets_both_answers() {
-        const QUERY: &[u8] = b"Q\0\0\0\x0aCOMMIT\0";
+        const QUERY: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
         for together in [true, false] {
             let drain = Drain::new();
             let (mut io, mut client, _) = pair_of(&drain, Ends::Postgres);
