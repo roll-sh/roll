@@ -9589,7 +9589,7 @@ impl Binder<'_, '_> {
         let creating = std::mem::take(&mut self.creating);
         let r = self.asking(fdef.sql_body.is_none() || creating, |b| {
             if by_statement && b.body_writes_ruled_table(fdef) {
-                b.bind_statement(&body)
+                b.bind_statement_within(&body)
                     .map(|bq| ((*bq.plan).clone(), bq.cols.to_vec()))
             } else {
                 // (A statement planned on its own, a SQL function's: its command.)

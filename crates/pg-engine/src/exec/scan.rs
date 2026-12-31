@@ -7641,8 +7641,16 @@ impl ScanNode {
             }
             // (Rows nothing reads in order come as stored: no page is pruned as the scan
             // reaches it.)
-            reordered = !computed.any_order && !super::sizing::heap_scan_splits(&p.table, p.sys, ctx);
-            self.in_order = Some(!reordered);
+            // (Nor for an aggregation that shows no order of its rows: exact aggregates of plain
+            // columns, under comparisons that can't raise: which row's error comes first would
+            // show it. `in_order` says how they are: the serial path goes by it when this one
+            // declines below.)
+            let splits = super::sizing::heap_scan_splits(&p.table, p.sys, ctx);
+            let shows_none = stages.is_empty()
+                && spec.as_ref().is_some_and(|s| s.shows_no_order())
+                && p.filter.as_ref().is_none_or(|_| filter.as_ref().is_some_and(super::kernel::StoredCmps::exact_covers));
+            reordered = !splits && !computed.any_order && !shows_none;
+            self.in_order = Some(splits);
         } else {
             // A table too big to model whose rows went in out of key order, every one placed
             // (`EstOrder::Placed`): a scan whose rows' order is seen reads them in heap order,

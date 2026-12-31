@@ -474,7 +474,7 @@ fn plain_cursor_restarts_after_own_current_writes() {
     }
 }
 
-/// What an index's page model takes (`ginsim::MODEL_BYTES`) has a limit whatever the values are: elements longer than a page, compressible and not, more keys than
+/// What an index's page model takes (`ginsim::model_bytes`) has a limit whatever the values are: elements longer than a page, compressible and not, more keys than
 /// fit, and rows much longer decompressed than stored. The index is built all the same, or refused as in PostgreSQL.
 #[test]
 fn index_models_keep_to_their_limit() {

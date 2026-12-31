@@ -2271,6 +2271,7 @@ impl Session {
             // (Only prepared: a STABLE function the planner would run for an estimate
             // waits for the planning of an execution, as the PL/pgSQL calls it folds do.)
             ctx.defer_estimates(defer_procs);
+            let _own = ctx.own_planning();
             let bound = if keep_unplanned {
                 b.keep_site = true;
                 litplan::analyzed_bound(b.analyze_statement(stmt)?, ctx)

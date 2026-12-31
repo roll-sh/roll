@@ -1717,6 +1717,95 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+/// A build that reads the rows by itself keeps no more of them than its share of
+/// maintenance_work_mem: its entries, a btree's measure keys and a unique index's keys go through
+/// sorted runs. The same indexes, pg_class numbers and unique errors as from memory: expressions,
+/// predicates, INCLUDE, DESC, collations, long values, a hash index, REINDEX, and entries that
+/// can't go in as a run (a savepoint is open).
+#[test]
+fn serial_builds_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             CREATE TABLE sb (id int NOT NULL, a int, t text, u text COLLATE ci, c char(9), n numeric);
+             INSERT INTO sb SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE g % 211 END, md5(g::text) || CASE WHEN g % 1500 = 0 THEN repeat('long ', 15000) ELSE '' END, CASE WHEN g % 2 = 0 THEN 'Ab' ELSE 'aB' END || g / 3, 'c' || g % 40, g / 7.0 FROM generate_series(1, 6000) g;
+             VACUUM sb;
+             SET max_parallel_maintenance_workers = 0");
+        let builds = [
+            "CREATE UNIQUE INDEX sb_1 ON sb ((id * 2))",
+            "CREATE INDEX sb_2 ON sb ((a % 10), t)",
+            "CREATE INDEX sb_3 ON sb ((t || '-' || a)) INCLUDE (n) WHERE a > 5",
+            "CREATE INDEX sb_4 ON sb ((lower(u)) DESC NULLS LAST, id)",
+            "CREATE INDEX sb_5 ON sb (u, c)",
+            "CREATE INDEX sb_6 ON sb (t)",
+            "CREATE INDEX sb_7 ON sb USING hash ((id % 1000))",
+            "CREATE UNIQUE INDEX sb_8 ON sb (n, (a IS NULL))",
+            "CREATE INDEX sb_9 ON sb ((c || ''))",
+        ];
+        let queries = [
+            "SELECT count(*), sum(id) FROM sb WHERE id * 2 BETWEEN 100 AND 9000",
+            "SELECT a % 10, md5(t) FROM sb WHERE a % 10 = 3 AND t < '3' ORDER BY a % 10, t COLLATE \"C\", id",
+            "SELECT id FROM sb WHERE a > 5 AND t || '-' || a < '08' ORDER BY id",
+            "SELECT count(*), min(id) FROM sb WHERE lower(u) = 'ab77'",
+            "SELECT count(*), max(id) FROM sb WHERE u = 'AB500'",
+            "SELECT count(*), sum(length(t)) FROM sb WHERE t > 'a'",
+            "SELECT id FROM sb WHERE id % 1000 = 7 ORDER BY id",
+            "SELECT id, n FROM sb WHERE n < 3 AND a IS NOT NULL ORDER BY n, id",
+        ];
+        let bad = [
+            "CREATE UNIQUE INDEX sb_bad ON sb ((a % 10))",
+            "CREATE UNIQUE INDEX sb_bad ON sb (u)",
+            "CREATE UNIQUE INDEX sb_bad ON sb ((c || 'x'))",
+            "CREATE UNIQUE INDEX sb_bad ON sb ((CASE WHEN id < 5990 THEN id END)) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX sb_bad ON sb ((left(t, 1) || repeat('w', 40)))",
+        ];
+        let mut stats = Vec::new();
+        for (spill, savepoint) in [(None, false), (Some(4096), false), (Some(4096), true)] {
+            let spills = pg_engine::exec::parscan::index_build_spills();
+            let mut round = || {
+                if savepoint {
+                    run(&mut s, "BEGIN;\nSAVEPOINT a");
+                }
+                run(&mut s, &builds.join(";\n"));
+                if savepoint {
+                    run(&mut s, "COMMIT");
+                } else {
+                    run(&mut s, "REINDEX INDEX sb_2;\nREINDEX INDEX sb_4");
+                }
+                let mut got = Vec::new();
+                for q in queries {
+                    run(&mut s, "SET enable_seqscan = off");
+                    let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                    assert!(plan.contains("Index"), "{q}: {plan}");
+                    let by_index = rows(&mut s, q);
+                    run(&mut s, "RESET enable_seqscan;\nSET enable_indexscan = off;\nSET enable_indexonlyscan = off;\nSET enable_bitmapscan = off");
+                    assert_eq!(by_index, rows(&mut s, q), "{q}");
+                    run(&mut s, "RESET enable_bitmapscan;\nRESET enable_indexscan;\nRESET enable_indexonlyscan");
+                    got.push(by_index.join(" "));
+                }
+                got.extend(rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'sb\\_%' ORDER BY relname"));
+                for sql in bad {
+                    let e = s.query(sql).unwrap_err();
+                    assert!(e.message.contains("could not create unique index"), "{sql}: {e:?}");
+                    got.push(format!("{:?}", (e.code, e.message.clone(), e.detail.clone())));
+                }
+                stats.push(got);
+                run(&mut s, "DROP INDEX sb_1, sb_2, sb_3, sb_4, sb_5, sb_6, sb_7, sb_8, sb_9;\nVACUUM sb");
+            };
+            match spill {
+                Some(n) => pg_engine::exec::parscan::with_build_spill_bytes(n, round),
+                None => round(),
+            }
+            let spilled = pg_engine::exec::parscan::index_build_spills() - spills;
+            assert_eq!(spilled > 100, spill.is_some(), "{spilled} runs spilled");
+        }
+        assert_eq!(stats[0], stats[1]);
+        assert_eq!(stats[0], stats[2]);
+    });
+}
+
 /// An outer sink can already be open when a nested operation starts a
 /// subtransaction. Both fresh-write entry points must honor its rollback,
 /// including across a spill. A released subtransaction keeps its writes.
