@@ -78,9 +78,8 @@ impl Grouping {
             budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Held::new(Charge::new(budget)), groups: Vec::new(),
             charge: Charge::new(budget), seen: Charge::new(budget), beyond: None, cut_at: 0, level: 0, later: None, pieces: Vec::new(), out: None,
         };
-        // Without GROUP BY there is one group, of no rows too.
+        // Without GROUP BY there is one group, of no rows too. Nobody looks for it by a key.
         if keys.is_empty() {
-            g.by_key.insert(Vec::new(), 0);
             g.groups.push((0, vec![], aggregates.iter().map(Collected::new).collect()));
         }
         g
@@ -88,7 +87,8 @@ impl Grouping {
 
     /// A row: its key's values, and for each aggregate its arguments and what it orders by.
     pub async fn add(&mut self, key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
-        let (mut bytes, mut late) = (row_key(&key, &self.keys)?, Vec::new());
+        let mut late = Vec::new();
+        let mut bytes = if self.keys.is_empty() { Vec::new() } else { row_key(&key, &self.keys)? };
         if self.rollup {
             for level in (0..self.keys.len()).rev() {
                 let mut shorter = key.clone();
@@ -188,8 +188,9 @@ impl Grouping {
 
     #[allow(clippy::too_many_arguments, reason = "a row and where it goes")]
     fn put(&mut self, level: usize, bytes: Vec<u8>, mut key: Row, args: Vec<Row>, aggregates: &[Aggregate], late: &mut Vec<Late>, env: &mut Env) -> Result<()> {
-        let at = match self.by_key.get(&bytes) {
-            Some(at) => *at,
+        let known = if self.keys.is_empty() { Some(0) } else { self.by_key.get(&bytes).copied() };
+        let at = match known {
+            Some(at) => at,
             None => {
                 self.charge.keep(&mut key)?;
                 self.charge.add(aggregates.len() * size_of::<Collected>())?;
