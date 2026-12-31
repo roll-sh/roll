@@ -30,7 +30,7 @@ test("what somebody picks is built, opened to play with, and asleep once it's cl
   fireEvent.click(site.getByRole("button", { name: "Save me a loaf" }));
   expect(site.getByRole("list")).toHaveTextContent("313Sam");
   fireEvent.click(site.getByRole("button", { name: "Close the website" }));
-  expect(screen.getByRole("button", { name: /A waiting list/ })).toHaveTextContent("free asleep");
+  expect(screen.getByRole("button", { name: /A waiting list/ })).toHaveTextContent("Free asleep");
   fireEvent.click(screen.getByRole("button", { name: "Visit it" }));
   expect(screen.getByRole("group", { name: "web-bakery.up.roll.site" })).toBeVisible();
 });

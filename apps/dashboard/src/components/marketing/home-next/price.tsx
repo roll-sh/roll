@@ -142,7 +142,7 @@ function Counted({ hours }: { hours: number }) {
         />
         <Prices title={`Tests for ${CHANGES} changes`} of={CI.map(({ name, url, month }) => ({ name, url, cost: usd(month) }))} />
         <div className="space-y-2 text-[13px] leading-relaxed text-pretty text-muted">
-          <p>2 shared vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. USD list prices on Dec 22, 2026, before credits or plan fees. E2B and Daytona show compute only, before disk. CPU sharing and isolation vary.</p>
+          <p>2 shared vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. USD list prices on Dec 31, 2026, before credits or plan fees. The others show compute only, before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.</p>
           <p>
             Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
           </p>

@@ -7,6 +7,7 @@ import { AgentSetup } from "../agent-setup";
 import { CREW, CrewBot, CrewLand } from "../crew";
 import { WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
+import { OTHER_SANDBOXES, timesOurs } from "../other-sandboxes";
 import { OwnSystemMark, OwnSystemName } from "../system-marks";
 import { ASLEEP, FIRST, frame, LIVE, ORDERS, VIEW, type Order } from "./orders";
 import { Site } from "./sites";
@@ -21,7 +22,8 @@ type Playing = ReturnType<typeof useOrders>;
 
 /** A bot at its laptop, and on the front of its box what it would build for you. */
 function Seat({ seat, playing }: { seat: number; playing: Playing }) {
-  const { name } = CREW[seat];
+  const other = OTHER_SANDBOXES[seat];
+  const times = `${timesOurs(other.hourly)}×`;
   const { order, step, running } = playing;
   const asleep = step === ASLEEP;
   const on = seat === order;
@@ -35,8 +37,11 @@ function Seat({ seat, playing }: { seat: number; playing: Playing }) {
         <span className="min-w-0 flex-1">
           <span className="hn-ask">{ORDERS[seat].ask}</span>
           <span className="hn-rate">
-            <span className="max-sm:hidden">{name}’s sandbox, </span>
-            {asleep ? "free asleep" : <>{AWAKE}/h<span className="max-sm:hidden">our</span></>}
+            {asleep ? "Free asleep" : <>{AWAKE}/hour</>}
+            <span className={`block font-medium text-fg max-[379px]:hidden ${asleep ? "invisible" : ""}`}>
+              <span className="sm:hidden">{other.name}: {times} more</span>
+              <span className="max-sm:hidden">{times} less than {other.name}</span>
+            </span>
           </span>
         </span>
         <span aria-hidden className="hn-go"><ArrowUp className="size-3.5" strokeWidth={2} /></span>

@@ -4,11 +4,7 @@ import { SANDBOX_RATE } from "@/lib/marketing";
 // The home page's two comparisons (sandbox-price.tsx, ci-price.tsx), the same numbers for one shop's month.
 
 export const SANDBOX_HOUR = SANDBOX_RATE.running.price_usd;
-/** Published compute rates, 22 Dec 2026. A competitor's disk may cost extra. */
-export const SANDBOXES = [
-  { name: "E2B", hourly: (0.000028 + 0.000018) * 3600, url: "https://e2b.dev/pricing" },
-  { name: "Daytona", hourly: 2 * 0.0504 + 4 * 0.0162, url: "https://www.daytona.io/pricing" },
-];
+export { OTHER_SANDBOXES as SANDBOXES } from "../other-sandboxes";
 
 export const CHANGES = 100;
 // Minutes of testing one landed change took on roll's own repository, 18 to 22 Dec 2026
