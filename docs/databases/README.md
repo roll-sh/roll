@@ -571,7 +571,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   seconds before its first lock or change, and up to 30 at its commit, but no longer than 2 there when somebody waits for
   one of its locks or a table it used; for room in the log (64 MB on its way for all databases) up to 10. KILL ends each
   of these waits. Then it is rolled back with error 1041, which says so: that is how it's meant when more is committed at
-  once than storage takes in that time. An owner whose tables storage doesn't take fills only their own part: three of
+  once than storage takes in that time. Nothing of it is stored, and it can be sent again. (On a slow node that can happen to a
+  commit because of what other databases committed before.) An owner whose tables storage doesn't take fills only their own part: three of
   them leave half of the room for others' large commits, six none, and small commits still go on. What that costs, on a
   node of 8 GB with the largest commits that stay in memory, 7.5 MB each and one after the other (30 December 2026, in turns
   with a build without the bound): next to nothing, 8.7 s for 8.5 for an owner alone, and 40 at once were as fast, also while

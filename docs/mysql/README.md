@@ -548,7 +548,10 @@ up, so it ends without a word, whoever it is. And a customer in the same network
     rows each, four times, on a node that is empty otherwise (29 December 2026): 126 of 160 were answered with 60,000 numbers and 64
     of 160 with 100,000. When those who were refused asked again, all 34 were answered with 60,000 and 73 of 96 with 100,000. With
     triggers of up to 20,000 numbers nobody was refused. Functions with such lists that call one another do the same: of 20
-    connections with ten in one another 15 were answered.
+    connections with ten in one another 15 were answered. Measured again on 31 December, 40 connections at once, six rounds, so 240 in
+    all: with 100,000 numbers 91 were answered on a node that is empty otherwise, and 117 while others held 30 % of the node; with 60,000
+    numbers 122 while others held 40 %. With 5,000 and 20,000 numbers all were answered, also with 40 % held, and so were 40 connections
+    that each sent an IN list of 20,000 numbers.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
@@ -564,6 +567,14 @@ up, so it ends without a word, whoever it is. And a customer in the same network
   sent again. With 192 MB for the database, which only a node of 24 GB or more gives, that began between 90,000 and 100,000 conditions
   (`n <> 1 AND n <> 2 …`; 31 December 2026). With less memory, 96 MB
   on smaller nodes and down to 32 MB on small plans, it takes fewer; that wasn't measured.
+  Values that are sent take more than those in the text. These went through three times (31 December 2026):
+
+  | Memory of the database | Numbers in an IN list, as text | … prepared | Strings of 36 characters, as text | … prepared | Rows of ten columns, a prepared INSERT |
+  | --- | --- | --- | --- | --- | --- |
+  | 32 MB, a small plan's, with a user made by CREATE USER | 60,000 | 50,000 | 40,000 | 30,000 | 4,000 |
+  | 96 MB, with the database's own user, who may have 8 MB more | 160,000 | 65,000 | 80,000 | 65,000 | not measured |
+
+  With 32 MB, 60,000 prepared numbers, 50,000 strings as text, 40,000 prepared ones and 5,000 rows were refused with 1041.
 - What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
   goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
   37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
