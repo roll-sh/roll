@@ -130,7 +130,7 @@ impl Env {
                 let fd = std::os::fd::AsRawFd::as_raw_fd(&sock) as i64;
                 // Kept on its event loop, as the edge's TLS streams are.
                 async move {
-                    drain.until_closing(front.serve(redis_server::conn::Fixed(sock), peer, resp_addr, None, fd)).await;
+                    drain.until_closing(front.serve(redis_server::conn::Fixed(sock), peer, resp_addr, None, fd, None)).await;
                 }
             })
         };

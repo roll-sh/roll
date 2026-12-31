@@ -32,7 +32,7 @@ pub struct Config {
     pub max_request_bytes: usize,
     /// Pipelined requests per connection.
     pub max_in_flight: usize,
-    /// How long a connection has to sign in, its TLS handshake included (`sign_in.rs`).
+    /// How long a connection has to sign in, its TLS handshake included (`roll_sign_in`).
     pub sign_in_timeout: Duration,
     /// How many connections may be signing in at once.
     pub sign_in_places: usize,

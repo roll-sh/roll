@@ -9,7 +9,7 @@
 //! - Queue links consume from the upstream queue only while the local queue has consumers
 //!   and nothing ready for them.
 
-use crate::endpoint::{Control, Session};
+use crate::endpoint::{Control, HeldMessage, Session};
 use crate::pump::{AckMode, Out, Pump};
 use crate::shovel::{backoff, seconds, uris};
 use crate::status::{LinkStatus, State};
@@ -234,14 +234,18 @@ pub async fn run(broker: Arc<Broker>, key: LinkKey, def: UpstreamDef, status: Ar
             LinkKind::Exchange => run_exchange(&broker, &key, &def, &status, attempt).await,
             LinkKind::Queue => run_queue(&broker, &key, &def, &status, attempt).await,
         };
+        let held = r.as_ref().is_err_and(|e| e.is::<HeldMessage>());
         let reason = match r {
             Ok(()) => "link stopped".to_string(),
             Err(e) => format!("{e:#}"),
         };
         warn!(vhost = %key.vhost, local = %key.local, upstream = %key.upstream, error = %reason, "federation link failed");
+        if held {
+            status.hold();
+        }
         status.set(State::Terminated, Some(reason));
         status.set_connection(None);
-        if def.reconnect_delay.is_zero() {
+        if held || def.reconnect_delay.is_zero() {
             return;
         }
         if started.elapsed() > Duration::from_secs(30) {

@@ -22,6 +22,7 @@ kafka-protocol.workspace = true
 pg-storage.workspace = true
 roll-auth.workspace = true
 roll-cluster.workspace = true
+roll-sign-in.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -816,15 +816,7 @@ impl StorageNode {
     /// How long to wait before routing a request again, if `resp` says that no node could serve it
     /// now. `None` for any other answer, or once [`Self::patience`] ran out.
     fn again(&self, resp: &Response, deadline: &mut Option<Instant>) -> Option<Duration> {
-        let wait = match unavailable_for(resp) {
-            Some(w) => w,
-            // Two nodes disagreeing for a moment about where the metadata belongs.
-            None if resp.status() == StatusCode::LOOP_DETECTED => {
-                self.cluster.forget_now(KEY);
-                Duration::from_millis(50)
-            }
-            None => return None,
-        };
+        let wait = unavailable_for(resp)?;
         if Instant::now() + wait >= *deadline.get_or_insert_with(|| Instant::now() + self.patience()) {
             return None;
         }
@@ -850,7 +842,7 @@ impl StorageNode {
             }
             return match Asked::read(&resp) {
                 Some(known) => Ok(known),
-                None if unavailable_for(&resp).is_some() || resp.status() == StatusCode::LOOP_DETECTED => Err(Box::new(resp)),
+                None if unavailable_for(&resp).is_some() => Err(Box::new(resp)),
                 None => Ok(true),
             };
         }

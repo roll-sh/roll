@@ -390,6 +390,7 @@ impl Edge {
         if let Some(pg) = &p.pg {
             let l = bind(e.pg_listen).await?;
             let tls = roll_edge::tls::server_config(store.clone(), &[roll_edge::pg::ALPN]);
+            let opts = ListenOptions { signs_in: Some(Duration::from_secs(20)), places: roll_sign_in::MANY, ..opts };
             served.push(io(roll_edge::pg::serve(l, tls, opts, drain.clone(), hosts.clone(), pg.clone())));
         }
         // Redis: the server name picks the database (in a cluster, spliced to its owner right
@@ -397,9 +398,11 @@ impl Edge {
         if let Some(r) = p.redis {
             let l = bind(e.redis_listen).await?;
             let front = r.front.clone();
-            served.push(io(listener::serve_tls(l, plain.clone(), carried, drain.clone(), move |tls, a| {
+            let opts = ListenOptions { signs_in: Some(redis_control::cluster::SIGNS_IN), places: roll_sign_in::MANY, ..carried };
+            served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
+                let place = tls.place();
                 let fd = { use std::os::fd::AsRawFd; tls.get_ref().get_ref().0.as_raw_fd() as i64 };
-                front.clone().serve(redis_server::conn::Fixed(tls), a.peer, a.local, a.sni, fd)
+                front.clone().serve(redis_server::conn::Fixed(tls), a.peer, a.local, a.sni, fd, place)
             })));
         }
         // roll mysql: MySQL's protocol starts in the clear and turns to TLS, whose server name
@@ -427,10 +430,18 @@ impl Edge {
         if let Some(n) = p.nosql {
             let l = bind(e.nosql_listen).await?;
             let dir: Arc<dyn nosql_server::Directory> = n.control.node.clone();
+            let opts = ListenOptions { signs_in: Some(nosql_control::cluster::SIGNS_IN), ..opts };
             served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
+                let place = tls.place();
                 let details = nosql_server::net::tls_details(tls.get_ref().get_ref().1);
                 let accepted = nosql_server::conn::Accepted { peer: a.peer, sni: a.sni, shard_aware: false, tls: details, certificate: None };
-                nosql_server::conn::serve(Box::new(tls), accepted, dir.clone())
+                let dir = dir.clone();
+                async move {
+                    match place {
+                        Some(place) => nosql_server::conn::serve_placed(Box::new(tls), accepted, dir, place).await,
+                        None => nosql_server::conn::serve(Box::new(tls), accepted, dir).await,
+                    }
+                }
             })));
         }
         if let Some(q) = p.queues {
