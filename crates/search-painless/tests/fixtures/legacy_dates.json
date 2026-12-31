@@ -432,7 +432,7 @@
  {
   "request": {
    "script": {
-    "source": "Calendar c = Calendar.getInstance(TimeZone.getTimeZone('UTC')); c.set(Calendar.MONTH, 15); return c.get(Calendar.MONTH)",
+    "source": "Calendar c = Calendar.getInstance(TimeZone.getTimeZone('UTC')); c.set(Calendar.DAY_OF_MONTH, 1); c.set(Calendar.MONTH, 15); return c.get(Calendar.MONTH)",
     "lang": "painless"
    }
   },
