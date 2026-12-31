@@ -1300,6 +1300,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) last_written: Written,
     /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
     pub(crate) qual_root: bool,
+    /// While a value of an IN list is bound: the level the IN is of, and whether a column of it was read.
+    pub(crate) cols_read: Option<(usize, bool)>,
     /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
     pub(crate) late_exists: Vec<usize>,
     /// How names are looked up: by the path, or in a stored definition's table (`decisions`).
@@ -1611,6 +1613,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             last_rt_flat: 0,
             last_written: Written::default(),
             qual_root: false,
+            cols_read: None,
             late_exists: Vec::new(),
         }
     }
