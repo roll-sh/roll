@@ -31,6 +31,7 @@
 }
 .hc-grid > li {
   --u: calc(var(--col) / 327);
+  position: relative;
 }
 .hc-grid > .hc-wide {
   --u: calc(100cqw / 500);
@@ -62,6 +63,24 @@
 }
 .hc-card:hover {
   border-color: var(--line-2);
+}
+/* The light the pointer brings: on the edges around it, and a little on the card. */
+.hc-light {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  border: 1px solid color-mix(in oklab, var(--fg) 62%, transparent);
+  border-radius: 18px;
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+  mask-image: radial-gradient(260px circle at var(--mx, -999px) var(--my, -999px), black, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 300ms;
+}
+@media (hover: hover) {
+  .hc-grid:hover .hc-light {
+    opacity: 1;
+  }
 }
 .hc-card :is(h3, p) {
   position: relative;

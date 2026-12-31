@@ -1,14 +1,12 @@
 import "../../workspace/canvas/canvas.css";
 import "./live.css";
-import { Check, Image as Photo, LampDesk, LucideProvider, Maximize2, MoreHorizontal, MousePointer2, PenLine, Search, ShoppingCart, X, type LucideIcon } from "lucide-react";
+import { LucideProvider, Maximize2, MoreHorizontal, MousePointer2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as Press, type RefObject } from "react";
 import { MarkStateProvider } from "@/components/mark-state";
 import { activityOf } from "@/lib/bot-activity";
-import { colorVars } from "@/lib/bot-color";
 import { activeTurn, planOf, stepLine } from "@/lib/bot-state";
 import type { Chat } from "@/lib/bots-api";
 import type { TeamRow } from "@/lib/bots-team";
-import { BotAvatar } from "../../bots/bot-avatar";
 import { ChatTranscript, Composer } from "../../bots/chat";
 import { headButton, PanelHead, StateLine } from "../../bots/panel-head";
 import type { BoardField } from "../../workspace/board-field";
@@ -18,14 +16,13 @@ import { FindButton, FitButton, TidyButton } from "../../workspace/canvas/foot";
 import { Ground } from "../../workspace/canvas/ground";
 import { linesOf } from "../../workspace/canvas/lines";
 import { Wire } from "../../workspace/canvas/wire";
-import { BOTS } from "../bots";
 import { CREW } from "../crew";
 import { Motion, SETTLED } from "./motion";
-import { sceneAt, secondsOf, type Scene, type Send } from "./scene";
+import { sceneAt, secondsOf, type Scene } from "./scene";
 import { CANVAS, DEPLOY, FRAME, LIVE, type StoryId } from "./story";
 
 /** What's being built: which of the three, for the how manyth time, and how far it is. */
-export type Playing = { id: StoryId; run: number; step: number; theirs: boolean; /** Straight to the website, which is there already. */ visit: boolean };
+export type Playing = { id: StoryId; run: number; step: number; theirs: boolean; /** Its website is open over it, and it waits. */ open: boolean };
 export type LiveProps = Playing & {
   /** The picture's still on: this is where it stands, and what comes next sets it off. */
   waits: boolean;
@@ -37,25 +34,18 @@ export type LiveProps = Playing & {
   /** The window it's in, and where its camera stands in there now. */
   window: RefObject<HTMLDivElement | null>;
   from: () => { x: number; y: number };
-  /** The middle of each bot's box, from the window's left. */
-  seats: () => number[];
   onReady: () => void;
   onEnd: () => void;
   onTouch: () => void;
   onOpen: () => void;
-  /** Who leans over, and whether the website is open. */
-  onScene: (leans: number | null, opened: boolean) => void;
   /** Where the app's card is. */
   app: RefObject<(() => DOMRect | null) | null>;
 };
 
-const HERE = Object.values(BOTS);
 const noAsks: Omit<Asks, "open"> = { rest() {}, menu() {}, connect() {}, make() {}, drop() {} };
 const SIZE = { w: 308, h: 140 };
 const sizes = () => SIZE;
 const nobody: Linked[] = [];
-const GLYPH: Record<Send["what"], LucideIcon> = { order: LampDesk, cart: ShoppingCart, search: Search, photo: Photo, name: PenLine, answer: Check };
-const bodyOf = (who: number) => (who < 0 ? null : HERE[who % HERE.length]);
 
 /** The value from last time while it says the same, so what's drawn from it isn't drawn again. */
 function useSame<T>(value: T): T {
@@ -70,9 +60,9 @@ const Card = memo(function Card({ says, linked, at, look, asks }: { says: Says; 
   return <Node says={same} linked={linked} spent={null} at={at} size={SIZE} look={look} current={false} removes={false} connects={false} bare asks={asks} />;
 });
 
-/** The project's canvas: the dashboard's own cards and lines, and over them what the crew does. */
+/** The project's canvas: the dashboard's own cards and lines, and what goes along them. */
 function World({ scene, hovered, asks, run }: { scene: Scene; hovered: string; asks: Asks; run: RefObject<HTMLDivElement | null> }) {
-  const { cards, at, lines, story } = scene;
+  const { cards, at, lines } = scene;
   const drawn = useMemo(() => linesOf(lines, at, sizes), [lines.map((l) => l.join()).join(" "), at]); // eslint-disable-line react-hooks/exhaustive-deps -- by what's in it
   const names = cards.map((c) => c.key).join() + drawn.length;
   const linked = useMemo(() => {
@@ -85,7 +75,6 @@ function World({ scene, hovered, asks, run }: { scene: Scene; hovered: string; a
     return by;
   }, [names]); // eslint-disable-line react-hooks/exhaustive-deps -- by who's there
   const busy = new Set(scene.sends.map((s) => s.edge));
-  const seats = scene.ropes;
   return (
     <div ref={run} className="lc-run absolute inset-0">
       <div className="pc-world">
@@ -94,45 +83,18 @@ function World({ scene, hovered, asks, run }: { scene: Scene; hovered: string; a
             <Wire key={l.key} line={l} to={cards.find((c) => c.key === l.edge[1])?.kind} look={busy.has(l.key) || l.edge.includes(hovered) ? "hot" : scene.dims ? "quiet" : undefined} data-line={l.key} />
           ))}
         </svg>
-        {scene.visitors.map((v) => (
-          <div key={v.id} data-visitor={v.id} className="lc-visitor">
-            <Head who={v.who} seat={story.seat} />
-          </div>
-        ))}
         <svg width="1" height="1" className="lc-over" aria-hidden="true">
-          {scene.sends.map((s) => {
-            const Glyph = GLYPH[s.what];
-            const { fill, ink } = colorVars(bodyOf(s.who)?.color ?? CREW[story.seat].color);
-            return (
-              <g key={s.id} data-send={s.id} style={{ color: ink }}>
-                <circle r="15" style={{ fill }} />
-                <Glyph x={-8.5} y={-8.5} width={17} height={17} strokeWidth={1.75} />
-              </g>
-            );
-          })}
+          {scene.sends.map((s) => <circle key={s.id} data-send={s.id} r="6" />)}
         </svg>
         <div className="pc-cards">
           {cards.map((s) => (
             <Card key={s.key} says={s} linked={linked.get(s.key) ?? nobody} at={at[s.key]} look={hovered === s.key ? "active" : scene.dims ? "quiet" : ""} asks={asks} />
           ))}
         </div>
-        <svg width="1" height="1" className="lc-over lc-ropes" aria-hidden="true">
-          {seats.map((r) => (
-            <g key={r.key} data-rope={r.key} style={{ color: colorVars(CREW[r.by].color).fill, "--px": 1 / story.view.k } as CSSProperties}>
-              <path />
-              <circle r={5 / story.view.k} />
-            </g>
-          ))}
-        </svg>
       </div>
     </div>
   );
 }
-
-const Head = memo(function Head({ who, seat }: { who: number; seat: number }) {
-  const b = bodyOf(who) ?? CREW[seat];
-  return <BotAvatar owner="roll" handle={b.seed} avatar={{ kind: "generated", seed: b.seed, color: b.color }} size={64} />;
-});
 
 /** Its bot's chat, beside it: the dashboard's own panel. */
 const Talk = memo(function Talk({ scene, now, grew }: { scene: Pick<Scene, "story" | "chat" | "typed" | "id">; now: number; grew: (by: number) => void }) {
@@ -198,8 +160,8 @@ export default function Stage(p: LiveProps) {
   const [hovered, setHovered] = useState("");
   const [dragging, setDragging] = useState("");
   const of = `${p.run}:${p.step}`;
-  // Back at what was built, everybody has been there.
-  const starts = p.visit && p.step === LIVE ? SETTLED : 0;
+  // Woken up for a visit, it's as it was.
+  const starts = p.open ? SETTLED : 0;
   const t = moment.of === of ? moment.t : starts;
   const { scene, now } = useScene(p, t);
   const say = useRef(p);
@@ -229,7 +191,6 @@ export default function Stage(p: LiveProps) {
     let first = true;
     const fit = () => {
       const w = el.clientWidth, h = el.clientHeight;
-      m.seats = say.current.seats();
       m.fit(w, h, camera.current!.offsetWidth, first ? say.current.from() : undefined);
       first = false;
     };
@@ -251,21 +212,20 @@ export default function Stage(p: LiveProps) {
       begun.current = of;
       m.t = starts;
     }
-    m.ends = p.theirs && p.step >= LIVE ? Infinity : secondsOf(p.id, p.step, p.theirs);
+    m.ends = p.open ? Infinity : secondsOf(p.id, p.step, p.theirs);
     m.rate = p.theirs && p.step < LIVE ? 1.25 : 1;
     m.playing = p.playing && !p.waits;
     m.held = p.held;
     if (p.playing && !p.held) m.back();
     m.sync(scene, world.current!);
   });
-  const { onReady, onScene } = p;
+  const { onReady } = p;
   useEffect(() => {
     // Its pictures and its letters are there too.
     let here = true;
     void Promise.all([document.fonts?.ready, ...[...stage.current!.querySelectorAll("img")].map((i) => i.decode().catch(() => null))]).then(() => requestAnimationFrame(() => here && onReady()));
     return () => void (here = false);
   }, [onReady]);
-  useEffect(() => onScene(scene.leans, scene.opened), [onScene, scene.leans, scene.opened]);
 
   // ── hands ──
   const hand = useRef<{ x: number; y: number; id: number; key: string; to: ReturnType<Motion["grab"]> | null } | null>(null);
@@ -305,7 +265,6 @@ export default function Stage(p: LiveProps) {
             <div className="pc bg-canvas" data-whole="" data-canvas="" data-drag={dragging ? (dragging === "ground" ? "pan" : "card") : undefined} style={{ inset: "auto", left: CANVAS.x, top: CANVAS.y, width: CANVAS.w, height: CANVAS.h, "--cover": "0px" } as CSSProperties}>
               <div
                 className="pc-stage"
-                data-hangs={scene.letting.length > 0 || undefined}
                 ref={host}
                 onPointerOver={(e) => !touch(e) && hover(keyOf(e))}
                 onPointerLeave={() => hover("")}
@@ -359,8 +318,10 @@ export default function Stage(p: LiveProps) {
               </MarkStateProvider>
             </aside>
             <div ref={cursor} className="lc-cursor">
-              <span key={`${of}-${scene.presses}`} className="lc-ring" data-on={scene.presses > 0 || undefined} />
-              <MousePointer2 className="absolute -top-1 -left-1 size-6 fill-accent text-bg" />
+              <div key={`${of}-${scene.clicks}`} data-clicks={scene.clicks > 0 || undefined}>
+                <span className="lc-ring" />
+                <MousePointer2 className="lc-point size-7 fill-accent text-bg" />
+              </div>
             </div>
           </LucideProvider>
         </div>

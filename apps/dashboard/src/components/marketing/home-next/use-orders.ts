@@ -8,12 +8,12 @@ import { ASLEEP, FIRST, LIVE, ORDERS } from "./orders";
 type Playing = {
   order: number;
   step: number;
-  /** Somebody picked: it builds that, opens it and waits for them. */
+  /** Somebody picked it. */
   theirs: boolean;
   /** Counts the times something was built. */
   run: number;
-  /** They came back to what was built: it opens at once. */
-  visit: boolean;
+  /** Somebody has its website open: it waits for them. */
+  open: boolean;
 };
 
 const SECONDS = [2.8, 3, 2.8, 2.6];
@@ -24,7 +24,8 @@ const LET_BE = 7000;
 
 /**
  * What the first screen is building. By itself it goes from one order to the next, on screen and in
- * a tab that's looked at. A pick is built to the end, and stays open until it's closed.
+ * a tab that's looked at. A pick is built at once, and it goes on from
+ * there. The website only opens when somebody asks for it, and it all waits until it's closed.
  *
  * It starts with pictures on a timer. Once the live canvas is there (`ready`) it takes over at the end of
  * a step, and says itself when one is over (`next`).
@@ -36,11 +37,11 @@ export function useOrders() {
   const { play } = useMarkActions();
   const [visible, setVisible] = useState(true);
   const [paused, setPaused] = useState(false);
-  const [at, setAt] = useState<Playing>({ order: FIRST, step: 0, theirs: false, run: 0, visit: false });
+  const [at, setAt] = useState<Playing>({ order: FIRST, step: 0, theirs: false, run: 0, open: false });
   const [live, setLive] = useState(false);
   const [touched, setTouched] = useState(0);
   const canLive = useRef(false);
-  const { order, step, theirs } = at;
+  const { order, step, theirs, open } = at;
 
   useEffect(() => {
     const change = () => setVisible(shown());
@@ -55,12 +56,11 @@ export function useOrders() {
   }, [reduced, order]);
 
   const running = inView && visible && !paused && !reduced;
-  const waits = theirs && step >= LIVE;
   const next = useCallback(() => {
     setAt((was) => {
-      if (was.theirs && was.step >= LIVE) return was;
-      if (was.step === ASLEEP) return { order: (was.order + 1) % ORDERS.length, step: 0, theirs: false, run: was.run + 1, visit: false };
-      return { ...was, step: was.step + 1, visit: false };
+      if (was.open) return was;
+      if (was.step === ASLEEP) return { order: (was.order + 1) % ORDERS.length, step: 0, theirs: false, run: was.run + 1, open: false };
+      return { ...was, step: was.step + 1 };
     });
     if (canLive.current) setLive(true);
   }, []);
@@ -76,14 +76,14 @@ export function useOrders() {
     left.current = (step < LIVE ? SECONDS[step] * (theirs ? 0.72 : 1) : step === LIVE ? OPEN : ASLEEP_FOR) * 1000;
   }, [at.run, step, theirs]);
   useEffect(() => {
-    if (!running || waits || live) return;
+    if (!running || open || live) return;
     const from = performance.now();
     const timer = setTimeout(next, left.current);
     return () => {
       clearTimeout(timer);
       left.current -= performance.now() - from;
     };
-  }, [running, waits, live, at.run, step, theirs, next]);
+  }, [running, open, live, at.run, step, theirs, next]);
 
   useEffect(() => {
     if (!touched) return;
@@ -114,19 +114,19 @@ export function useOrders() {
     pick: (i: number) => {
       setPaused(false);
       setTouched(0);
-      setAt((was) => ({ order: i, step: reduced ? LIVE : 0, theirs: true, run: was.run + 1, visit: false }));
+      setAt((was) => ({ order: i, step: reduced ? LIVE : 0, theirs: true, run: was.run + 1, open: false }));
       if (canLive.current) setLive(true);
     },
     /** Whoever plays with what was built has it to themselves. */
-    hold: () => setAt((was) => (was.theirs ? was : { ...was, theirs: true })),
-    close: () => {
-      setAt((was) => ({ ...was, step: ASLEEP, theirs: true, visit: false }));
+    visit: () => {
+      setTouched(0);
+      setAt((was) => ({ ...was, step: LIVE, open: true }));
       if (canLive.current) setLive(true);
     },
-    open: () => {
-      setTouched(0);
+    /** Nobody is on it any more, so it goes to sleep. */
+    close: () => {
+      setAt((was) => ({ ...was, step: ASLEEP, open: false }));
       if (canLive.current) setLive(true);
-      setAt((was) => ({ ...was, step: LIVE, theirs: true, visit: true }));
     },
   };
 }

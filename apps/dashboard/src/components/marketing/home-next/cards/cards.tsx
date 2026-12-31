@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { productBySlug, productHref } from "@/lib/marketing";
 import { useInView } from "../../in-view";
@@ -50,6 +50,16 @@ function useTurns(list: { current: HTMLUListElement | null }, moving: boolean) {
   return turn.on ? CARDS[turn.at].slug : null;
 }
 
+/** The edges near the pointer light up, its neighbours' too. Only the lights themselves are told where it is. */
+function light(e: PointerEvent<HTMLUListElement>) {
+  const lights = [...e.currentTarget.querySelectorAll<HTMLElement>(".hc-light")];
+  const places = lights.map((l) => l.getBoundingClientRect());
+  lights.forEach((l, i) => {
+    l.style.setProperty("--mx", `${Math.round(e.clientX - places[i].left)}px`);
+    l.style.setProperty("--my", `${Math.round(e.clientY - places[i].top)}px`);
+  });
+}
+
 export function Cards() {
   const list = useRef<HTMLUListElement>(null);
   const inView = useInView(list);
@@ -63,7 +73,7 @@ export function Cards() {
   const [held, setHeld] = useState<string | null>(null);
   const turn = useTurns(list, inView && !reduced && !held);
   return (
-    <ul ref={list} className="al-page hc-grid">
+    <ul ref={list} className="al-page hc-grid" onPointerMove={light}>
       {CARDS.map(({ slug, says, picture: Picture, wide }) => {
         const p = productBySlug(slug)!;
         const on = (held ?? turn) === slug;
@@ -84,6 +94,7 @@ export function Cards() {
                 </Sheet.Provider>
               </span>
             </Link>
+            <span aria-hidden className="hc-light" />
           </li>
         );
       })}

@@ -24,8 +24,6 @@ export type Piece = {
   name: string;
   /** Where its card is, as the workspace keeps it. */
   at: readonly [x: number, y: number];
-  /** Which of the three lets it down. */
-  by: Seat;
   uses: readonly string[];
 };
 /** What's in them: they only ever get more. */
@@ -52,7 +50,7 @@ export type Story = {
 
 const MB = 1024 ** 2;
 export const NEW: Holds = { keys: 0, stored: 7.4 * MB, connections: 0, photos: 48, documents: 48 };
-const web = (at: Piece["at"], by: Seat, uses: readonly string[]): Piece => ({ ref: "svc_web", kind: "service", name: "web", at, by, uses });
+const web = (at: Piece["at"], uses: readonly string[]): Piece => ({ ref: "svc_web", kind: "service", name: "web", at, uses });
 
 export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
   shop: {
@@ -64,11 +62,11 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
     reply: "**Your shop is open** at [web-shop.up.roll.site](https://web-shop.up.roll.site).\n\nI bought a lamp to check. The order is in Postgres, the cart is in Redis and the photos are in the photos bucket.",
     address: "web-shop.up.roll.site",
     pieces: [
-      web([300, 22.4], 1, ["proj_main", "rdb_cache", "sc_catalog", "photos"]),
-      { ref: "proj_main", kind: "postgres", name: "orders", at: [600, 0], by: 2, uses: [] },
-      { ref: "rdb_cache", kind: "redis", name: "carts", at: [600, 224], by: 2, uses: [] },
-      { ref: "sc_catalog", kind: "search", name: "lamps", at: [0, 0], by: 0, uses: [] },
-      { ref: "photos", kind: "bucket", name: "photos", at: [0, 224], by: 0, uses: [] },
+      web([300, 22.4], ["proj_main", "rdb_cache", "sc_catalog", "photos"]),
+      { ref: "proj_main", kind: "postgres", name: "orders", at: [600, 0], uses: [] },
+      { ref: "rdb_cache", kind: "redis", name: "carts", at: [600, 224], uses: [] },
+      { ref: "sc_catalog", kind: "search", name: "lamps", at: [0, 0], uses: [] },
+      { ref: "photos", kind: "bucket", name: "photos", at: [0, 224], uses: [] },
     ],
     view: { x: -445, y: -215, k: 0.84 },
     tried: { ...NEW, keys: 1, stored: 7.5 * MB, connections: 1 },
@@ -83,8 +81,8 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
     reply: "**Your list is open** at [web-bakery.up.roll.site](https://web-bakery.up.roll.site).\n\nI put my own name on it to check. The names are in Redis.",
     address: "web-bakery.up.roll.site",
     pieces: [
-      web([0, 0], 0, ["rdb_cache"]),
-      { ref: "rdb_cache", kind: "redis", name: "names", at: [360, 0], by: 2, uses: [] },
+      web([0, 0], ["rdb_cache"]),
+      { ref: "rdb_cache", kind: "redis", name: "names", at: [360, 0], uses: [] },
     ],
     view: { x: -440, y: -200, k: 1.16 },
     tried: { ...NEW, keys: 1 },
@@ -99,9 +97,9 @@ export const STORIES: Record<"list" | "shop" | "quiz", Story> = {
     reply: "**Your quiz is ready** at [web-quiz.up.roll.site](https://web-quiz.up.roll.site).\n\nI played a round against myself to check. The scores are in Redis, and everybody sees them change.",
     address: "web-quiz.up.roll.site",
     pieces: [
-      web([360, 89.6], 2, ["svc_api"]),
-      { ref: "svc_api", kind: "service", name: "live", at: [0, 0], by: 1, uses: ["rdb_cache"] },
-      { ref: "rdb_cache", kind: "redis", name: "scores", at: [0, 179.2], by: 0, uses: [] },
+      web([360, 89.6], ["svc_api"]),
+      { ref: "svc_api", kind: "service", name: "live", at: [0, 0], uses: ["rdb_cache"] },
+      { ref: "rdb_cache", kind: "redis", name: "scores", at: [0, 179.2], uses: [] },
     ],
     view: { x: -440, y: -225, k: 1.16 },
     tried: { ...NEW, keys: 6 },

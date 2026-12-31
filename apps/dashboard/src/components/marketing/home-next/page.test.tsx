@@ -17,12 +17,15 @@ afterEach(() => {
 /** Each step is set off by the one before. */
 const wait = (steps: number) => { for (let i = 0; i < steps; i++) act(() => void vi.advanceTimersByTime(3500)); };
 
-test("what somebody picks is built, opened to play with, and asleep once it's closed", () => {
+test("what somebody picks is built, its website opens only when they ask, and it's asleep once that's closed", () => {
   vi.useFakeTimers();
   render(<MarkStateProvider><Hero /></MarkStateProvider>);
   fireEvent.click(screen.getByRole("button", { name: /A waiting list/ }));
   expect(screen.getByText("Pip writes the page.")).toBeVisible();
   wait(4);
+  expect(screen.getByText("The waiting list is open.")).toBeVisible();
+  expect(screen.queryByRole("group", { name: "web-bakery.up.roll.site" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Visit it" }));
   // It waits for them from then on.
   wait(30);
   const site = within(screen.getByRole("group", { name: "web-bakery.up.roll.site" }));
@@ -31,8 +34,9 @@ test("what somebody picks is built, opened to play with, and asleep once it's cl
   expect(site.getByRole("list")).toHaveTextContent("313Sam");
   fireEvent.click(site.getByRole("button", { name: "Close the website" }));
   expect(screen.getByRole("button", { name: /A waiting list/ })).toHaveTextContent("Free asleep");
-  fireEvent.click(screen.getByRole("button", { name: "Visit it" }));
-  expect(screen.getByRole("group", { name: "web-bakery.up.roll.site" })).toBeVisible();
+  // And on to the next one.
+  wait(2);
+  expect(screen.getByText("Nova writes the shop.")).toBeVisible();
 });
 
 test("every product has a card, and the ones customers can't have yet say so", async () => {

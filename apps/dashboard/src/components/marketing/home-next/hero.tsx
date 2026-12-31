@@ -24,17 +24,16 @@ type Playing = ReturnType<typeof useOrders>;
 const WIDE = "mx-auto w-full max-w-[116rem] px-5 sm:px-8 lg:px-12";
 
 /** A bot at its laptop, and on the front of its box what it would build for you. */
-function Seat({ seat, playing, leans }: { seat: number; playing: Playing; leans: boolean }) {
+function Seat({ seat, playing }: { seat: number; playing: Playing }) {
   const { order, step, running } = playing;
   const asleep = step === ASLEEP;
   const on = seat === order;
-  const activity = leans ? "reading" : ORDERS[order].steps[step].motion[seat];
+  // Only the one that's asked is at work: the others sit and watch.
+  const activity = on ? ORDERS[order].steps[step].doing : null;
   return (
     <li className="stage-box hn-seat" style={{ animationDelay: `${250 + seat * 160}ms` }}>
       <div aria-hidden className="relative mx-auto -mb-px aspect-[100/88] w-[72%] [clip-path:inset(-30%_-30%_0)] sm:w-[62%] xl:w-[54%]">
-        <div className="hn-bot" data-leans={leans || undefined}>
-          <CrewBot seat={seat} delay={650 + seat * 160} state={activity ? "working" : "done"} activity={activity} asleep={asleep} paused={!running} />
-        </div>
+        <CrewBot seat={seat} delay={650 + seat * 160} state={activity ? "working" : "done"} activity={activity} asleep={asleep} paused={!running} />
       </div>
       <button type="button" aria-pressed={on} onClick={() => playing.pick(seat)} className={`hn-box ${FOCUS}`}>
         <span className="hn-line">
@@ -51,14 +50,13 @@ function Seat({ seat, playing, leans }: { seat: number; playing: Playing; leans:
 }
 
 /** The dashboard: a picture for each step until its live canvas is there, which goes on from the picture it finds. */
-function Screen({ playing, seats, onLeans }: { playing: Playing; seats: RefObject<HTMLUListElement | null>; onLeans: (seat: number | null) => void }) {
+function Screen({ playing }: { playing: Playing }) {
   const { order, step, running, reduced, live, ready, fail } = playing;
   const frames = useRef<HTMLDivElement>(null);
   const camera = useRef<HTMLDivElement>(null);
   const app = useRef<(() => DOMRect | null) | null>(null);
   const Live = useLive(running);
   const [shows, setShows] = useState(false);
-  const [opened, setOpened] = useState(false);
   const [loaded, setLoaded] = useState<ReadonlySet<string>>(() => new Set());
   // Under the live canvas the last picture stays as it was.
   const [last, setLast] = useState({ order, step });
@@ -71,10 +69,6 @@ function Screen({ playing, seats, onLeans }: { playing: Playing; seats: RefObjec
     setShows(true);
     ready();
   }, [ready]);
-  const onScene = useCallback((leans: number | null, open: boolean) => {
-    onLeans(leans);
-    setOpened(open);
-  }, [onLeans]);
   return (
     <div ref={frames} className="deploy-window relative isolate overflow-hidden bg-canvas">
       <div ref={camera} className="deploy-camera hn-camera absolute" style={{ "--focus-x": fx / VIEW.width, "--focus-y": fy / VIEW.height } as CSSProperties}>
@@ -103,23 +97,19 @@ function Screen({ playing, seats, onLeans }: { playing: Playing; seats: RefObjec
         )}
       </div>
       {Live && !reduced && (
-        <Fallback onFail={() => { setShows(false); setOpened(false); onLeans(null); fail(); }}>
+        <Fallback onFail={() => { setShows(false); fail(); }}>
           <div className="hn-live" data-on={shows || undefined}>
             <Live
-              id={ORDERS[order].id} run={playing.run} step={step} theirs={playing.theirs} visit={playing.visit}
+              id={ORDERS[order].id} run={playing.run} step={step} theirs={playing.theirs} open={playing.open}
               waits={!live} playing={running} held={playing.touched} picture={pictureOf}
               window={frames} app={app}
               from={() => ({ x: camera.current!.offsetLeft, y: camera.current!.offsetTop })}
-              seats={() => {
-                const from = frames.current!.getBoundingClientRect().left;
-                return [...seats.current!.children].map((li) => { const r = li.getBoundingClientRect(); return r.left + r.width / 2 - from; });
-              }}
-              onReady={onReady} onEnd={playing.next} onTouch={playing.touch} onOpen={playing.open} onScene={onScene}
+              onReady={onReady} onEnd={playing.next} onTouch={playing.touch} onOpen={playing.visit}
             />
           </div>
         </Fallback>
       )}
-      <Built order={ORDERS[order]} open={step === LIVE && (!live || opened)} playing={playing} app={app} />
+      <Built order={ORDERS[order]} open={playing.open} playing={playing} app={app} />
     </div>
   );
 }
@@ -184,7 +174,7 @@ function Built({ order, open, playing, app }: { order: Order; open: boolean; pla
   }, [open, shown, reduced, app]);
   if (!shown) return null;
   return (
-    <div ref={box} className="hn-built" inert={!open} onPointerDownCapture={playing.hold} onFocusCapture={playing.hold}>
+    <div ref={box} className="hn-built" inert={!open}>
       <Site key={shown.id} id={shown.id} address={shown.address} close={playing.close} />
     </div>
   );
@@ -192,14 +182,12 @@ function Built({ order, open, playing, app }: { order: Order; open: boolean; pla
 
 /**
  * The page's first screen: today's line, and three bots that each have something they'd build. Pick
- * one and it's built in the real dashboard underneath, and opened when it's online.
+ * one and it's built in the real dashboard underneath. Its website opens when somebody asks for it.
  */
 export function Hero() {
   const playing = useOrders();
   const { state } = useMarkState();
   const { order, step, running, paused, reduced, theirs } = playing;
-  const seats = useRef<HTMLUListElement>(null);
-  const [leans, setLeans] = useState<number | null>(null);
   const Icon = paused ? Play : Pause;
   return (
     <section ref={playing.scene} className="sandbox-demo relative isolate overflow-hidden" data-live={running}>
@@ -228,16 +216,16 @@ export function Hero() {
         <figure id="tour" className="relative scroll-mt-20">
           <CrewLand state={state} className="-top-64 sm:-top-40" />
           <p className="hn-invite"><b>Pick one.</b> <span>They build it, you watch.</span></p>
-          <ul ref={seats} aria-label="Have the bots build something" className="hn-seats">
-            {CREW.map((bot, seat) => <Seat key={bot.name} seat={seat} playing={playing} leans={leans === seat} />)}
+          <ul aria-label="Have the bots build something" className="hn-seats">
+            {CREW.map((bot, seat) => <Seat key={bot.name} seat={seat} playing={playing} />)}
           </ul>
           <div className="overflow-hidden rounded-xl border border-line-2 text-left sm:rounded-2xl">
-            <Screen playing={playing} seats={seats} onLeans={setLeans} />
+            <Screen playing={playing} />
           </div>
-          <figcaption className="mt-3 flex min-h-8 items-center justify-between gap-4 text-left text-[13px] text-muted sm:text-[14px]">
+          <figcaption className="mx-auto mt-3 flex max-w-[84rem] min-h-8 items-center justify-between gap-4 text-left text-[13px] text-muted sm:text-[14px]">
             <span key={`${order}-${step}`} className="rise" aria-live={running && !theirs ? "off" : "polite"}>
               {ORDERS[order].steps[step].label}
-              {step === ASLEEP && theirs && <button type="button" onClick={playing.open} className={`ml-2 rounded-sm font-medium text-fg hover:text-accent ${FOCUS}`}>Visit it</button>}
+              {step >= LIVE && !playing.open && <button type="button" onClick={playing.visit} className={`ml-2 rounded-sm font-medium text-fg hover:text-accent ${FOCUS}`}>Visit it</button>}
             </span>
             {!reduced && (
               <button

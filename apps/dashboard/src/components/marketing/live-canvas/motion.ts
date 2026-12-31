@@ -4,7 +4,7 @@ import { drawView } from "../../workspace/canvas/camera";
 import type { Point, Positions, Sizes } from "../../workspace/canvas/geometry";
 import { arrow, linesOf, type Line } from "../../workspace/canvas/lines";
 import { land, type View } from "../../workspace/canvas/place";
-import { DOWN, SENT, UP, type Scene } from "./scene";
+import { SENT, type Scene } from "./scene";
 import { CANVAS, FRAME } from "./story";
 
 /**
@@ -30,7 +30,6 @@ function pull(s: Spring, to: number, w: number, z: number, dt: number, still = 0
   }
   return true;
 }
-const inOut = (p: number) => (p < 0.5 ? 4 * p * p * p : 1 - (-2 * p + 2) ** 3 / 2);
 const smooth = (p: number) => p * p * (3 - 2 * p);
 const clamp = (n: number, least: number, most: number) => Math.min(most, Math.max(least, n));
 
@@ -40,20 +39,15 @@ type Body = {
   /** From its home, in the world's px. */
   x: Spring;
   y: Spring;
-  turn: Spring;
   /** Over the ground: 1 while it's pointed at. */
   lift: Spring;
-  /** What lands in it gives it a small push. */
+  /** It grows the last bit as it comes, and gives a little when it's clicked. */
   size: Spring;
-  /** Where it hangs before it comes down. */
-  from: Point | null;
-  since: number;
   /** Where somebody has put it. */
   moved: Point;
 };
 const POINTS = 33;
 type Wire = { g: SVGGElement; line: Line; ends: readonly [string, string]; x: Float32Array; y: Float32Array; vx: Float32Array; vy: Float32Array; base: Float32Array; bent: boolean; drawn: number };
-type Walker = { el: HTMLElement; x: Spring; y: Spring };
 
 const size = { w: 308, h: 140 };
 const sizes: Sizes = () => size;
@@ -87,17 +81,14 @@ export class Motion {
   t = 0;
   ends = 0;
   rate = 1;
-  /** The show goes on; `held`: only until what's in the air has landed. */
+  /** The show goes on; `held`: only until what's on its way has arrived. */
   playing = false;
   held = false;
   scene: Scene | null = null;
   field: BoardField | null = null;
-  /** The middle of each box's lower edge, in the window's px. */
-  seats: number[] = [];
 
   private bodies = new Map<string, Body>();
   private wires = new Map<string, Wire>();
-  private walkers = new Map<string, Walker>();
   private run: HTMLElement | null = null;
   private world: HTMLElement | null = null;
   private raf = 0;
@@ -105,7 +96,7 @@ export class Motion {
   private told = 0;
   private hovered = "";
   private held_ = "";
-  private landed = new Set<string>();
+  private clicked = "";
   private pan = { x: spring(), y: spring(), to: { x: 0, y: 0 } };
   private ground: { x: Spring; y: Spring; k: Spring } | null = null;
   private window = { w: 0, h: 0, stage: 0 };
@@ -160,12 +151,14 @@ export class Motion {
       this.world = run.querySelector<HTMLElement>(".pc-world");
       this.bodies.clear();
       this.wires.clear();
-      this.walkers.clear();
-      this.landed.clear();
       this.pan.to = { x: 0, y: 0 };
       this.hovered = "";
     }
     this.scene = scene;
+    const click = `${scene.step}:${scene.clicks}`;
+    const at = scene.clicked && this.bodies.get(scene.clicked);
+    if (at && click !== this.clicked) at.size.v = -1.1;
+    this.clicked = click;
     this.ground ??= { x: spring(scene.story.view.x), y: spring(scene.story.view.y), k: spring(scene.story.view.k) };
     this.cursor ??= { x: spring(scene.pointer.x), y: spring(scene.pointer.y) };
     for (const { key } of scene.cards) {
@@ -173,14 +166,8 @@ export class Motion {
       const el = run.querySelector<HTMLElement>(`[data-card-key="${CSS.escape(key)}"]`);
       if (!el) continue;
       const home = scene.at[key];
-      const down = scene.letting.find((l) => l.key === key);
-      const body: Body = { el, home, x: spring(), y: spring(), turn: spring(), lift: spring(), size: spring(1), from: null, since: 0, moved: { x: 0, y: 0 } };
-      if (down) {
-        const a = this.anchor(down.by);
-        body.from = { x: a.x - home.x, y: a.y - 24 - size.h / 2 - home.y };
-        body.since = down.since;
-      }
-      this.bodies.set(key, body);
+      this.bodies.set(key, { el, home, x: spring(), y: spring(), lift: spring(), size: spring(fresh ? 1 : 0.92), moved: { x: 0, y: 0 } });
+      if (!fresh) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, easing: "ease-out" });
     }
     const lines = linesOf(scene.lines, this.places(), sizes);
     for (const line of lines) {
@@ -189,13 +176,6 @@ export class Motion {
       if (!g) continue;
       this.wires.set(line.key, { g, line, ends: line.edge, x: new Float32Array(POINTS), y: new Float32Array(POINTS), vx: new Float32Array(POINTS), vy: new Float32Array(POINTS), base: new Float32Array(POINTS * 2), bent: false, drawn: fresh ? 1 : 0 });
     }
-    for (const v of scene.visitors) {
-      const el = this.walkers.has(v.id) ? null : run.querySelector<HTMLElement>(`[data-visitor="${v.id}"]`);
-      if (!el) continue;
-      const to = this.placeOf(v.place, scene);
-      this.walkers.set(v.id, { el, x: spring(to.x + (v.place === 0 ? 70 : 0) / scene.story.view.k), y: spring(v.place === "in" || v.place === "gone" ? to.y : this.below(scene)) });
-    }
-    for (const id of [...this.walkers.keys()]) if (!scene.visitors.some((v) => v.id === id)) this.walkers.delete(id);
     this.write();
     this.wake();
   }
@@ -226,24 +206,6 @@ export class Motion {
   private inWorld(p: Point): Point {
     const v = this.view();
     return { x: (p.x - CANVAS.x - CANVAS.w / 2 - v.x) / v.k, y: (p.y - CANVAS.y - CANVAS.h / 2 + 26 - v.y) / v.k };
-  }
-  /** Where a rope hangs from: the lower edge of a box, over the window's top. */
-  private anchor(by: number): Point {
-    const x = this.seats[by] ?? this.window.w / 2;
-    return this.inWorld({ x: (x - (this.cam?.x.x ?? 0)) / this.scale, y: -(this.cam?.y.x ?? 0) / this.scale - 4 });
-  }
-  private below(scene: Scene) {
-    return (FRAME.height - CANVAS.y - CANVAS.h / 2 + 26 - scene.story.view.y + 60) / scene.story.view.k;
-  }
-  /** Before the app's card, one after the other; behind it; or down where they came from. */
-  private placeOf(place: number | "in" | "gone", scene: Scene): Point {
-    const key = Object.keys(scene.at)[0];
-    const body = this.bodies.get(key);
-    const app = { x: scene.at[key].x + (body?.x.x ?? 0), y: scene.at[key].y + (body?.y.x ?? 0) };
-    const { k } = scene.story.view;
-    if (place === "in") return { x: app.x, y: app.y + 20 };
-    if (place === "gone") return { x: app.x - 130 / k, y: this.below(scene) };
-    return { x: app.x + (place * 84) / k, y: app.y + size.h / 2 + 52 / k };
   }
   private places(): Positions {
     const all: Positions = {};
@@ -331,10 +293,10 @@ export class Motion {
     this.raf = requestAnimationFrame(this.frame);
   }
 
-  /** What's in the air lands, also when somebody has stopped the show. */
+  /** What's on its way arrives, also when somebody has stopped the show. */
   private get rolls() {
     const s = this.scene!;
-    return this.playing && (this.t < SETTLED || this.ends < Infinity) && (!this.held || s.ropes.length > 0 || s.sends.length > 0 || s.visitors.some((v) => typeof v.place === "number"));
+    return this.playing && (this.t < SETTLED || this.ends < Infinity) && (!this.held || s.sends.length > 0);
   }
 
   private frame = (now: number) => {
@@ -366,46 +328,14 @@ export class Motion {
     let shifted = this.held_ !== "";
 
     for (const [key, b] of this.bodies) {
-      if (b.from) {
-        const p = clamp((this.t - b.since) / DOWN, 0, 1);
-        b.x.x = b.from.x * (1 - smooth(p));
-        b.y.x = b.from.y * (1 - inOut(p) * 0.55 - smooth(p) * 0.45);
-        // It hangs askew, and swings a little.
-        b.turn.x = (b.from.x > 0 ? -1 : 1) * Math.min(5, Math.abs(b.from.x) / 40) * (1 - p) * Math.cos(p * 5);
-        if (p >= 1) {
-          b.from = null;
-          b.x.x = b.y.x = 0;
-          b.size.v = -0.55;
-          this.field?.ripple(b.home);
-        }
-        on(p < 1);
-      } else {
-        const mine = this.held_ === key;
-        const going = [on(pull(b.x, b.moved.x, mine ? 42 : 15, mine ? 1 : 0.82, dt)), on(pull(b.y, b.moved.y, mine ? 42 : 15, mine ? 1 : 0.82, dt))];
-        shifted ||= going[0] || going[1];
-        on(pull(b.turn, 0, 14, 0.8, dt));
-      }
+      const mine = this.held_ === key;
+      const going = [on(pull(b.x, b.moved.x, mine ? 42 : 15, mine ? 1 : 0.82, dt)), on(pull(b.y, b.moved.y, mine ? 42 : 15, mine ? 1 : 0.82, dt))];
+      shifted ||= going[0] || going[1];
       on(pull(b.lift, this.held_ === key ? 1.6 : this.hovered === key ? 1 : 0, 18, 0.9, dt, 0.004));
-      on(pull(b.size, 1, 20, 0.55, dt, 0.0006));
+      on(pull(b.size, 1, 17, 0.9, dt, 0.0006));
     }
 
-    for (const s of scene.sends) {
-      const to = s.edge.split(" ")[1];
-      if (this.t >= s.since + SENT - 0.04 && !this.landed.has(s.id)) {
-        this.landed.add(s.id);
-        const b = this.bodies.get(to);
-        if (b) b.size.v += 0.5;
-      }
-      on(true);
-    }
-
-    for (const v of scene.visitors) {
-      const w = this.walkers.get(v.id);
-      if (!w) continue;
-      const to = this.placeOf(v.place, scene);
-      on(pull(w.x, to.x, 7.5, 0.95, dt, 0.1));
-      on(pull(w.y, to.y, v.place === "in" ? 10 : 6.5, 0.95, dt, 0.1));
-    }
+    if (scene.sends.length) on(true);
 
     const g = this.ground!;
     const v = scene.story.view;
@@ -417,8 +347,8 @@ export class Motion {
     on(pull(g.k, v.k, 8, 1, dt, 0.0005));
     on(pull(this.chat, 0, 13, 1, dt));
     if (this.cursor) {
-      on(pull(this.cursor.x, scene.pointer.x, 8, 1, dt, 0.1));
-      on(pull(this.cursor.y, scene.pointer.y, 7, 1, dt, 0.1));
+      on(pull(this.cursor.x, scene.pointer.x, 11, 1, dt, 0.1));
+      on(pull(this.cursor.y, scene.pointer.y, 10, 1, dt, 0.1));
     }
     if (this.cam) {
       const to = this.looks ?? this.looking();
@@ -512,10 +442,9 @@ export class Motion {
       this.field.setView({ x: CANVAS.w / 2 + g.x.x + this.pan.x.x, y: CANVAS.h / 2 - 26 + g.y.x + this.pan.y.x, k: g.k.x });
     }
     for (const b of this.bodies.values()) {
-      if (b.from && this.t < b.since + 0.001) b.x.x = b.from.x, (b.y.x = b.from.y);
       const s = b.size.x + b.lift.x * 0.014;
-      const still = !b.x.x && !b.y.x && !b.turn.x && !b.lift.x && s === 1;
-      b.el.style.transform = still ? "" : `translate(${b.x.x.toFixed(2)}px,${(b.y.x - b.lift.x * 4).toFixed(2)}px) rotate(${b.turn.x.toFixed(3)}deg) scale(${s.toFixed(4)})`;
+      const still = !b.x.x && !b.y.x && !b.lift.x && s === 1;
+      b.el.style.transform = still ? "" : `translate(${b.x.x.toFixed(2)}px,${(b.y.x - b.lift.x * 4).toFixed(2)}px) scale(${s.toFixed(4)})`;
     }
     for (const w of this.wires.values()) {
       const [, path, head] = w.g.children as unknown as SVGPathElement[];
@@ -530,20 +459,6 @@ export class Motion {
         path.style.strokeDasharray = path.style.strokeDashoffset = path.style.opacity = head.style.opacity = "";
       }
     }
-    for (const r of scene.ropes) {
-      const g = this.run.querySelector<SVGGElement>(`[data-rope="${CSS.escape(r.key)}"]`);
-      const b = this.bodies.get(r.key);
-      if (!g || !b) continue;
-      const a = this.anchor(r.by);
-      const back = clamp((this.t - r.since - DOWN) / UP, 0, 1);
-      const top = { x: b.home.x + b.x.x + Math.sin((b.turn.x * Math.PI) / 180) * (size.h / 2), y: b.home.y + b.y.x - size.h / 2 };
-      const e = back * back;
-      const end = { x: top.x + (a.x - top.x) * e, y: top.y + (a.y - top.y) * e };
-      // Let go of, it swings on its way up.
-      const slack = Math.sin(back * Math.PI) * 26 * (a.x > top.x ? 1 : -1);
-      g.children[0].setAttribute("d", `M${a.x.toFixed(1)},${a.y.toFixed(1)}Q${((a.x + end.x) / 2 + slack).toFixed(1)},${((a.y + end.y) / 2 + 6).toFixed(1)} ${end.x.toFixed(1)},${end.y.toFixed(1)}`);
-      g.children[1].setAttribute("transform", `translate(${end.x.toFixed(1)} ${end.y.toFixed(1)})`);
-    }
     for (const s of scene.sends) {
       const el = this.run.querySelector<SVGGElement>(`[data-send="${s.id}"]`);
       const w = this.wires.get(s.edge);
@@ -553,12 +468,6 @@ export class Motion {
       // It comes out of one card and goes into the other.
       const grown = Math.min(1, p * 7, (1 - p) * 7);
       el.setAttribute("transform", `translate(${at.x.toFixed(1)} ${at.y.toFixed(1)}) scale(${(grown / scene.story.view.k).toFixed(3)})`);
-    }
-    for (const w of this.walkers.values()) {
-      // They hop as they go.
-      const speed = Math.hypot(w.x.v, w.y.v) * scene.story.view.k;
-      const hop = Math.abs(Math.sin((w.x.x + w.y.x) / 24)) * Math.min(1, speed / 260) * 9;
-      w.el.style.transform = `translate(${w.x.x.toFixed(1)}px,${(w.y.x - hop).toFixed(1)}px) scale(${(1 / scene.story.view.k).toFixed(3)}) rotate(${clamp(w.x.v / 60, -9, 9).toFixed(1)}deg)`;
     }
     if (this.cursor) this.parts.cursor.style.transform = `translate(${this.cursor.x.x.toFixed(1)}px,${this.cursor.y.x.toFixed(1)}px)`;
     const said = this.chat.x || this.talked ? this.said : null;
