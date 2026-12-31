@@ -15,7 +15,7 @@
 //! `CanonicalUser` and `Service` principals aren't checked (S3's canonical ids of roll keys are
 //! one-way), nor are session ARNs (`assumed-role`, `federated-user`) beyond their account.
 
-use s3_store::Store;
+use s3_store::{Store, StoreError};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -183,42 +183,48 @@ pub(crate) fn bind(store: &Store, doc: &str) -> Result<Bindings, Option<String>>
 }
 
 /// The current ARN of the user or role with unique id `id` in `account` (`None`: it's gone).
-fn arn_of_id(store: &Store, account: &str, id: &str) -> Option<String> {
+fn arn_of_id(store: &Store, account: &str, id: &str) -> Result<Option<String>, StoreError> {
     if id.starts_with("AIDA") {
-        let users: Vec<s3_store::iam::User> = store.iam_read(|t| t.list(account, s3_store::iam::kind::USER)).ok()?;
-        return users.into_iter().find(|u| u.id == id).map(|u| crate::identity::user_arn(account, &u.path, &u.name));
+        let users: Vec<s3_store::iam::User> = store.iam_read(|t| t.list(account, s3_store::iam::kind::USER))?;
+        return Ok(users.into_iter().find(|u| u.id == id).map(|u| crate::identity::user_arn(account, &u.path, &u.name)));
     }
-    store.roles_in(account).ok()?.into_iter().find(|r| r.id == id).map(|r| r.own_arn())
+    Ok(store.roles_in(account)?.into_iter().find(|r| r.id == id).map(|r| r.own_arn()))
 }
 
 /// What a bound ARN reads as now: itself while it names the entity it named, the entity's new
 /// ARN if it was renamed, else its unique id.
-fn current(store: &Store, arn: &str, id: &str) -> Option<String> {
-    let (account, rest) = arn_parts(arn, "iam")?;
+fn current(store: &Store, arn: &str, id: &str) -> Result<Option<String>, StoreError> {
+    let Some((account, rest)) = arn_parts(arn, "iam") else { return Ok(None) };
     let now_id = if let Some((_, name)) = rest.strip_prefix("user").and_then(path_name) {
-        store.iam_user(account, name).ok().flatten().filter(|u| crate::identity::user_arn(account, &u.path, &u.name) == arn).map(|u| u.id)
+        store.iam_user(account, name)?.filter(|u| crate::identity::user_arn(account, &u.path, &u.name) == arn).map(|u| u.id)
     } else if let Some((_, name)) = rest.strip_prefix("role").and_then(path_name) {
-        store.role_in(account, name).ok().flatten().filter(|r| r.own_arn() == arn).map(|r| r.id)
+        store.role_in(account, name)?.filter(|r| r.own_arn() == arn).map(|r| r.id)
     } else {
         None
     };
     if now_id.as_deref() == Some(id) {
-        return None;
+        return Ok(None);
     }
-    Some(arn_of_id(store, account, id).unwrap_or_else(|| id.to_string()))
+    Ok(Some(arn_of_id(store, account, id)?.unwrap_or_else(|| id.to_string())))
 }
 
 /// `doc` as it reads now: principals whose user or role was deleted (or replaced, or renamed)
-/// since it was put show as AWS shows them. Unchanged (borrowed) when nothing changed.
-pub(crate) fn rewrite<'a>(store: &Store, doc: &'a str, bindings: &Bindings) -> Cow<'a, str> {
-    if bindings.is_empty() {
-        return Cow::Borrowed(doc);
+/// since it was put show as AWS shows them. Unchanged (borrowed) when nothing changed. `Err`: who they are couldn't be read just then.
+pub(crate) fn rewrite<'a>(store: &Store, doc: &'a str, bindings: &Bindings) -> Result<Cow<'a, str>, StoreError> {
+    rewritten(store, doc, bindings).map_err(crate::identity::not_now)
+}
+
+fn rewritten<'a>(store: &Store, doc: &'a str, bindings: &Bindings) -> Result<Cow<'a, str>, StoreError> {
+    let mut changed: BTreeMap<&str, String> = BTreeMap::new();
+    for (arn, id) in bindings {
+        if let Some(now) = current(store, arn, id)? {
+            changed.insert(arn, now);
+        }
     }
-    let changed: BTreeMap<&str, String> = bindings.iter().filter_map(|(arn, id)| current(store, arn, id).map(|now| (arn.as_str(), now))).collect();
     if changed.is_empty() {
-        return Cow::Borrowed(doc);
+        return Ok(Cow::Borrowed(doc));
     }
-    let Ok(mut v) = serde_json::from_str::<Value>(doc) else { return Cow::Borrowed(doc) };
+    let Ok(mut v) = serde_json::from_str::<Value>(doc) else { return Ok(Cow::Borrowed(doc)) };
     let fix = |vals: &mut Value| match vals {
         Value::String(s) => {
             if let Some(n) = changed.get(s.as_str()) {
@@ -250,7 +256,7 @@ pub(crate) fn rewrite<'a>(store: &Store, doc: &'a str, bindings: &Bindings) -> C
         Some(o @ Value::Object(_)) => each(o),
         _ => {}
     }
-    Cow::Owned(to_json(&v))
+    Ok(Cow::Owned(to_json(&v)))
 }
 
 /// Bindings as stored (JSON).
