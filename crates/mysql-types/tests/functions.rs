@@ -266,7 +266,7 @@ fn are_as_they_were(sums: &str, many: [usize; 3]) {
         3. If it was, indexes and stored columns with the function need a new version, and those of the old one have to be made anew before anything reads them\n   \
            (docs/databases/README.md, \"What a release may write\"). Only then change the sum in tests/functions/{sums}.\n\
         Only if nothing has changed but that errors have become answers, the sum alone may change: no row was kept with an error. An answer that\n   \
-           becomes an error isn't harmless: its row can't be changed or deleted any more, as its old entry has to be worked out for that.\n");
+           becomes an error isn't harmless: its row can't be changed any more, as an UPDATE works the row's generated columns out anew.\n");
     assert!(new.is_empty(), "{new:?}: new here, ROLL_ANSWERS=add writes their sums");
     assert!(known.is_empty(), "{:?}: indexes may have them, and they are gone", known.keys());
     if mode == "add" {
