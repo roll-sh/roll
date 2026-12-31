@@ -1156,16 +1156,17 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 Box::new(nl)
             }
         }
-        Plan::With { ctes, body, .. } => {
+        Plan::With { ctes, body, names } => {
             // CTEs are computed on demand (so LIMIT stops an endless recursive CTE, and unread
             // rows are never produced). A data-modifying one starts when first read; those not
             // read to their end run to completion after the main query, the last one first
             // (ExecPostprocessPlan). All of them read the statement's snapshot, so none sees
             // what another writes.
             let mut dml = Vec::new();
-            for (id, p) in ctes {
-                // (Read again as far as it ran, where nothing it reads has changed.)
-                if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
+            for (i, (id, p)) in ctes.iter().enumerate() {
+                // (Read again as far as it ran, where nothing it reads has changed. One that stands in for a join's side: where the join keeps that.)
+                let stands_in = names.get(i).is_some_and(String::is_empty);
+                if !p.modifies() && !(stands_in && super::kept::read_again(body, *id)) && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
                     continue;
                 }
                 // (Nor at a recheck, but one that reads the row: `ExecCtx::in_recheck`.)

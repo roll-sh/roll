@@ -4731,3 +4731,19 @@ s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE 
 s2: WITH d AS (DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.id AND hs(o.id)) OR NOT (t.id < (SELECT count(*) FROM gp() v)) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
 s1: COMMIT
 s3: COMMIT
+
+== FOR UPDATE for each outer row, one session: a function on the side a hash join reads again is called for each
+s0: CREATE TABLE worker(id int PRIMARY KEY, n int); INSERT INTO worker SELECT generate_series(1, 5); CREATE TABLE job(id int PRIMARY KEY, w int, kind int, note text); INSERT INTO job SELECT i, 1 + i % 5, i % 5, 'was' FROM generate_series(1, 12) i; CREATE TABLE calls(n int); CREATE FUNCTION hand_out() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO calls VALUES (1); RETURN QUERY SELECT (count(*)::int - 1) % 5 FROM calls; END'; ANALYZE worker; ANALYZE job
+s1: SELECT worker.id, j.id FROM worker, LATERAL (SELECT id FROM job WHERE w = worker.id AND kind IN (SELECT hand_out()) FOR UPDATE SKIP LOCKED) j
+s1: SELECT count(*) FROM calls
+s1: TRUNCATE calls
+s1: UPDATE worker SET n = (SELECT id FROM job WHERE w = worker.id AND kind IN (SELECT hand_out()) ORDER BY id LIMIT 1 FOR UPDATE) RETURNING id, n
+s1: SELECT count(*) FROM calls
+
+== FOR UPDATE for each outer row, two waits: a recheck has the rows the function gave for its outer row, and the next outer row its own
+s0: CREATE TABLE worker(id int PRIMARY KEY, n int); INSERT INTO worker SELECT generate_series(1, 5); CREATE TABLE job(id int PRIMARY KEY, w int, kind int, note text); INSERT INTO job SELECT i, 1 + i % 5, i % 5, 'was' FROM generate_series(1, 12) i; CREATE TABLE calls(n int); CREATE FUNCTION hand_out() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO calls VALUES (1); RETURN QUERY SELECT (count(*)::int - 1) % 5 FROM calls; END'; ANALYZE worker; ANALYZE job
+s1: BEGIN
+s1: UPDATE job SET note = 'new' WHERE w IN (2, 4)
+s2: SELECT worker.id, j.id, note FROM worker, LATERAL (SELECT id, note FROM job WHERE w = worker.id AND kind IN (SELECT hand_out()) FOR UPDATE) j
+s1: COMMIT
+s2: SELECT count(*) FROM calls
