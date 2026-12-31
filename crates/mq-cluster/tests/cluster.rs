@@ -42,8 +42,8 @@ struct Env {
     logs: Option<Arc<dyn LogStore>>,
     /// How long a node may take to hand a lease on, if not the tests' 1.5 s.
     handoff: Option<Duration>,
-    /// How long a lease lasts, if not as long as in the tests otherwise.
-    lease: Option<Duration>,
+    /// How long the leases of these nodes last, if not as long as in the tests otherwise.
+    lease: Option<(Duration, &'static [&'static str])>,
 }
 
 /// What a lease store does for all its nodes, one request after the other.
@@ -169,7 +169,9 @@ impl Env {
             }
         }
         c.handoff_timeout = self.handoff.unwrap_or(c.handoff_timeout);
-        c.lease_ttl = self.lease.unwrap_or(c.lease_ttl);
+        if let Some((lasts, _)) = self.lease.filter(|(_, of)| of.contains(&c.node_id.as_str())) {
+            c.lease_ttl = lasts;
+        }
         // The leases of the node that dies there run on: nobody can have its queues meanwhile.
         if matches!(self.leases, Leases::Far(..)) && c.node_id == "b" {
             c.lease_ttl = Duration::from_secs(30);
@@ -1118,11 +1120,11 @@ struct Fate {
 
 /// Every message is followed while its queue's owner dies, or hands it on: publishers go on, readers
 /// acknowledge and refuse, and what's refused comes back to the queue as a dead letter, some of it on its way
-/// at that moment. (Nobody dies in a planned move, so no lease runs out in one, however slow the machine is.)
+/// at that moment. (Only the lease of a node that dies runs out, however slow the machine is.)
 fn followed(dies: bool) -> Vec<Fate> {
     const ALL: usize = 1500;
     let storage = Arc::new(object_store::memory::InMemory::new());
-    let env = Env { objects: Arc::new(Away(storage.clone())), handoff: Some(Duration::from_secs(10)), lease: (!dies).then_some(Duration::from_secs(30)), ..Env::memory() };
+    let env = Env { objects: Arc::new(Away(storage.clone())), handoff: Some(Duration::from_secs(10)), lease: Some((Duration::from_secs(30), if dies { &["c"][..] } else { &["a", "b", "c"] })), ..Env::memory() };
     let client = Runtime::new().unwrap();
     let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
     client.block_on(async {

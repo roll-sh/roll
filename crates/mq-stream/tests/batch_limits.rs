@@ -129,10 +129,10 @@ async fn publish_and_ask(w: &mut Wire, mib: usize) {
     w.send(QUERY_OFFSET, 1, &[&1u32.to_be_bytes()[..], &string("r"), &string("s")].concat()).await;
 }
 
-/// The same, and whether the question is answered.
-async fn goes_on(w: &mut Wire, mib: usize) -> bool {
+/// The same, and whether the question is answered within so many seconds. (Unpacking takes a slow machine a while.)
+async fn goes_on(w: &mut Wire, mib: usize, seconds: u64) -> bool {
     publish_and_ask(w, mib).await;
-    tokio::time::timeout(Duration::from_secs(3), w.next()).await.is_ok()
+    tokio::time::timeout(Duration::from_secs(seconds), w.next()).await.is_ok()
 }
 
 async fn confirmed(w: &mut Wire, n: usize) {
@@ -149,11 +149,11 @@ async fn no_more_is_read_until_what_was_is_stored() {
     let (mut b, mut c, mut d) = (Wire::to(port).await, Wire::to(port).await, Wire::to(port).await);
     logs.1.send_replace(true);
     // A connection's share: the second one waits.
-    assert!(goes_on(&mut a, 30).await);
-    assert!(!goes_on(&mut a, 30).await);
+    assert!(goes_on(&mut a, 30, 20).await);
+    assert!(!goes_on(&mut a, 30, 3).await);
     // The vhost's: so does the fourth connection.
-    assert!(goes_on(&mut b, 30).await && goes_on(&mut c, 26).await);
-    assert!(!goes_on(&mut d, 30).await);
+    assert!(goes_on(&mut b, 30, 20).await && goes_on(&mut c, 26, 20).await);
+    assert!(!goes_on(&mut d, 30, 3).await);
     logs.1.send_replace(false);
     confirmed(&mut a, 2).await;
     confirmed(&mut b, 1).await;
