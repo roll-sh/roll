@@ -407,3 +407,39 @@ async fn a_command_without_an_end_is_refused() {
     assert!(sent.load(std::sync::atomic::Ordering::SeqCst) < 40 << 20);
     assert_eq!(db.total_keys(), 0);
 }
+
+/// A database that follows a server and is followed itself says nothing of its own in between: all three
+/// count alike, however long nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_follows_adds_nothing_to_the_stream() {
+    use redis_server::repl::psync;
+    let dbs = ["first", "second", "third"].map(|id| Database::new(id, Default::default(), 1));
+    let mut above: Option<SocketAddr> = None;
+    for db in &dbs {
+        db.start_cron();
+        let at = redis_server::start_single(db.clone(), None).await.unwrap();
+        if let Some(up) = above.replace(at) {
+            let link = psync::follow(db, up.ip().to_string(), up.port(), at.port());
+            for _ in 0..500 {
+                if link.connected.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    // (A message for who listens here.)
+    run(&dbs[1], &mut Client::new(1), "PUBLISH channel message");
+    // Longer than the time between two PINGs.
+    tokio::time::sleep(Duration::from_secs(psync::PING_PERIOD_S + 2)).await;
+    run(&dbs[0], &mut Client::new(1), "SET k v");
+    for _ in 0..500 {
+        if dbs[2].total_keys() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let [first, second, third] = dbs.each_ref().map(|d| d.repl_offset());
+    assert!(first > 0);
+    assert_eq!((second, third), (first, first));
+}

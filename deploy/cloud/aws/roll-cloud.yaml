@@ -2241,6 +2241,9 @@ Resources:
                   - !If [HasSqlite, sqlite, !Ref AWS::NoValue]
                   - !If [HasApps, apps, !Ref AWS::NoValue]
             - !If [TriesSqlite, { Name: ROLL_SQLITE_TRIAL, Value: "1" }, !Ref AWS::NoValue]
+            # While billing is off every account has the free plan's limits in roll sqlite and roll mysql
+            # (docs/databases/README.md, "What an account may have"). With billing, its own plan's.
+            - { Name: ROLL_DATABASES_PLAN, Value: free }
             # roll apps (docs/apps/README.md, "On the fleet"): its settings are read only with it on.
             - !If [TriesApps, { Name: ROLL_APPS_TRIAL, Value: "1" }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_RUNTIME, Value: fargate }, !Ref AWS::NoValue]

@@ -157,9 +157,10 @@ interface Usage {
   by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[]; // days without use are left out
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
   // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it. Its data as it is now, without history.
-  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
+  account: { plan: string | null; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
              // With all history and the trash. Past `max_all_bytes` nothing new is made, and past `stops_at_bytes` nothing is written.
-             // `stops_from_ms`: it is past that already and may write until then, as its plan was a larger one. Otherwise null.
+             // `stops_from_ms`: it is past that already and may write until then, as it could store more before. Otherwise null.
+             // `plan`: null where every account has the same limits, and there's no other plan.
              all_bytes: number; max_all_bytes: number; stops_at_bytes: number; stops_from_ms: number | null } | null;
 }
 
