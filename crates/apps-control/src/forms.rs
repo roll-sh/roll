@@ -235,11 +235,9 @@ impl Apps {
         let minute = code_sql::now_ms() / 60_000;
         {
             let mut seen = self.forms_seen.lock();
-            if seen.len() > 10_000 {
-                seen.clear();
-            }
             let env_key = crate::env_key(service, env);
             let mut take = |k: String, max: u32| {
+                crate::room_for(&mut seen, &k, minute);
                 let n = seen.entry(k).or_insert((minute, 0));
                 if n.0 != minute {
                     *n = (minute, 0);

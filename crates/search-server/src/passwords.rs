@@ -92,12 +92,7 @@ impl Passwords {
     fn count(&self, origin: Origin, cost: Duration) {
         let Some(a) = address(origin) else { return };
         let mut all = self.spent.lock();
-        if all.len() >= ADDRESSES && !all.contains_key(&a) {
-            all.retain(|_, s| s.since.elapsed() < WINDOW);
-            if all.len() >= ADDRESSES {
-                return;
-            }
-        }
+        budget::counts::room(&mut all, &a, ADDRESSES, |s| (s.since.elapsed() < WINDOW).then(|| s.cost.as_micros() as u64));
         let s = all.entry(a).or_insert_with(|| Spent { since: Instant::now(), cost: Duration::ZERO });
         if s.since.elapsed() >= WINDOW {
             *s = Spent { since: Instant::now(), cost: Duration::ZERO };
