@@ -16,7 +16,7 @@ const cheapest = (plans: readonly Plan[], minutes: number, rate: number) =>
 /**
  * On roll's paid plans (docs/billing.md; the free one stops when its minutes are used up): GitHub's jobs as they are,
  * every one of them (docs/code/ci-actions.md), or roll's own checks, which skip what a change can't break. No customer
- * has those yet (docs/code/ci-next.md, "The limit that matters most"), so they're never the price that's promised.
+ * has those yet (docs/code/ci-next.md, "The limit that matters most"), so their price always says "coming soon" and has the other beside it.
  */
 export const onRoll = (changes: number, jobs: "every" | "needed") =>
   cheapest([{ price: 20, minutes: 4_000, usage: 20 }, { price: 100, minutes: 20_000, usage: 100 }, { price: 500, minutes: 100_000, usage: 500 }], (jobs === "every" ? EVERY : NEEDED) * changes, CI_MINUTE);

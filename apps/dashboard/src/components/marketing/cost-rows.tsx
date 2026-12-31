@@ -13,10 +13,6 @@ export type Cost = {
   usd: number;
   /** How much of it is only for starting jobs. */
   starts?: number;
-  /** What of theirs it's the price of, where they have more than one. */
-  what?: string;
-  /** Another of roll's own prices. */
-  ours?: boolean;
   url?: string;
   Mark?: ComponentType<{ className?: string }>;
 };
@@ -30,10 +26,10 @@ const BLOCKS = 40;
 /**
  * What a month costs on roll and elsewhere, a row of blocks for everybody. A block is what it costs on roll, or
  * a few times that where a row would have too many, so the rows are at scale whatever the month. They're laid at one
- * pace, so roll's is done first. Only roll's prices are in the accent, the first one large; everybody else's is grey,
- * beside its name.
+ * pace, so roll's is done first. Only roll's is in the accent, and large; everybody else's is grey,
+ * beside its name. `beside` is what roll costs another way, in grey next to its price.
  */
-export function CostRows({ month, ours, what, others, label, bot }: { /** Lays them again when it changes. */ month: string; ours: number; what?: string; others: readonly Cost[]; label: string; bot: Bot }) {
+export function CostRows({ month, ours, what, beside, others, label, bot }: { /** Lays them again when it changes. */ month: string; ours: number; what?: string; beside?: { usd: number; says: string }; others: readonly Cost[]; label: string; bot: Bot }) {
   const chart = useRef<HTMLDivElement>(null);
   const seen = useSeen(chart);
   const inView = useInView(chart);
@@ -59,6 +55,7 @@ export function CostRows({ month, ours, what, others, label, bot }: { /** Lays t
         <p>roll{what && <small>{what}</small>}</p>
         <div aria-hidden className="cr-blocks" key={month}>{laid > 0 && <i style={{ "--part": ours / block } as CSSProperties} />}</div>
         <p className="cr-figure"><b>{usd(ours)}</b> <span>a month</span></p>
+        {beside && <p className="cr-beside"><b>{usd(beside.usd)}</b> {beside.says}</p>}
         <div aria-hidden className="cr-sitter">
           <BotAvatar
             owner="roll" handle={bot.seed} avatar={{ kind: "generated", seed: bot.seed, color: bot.color }} size={130}
@@ -71,9 +68,9 @@ export function CostRows({ month, ours, what, others, label, bot }: { /** Lays t
           const blocks = o.usd / block;
           const up = Math.min(laid, blocks);
           const paid = (o.usd - (o.starts ?? 0)) / block;
-          const name = <>{o.Mark && <o.Mark className="size-4" />}<span>{o.name}</span>{o.what && <small>{o.what}</small>}</>;
+          const name = <>{o.Mark && <o.Mark className="size-4" />}<span>{o.name}</span></>;
           return (
-            <li key={o.name} className={`cr-row ${o.ours ? "cr-ours" : ""}`}>
+            <li key={o.name} className="cr-row">
               {o.url ? <a href={o.url} target="_blank" rel="noreferrer" className={FOCUS}>{name}</a> : <p>{name}</p>}
               <span className="sr-only">: {usd(o.usd)}{o.starts ? `, ${usd(o.starts)} of it for starts` : ""}</span>
               <div aria-hidden className="cr-blocks" key={month}>

@@ -52,12 +52,13 @@ test("a month of CI is priced here and elsewhere for the changes picked, and eve
   render(<CiPrice />);
   const section = within(document.getElementById("ci")!);
   const github = () => section.getByRole("link", { name: "GitHub" }).closest("li");
-  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 3,000 changes costs $180 on roll.");
+  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 3,000 changes costs $57 on roll.");
   expect(github()).toHaveTextContent("GitHub: $1,721");
-  // What isn't there yet says so beside its price.
-  expect(section.getByText("Its own checks, soon").closest("li")).toHaveTextContent("rollIts own checks, soon: $57");
+  // What isn't there yet says so, with what plain GitHub CI costs on roll beside it.
+  expect(section.getByText("Coming soon")).toBeVisible();
+  expect(section.getByText("with plain GitHub CI")).toHaveTextContent("$180 with plain GitHub CI");
   fireEvent.click(section.getByRole("button", { name: "10,000" }));
-  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 10,000 changes costs $559 on roll.");
+  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 10,000 changes costs $181 on roll.");
   expect(github()).toHaveTextContent("GitHub: $5,766");
   expect(section.getByRole("link", { name: "boat" }).closest("li")).toHaveTextContent("boat: $946");
   expect(section.getByRole("link", { name: "InstaBox" }).closest("li")).toHaveTextContent("InstaBox: $34,000, $33,500 of it for starts");

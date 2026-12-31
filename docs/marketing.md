@@ -441,9 +441,9 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
 - The edges of the screen are the bots': `Peek` leans one in beside a section on a wide screen.
 - `#ci` (`ci-price.tsx`, on `/next` too) is what a month of CI costs here and elsewhere, as rows of blocks
   across the screen (`cost-rows.tsx`). The bills are `ci-bills.ts`: everybody on the plan that's cheapest for
-  that month, free minutes taken off, and what's only for starting jobs outlined. The large price is a GitHub workflow
-  moved to roll as it is, with every job running. roll's own checks, which skip jobs, have a smaller row that says
-  "soon" until customers have them: never promise that price before. A block is what the month costs
+  that month, free minutes taken off, and what's only for starting jobs outlined. The large price is roll's own
+  checks, which skip jobs: it says "Coming soon" until customers have them, and never stands without the grey one
+  beside it, a GitHub workflow moved to roll as it is, with every job running. A block is what the month costs
   on roll, or a few times that, so the rows are at true scale for any number of changes. Nobody may take another company's price for roll's: theirs is grey and always beside its name, and
   roll's is the only one in the accent, and large. Read the list prices again before changing their date.
   Under it is why (`ci-jobs.tsx`): the jobs of an example shop on a clock, with one's log. Pick what changed,
