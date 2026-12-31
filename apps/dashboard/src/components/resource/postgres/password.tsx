@@ -96,7 +96,7 @@ export function Password() {
         onClose={() => ask(false)}
         onExited={() => setDeploy(true)}
         title={`New password for ${db.branches.length > 1 ? calledBranch(branch, db.branches) : db.name}?`}
-        lead={has ? what(has, db.tenant_superuser) : error ? "roll couldn't look up which services and secrets have the old one. Any of them may lose its connection." : "Looking up who has the old one…"}
+        lead={has ? what(has, db.tenant_superuser) : error ? "roll couldn't look up which apps and secrets have the old one. Any of them may lose its connection." : "Looking up who has the old one…"}
         className="w-[min(440px,100%)]"
         footer={
           <>
@@ -118,7 +118,7 @@ export function Password() {
       >
         {late.length > 0 && (
           <Ticks>
-            <Tick name={`Deploy ${some(called(late), "services")} again`} on={deploy} set={setDeploy}>
+            <Tick name={`Deploy ${some(called(late), "apps")} again`} on={deploy} set={setDeploy}>
               {late.length > 1 ? "They have" : "It has"} the old one until then, and can't open new connections.
             </Tick>
           </Ticks>

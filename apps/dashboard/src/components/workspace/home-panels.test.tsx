@@ -26,10 +26,10 @@ const rows = () => screen.queryAllByRole("listitem").map((r) => r.textContent);
 
 test("the month's place is there while its costs are read, with what they'll be of and no figure; what cost nothing keeps its row", () => {
   const { container, rerender } = render(panel(undefined));
-  expect(rows().toSorted()).toEqual(["NoSQL", "Postgres", "Service"]);
+  expect(rows().toSorted()).toEqual(["App", "NoSQL", "Postgres"]);
   expect(container.textContent).not.toMatch(/\$/);
   rerender(panel(spent));
-  expect(rows()[0]).toBe("Service$7.50");
+  expect(rows()[0]).toBe("App$7.50");
   // What couldn't be read isn't nothing.
   expect(rows().slice(1).toSorted()).toEqual(["NoSQL–", "Postgres$0.00"]);
 });

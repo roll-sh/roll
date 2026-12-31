@@ -101,7 +101,7 @@ function Start({ desk: { app }, close, made }: { desk: Desk; close: () => void; 
 function One({ desk, s, now, again, open, toggle }: { desk: Desk; s: Sandbox; now: number; again: () => Promise<void>; open: boolean; toggle: () => void }) {
   const { app, rights } = desk;
   const over = s.expires_at <= now;
-  const has = [s.variables && "Has the variables", s.network === "environment" && "Reaches the project's services"].filter(Boolean).join(". ");
+  const has = [s.variables && "Has the variables", s.network === "environment" && "Reaches the project's apps"].filter(Boolean).join(". ");
   const remove = async () => {
     if (!(await confirmAction("Remove this sandbox? Whatever runs in it stops, and its files go with it.", { danger: true }))) return;
     await app.act("apart:" + s.id, "Couldn't remove the sandbox", () => appsApi.deleteSandbox(app.id, app.name, s.id));

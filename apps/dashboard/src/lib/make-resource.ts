@@ -48,7 +48,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
     case "repo":
       throw new Error("A repository is added with its own sheet: Add, then Repository.");
     case "service":
-      throw new Error("A service needs a source: make it with New service.");
+      throw new Error("An app needs a source: make it with New app.");
     case "mcp_upstream":
       throw new Error("An MCP server is registered with its own form: Add, then MCP server.");
     case "ci":

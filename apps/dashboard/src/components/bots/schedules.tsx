@@ -487,7 +487,7 @@ function Standing({ value, names, onChange }: { value: StandingApprovalInput[]; 
       )}
       {value.length < 5 && services.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
-          <Select label="Service it may deploy" value={service} placeholder="Deploy a service…" onChange={setService} className="w-[13rem] max-w-full" options={services.map((s) => ({ value: s.ref, label: s.name }))} />
+          <Select label="App it may deploy" value={service} placeholder="Deploy an app…" onChange={setService} className="w-[13rem] max-w-full" options={services.map((s) => ({ value: s.ref, label: s.name }))} />
           <span className="text-[12.5px] text-muted">to</span>
           <input aria-label="Environment" value={env} onChange={(e) => setEnv(e.target.value)} className={`${field} w-[8rem] font-mono text-[12.5px]`} />
           <button type="button" onClick={add} disabled={!service || !env.trim()} className={ghost}>

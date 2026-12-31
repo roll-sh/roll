@@ -166,7 +166,7 @@ function Value({ room, run, takes, one, editing, edit, services }: { room: Room;
             </span>
           ) : cell ? (
             never ? (
-              <span className="sk-quiet">Never shown. Only services get it</span>
+              <span className="sk-quiet">Never shown. Only apps get it</span>
             ) : (
               <span className="sk-dots" aria-label="Covered">
                 ••••••••••••
@@ -433,7 +433,7 @@ function Mine({ room, close }: { room: Room; close: () => void }) {
         close();
       }}
     >
-      <p>You get this one when you run things yourself. Everybody else, and every service, keeps the shared one.</p>
+      <p>You get this one when you run things yourself. Everybody else, and every app, keeps the shared one.</p>
       <TakesIn of={of} path={s.path} into={into} self={s.key} value={draft} set={setDraft}>
         <Typed auto value={draft} set={setDraft} label="Your own value" placeholder="Your own value" bad={bad} enter={() => void save()} />
       </TakesIn>

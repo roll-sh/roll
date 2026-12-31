@@ -66,7 +66,7 @@ function Inside({ room, env, since, change }: { room: Room; env: string; since?:
       const saw = `${k.why === "left" ? "Left the project" : k.why === "role" ? "May not see it now" : "Account is gone"}, ${k.via === "backup" ? "took a backup" : old ? "saw an older value" : "saw it"} ${agoMs(k.last_at)}`;
       return { id: "knew" + k.user, name: who(k.user), says: old ? saw : `${saw}. They may still know it`, mark: <User />, bad: !old, act: old ? undefined : change };
     }),
-    ...r.services.map((x): Row => ({ id: x.service + x.environment, name: x.name, says: x.last_deployed_at ? `Service, deployed ${agoMs(x.last_deployed_at)}` : "Service, not running", mark: <Origin kind="service" size={16} /> })),
+    ...r.services.map((x): Row => ({ id: x.service + x.environment, name: x.name, says: x.last_deployed_at ? `App, deployed ${agoMs(x.last_deployed_at)}` : "App, not running", mark: <Origin kind="service" size={16} /> })),
     ...r.people.map((p): Row => ({ id: p.user, name: who(p.user), says: p.admin ? "Admin of roll" : p.role.replace(/^./, (c) => c.toUpperCase()), mark: <User /> })),
     ...r.clients.map((h): Row => ({ id: h.id, name: h.name, says: `App of ${who(h.created_by)}, ${used(h.last_used_at)}`, mark: <Bot /> })),
     ...r.tokens.map((h): Row => ({ id: h.id, name: h.name, says: `Token, ${used(h.last_used_at)}`, mark: <KeyRound /> })),
