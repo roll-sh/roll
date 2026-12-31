@@ -1190,13 +1190,26 @@ fn followed(dies: bool) -> Vec<Fate> {
         for ch in [acks, gets] {
             ch.close(200, "done".into()).await.unwrap();
         }
-        // What's there now, until nothing comes any more.
+        // What's there now, until nothing comes any more and the queue says that it's empty. (A machine that stands still is
+        // silent as well.)
         let rest = conn.create_channel().await.unwrap();
         let mut rest = rest.basic_consume(q.as_str().into(), "rest".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
-        while let Ok(Some(d)) = tokio::time::timeout(Duration::from_secs(2), rest.next()).await {
-            let d = d.unwrap();
-            book.lock()[id(&d.data)].left += 1;
-            d.ack(BasicAckOptions::default()).await.unwrap();
+        let (mut silent, until) = (0, Instant::now() + Duration::from_secs(120));
+        while silent < 2 && Instant::now() < until {
+            match tokio::time::timeout(Duration::from_secs(2), rest.next()).await {
+                Ok(d) => {
+                    let d = d.expect("the consumer goes on").unwrap();
+                    book.lock()[id(&d.data)].left += 1;
+                    d.ack(BasicAckOptions::default()).await.unwrap();
+                    silent = 0;
+                }
+                Err(_) => {
+                    let there = QueueDeclareOptions { passive: true, ..Default::default() };
+                    let ready = ch.queue_declare(q.as_str().into(), there, FieldTable::default()).await.unwrap().message_count();
+                    println!("silent for 2 s, {ready} there");
+                    silent = if ready == 0 { silent + 1 } else { 0 };
+                }
+            }
         }
         book.into_inner()
     })
