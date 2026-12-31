@@ -9308,6 +9308,12 @@ impl Binder<'_, '_> {
         self.bind_body(fdef, None, args)
     }
 
+    /// Planning would run `call`: an execution does (`left_calls`).
+    fn leave_call(&mut self, call: &Expr) {
+        let frames = self.ctx.sess.frames.borrow().as_slice().into();
+        self.left_calls.push(crate::sql::plan::LeftCall { e: call.clone(), frames });
+    }
+
     /// Whether inline_function finds nothing against it in what the body of `fdef` calls (contain_nonstrict_functions,
     /// contain_mutable_functions, contain_volatile_functions): it looks at the body as it was written, a call in it by what that
     /// function is declared, whatever is left of it once it is inlined itself.
@@ -9317,9 +9323,11 @@ impl Binder<'_, '_> {
         }
         let perms = std::mem::take(&mut self.perms);
         let was = (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default);
+        let left = self.left_calls.len();
         (self.deparse, self.skip_procs, self.nothing_runs) = (true, true, true);
         self.inline_body = true;
         let bound = self.bind_own_body(fdef, args);
+        self.left_calls.truncate(left);
         (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default) = was;
         self.perms = perms;
         // (One that can't be bound says so where it is.)
@@ -10061,13 +10069,15 @@ impl Binder<'_, '_> {
         // PL/pgSQL calls in it run then, not as it is bound here.)
         // (So is that of a call a CHECK keeps.)
         let evaluated = at.is_some_and(|c| (c.fold || self.in_check) && matches!(c.at, SqlFnAt::Statement(_)));
-        let skip = self.skip_procs;
+        let (skip, merges) = (self.skip_procs, self.merges_calls);
         self.skip_procs |= evaluated;
+        self.merges_calls &= !evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
+        let left = self.left_calls.len();
         let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
         let mutable_default = self.mutable_default;
         self.mutable_default |= outside;
-        self.skip_procs = skip;
+        (self.skip_procs, self.merges_calls) = (skip, merges);
         let (plan, cols) = match bound {
             Ok(x) => x,
             // (`or_when_called`: the call as it is.)
@@ -10089,6 +10099,10 @@ impl Binder<'_, '_> {
             Some(c) if !(truthful && strict) && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
             at => at,
         };
+        // (What the body of a call that stays one calls is planned when it runs.)
+        if !at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining)) {
+            self.left_calls.truncate(left);
+        }
         // inline_function: the body's expression in place of the call, the arguments in
         // place of its parameters (so a CASE evaluates only the branch it takes).
         // (Not with an argument that is a CASE's test value, which a CASE in the body
@@ -10106,9 +10120,15 @@ impl Binder<'_, '_> {
             && !context_dependent
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
-            && let Some(e) = inline_scalar(&plan, &coerced)
+            && let Some(e) = inline_scalar(&plan, &coerced, if self.merges_calls { &self.left_calls } else { &[] })
             && let Some(e) = self.under_call(&fdef, &coerced, self.already_of(fdef.ret_domain, e), &|| self.body_collation(&plan, &cols, &coerced))
         {
+            // (What it makes of the calls left in it is computed as it is merged.)
+            if self.merges_calls {
+                let mut frames = self.ctx.sess.frames.borrow().clone();
+                frames.push(sql_fn_frame(&fdef, SqlFnAt::Inlining));
+                super::dml::of_left_calls(&e, &coerced, &frames, &mut self.left_calls);
+            }
             // (Of the type the function returns: the body's domain isn't the call's, inline_function's RelabelType.)
             if fdef.ret_domain.is_none() && self.declared_domain(&e).is_some() {
                 let ty = e.ty();
@@ -10199,6 +10219,10 @@ impl Binder<'_, '_> {
             if fdef.strict && s.params.iter().any(|p| matches!(p, Expr::Const(Value::Null, _))) {
                 return Ok(Expr::Const(Value::Null, ret));
             }
+            if self.merges_calls {
+                self.leave_call(&sub);
+                return Ok(sub);
+            }
             // (One that fails stays a call, and fails the statement if planning still has
             // it: `fold_failed`.)
             self.ran_body = true;
@@ -10215,12 +10239,17 @@ impl Binder<'_, '_> {
         // (Not an index's expressions: its build runs them as the table's owner, in a
         // security-restricted operation, as it reads each row.)
         if !self.unplanned
-            && !self.skip_procs
             && !matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate)
             && let Expr::Subquery(s) = &sub
             && super::fold::proc_call(s).is_some()
         {
-            if self.defer_procs {
+            if self.skip_procs {
+                self.leave_call(&sub);
+                // (Computed before the row is met, and none of its arguments is NULL.)
+                if self.merges_calls {
+                    return Ok(sub);
+                }
+            } else if self.defer_procs {
                 self.procs.deferred = true;
             } else {
                 self.procs.folded = true;
@@ -10253,8 +10282,8 @@ impl Binder<'_, '_> {
 
 /// A SQL function's body run for one value (`Project [result] <- Limit 1 <- Project [e]
 /// <- One`) as the expression it computes, its parameters (`Outer(1, i)`) replaced by
-/// `args`: None when it is anything else.
-pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr]) -> Option<Expr> {
+/// `args`: None when it is anything else. `calls`: the constant calls left in it, which stand for their values (`Binder::merges_calls`).
+pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr], calls: &[crate::sql::plan::LeftCall]) -> Option<Expr> {
     let Plan::Project { input, exprs } = plan else {
         return None;
     };
@@ -10284,6 +10313,7 @@ pub(crate) fn inline_scalar(plan: &Plan, args: &[Expr]) -> Option<Expr> {
     let mut ok = true;
     b.walk(&mut |x| match x {
         Expr::Outer(1, i, _) if *i < args.len() => {}
+        Expr::Subquery(s) if calls.iter().any(|c| c.id() == Some(s.id)) => {}
         Expr::Outer(..)
         | Expr::Col(..)
         | Expr::Subquery(_)

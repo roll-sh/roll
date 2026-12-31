@@ -40,7 +40,7 @@ pub(crate) mod unread;
 pub mod views;
 
 pub use dml::{bound_indexes, partition_routing, table_rules};
-pub(crate) use dml::{checks_now, column_key_colls, domain_now, equality_keys};
+pub(crate) use dml::{ChecksNow, checks_now, column_key_colls, domain_now, equality_keys};
 pub use optimize::width as plan_width;
 pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
@@ -1327,6 +1327,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) as_written: bool,
     /// A CHECK is being bound (`bind_late`, `domain_coerce`).
     pub(super) in_check: bool,
+    /// The calls that planning runs and that were left (`skip_procs`), in an SQL function's body too.
+    pub(super) left_calls: Vec<crate::sql::plan::LeftCall>,
+    /// A body is merged with the calls left in it: they have values before what is bound runs (`TableRules::checks_anew`).
+    pub(super) merges_calls: bool,
     /// Where the text being bound starts in the definition's (`Function::body_at`).
     pub(crate) text_at: i32,
     /// The next body bound is the definition whose names the mode finds: one being made, or renamed.
@@ -1524,6 +1528,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             ran_body: false,
             as_written: false,
             in_check: false,
+            left_calls: Vec::new(),
+            merges_calls: false,
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),

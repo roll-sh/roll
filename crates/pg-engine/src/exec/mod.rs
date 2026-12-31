@@ -818,7 +818,7 @@ pub struct ExecCtx<'a> {
     pub moved: RefCell<std::collections::HashSet<Vec<u8>>>,
     /// The CHECKs of the tables written, by table, and the domains of their columns, that this execution bound itself
     /// (`binder::dml::checks_now`, `domain_now`).
-    pub(crate) checks_now: RefCell<HashMap<u32, Rc<Vec<(String, crate::sql::expr::Expr)>>>>,
+    pub(crate) checks_now: RefCell<HashMap<u32, Rc<crate::sql::binder::ChecksNow>>>,
     #[allow(clippy::type_complexity)]
     pub(crate) domains_now: RefCell<HashMap<(u32, usize), Option<Arc<crate::sql::expr::DomainCoerce>>>>,
     /// Set while an inheritance DML Append opens a member: its AFTER triggers wait for the
@@ -2195,7 +2195,12 @@ impl<'a> ExecCtx<'a> {
             && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All)
             && (if s.params.is_empty() { reads_enclosing(&s.plan, 0) } else { s.func.is_none() && s.params.iter().all(outer_only) })
         {
+            // (Whatever row is outside: the function is IMMUTABLE and is given constants.)
+            let constant = fixed && !gates;
             let same = |frames: &[Rc<Row>]| {
+                if constant {
+                    return true;
+                }
                 let outer = self.outer.borrow();
                 frames.len() == outer.len() && frames.iter().zip(outer.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
             };

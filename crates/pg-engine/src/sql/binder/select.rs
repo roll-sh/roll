@@ -6227,7 +6227,7 @@ impl Binder<'_, '_> {
                 match b.user_call(fdef.clone(), args.clone(), -1) {
                     // (Inlined over constant arguments: its body's expression.)
                     Ok(Expr::Subquery(sq)) if sq.call.as_ref().is_some_and(|c| c.inline) => {
-                        super::expr::inline_scalar(&sq.plan, &args)
+                        super::expr::inline_scalar(&sq.plan, &args, &[])
                     }
                     Ok(Expr::Subquery(_) | Expr::Case { .. }) | Err(_) => None,
                     Ok(e) => Some(e),
@@ -7913,7 +7913,7 @@ impl Binder<'_, '_> {
             return None;
         }
         let e = match self.user_call(f, c.args.clone(), -1).ok()? {
-            Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|k| k.inline) => super::expr::inline_scalar(&sq.plan, &c.args)?,
+            Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|k| k.inline) => super::expr::inline_scalar(&sq.plan, &c.args, &[])?,
             e => e,
         };
         matches!(e, Expr::Const(..)).then_some(e)
