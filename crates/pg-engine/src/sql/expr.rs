@@ -71,6 +71,25 @@ pub struct Subquery {
     pub tlist: bool,
     /// What PostgreSQL makes of an EXISTS or ANY, from the query as written (`Binder::joined`).
     pub joined: Joined,
+    /// An EXISTS that stays a sub-plan and whose runs can be seen: PostgreSQL's other plan for it.
+    pub hashed: Option<Arc<HashedExists>>,
+}
+
+/// convert_EXISTS_to_ANY's plan of a correlated EXISTS, `outer = ANY (inner values)`, run once and hashed. Its copies (a plan's
+/// conditions, and what a recheck asks) share the choice between the two.
+pub struct HashedExists {
+    /// The ANY, its left sides over the EXISTS's parameters as a row.
+    pub any: Subquery,
+    /// The left sides over `Outer(1, _)`, as the EXISTS has them.
+    pub outer: Vec<Expr>,
+    /// It runs, not the EXISTS (fix_alternative_subplan). Decided once the query level that has the EXISTS is planned.
+    pub chosen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HashedExists {
+    pub fn runs(&self) -> bool {
+        self.chosen.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// What pull_up_sublinks and pull_up_subqueries make of an EXISTS or ANY sub-select. Decided as it is bound, by where and how it is written: the
@@ -82,6 +101,8 @@ pub enum Joined {
     /// folding brings it to the top of the condition; an EXISTS whose FROM reads the row; and any that isn't a condition's.
     #[default]
     No,
+    /// An EXISTS that has all else a join needs, but whose WHERE clause, as written, doesn't read the row, or calls something volatile: a sub-plan.
+    Apart,
     /// Its tables and conditions are the statement's own.
     Merged,
     /// A subquery of the statement, which has a row of it alone (ROW_MARK_COPY): what is in it isn't asked again.

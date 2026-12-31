@@ -138,6 +138,12 @@ fn copy_ids(s: &mut crate::sql::expr::Subquery, fresh: &mut std::collections::Ha
     };
     plan_exprs_mut(Arc::make_mut(&mut plan), &mut inner);
     s.plan = plan;
+    if let Some(h) = &s.hashed {
+        let mut any = h.any.clone();
+        copy_ids(&mut any, fresh);
+        // (The choice is the one of all copies.)
+        s.hashed = Some(Arc::new(crate::sql::expr::HashedExists { any, outer: h.outer.clone(), chosen: h.chosen.clone() }));
+    }
 }
 
 /// Every expression of a plan tree (not of its sub-selects' plans), mutably.

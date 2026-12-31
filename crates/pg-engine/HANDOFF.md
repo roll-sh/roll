@@ -51659,3 +51659,52 @@ Golden a365_partitionwise_semi.
 
 A row compared with a sub-select that reads nothing of the query, `(1, n) < (SELECT 1, c FROM b ..)`, reads the sub-select's columns as fields of a record: each has its column's collation (`sub_field_colls`). They had the database's, on main too: other rows, and an answer where 18.6 finds no common collation (42P22). With a column of the query in it the
 sub-select went by `sublink_comparisons`, which had it right (rv-a371-5). Test locale a371_row_and_sub_select.
+
+### A recheck's sub-plans run anew (a373-32c, 2026-12-30; wrong rows)
+
+`DELETE FROM t WHERE (SELECT count(*) FROM f() v WHERE v = t.id) = 1`, f volatile, waited for a row and then went by the rows f had given before the wait: a row 18.6 keeps was deleted. EvalPlanQualStart makes the sub-plans of a recheck anew, in one state for all
+rechecks of the statement: `ExecCtx::in_recheck`, `Run` in `ExecCtx::rechecks` (a data-modifying WITH has its own, `in_with`). What stays the statement's: an InitPlan's value, made before the first recheck (`epq::begin`), and a WITH's rows. What the reviewers' and
+our own generators taught, each in `exec/epq.rs`:
+- **What 18.6 joins is no sub-plan** (`made_join`). For an EXISTS that is decided from its own WHERE as written, before folding (`Written::where_reads`, `where_volatile`; `Joined::Apart`), never from the bound plan. In a MERGE's ON with an outer join, only what reads the nullable side
+  alone is joined (`in_recheck_apart`).
+- **The order counts**, as one run serves all rechecks: a table's own conditions, its joined sub-selects, then the other joins (`in_turn`). A MERGE's own copy of ON is asked as written, beside the source row it had.
+- A joined sub-select's volatile conditions are asked again of the row it had found (`asked_again`); its functions' rows are kept (`partner_stands`); a UNION ALL in it is read again whole.
+- **A WITH that reads the row** is computed for the row as it is now, from the rows that functions in it gave the statement (they can't depend on the row), on purpose not as 18.6, which goes by the rows it was last read with: for which row that was depends on the order its plan asks the conditions in, and taking ours for it lost rows of plain statements (an IN beside the WITH).
+- New values are computed before the lock (`dml::check_ahead`, below).
+- **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
+A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
+
+**The partner found before the wait (a373-34).** What 18.6 joins is checked beside the row it had found, not beside any that fits now. DELETE and UPDATE did so, these didn't:
+- SELECT .. FOR UPDATE where our plan has the sub-select as a scan's condition (a function's rows, something volatile): `epq::partners_stand` reads the changed row's two versions and asks as `Recheck::newer` does. Not of a sub-plan, a test other than `=`, a UNION ALL (read
+  again whole), nor where row security has conditions.
+- An EXISTS over a FROM sub-select that isn't pulled up (`row_kept`: a `Plan::Barrier` over something volatile) compared by `=` alone.
+- A WITH that doesn't read the row and that nothing had asked for before the wait is read once then, and those rows stand for later rechecks.
+- **MERGE with WHEN NOT MATCHED BY SOURCE has a copy of ON of its own** (`MergeNode::own_cond`, ri_MergeJoinCondition), with sub-plans of its own: asked when a joined row comes, before any wait, and after one with the rows it has. The join's InitPlans have their values from the first recheck on.
+
+**An EXISTS that is run once and hashed (a373-33).** convert_EXISTS_to_ANY gives a correlated EXISTS that is no join a second plan, `outer = ANY (inner values)`; fix_alternative_subplan takes the cheaper one. Ours ran it by row unless nothing volatile was in it and its FROM was one table, so a
+volatile function in its FROM or JOIN ON ran for each row, and after a wait saw what the statement's had not. The binder binds the second form (`Binder::hashed_exists`, `HashKey::of`: the conditions `outer = inner` of a WHERE clause without anything volatile) of those alone whose runs can be seen; every other
+EXISTS is planned as before. `explain::decide_exists` chooses once the level is planned, by the code that chooses for EXPLAIN (`AltSubPlan::pick`), and `HashedExists::chosen` is shared by all copies of the condition, a recheck's too. MERGE's own copy of ON is by row unless there is a RETURNING: a
+ModifyTable without one gives no rows, so its conditions count as asked no times.
+
+**Rows read only as far as they are needed (a373-35).**
+- An IN / ANY / ALL sub-select of no row outside that PostgreSQL makes no hash table of (a test other than `=`, or `x = true`, which eval_const_expressions makes `x`) is read a row at a time as far as the test needs (`ExecCtx::rows_in_turn`; not one of equalities that is made a join, which reads it whole), where that shows: the rest is read by a later row, after a wait too. Its
+  left side is evaluated for each row anew where it is volatile. A recheck keeps none of its rows, not even for the next one (EvalPlanQualStart asks for no rewind). An IN in the ON of a full join is never made a join, one in an outer join's only where it reads the nullable side alone (`Binder::in_on`). EXPLAIN shows it without `hashed`, and `x` for `true = x`.
+- A recursion that a recheck starts is computed whole, on purpose not as 18.6: EvalPlanQualBegin copies the statement's parameters over the recheck's own, a recursion's working table among them, and one that nothing had read before then gives the rows of its first term alone, so a changed row can be left out that matches. Imitated for one form (an ANY), it lost rows that 18.6 has where another sub-select read the same recursion.
+
+**What is asked before a row is locked (a373-29).** ExecUpdate computes and checks a row's new version, and knows by the columns that change how strong a lock it needs, before heap_update takes any. Ours locked first and made the lock stronger later: held in the wait for the stronger one, it was a deadlock with
+who changed the row meanwhile (40P01 where 18.6 waits). `dml::check_ahead` does all of it before the lock (not with a BEFORE ROW trigger, which 18.6 locks the row for first), and the result stands if the row is the same after the wait; else the row is checked again and all is computed anew. So do MERGE and a foreign
+key's action, which takes its lock by the columns it sets, or the one for a DELETE where the row leaves its partition.
+A MERGE whose recheck finds a DELETE where it had found an UPDATE locks the row once more, FOR UPDATE, as heap_delete does: else a child comes in beside it and stays without its parent. With a BEFORE UPDATE row trigger, even a disabled one, all generated columns count as updated (`dml::updated_cols`).
+OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in.
+
+**Partners in FOR UPDATE, and where an EXISTS is hashed (a373-36, -37).**
+- SELECT ... FOR UPDATE over a semi join beside anything volatile: the inner side that calls something volatile is read as a WITH query is, once (`rowmarks::stored`; again for the next outer row of a level that runs again, but where the join keeps that side: `kept::read_again`), and the row it joined is looked up in that without asking the volatile conditions again (`rowmarks::looked_up`, `epq::relocked`). A UNION ALL made unique for the join is read again whole, as one that isn't.
+- An EXISTS whose WHERE calls something volatile, in a sub-select of its own too, is never made a join (`Joined::Apart` in `sublink::exists_join`).
+- An EXISTS with two plans in the statement's own node is asked as often as setrefs.c counts: SET by the rows of the node below, RETURNING too, a MERGE's actions and ON CONFLICT DO UPDATE by the statement's own rows, which are none without RETURNING (`explain::own_rows`).
+
+**Known to differ from 18.6 after a wait.** A statement that waits for another session's change and then checks its condition again uses, in some cases, what a VOLATILE function of your own returned before the wait. PostgreSQL calls it again. The cause:
+- Our joins read some rows earlier than 18.6's (a nested loop over a Materialize reads it to its end at once), so a function behind an OR has been called before the wait. Cure: joins that read no further than 18.6's where such a function is in a condition.
+
+A WITH RECURSIVE that only the check after a wait reads is computed whole. PostgreSQL 18.6 can stop it after its first rows there and then leave out a row that matches.
+
+`ddl_scenarios/<file>.known` has the scenarios that ours answers otherwise than 18.6, with our answer: a scenario there fails when it gives a third answer, and when it gives 18.6's without being taken out.
