@@ -1488,6 +1488,12 @@ staging" has to finish without anyone there. Six things make that work.
   session: `PATCH {confirm: true}`, or their yes on the card a bot's turn opens for them
   (`routine.confirm`). Otherwise the words it read would run every night once the mark's hour
   was over. Run now on it is 409 `schedule_off`.
+  A bot's turn keeps what it read for as long as its conversation goes on (`bot_turns.read_outside`:
+  what), by a tool or by route: a record by someone who can't push, an event stream, a public repo of
+  people the bot doesn't work for, and what git serves of a repo that has work from outside which
+  hasn't landed. What it makes, and what it asks another bot for, has it too, and a routine keeps it
+  for its runs. So a chat that read such a text asks its person about every routine, and says why,
+  until they start fresh.
 - **A yes to a routine's card is for what the card showed.** `routine.standing` and
   `routine.confirm` say the routine's words, when it runs, its repo, its check and what it may do
   without asking, and keep a digest of the first four (`data.body.shown`). A change of any of them

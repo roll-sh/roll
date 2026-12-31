@@ -82,6 +82,7 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     let r = code.readable(&caller, &owner, &repo)?;
     let (rev, format) = parse(&spec).ok_or_else(|| Error::Invalid("an archive is <rev>.zip or <rev>.tar.gz".into()))?;
     let cs = code.resolve_rev(&r, rev)?;
+    let outside = code.outside_at(&r, &cs);
     // Bounded before any work: the node's builders, then the caller's slots.
     let Ok(building) = BUILDING.try_acquire() else {
         return Ok(*crate::streams::too_many(&format!("the server is building {MAX_BUILDING} archives; try again shortly")));
@@ -126,6 +127,10 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     let mut res = Body::from_stream(tokio_stream_of(rx)).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    // As a file's answer says it: a fork's change is its author's text.
+    if outside {
+        h.insert(roll_auth::lockdown::OUTSIDE_HEADER, HeaderValue::from_static("true"));
+    }
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{root}.{ext}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }

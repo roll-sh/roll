@@ -435,8 +435,8 @@ pub(crate) fn without_waiting(code: &Code, id: &str) -> Option<Value> {
     schedule_json(code, &s, false).ok()
 }
 
-/// Why a change from a token that read outside text in the last hour pauses the routine (§5.12):
-/// its words never run unattended until its person confirms them.
+/// Why a change from a token that read outside text in the last hour, or a turn whose chat did at any time, pauses the routine
+/// (§5.12): its words never run unattended until its person confirms them.
 fn paused_untrusted(code: &Code, person: &str, what: &str) -> String {
     format!("Paused: changed by a token that read outside text ({what}); @{} confirms it in their session before it runs again.", code.owner_name_of(person))
 }
@@ -482,7 +482,15 @@ fn ask_to_confirm(code: &Code, bot: &BotRow, id: &str, acting: Option<&super::ma
         None => (bot, format!("A routine of @{}'s (\"{short}\") was changed after reading outside text: confirm it before it runs again", bot.handle)),
     };
     let shown = s.shown();
-    let text = format!("{}\n\nIt stays paused until you approve.", s.says(code));
+    // Why it asks, and what ends that.
+    let what = s.untrusted.as_deref().unwrap_or("text by someone outside");
+    let why = match acting {
+        // (Which a chat's later turns start with: a fresh start doesn't end that for long.)
+        _ if what == super::outside::CONVERSATION => "I ask because this chat has gone on for some turns, and roll can't tell that none of them read something that people outside wrote.".to_string(),
+        Some(_) => format!("I ask because this chat has read something that people outside wrote ({what}), so I ask about every routine here until you start fresh."),
+        None => format!("It asks because what changed it had read something that people outside wrote ({what})."),
+    };
+    let text = format!("{}\n\n{why}\n\nIt stays paused until you approve.", s.says(code));
     let mut payload = super::manage::payload(by, bot, "routine.confirm", &title, &text, &json!({ "routine": id, "confirm": true, "shown": shown, "rev": s.rev }));
     if acting.is_none() {
         payload["data"]["by_roll"] = json!(true);
