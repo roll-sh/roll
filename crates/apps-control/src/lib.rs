@@ -5039,7 +5039,7 @@ impl Apps {
             let (this, sid, en, active) = (self.clone(), service.to_string(), env.to_string(), row.active.clone().unwrap_or_default());
             tokio::spawn(async move {
                 let log = this.logs.sink(format!("env:{sid}/{en}"), crate::logs::Stream::System);
-                match this.rollback(&sid, &en, &active, Some("roll".into()), true, false, None).await {
+                match this.rollback(&sid, &en, &active, Some(model::ROLL.into()), true, false, None).await {
                     Ok(d) => log.line(format!("taken over with instances that trust an interception CA this node never had: moving them ({}) to the one its proxy serves", d.id)),
                     Err(e) => log.line(format!("taken over with instances that trust an interception CA this node never had, and moving them didn't start: {e}")),
                 }

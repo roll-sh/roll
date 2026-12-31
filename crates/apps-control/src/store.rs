@@ -3299,12 +3299,6 @@ impl Store {
         Ok(self.execute("UPDATE service_transfers SET settled_at = ? WHERE id = ? AND state = 'accepted' AND settled_at IS NULL", params![now, id])? == 1)
     }
 
-    /// An environment's hold lifted only while it's `deployment`'s (one roll set, nobody's since).
-    pub fn clear_hold_if(&self, service: &str, env: &str, deployment: &str) -> Result<()> {
-        self.execute("UPDATE environments SET held_by = NULL WHERE service = ? AND name = ? AND held_by = ?", params![service, env, deployment])?;
-        Ok(())
-    }
-
     pub fn delete_service(&self, id: &str) -> Result<()> {
         self.write(|c| {
             // What it used stays its project's (spend limits, the month's bill): deleting a
@@ -4332,6 +4326,49 @@ impl Store {
         id.map(|id| self.deployment(&id)).transpose()
     }
 
+    /// What somebody deployed that `deployment` runs: itself, or where roll moved it from, however
+    /// often ([`crate::model::ROLL`]).
+    pub(crate) fn moved_from(&self, deployment: &str) -> Result<String> {
+        Ok(self.db.query_row(
+            "WITH RECURSIVE moved (id, n) AS (
+                SELECT CAST(? AS TEXT), 0
+                UNION ALL
+                SELECT d.rollback_of, moved.n + 1 FROM moved JOIN deployments d ON d.id = moved.id
+                WHERE d.cause = 'rollback' AND d.actor = 'roll' AND d.rollback_of IS NOT NULL AND moved.n < 10000
+            ) SELECT id FROM moved ORDER BY n DESC LIMIT 1",
+            params![deployment],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// What somebody deployed that `deployment` runs, and of that a rollback's (or promotion's)
+    /// original, where it is one.
+    pub(crate) fn original_of(&self, deployment: &str) -> Result<(Deployment, Option<String>)> {
+        let made = self.deployment(&self.moved_from(deployment)?)?;
+        let of = made.rollback_of.as_deref().map(|o| self.moved_from(o)).transpose()?;
+        Ok((made, of))
+    }
+
+    /// Holds that a move of roll's own set, before it stopped doing that: lifted, or given back to
+    /// the rollback of somebody else's that it moved. Which environments' were lifted.
+    pub fn lift_moves_holds(&self) -> Result<Vec<(String, String)>> {
+        let held: Vec<(String, String, String)> = self.db.query(
+            &format!("SELECT service, name, held_by FROM environments WHERE EXISTS (SELECT 1 FROM deployments WHERE id = held_by AND {})", crate::model::IS_MOVE),
+            params![],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut lifted = Vec::new();
+        for (service, env, by) in held {
+            let made = self.moved_from(&by)?;
+            let back = self.db.query_row("SELECT 1 FROM deployments WHERE id = ? AND cause = 'rollback'", [&made], |_| Ok(())).optional()?.is_some();
+            let n = self.execute("UPDATE environments SET held_by = ? WHERE service = ? AND name = ? AND held_by = ?", params![back.then_some(made), service, env, by])?;
+            if n > 0 && !back {
+                lifted.push((service, env));
+            }
+        }
+        Ok(lifted)
+    }
+
     /// What somebody deployed that is live in an environment: its deployment, and the
     /// `Idempotency-Key` it was deployed with (none without one); `None` when nothing is (roll's
     /// MCP gateway checks its own is). Where roll moved the instances to a deployment of the same
@@ -4340,16 +4377,7 @@ impl Store {
     pub fn live_deployment(&self, service: &str, env: &str) -> Result<Option<(String, Option<String>)>> {
         let active: Option<String> = self.db.query_row("SELECT active FROM environments WHERE service = ? AND name = ?", params![service, env], |r| r.get(0)).optional()?.flatten();
         let Some(active) = active else { return Ok(None) };
-        let made: String = self.db.query_row(
-            "WITH RECURSIVE moved (id, n) AS (
-                SELECT CAST(? AS TEXT), 0
-                UNION ALL
-                SELECT d.rollback_of, moved.n + 1 FROM moved JOIN deployments d ON d.id = moved.id
-                WHERE d.cause = 'rollback' AND d.actor = 'roll' AND d.rollback_of IS NOT NULL AND moved.n < 10000
-            ) SELECT id FROM moved ORDER BY n DESC LIMIT 1",
-            params![active],
-            |r| r.get(0),
-        )?;
+        let made = self.moved_from(&active)?;
         let key = self.db.query_row("SELECT key FROM deploy_keys WHERE service = ? AND env = ? AND deployment = ? LIMIT 1", params![service, env, made], |r| r.get(0)).optional()?;
         Ok(Some((made, key)))
     }
@@ -4428,9 +4456,10 @@ impl Store {
         }
         // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
         // nor is replaced, and one made failed replaces none.
-        if !d.no_traffic && d.status != DeployStatus::Failed {
+        // Nor does roll's own move ([`crate::model::ROLL`]).
+        if !d.no_traffic && d.status != DeployStatus::Failed && !crate::model::is_move(d.trigger, d.actor.as_deref()) {
             c.execute(
-                "UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND id NOT IN (SELECT deployment FROM deploy_no_traffic)",
+                &format!("UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND NOT ({}) AND id NOT IN (SELECT deployment FROM deploy_no_traffic)", crate::model::IS_MOVE),
                 params![now, service, env],
             )?;
         }
