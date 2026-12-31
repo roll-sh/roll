@@ -591,8 +591,12 @@ impl World {
     /// [`World::restart`], with `before` done to the new `Apps` before it starts (what rolld sets
     /// up once, such as who may still make what they made).
     async fn restart_with(&mut self, before: impl FnOnce(&Arc<Apps>)) {
+        self.restart_on(|_| {}, before).await;
+    }
+
+    async fn restart_on(&mut self, deps_setup: impl FnOnce(&mut Deps), before: impl FnOnce(&Arc<Apps>)) {
         self.apps.shutdown().await;
-        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {}, before);
+        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), deps_setup, before);
         (self.api, self.public) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()));
         self.apps = apps;
     }
@@ -15100,8 +15104,9 @@ async fn logs_past_their_retention_are_deleted() {
 /// placeholder in a closed environment and the value elsewhere, an interception for the project
 /// environment, and its end (what was asked, kept).
 #[derive(Default)]
-/// What it was asked, in order, and the CA it answers (a test swaps it: a renewal).
-struct FakeVault(Mutex<Vec<String>>, Mutex<String>);
+/// What it was asked, in order, the CA it answers (a test swaps it: a renewal; empty: none), and
+/// the one service that has a key (none said: each).
+struct FakeVault(Mutex<Vec<String>>, Mutex<String>, Mutex<Option<String>>);
 
 /// Its CA's name answers `covers("ca:<name>")`: which CA a network's proxy serves. It counts the
 /// connections it was asked about (`live`) and the leaves it made.
@@ -15141,7 +15146,10 @@ impl apps_control::integrations::SecretSource for FakeVault {
     }
     /// As roll secrets does: each placeholder made is new random text (and a record), made only
     /// when asked to mint; otherwise a marker with its binding.
-    async fn resolve_closed(&self, _project: &str, _env: &str, _service: &str, maker: Option<&str>, mint: bool) -> anyhow::Result<apps_control::integrations::ClosedSecrets> {
+    async fn resolve_closed(&self, _project: &str, _env: &str, service: &str, maker: Option<&str>, mint: bool) -> anyhow::Result<apps_control::integrations::ClosedSecrets> {
+        if self.2.lock().as_deref().is_some_and(|s| s != service) {
+            return Ok(apps_control::integrations::ClosedSecrets { vars: Vec::new(), notice: None });
+        }
         let value = match mint {
             true => {
                 self.0.lock().push(format!("closed by {}", maker.unwrap_or("-")));
@@ -15156,6 +15164,9 @@ impl apps_control::integrations::SecretSource for FakeVault {
     async fn intercept(&self, project: &str, env: &str, _hosts: &[String]) -> anyhow::Result<Option<apps_control::integrations::Intercept>> {
         self.0.lock().push(format!("intercept {project}/{env}"));
         let ca = self.1.lock().clone();
+        if ca.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(apps_control::integrations::Intercept { ca_pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----"), expires_at: code_sql::now_ms() + 86_400_000, interception: Arc::new(FakeInterception::new(ca)) }))
     }
     async fn end_intercept(&self, project: &str, env: &str) -> anyhow::Result<()> {
@@ -15175,7 +15186,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
 /// was deployed closed, or the environment is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_environment_uses_its_keys_without_seeing_them() {
-    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into())));
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into()), Default::default()));
     let v2 = vault.clone();
     let w = world_full(|_| {}, false, move |d| d.secrets = v2).await;
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
@@ -15335,6 +15346,89 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
     assert!(vault.0.lock().contains(&format!("end {}/staging", w.project)), "{:?}", vault.0.lock());
 }
 
+/// A service without a key of its own trusts the interception CA of the ones beside it on its
+/// closed network, so it moves when that's gone: once the next process has made a new one, and
+/// once more when there's none any more. Then it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_beside_one_with_keys_moves_with_their_ca() {
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into()), Default::default()));
+    let v2 = vault.clone();
+    let mut w = world_full(|_| {}, false, move |d| d.secrets = v2).await;
+    let mut ids = Vec::new();
+    for name in ["keys", "beside"] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80, "min_instances": 1})).await;
+        ids.push(svc["id"].as_str().unwrap().to_string());
+    }
+    let [keys, beside]: [String; 2] = ids.try_into().unwrap();
+    *vault.2.lock() = Some(keys.clone());
+    let staging = |id: &str| format!("/v1/apps/services/{id}/environments/staging");
+    let deploy = async |w: &World, id: &str, egress: Value| {
+        assert!(call(&w.api, "PUT", &staging(id), Some(json!({ "egress": egress }))).await.0.is_success());
+        let (_, d) = call(&w.api, "POST", &format!("{}/deploys", staging(id)), Some(json!({}))).await;
+        assert_eq!(settled(w, id, "staging", d["id"].as_str().unwrap()).await["status"], "active");
+    };
+    let active = async |w: &World| call(&w.api, "GET", &staging(&beside), None).await.1["active"]["id"].clone();
+    let ca = async |w: &World| {
+        let live = w.apps.load_live(&beside, "staging").await.unwrap();
+        let t = live.template().unwrap();
+        assert!(t.intercept_hosts.is_empty(), "it has no key");
+        t.spec.files.iter().find(|(p, _)| p == apps_control::deploy::INTERCEPT_CA).map(|(_, c)| c.clone()).unwrap_or_default()
+    };
+    for id in [&keys, &beside] {
+        deploy(&w, id, json!({"mode": "roll", "hosts": ["api.stripe.com"]})).await;
+    }
+    assert!(ca(&w).await.contains("FAKECA\n"));
+
+    // The next process: the CA's key was the last one's alone. The one beside is asked for first.
+    let was = active(&w).await;
+    *vault.1.lock() = "FAKECA2".into();
+    let v3 = vault.clone();
+    w.restart_on(move |d| d.secrets = v3, |_| {}).await;
+    let trusts = ca(&w).await;
+    assert!(trusts.contains("FAKECA2"), "{trusts}");
+    let e = get_until(&w.api, &staging(&beside), |e| e["active"]["id"].is_string() && e["active"]["id"] != was).await;
+    assert_ne!(e["active"]["id"], was, "its instances trusted the one before: {e}");
+
+    // The service with keys is open now, and nothing is intercepted there any more.
+    deploy(&w, &keys, json!({"mode": "open"})).await;
+    let was = active(&w).await;
+    vault.1.lock().clear();
+    let now = code_sql::now_ms();
+    w.apps.cron_pass(now + 11 * 60_000).await;
+    let e = get_until(&w.api, &staging(&beside), |e| e["active"]["id"].is_string() && e["active"]["id"] != was).await;
+    assert_ne!(e["active"]["id"], was, "{e}");
+    assert_eq!(ca(&w).await, "");
+    let network = w.apps.live(&beside, "staging").template().unwrap().spec.network.clone().unwrap();
+    assert_eq!(w.fake.intercepted.lock().get(&network).copied(), Some(false), "its proxies don't intercept");
+    let moved = active(&w).await;
+    for minutes in [22, 33, 44] {
+        w.apps.cron_pass(now + minutes * 60_000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(active(&w).await, moved, "once");
+}
+
+/// A closed environment without a key bound to a host has no interception CA: however long its
+/// instances run, they stay as they were deployed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_environment_without_keys_for_a_host_stays_as_deployed() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert!(call(&w.api, "PUT", &staging, Some(json!({"egress": {"mode": "roll", "hosts": ["api.stripe.com"]}}))).await.0.is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{staging}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "staging", d["id"].as_str().unwrap()).await["status"], "active");
+    let now = code_sql::now_ms();
+    for minutes in [2, 13, 24, 35] {
+        w.apps.cron_pass(now + minutes * 60_000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(w.apps.live(&id, "staging").awake() > 0, "it runs");
+    }
+    let (_, all) = call(&w.api, "GET", &format!("{staging}/deploys"), None).await;
+    assert_eq!(all.as_array().unwrap().iter().map(|x| &x["id"]).collect::<Vec<_>>(), [&d["id"]], "{all}");
+}
+
 /// A closed environment whose linked database is gone moves to its next interception CA too: not
 /// at once (what runs has the database's address, what it would move to hasn't, and it may be
 /// back in a moment), without a failed deploy, and before the CA it trusts ends, since every
@@ -15342,7 +15436,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
 /// replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_environment_whose_database_is_gone_moves_before_its_ca_ends() {
-    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into())));
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into()), Default::default()));
     let v2 = vault.clone();
     let w = world_full(|c| c.live.read_again = Duration::from_millis(20), false, move |d| d.secrets = v2).await;
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
