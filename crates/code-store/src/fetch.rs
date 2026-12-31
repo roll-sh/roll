@@ -2,7 +2,7 @@
 //! then walk only the requested roots, one breadth of unique trees at a time. On Postgres
 //! this avoids a round trip for every parent, directory and object in the pack.
 
-use crate::{ChangesetId, EMPTY_TREE, Kind, Mode, Oid, Store, git};
+use crate::{ChangesetId, EMPTY_TREE, LINE_BYTES, Kind, Mode, Oid, Store, git};
 use bytes::Bytes;
 use code_sql::{
     ValueRef::{Blob, Text},
@@ -55,6 +55,29 @@ impl Store {
             kinds.insert(id, Kind::from_code(kind).ok_or_else(|| anyhow::anyhow!("invalid git kind"))?);
         }
         Ok(kinds)
+    }
+
+    /// Commit `id` as git has it, and up to `most` with those before it by first parents: one round trip, and a walk that needs them has
+    /// them all. None if it's no commit of the repo's.
+    pub fn commit_line(&self, repo: &str, id: &Oid, most: usize) -> anyhow::Result<Vec<(Oid, Bytes)>> {
+        // (As `read_line`: a record begins with its version, how many parents it has and the first one's id.)
+        let sql = format!(
+            "WITH RECURSIVE line (n, size, id, data) AS (
+               SELECT 1, length(c.data), c.id, c.data FROM git_commits k JOIN changesets c ON c.repo = k.repo AND c.id = k.cs WHERE k.repo = ? AND k.oid = ?
+               UNION ALL
+               SELECT line.n + 1, line.size + length(c.data), c.id, c.data
+               FROM line JOIN changesets c ON c.repo = ? AND c.id = substr(line.data, 3, 32)
+               WHERE line.n < ? AND line.size < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
+             )
+             SELECT k.oid, k.data FROM line JOIN cs_git g ON g.repo = ? AND g.cs = line.id JOIN git_commits k ON k.repo = ? AND k.oid = g.commit_oid"
+        );
+        let rows = self.db.query(&sql, params![repo, &id.0[..], repo, most as i64, &[0u8][..], repo, repo], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut line: Vec<(Oid, Bytes)> = rows.into_iter().filter_map(|(id, data)| Some((Oid::from_bytes(&id)?, Bytes::from(data)))).collect();
+        // (Two commits of git's can be one changeset: then the line has the other one.)
+        if !line.iter().any(|(o, _)| o == id) {
+            line.extend(self.git_rows::<Vec<u8>>(repo, &[*id], "git_commits", "data")?.into_iter().map(|(o, d)| (o, Bytes::from(d))));
+        }
+        Ok(line)
     }
 
     /// The changesets of those of `commits` that the repo has.

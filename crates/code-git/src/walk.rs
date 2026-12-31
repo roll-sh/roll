@@ -20,18 +20,24 @@ struct Walker<'a, B: ?Sized> {
     b: &'a B,
     repo: &'a str,
     commits: HashMap<ObjectId, CommitInfo>,
+    /// Commits read at once: more the longer it walks, for as long as they're new to it. `None`: one for each that's named.
+    ahead: Option<usize>,
 }
+
+/// Commits read at once, at first and at most.
+const LINE: (usize, usize) = (8, 256);
 
 impl<B: GitBackend + ?Sized> Walker<'_, B> {
     /// A commit's headers, or `None` if the object is missing or not a commit.
     async fn commit(&mut self, id: ObjectId) -> GitResult<Option<&CommitInfo>> {
         if !self.commits.contains_key(&id) {
-            let Some(o) = self.b.read_object(self.repo, &id).await? else { return Ok(None) };
-            if o.kind != Kind::Commit {
-                return Ok(None);
-            }
-            let info = parse_commit(&o.data).map_err(|e| GitError::Internal(anyhow::anyhow!("{id}: {e}")))?;
-            self.commits.insert(id, info);
+            let line = self.b.line_of(self.repo, &id, self.ahead.unwrap_or(1)).await?;
+            let (read, known) = (line.len(), self.commits.len());
+            self.commits.extend(line);
+            // (Before a merge there's a line that runs into one read already.)
+            let new = self.commits.len() - known;
+            self.ahead = self.ahead.map(|most| if new * 2 > read { (most * 2).min(LINE.1) } else { (most / 2).max(1) });
+            rest().await;
         }
         Ok(self.commits.get(&id))
     }
@@ -41,8 +47,13 @@ impl<B: GitBackend + ?Sized> Walker<'_, B> {
     }
 }
 
+/// Between lookups: whoever waits for the plan may have gone, and then it ends here.
+async fn rest() {
+    tokio::task::yield_now().await;
+}
+
 pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-    let mut w = Walker { b, repo, commits: HashMap::new() };
+    let mut w = Walker { b, repo, commits: HashMap::new(), ahead: None };
     let mut objects = Vec::new();
     let mut sent = HashSet::new();
     let mut commit_wants = Vec::new();
@@ -100,6 +111,7 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
             haves.push(h);
         }
     }
+    w.ahead = Some(LINE.0);
     let client_shallow: HashSet<ObjectId> = b.kinds(repo, &req.client_shallow).await?.into_keys().collect();
 
     let mut flags: HashMap<ObjectId, u8> = HashMap::new();
@@ -294,6 +306,7 @@ async fn add_tree<B: GitBackend + ?Sized>(
         }
         objects.push(tree);
         let data = read_tree(b, repo, tree).await?;
+        rest().await;
         // name -> ids at that name in the parents' trees
         let mut base_entries: HashMap<Vec<u8>, Vec<(bool, ObjectId)>> = HashMap::new();
         for base in &bases {
