@@ -3427,7 +3427,8 @@ POST   /v1/code/repos/{owner}/{repo}/import → Repo   import a connected repo's
        repo; 200 with nothing started while one is importing, 400 a repo not imported from a host, 409 one that's disconnected
        or whose import is done
 POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
-       goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
+       goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, or the repo has no hook;
+       413 and 503 as for GitHub's deliveries;
        200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);
        202 when it's recorded and handled after the answer (one that comes during the repo's import waits for it). What's
        recorded keeps only the headers the host's parsing reads, never its secret; one given up on is kept 7 days
@@ -3445,7 +3446,8 @@ GET  /v1/code/github → {configured, app_slug: string | null, install_url: stri
        user_auth: boolean /* the App's client id and secret are set (ROLL_GITHUB_CLIENT_ID, ROLL_GITHUB_CLIENT_SECRET) */}
 GET  /v1/code/github/installations → [{id, account, account_type: "User" | "Organization",
        repos: [{owner, name, full_name, private, default_branch, connected_repo: "owner/name" | null}]}]
-POST /v1/code/github/webhook          X-Hub-Signature-256 verified; 401 on a bad signature, 202 when processing outlives GitHub's timeout
+POST /v1/code/github/webhook          X-Hub-Signature-256 verified; 401 on a bad signature, 202 when processing outlives GitHub's timeout,
+                                 413 over 25 MiB, 503 (`Retry-After`) when it doesn't arrive, or finds no room, within 15 s
 GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the App's setup URL (GitHub's redirect after an install, or an
                                  update with "Redirect on update"). 302 to {web}{return_to} of the trip it ends (POST …/me/install or the
                                  callback's): the one its state names, with this browser's cookie, else this browser's newest (an
