@@ -975,7 +975,7 @@ pub fn wildcard(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Jwt, MAX_CLAIM_ELEMENTS, Window, check_identity, open_to_others, wildcard};
+    use super::{Jwt, KEYS, MAX_CLAIM_ELEMENTS, Window, check_identity, open_to_others, wildcard};
     use serde_json::{Value as Json, json};
     use std::collections::BTreeMap;
 

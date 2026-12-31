@@ -118,7 +118,7 @@ impl Known {
         let from = who(from);
         // (Those whose names are being looked up stay, as those do that asked for the most.)
         let busy = |a: &Address| Arc::strong_count(&a.line) > 1 || Arc::strong_count(&a.waiting) > 1;
-        budget::counts::room(&mut self.by, &from, ENTRIES, |a| if busy(a) { Some(u64::MAX) } else { (now - a.since < WINDOW).then(|| a.strange as u64) });
+        budget::counts::room(&mut self.by, &from, ENTRIES, |a| if busy(a) { Some(u64::MAX) } else { (now - a.since < WINDOW).then_some(a.strange as u64) });
         let new = || Address { since: now, strange: 0, line: Arc::new(Semaphore::new(AT_ONCE_EACH)), waiting: Arc::new(Semaphore::new(WAIT_EACH)) };
         let a = self.by.entry(from).or_insert_with(new);
         if now - a.since >= WINDOW {
