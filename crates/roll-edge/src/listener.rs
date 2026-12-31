@@ -4,7 +4,7 @@
 //! connections still open when the edge closes are closed ([`crate::drain`] has the order).
 
 use crate::drain::Drain;
-use crate::leaving::Leaving;
+use crate::leaving::{Ends, Leaving};
 use crate::proxy_protocol;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -109,7 +109,7 @@ where
         async move {
             match tokio::time::timeout(opts.handshake_timeout, handshake(sock, peer, &acceptor)).await {
                 Ok(Ok((stream, accepted))) => {
-                    let stream = Leaving::new(stream, &drain, opts.between_commands);
+                    let stream = Leaving::new(stream, &drain, if opts.between_commands { Ends::Quiet } else { Ends::Served });
                     let conn = handler(stream, accepted);
                     // (Nobody waits for a client that the product tells: it's gone at once.)
                     if if opts.between_commands { drain.until_cut(conn).await } else { drain.until_closing(conn).await }.is_none() {

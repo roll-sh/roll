@@ -5,7 +5,7 @@
 //! (libpq before 17 sends them so); they carry only the key Postgres gave the session.
 
 use crate::drain::Drain;
-use crate::leaving::Leaving;
+use crate::leaving::{Ends, Leaving};
 use crate::hosts::{Host, Hostnames};
 use crate::listener::{self, Accepted, ListenOptions};
 use crate::stream::Prefixed;
@@ -90,7 +90,7 @@ pub async fn serve<R: pg_proxy::Router>(listener: TcpListener, tls: Arc<ServerCo
                         Host::Pg(id) => Some(id),
                         _ => None,
                     });
-                    proxy.serve_connection(Leaving::new(stream, &leaving, true), named, Some(peer)).await
+                    proxy.serve_connection(Leaving::new(stream, &leaving, Ends::Postgres), named, Some(peer)).await
                 }
                 Ok(Ok(Some(Negotiated::Cancel(stream)))) => proxy.serve_connection(stream, None, Some(peer)).await,
                 Ok(Ok(None)) => Ok(()),

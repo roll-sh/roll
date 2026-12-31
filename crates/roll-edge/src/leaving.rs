@@ -15,11 +15,16 @@
 //! Right before it ends one, it looks at the socket once more for a command that is there and hasn't been read. One that is
 //! still on its way then was never passed on: its client hears an end instead of an answer.
 //!
+//! Postgres says at the end of each answer whether a transaction is open (ReadyForQuery): there a client goes right after an answer
+//! that leaves none open ([`Ends::Postgres`]). One in a transaction, or in the middle of a long answer, stays until that's over or the
+//! edge closes what's left. One that asks again before it has its answer has to be quiet for a while as well.
+//!
 //! Not for a protocol whose clients have several requests on one connection at once (Kafka, CQL): there an answer doesn't say that
 //! nothing is waited for.
 //!
-//! What it can't see: an answer that takes a break longer than that in the middle, an open transaction, a second command on
-//! the same connection that is still being worked on (a Redis client that many callers share). For those it is as it was before, a connection that ends.
+//! What it can't see elsewhere: an answer that takes a break longer than that in the middle, a second command on the same
+//! connection that is still being worked on (a Redis client that many callers share). For those it is as it was before, a
+//! connection that ends.
 
 use crate::drain::{Client, Drain};
 use std::future::Future;
@@ -59,10 +64,24 @@ impl Unread for tokio_rustls::server::TlsStream<TcpStream> {
     }
 }
 
+/// Who ends a client's connection when the node leaves, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ends {
+    /// Whoever serves it (the queues tell their clients in their own protocol).
+    Served,
+    /// The edge, when it's quiet ([`QUIET`]).
+    Quiet,
+    /// The edge, after an answer with no transaction open.
+    Postgres,
+}
+
+/// ReadyForQuery, but for its last byte, which says `I` (idle), `T` (in a transaction) or `E` (in a failed one).
+const READY: [u8; 5] = [b'Z', 0, 0, 0, 5];
+
 /// A client's connection, which ends as the module says once its node leaves. Otherwise it is `S`.
 pub struct Leaving<S> {
     io: S,
-    /// `None`: whoever serves it ends it (the queues tell their clients in their own protocol).
+    /// `None`: [`Ends::Served`].
     turn: Option<Box<Turn>>,
 }
 
@@ -77,6 +96,14 @@ struct Turn {
     /// When something last moved, and whether that was an answer, all of it.
     moved: Instant,
     answered: bool,
+    ends: Ends,
+    /// The last bytes for a Postgres client.
+    last: [u8; READY.len() + 1],
+    /// A Postgres client that has asked again before it had its answer: one ReadyForQuery doesn't say that it waits for nothing.
+    several: bool,
+    signed_in: bool,
+    /// It has had a ReadyForQuery since it last spoke, whatever that says of a transaction.
+    ready: bool,
     timer: Pin<Box<Sleep>>,
     /// Who reads, and is told of the phase: an answer written by another task makes it look again.
     reader: Option<Waker>,
@@ -94,9 +121,9 @@ enum Stage {
 }
 
 impl<S> Leaving<S> {
-    /// `io`, a client's connection, on a node with `drain`. `waits`: it goes at a quiet moment.
-    pub(crate) fn new(io: S, drain: &Drain, waits: bool) -> Self {
-        let turn = waits.then(|| {
+    /// `io`, a client's connection, on a node with `drain`.
+    pub(crate) fn new(io: S, drain: &Drain, ends: Ends) -> Self {
+        let turn = (ends != Ends::Served).then(|| {
             let d = drain.clone();
             Box::new(Turn {
                 client: drain.client(),
@@ -106,6 +133,11 @@ impl<S> Leaving<S> {
                 moved: Instant::now(),
                 // (It has asked nothing yet, and its first command may be on its way.)
                 answered: false,
+                ends,
+                last: Default::default(),
+                several: false,
+                signed_in: false,
+                ready: false,
                 timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
                 reader: None,
                 stage: Stage::Open,
@@ -146,7 +178,8 @@ impl Turn {
             // It waits for an answer. When that is written, this is asked again.
             return false;
         } else {
-            let (quiet, until) = quiet_at(now - begins);
+            let at_once = self.ends == Ends::Postgres && !self.several;
+            let (quiet, until) = if at_once { (Duration::ZERO, None) } else { quiet_at(now - begins) };
             if now - self.moved >= quiet {
                 return true;
             }
@@ -159,10 +192,42 @@ impl Turn {
         false
     }
 
-    /// `n` of `of` bytes for the client were written.
-    fn wrote(&mut self, n: usize, of: usize) {
+    /// `b` came from the client.
+    fn heard(&mut self, mut b: &[u8]) {
+        // (Before its first ReadyForQuery it signs in, by turns.)
+        if self.signed_in && !self.several {
+            self.several = !self.ready;
+            // Of an idle client this begins with a message: how many of them ask for a ReadyForQuery (Query, Sync, FunctionCall)?
+            let mut asks = 0;
+            while let [kind, l0, l1, l2, l3, ..] = *b {
+                asks += usize::from(matches!(kind, b'Q' | b'S' | b'F'));
+                b = b.get(1 + u32::from_be_bytes([l0, l1, l2, l3]) as usize..).unwrap_or_default();
+            }
+            self.several |= asks > 1;
+        }
+        (self.moved, self.answered, self.ready) = (Instant::now(), false, false);
+    }
+
+    /// The first `n` bytes of `bufs` went to a Postgres client, and may end an answer that leaves no transaction open.
+    fn said(&mut self, bufs: &[io::IoSlice<'_>], mut n: usize) {
+        for b in bufs {
+            let b = &b[..n.min(b.len())];
+            n -= b.len();
+            let end = &b[b.len().saturating_sub(self.last.len())..];
+            let at = self.last.len() - end.len();
+            self.last.copy_within(end.len().., 0);
+            self.last[at..].copy_from_slice(end);
+        }
+        // (What comes after it without a question is a notice, and the client as idle as before.)
+        if self.last.starts_with(&READY) {
+            self.answered = self.last[READY.len()] == b'I';
+            (self.signed_in, self.ready) = (true, true);
+        }
+    }
+
+    /// Something for the client was written.
+    fn wrote(&mut self) {
         self.moved = Instant::now();
-        self.answered = n == of;
         if self.begins.is_some()
             && let Some(reader) = &self.reader
         {
@@ -208,7 +273,7 @@ impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
                     let read = Pin::new(&mut *io).poll_read(cx, out);
                     if read.is_ready() {
                         if out.filled().len() > had {
-                            (turn.moved, turn.answered) = (Instant::now(), false);
+                            turn.heard(&out.filled()[had..]);
                         }
                         return read;
                     }
@@ -255,16 +320,23 @@ impl<S: AsyncRead + AsyncWrite + Unread + Unpin> AsyncRead for Leaving<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Leaving<S> {
-    fn write(&mut self, cx: &mut Context<'_>, of: usize, write: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+    fn write(&mut self, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>], write: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         if self.turn.as_ref().is_some_and(|t| t.stage != Stage::Open) {
             return Poll::Ready(Err(over()));
         }
         let wrote = write(Pin::new(&mut self.io), cx);
         if let Some(turn) = &mut self.turn {
             match &wrote {
-                Poll::Ready(Ok(n)) => turn.wrote(*n, of),
+                Poll::Ready(Ok(n)) => {
+                    if turn.ends == Ends::Postgres {
+                        turn.said(bufs, *n);
+                    } else {
+                        turn.answered = *n == bufs.iter().map(|b| b.len()).sum::<usize>();
+                    }
+                    turn.wrote();
+                }
                 // The client doesn't take it yet.
-                Poll::Pending => turn.answered = false,
+                Poll::Pending => turn.answered &= turn.ends == Ends::Postgres,
                 Poll::Ready(Err(_)) => {}
             }
         }
@@ -274,11 +346,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Leaving<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Leaving<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        self.write(cx, b.len(), |io, cx| io.poll_write(cx, b))
+        self.write(cx, &[io::IoSlice::new(b)], |io, cx| io.poll_write(cx, b))
     }
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        let of = bufs.iter().map(|b| b.len()).sum();
-        self.write(cx, of, |io, cx| io.poll_write_vectored(cx, bufs))
+        self.write(cx, bufs, |io, cx| io.poll_write_vectored(cx, bufs))
     }
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()
@@ -330,9 +401,13 @@ mod tests {
     }
 
     fn pair(drain: &Drain) -> (Leaving<Mem>, DuplexStream, Arc<AtomicBool>) {
+        pair_of(drain, Ends::Quiet)
+    }
+
+    fn pair_of(drain: &Drain, ends: Ends) -> (Leaving<Mem>, DuplexStream, Arc<AtomicBool>) {
         let (near, far) = tokio::io::duplex(1 << 10);
         let unread = Arc::new(AtomicBool::new(false));
-        (Leaving::new(Mem(near, unread.clone()), drain, true), far, unread)
+        (Leaving::new(Mem(near, unread.clone()), drain, ends), far, unread)
     }
 
     /// A client that asked for something and has its answer.
@@ -435,6 +510,59 @@ mod tests {
         assert!(stopped.await.unwrap() < GO + Duration::from_secs(1));
     }
 
+    const DONE: &[u8] = b"C\0\0\0\x0bUPDATE\0Z\0\0\0\x05";
+
+    /// Asks, and is answered with `answer`, written in two parts.
+    async fn ask(io: &mut Leaving<Mem>, client: &mut DuplexStream, answer: &[u8], cut: usize) {
+        client.write_all(b"Q").await.unwrap();
+        io.read_u8().await.unwrap();
+        io.write_all(&answer[..cut]).await.unwrap();
+        io.write_all(&answer[cut..]).await.unwrap();
+    }
+
+    /// A Postgres client goes after an answer that leaves no transaction open, wherever its bytes are cut in two, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_postgres_client_goes_when_no_transaction_is_open() {
+        for cut in 1..=DONE.len() {
+            let drain = Drain::new();
+            let (mut io, mut client, _) = pair_of(&drain, Ends::Postgres);
+            ask(&mut io, &mut client, &[DONE, b"T"].concat(), cut).await;
+            let began = Instant::now();
+            let stopped = tokio::spawn(stop(drain));
+            let mut b = [0; 1];
+            assert!(tokio::time::timeout(SPREAD * 3 / 2, io.read(&mut b)).await.is_err(), "it went with a transaction open");
+            ask(&mut io, &mut client, &[DONE, b"I"].concat(), cut).await;
+            assert!(!io.turn.as_ref().unwrap().several, "it asks and waits");
+            assert!(io.read(&mut b).await.unwrap() == 0 && began.elapsed() < GO, "it is idle, and stays");
+            drop((io, client));
+            stopped.await.unwrap();
+        }
+    }
+
+    /// Rows that come slowly, with breaks longer than any quiet moment, all arrive, and then the client goes.
+    #[tokio::test(start_paused = true)]
+    async fn a_postgres_client_gets_all_of_a_slow_answer() {
+        let drain = Drain::new();
+        let (mut io, mut client, _) = pair_of(&drain, Ends::Postgres);
+        let (mut hop, mut owner) = tokio::io::duplex(1 << 10);
+        client.write_all(b"Q").await.unwrap();
+        let passes = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+        let began = Instant::now();
+        let stopped = tokio::spawn(stop(drain));
+        owner.read_u8().await.unwrap();
+        for _ in 0..70 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            owner.write_all(b"D\0\0\0\x0a\0\x01\0\0\0").await.unwrap();
+        }
+        owner.write_all(&[DONE, b"I"].concat()).await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert!(got.len() == 70 * 10 + DONE.len() + 1 && got.ends_with(b"I") && began.elapsed() < GO, "{}", got.len());
+        drop((client, owner));
+        let _ = passes.await.unwrap();
+        stopped.await.unwrap();
+    }
+
     /// An idle client goes at its turn also where the node fails its health check long before, and whoever reads from it isn't in the
     /// task that waits for the end of the time.
     #[tokio::test(start_paused = true)]
@@ -452,5 +580,45 @@ mod tests {
         assert_eq!(reads.await.unwrap(), 0);
         assert!(began.elapsed() < delay + SPREAD + Duration::from_secs(3), "{:?}", began.elapsed());
         stopped.await.unwrap();
+    }
+
+    /// A Postgres client with two queries under way gets both answers, whether they came together or one after the other.
+    #[tokio::test(start_paused = true)]
+    async fn a_postgres_client_with_two_queries_gets_both_answers() {
+        const QUERY: &[u8] = b"Q\0\0\0\x0aCOMMIT\0";
+        for together in [true, false] {
+            let drain = Drain::new();
+            let (mut io, mut client, _) = pair_of(&drain, Ends::Postgres);
+            let done = [DONE, b"I"].concat();
+            ask(&mut io, &mut client, &done, 1).await;
+            let (mut hop, mut owner) = tokio::io::duplex(1 << 10);
+            let passes = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+            let stopped = tokio::spawn(stop(drain));
+            let (mut asked, mut got) = (0, vec![0; done.len()]);
+            client.read_exact(&mut got).await.unwrap();
+            // Two at a time, again and again: the second is worked on for a while after the first is answered.
+            while client.write_all(&[QUERY, if together { QUERY } else { b"" }].concat()).await.is_ok() {
+                if !together {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    client.write_all(QUERY).await.unwrap();
+                }
+                let mut b = vec![0; 2 * QUERY.len()];
+                if owner.read_exact(&mut b).await.is_err() {
+                    break;
+                }
+                asked += 2;
+                for _ in 0..2 {
+                    owner.write_all(&done).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                client.read_exact(&mut got).await.expect("the first answer");
+                client.read_exact(&mut got).await.expect("the second answer");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(asked > 2, "{asked}");
+            drop((client, owner));
+            let _ = passes.await.unwrap();
+            stopped.await.unwrap();
+        }
     }
 }
