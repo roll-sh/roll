@@ -275,6 +275,17 @@ async fn eventually(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) 
     started.elapsed()
 }
 
+/// Whether `f` comes true in time: for a test that has more to say than that it didn't.
+async fn within(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    tokio::time::timeout(timeout, async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 fn serving(n: &TestNode, stream: &str) -> bool {
     n.broker.stream(stream).is_some_and(|s| matches!(s.tenure.serving(), fleet::Serving::Yes { .. }))
 }
@@ -332,22 +343,27 @@ fn send(p: &ThreadedProducer<Deliveries>, topic: &str, i: usize) {
 
 /// Every record of a one-partition topic from the start: `(offset, value)`.
 fn read_all(c: &BaseConsumer, topic: &str, n: usize) -> Vec<(i64, usize)> {
+    let out = read_there(c, topic, n);
+    assert!(out.len() >= n, "timed out with {} of {n} records", out.len());
+    assert!(out.len() == n, "an extra record at offset {}", out[n].0);
+    out
+}
+
+/// What there is of the `n` records of a one-partition topic, and whatever comes after them.
+fn read_there(c: &BaseConsumer, topic: &str, n: usize) -> Vec<(i64, usize)> {
     let mut tpl = rdkafka::TopicPartitionList::new();
     tpl.add_partition_offset(topic, 0, rdkafka::Offset::Beginning).unwrap();
     c.assign(&tpl).unwrap();
     let mut out = vec![];
-    let deadline = Instant::now() + T;
-    while out.len() < n {
-        assert!(Instant::now() < deadline, "timed out with {} of {n} records", out.len());
-        if let Some(Ok(m)) = c.poll(Duration::from_millis(200)) {
+    let mut until = Instant::now() + T;
+    let mut all = false;
+    while Instant::now() < until {
+        if let Some(Ok(m)) = c.poll(Duration::from_millis(100)) {
             out.push((m.offset(), std::str::from_utf8(m.payload().unwrap()).unwrap().parse().unwrap()));
         }
-    }
-    // Nothing more.
-    let quiet = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < quiet {
-        if let Some(Ok(m)) = c.poll(Duration::from_millis(100)) {
-            panic!("an extra record at offset {}", m.offset());
+        if out.len() >= n && !all {
+            // Nothing more.
+            (all, until) = (true, Instant::now() + Duration::from_millis(500));
         }
     }
     out
@@ -529,38 +545,51 @@ async fn who_comes_while_the_owner_is_silent_is_served_by_the_next(kind: Kind) {
     assert!(nodes.iter().any(|n| n.id == next && serving(n, &id)));
 }
 
-/// Draining the owner hands the stream to another node while an idempotent producer and a
-/// consumer keep going: they reconnect, nothing fails, nothing is lost or written twice.
+/// Draining the owner hands the stream to another node while an idempotent producer keeps going, for as
+/// long as the drain takes and on to the next owner: it reconnects, nothing fails, nothing is lost or
+/// written twice. Whatever went wrong, what's there is read back before the test says so.
 async fn a_drain_hands_off_with_only_a_reconnect(kind: Kind) {
     let Some(f) = Fleet::new(kind, "drain") else { return };
     let nodes = f.nodes(&["a", "b", "c"]).await;
     let (owner, via) = owner_and_other(&nodes);
     let id = stream_id(owner);
     let addr = via.kafka.clone();
-    let n = 600;
     let p = Arc::new(blocking(move || producer(&addr)).await);
     let p2 = p.clone();
+    // It sends until this is dropped, also by a test that fails.
+    let going = Arc::new(());
+    let goes = Arc::downgrade(&going);
     let producing = tokio::task::spawn_blocking(move || {
-        for i in 0..n {
-            send(&p2, "steady", i);
+        let mut sent = 0;
+        while goes.strong_count() > 0 {
+            send(&p2, "steady", sent);
+            sent += 1;
             std::thread::sleep(Duration::from_millis(3));
         }
-        p2.flush(T).unwrap();
-        (p2.context().ok.load(Ordering::Relaxed), p2.context().failed.load(Ordering::Relaxed))
+        (sent, p2.flush(T).map_err(|e| e.to_string()))
     });
+    let ok = || p.context().ok.load(Ordering::Relaxed);
     // Drain in the middle of the traffic.
-    eventually("records flowing", T, || p.context().ok.load(Ordering::Relaxed) >= 150).await;
+    eventually("records flowing", T, || ok() >= 150).await;
     owner.cluster.drain(Duration::from_secs(20)).await;
-    assert!(p.context().ok.load(Ordering::Relaxed) < n, "the drain happened while producing");
-    eventually("another owner", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
-    let (ok, failed) = producing.await.unwrap();
-    assert_eq!((ok, failed), (n, 0), "every record delivered, none failed");
+    let moved = within(T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    let by_then = ok();
+    let went_on = within(T, || ok() >= by_then + 150).await;
+    drop(going);
+    let (sent, flushed) = producing.await.unwrap();
+    let (ok, failed) = (ok(), p.context().failed.load(Ordering::Relaxed));
     let addr = via.kafka.clone();
-    blocking(move || {
-        let got = read_all(&consumer(&addr), "steady", n);
-        assert_eq!(got, (0..n).map(|i| (i as i64, i)).collect::<Vec<_>>(), "in order, exactly once");
-    })
-    .await;
+    let got = blocking(move || read_there(&consumer(&addr), "steady", sent)).await;
+    let mut times = vec![0; sent];
+    got.iter().for_each(|(_, i)| times[*i] += 1);
+    let which = |f: fn(&i32) -> bool| times.iter().enumerate().filter(|(_, n)| f(n)).map(|(i, _)| i).collect::<Vec<_>>();
+    let (lost, twice) = (which(|n| *n == 0), which(|n| *n > 1));
+    let in_order = got.iter().enumerate().all(|(at, (offset, i))| (*offset, *i) == (at as i64, at));
+    assert!(
+        moved && went_on && flushed.is_ok() && (ok, failed) == (sent, 0) && got.len() == sent && in_order,
+        "another owner: {moved}, records went on there: {went_on}, flushed: {flushed:?}; {sent} sent, {ok} acknowledged, {failed} failed; {} read back, in order: {in_order}, not there: {lost:?}, more than once: {twice:?}",
+        got.len()
+    );
 }
 
 /// A consume-transform-produce transaction commits its offsets on one node, the node dies, and the
