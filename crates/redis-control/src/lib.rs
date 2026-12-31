@@ -9,6 +9,8 @@
 pub mod api;
 pub mod cluster;
 pub mod control;
+mod following;
+mod seal;
 pub mod store;
 
 pub use control::{Control, ControlError, DbOptions, RedisConfig};

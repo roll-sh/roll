@@ -1053,6 +1053,15 @@ pub struct ViewDef {
 }
 
 impl ViewDef {
+    /// The collation of column `i`, by name, where it isn't its type's default (attcollation). (Its domain's says something only where the
+    /// view keeps none, made before they were kept: `d COLLATE "default"` of a domain with another is of the default.)
+    pub fn collation(&self, cat: &Catalog, i: usize) -> Option<String> {
+        match self.collations.get(i) {
+            Some(c) => c.clone(),
+            None => cat.typcollation((*self.domains.get(i)?)?),
+        }
+    }
+
     /// Whether the query itself names this relation or function.
     pub fn reads(&self, oid: u32) -> bool {
         self.query.uses.users().any(|(_, o)| o == oid)

@@ -56,6 +56,9 @@ pub struct RedisConfig {
     pub handoff_spread: Duration,
     /// Commands that connect out reach public addresses only ([`NodeConfig::public_only`]).
     pub public_only: bool,
+    /// Seals whom a database follows (`REPLICAOF`). Without it that isn't kept, and following ends with
+    /// the database's stay on a node.
+    pub keys: Option<roll_keyring::DeploymentKeys>,
     pub defaults: Defaults,
     pub pricing: Pricing,
 }
@@ -103,6 +106,7 @@ impl RedisConfig {
             gc_interval: Some(Duration::from_secs(3600)),
             handoff_spread: Duration::from_secs(2),
             public_only: false,
+            keys: None,
             defaults: Defaults {
                 max_memory_mb: 256,
                 eviction_policy: "noeviction".into(),
@@ -257,7 +261,8 @@ impl Control {
             tracing::info!(databases = n, "redis: this node's own catalog joined the shared one");
         }
         let store = Arc::new(store);
-        let shipper = Shipper::start(&cfg.node_name, objects, ShipperConfig { flush_interval: cfg.flush_interval, codec: Some(Arc::new(redis_server::RdbCodec)), ..Default::default() }).await?;
+        let seal = cfg.keys.as_ref().map(|k| Arc::new(crate::seal::Sealer::new(k)) as Arc<dyn redis_server::follows::Seal>);
+        let shipper = Shipper::start(&cfg.node_name, objects, ShipperConfig { flush_interval: cfg.flush_interval, codec: Some(Arc::new(redis_server::RdbCodec)), seal, ..Default::default() }).await?;
         let node = Node::new(
             Arc::new(StoreCatalog(store.clone())),
             Some(shipper.clone()),
@@ -282,6 +287,7 @@ impl Control {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
+        tokio::spawn(crate::following::keep(Arc::downgrade(&control)));
         if let Some(every) = control.cfg.gc_interval {
             let weak = Arc::downgrade(&control);
             tokio::spawn(async move {

@@ -201,6 +201,12 @@ pub fn set_plan_cache_bytes(bytes: usize) {
     crate::plpgsql::set_compiled_bytes(bytes / 9);
 }
 
+/// Bound the size models laid out as databases open, ahead of their first use, at `bytes` for the whole process (`roll-engine
+/// --memory-budget-mb`).
+pub fn set_models_ahead_bytes(bytes: usize) {
+    crate::exec::sizing::kept::set_ahead_bytes(bytes);
+}
+
 /// Every shared cache's footprint, by name.
 pub fn footprints() -> Vec<(&'static str, Footprint)> {
     vec![

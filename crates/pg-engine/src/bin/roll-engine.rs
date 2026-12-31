@@ -167,6 +167,7 @@ fn profile(a: &Args) -> anyhow::Result<Profile> {
     if let Some(b) = a.memory_budget_mb {
         p.cache_bytes = (b * 3 / 4) << 20;
         p.plan_cache_bytes = (b / 4) << 20;
+        p.models_bytes = b << 20;
     }
     if let Some(mb) = a.cache_mb {
         p.cache_bytes = mb << 20;
@@ -301,6 +302,7 @@ fn main() -> anyhow::Result<()> {
     });
     let data_dir = a.data.clone();
     pg_engine::lru::set_plan_cache_bytes(profile.plan_cache_bytes);
+    pg_engine::lru::set_models_ahead_bytes(profile.models_bytes);
     let defaults = pg_engine::storage::Reclaim::default();
     pg_engine::storage::set_reclaim(
         a.reclaim_dead_percent.unwrap_or(defaults.dead_percent),
@@ -577,7 +579,7 @@ mod tests {
     fn explicit_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let p = profile(&args(dir.path(), &["--memory-budget-mb", "128"])).unwrap();
-        assert_eq!((p.cache_bytes, p.plan_cache_bytes), (96 << 20, 32 << 20));
+        assert_eq!((p.cache_bytes, p.plan_cache_bytes, p.models_bytes), (96 << 20, 32 << 20, 128 << 20));
         let p = profile(&args(dir.path(), &["--memory-budget-mb", "128", "--cache-mb", "8", "--plan-cache-mb", "4", "--idle-close-secs", "7"])).unwrap();
         assert_eq!((p.cache_bytes, p.plan_cache_bytes, p.idle_close), (8 << 20, 4 << 20, Duration::from_secs(7)));
         let p = profile(&args(dir.path(), &["--cache-mb", "0", "--plan-cache-mb", "0"])).unwrap();

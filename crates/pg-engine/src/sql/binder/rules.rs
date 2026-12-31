@@ -1827,6 +1827,22 @@ impl Binder<'_, '_> {
     /// (18.6 puts the values in once it is bound, ReplaceVarsFromTargetList): marked with its domain, or without the one it brings.
     /// `at`: where `t`'s own columns begin.
     fn as_column(&mut self, e: Expr, c: &Column, t: &Table, at: usize) -> Result<Expr> {
+        // (And under the column's collation, whatever the value derives.)
+        let own = match &e {
+            Expr::Const(..) => c.collation.is_none(),
+            Expr::Col(i, _) => i.checked_sub(at).and_then(|i| t.columns.get(i)).is_some_and(|x| x.collation == c.collation),
+            _ => false,
+        };
+        let e = self.of_column(e, c, t, at)?;
+        Ok(match c.collation.as_deref().or(c.ty.default_collation()) {
+            Some(coll) if !own && (c.domain.is_none() || c.collation.is_some()) => {
+                Expr::Collate(Box::new(e), coll.to_string(), super::IMPLICIT_COLLATE)
+            }
+            _ => e,
+        })
+    }
+
+    fn of_column(&mut self, e: Expr, c: &Column, t: &Table, at: usize) -> Result<Expr> {
         let Some(d) = c.domain else {
             // (Not asked of the value: it is of another scope than the condition's.)
             let plain = match &e {
