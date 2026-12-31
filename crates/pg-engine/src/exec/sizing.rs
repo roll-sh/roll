@@ -130,6 +130,8 @@ pub struct Models {
     pages: parking_lot::RwLock<estpages::Record>,
     /// Bytes of the models `kept::build_in_background` laid out for this database.
     laid_out_ahead: std::sync::atomic::AtomicUsize,
+    /// Held while a kept table is measured (`kept::pages_of`): one at a time, as each is laid out for a moment.
+    measuring: parking_lot::Mutex<()>,
     /// The tables kept and not laid out yet, or being laid out (`RelFiles::kept`, `building`): what `Database::models` asks.
     saved: std::sync::Arc<Saved>,
 }
@@ -195,6 +197,7 @@ impl Default for Models {
             vm_maybe: Default::default(),
             pages: Default::default(),
             laid_out_ahead: Default::default(),
+            measuring: Default::default(),
             saved,
         }
     }
@@ -341,6 +344,8 @@ pub struct RelFiles {
     /// Kept tables' sizes as their records' headers have them (`kept::sizes`; None: the
     /// record has none), read before their models are laid out.
     kept_sizes: HashMap<u32, Option<kept::Sizes>>,
+    /// Kept tables' relations by table: each one's main, fsm and vm pages, as somebody asked for them (`kept::pages_of`).
+    kept_pages: HashMap<u32, HashMap<u32, [u32; 3]>>,
 }
 
 /// A BRIN index's summarized page ranges: those its build covered (the heap's pages then,
@@ -9062,6 +9067,19 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
         };
         return Ok(Some((fork == Fork::Main && matches!(r.5, 'r' | 'i' | 't')) as u64));
     };
+    // (The sizes of a table nobody has used since a clean restart: those it was kept with. A look at every relation's size, as
+    // monitoring takes, doesn't lay every table out.)
+    if let Rel::Heap(t) | Rel::Index(t, _) | Rel::Toast(t, _) = &rel
+        && !matches!(&rel, Rel::Index(_, ix) if cat.indexes.get(ix).is_some_and(|i| i.method != "btree"))
+        && let Some(p) = kept::pages_of(t.oid, oid, ctx)?
+    {
+        match fork {
+            Fork::Main => return Ok(Some(p[0] as u64)),
+            Fork::Fsm => return Ok(Some(p[1] as u64)),
+            Fork::Vm => return Ok(Some(p[2] as u64)),
+            Fork::Init => {}
+        }
+    }
     Ok(Some(match rel {
         Rel::None => 0,
         Rel::OnePage(unlogged) => match fork {
@@ -9191,12 +9209,13 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
                 _ => rf.btrees.get(&ix).map_or(1, |b| b.nblocks()) as u64,
             }
         }
+        // (No model says anything of an init fork.)
+        Rel::Toast(t, is_index) if fork == Fork::Init => (is_index && t.unlogged) as u64,
         Rel::Toast(t, is_index) => {
             let rf = ctx.sess.db.models(t.oid).read();
             if is_index {
                 match fork {
                     Fork::Main => rf.btrees.get(&(t.toast + 1)).map_or(1, |b| b.nblocks()) as u64,
-                    Fork::Init => t.unlogged as u64,
                     _ => 0,
                 }
             } else {

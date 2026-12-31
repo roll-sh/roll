@@ -169,6 +169,7 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
         }
         rf.kept_stored.clear();
         rf.kept_sizes.clear();
+        rf.kept_pages.clear();
     }
     for oid in kept {
         let mut rf = db.relfiles.of(oid).write();
@@ -192,6 +193,7 @@ pub(super) fn forget(rf: &mut RelFiles, oid: u32) {
     }
     rf.kept_hash.remove(&oid);
     rf.kept_sizes.remove(&oid);
+    rf.kept_pages.remove(&oid);
 }
 
 /// A table whose kept models are being laid out: until it is dropped, others needing them
@@ -312,10 +314,58 @@ pub(super) fn sizes_read(rf: &RelFiles, oid: u32) -> Option<&Sizes> {
     rf.kept_sizes.get(&oid)?.as_ref()
 }
 
+/// The main, fsm and vm pages of relation `rel` of kept table `table`, while its models aren't laid out: its heap, a btree index of
+/// it, its TOAST table or that one's index. Measured on what its record holds, which is let go again; then remembered. None when
+/// it isn't kept (any more), its record no longer holds, or for another index: the answer takes its models.
+pub(super) fn pages_of(table: u32, rel: u32, ctx: &ExecCtx) -> Result<Option<[u32; 3]>> {
+    let db = &ctx.sess.db;
+    if !db.relfiles.saved.has(table) {
+        return Ok(None);
+    }
+    // (None: not kept; Some(None): not measured yet.)
+    let known = || {
+        let rf = db.relfiles.of(table).read();
+        rf.kept.contains(&table).then(|| rf.kept_pages.get(&table).map(|p| p.get(&rel).copied()))
+    };
+    let _one = loop {
+        match known() {
+            None => return Ok(None),
+            Some(Some(p)) => return Ok(p),
+            Some(None) => {}
+        }
+        // (The others wait for whoever measures, as long as they aren't cancelled.)
+        if let Some(one) = db.relfiles.measuring.try_lock_for(std::time::Duration::from_millis(20)) {
+            break one;
+        }
+        ctx.check_now()?;
+    };
+    if let Some(Some(p)) = known() {
+        return Ok(p);
+    }
+    let cat = db.catalog();
+    let Some(t) = cat.tables.get(&table) else { return Ok(None) };
+    let Some((r, _)) = record(db, &cat, t) else { return Ok(None) };
+    let mut here = RelFiles::default();
+    here.heaps.insert(table, *r.heap);
+    rebuild_toast(&mut here, t, r.exts);
+    here.btrees.extend(r.btrees);
+    let heaps = here.heaps.iter().map(|(o, h)| (*o, [h.nblocks(), h.fsm_blocks(), h.vm_blocks()]));
+    let pages: HashMap<u32, [u32; 3]> = heaps.chain(here.btrees.iter().map(|(o, b)| (*o, [b.nblocks(), b.fsm_blocks(), 0]))).collect();
+    let mine = pages.get(&rel).copied();
+    let mut rf = db.relfiles.of(table).write();
+    // (Laid out by its first user meanwhile, or gone.)
+    if !rf.kept.contains(&table) {
+        return Ok(None);
+    }
+    rf.kept_pages.insert(table, pages);
+    Ok(mine)
+}
+
 /// The models of kept table `oid` are laid out (`rf` has them): its header's sizes go, and
 /// (debug builds) must match when their saved shape was restored. A rebuild from rows
 /// may pack pages differently.
 pub(super) fn laid_out(rf: &mut RelFiles, oid: u32, restored: bool) {
+    rf.kept_pages.remove(&oid);
     let Some(s) = rf.kept_sizes.remove(&oid).flatten() else { return };
     if cfg!(debug_assertions) && restored {
         let heap = rf.heaps.get(&oid).map(Heap::nblocks);
@@ -841,6 +891,44 @@ mod tests {
             rf.toast.clear();
         }
         open(db, &[]).unwrap();
+    }
+
+    /// Every relation's size, as monitoring asks for it, comes from what was kept: no table is laid out for it, and it is what it was.
+    #[test]
+    fn sizes_of_kept_tables_lay_nothing_out() {
+        let (_dir, _eng, mut s, t) = prepared();
+        s.query("CREATE TABLE lob(id int PRIMARY KEY, v text); ALTER TABLE lob ALTER v SET STORAGE EXTERNAL;
+            INSERT INTO lob SELECT g, repeat('w', 5000) FROM generate_series(1, 60) g; CREATE INDEX lob_h ON lob USING hash (id);
+            CREATE TABLE fresh(id int PRIMARY KEY); INSERT INTO fresh SELECT generate_series(1, 5000); DELETE FROM fresh WHERE id > 100").unwrap();
+        s.query("VACUUM lob").unwrap();
+        let sizes = "SELECT relname, pg_relation_size(oid), pg_relation_size(oid, 'fsm'), pg_relation_size(oid, 'vm') FROM pg_class
+            WHERE relkind IN ('r', 'i', 't') AND relname ~ '^(ks|fresh|lob$|lob_pkey|pg_toast_[0-9]+)' AND relname !~ '^pg_toast_(1|2|3|6|8)[0-9]{3}(_index)?$' ORDER BY 1";
+        let totals = "SELECT pg_total_relation_size('ks'), pg_table_size('fresh'), pg_indexes_size('ks')";
+        let mut ask = |q: &str| format!("{:?}", s.query(q).unwrap()[0].rows);
+        let before = (ask(sizes), ask(totals));
+        assert!(before.0.contains("lob_pkey") && before.0.contains("pg_toast_"), "{}", before.0);
+        let db = s.state.db.clone();
+        reopen_models(&db);
+        let laid_out = || db.relfiles.all().map(|x| x.read().heaps.len()).sum::<usize>();
+        let mut ask = |q: &str| format!("{:?}", s.query(q).unwrap()[0].rows);
+        let kept = (ask(sizes), ask(totals));
+        assert_eq!((ask(sizes), ask(totals)), kept);
+        assert_eq!(laid_out(), 0);
+        assert_eq!(kept.1, before.1);
+        // They are the laid out models' (a TOAST table's are what a clean restart leaves of it).
+        db.catalog().tables.keys().for_each(|o| load(&db, *o));
+        assert!(laid_out() > 0);
+        assert_eq!((ask(sizes), ask(totals)), kept);
+        reopen_models(&db);
+        ask(sizes);
+        // (Changed, a table's sizes are its models' again.)
+        ask("INSERT INTO ks SELECT g, repeat('p', 80) || g FROM generate_series(10000, 14000) g RETURNING 1");
+        assert!(db.relfiles.of(t.oid).read().kept_pages.is_empty() && laid_out() > 0);
+        let now = ask(totals);
+        assert_ne!(now, kept.1);
+        reopen_models(&db);
+        let mut ask = |q: &str| format!("{:?}", s.query(q).unwrap()[0].rows);
+        assert_eq!(ask(totals), now);
     }
 
     /// What is laid out ahead: the table scanned last, then the others that fit, the smallest first; one that isn't is as it
