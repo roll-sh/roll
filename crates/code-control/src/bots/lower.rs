@@ -513,10 +513,17 @@ pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::St
     };
     // Nothing to lower anywhere (full access off, no turn that may run in it): served as it always
     // was (full access going on again trusts nothing that ran meanwhile: [`switch_seen`]).
-    if !active(&code) {
-        return next.run(req).await;
+    if active(&code) && !before_outside(&code, Holder::Turn(turn.clone())).await {
+        return held();
     }
-    if before_outside(&code, Holder::Turn(turn)).await { next.run(req).await } else { held() }
+    // What it's served of an outsider's is kept on its row, full access on or off.
+    let asked = super::outside::Asked {
+        method: req.method().clone(),
+        route,
+        path: req.uri().path().to_string(),
+        tool: req.extensions().get::<roll_auth::mcp::McpCall>().is_some(),
+    };
+    super::outside::note_answer(&code, &turn, &token, asked, next.run(req).await).await
 }
 
 /// What the chat says when a message bringing outside text into the running turn is held.

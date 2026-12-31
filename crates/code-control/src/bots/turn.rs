@@ -1392,6 +1392,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     // The conversation goes on where the last turn left it, or starts again, with a recap of the
     // chat when it couldn't go on (a new home, provider or repo, the thread gone).
+    // (Read once, and first: a fresh start that comes from here on is the next turn's.)
+    let since = fresh_after(code, &s.id).map_err(retry)?;
     let continuing = continuing_thread(code, &s, &bot, &m, project.as_ref()).map_err(retry)?;
     // 5. The branch: the session's, the change's when the bot may push it, else its own. A chat's
     // new conversation gets one of its own (`…-<turn>`): the last one's worktree keeps its branch.
@@ -1464,7 +1466,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         relayed: (t.origin == super::exchanges::EXCHANGE_ORIGIN).then(|| super::exchanges::relayed(code, &t.id)).flatten(),
     };
     let (prompt, loaded, held) = super::prompt::build(code, &ask).await.map_err(retry)?;
-    // What the turn holds (bots.md §7.8), before its token exists, so a `remember` never finds it
+    // What the turn holds (bots.md §7.8; of its conversation nothing from before a fresh start),
+    // before its token exists, so a `remember` never finds it
     // unknown: its own prompt's, or an earlier turn's of the session its conversation goes on from
     // (or recaps). Once untrusted, it stays so.
     let inherits = continuing.is_some() || recap.is_some();
@@ -1472,10 +1475,20 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         .sql()
         .execute(
             "UPDATE bot_turns SET untrusted = CASE WHEN ?1 = 1 OR COALESCE(untrusted, 0) = 1 OR (?2 = 1 AND EXISTS (SELECT 1 FROM bot_turns e WHERE e.session_id = ?3 \
-             AND e.id <> ?4 AND e.started_at IS NOT NULL AND COALESCE(e.untrusted, 1) = 1)) THEN 1 ELSE 0 END WHERE id = ?4",
-            params![held.is_some() as i64, inherits as i64, s.id, t.id],
+             AND e.id <> ?4 AND e.seq > ?5 AND e.started_at IS NOT NULL AND COALESCE(e.untrusted, 1) = 1)) THEN 1 ELSE 0 END WHERE id = ?4",
+            params![held.is_some() as i64, inherits as i64, s.id, t.id, since],
         )
         .map_err(retry)?;
+    // What of an outsider's its conversation has read already goes on with it.
+    if inherits {
+        code.db
+            .sql()
+            .execute(
+                "UPDATE bot_turns SET read_outside = (SELECT MIN(e.read_outside) FROM bot_turns e WHERE e.session_id = ? AND e.id <> ? AND e.seq > ?) WHERE id = ? AND read_outside IS NULL",
+                params![s.id, t.id, since, t.id],
+            )
+            .map_err(retry)?;
+    }
     // A chat from before full access went on: it says once that a fresh one runs in it.
     if code.full_access_enabled() && inherits && s.subject_kind == "chat" {
         super::lower::fresh_note(code, &t.id, &s.id).map_err(retry)?;
@@ -1491,11 +1504,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         Some(what) => Some(format!("the turn's prompt: {what}")),
         None => {
             let marked: i64 = code.db.sql().query_row("SELECT COALESCE(untrusted, 1) FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).map_err(retry)?;
-            (marked == 1).then(|| "the turn's conversation: an earlier turn of it read outside text, or ran before roll kept track".to_string())
+            (marked == 1).then(|| super::outside::CONVERSATION.to_string())
         }
     };
     let replies = (t.origin == super::exchanges::REPLIES_ORIGIN).then_some("the turn's prompt: teammates' replies");
-    crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits).map_err(retry)?;
+    crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits.then_some(since)).map_err(retry)?;
     // Its grant on roll's platform, with the token's marks (§5.14). Never a child's (§5.13).
     let more_mcp: Vec<BotMcp> = match &platform {
         Some(p) => super::platform::start(code, p, &bot, &t, &token, token_until).await.into_iter().collect(),

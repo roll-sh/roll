@@ -854,7 +854,12 @@ impl Code {
         let Some((turn, ..)) = look_up_turn_of(self, grant)? else { return Ok(()) };
         let (u, p) = if untrusted { (Some(what), None) } else { (None, Some(what)) };
         crate::mcp_flow::mark_turn(self, &turn, u, p)?;
-        if untrusted { distrust(self, grant) } else { Ok(()) }
+        if untrusted {
+            self.db.sql().write(|c| super::outside::note(c, &turn, what))?;
+            distrust(self, grant)
+        } else {
+            Ok(())
+        }
     }
 
     /// A grant's request made a resource: a receipt on the turn whose grant it is, linking the

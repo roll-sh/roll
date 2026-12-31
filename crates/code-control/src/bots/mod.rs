@@ -26,6 +26,7 @@ pub(crate) mod limits;
 pub(crate) mod lower;
 pub(crate) mod manage;
 pub(crate) mod orgs;
+pub(crate) mod outside;
 pub(crate) mod memory;
 pub(crate) mod parked;
 pub(crate) mod platform;
@@ -411,6 +412,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // What of an outsider's the turn read (`bots::outside`), for as long as its conversation goes on.
+    ("bot_turns", "read_outside", "TEXT"),
     // The machine where the turn may run threads in full_access (`bots::lower`; "Its own
     // sandbox"), written before any could; when its daemon lowered the turn after outside text.
     ("bot_turns", "full_on", "TEXT"),
