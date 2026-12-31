@@ -504,6 +504,9 @@ const LOOK_IN: Duration = Duration::from_millis(50);
 /// that for a millisecond: an answer may come in parts, and in a pause between two of them nobody seems to wait. Who asks again
 /// sooner than that has its turn later.
 const QUIET: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(10)];
+/// An answer that is longer than this is in the middle more often than at its end: after one the first of [`QUIET`] counts to the
+/// end. (What says that something is stored is short.)
+const LONG: usize = 16 << 10;
 /// So long after an owner's last byte its answer counts as whole. (What passes isn't read: its next part
 /// may be on its way.)
 const WHOLE: Duration = Duration::from_secs(30);
@@ -519,18 +522,22 @@ enum Still {
 struct Talk {
     /// The client did, so it waits for an answer.
     last: Mutex<(bool, Instant)>,
+    /// How long the answer to the client's last command is so far.
+    answer: AtomicUsize,
     said: Notify,
 }
 
 impl Talk {
     /// A connection is handed on with a command.
     fn new() -> Self {
-        let t = Talk { last: Mutex::new((true, Instant::now())), said: Notify::new() };
+        let t = Talk { last: Mutex::new((true, Instant::now())), answer: AtomicUsize::new(0), said: Notify::new() };
         t.said.notify_one();
         t
     }
 
-    fn says(&self, client: bool) {
+    fn says(&self, client: bool, bytes: usize) {
+        let answer = if client { 0 } else { self.answer.load(SeqCst).saturating_add(bytes) };
+        self.answer.store(answer, SeqCst);
         *self.last.lock() = (client, Instant::now());
         self.said.notify_one();
     }
@@ -570,6 +577,7 @@ impl Talk {
         loop {
             let (waits, since) = *self.last.lock();
             let waits = waits || client.heard() == Heard::Waiting || client.has_unread();
+            let silent = if self.answer.load(SeqCst) > LONG { silent.max(QUIET[0]) } else { silent };
             if waits || since.elapsed() < silent {
                 tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
@@ -589,12 +597,12 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_owner, mut to_owner) = tokio::io::split(owner);
     let asks = async {
-        let _ = carry(&mut from_client, &mut to_owner, || talk.says(true)).await;
+        let _ = carry(&mut from_client, &mut to_owner, |n| talk.says(true, n)).await;
         let _ = to_owner.shutdown().await;
         std::future::pending::<()>().await
     };
     tokio::select! {
-        r = carry(&mut from_owner, &mut to_client, || talk.says(false)) => {
+        r = carry(&mut from_owner, &mut to_client, |n| talk.says(false, n)) => {
             if let Err(e) = r {
                 tracing::debug!(error = %e, "mysql: a connection to another node ended");
             }
@@ -604,15 +612,15 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
     }
 }
 
-/// Everything from `from` to `to`, until its end. `some`: something came.
-async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn()) -> std::io::Result<()> {
+/// Everything from `from` to `to`, until its end. `some`: so many bytes came.
+async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn(usize)) -> std::io::Result<()> {
     let mut buf = vec![0; 8 << 10];
     loop {
         let n = from.read(&mut buf).await?;
         if n == 0 {
             return Ok(());
         }
-        some();
+        some(n);
         to.write_all(&buf[..n]).await?;
         to.flush().await?;
     }
@@ -671,7 +679,7 @@ mod tests {
         let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false, || false));
         let silent = Duration::from_millis(50);
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "it asked, and hasn't been answered");
-        talk.says(false);
+        talk.says(false, 1);
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "the answer is on its way");
         *has.lock() = Heard::All;
         tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.expect("it has all of it");
@@ -684,12 +692,25 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut socket, link) = Socket::new(listener.accept().await.unwrap().0);
         let (talk, soon) = (Talk::new(), Duration::from_millis(1));
-        talk.says(false);
+        talk.says(false, 1);
         client.write_all(b"a command").await.unwrap();
         assert!(tokio::time::timeout(200 * soon, talk.rests(Duration::ZERO, Duration::ZERO, soon, &link)).await.is_err(), "it has asked");
         // (Whoever reads it says so: `carry`.)
         socket.read_exact(&mut [0; 9]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), talk.rests(Duration::ZERO, Duration::ZERO, soon, &link)).await.expect("nobody waits");
+    }
+
+    /// A long answer comes in parts, and what follows a short pause is still its own: it isn't cut there, as it isn't after a short one.
+    #[tokio::test]
+    async fn a_long_answer_isnt_over_at_its_first_pause() {
+        let (talk, link, ms) = (Talk::new(), Link::default(), Duration::from_millis(1));
+        for (parts, least) in [(1, Duration::ZERO), (3, QUIET[0]), (1, Duration::ZERO)] {
+            talk.says(true, 10);
+            (0..parts).for_each(|_| talk.says(false, LONG / 2));
+            let began = Instant::now();
+            tokio::time::timeout(Duration::from_secs(5), talk.rests(ms, Duration::ZERO, ms, &link)).await.expect("nobody waits");
+            assert!(began.elapsed() >= least, "{parts} parts: {:?}", began.elapsed());
+        }
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an
@@ -841,7 +862,7 @@ mod tests {
             *its.lock()
         }, || false, || false);
         let talk = Talk::new();
-        talk.says(false);
+        talk.says(false, 1);
         let ended = talk.stands_still(|| true, Duration::from_secs(1), &link);
         tokio::pin!(ended);
         // (`Instant::now` isn't tokio's here: it stands still, so what is awaited is awaited for good.)

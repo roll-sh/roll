@@ -80,7 +80,8 @@ What `mysql-control` decides:
     of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error. (Behind the edge, the edge closes its own clients'
     connections when the databases have moved.) So three kinds of commands may lose their answer when a node stops, and their
     clients have to look whether something was stored: one that takes longer than the 5 seconds that are left then, one of a client
-    that never pauses, such as an import, and one whose answer comes in parts with a pause between them, such as a long `SELECT`.
+    that never pauses, such as an import, and one with a long answer that pauses for more than 50 ms on its way, such as a large
+    `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
