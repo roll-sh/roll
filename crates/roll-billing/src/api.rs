@@ -30,6 +30,7 @@ impl IntoResponse for Error {
             Error::CiMinutes(_) => (StatusCode::PAYMENT_REQUIRED, Some("ci_minutes_used")),
             Error::Off => (StatusCode::SERVICE_UNAVAILABLE, Some("billing_off")),
             Error::Upstream(_) => (StatusCode::BAD_GATEWAY, Some("upstream")),
+            Error::Db(code_sql::Error::Unfit(why)) => return Error::BadRequest((*why).into()).into_response(),
             Error::Db(e) => {
                 tracing::warn!(error = %e, "billing: database");
                 return (

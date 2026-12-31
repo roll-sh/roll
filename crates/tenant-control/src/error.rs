@@ -82,6 +82,9 @@ impl Error {
 impl From<code_sql::Error> for Error {
     fn from(e: code_sql::Error) -> Self {
         // (Nothing was done then, or what was begun goes on by itself: [`Error::Internal`] says "done or not".)
+        if let Some(why) = e.callers_mistake() {
+            return Error::Invalid(why.into());
+        }
         if e.is_unavailable() { Error::Busy("roll can't look this up just now; try again".into()) } else { Error::Internal(e.into()) }
     }
 }
