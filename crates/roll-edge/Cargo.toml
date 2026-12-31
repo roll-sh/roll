@@ -46,5 +46,6 @@ x509-parser.workspace = true
 axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 zeroize.workspace = true

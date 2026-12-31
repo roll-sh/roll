@@ -5,6 +5,7 @@
 //! (libpq before 17 sends them so); they carry only the key Postgres gave the session.
 
 use crate::drain::Drain;
+use crate::leaving::{Ends, Leaving};
 use crate::hosts::{Host, Hostnames};
 use crate::listener::{self, Accepted, ListenOptions};
 use crate::stream::Prefixed;
@@ -81,6 +82,7 @@ pub async fn serve<R: pg_proxy::Router>(listener: TcpListener, tls: Arc<ServerCo
     let hosts = Arc::new(hosts);
     listener::serve_tcp(listener, opts, drain.clone(), move |sock, peer| {
         let (acceptor, hosts, proxy, drain) = (acceptor.clone(), hosts.clone(), proxy.clone(), drain.clone());
+        let leaving = drain.clone();
         let conn = async move {
             match tokio::time::timeout(opts.handshake_timeout, negotiate(sock, peer, &acceptor)).await {
                 Ok(Ok(Some(Negotiated::Tls(stream, accepted)))) => {
@@ -88,7 +90,7 @@ pub async fn serve<R: pg_proxy::Router>(listener: TcpListener, tls: Arc<ServerCo
                         Host::Pg(id) => Some(id),
                         _ => None,
                     });
-                    proxy.serve_connection(stream, named, Some(peer)).await
+                    proxy.serve_connection(Leaving::new(stream, &leaving, Ends::Postgres), named, Some(peer)).await
                 }
                 Ok(Ok(Some(Negotiated::Cancel(stream)))) => proxy.serve_connection(stream, None, Some(peer)).await,
                 Ok(Ok(None)) => Ok(()),
@@ -97,7 +99,7 @@ pub async fn serve<R: pg_proxy::Router>(listener: TcpListener, tls: Arc<ServerCo
             }
         };
         async move {
-            if let Some(Err(e)) = drain.until_closing(conn).await {
+            if let Some(Err(e)) = drain.until_cut(conn).await {
                 debug!(%peer, error = %e, "edge: postgres connection ended with an error");
             }
         }
