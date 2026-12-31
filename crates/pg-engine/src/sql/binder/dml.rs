@@ -954,6 +954,8 @@ impl Binder<'_, '_> {
             }
         }
         let targets = self.in_clause(Clause::Returning, |b| b.bind_targets(list));
+        // (While the old and new rows are here to say theirs.)
+        let colls: Result<Vec<_>> = targets.iter().flatten().map(|t| self.output_collation(&t.expr)).collect();
         self.level().scope.rels.truncate(nrels);
         if let Some((at, r)) = original {
             self.level().scope.rels[at] = r;
@@ -968,7 +970,7 @@ impl Binder<'_, '_> {
         self.level().st = Default::default();
         let mut exprs = Vec::new();
         let mut cols = Vec::new();
-        for t in targets {
+        for (t, collation) in targets.into_iter().zip(colls?) {
             let e = if matches!(t.expr.ty(), DataType::Unknown) {
                 self.coerce_implicit(t.expr, &DataType::Text)?
             } else {
@@ -982,7 +984,7 @@ impl Binder<'_, '_> {
                 attnum: t.attnum,
                 domain_array: self.domain_array(domain),
                 domain,
-                collation: None,
+                collation,
             });
             exprs.push(e);
         }
