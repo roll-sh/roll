@@ -18,7 +18,7 @@ pub(crate) fn etag_matches(cond: &str, etag: &str) -> bool {
     cond.split(',').map(bare_etag).any(|c| c == "*" || c == etag)
 }
 
-fn check_condition(cur: Option<&Row>, cond: &WriteCondition, key: &str) -> Result<()> {
+pub(crate) fn check_condition(cur: Option<&Row>, cond: &WriteCondition, key: &str) -> Result<()> {
     if let Some(m) = &cond.if_match {
         match cur {
             None => return Err(StoreError::NoSuchKey(key.to_string())),
@@ -79,6 +79,47 @@ fn find_upload(c: &Connection, id: &str) -> Result<Upload> {
         .query_row([id], upload_row)
         .optional()?
         .ok_or_else(|| StoreError::NoSuchUpload(id.to_string()))
+}
+
+/// Insert `row` (whose blob is new, encrypted as `enc`) as the key's version, if `cond` holds. `false`: the replica was there already.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_row(c: &Connection, bucket: &str, row: &Row, crc32c: u32, cond: &WriteCondition, enc: Option<&crate::sse::Encryption>, replica: Option<&events::ReplicaWrite>, now: i64) -> Result<(Row, bool)> {
+    let blob = row.blob()?;
+    let b = find_bucket(c, bucket)?;
+    let chain = rows::chain(c, &b.id)?;
+    if let Some(rw) = replica {
+        if let Some(there) = events::existing_replica(c, &chain, &row.key, rw, Some((row.size, crc32c)))? {
+            return Ok((there, false));
+        }
+    } else {
+        let cur = rows::resolve(c, &chain, &row.key)?.map(|(r, _)| r);
+        check_condition(cur.as_ref(), cond, &row.key)?;
+    }
+    rows::insert_blob(c, blob, row.size, crc32c, now)?;
+    if let Some(e) = enc {
+        crate::sse::insert(c, blob, e, now)?;
+    }
+    let stored = match replica {
+        Some(rw) => events::place_replica(c, &b, &chain, row.clone(), rw, now)?,
+        None => {
+            let stored = versioning::put_key(c, &b, &chain, &row.key, row.clone(), now)?;
+            events::emit(c, &b, events::Change::version(&events::created(), &stored), now)?;
+            stored
+        }
+    };
+    Ok((stored, true))
+}
+
+/// Record a part that object storage has.
+pub(crate) fn part_row_put(c: &Connection, upload_id: &str, part: u32, data: &UploadedPart, etag: &str, checksum: Option<String>, now: i64) -> Result<Part> {
+    let p = Part { part_number: part, size: data.size, etag: etag.to_string(), checksum, backend_etag: data.etag.clone(), created_at: now };
+    c.execute(
+        &format!("INSERT INTO parts (upload_id, {PART_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (upload_id, part_number) DO UPDATE SET
+          size = excluded.size, etag = excluded.etag, checksum = excluded.checksum, backend_etag = excluded.backend_etag,
+          created_at = excluded.created_at, crc32c = excluded.crc32c"),
+        params![upload_id, p.part_number as i64, p.size as i64, p.etag, p.checksum, p.backend_etag, p.created_at, data.crc32c as i64],
+    )?;
+    Ok(p)
 }
 
 fn part_row(r: &rusqlite::Row) -> rusqlite::Result<(Part, u32)> {
@@ -165,19 +206,7 @@ impl Store {
             return Err(e);
         }
         let now = self.now();
-        let row = Row {
-            key: key.to_string(),
-            blob_id: Some(obj.blob_id.clone()),
-            size: obj.size,
-            etag: obj.etag.clone(),
-            headers: obj.headers.clone(),
-            checksum: obj.checksum.clone(),
-            parts: 0,
-            part_sizes: Vec::new(),
-            modified_at: now,
-            lock: lock.clone(),
-            ..Row::tombstone(key, now)
-        };
+        let row = Row::of_put(key, &obj, lock, now);
         self.commit_row(bucket, row, obj.crc32c, cond, enc).await
     }
 
@@ -191,31 +220,7 @@ impl Store {
         // A replica for another deployment's replication keeps its source's version id.
         let replica = events::replica_write();
         self.log.check_open()?;
-        let attempt = self.log.db.write(|c| {
-            let b = find_bucket(c, bucket)?;
-            let chain = rows::chain(c, &b.id)?;
-            if let Some(rw) = &replica {
-                if let Some(there) = events::existing_replica(c, &chain, &row.key, rw, Some((row.size, crc32c)))? {
-                    return Ok((there, false));
-                }
-            } else {
-                let cur = rows::resolve(c, &chain, &row.key)?.map(|(r, _)| r);
-                check_condition(cur.as_ref(), cond, &row.key)?;
-            }
-            rows::insert_blob(c, &blob, row.size, crc32c, now)?;
-            if let Some(e) = enc {
-                crate::sse::insert(c, &blob, e, now)?;
-            }
-            let stored = match &replica {
-                Some(rw) => events::place_replica(c, &b, &chain, row.clone(), rw, now)?,
-                None => {
-                    let stored = versioning::put_key(c, &b, &chain, &row.key, row.clone(), now)?;
-                    events::emit(c, &b, events::Change::version(&events::created(), &stored), now)?;
-                    stored
-                }
-            };
-            Ok((stored, true))
-        });
+        let attempt = self.log.db.write(|c| put_row(c, bucket, &row, crc32c, cond, enc, replica.as_ref(), now));
         let ((stored, used), batch) = match attempt {
             Ok(x) => x,
             Err(e) => {
@@ -540,7 +545,8 @@ impl Store {
         self.put_part_data_sse(upload, part, body, len, None).await
     }
 
-    /// [`Self::put_part_data`] with the request's SSE-C key (an SSE-C upload's parts need it).
+    /// [`Self::put_part_data`] with the request's SSE-C key (an SSE-C upload's parts need it). Reads the metadata before its
+    /// first wait only: it may move while the bytes arrive.
     pub async fn put_part_data_sse(&self, upload: &Upload, part: u32, body: ByteStream, len: u64, sse: Option<&BlobSse>) -> Result<UploadedPart> {
         validate::part_number(part)?;
         let key = self.upload_key(upload, sse)?;
@@ -552,21 +558,11 @@ impl Store {
     pub async fn commit_part(&self, upload: &Upload, part: u32, data: &UploadedPart, etag: &str, checksum: Option<String>) -> Result<Part> {
         validate::part_number(part)?;
         let now = self.now();
-        let p = Part { part_number: part, size: data.size, etag: etag.to_string(), checksum, backend_etag: data.etag.clone(), created_at: now };
-        let q = p.clone();
-        let crc = data.crc32c;
-        self.write(move |c| {
+        self.write(|c| {
             find_upload(c, &upload.id)?;
-            c.execute(
-                &format!("INSERT INTO parts (upload_id, {PART_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (upload_id, part_number) DO UPDATE SET
-                  size = excluded.size, etag = excluded.etag, checksum = excluded.checksum, backend_etag = excluded.backend_etag,
-                  created_at = excluded.created_at, crc32c = excluded.crc32c"),
-                params![upload.id, q.part_number as i64, q.size as i64, q.etag, q.checksum, q.backend_etag, q.created_at, crc as i64],
-            )?;
-            Ok(())
+            part_row_put(c, &upload.id, part, data, etag, checksum, now)
         })
-        .await?;
-        Ok(p)
+        .await
     }
 
     /// `UploadPartCopy`: a part from (a range of) another object, copied inside object storage.

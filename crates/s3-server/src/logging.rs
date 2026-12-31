@@ -334,7 +334,6 @@ async fn write(server: &Server) -> usize {
         match crate::put_object(store, &bucket, &key, headers, s3_store::bytes_body(bytes::Bytes::from(body)), len, &WriteCondition::none()).await {
             Ok(_) => {
                 store.meter.request(&bucket.id, Class::A);
-                store.meter.bytes_in(&bucket.id, len);
                 written += 1;
             }
             Err(e) => tracing::warn!(target, key, error = %e, "delivering access logs failed; they're dropped (best effort)"),

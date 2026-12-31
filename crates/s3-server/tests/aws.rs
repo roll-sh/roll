@@ -355,6 +355,36 @@ async fn sse_kms() {
     assert!(b.ssekms_key_id().is_some_and(|k| k.contains(&key_id)));
 }
 
+/// A commit that the metadata's last owner hands over, of a blob that is encrypted with its customer's key: nobody has the key there,
+/// and its size is known all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_customers_blob_is_committed_by_the_next_owner() {
+    use s3_store::handed::{Answer, Asker, Handed, No, What};
+    if !enabled() {
+        return;
+    }
+    let ls = localstack().await;
+    let (t, _s, _) = on_localstack(&ls, |_| {}).await;
+    let b = t.store.create_bucket("handed-ssec", Default::default()).await.unwrap();
+    let sse = s3_store::BlobSse::Customer(s3_store::CustomerKey::new([7; 32]));
+    for (key, more) in [("k", 0), ("short", 1)] {
+        let id = t.store.new_blob();
+        let up = t.store.put_blob_sse(&id, &b.id, key, s3_store::bytes_body(bytes::Bytes::from_static(b"theirs")), 6, None, Some(&sse)).await.unwrap();
+        let obj = s3_store::NewObject { blob_id: id.clone(), size: up.size + more, crc32c: up.crc32c, etag: "e".into(), headers: Default::default(), checksum: None };
+        let what = What::Put { obj: Box::new(obj), cond: Default::default(), lock: Default::default(), enc: Some(s3_store::Encryption::of(&sse)) };
+        let h = Handed { id, bucket: b.name.clone(), bucket_id: b.id.clone(), key: key.into(), by: t.store.now() + 20_000, seen: None, bytes: 6, origin: Asker::default(), what };
+        match (more, t.store.commit_handed(&h).await.unwrap()) {
+            (0, Answer::Put(m)) => {
+                let body = t.store.open_blob_sse(&m, None, Some(&sse)).await.unwrap().1;
+                let got: Vec<u8> = futures::StreamExt::collect::<Vec<_>>(body).await.into_iter().flat_map(|c| c.unwrap().to_vec()).collect();
+                assert_eq!(got, b"theirs");
+            }
+            (1, Answer::No(No::Late(_))) => {}
+            (_, a) => panic!("{key}: {a:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn notifications() {
     if !enabled() {

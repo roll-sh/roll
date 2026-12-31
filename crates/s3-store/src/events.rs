@@ -467,7 +467,7 @@ pub fn set_origin(f: impl FnOnce(&mut Origin)) {
     let _ = ORIGIN.try_with(|o| f(&mut o.borrow_mut()));
 }
 
-fn origin() -> Origin {
+pub(crate) fn origin() -> Origin {
     ORIGIN.try_with(|o| o.borrow().clone()).unwrap_or_default()
 }
 

@@ -105,17 +105,16 @@ pub(crate) async fn upload_part(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> R
     crate::app::check_size_limit(ctx.store(), bucket, &up.key, len)?;
     let store = ctx.store().clone();
     let result = incoming.result();
-    let uploaded = store.put_part_data_sse(&up, n, incoming.into_stream(), len, key.as_ref()).await;
+    let uploaded = crate::uploads::body(store.put_part_data_sse(&up, n, incoming.into_stream(), len, key.as_ref())).await;
     // A part that failed its checks is never recorded: a retry of the part replaces it.
     let (data, finished) = match (uploaded, result.get()) {
         (Ok(d), Ok(f)) => (d, f),
         (Err(e), body) => return Err(body.err().unwrap_or_else(|| store_error(e))),
         (Ok(_), Err(e)) => return Err(e),
     };
-    store.meter.bytes_in(&bucket.id, len);
     let etag = sse::etag(enc.as_ref(), finished.digest.etag());
     let checksum = finished.checksum.clone();
-    store.commit_part(&up, n, &data, &etag, checksum.as_ref().map(|(_, v)| v.clone())).await.s3()?;
+    crate::uploads::commit_part(&store, bucket, &up, n, &data, &etag, checksum.as_ref().map(|(_, v)| v.clone()), len).await.s3()?;
     let mut r = response::empty(StatusCode::OK);
     set(&mut r, "etag", &quote_etag(&etag));
     sse::set_headers(&mut r, enc.as_ref(), ctx.store().sse_s3_at_rest());

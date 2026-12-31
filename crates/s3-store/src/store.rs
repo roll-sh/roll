@@ -1026,7 +1026,7 @@ impl Store {
     }
 
     /// [`Self::put_blob`] with server-side encryption; commit it with
-    /// [`Self::commit_put_sse`].
+    /// [`Self::commit_put_sse`]. Reads the metadata before its first wait only: it may move while the bytes arrive.
     #[allow(clippy::too_many_arguments)]
     pub async fn put_blob_sse(&self, blob: &str, bucket_id: &str, key: &str, body: ByteStream, len: u64, content_type: Option<&str>, sse: Option<&crate::backend::BlobSse>) -> Result<Uploaded> {
         if let Err(e) = self.check_sse_supported(sse) {

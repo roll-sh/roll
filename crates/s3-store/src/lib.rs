@@ -28,6 +28,7 @@ pub mod config;
 mod db;
 pub mod derived;
 mod error;
+pub mod handed;
 pub mod events;
 pub mod express;
 pub mod iam;
