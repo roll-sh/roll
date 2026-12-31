@@ -37,21 +37,23 @@ pub enum Heard {
 trait Look: Send + Sync {
     fn look(&self) -> Heard;
     fn has_closed(&self) -> bool;
-    fn has_unread(&self) -> bool {
-        false
-    }
+    fn has_unread(&self) -> bool;
 }
 
 /// What a [`Link`] is told by somebody else.
-struct Told<H, C>(H, C);
+struct Told<H, C, U>(H, C, U);
 
-impl<H: Fn() -> Heard + Send + Sync, C: Fn() -> bool + Send + Sync> Look for Told<H, C> {
+impl<H: Fn() -> Heard + Send + Sync, C: Fn() -> bool + Send + Sync, U: Fn() -> bool + Send + Sync> Look for Told<H, C, U> {
     fn look(&self) -> Heard {
         self.0()
     }
 
     fn has_closed(&self) -> bool {
         self.1()
+    }
+
+    fn has_unread(&self) -> bool {
+        self.2()
     }
 }
 
@@ -60,9 +62,9 @@ impl<H: Fn() -> Heard + Send + Sync, C: Fn() -> bool + Send + Sync> Look for Tol
 pub struct Link(Option<Arc<dyn Look>>);
 
 impl Link {
-    /// `heard` and `has_closed` are what the functions of these names say.
-    pub fn new(heard: impl Fn() -> Heard + Send + Sync + 'static, has_closed: impl Fn() -> bool + Send + Sync + 'static) -> Link {
-        Link(Some(Arc::new(Told(heard, has_closed))))
+    /// `heard`, `has_closed` and `has_unread` are what the functions of these names say.
+    pub fn new(heard: impl Fn() -> Heard + Send + Sync + 'static, has_closed: impl Fn() -> bool + Send + Sync + 'static, has_unread: impl Fn() -> bool + Send + Sync + 'static) -> Link {
+        Link(Some(Arc::new(Told(heard, has_closed, has_unread))))
     }
 
     /// One of which nothing is known says that all is well: whoever is at its end watches over it.
@@ -109,11 +111,8 @@ impl Look for Open {
     }
 
     fn has_unread(&self) -> bool {
-        self.0.lock().is_some_and(|fd| {
-            let mut unread: libc::c_int = 0;
-            // SAFETY: it is open while its number is locked; this writes one number.
-            unsafe { libc::ioctl(fd, libc::FIONREAD, &mut unread) == 0 && unread > 0 }
-        })
+        // SAFETY: it is open while its number is locked.
+        self.0.lock().is_some_and(|fd| has_unread(unsafe { BorrowedFd::borrow_raw(fd) }))
     }
 }
 
@@ -145,6 +144,13 @@ pub fn has_closed(fd: BorrowedFd<'_>) -> bool {
 #[cfg(not(target_os = "linux"))]
 pub fn has_closed(_: BorrowedFd<'_>) -> bool {
     false
+}
+
+/// [`Link::has_unread`] of a TCP connection.
+pub fn has_unread(fd: BorrowedFd<'_>) -> bool {
+    let mut unread: libc::c_int = 0;
+    // SAFETY: the socket is open, and this writes one number.
+    unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut unread) == 0 && unread > 0 }
 }
 
 #[cfg(target_os = "linux")]

@@ -7,7 +7,7 @@ use crate::engine::{Engine, Stored};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use roll_crypto::ring::hmac;
-use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure, has_closed};
+use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure, has_closed, has_unread};
 use roll_cluster::{Cluster, Guard, Route};
 use roll_edge::splice::{self, Hop, Signer};
 use std::collections::HashMap;
@@ -195,8 +195,9 @@ struct Through {
     count: AtomicUsize,
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
-    /// Its time is nearly over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
-    /// be in a transaction, which is undone. But hardly anybody is left not knowing whether a commit was made.)
+    /// Half of its time is over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
+    /// be in a transaction, which is undone. But who asks something then has the other half for its answer, and nobody is left not
+    /// knowing whether a commit was made, unless that takes longer.)
     soon: CancellationToken,
     /// And now, whatever goes on.
     over: CancellationToken,
@@ -368,8 +369,13 @@ impl Front {
                         let entry = m.entries.of(&from, move |url| cluster.is_alive(url), missing(&m.cluster));
                         // The other node closes its end when the client does its own. (Whether the client takes its
                         // answer that node looks after itself.)
-                        let gone = entry.0.clone();
-                        let link = Link::new(|| Heard::All, move || gone.is_cancelled() || under.as_ref().is_some_and(|u| u.with(has_closed).unwrap_or(true)));
+                        let (gone, under) = (entry.0.clone(), Arc::new(under));
+                        let unread = under.clone();
+                        let link = Link::new(
+                            || Heard::All,
+                            move || gone.is_cancelled() || under.as_ref().as_ref().is_some_and(|u| u.with(has_closed).unwrap_or(true)),
+                            move || unread.as_ref().as_ref().is_some_and(|u| u.with(has_unread).unwrap_or(false)),
+                        );
                         me.serve(Box::new(By::new(io, entry)), resume, link, hop.hops).await
                     }
                     Ok(Ok(None)) => {}
@@ -457,7 +463,7 @@ impl Front {
         let passing = async {
             let (began, all) = (Instant::now(), self.node.cfg.grace.min(most));
             while t.count.load(SeqCst) > 0 && began.elapsed() < all {
-                if began.elapsed() >= all * 4 / 5 {
+                if began.elapsed() >= all / 2 {
                     t.soon.cancel();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -653,7 +659,7 @@ mod tests {
     #[tokio::test]
     async fn who_still_reads_an_answer_doesnt_rest() {
         let has = Arc::new(Mutex::new(Heard::Waiting));
-        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false));
+        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false, || false));
         let silent = Duration::from_millis(50);
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "it asked, and hasn't been answered");
         talk.says(false);
@@ -824,7 +830,7 @@ mod tests {
         let link = Link::new(move || {
             counted.fetch_add(1, SeqCst);
             *its.lock()
-        }, || false);
+        }, || false, || false);
         let talk = Talk::new();
         talk.says(false);
         let ended = talk.stands_still(|| true, Duration::from_secs(1), &link);
