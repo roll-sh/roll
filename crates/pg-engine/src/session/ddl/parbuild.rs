@@ -1323,6 +1323,10 @@ impl SerialBuild {
 
     /// A row's entry, of the index values `vals`.
     pub(super) fn row(&mut self, t: &Table, ix: &Index, dkey: &[u8], vals: &[Value], fmt: &crate::types::text::FormatCtx) -> Result<()> {
+        // (Of an index that keeps none nothing is gathered: a GIN, GiST or BRIN index's, `scan::stores_entries`.)
+        if !self.stored && !self.unique {
+            return Ok(());
+        }
         self.n += 1;
         let e = &mut self.g.entries;
         let at = e.data.len();
