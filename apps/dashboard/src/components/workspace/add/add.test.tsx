@@ -31,9 +31,9 @@ const view = (kind: string, ref: string, name: string) => ({ kind, ref, name, su
 const everything: May = { arranges: true, moves: true, adds: true, makes: () => true, on: () => true, deploys: () => true, card: (kind) => canOf(kind, "admin"), lends: () => true, joins: () => true, again: () => {} };
 const lands = () => ({ make: vi.fn(), app: vi.fn(), repo: vi.fn(), server: vi.fn(), place: vi.fn(), join: vi.fn(), secret: vi.fn(), note: vi.fn(), sheet: vi.fn() }) satisfies Lands;
 /** `app`: an app called web is here too. */
-function open({ stores = [] as string[], app = false, kinds = ["service", "postgres", "redis", "repo"], may = everything, adding = {} as Partial<Adding>, early = undefined as { current: Early } | undefined, staged = [] as Staged[], /** In no project. */ loose = [] as ReturnType<typeof view>[], /** On the canvas too. */ cards = [] as object[], /** As the server lists them. */ services = [] as Service[] } = {}) {
+function open({ stores = [] as string[], app = false, kinds = ["service", "postgres", "redis", "repo"], may = everything, adding = {} as Partial<Adding>, early = undefined as { current: Early } | undefined, staged = [] as Staged[], /** Open only to roll's own admins. */ refused = [] as string[], /** In no project. */ loose = [] as ReturnType<typeof view>[], /** On the canvas too. */ cards = [] as object[], /** As the server lists them. */ services = [] as Service[] } = {}) {
   const project = { id: "prj_1", name: "shop", role: "admin", resources: [...stores.map((s, i) => placed("postgres", "proj_" + s, i)), ...(app ? [placed("service", "svc_web", stores.length)] : []), ...cards] } as unknown as WorkspaceProject;
-  const ws = { status: "ready", projects: [project], inventory: new Map([...stores.map((s) => ["postgres:proj_" + s, view("postgres", "proj_" + s, s)] as const), ...(app ? [["service:svc_web", view("service", "svc_web", "web")] as const] : []), ...loose.map((v) => [`${v.kind}:${v.ref}`, v] as const)]), kinds: new Set(kinds), off: new Set(["service", "postgres", "redis", "repo"].filter((k) => !kinds.includes(k))), spend: new Map(), staged: { prj_1: staged } } as unknown as WorkspaceState;
+  const ws = { status: "ready", projects: [project], inventory: new Map([...stores.map((s) => ["postgres:proj_" + s, view("postgres", "proj_" + s, s)] as const), ...(app ? [["service:svc_web", view("service", "svc_web", "web")] as const] : []), ...loose.map((v) => [`${v.kind}:${v.ref}`, v] as const)]), kinds: new Set(kinds), off: new Set(["service", "postgres", "redis", "repo"].filter((k) => !kinds.includes(k))), refused: new Set(refused), spend: new Map(), staged: { prj_1: staged } } as unknown as WorkspaceState;
   const to = lands(), close = vi.fn();
   const envs = [{ slug: "staging", name: "Staging" }, { slug: "production", name: "Production", protected: true }] as unknown as Parameters<typeof Add>[0]["envs"];
   render(<Add adding={{ place: "middle", ...adding }} ws={ws} project={project} may={may} services={services} envs={envs} spot={() => ({ x: 10, y: 20 })} lands={to} early={early} close={close} />);
@@ -62,6 +62,23 @@ describe("adding to a project", () => {
     await waitFor(() => expect(document.activeElement).toBe(box));
     fireEvent.click(screen.getByRole("button", { name: "Postgres" }));
     await waitFor(() => expect(to.make).toHaveBeenCalledWith("postgres", "shop-db", { x: 10, y: 20 }, undefined, undefined));
+  });
+
+  it("has an app among the kinds, which asks where its code is", async () => {
+    const { box } = open();
+    fireEvent.click(screen.getByRole("button", { name: "App" }));
+    expect(box.placeholder).toBe("Find a repository, or paste a link or an image");
+    for (const way of [/acme\/reports/, /^A folder/, /^Compose or \.env file/, /^A new app from a starter/, /^Something ready to run/]) expect(await screen.findByRole("button", { name: way })).toBeTruthy();
+    cleanup();
+    open({ kinds: ["redis", "repo"] });
+    expect(screen.queryByRole("button", { name: "App" })).toBeNull();
+  });
+
+  it("names what's only open to roll's admins, to whoever can't make it", () => {
+    const { box } = open({ refused: ["bucket", "tasks", "mysql"] });
+    expect(screen.getByText("Bucket and Tasks aren't available here yet.")).toBeTruthy();
+    type(box, "bucket");
+    expect(screen.getByText("Bucket isn't available here yet.")).toBeTruthy();
   });
 
   it("keeps what's typed or pasted before its code is here", async () => {
@@ -272,7 +289,7 @@ describe("adding to a project", () => {
       const { box } = open({ loose: [view("bucket", "app-logs", "app-logs")] });
       type(box, word);
       await enter(box);
-      expect(box.placeholder).toBe("Find a repository, or paste a link");
+      expect(box.placeholder).toBe("Find a repository, or paste a link or an image");
       expect(await screen.findByRole("button", { name: /acme\/reports/ })).toBeTruthy();
       cleanup();
     }

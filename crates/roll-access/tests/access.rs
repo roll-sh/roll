@@ -9908,6 +9908,20 @@ fn with_environments(r: &mut Resolvers, project: Arc<std::sync::OnceLock<String>
     r.person_reach_fn("code", |_: &roll_auth::SignedIn, _: &str, _| true);
 }
 
+/// What `GET …/can` says may be made here is what Add offers: an MCP server too, which no `ROLL_PRODUCTS`
+/// names, and a Tasks server for roll's own admins alone, as its route has it.
+#[tokio::test]
+async fn can_names_every_kind_there_is_to_make() {
+    let d = Daemon::with_resolvers(0, |c| c.products = ["redis", "tasks"].map(String::from).to_vec(), |_| {});
+    d.people.add("usr_ada", "ada");
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    let path = format!("/v1/workspace/projects/{}/can", p["id"].as_str().unwrap());
+    let (_, ada) = d.as_user("usr_ada", Method::GET, &path, None).await;
+    assert_eq!(ada["project"]["create"], json!(["redis", "mcp_upstream"]), "{ada}");
+    let (_, operator) = d.call(OPERATOR, Method::GET, &path, None).await;
+    assert_eq!(operator["project"]["create"], json!(["redis", "tasks", "mcp_upstream"]), "{operator}");
+}
+
 /// `GET …/can` (docs/workspace.md, "What you may do here") says what the gate would: for an owner, a
 /// developer and a viewer, on each card and environment, an action is in `can` exactly when a route
 /// that takes it goes through. A card's own answer holds in every environment, one past the list or
