@@ -94,7 +94,7 @@ secrets too.
 ### Repositories
 
 A repository is part of its project, like a database: the dashboard has no page where one is made
-on its own. New project asks only for a name, what to start with and whose it is; "Your code" there
+on its own. New project asks only for a name, what to start with and whose it is; "App" there
 opens the new canvas's Add, which has the repositories. Add and the popup for a repository from
 another host (`components/workspace/repo-picker.tsx`) share one way of making the pick real
 (`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub

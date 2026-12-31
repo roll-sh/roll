@@ -120,8 +120,8 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     };
   }, [shown, envName, range, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="px-6 py-6" />;
-  if (services?.length === 0) return <NoServices project={project} title="Metrics">When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
+  if (services === null && servicesError) return <LoadError what="its apps" error={servicesError} onRetry={() => void loadServices()} className="px-6 py-6" />;
+  if (services?.length === 0) return <NoServices project={project} title="Metrics">When this project runs a web app, its requests, errors and latency show here, the worst first.</NoServices>;
 
   return (
     <div className="space-y-4 px-6 py-6">
@@ -138,20 +138,20 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
             </option>
           ))}
         </select>
-        <span className="text-[12px] text-subtle">its web services, the worst first</span>
+        <span className="text-[12px] text-subtle">its web apps, the worst first</span>
       </div>
       {services !== null && <ProjectBoard project={project.id} services={services} minutes={range.minutes} />}
-      <section className={`${panel} overflow-hidden`} aria-label="Services">
+      <section className={`${panel} overflow-hidden`} aria-label="Apps">
         {rows === null ? (
-          <div className="px-4 py-3"><Connecting shape="lines" rows={3} label={services === null ? "Reading its services…" : "Reading their metrics…"} /></div>
+          <div className="px-4 py-3"><Connecting shape="lines" rows={3} label={services === null ? "Reading its apps…" : "Reading their metrics…"} /></div>
         ) : rows.length === 0 ? (
-          <p className="px-4 py-3 text-[13px] text-muted">No web service runs in {envName}.</p>
+          <p className="px-4 py-3 text-[13px] text-muted">No web app runs in {envName}.</p>
         ) : (
           <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-[12.5px]">
             <thead>
               <tr className="border-b border-line text-left text-[11.5px] text-subtle">
-                <th className="px-4 py-2 font-normal max-sm:hidden">Service</th>
+                <th className="px-4 py-2 font-normal max-sm:hidden">App</th>
                 <th className="px-3 py-2 text-right font-normal max-sm:pl-4 max-sm:text-left">Requests</th>
                 <th className="px-3 py-2 text-right font-normal">5xx</th>
                 <th className="px-3 py-2 text-right font-normal">Worst p95</th>

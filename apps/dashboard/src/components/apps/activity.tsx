@@ -45,7 +45,7 @@ export function describe(e: AppEvent, all = false): string {
     case "audit.domain.redirect":
       return d.redirect_to ? `redirected ${String(d.hostname)} to ${String(d.redirect_to)}` : `stopped redirecting ${String(d.hostname)}`;
     case "audit.domain.port":
-      return d.port ? `sent ${String(d.hostname)} to port ${String(d.port)}` : `sent ${String(d.hostname)} back to the service's port`;
+      return d.port ? `sent ${String(d.hostname)} to port ${String(d.port)}` : `sent ${String(d.hostname)} back to the app's port`;
     case "audit.link.added":
       return `linked ${String(d.kind)} ${String(d.ref)}`;
     case "audit.link.removed":
@@ -59,9 +59,9 @@ export function describe(e: AppEvent, all = false): string {
     case "audit.instance.restarted":
       return `restarted ${String(d.instance ?? "an instance")}${d.scheduled ? ` on schedule (every ${String(d.every_h ?? "")} h)` : ""}${where}`;
     case "audit.deleted":
-      return "deleted the service";
+      return "deleted the app";
     case "audit.restored":
-      return "restored the service";
+      return "restored the app";
     case "audit.drain.added":
       return `added a log drain to ${String(d.host ?? "a host")}`;
     case "audit.drain.changed":

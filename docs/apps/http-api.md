@@ -676,6 +676,7 @@ type EnvironmentSummary = {
   url: string | null;
   active: { id: string; revision: string | null; created_at: number } | null;
   latest: { id: string; status: DeployStatus } | null;
+  plan?: { provider: string; framework: string | null }; // what its build found it's made with: what runs, else its newest deployment's (absent: not built yet, or an image)
   attention?: ("crash_loop" | "capped" | "paused" | "held" | "maintenance" | "deploy_failed")[]; // what wants its owner's eye (absent: nothing)
   needs_deploy: boolean;     // settings, variables, links or the project's secrets changed since the active deployment (cached a minute per environment)
   ephemeral: boolean;        // a preview environment

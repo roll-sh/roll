@@ -51,7 +51,7 @@ function Withheld({ of, at }: { of: Vars; at: Column }) {
       {withheld && (
         <section className="ap-urgent">
           <h2>{here ? `${at.name} gets none of the project's Secrets` : "It gets none of the project's Secrets"}</h2>
-          <p className="sk-note">{withheld.deploy ? "It's from before roll kept which project a service belongs to. Deploy it once and it gets them." + runsNext(of.pending.value?.[at.slug]) : sentence(withheld.why).replace(/\.?$/, ".")}</p>
+          <p className="sk-note">{withheld.deploy ? "It's from before roll kept which project an app belongs to. Deploy it once and it gets them." + runsNext(of.pending.value?.[at.slug]) : sentence(withheld.why).replace(/\.?$/, ".")}</p>
           {withheld.deploy && at.env.active && at.rights.deploy && at.slug === app.name && (
             <button type="button" className="sk-button sk-outline ap-go" disabled={!!app.acting} title="The same version again. No build, so it takes seconds" onClick={() => void act.again()}>
               {app.acting === "again" ? "One moment…" : "Deploy it"}
@@ -394,7 +394,7 @@ function Kept({ of }: { of: Vars }) {
             <KeyRound />
           </span>
           <div>
-            <b>With this service</b>
+            <b>With this app</b>
             <p className="ap-plain">In Secrets each has a history</p>
           </div>
           <button type="button" className="sk-button sk-outline" disabled={busy} onClick={() => void move()}>

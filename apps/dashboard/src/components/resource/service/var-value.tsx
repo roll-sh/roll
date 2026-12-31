@@ -94,7 +94,7 @@ function PointAt({ own, near, want, take }: { own: readonly string[]; near: Retu
         <ul>
           {found.map((f, i) => (
             <li key={f.join(".")}>
-              {(!i || found[i - 1][0] !== f[0]) && <h4>{f[0] || "This service"}</h4>}
+              {(!i || found[i - 1][0] !== f[0]) && <h4>{f[0] || "This app"}</h4>}
               <button type="button" onClick={() => pick(f)}>
                 {f[1]}
               </button>

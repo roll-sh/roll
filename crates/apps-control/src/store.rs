@@ -2794,23 +2794,23 @@ impl Store {
                 out.environments.entry(e.service.clone()).or_default().push(e);
             }
             // Each environment's newest deployment, as `deployments(…, 1, None)` orders them.
-            let latest: Vec<(String, String, String, String)> = self.db.query(
+            let latest: Vec<(String, String, String, String, Option<String>)> = self.db.query(
                 &format!(
-                    "SELECT e.service, e.name, d.id, d.status FROM environments e
+                    "SELECT e.service, e.name, d.id, d.status, d.plan FROM environments e
                      JOIN deployments d ON d.id = (SELECT x.id FROM deployments x WHERE x.service = e.service AND x.env = e.name ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
                      WHERE e.service IN ({marks})"
                 ),
                 args(),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
-            for (service, env, id, status) in latest {
+            for (service, env, id, status, plan) in latest {
                 let status = DeployStatus::parse(&status).ok_or_else(|| code_sql::Error::Conversion(format!("deploy status {status}")))?;
-                out.latest.insert((service, env), LatestRef { id, status });
+                out.latest.insert((service, env), LatestRef { id, status, made: MadeWith::read(plan.as_deref()) });
             }
             for d in self.db.query(
-                &format!("SELECT d.id, d.revision, d.created_at FROM environments e JOIN deployments d ON d.id = e.active WHERE e.service IN ({marks})"),
+                &format!("SELECT d.id, d.revision, d.created_at, d.plan FROM environments e JOIN deployments d ON d.id = e.active WHERE e.service IN ({marks})"),
                 args(),
-                |r| Ok(DeployRef { id: r.get(0)?, revision: r.get(1)?, created_at: r.get(2)? }),
+                |r| Ok(DeployRef { id: r.get(0)?, revision: r.get(1)?, created_at: r.get(2)?, made: MadeWith::read(r.get::<_, Option<String>>(3)?.as_deref()) }),
             )? {
                 out.active.insert(d.id.clone(), d);
             }

@@ -38,7 +38,7 @@ export function useCards(project: WorkspaceProject) {
   return (key: string) => {
     const kind = key.split(":")[0] as ResourceKind;
     // One that couldn't be read is still there, by its kind.
-    return { kind, name: inventory.get(key)?.name ?? (here.has(key) ? KIND_LABEL[kind] : `A ${KIND_LABEL[kind] ?? "card"} that's gone`), here: here.has(key) };
+    return { kind, name: inventory.get(key)?.name ?? (here.has(key) ? KIND_LABEL[kind] : `${kind === "service" ? "An" : "A"} ${KIND_LABEL[kind] ?? "card"} that's gone`), here: here.has(key) };
   };
 }
 

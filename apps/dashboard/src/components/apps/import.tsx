@@ -194,7 +194,7 @@ export function ImportPane({ project, spot, onDone, repo, git, template }: { pro
             </a>
           )}
           <div className="mt-3 flex items-center gap-2">
-            {step ? <span className="shimmer text-[12.5px] text-muted">{step}</span> : <span className="text-[12px] text-subtle">{stops ? "Rename the service in the file, or in roll, then read it again." : todo ? "Nothing is ever deleted: what the file leaves out stays." : "Everything in it is already here."}</span>}
+            {step ? <span className="shimmer text-[12.5px] text-muted">{step}</span> : <span className="text-[12px] text-subtle">{stops ? "Rename the app in the file, or in roll, then read it again." : todo ? "Nothing is ever deleted: what the file leaves out stays." : "Everything in it is already here."}</span>}
             <button type="button" disabled={stops || !todo || unanswered || busy !== ""} onClick={() => void apply()} className="ml-auto inline-flex h-7 items-center rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg disabled:opacity-50">
               {busy === "applying" ? "Applying…" : "Apply"}
             </button>

@@ -66,7 +66,7 @@ export function parseRoutes(text: string, kind: Kind): { routes: Route[]; proble
       continue;
     }
     if (name.endsWith(".internal")) {
-      problems.push(`${name}: .internal is the project's services' own; name it otherwise (db.acme.corp)`);
+      problems.push(`${name}: .internal is the project's apps' own; name it otherwise (db.acme.corp)`);
       continue;
     }
     const colon = target.lastIndexOf(":");

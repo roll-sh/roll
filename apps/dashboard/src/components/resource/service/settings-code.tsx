@@ -291,7 +291,7 @@ export function Start({ s }: Props) {
         <>
           <Count name="Port" hint="Where it listens. It's told in PORT." may={may.service} value={r.port} unit="" none="Found by roll" most={65535} set={(port, say) => start({ port }, say)} />
           <OneOf name="It speaks" hint={r.tcp || r.udp ? "Each environment has a port of its own, and no domains." : undefined} may={may.service} value={talks} options={TALKS} set={(t) => start({ ...(t !== "http" && t !== "h2c" && without(r, HTTP)), ...without(r, ["h2c", "tcp", "udp"]), ...(t !== "http" && { [t]: true }) })} />
-          <Toggle name="Anyone can reach it" hint={r.public === false ? "Only the project's other services do, by its name." : undefined} may={may.service} on={r.public !== false} set={(on) => start({ public: on ? null : false }, on ? "It gets an address with the next deploy" : "It loses its address with the next deploy")} />
+          <Toggle name="Anyone can reach it" hint={r.public === false ? "Only the project's other apps do, by its name." : undefined} may={may.service} on={r.public !== false} set={(on) => start({ public: on ? null : false }, on ? "It gets an address with the next deploy" : "It loses its address with the next deploy")} />
         </>
       )}
       <Text name="Before each deploy" hint="A command that runs first, such as a migration. If it fails, what's live stays." may={may.service} value={r.pre_deploy} none="Nothing" save={(pre_deploy) => start({ pre_deploy })} />

@@ -2324,8 +2324,8 @@ impl Apps {
         let (sid, env, active) = (e.service.clone(), e.name.clone(), e.active.clone());
         let (svc_row, latest, active) = self
             .db(move |s| {
-                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { id: d.id, status: d.status });
-                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at });
+                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { made: MadeWith::of(&d), id: d.id, status: d.status });
+                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { made: MadeWith::of(&d), id: d.id, revision: d.revision, created_at: d.created_at });
                 Ok((s.service(&sid).ok(), latest, active))
             })
             .await?;
@@ -2372,7 +2372,8 @@ impl Apps {
             _ => false,
         };
         let region = self.cfg.regions.of(&e.run, &svc_row.map(|s| s.run.clone()).unwrap_or_default()).0;
-        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral, region })
+        let plan = active.as_ref().and_then(|a| a.made.clone()).or_else(|| latest.as_ref().and_then(|l| l.made.clone()));
+        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, plan, attention, needs_deploy, ephemeral: e.ephemeral, region })
     }
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>, gate: ProductionCode<'_>) -> Result<Service> {

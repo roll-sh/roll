@@ -131,7 +131,7 @@ export function ProjectBoard({ project, services, minutes }: { project: string; 
           ))}
         </div>
       )}
-      {!panels.length && !editing && <p className="text-[12.5px] text-muted">Charts you pick from its services' metrics, kept for everyone on the project.</p>}
+      {!panels.length && !editing && <p className="text-[12.5px] text-muted">Charts you pick from its apps' metrics, kept for everyone on the project.</p>}
       {editing && (
         <form
           className="flex flex-wrap items-center gap-2"
@@ -140,8 +140,8 @@ export function ProjectBoard({ project, services, minutes }: { project: string; 
             void save([...panels, { ...draft, environment: draft.environment || PRODUCTION }]).then(() => setDraft({ ...draft, title: undefined }));
           }}
         >
-          <select value={draft.service} onChange={(e) => setDraft({ ...draft, service: e.target.value, environment: PRODUCTION })} aria-label="Service" className={`${input} !w-auto text-[12px]`}>
-            <option value="">Service…</option>
+          <select value={draft.service} onChange={(e) => setDraft({ ...draft, service: e.target.value, environment: PRODUCTION })} aria-label="App" className={`${input} !w-auto text-[12px]`}>
+            <option value="">App…</option>
             {services.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
