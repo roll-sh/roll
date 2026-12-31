@@ -4761,7 +4761,10 @@ pub(crate) fn declared_collation(cat: &crate::catalog::Catalog, table: u32, attn
     match cat.tables.get(&table) {
         Some(t) => t.columns.get(n)?.collation.clone(),
         None if table < crate::catalog::FIRST_USER_OID => crate::catalog::system::sys_column_collation(table, n + 1).map(str::to_string),
-        None => None,
+        // (A view that is written to, or that a rule or a trigger is of: a SELECT from one has what its query derives.)
+        None => {
+            cat.views.get(&table)?.collation(cat, n)
+        }
     }
 }
 

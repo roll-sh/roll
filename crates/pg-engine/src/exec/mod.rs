@@ -1344,6 +1344,8 @@ struct KeptSubplan {
 pub struct Enr {
     pub name: String,
     pub cols: Vec<(String, crate::types::DataType)>,
+    /// Their collations, where they aren't their types'.
+    pub colls: Vec<Option<String>>,
     pub rows: Rc<Vec<Row>>,
 }
 
