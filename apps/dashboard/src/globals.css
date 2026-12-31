@@ -72,6 +72,24 @@
   }
 }
 
+/* On something that's dark in both themes (the agents page's building): dark mode's colours, with
+   greys that also read on its blue sky. */
+.night {
+  --bg: #000000;
+  --fg: #ffffff;
+  --muted: #ced1e2;
+  --subtle: #a3a8c4;
+  --panel: #171a26;
+  --panel-2: #1e2230;
+  --line: rgb(255 255 255 / 0.24);
+  --line-2: rgb(255 255 255 / 0.34);
+  --accent: #4c8dff;
+  --ok: #3ddc84;
+  --danger: #ff3b30;
+  color-scheme: dark;
+  color: var(--fg);
+}
+
 /* The desktop app (lib/desktop-frame.ts marks the document before the first paint). */
 @custom-variant desktop (html[data-desktop] &);
 /* The computer the visitor is on, marked before the first paint (osMark); none of these on a phone. */
