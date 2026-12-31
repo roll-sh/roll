@@ -1,8 +1,9 @@
 //! Dynamic shovels: runtime parameters of component `shovel`, with RabbitMQ's JSON keys.
 
-use crate::endpoint::{HeldMessage, Session};
+use crate::endpoint::Session;
 use crate::pump::{AckMode, Out, Pump};
-use crate::status::{LinkStatus, State};
+use crate::status::State;
+use crate::stopped::Stops;
 use crate::uri::{self, Target};
 use anyhow::Context;
 use mq_core::Broker;
@@ -213,7 +214,8 @@ enum Finished {
 
 /// Run a shovel until it completes (then delete its parameter) or is aborted, reconnecting
 /// with backoff after failures.
-pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDef, status: Arc<LinkStatus>) {
+pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDef, stops: Arc<Stops>) {
+    let status = &stops.status;
     if def.src_protocol != "amqp091" || def.dest_protocol != "amqp091" {
         status.set(State::Terminated, Some("AMQP 1.0 shovel endpoints are not supported by roll queues; use amqp091".into()));
         return;
@@ -224,7 +226,7 @@ pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDe
     loop {
         status.set(State::Starting, None);
         let started = Instant::now();
-        match run_once(&broker, &vhost, &name, &def, &status, attempt, &mut total).await {
+        match run_once(&broker, &vhost, &name, &def, &stops, attempt, &mut total).await {
             Ok(Finished::Done) => {
                 info!(%vhost, shovel = %name, forwarded = status.forwarded(), "shovel finished, deleting it");
                 status.set(State::Terminated, Some("completed".into()));
@@ -235,16 +237,13 @@ pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDe
             }
             Err(e) => {
                 let reason = format!("{e:#}");
-                let held = e.is::<HeldMessage>();
                 warn!(%vhost, shovel = %name, error = %reason, "shovel failed");
-                if held {
-                    status.hold();
+                if let Some(s) = stops.now() {
+                    status.stopped(s.reason, s.at_ms);
+                    return;
                 }
                 status.set(State::Terminated, Some(reason));
                 status.set_connection(None);
-                if held {
-                    return;
-                }
             }
         }
         if def.reconnect_delay.is_zero() {
@@ -255,7 +254,10 @@ pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDe
         }
         failures += 1;
         attempt += 1;
-        tokio::time::sleep(backoff(def.reconnect_delay, failures)).await;
+        tokio::select! {
+            () = tokio::time::sleep(backoff(def.reconnect_delay, failures)) => {}
+            s = stops.wait() => return status.stopped(s.reason, s.at_ms),
+        }
     }
 }
 
@@ -271,10 +273,11 @@ async fn run_once(
     vhost: &str,
     name: &str,
     def: &ShovelDef,
-    status: &LinkStatus,
+    stops: &Stops,
     attempt: usize,
     total: &mut Option<u64>,
 ) -> anyhow::Result<Finished> {
+    let status = &*stops.status;
     let src_uri = &def.src_uris[attempt % def.src_uris.len()];
     let dest_uri = &def.dest_uris[attempt % def.dest_uris.len()];
     let src_t = uri::parse(src_uri, vhost).map_err(anyhow::Error::msg)?;
@@ -316,6 +319,7 @@ async fn run_once(
     if let Some(n) = length {
         status.remaining.store(n as i64, std::sync::atomic::Ordering::Relaxed);
     }
+    stops.goes_on()?;
     src.consume(&queue, prefetch, def.ack_mode == AckMode::NoAck, def.src_consumer_args.clone(), true).await.context("source")?;
     status.set_connection(Some(src.connection_name()));
     status.set(State::Running, None);
@@ -326,6 +330,7 @@ async fn run_once(
         src: &mut src,
         dst: &mut dst,
         status,
+        stops,
         ack: def.ack_mode,
         limit,
         gate: None,
