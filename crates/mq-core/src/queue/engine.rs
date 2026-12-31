@@ -422,7 +422,7 @@ impl Engine {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let expires_ms = ttl.map(|t| msg.received_ms.max(crate::now_ms().saturating_sub(1)) + t);
+        let expires_ms = ttl.map(|t| msg.received_ms.max(crate::now_ms().saturating_sub(1)).saturating_add(t));
         Entry { seq, size: msg.size() as u64, msg, prio, expires_ms, delivery_count, redelivered: delivery_count > 0 }
     }
 
@@ -612,7 +612,7 @@ impl Engine {
         if let Some((_, e)) = self.ready.first_key_value()
             && let Some(exp) = e.expires_ms
         {
-            d = d.min(at_ms(exp + 1));
+            d = d.min(at_ms(exp.saturating_add(1)));
         }
         if let Some((deadline, _)) = self.leases.first() {
             d = d.min(at_ms(*deadline));
