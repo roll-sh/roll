@@ -522,6 +522,10 @@ impl<E: Engine> Conn<E> {
                 try_again("'s users couldn't be read", login)
             })?,
         };
+        // Whoever left while they stood in line isn't looked up, and their statement isn't run.
+        if self.wire.output.link.has_closed() {
+            return Err(Stop::Close(None));
+        }
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             try_again("'s users couldn't be read", login)
@@ -567,8 +571,9 @@ impl<E: Engine> Conn<E> {
         self.entry.handle.awake.store(lease.round(), Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
         self.life = Life::Awake { session: Box::new(session), lease };
-        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
-        if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
+        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin. The same if its client left: nobody
+        // would hear that the statement was run. (Once one runs, `listen` hears that.)
+        if closed.is_cancelled() || self.wire.output.link.has_closed() { Err(Stop::Close(None)) } else { Ok(()) }
     }
 
     fn obey(&mut self, settings: Settings) {

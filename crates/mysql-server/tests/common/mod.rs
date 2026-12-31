@@ -420,7 +420,7 @@ pub struct Users {
     pub max_connections: Mutex<Option<u32>>,
     /// Who pays for whatever database is asked for.
     pub owner: Mutex<Option<String>>,
-    /// The database whose users can't be read: asked for them, it doesn't answer.
+    /// The database whose users can't be read: asked for them, it doesn't answer for as long as this is so.
     pub silent: Mutex<Option<String>>,
 }
 
@@ -442,10 +442,9 @@ impl Catalog for Users {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
-        let silent = self.silent.lock().as_deref() == Some(db);
         Box::pin(async move {
-            if silent {
-                std::future::pending::<()>().await;
+            while self.silent.lock().as_deref() == Some(db) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             Ok(known)
         })
