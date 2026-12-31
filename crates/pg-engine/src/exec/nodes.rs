@@ -1186,10 +1186,8 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     dml.push(st.clone());
                     st
                 } else {
-                    let mut node: BoxNode = match rechecks {
-                        // (A plan of the recheck's own: a function in it is called again.)
-                        true if by_row => Box::new(Reread { input: ctx.as_recheck_subplan(|| open(p, ctx))? }),
-                        // (Not read before the wait: read by the statement's, and its rows stand from then on.)
+                    // (Read by the statement's plan at a recheck too: what a function in it gave can't depend on the row, and stands.)
+                    let mut node = match rechecks {
                         true => ctx.as_statement(|| open(p, ctx))?,
                         false => open(p, ctx)?,
                     };

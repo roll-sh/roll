@@ -51669,7 +51669,7 @@ our own generators taught, each in `exec/epq.rs`:
   alone is joined (`in_recheck_apart`).
 - **The order counts**, as one run serves all rechecks: a table's own conditions, its joined sub-selects, then the other joins (`in_turn`). A MERGE's own copy of ON is asked as written, beside the source row it had.
 - A joined sub-select's volatile conditions are asked again of the row it had found (`asked_again`); its functions' rows are kept (`partner_stands`); a UNION ALL in it is read again whole.
-- **A WITH that reads the row** is computed for the row as it is now, on purpose not as 18.6, which goes by the rows it was last read with: for which row that was depends on the order its plan asks the conditions in, and taking ours for it lost rows of plain statements (an IN beside the WITH).
+- **A WITH that reads the row** is computed for the row as it is now, from the rows that functions in it gave the statement (they can't depend on the row), on purpose not as 18.6, which goes by the rows it was last read with: for which row that was depends on the order its plan asks the conditions in, and taking ours for it lost rows of plain statements (an IN beside the WITH).
 - New values are computed before the lock (`dml::check_ahead`, below).
 - **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
 A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
