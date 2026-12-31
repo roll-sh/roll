@@ -9,7 +9,6 @@ use mq_core::vhost::{DeclareQueue, VHost};
 use mq_core::{Broker, BrokerConfig, FieldTable, FieldValue, Message, Properties};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -264,4 +263,7 @@ async fn a_message_that_comes_back_to_its_own_queue_is_there_once() {
         let deaths = p[0].msg.props.header("x-death").and_then(|v| v.as_array()).expect("x-death");
         assert_eq!((deaths.len(), deaths[0].as_table().and_then(|t| t.get_i64("count"))), (1, Some(times)));
     }
+    // And no second one follows.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(q.peek(0, 10).await.unwrap().len(), 1);
 }
