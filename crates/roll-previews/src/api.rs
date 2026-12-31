@@ -249,8 +249,12 @@ async fn on_leader(AxState(e): S, req: axum::extract::Request, next: axum::middl
     cluster
         .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
             let resp = next.run(req).await;
-            drop(guard);
-            resp
+            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on. Not for an event stream,
+            // which has no end to wait for.)
+            match code_preview::leaving::is_event_stream(&resp) {
+                true => resp,
+                false => guard.let_go().until_sent(resp),
+            }
         })
         .await
 }
