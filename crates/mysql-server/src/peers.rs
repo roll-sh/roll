@@ -23,6 +23,7 @@ pub struct Connections {
     budgets: Arc<Budgets>,
     /// A quarter of the database's memory, for the packets of its large commands: made for the first of them.
     packets: OnceLock<Arc<Budget>>,
+    // (No line for a look at the users: whoever wants one is in one question with all the others, `together.rs`.)
     /// Commands they sent.
     pub(crate) questions: AtomicU64,
     pub(crate) since: Instant,
