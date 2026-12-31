@@ -58,6 +58,10 @@ use crate::directory::{Directory, Lease, Loaded, Metrics, Presented, ServerSetti
 use crate::fleet::Placement;
 use crate::node::DbSpec;
 
+/// The largest message until a connection has its database (a token is far shorter), and so many of them.
+const BEFORE_LOGIN: usize = 64 << 10;
+const ASKED_BEFORE_LOGIN: usize = 100;
+
 /// The authenticator AUTHENTICATE names (both references report Cassandra's class).
 pub const PASSWORD_AUTHENTICATOR: &str = "org.apache.cassandra.auth.PasswordAuthenticator";
 
@@ -109,7 +113,7 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
         *counters.recording.lock() = Some(Vec::new());
     }
     let (r, w) = tokio::io::split(Counted { inner: io, counters: counters.clone() });
-    let limits = Limits::of(presented.dialect);
+    let limits = Limits { max_before_login: Some(BEFORE_LOGIN), ..Limits::of(presented.dialect) };
     let reader = FramedRead::new(r, ServerDecoder::with_limits(presented.dialect, limits));
     let writer = FramedWrite::new(w, ServerEncoder::with_limits(limits));
     let (tx, rx) = mpsc::channel(settings.write_queue.max(1));
@@ -372,7 +376,14 @@ impl Connection {
     /// disconnected it.
     async fn run(&mut self) -> bool {
         let deadline = tokio::time::Instant::now() + self.settings.handshake_timeout;
+        let mut asked = 0;
         loop {
+            if self.stage != Stage::Ready {
+                asked += 1;
+                if asked > ASKED_BEFORE_LOGIN {
+                    return false;
+                }
+            }
             let item = tokio::select! {
                 biased;
                 _ = wait_kicked(&mut self.kicked) => return true,
@@ -641,6 +652,7 @@ impl Connection {
             _guard: guard,
         }));
         self.stage = Stage::Ready;
+        self.reader.decoder_mut().logged_in();
     }
 
     /// The token of an AUTH_SUCCESS the server answers itself: ScyllaDB sends empty bytes,

@@ -11,8 +11,9 @@
 //! - **Operation.** The name is everything after the first `.` of `X-Amz-Target` (the prefix is
 //!   not checked), trimmed; an unknown name is `UnknownOperationException`. The request
 //!   Content-Type is ignored; responses are `application/x-amz-json-1.0`.
-//! - **Order of checks:** body size (16 MiB, inclusive) → `Content-Encoding` → signature →
-//!   operation name → JSON syntax → body must be an object → the operation.
+//! - **Order of checks:** body size (16 MiB, inclusive) → signature → `Content-Encoding` →
+//!   operation name → JSON syntax → body must be an object → the operation. (ScyllaDB looks at
+//!   `Content-Encoding` before the signature: a request wrong in both hears of the encoding there.)
 //! - **Request decompression:** exactly `gzip` or `deflate` (zlib framing), concatenated members
 //!   allowed, decompressed size bounded by the same 16 MiB limit. Other encodings are a 500
 //!   `Unsupported Content-Encoding`.

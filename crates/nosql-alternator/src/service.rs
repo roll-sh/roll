@@ -471,11 +471,6 @@ impl Alternator {
         if req.body.len() > http::MAX_REQUEST_BYTES {
             return HttpResponse::error(&http::payload_too_large());
         }
-        let body =
-            match http::decompress(req.header("content-encoding").as_deref(), req.body.clone()) {
-                Ok(b) => b,
-                Err(e) => return HttpResponse::error(&e),
-            };
         let config = self.config();
         let user = if config.enforce_authorization || config.warn_authorization {
             let verified = match &self.credentials {
@@ -503,6 +498,12 @@ impl Alternator {
         } else {
             None
         };
+        // (The signature is of the bytes as sent.)
+        let body =
+            match http::decompress(req.header("content-encoding").as_deref(), req.body.clone()) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::error(&e),
+            };
         let result = self
             .call_with(
                 op,
