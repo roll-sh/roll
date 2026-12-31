@@ -80,6 +80,11 @@ impl Owner for Leases {
     }
 }
 
+/// A connection brings a command, and this node is in the last half of its time: it goes to nobody any more.
+fn too_late(resume: &Resume, last: &CancellationToken) -> bool {
+    resume.asks() && last.is_cancelled()
+}
+
 /// A node's answer to a connection it is given: it serves it, or its database is another's.
 const MINE: u8 = 1;
 const NOT_MINE: u8 = 0;
@@ -400,7 +405,13 @@ impl Front {
                 tracing::debug!(db = rest.database(), hops, "mysql: a connection closes: its database moved too often");
                 return;
             };
-            match Box::pin(m.hand_over(&rest, &node, hops + 1)).await {
+            // What is asked in the last half of a stopping node's time isn't run, also if it comes by this way: its answer may have
+            // no time left. (Who only logs in is told so by the owner.)
+            if too_late(&rest, &self.through.last) {
+                tracing::debug!(db = rest.database(), "mysql: a connection closes with a command that isn't run: this node is about to go");
+                return;
+            }
+            match Box::pin(m.hand_over(&rest, &node, hops + 1, &self.through.last)).await {
                 Ok(owner) => {
                     drop(rest);
                     return Box::pin(self.pass(client, &link, owner, &node, &m.cluster)).await;
@@ -658,7 +669,8 @@ async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + 
 
 impl Member {
     /// Give a connection to `node`, whose answer it is then to serve it. An error: it didn't take it.
-    async fn hand_over(&self, resume: &Resume, node: &str, hops: u8) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
+    /// The same once it's [`too_late`]. Nothing of it runs there then.
+    async fn hand_over(&self, resume: &Resume, node: &str, hops: u8, last: &CancellationToken) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
         let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, login: None, hops };
         let offered = async {
             let mut owner = splice::connect(node, &self.signer, &hop).await?;
@@ -667,6 +679,9 @@ impl Member {
             Ok::<_, std::io::Error>(owner)
         };
         let mut owner = tokio::time::timeout(Duration::from_secs(10), offered).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if too_late(resume, last) {
+            return Err(std::io::Error::other("this node is about to go"));
+        }
         give(&mut owner).await;
         Ok(owner)
     }

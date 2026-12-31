@@ -178,6 +178,35 @@ async fn who_asks_as_its_idle_connection_ends_isnt_left_in_doubt() {
     assert!(lost.iter().all(|e| e.2 >= grace / 2), "{lost:?}");
 }
 
+/// Idle clients whose sessions sleep on the node that goes, and whose connections it hasn't ended yet when half of its time is over:
+/// what they ask then isn't passed on to the database's next owner, as its answer may have no time left. (An idle connection ends
+/// within 2 seconds, and half of this node's time is 1.5.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_asked_in_the_last_half_of_a_nodes_time_isnt_run() {
+    let (_w, mut all, id, url) = patient_pair("mysql_last_half").await;
+    let at = owner(&all, &id).await;
+    let mut clients = Vec::new();
+    for n in 0..200 {
+        let mut c = all[1 - at].node.connect(&url).await.unwrap();
+        c.query_drop("DO 1").await.unwrap();
+        clients.push((n, c));
+    }
+    let leaves = all.remove(at);
+    let cluster = leaves.cluster.clone();
+    let asks = clients.into_iter().map(|(n, mut c)| {
+        let cluster = cluster.clone();
+        async move {
+            cluster.handed_over().await;
+            sleep(GRACE * 3 / 5).await;
+            c.query_drop(format!("INSERT INTO t VALUES ({n})")).await.is_ok()
+        }
+    });
+    let (of, ()) = tokio::join!(futures::future::join_all(asks), leaves.leave());
+    let there = rows(&mut all[0].node.connect(&url).await.unwrap()).await;
+    println!("LAST HALF: {} of 200 were answered, {} rows are stored", of.iter().filter(|ok| **ok).count(), there.len());
+    assert!(there.is_empty(), "{there:?}");
+}
+
 /// Commands that take a second, one after the other: whoever's is running when the last step of a node that goes begins has the rest
 /// of it, half of the node's time, for the answer. (rv-wire's. Stored or not: it was surely running, and the database's node may end
 /// it when its client goes. Nothing begins after that; one that is asked later isn't run.)
