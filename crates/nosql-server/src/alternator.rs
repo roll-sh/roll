@@ -19,16 +19,12 @@
 //! - **HTTPS.** [`serve_tls`] terminates TLS (ScyllaDB's `alternator_https_port`).
 
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
-use budget::{Budget, Hold, Share, Who};
-use bytes::{Bytes, BytesMut};
-use http_body_util::BodyExt as _;
 use nosql_alternator::auth::{Credentials, RoleSecret};
 use nosql_alternator::engine::EngineBackend;
 use nosql_alternator::engine::auth::RoleCredentials;
@@ -36,9 +32,9 @@ use nosql_alternator::http::{HttpResponse, MAX_REQUEST_BYTES, Route};
 use nosql_alternator::server::{head, to_axum, too_large};
 use nosql_alternator::{Alternator, Config, Error, ErrorKind};
 use tokio::net::TcpListener;
-use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
+use crate::body::{self, Refused};
 use crate::directory::{Directory, Lease, Loaded, Metrics, OpenError};
 
 /// How a directory's databases serve Alternator.
@@ -213,44 +209,8 @@ fn unavailable(e: &OpenError) -> Response {
     to_axum(HttpResponse::new(status, nosql_alternator::http::JSON_CONTENT_TYPE, body))
 }
 
-/// What requests' bodies take of this node.
-static ROOM: LazyLock<Arc<Budget>> = LazyLock::new(|| Budget::new(Share { node: 512 << 20, owner: 192 << 20, database: 192 << 20 }));
-/// So long one waits for that.
-const WAITS: Duration = Duration::from_secs(5);
-/// A body has arrived so long after it began, and a second later for each [`SLOWLY`] of it: a slow line takes its time.
-const ARRIVES: Duration = Duration::from_secs(60);
-const SLOWLY: usize = 32 << 10;
 /// What a byte of a compressed body can become at most (deflate's).
 const UNPACKS: usize = 1032;
-
-async fn more(place: &mut Hold, n: usize) -> Result<(), Response> {
-    if n > 0 {
-        place.join(place.wait_more(n, Instant::now() + WAITS).await.map_err(|full| throttled(&full.to_string()))?);
-    }
-    Ok(())
-}
-
-/// A body's bytes, counted as they arrive.
-async fn read(mut body: Body, place: &mut Hold) -> Result<Bytes, Response> {
-    let (mut read, began) = (BytesMut::new(), Instant::now());
-    loop {
-        let until = began + ARRIVES + Duration::from_secs((read.len() / SLOWLY) as u64);
-        let Ok(frame) = tokio::time::timeout_at(until, body.frame()).await else { return Err(throttled("the request took too long to arrive")) };
-        let Some(frame) = frame else { return Ok(read.freeze()) };
-        // (Its client is gone, then.)
-        let Ok(data) = frame.map_err(|_| throttled("the request didn't arrive whole"))?.into_data() else { continue };
-        let all = read.len() + data.len();
-        if all > MAX_REQUEST_BYTES {
-            return Err(too_large());
-        }
-        if all > place.size() {
-            let room = all.next_power_of_two().max(4 << 10);
-            more(place, room - place.size()).await?;
-            read.reserve(room - read.len());
-        }
-        read.extend_from_slice(&data);
-    }
-}
 
 async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request) -> Response {
     let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0.0);
@@ -278,15 +238,15 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
         c.note(&lease, r.peer, r.header("user-agent"), tls);
     }
     let api = matches!(nosql_alternator::http::route(&r.method, &r.path), Route::Api);
-    let mut place = ROOM.nothing(&Who::new(lease.id(), lease.id()));
+    let mut place = body::place(lease.id());
     let refused = if api { alt.refuses(&r).await } else { None };
     // (Nothing else has a use for a body.)
     if api && refused.is_none() {
         let mut kicked = lease.kicked();
         let taken = async {
-            let body = read(body, &mut place).await?;
+            let body = body::read(body, MAX_REQUEST_BYTES, &mut place).await?;
             if r.header("content-encoding").is_some_and(|e| !e.trim().is_empty()) {
-                more(&mut place, body.len().saturating_mul(UNPACKS).min(MAX_REQUEST_BYTES)).await?;
+                body::more(&mut place, body.len().saturating_mul(UNPACKS).min(MAX_REQUEST_BYTES)).await?;
             }
             Ok(body)
         };
@@ -298,7 +258,8 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
         };
         r.body = match taken {
             Some(Ok(body)) => body,
-            Some(Err(resp)) => return resp,
+            Some(Err(Refused::TooLarge)) => return too_large(),
+            Some(Err(why)) => return throttled(&why.to_string()),
             None => return unavailable(&OpenError::Closing),
         };
     }

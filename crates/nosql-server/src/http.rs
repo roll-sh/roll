@@ -10,14 +10,14 @@
 //!   [`DbSpec::tokens`](crate::node::DbSpec::tokens)); a directory without tokens is open.
 //!
 //! Errors are `{"error": "…"}` (plus `code` and `code_name` for CQL errors) with 400, 401,
-//! 404, 500 or 503, as in `redis_server::http`. Follows its auth and CORS handling.
+//! 404, 408, 413, 500 or 503, as in `redis_server::http`. Follows its auth and CORS handling.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Router;
-use axum::body::Bytes as AxBytes;
+use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -32,12 +32,16 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
 
+use crate::body::{self, Refused};
 use crate::conn::{Answer, Call, call, call_traced};
 use crate::directory::{Directory, Lease, Metrics};
+use crate::node::DbSpec;
 
 /// Rows per page unless the request says otherwise, and the most it may ask for.
 pub const DEFAULT_PAGE_SIZE: i32 = 100;
 pub const MAX_PAGE_SIZE: i32 = 10_000;
+/// The largest body.
+const MAX_BODY: usize = 4 << 20;
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -50,7 +54,6 @@ pub fn router(dir: Arc<dyn Directory>) -> Router {
         .route("/schema", get(schema).options(preflight))
         .route("/tables/{keyspace}/{table}", get(table_page).options(preflight))
         .fallback(fallback)
-        .layer(axum::extract::DefaultBodyLimit::max(4 << 20))
         .with_state(HttpState { dir })
 }
 
@@ -119,11 +122,20 @@ fn bearer(h: &HeaderMap) -> Option<String> {
 /// The lease of the database the request's token grants.
 #[allow(clippy::result_large_err)] // the error is the response to send
 async fn authorize(st: &HttpState, headers: &HeaderMap, query_token: Option<&str>) -> Result<Lease, Response> {
+    open(st, &named(st, headers, query_token).await?).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn open(st: &HttpState, spec: &Arc<DbSpec>) -> Result<Lease, Response> {
+    st.dir.open(spec).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+}
+
+/// The database the request's token grants.
+#[allow(clippy::result_large_err)]
+async fn named(st: &HttpState, headers: &HeaderMap, query_token: Option<&str>) -> Result<Arc<DbSpec>, Response> {
     let token = bearer(headers).or_else(|| query_token.map(str::to_string));
-    let Some(spec) = st.dir.route_token(token.as_deref()).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))? else {
-        return Err(error(StatusCode::UNAUTHORIZED, "Unauthorized"));
-    };
-    st.dir.open(&spec).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+    let spec = st.dir.route_token(token.as_deref()).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    spec.ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Unauthorized"))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -185,9 +197,26 @@ async fn cql(
     Peer(peer): Peer,
     Query(q): Query<TokenQuery>,
     headers: HeaderMap,
-    body: AxBytes,
+    body: Body,
 ) -> Response {
-    let lease = match authorize(&st, &headers, q._token.as_deref()).await {
+    let spec = match named(&st, &headers, q._token.as_deref()).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    // (The database may move meanwhile: it's opened once the body is here.)
+    let mut place = body::place(&spec.id);
+    let body = match body::read(body, MAX_BODY, &mut place).await {
+        Ok(b) => b,
+        Err(why) => {
+            let status = match why {
+                Refused::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                Refused::Full(_) => StatusCode::SERVICE_UNAVAILABLE,
+                Refused::Slow | Refused::Broken => StatusCode::REQUEST_TIMEOUT,
+            };
+            return error(status, why.to_string());
+        }
+    };
+    let lease = match open(&st, &spec).await {
         Ok(l) => l,
         Err(r) => return r,
     };

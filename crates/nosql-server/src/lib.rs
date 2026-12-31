@@ -15,6 +15,7 @@
 //! - [`metrics`]: ScyllaDB's Prometheus endpoint (`:9180/metrics`) in single mode.
 
 pub mod alternator;
+mod body;
 pub mod conn;
 pub mod convert;
 pub mod directory;
