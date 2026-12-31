@@ -684,6 +684,7 @@ fn failed(e: Error) -> Error {
         Error::TooLarge(_) => Error::TooLarge(LINK_FAILED.into()),
         Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) | Error::ApprovalRequired(..) => Error::Forbidden(LINK_FAILED.into()),
         Error::Unavailable(_) => Error::Unavailable(LINK_FAILED.into()),
+        Error::Full(n, _) => Error::Full(n, LINK_FAILED.into()),
         Error::TooSoon(n, _) => Error::TooSoon(n, LINK_FAILED.into()),
         Error::Db(_) | Error::Internal(_) => Error::Internal(LINK_FAILED.into()),
     }
