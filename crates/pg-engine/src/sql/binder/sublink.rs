@@ -1402,20 +1402,23 @@ fn anti_written(corr: &[Expr], written: &[Expr], rhs: &Plan) -> Option<(Vec<Expr
     let sides: Vec<(Expr, Expr)> = written.iter().map(eq_sides).collect::<Option<_>>()?;
     // (The right side's clauses already there stay as they are.)
     let mut have: Vec<(Expr, Expr)> = Vec::new();
+    fn eqs_of(c: &Expr, off: usize, out: &mut Vec<(Expr, Expr)>) {
+        let mut parts = Vec::new();
+        conjuncts(c.clone(), &mut parts);
+        for q in parts {
+            if let Expr::Call(d, a, _) = &q
+                && d.name == "="
+                && a.len() == 2
+            {
+                out.push((a[0].clone().shift_cols(off as isize), a[1].clone().shift_cols(off as isize)));
+            }
+        }
+    }
     fn joins_eqs(p: &Plan, off: usize, out: &mut Vec<(Expr, Expr)>) {
         match p {
             Plan::Join { kind: JoinKind::Inner, left, right, cond, hash, nleft, .. } => {
-                let mut parts = Vec::new();
                 if let Some(c) = cond {
-                    conjuncts(c.clone(), &mut parts);
-                }
-                for q in parts {
-                    if let Expr::Call(d, a, _) = &q
-                        && d.name == "="
-                        && a.len() == 2
-                    {
-                        out.push((a[0].clone().shift_cols(off as isize), a[1].clone().shift_cols(off as isize)));
-                    }
+                    eqs_of(c, off, out);
                 }
                 if let Some((lk, rk)) = hash {
                     for (a, b) in lk.iter().zip(rk) {
@@ -1434,7 +1437,10 @@ fn anti_written(corr: &[Expr], written: &[Expr], rhs: &Plan) -> Option<(Vec<Expr
             // (A semi or anti join gives its left side's columns only: its right side's numbers are, over this row, those of
             // whatever is joined to it.)
             Plan::Join { kind: JoinKind::Semi | JoinKind::Anti, left, .. } => joins_eqs(left, off, out),
-            Plan::Filter { input, .. } => joins_eqs(input, off, out),
+            Plan::Filter { input, pred } => {
+                eqs_of(pred, off, out);
+                joins_eqs(input, off, out);
+            }
             _ => {}
         }
     }
@@ -1444,14 +1450,60 @@ fn anti_written(corr: &[Expr], written: &[Expr], rhs: &Plan) -> Option<(Vec<Expr
     for (w, (a, b)) in written.iter().zip(&sides) {
         if w.has_outer_refs() {
             cond.push(w.clone());
-        } else if equated.iter().any(|e| e.same_as(a))
-            && equated.iter().any(|e| e.same_as(b))
-            && !have.iter().any(|(x, y)| x.same_as(a) && y.same_as(b) || x.same_as(b) && y.same_as(a))
-        {
-            extra.push(w.clone());
+            continue;
+        }
+        if have.iter().any(|(x, y)| x.same_as(a) && y.same_as(b) || x.same_as(b) && y.same_as(a)) {
+            continue;
+        }
+        match [a, b].map(|s| equated.iter().any(|e| e.same_as(s))) {
+            [true, true] => extra.push(w.clone()),
+            [false, false] => {}
+            // (One side only is compared with the outer value, the other being one an outer join may leave out: what stood for
+            // this equality is that comparison, in `corr`.)
+            _ => return None,
+        }
+    }
+    // (One that isn't found there may be there all the same, as a filter or under a node that isn't looked through. Asked again
+    // above an outer join it would drop the rows whose side that join left out: `corr` stays as it is then, which implies it.)
+    if !extra.is_empty() {
+        let nulled = nulled_columns(rhs);
+        if extra.iter().any(|e| e.columns().iter().any(|c| nulled.get(*c).copied().unwrap_or(true))) {
+            return None;
         }
     }
     Some((cond, extra))
+}
+
+/// Which columns of `p`'s rows an outer join of its level may have made NULL: all of a node's that isn't looked through and has
+/// one below it.
+fn nulled_columns(p: &Plan) -> Vec<bool> {
+    let all = |p: &Plan| vec![true; crate::sql::binder::plan_width(p)];
+    match p {
+        Plan::Join { kind, left, right, .. } => {
+            let (l, r) = match kind {
+                JoinKind::Inner => (nulled_columns(left), nulled_columns(right)),
+                JoinKind::Left => (nulled_columns(left), all(right)),
+                JoinKind::Right => (all(left), nulled_columns(right)),
+                JoinKind::Semi | JoinKind::Anti => return nulled_columns(left),
+                _ => return all(p),
+            };
+            l.into_iter().chain(r).collect()
+        }
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => nulled_columns(input),
+        Plan::Project { input, exprs } => {
+            let below = nulled_columns(input);
+            exprs.iter().map(|e| e.columns().iter().any(|c| below.get(*c).copied().unwrap_or(true))).collect()
+        }
+        // (A level of its own: what this one asks of its rows stands above its joins.)
+        Plan::Barrier { .. } => vec![false; crate::sql::binder::plan_width(p)],
+        _ => {
+            fn outer(p: &Plan) -> bool {
+                matches!(p, Plan::Join { kind: JoinKind::Left | JoinKind::Right | JoinKind::Full, .. })
+                    || crate::sql::explain::plan_children(p).into_iter().any(|c| outer(c))
+            }
+            vec![outer(p); crate::sql::binder::plan_width(p)]
+        }
+    }
 }
 
 /// generate_base_implied_equalities_const over a semi join: `l = r` where the right side's

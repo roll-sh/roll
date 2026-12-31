@@ -1,0 +1,107 @@
+> CREATE DATABASE locale_rss TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_rss
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE b(k int, n text, c text COLLATE "C", u text COLLATE "en-US-x-icu", i text COLLATE ci, m name, r text[] COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO b SELECT g, x, x, x, x, x, ARRAY[x] FROM unnest(ARRAY['b', 'A', 'a', 'B', '_', NULL, 'e']) WITH ORDINALITY z(x, g)
+-- INSERT 0 7
+
+> CREATE TABLE a AS SELECT * FROM b
+-- SELECT 7
+
+> SELECT (1, 'a'::text) < (SELECT 1, c FROM b WHERE k = 4), 'a'::text < (SELECT c FROM b WHERE k = 4), ROW('a'::text) < (SELECT c FROM b WHERE k = 4)
+?column?:bool | ?column?:bool | ?column?:bool
+f | f | f
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) < (SELECT 1, c FROM b WHERE k = 1)
+string_agg:text
+2 3 4 5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) < (SELECT 1, c FROM b WHERE k = 1 AND a.k > 0)
+string_agg:text
+2 3 4 5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) = (SELECT 1, i FROM b WHERE k = 2)
+string_agg:text
+2 3
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) = (SELECT 1, i FROM b WHERE k = 2 AND a.k > 0)
+string_agg:text
+2 3
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) <> (SELECT 1, i FROM b WHERE k = 2)
+string_agg:text
+1 4 5 7
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) >= (SELECT 1, m FROM b WHERE k = 4)
+string_agg:text
+1 3 4 5 7
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) < (SELECT 1, max(c) FROM b)
+string_agg:text
+1 2 3 4 5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, r) < (SELECT 1, r FROM b WHERE k = 1)
+string_agg:text
+2 3 4 5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n COLLATE "C") < (SELECT 1, u FROM b WHERE k = 1)
+string_agg:text
+2 3 4 5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n, n) = (SELECT 1, i, c FROM b WHERE k = 2)
+string_agg:text
+2
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, n) < (SELECT 1, coalesce(u, c) FROM b WHERE k = 1)
+string_agg:text
+2 3 5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, i) = (SELECT 1, n FROM b WHERE k = 2)
+string_agg:text
+2 3
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, c) < (SELECT 1, u FROM b WHERE k = 1)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, c) < (SELECT 1, u FROM b WHERE k = 1 AND a.k > 0)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE (1, c) = (SELECT 1, i FROM b WHERE k = 1)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(k::text, ' ' ORDER BY k) FROM a WHERE ROW(c) = (SELECT i FROM b WHERE k = 1)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> EXPLAIN (COSTS OFF) SELECT k FROM a WHERE (1, n) < (SELECT 1, c FROM b WHERE k = 1)
+QUERY PLAN:text
+Seq Scan on a
+  Filter: (ROW(1, n) < ROW((InitPlan 1).col1, (InitPlan 1).col2))
+  InitPlan 1
+    ->  Seq Scan on b
+          Filter: (k = 1)
+-- EXPLAIN
+

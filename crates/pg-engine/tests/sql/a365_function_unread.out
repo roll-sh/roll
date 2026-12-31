@@ -1,0 +1,275 @@
+> CREATE SCHEMA a365_ur
+-- CREATE SCHEMA
+
+> SET search_path = a365_ur
+-- SET
+
+> CREATE TABLE lg(n serial, t text)
+-- CREATE TABLE
+
+> CREATE FUNCTION f(a int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN INSERT INTO lg(t) VALUES ('f'||a); RETURN NEXT a; RETURN NEXT a + 1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g(a int) RETURNS int LANGUAGE plpgsql AS $$BEGIN INSERT INTO lg(t) VALUES ('g'||a); RETURN a; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bad() RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'ran'; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bad1() RETURNS int LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'ran'; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s(a int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$INSERT INTO lg(t) VALUES ('s'||a) RETURNING a$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o(OUT x int, OUT y int) LANGUAGE plpgsql AS $$BEGIN INSERT INTO lg(t) VALUES ('o'); x := 1; y := 2; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE e(k int)
+-- CREATE TABLE
+
+> CREATE TABLE k(k int)
+-- CREATE TABLE
+
+> INSERT INTO k VALUES (1), (2)
+-- INSERT 0 2
+
+> ANALYZE e, k
+-- ANALYZE
+
+> SELECT * FROM f(1) LIMIT 0
+f:int4
+-- SELECT 0
+
+> SELECT * FROM g(2) LIMIT 0
+g:int4
+-- SELECT 0
+
+> SELECT * FROM o() LIMIT 0
+x:int4 | y:int4
+-- SELECT 0
+
+> SELECT * FROM s(3) LIMIT 0
+s:int4
+-- SELECT 0
+
+> SELECT * FROM bad() LIMIT 0
+bad:int4
+-- SELECT 0
+
+> SELECT * FROM bad1() LIMIT 0
+bad1:int4
+-- SELECT 0
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> WITH w AS (SELECT * FROM f(1)) SELECT * FROM w WHERE false
+f:int4
+-- SELECT 0
+
+> WITH w AS MATERIALIZED (SELECT * FROM f(2)) SELECT * FROM w WHERE false
+f:int4
+-- SELECT 0
+
+> WITH w AS MATERIALIZED (SELECT * FROM g(3)) SELECT * FROM w LIMIT 0
+g:int4
+-- SELECT 0
+
+> SELECT * FROM f(4) WHERE false
+f:int4
+-- SELECT 0
+
+> SELECT * FROM g(5) x WHERE x > 1 AND false
+x:int4
+-- SELECT 0
+
+> SELECT * FROM k WHERE EXISTS (SELECT FROM f(6) LIMIT 0)
+k:int4
+-- SELECT 0
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT * FROM e JOIN f(1) x ON x = e.k
+k:int4 | x:int4
+-- SELECT 0
+
+> SELECT * FROM e, f(2)
+k:int4 | f:int4
+-- SELECT 0
+
+> SELECT * FROM e JOIN g(3) x ON x = e.k
+k:int4 | x:int4
+-- SELECT 0
+
+> SELECT * FROM e, LATERAL f(e.k)
+k:int4 | f:int4
+-- SELECT 0
+
+> SELECT * FROM e LEFT JOIN f(4) x ON x = e.k
+k:int4 | x:int4
+-- SELECT 0
+
+> SELECT * FROM f(5) x LEFT JOIN e ON x = e.k LIMIT 0
+x:int4 | k:int4
+-- SELECT 0
+
+> SELECT * FROM e JOIN bad() x ON x = e.k
+k:int4 | x:int4
+-- SELECT 0
+
+> SELECT * FROM e, bad1()
+k:int4 | bad1:int4
+-- SELECT 0
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT * FROM e JOIN f(1) x ON x = e.k
+k:int4 | x:int4
+-- SELECT 0
+
+> SELECT * FROM f(2) x JOIN e ON x = e.k
+x:int4 | k:int4
+-- SELECT 0
+
+> SET enable_mergejoin = on
+-- SET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SELECT * FROM e JOIN f(3) x ON x = e.k
+k:int4 | x:int4
+-- SELECT 0
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> SELECT * FROM (SELECT * FROM k LIMIT 0) z, f(4)
+k:int4 | f:int4
+-- SELECT 0
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM f(1)
+-- DECLARE CURSOR
+
+> CLOSE c
+-- CLOSE CURSOR
+
+> DECLARE d CURSOR FOR SELECT * FROM g(2)
+-- DECLARE CURSOR
+
+> COMMIT
+-- COMMIT
+
+> INSERT INTO e SELECT * FROM f(3) LIMIT 0
+-- INSERT 0 0
+
+> UPDATE k SET k = 1 FROM e, f(4)
+-- UPDATE 0
+
+> SELECT * FROM f(8) UNION ALL SELECT * FROM f(9) LIMIT 1
+f:int4
+8
+-- SELECT 1
+
+> SELECT * FROM f(10) LIMIT 1
+f:int4
+10
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+f4
+f8
+f10
+-- SELECT 3
+
+> ROLLBACK
+WARNING 25P01: there is no transaction in progress
+-- ROLLBACK
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> WITH w AS (SELECT * FROM f(1)) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> WITH w AS (SELECT * FROM bad()) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> WITH w AS MATERIALIZED (SELECT * FROM g(2)) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT k FROM k WHERE k > 100 AND EXISTS (SELECT 1 FROM f(3))
+k:int4
+-- SELECT 0
+
+> SELECT k FROM k UNION ALL SELECT v FROM f(4) v LIMIT 1
+k:int4
+1
+-- SELECT 1
+
+> SELECT * FROM (SELECT * FROM k WHERE k > 100) x, bad()
+k:int4 | bad:int4
+-- SELECT 0
+
+> PREPARE p(int) AS SELECT * FROM f(6) LIMIT $1
+-- PREPARE
+
+> EXECUTE p(0)
+f:int4
+-- SELECT 0
+
+> DO $$DECLARE r record; BEGIN FOR r IN SELECT * FROM f(7) LIMIT 0 LOOP END LOOP; PERFORM * FROM f(8) LIMIT 0; END$$
+-- DO
+
+> SELECT t FROM lg ORDER BY n
+t:text
+f3
+-- SELECT 1
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA a365_ur CASCADE
+-- DROP SCHEMA
+

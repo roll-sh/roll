@@ -1,0 +1,26 @@
+-- A partitioned table in EXISTS joined to another item than its own left side first: made unique, or the rows repeat.
+CREATE TABLE a365ps_a(k int) PARTITION BY LIST (k);
+CREATE TABLE a365ps_a1 PARTITION OF a365ps_a FOR VALUES IN (0, 1);
+CREATE TABLE a365ps_a2 PARTITION OF a365ps_a FOR VALUES IN (4, 5);
+CREATE TABLE a365ps_e(k int) PARTITION BY LIST (k);
+CREATE TABLE a365ps_e1 PARTITION OF a365ps_e FOR VALUES IN (0, 1);
+CREATE TABLE a365ps_e2 PARTITION OF a365ps_e FOR VALUES IN (2, 3);
+CREATE TABLE a365ps_e3 PARTITION OF a365ps_e FOR VALUES IN (4, 5);
+CREATE TABLE a365ps_e4 PARTITION OF a365ps_e FOR VALUES IN (6);
+CREATE TABLE a365ps_x(k int);
+INSERT INTO a365ps_a VALUES (0),(0),(0),(1),(0),(0),(1),(4),(4);
+INSERT INTO a365ps_e VALUES (0),(3),(2),(2),(1),(6),(0),(4),(3),(1),(4),(5),(1),(6),(6),(6),(0),(6),(2),(0);
+INSERT INTO a365ps_x VALUES (6),(1),(3),(3),(4),(2),(9),(4),(9),(6);
+ANALYZE a365ps_a, a365ps_e, a365ps_x;
+CREATE VIEW a365ps_v AS SELECT k FROM a365ps_a WHERE EXISTS (SELECT FROM a365ps_e e WHERE e.k = a365ps_a.k);
+CREATE VIEW a365ps_i AS SELECT k FROM a365ps_a WHERE k IN (SELECT k FROM a365ps_e);
+SET enable_partitionwise_join = on;
+SELECT count(*) FROM a365ps_x x JOIN a365ps_v v ON v.k = x.k JOIN a365ps_a b ON b.k = v.k;
+SELECT x.k, count(*) FROM a365ps_x x JOIN a365ps_i v ON v.k = x.k JOIN a365ps_a b ON b.k = v.k GROUP BY x.k ORDER BY x.k;
+SELECT count(*) FROM a365ps_x x JOIN a365ps_e y ON y.k = x.k JOIN a365ps_v v ON v.k = y.k JOIN a365ps_a b ON b.k = v.k;
+SELECT count(*) FROM a365ps_v v JOIN a365ps_a b ON b.k = v.k;
+SELECT count(*) FROM a365ps_x x LEFT JOIN (a365ps_v v JOIN a365ps_a b ON b.k = v.k) ON v.k = x.k;
+SELECT count(*) FROM a365ps_x x JOIN a365ps_a a ON a.k = x.k JOIN a365ps_a b ON b.k = a.k WHERE a.k IN (SELECT k FROM a365ps_e WHERE k < 5) AND EXISTS (SELECT FROM a365ps_a c WHERE c.k = b.k);
+RESET enable_partitionwise_join;
+DROP VIEW a365ps_v, a365ps_i;
+DROP TABLE a365ps_x, a365ps_e, a365ps_a;

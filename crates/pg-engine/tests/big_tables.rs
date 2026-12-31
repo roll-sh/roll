@@ -1593,6 +1593,47 @@ fn parallel_index_builds() {
     });
 }
 
+/// A key longer than 64 KB (a text that compresses below a btree's limit) goes into a parallel
+/// build's index as the others do, from memory and from a spilled run, and so does an entry of a
+/// row kept by such a key.
+#[test]
+fn parallel_builds_take_long_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE lk (id int NOT NULL, t text, u text);
+             INSERT INTO lk SELECT g, md5(g::text) || CASE WHEN g % 700 < 3 THEN repeat('long ', 13100 + g % 700 * 20) ELSE '' END, CASE WHEN g <= 150 THEN repeat('k', 65500 + g % 60) || g / 60 ELSE 'm' || g END FROM generate_series(1, 3000) g;
+             VACUUM lk;
+             CREATE TABLE lp (t text PRIMARY KEY, n int, u text) WITH (roll_pk_clustered);
+             INSERT INTO lp SELECT md5(g::text) || CASE WHEN g % 300 = 0 THEN repeat('long ', 5000 + g * 3) ELSE '' END, g, 'u' || g FROM generate_series(1, 3000) g;
+             VACUUM lp;
+             SET min_parallel_table_scan_size = 0");
+        let long = rows(&mut s, "SELECT count(*), sum(length(t)) FROM lp");
+        for spill in [None, Some(4096)] {
+            let mut round = || {
+                let before = pg_engine::exec::parscan::index_builds();
+                run(&mut s, "CREATE INDEX lk_t ON lk (t);\nCREATE UNIQUE INDEX lk_u ON lk (u, id);\nSET enable_seqscan = off");
+                assert_eq!(pg_engine::exec::parscan::index_builds() - before, 2);
+                assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM lk WHERE t > ''"), ["[Int8(3000), Int8(4501500)]"]);
+                assert_eq!(rows(&mut s, "SELECT id, length(t) FROM lk WHERE t = md5('1401') || repeat('long ', 13120)"), ["[Int4(1401), Int4(65632)]"]);
+                assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM lk WHERE u > ''"), ["[Int8(3000), Int8(4501500)]"]);
+                run(&mut s, "DROP INDEX lk_t, lk_u;\nCREATE INDEX lp_n ON lp (n);\nCREATE UNIQUE INDEX lp_u ON lp (u);\nCREATE INDEX lp_d ON lp ((n % 50))");
+                assert_eq!(rows(&mut s, "SELECT count(*), sum(length(t)) FROM lp WHERE n > 0"), long);
+                assert_eq!(rows(&mut s, "SELECT n FROM lp WHERE u = 'u700'"), ["[Int4(700)]"]);
+                assert_eq!(rows(&mut s, "SELECT count(*), sum(length(t)) FROM lp WHERE n % 50 = 0"), ["[Int8(60), Int8(499420)]"]);
+                run(&mut s, "RESET enable_seqscan;\nDROP INDEX lp_n, lp_u, lp_d");
+                let e = s.query("CREATE UNIQUE INDEX lk_bad ON lk ((left(u, 65535)))").unwrap_err();
+                assert!(e.message.contains("could not create unique index"), "{e:?}");
+            };
+            match spill {
+                Some(n) => pg_engine::exec::parscan::with_build_spill_bytes(n, round),
+                None => round(),
+            }
+        }
+    });
+}
+
 /// A parallel build's integer and date keys are made from the stored rows (`parbuild::Plan::
 /// int_entry`), and its write pass compares key values in the entries' sort words: the serial
 /// build's entries, pg_class numbers and unique errors for int2, int8, date and two-column
