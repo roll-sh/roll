@@ -525,7 +525,7 @@ pub struct StoreOptions {
     pub background: bool,
     /// A transaction's buffered writes past about this many bytes go to disk
     /// (`txn::spill`), so a transaction of any size runs in bounded memory. The default
-    /// is 64 MB, or `ROLL_TXN_SPILL_BYTES` (tests set it tiny to spill all the time).
+    /// is 64 MB, less on a small server (`default_spill_bytes`), or `ROLL_TXN_SPILL_BYTES` (tests set it tiny to spill all the time).
     pub txn_spill_bytes: usize,
     /// The file format the store's files are written in (`sst::FORMAT`; tests write format 1,
     /// as builds before format 2 did, to test reading and upgrading such a store).
@@ -620,15 +620,20 @@ pub fn with_txn_spill_bytes<R>(n: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The default `StoreOptions::txn_spill_bytes`.
+/// The default `StoreOptions::txn_spill_bytes`: 64 MB, on a server with less than 4 GB a 64th of its memory. Each transaction that
+/// writes much has a buffer of that size, and up to as much again while it goes to its run.
 pub(crate) fn default_spill_bytes() -> usize {
     match SPILL_BYTES_HERE.with(|c| c.get()) {
         0 => std::env::var("ROLL_TXN_SPILL_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(64 << 20),
+            .unwrap_or_else(|| spill_bytes_for(crate::configuration::server_memory())),
         n => n,
     }
+}
+
+fn spill_bytes_for(memory: u64) -> usize {
+    (memory / 64).clamp(1 << 20, 64 << 20) as usize
 }
 
 impl Default for StoreOptions {
