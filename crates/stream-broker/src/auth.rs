@@ -69,9 +69,17 @@ fn keys<H: Hash>(password: &str, salt: &[u8], iterations: u32) -> (Vec<u8>, Vec<
     (H::hash(&client), H::hmac(&salted, b"Server Key"))
 }
 
+/// How every key's name begins, and how many random characters follow.
+const NAME: (&str, usize) = ("rk_", 16);
+
+/// Whether a key can have this name. Whatever else a client sends (another product's login, nothing) names none.
+pub fn is_key_name(name: &str) -> bool {
+    name.strip_prefix(NAME.0).is_some_and(|n| n.len() == NAME.1 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
 /// A new API key for a stream: `(credential, secret)`. The secret is not stored.
 pub fn new_credential(stream_id: &str, label: &str) -> (Credential, String) {
-    let username = format!("rk_{}", random_string(16));
+    let username = format!("{}{}", NAME.0, random_string(NAME.1));
     let secret = random_string(40);
     (credential_with(&username, stream_id, label, &secret), secret)
 }
@@ -109,7 +117,7 @@ pub struct PlainCache {
 
 /// Of those that wait, how many are one key's.
 const OF_KEY: usize = 100;
-/// The longest key name or password that is looked at. (roll's have 40 characters at the most.)
+/// The longest password that is looked at. (roll's have 40 characters.)
 pub(crate) const MAX_LEN: usize = 256;
 
 /// One place among a key's.
@@ -214,6 +222,18 @@ fn unescape(name: &str) -> String {
 impl Session {
     pub fn new(mechanism: Mechanism) -> Self {
         Self { mechanism, state: State::Start }
+    }
+
+    /// The name of the key that `token` begins an exchange with: [`Session::step`] asks for it next.
+    pub fn names(&self, token: &[u8]) -> Option<String> {
+        let msg = std::str::from_utf8(token).ok().filter(|_| matches!(self.state, State::Start))?;
+        if self.mechanism == Mechanism::Plain {
+            let mut parts = msg.split('\0');
+            let (authzid, user) = (parts.next()?, parts.next()?);
+            return (authzid.is_empty() || authzid == user).then(|| user.to_string());
+        }
+        let (_, bare) = msg.strip_prefix("n,").or_else(|| msg.strip_prefix("y,"))?.split_once(',')?;
+        attr(bare, 'n').map(unescape)
     }
 
     pub async fn step(&mut self, token: &[u8], lookup: impl Fn(&str) -> Option<Credential>, plain: &PlainCache) -> Step {

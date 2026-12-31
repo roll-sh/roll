@@ -113,7 +113,10 @@ stream data (docs/previews.md).
 - Classic consumer groups, including static membership.
 - Byte-rate quotas with KIP-219 throttling.
 - SASL SCRAM-SHA-256/512 and PLAIN, plus TLS. A connection has 30 seconds to sign in, its TLS
-  handshake included, and its requests are at most 512 KiB until then.
+  handshake included, and its requests are at most 512 KiB until then. It may begin three
+  exchanges before it has signed in. A key is looked up for every sign-in and HTTP request; an
+  address that names 60 different keys nobody has within a minute is asked to try again later
+  (`src/names.rs`), while keys that worked there go on.
 
 Every stream is its own isolated cluster with its own topics, groups, transactions, keys and quotas.
 Deleting a key also closes the connections and `tail` streams opened with it, at once; Kafka by
@@ -433,6 +436,7 @@ These are planned work, not design limits:
 | `src/groups.rs`, `src/txn.rs` | group and transaction coordinators |
 | `src/auth.rs`, `src/tls.rs` | SASL and per-stream keys, TLS |
 | `src/sign_in.rs` | connections that haven't signed in yet: their time and their number |
+| `src/names.rs` | how the name of a key is looked up |
 | `src/records.rs` | record decoding for the few places that need it (compaction, timestamps, HTTP, key checks) |
 | `src/store.rs` | the catalog (`code-sql`: SQLite or the system database), fenced writes |
 | `src/fleet.rs` | the fleet: ownership, routing and splicing, takeover, handoff, the write-ahead log |
