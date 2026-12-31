@@ -59,20 +59,21 @@ test("a month of CI is priced here and elsewhere for the changes picked, and eve
   expect(github()).toHaveTextContent("GitHub: $5,778");
 });
 
-test("a change picked runs only the checks it could break, until somebody runs them all", () => {
+test("a change picked runs only the jobs it could break, until somebody runs them all", () => {
   vi.stubGlobal("IntersectionObserver", undefined);
   vi.useFakeTimers();
   render(<CiPrice />);
   const wait = (ticks: number) => { for (let i = 0; i < ticks; i++) act(() => void vi.advanceTimersByTime(1100)); };
-  const ran = () => screen.getByText(/checks ran$/, { selector: ".ck-count p" }).textContent;
-  fireEvent.click(screen.getByRole("button", { name: "The checkout" }));
+  const used = () => screen.getByText(/minutes used$/, { selector: ".ck-count p" }).textContent;
+  fireEvent.click(screen.getByRole("button", { name: "A button" }));
   // It waits for them from then on.
   wait(60);
-  expect(ran()).toBe("24 of 114 checks ran");
-  expect(screen.getByRole("status")).toHaveTextContent("The checkout: 24 of 114 checks ran.");
-  fireEvent.click(screen.getByRole("button", { name: "Run all 114 anyway" }));
-  wait(130);
-  expect(ran()).toBe("114 of 114 checks ran");
+  expect(used()).toBe("5 of 38 minutes used");
+  expect(screen.getByRole("button", { name: /^Database/ })).toHaveTextContent("skipped");
+  fireEvent.click(screen.getByRole("button", { name: "Run every job anyway" }));
+  wait(60);
+  expect(used()).toBe("38 of 38 minutes used");
+  expect(screen.getByRole("status")).toHaveTextContent("A button: 38 of 38 minutes used.");
   vi.unstubAllGlobals();
 });
 

@@ -674,6 +674,33 @@
     clip-path: inset(0 0 70% 0);
   }
 }
+@media (min-width: 64rem) {
+  .hn-till {
+    max-width: none;
+  }
+  .hn-receipt {
+    padding: 2.25rem 2.25rem 2.9rem;
+  }
+  .hn-receipt-top b {
+    font-size: 26px;
+  }
+  .hn-receipt-top,
+  .hn-row {
+    font-size: 19px;
+  }
+  .hn-row {
+    padding-top: 1.1rem;
+  }
+  .hn-row small {
+    font-size: 15px;
+  }
+  .hn-total {
+    font-size: 19px;
+  }
+  .hn-total dd {
+    font-size: 6.5rem;
+  }
+}
 .hn-counted {
   padding-bottom: 3.5rem;
 }

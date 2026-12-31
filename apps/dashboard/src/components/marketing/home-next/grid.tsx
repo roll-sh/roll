@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import "../all-products/all-products.css";
 import { BOTS } from "../bots";
 import { Peek } from "../crew-sides";
-import { H2, WRAP } from "../layout";
+import { H2, WIDE, WRAP } from "../layout";
 import "./cards/cards.css";
 
 /** The cards and what's drawn on them come with the page's HTML; their code has a file of its own, so it holds nothing up. */
@@ -26,7 +26,7 @@ export function Grid() {
           </Link>
         </div>
       </div>
-      <div className="mx-auto w-full max-w-[116rem] px-5 pb-16 sm:px-8 sm:pb-20 lg:px-12">
+      <div className={`${WIDE} pb-16 sm:pb-20`}>
         <div className="hc-wrap"><Suspense><Cards /></Suspense></div>
       </div>
     </section>

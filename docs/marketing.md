@@ -439,13 +439,13 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
 - Each section sets its heading its own way: beside the text (`#products`), in the middle of the
   bots (`#how`), stacked over the windows (`#previews`), beside the panel (`#pricing`).
 - The edges of the screen are the bots': `Peek` leans one in beside a section on a wide screen.
-- `#ci` (`ci-price.tsx`, on `/next` too) is what a month of CI costs here and elsewhere, as stacks. A block
-  is what the month costs on roll, so the stacks are at true scale for any number of changes. Nobody may take
-  another company's price for roll's: theirs is grey and always beside its name, on a side of its own, and
+- `#ci` (`ci-price.tsx`, on `/next` too) is what a month of CI costs here and elsewhere, as rows of blocks
+  across the screen. A block is what the month costs on roll, so the rows are at true scale for any number of
+  changes. Nobody may take another company's price for roll's: theirs is grey and always beside its name, and
   roll's is the only one in the accent, and large. Read the list prices again before changing their date.
-  Under it is why: a square for every check of an example shop. Pick what changed, and only what that could
-  break runs. It goes from change to change by itself until somebody picks. The 17 and 57 minutes are
-  measured (`docs/code/ci-next.md`); the shop is made up. Every class starts with `ck-`.
+  Under it is why (`ci-jobs.tsx`): the jobs of an example shop on a clock, with one's log. Pick what changed,
+  and only the jobs that could break run. It goes from change to change by itself until somebody picks. The 17
+  and 57 minutes are measured (`docs/code/ci-next.md`); the shop is made up. Every class starts with `ck-`.
 - `#previews` (`preview-chat.tsx`) is a pull request's preview open in a browser, with the bot that's
   changing it beside it. The visitor picks what to ask (`ASKS`), Juno works on the branch, and the
   page changes when it pushes. It asks by itself until someone clicks, then waits for them. The page

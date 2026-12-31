@@ -49,13 +49,13 @@ export function Price() {
 
   return (
     <section ref={section} id="pricing" className="relative scroll-mt-16 overflow-hidden border-t border-line">
-      <div className={`${WRAP} grid grid-cols-[minmax(0,1fr)] items-center gap-14 pt-20 pb-12 sm:pt-24 lg:grid-cols-[minmax(0,1fr)_25rem] lg:gap-24`}>
+      <div className={`${WRAP} grid grid-cols-[minmax(0,1fr)] items-center gap-14 pt-20 pb-12 sm:pt-24 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-20`}>
         <div>
           <h2 className={`${H2} max-w-xl`}>Pay while they work. Not while they sleep.</h2>
           <p className="mt-5 max-w-lg text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
             How long is a bot awake for your shop?
           </p>
-          <label className="mt-8 block max-w-xl">
+          <label className="mt-8 block">
             <span className="flex justify-between text-[14px] tabular-nums">
               <span>{hours} hours awake</span>
               <span className="text-muted">{HOURS_A_MONTH - hours} hours asleep</span>
@@ -65,7 +65,7 @@ export function Price() {
               onChange={(e) => setHours(e.currentTarget.valueAsNumber)} className="mt-1 block h-8 w-full cursor-pointer accent-accent"
             />
           </label>
-          <div role="group" aria-label="Hours awake a month" className="mt-3 grid max-w-xl grid-cols-3 gap-2 text-[13px] font-medium">
+          <div role="group" aria-label="Hours awake a month" className="mt-3 grid grid-cols-3 gap-2 text-[13px] font-medium">
             {PRESETS.map(([label, h]) => (
               <button
                 key={h} type="button" aria-pressed={hours === h} onClick={() => setHours(h)}

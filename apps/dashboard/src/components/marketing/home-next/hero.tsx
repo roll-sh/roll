@@ -6,7 +6,7 @@ import { SANDBOX_RATE } from "@/lib/marketing";
 import { formatMonthly } from "@/lib/sandbox-sizes";
 import { AgentSetup } from "../agent-setup";
 import { CREW, CrewBot, CrewLand } from "../crew";
-import { WRAP } from "../layout";
+import { WIDE, WRAP } from "../layout";
 import type { LiveProps } from "../live-canvas/stage";
 import { FOCUS } from "../nav-panels";
 import { OwnSystemMark, OwnSystemName } from "../system-marks";
@@ -20,8 +20,6 @@ const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14
 const MONTH = formatMonthly(SANDBOX_RATE.running.price_usd);
 
 type Playing = ReturnType<typeof useOrders>;
-/** As wide as the page's product cards. */
-const WIDE = "mx-auto w-full max-w-[116rem] px-5 sm:px-8 lg:px-12";
 
 /** A bot at its laptop, and on the front of its box what it would build for you. */
 function Seat({ seat, playing }: { seat: number; playing: Playing }) {
