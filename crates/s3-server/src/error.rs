@@ -10,6 +10,7 @@ pub fn store_error(e: StoreError) -> S3Error {
         StoreError::BucketExists(b) => S3Error::new(Code::BucketAlreadyOwnedByYou).with("BucketName", b),
         StoreError::BucketNotEmpty(b) => S3Error::new(Code::BucketNotEmpty).with("BucketName", b),
         StoreError::BucketHasBranches(b) => S3Error::msg(Code::BucketNotEmpty, format!("Bucket {b} has branches; delete them first.")).with("BucketName", b),
+        StoreError::BucketHasAccessPoints { bucket, .. } => S3Error::new(Code::BucketHasAccessPointsAttached).with("BucketName", bucket),
         StoreError::NoSuchKey(k) => S3Error::new(Code::NoSuchKey).with("Key", k),
         StoreError::NoSuchUpload(u) => S3Error::new(Code::NoSuchUpload).with("UploadId", u),
         StoreError::PreconditionFailed => S3Error::new(Code::PreconditionFailed),

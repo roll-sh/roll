@@ -4210,7 +4210,7 @@ previews and packages are listed once those products are on.
 | `storage_list_buckets` | S3-compatible buckets. | `GET /v1/storage/buckets` |
 | `storage_get_bucket` | A bucket's settings. | `GET /v1/storage/buckets/{bucket}` |
 | `storage_create_bucket` | A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock). | `POST /v1/storage/buckets` |
-| `storage_delete_bucket` | Delete an empty bucket (force deletes every object too, irreversibly). | `DELETE /v1/storage/buckets/{bucket}` |
+| `storage_delete_bucket` | Delete an empty bucket (force deletes every object too, irreversibly). Access points on it keep it unless they are named to go with it. | `DELETE /v1/storage/buckets/{bucket}` |
 | `storage_list_objects` | Objects in a bucket, by prefix; with delimiter "/" it lists one level like a folder. | `GET /v1/storage/buckets/{bucket}/objects` |
 | `storage_head_object` | An object's size, type, ETag and metadata. | `GET /v1/storage/buckets/{bucket}/object` |
 | `storage_read_object` | An object's content: text as is, anything else as base64. | `GET /v1/storage/buckets/{bucket}/download` |

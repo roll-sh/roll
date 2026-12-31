@@ -222,7 +222,7 @@ roll storage restore assets/img/logo.png --at <deleted_at>
 - Restoring puts the old version back. Whatever is at that key now goes to the trash.
 - Trashed objects are billed as storage until they expire. Set `recover_days` to 0 for buckets
   with heavy churn.
-- `roll storage delete <bucket> --force` deletes a bucket with everything in it. Those objects
+- `roll storage delete <bucket> --force` deletes a bucket with everything in it. Access points on it keep it; `--with-access-points` deletes them too. Those objects
   don't go to a trash, because the bucket is gone.
 - **Versioned buckets** (`PutBucketVersioning`) keep overwritten and deleted objects as
   noncurrent versions instead, as on S3. Deleting a version for good (`DELETE ?versionId=`, or
