@@ -2284,6 +2284,51 @@ impl Settings {
         granted: bool,
         startup: bool,
     ) -> Result<()> {
+        let (canon, new) = self.checked(name, value, granted, startup)?;
+        let made = self.def(name).is_none();
+        if in_txn {
+            self.push_old(
+                &canon,
+                if local {
+                    StackState::Local
+                } else {
+                    StackState::Set
+                },
+            );
+        }
+        if made {
+            // (Only when no older value may come back.)
+            if value.is_some() && !granted {
+                self.doubtful.insert(canon.clone());
+            } else if !self.stack.contains_key(&canon) {
+                self.doubtful.remove(&canon);
+            }
+        }
+        self.touched(&canon);
+        match new {
+            Some(v) => {
+                self.note_set(&canon);
+                self.values.insert(canon.clone(), v);
+            }
+            None => {
+                // RESET / SET TO DEFAULT
+                if !made || self.defaults.contains_key(&canon) || self.file.custom(&canon).is_some() {
+                    self.values.remove(&canon);
+                    self.order.retain(|n| *n != canon);
+                } else {
+                    self.bare(canon.clone());
+                }
+            }
+        }
+        self.assigned(&canon, true);
+        if REPORTED.contains(&canon.as_str()) {
+            self.changed.push(canon);
+        }
+        Ok(())
+    }
+
+    /// `name` as it is kept, and `value` as it would be set, if it may be: an error like SET's if not.
+    fn checked(&self, name: &str, value: Option<&str>, granted: bool, startup: bool) -> Result<(String, Option<String>)> {
         // (`role`, `session_authorization`: `act_as`. is_superuser: nobody's to set.)
         if let Some(i) = Identity::named(name) {
             return Err(internal(format!("parameter \"{}\" set without a check", i.name())));
@@ -2333,45 +2378,7 @@ impl Settings {
                 value.map(str::to_string)
             }
         };
-        if in_txn {
-            self.push_old(
-                &canon,
-                if local {
-                    StackState::Local
-                } else {
-                    StackState::Set
-                },
-            );
-        }
-        if def.is_none() {
-            // (Only when no older value may come back.)
-            if value.is_some() && !granted {
-                self.doubtful.insert(canon.clone());
-            } else if !self.stack.contains_key(&canon) {
-                self.doubtful.remove(&canon);
-            }
-        }
-        self.touched(&canon);
-        match new {
-            Some(v) => {
-                self.note_set(&canon);
-                self.values.insert(canon.clone(), v);
-            }
-            None => {
-                // RESET / SET TO DEFAULT
-                if def.is_some() || self.defaults.contains_key(&canon) || self.file.custom(&canon).is_some() {
-                    self.values.remove(&canon);
-                    self.order.retain(|n| *n != canon);
-                } else {
-                    self.bare(canon.clone());
-                }
-            }
-        }
-        self.assigned(&canon, true);
-        if REPORTED.contains(&canon.as_str()) {
-            self.changed.push(canon);
-        }
-        Ok(())
+        Ok((canon, new))
     }
 
     /// A transaction starts as `isolation` (`Isolation::name`) and `read_only`: SET LOCAL
@@ -2542,11 +2549,20 @@ impl Settings {
             }
             self.assigned(&name, running);
             if reported && before.as_ref() != self.values.get(&name) {
-                self.changed.push(name);
+                self.note_changed(name);
             }
         }
         if identity {
             self.follow_identity();
+        }
+    }
+
+    /// `name`'s value changed. (The report takes each name at its first change: a function called for every row of a statement
+    /// notes its own once.)
+    fn note_changed(&mut self, name: String) {
+        // (session_authorization each time: what follows it goes before its last, `act_as`.)
+        if name == "session_authorization" || !self.changed.contains(&name) {
+            self.changed.push(name);
         }
     }
 
@@ -2559,12 +2575,13 @@ impl Settings {
     /// A function's SET clause (GUC_ACTION_SAVE at the level `push_nest` gave).
     /// `may`: see `set_granted`.
     pub fn set_saved(&mut self, name: &str, value: &str, may: bool) -> Result<()> {
-        let canon = canonical_name(name);
-        let mut probe = self.clone();
-        probe.stack.clear();
-        probe.set_granted(name, Some(value), false, false, may)?;
-        let v = probe.values.remove(&canon);
-        self.doubtful = probe.doubtful;
+        let (canon, v) = self.checked(name, Some(value), may, false)?;
+        if self.def(name).is_none() {
+            match may {
+                true => self.doubtful.remove(&canon),
+                false => self.doubtful.insert(canon.clone()),
+            };
+        }
         self.push_old(&canon, StackState::Save);
         self.touched(&canon);
         match v {
@@ -2577,7 +2594,7 @@ impl Settings {
         }
         self.assigned(&canon, true);
         if REPORTED.contains(&canon.as_str()) {
-            self.changed.push(canon);
+            self.note_changed(canon);
         }
         Ok(())
     }
@@ -3092,5 +3109,25 @@ mod tests {
         s.set("application_name", Some("c"), false, true).unwrap();
         s.end_transaction(false);
         assert_eq!(s.show("application_name").unwrap(), "a");
+    }
+
+    /// A function's SET clause, called for each row of a statement: the values come back, a refused one leaves nothing, and
+    /// what there is to report doesn't grow with the calls.
+    #[test]
+    fn saved_for_a_function() {
+        let mut s = Settings::new();
+        s.set("search_path", Some("a"), false, false).unwrap();
+        s.changed.clear();
+        for _ in 0..1000 {
+            let level = s.push_nest();
+            s.set_saved("Search_Path", "pg_catalog", true).unwrap();
+            s.set_saved("my.custom", "x", true).unwrap();
+            assert_eq!((s.show("search_path").unwrap(), s.show("my.custom").unwrap()), ("pg_catalog".into(), "x".into()));
+            assert!(s.set_saved("work_mem", "nothing", true).is_err());
+            s.pop_nest(level);
+            assert_eq!(s.show("search_path").unwrap(), "a");
+        }
+        assert_eq!(s.changed, ["search_path"]);
+        assert!(s.stack.is_empty());
     }
 }

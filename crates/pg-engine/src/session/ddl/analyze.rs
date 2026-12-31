@@ -1366,6 +1366,50 @@ fn avg_width(ty: &DataType, total: usize, nonnull: usize) -> i32 {
     }
 }
 
+/// `v`'s place among values of its kind as a number that rises with `Value::cmp_total`, and
+/// whether it says all of it (equal numbers: equal values). None: a kind without one.
+fn sort_key(v: &Value) -> Option<(u64, bool)> {
+    let int = |i: i64| (i as u64 ^ 1 << 63, true);
+    let float = |f: f64| {
+        // (NaN last, the zeros equal: `float_cmp`.)
+        let b = if f.is_nan() { f64::NAN.abs().to_bits() } else { (f + 0.0).to_bits() };
+        (if b >> 63 == 1 { !b } else { b | 1 << 63 }, true)
+    };
+    // (The bytes compare first where they differ; short ones end in zeros, which others may hold.)
+    let bytes = |s: &[u8]| {
+        let mut k = [0u8; 8];
+        let n = s.len().min(8);
+        k[..n].copy_from_slice(&s[..n]);
+        (u64::from_be_bytes(k), false)
+    };
+    Some(match v {
+        Value::Bool(b) => int(i64::from(*b)),
+        Value::Int2(i) => int(i64::from(*i)),
+        Value::Int4(i) | Value::Date(i) => int(i64::from(*i)),
+        Value::Int8(i) | Value::Time(i) | Value::Timestamp(i) | Value::Timestamptz(i) | Value::Money(i) => int(*i),
+        Value::Oid(i) => int(i64::from(*i)),
+        Value::Float4(f) => float(f64::from(*f)),
+        Value::Float8(f) => float(*f),
+        Value::Text(s) => bytes(s.as_bytes()),
+        Value::Bytea(b) => bytes(b),
+        _ => return None,
+    })
+}
+
+/// The values' `sort_key`s with their places, and whether they say all of the values. None: one
+/// has none, or they aren't all of one kind.
+fn sort_keys(values: &[(&Value, usize)]) -> Option<(Vec<(u64, u32)>, bool)> {
+    let kind = std::mem::discriminant(values.first()?.0);
+    let mut whole = true;
+    let mut keys = Vec::with_capacity(values.len());
+    for (i, (v, _)) in values.iter().enumerate() {
+        let (k, all) = sort_key(v).filter(|_| std::mem::discriminant(*v) == kind)?;
+        whole &= all;
+        keys.push((k, i as u32));
+    }
+    Some((keys, whole))
+}
+
 /// compute_scalar_stats: types with a "<" — MCV list, histogram and correlation.
 #[allow(clippy::too_many_arguments)]
 fn scalar_stats(
@@ -1429,7 +1473,20 @@ fn scalar_stats(
         }
         return None;
     }
-    sorted.sort_by(|a, b| cmpv(a.0, b.0).then(a.1.cmp(&b.1)));
+    // `same[i]`: the i-th in order equals the one before it.
+    let same: Vec<bool> = match sort_keys(&sorted).filter(|_| coll.is_none()) {
+        Some((mut keys, whole)) => {
+            let ties = |a: u32, b: u32| if whole { Ordering::Equal } else { cmpv(sorted[a as usize].0, sorted[b as usize].0) };
+            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| ties(a.1, b.1)).then(a.1.cmp(&b.1)));
+            let same = (0..keys.len()).map(|i| i > 0 && keys[i - 1].0 == keys[i].0 && ties(keys[i - 1].1, keys[i].1).is_eq()).collect();
+            sorted = keys.iter().map(|k| sorted[k.1 as usize]).collect();
+            same
+        }
+        None => {
+            sorted.sort_by(|a, b| cmpv(a.0, b.0).then(a.1.cmp(&b.1)));
+            (0..values_cnt).map(|i| i > 0 && cmpv(sorted[i - 1].0, sorted[i].0).is_eq()).collect()
+        }
+    };
     // Groups of equal values, their counts, and the most common (by count, then value).
     let num_mcv_max = tg.stattarget as usize;
     let mut track: Vec<(usize, usize)> = Vec::new(); // (count, first)
@@ -1437,7 +1494,7 @@ fn scalar_stats(
     let mut i = 0;
     while i < values_cnt {
         let mut j = i + 1;
-        while j < values_cnt && cmpv(sorted[j].0, sorted[i].0) == Ordering::Equal {
+        while j < values_cnt && same[j] {
             j += 1;
         }
         for (k, item) in sorted.iter().enumerate().take(j).skip(i) {
@@ -2019,3 +2076,36 @@ pub(super) fn type_ops(cat: &crate::catalog::Catalog, ty: &DataType) -> (u32, u3
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_keys_order_as_the_values_compare() {
+        let floats = [f64::NEG_INFINITY, -1.5, -f64::MIN_POSITIVE, -0.0, 0.0, 5e-324, 1.0, 1e300, f64::INFINITY, f64::NAN, -f64::NAN];
+        let texts = ["", "\0", "a", "a\0", "ab", "abcdefgh", "abcdefgh\0", "abcdefghi", "abcdefgi", "é", "\u{7f}", "zz"];
+        let kinds: Vec<Vec<Value>> = vec![
+            floats.iter().map(|f| Value::Float8(*f)).collect(),
+            floats.iter().map(|f| Value::Float4(*f as f32)).collect(),
+            [i64::MIN, -1, 0, 1, i64::MAX].iter().flat_map(|i| [Value::Int8(*i), Value::Int8(*i)]).collect(),
+            [i32::MIN, -7, 0, 7, i32::MAX].map(Value::Date).to_vec(),
+            [i64::MIN, -7, 0, i64::MAX].map(Value::Timestamptz).to_vec(),
+            [0u32, 1, u32::MAX].map(Value::Oid).to_vec(),
+            [true, false].map(Value::Bool).to_vec(),
+            texts.iter().map(|t| Value::Text((*t).into())).collect(),
+            [&b""[..], b"\0", b"\xff", b"\xff\0", b"12345678", b"123456789"].iter().map(|b| Value::Bytea((*b).into())).collect(),
+        ];
+        for k in kinds {
+            for a in &k {
+                for b in &k {
+                    let ((x, whole), (y, _)) = (sort_key(a).unwrap(), sort_key(b).unwrap());
+                    let o = x.cmp(&y);
+                    assert!(o == a.cmp_total(b) || (!whole && o.is_eq()), "{a:?} {b:?}: {o:?}");
+                }
+            }
+        }
+        // (Of two kinds: as before.)
+        assert!(sort_keys(&[(&Value::Int4(1), 0), (&Value::Int8(1), 1)]).is_none());
+    }
+}

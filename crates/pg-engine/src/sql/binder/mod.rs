@@ -1860,6 +1860,13 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Bind a statement that runs as a plan: SELECT / VALUES / INSERT / UPDATE / DELETE.
     pub fn bind_statement(&mut self, n: &pb::Node) -> Result<BoundQuery> {
+        let ctx = self.ctx;
+        let _own = ctx.own_planning();
+        self.bind_statement_within(n)
+    }
+
+    /// `bind_statement` of a part of the statement being planned: an error of its planning is that one's.
+    pub(crate) fn bind_statement_within(&mut self, n: &pb::Node) -> Result<BoundQuery> {
         // (CREATE VIEW, WITH NO DATA: only analyzed by PostgreSQL. No function runs for an estimate, and none can raise.)
         let _held = self.unplanned.then(|| self.ctx.hold_estimates());
         self.analyze_statement(n)?.into_bound(self.ctx)

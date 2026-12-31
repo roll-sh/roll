@@ -114,6 +114,8 @@ pub struct Database {
     /// Held while whom it follows changes, and is stored ([`crate::repl::psync::switch`]): when that was
     /// last asked for.
     pub following: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The node's room for copies of primaries, if they take turns there.
+    pub copies: std::sync::OnceLock<Arc<crate::copies::Copies>>,
     /// A FAILOVER under way (`server.failover_state`).
     pub failover: Mutex<Option<Failover>>,
     /// Signalled when the replication history changes (REPLICAOF): Redis replicas reconnect.
@@ -246,6 +248,7 @@ impl redis_engine::commands::info::Host for DbHost {
                 down_since: if up { 0 } else { changed },
                 up_since: if up { changed } else { 0 },
                 refused: f.refused.lock().clone(),
+                waits: f.waits.load(Ordering::Relaxed),
             });
         }
         r
@@ -374,6 +377,7 @@ impl Database {
             replid2: Mutex::new(None),
             upstream: Mutex::new(None),
             following: Default::default(),
+            copies: Default::default(),
             failover: Mutex::new(None),
             replicas_reset: tokio::sync::Notify::new(),
             shutdown: Mutex::new(None),

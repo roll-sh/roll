@@ -2733,6 +2733,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         stmt: bool,
         targets: Option<&[DataType]>,
     ) -> Result<Rc<Compiled>> {
+        let cx = self.cx();
+        let _own = cx.own_planning();
         // GetCachedPlan: its relations are locked, then the plan is looked at again.
         let mut rounds = crate::sql::binder::perms::Rounds::default();
         loop {
@@ -6009,6 +6011,9 @@ fn bind_simple(
 
 /// Bind a parsed statement for PL/pgSQL use.
 fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result<Compiled> {
+    // (The function's statements share a context.)
+    let ctx = b.ctx;
+    let _own = ctx.own_planning();
     if let Some(NodeEnum::SelectStmt(s)) = node.node.as_ref()
         && simple_select(s)
         && let Some(c) = bind_simple(b, s, targets)?

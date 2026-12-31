@@ -4078,38 +4078,28 @@ impl Ddl<'_, '_> {
         }
         // (The rows scanned that have entries: the blocks done, then the tuples sorted.)
         let mut entries = 0u64;
-        // Unique keys seen so far, with the data key of the row that had each first (its
-        // values are read again for the error).
-        let mut seen = UniqueKeys::default();
         // (By a made operator class: every key, compared when the rows are read.)
         let mut by_class: Vec<Vec<Value>> = Vec::new();
         // (Duplicates are keys equal under their collations, a nondeterministic one's too:
         // the same entry prefix.)
         let colls = dup_colls(&self.cat, t, &bix);
-        let unique_key = |vals: &[Value]| index_value_prefix(t, ix, vals, &colls);
-        let stored_values = |d: &[u8]| -> Result<Option<Vec<Value>>> {
-            let bytes = self.ctx.txn.borrow().get(d)?;
-            match bytes {
-                Some(b) => index_values(&bix, &crate::exec::scan::decode_table_row(t, &b)?, self),
-                None => Ok(None),
-            }
-        };
-        // (A row at a time: nothing of the table is held but the unique keys, and a batch of
-        // entries: a big build's go in as sorted runs, `Txn::put_new_index_entries`.)
-        let range_start = crate::storage::keys::index_prefix(t.oid, ix.id);
-        let range_end = crate::storage::keys::prefix_end(&range_start);
-        let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut batch_bytes = 0usize;
-        // (How the build's batches go in, once the first has: as sorted runs or not.)
-        let mut direct: Option<bool> = None;
-        // (Half the spill threshold, at most 32 MB: a build too big to buffer.)
-        let run_bytes = (self.ctx.txn.borrow().db.store.txn_spill_bytes() / 2).min(32 << 20);
+        // (A row at a time: nothing of the table is held but maintenance_work_mem of its entries.)
+        let measures = self.measures_in_build(t, ix);
+        let mut made = super::parbuild::SerialBuild::new(
+            self,
+            ix,
+            &bix,
+            colls,
+            measures && ix.method == "btree",
+            crate::exec::scan::stores_entries(&bix),
+            ix.unique && bix.by_class.is_none(),
+        );
+        let own = made.measures();
         // (An SP-GiST quad_point_ops build: the points so far, and whether one has a NaN.)
         let quad = crate::exec::dml::quad_point_index(&bix, self.ctx);
         let (mut points, mut nan) = (0usize, false);
         let counts = self.ctx;
         let mut sizes = crate::exec::rowsize::BuildSizes::default();
-        let mut duplicate = None;
         let mut step = |dkey: &[u8], vals: &[Value], row: &[Value]| -> Result<()> {
             crate::exec::pgstat::count_returned(counts, t.oid, 1);
             entries += 1;
@@ -4124,32 +4114,8 @@ impl Ddl<'_, '_> {
             }
             if bix.by_class.is_some() {
                 by_class.push(vals.to_vec());
-            } else if duplicate.is_none() && ix.unique && (ix.nulls_not_distinct || !vals.iter().any(Value::is_null)) {
-                let first = seen.insert(unique_key(vals), dkey, |d| {
-                    Ok(stored_values(d)?.map(|v| unique_key(&v)))
-                })?;
-                if let Some(first) = first {
-                    let first = stored_values(&first)?;
-                    // PostgreSQL forms every heap row before its unique sort. A later
-                    // unformable tuple must still win over this duplicate.
-                    duplicate = Some(self.duplicate_key(t, &bix, first.as_deref().unwrap_or(vals), &ix.name));
-                }
             }
-            if crate::exec::scan::stores_entries(&bix) {
-                let k = index_entry_key(t, ix, vals, dkey, &bix.colls);
-                batch_bytes += k.len() + dkey.len() + 64;
-                batch.push((k, dkey.to_vec()));
-                if batch_bytes >= run_bytes {
-                    let b = std::mem::take(&mut batch);
-                    let d = self
-                        .ctx
-                        .txn
-                        .borrow_mut()
-                        .put_new_index_entries(b, &range_start, &range_end, direct)?;
-                    direct = Some(d);
-                    batch_bytes = 0;
-                }
-            }
+            made.row(t, ix, dkey, vals, counts.fmt())?;
             Ok(())
         };
         // (A table too big to model is measured in the same pass: its rows read and its keys
@@ -4159,13 +4125,12 @@ impl Ddl<'_, '_> {
         // The parallel build makes the btree model during the merge for integer
         // keys, or from the workers' separate keys for other types.
         let ctx = self.ctx;
-        let measures = self.measures_in_build(t, ix);
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
         let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad && bix.by_class.is_none() {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
-                // A modelled row-id heap of at least 1 MiB can amortize a linked
+                // A modelled row-id heap of at least 64 KiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
-                0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
+                0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 8 => None,
                 w => self.build_index_parallel(t, ix, &bix, w, &progress, if measures { None } else { writes }, given)?,
             },
             false => None,
@@ -4184,7 +4149,7 @@ impl Ddl<'_, '_> {
         let mut par_counted = None;
         let mut par_tree = None;
         let mut clustered = None;
-        let measured = match parallel {
+        let mut measured = match parallel {
             Some(super::parbuild::ParBuilt::Measured(m)) => {
                 if let Some(g) = given {
                     crate::exec::pgstat::count_returned(self.ctx, t.oid, g.rows.len() as i64);
@@ -4198,7 +4163,7 @@ impl Ddl<'_, '_> {
                 par_tree = tree.map(|b| *b);
                 None
             }
-            None if measures => self.measure_rows_with(t, Some(Some(ix.oid)), Some(&mut step))?,
+            None if measures => self.measure_rows_with(t, Some(Some(ix.oid)), Some(&mut step), own)?,
             None => None,
         };
         let mut rows = 0usize;
@@ -4229,20 +4194,13 @@ impl Ddl<'_, '_> {
         if serial {
             progress.scanned_all(entries);
         }
-        if direct.is_some() {
-            self.ctx
-                .txn
-                .borrow_mut()
-                .put_new_index_entries(batch, &range_start, &range_end, direct)?;
-        } else {
-            let mut txn = self.ctx.txn.borrow_mut();
-            for (k, dkey) in batch {
-                txn.put_new_index_entry(k, dkey)?;
-            }
-        }
-        drop(seen);
-        if let Some(e) = duplicate {
-            return Err(e);
+        // (PostgreSQL forms every heap row before its unique sort: one that can't be formed has failed by now.)
+        if serial
+            && let Some((pages, est)) = made.finish(self, t, ix, &bix)?
+            && let Some(m) = &mut measured
+        {
+            crate::exec::sizing::btree_estimated(t.oid, ix.oid, est, &self.ctx.sess.db);
+            m.set_pages(ix.oid, pages);
         }
         // (The upgrade's over rows that conflict, `building_unchecked`: new rows are checked all the same.)
         if !super::BUILD_UNCHECKED.with(std::cell::Cell::get)
@@ -11833,56 +11791,6 @@ impl Validate<'_> {
     fn len(self) -> usize {
         let (Validate::Built(k) | Validate::Since(k) | Validate::Lacking(k) | Validate::Native(k)) = self;
         k.len()
-    }
-}
-
-/// The unique keys an index build has seen, each with the data key of the row that had it
-/// first: a 64-bit hash of the key, and the data keys end to end (about 45 bytes a row,
-/// where the keys and data keys themselves took about 170). Two keys with one hash are
-/// told apart by the first row's key, computed again from the row.
-#[derive(Default)]
-pub(super) struct UniqueKeys {
-    by_hash: crate::exec::fasthash::HashMap<u64, u32>,
-    dkeys: Vec<u8>,
-    ends: Vec<u64>,
-    /// Keys whose hash an unequal key took first.
-    others: std::collections::HashMap<Vec<u8>, Vec<u8>>,
-}
-
-impl UniqueKeys {
-    /// Note `key` for the row stored under `dkey`; if an earlier row had it, that row's
-    /// data key. `key_of` gives a stored row's key (None: it has none) from its data key.
-    pub(super) fn insert(
-        &mut self,
-        key: Vec<u8>,
-        dkey: &[u8],
-        key_of: impl FnOnce(&[u8]) -> Result<Option<Vec<u8>>>,
-    ) -> Result<Option<Vec<u8>>> {
-        use std::hash::BuildHasher;
-        // (A fast hash, not SipHash: keys of one hash are told apart below, and nothing
-        // shows the table's order.)
-        let h = crate::exec::fasthash::FastState::default().hash_one(&key[..]);
-        match self.by_hash.get(&h) {
-            None => {
-                self.by_hash.insert(h, self.ends.len() as u32);
-                self.dkeys.extend_from_slice(dkey);
-                self.ends.push(self.dkeys.len() as u64);
-                Ok(None)
-            }
-            Some(&i) => {
-                let i = i as usize;
-                let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-                let first = &self.dkeys[start..self.ends[i] as usize];
-                if key_of(first)?.as_deref() == Some(key.as_slice()) {
-                    return Ok(Some(first.to_vec()));
-                }
-                if let Some(d) = self.others.get(&key) {
-                    return Ok(Some(d.clone()));
-                }
-                self.others.insert(key, dkey.to_vec());
-                Ok(None)
-            }
-        }
     }
 }
 

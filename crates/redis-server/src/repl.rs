@@ -424,6 +424,12 @@ pub struct Follower {
     /// The history its data is of ([`crate::follows::Whom::history`]). `None`: whatever the primary has is
     /// wanted, REPLICAOF asked for it and no link was up since.
     history: Mutex<Option<String>>,
+    /// It asks for what comes after what it has, and expects no copy.
+    goes_on: std::sync::atomic::AtomicBool,
+    /// It waits for its turn to take one ([`crate::copies`]).
+    pub waits: std::sync::atomic::AtomicBool,
+    /// How often a copy gave way to others.
+    gave_way: std::sync::atomic::AtomicU32,
     /// A link was up in this stay.
     up: std::sync::atomic::AtomicBool,
     /// Why the primary's data isn't taken (INFO says so).
@@ -472,6 +478,9 @@ impl Follower {
             restored: Default::default(),
             links: Default::default(),
             history: Default::default(),
+            goes_on: Default::default(),
+            waits: Default::default(),
+            gave_way: Default::default(),
             up: Default::default(),
             refused: Default::default(),
         })

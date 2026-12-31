@@ -5760,14 +5760,14 @@ fn next_batch(raw: &mut impl Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>, b
 }
 
 /// `gin_made` of the rows `raw` (data key, stored row), read a batch at a time: a model takes no more memory than
-/// one may (`ginsim::MODEL_BYTES`).
+/// one may (`ginsim::model_bytes`).
 fn gin_model_of(
     t: &Arc<Table>,
     bix: &BoundIndex,
     mut raw: impl Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>,
     ctx: &ExecCtx,
 ) -> Result<GinMade> {
-    use crate::catalog::ginsim::{GinIndex, GinKey, MODEL_BYTES, tid_code};
+    use crate::catalog::ginsim::{GinIndex, GinKey, model_bytes, tid_code};
     let fastupdate = amkeep::fastupdate(bix);
     let opclass = bix.index.columns.first().map_or(0, |c| c.opclass);
     let ty = bix.keys[0].ty();
@@ -5785,7 +5785,7 @@ fn gin_model_of(
     let stage = |k: &Vec<u8>| history.iter().position(|s| s.contains(k)).unwrap_or(history.len());
     let mut entries: std::collections::BTreeMap<GinKey, Vec<u64>> = Default::default();
     let mut later: Vec<Vec<(u64, Vec<GinKey>)>> = vec![Vec::new(); history.len().max(1)];
-    let mut held = 0;
+    let (mut held, most) = (0, model_bytes());
     // (Rows read, and how many of them the keys held are of, where that is all that may be held.)
     let (mut read, mut part) = (0u64, None);
     let mut batch = Vec::new();
@@ -5828,7 +5828,7 @@ fn gin_model_of(
                     later[n - 1].push((code, keys));
                 }
             }
-            if held > MODEL_BYTES {
+            if held > most {
                 part = Some(read + i as u64 + 1);
             }
             part.is_none().then_some(())
@@ -7683,7 +7683,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
             }
         }
     } else {
-        let dead: crate::exec::fasthash::HashSet<Tid> = res.dead.iter().copied().collect();
+        let dead = crate::catalog::btsim::DeadTids::new(&res.dead);
         for bix in &indexes {
             if let Some(bt) = btrees.get_mut(&bix.index.oid) {
                 let s = bt.vacuum_scan(Some(&dead), &removable, next_xid);
@@ -7716,7 +7716,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
             && toast_cleanup != Some(false)
         {
             if !r.dead.is_empty() {
-                let dead = r.dead.iter().copied().collect::<crate::exec::fasthash::HashSet<_>>();
+                let dead = crate::catalog::btsim::DeadTids::new(&r.dead);
                 report.indexes.push(line(t.toast + 1, bt.vacuum_scan(Some(&dead), &removable, next_xid)));
             } else if bt.needs_cleanup() {
                 report.indexes.push(line(t.toast + 1, bt.vacuum_scan(None, &removable, next_xid)));

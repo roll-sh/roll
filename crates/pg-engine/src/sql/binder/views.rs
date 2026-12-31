@@ -160,6 +160,26 @@ impl ViewBase {
             sc.attnum = i as i16 + 1;
             sc.src = Some(-1);
         }
+        // (What a computed column reads may not be a column of the view: it goes by the table column's collation all the same. Of no
+        // relation, so that nothing else is known of it.)
+        for (i, c) in self.base.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+            if let Some(coll) = &c.collation {
+                rel.cols.push(super::ScopeCol {
+                    name: String::new(),
+                    expr: Expr::Col(i, c.ty.clone()),
+                    hidden: true,
+                    merged: false,
+                    table: 0,
+                    attnum: 0,
+                    collation: Some(super::Coll::Implicit(coll.clone())),
+                    src: None,
+                    rowtype_col: None,
+                    domain: None,
+                    opaque_record: false,
+                    renamed: false,
+                });
+            }
+        }
         // Its whole row (RETURNING `v`, `old`, `new`) has the view's row type.
         rel.rel = Some(self.view.oid);
         rel

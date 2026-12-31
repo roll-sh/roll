@@ -18,6 +18,15 @@ INSERT INTO v SELECT * FROM t ON CONFLICT (k) DO UPDATE SET k = 30 WHERE v.i = '
 ROLLBACK;
 CREATE VIEW co AS SELECT * FROM v WHERE c < 'B' WITH CHECK OPTION;
 INSERT INTO co VALUES (4, 'a', 'a');
+-- A computed column whose own source isn't a column of the view (ViewBase::scope_rel).
+CREATE VIEW cv AS SELECT k, lower(i) AS li, coalesce(c, 'z') AS cz FROM t;
+CREATE VIEW cc AS SELECT * FROM cv WHERE cz < 'B' WITH CHECK OPTION;
+BEGIN;
+UPDATE cv SET k = k WHERE li = 'A' RETURNING k;
+DELETE FROM cv WHERE cz < 'B' OR li = 'B' RETURNING k;
+MERGE INTO cv USING (VALUES (1), (3)) z(x) ON k = x WHEN MATCHED AND cz < 'B' THEN DELETE WHEN MATCHED AND li = 'C' THEN UPDATE SET k = 33 RETURNING k;
+ROLLBACK;
+UPDATE cc SET k = k RETURNING k;
 -- Views with INSTEAD OF triggers, and rules on views (declared_collation).
 CREATE VIEW dv AS SELECT DISTINCT * FROM t;
 CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES (TG_OP, OLD.k); RETURN NEW; END $$;

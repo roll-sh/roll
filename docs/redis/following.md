@@ -26,6 +26,10 @@ roll without stopping it.
   the database keeps what it has, and `INFO replication` says why (`master_sync_refused:…`). Raise the
   database's memory, or make room on the old server. It asks again after a minute, then less and less often,
   up to an hour apart; the same `REPLICAOF` once more asks at once.
+- **Copies take turns** when many databases want one at once, after a release, say. `INFO replication` says
+  so then (`master_sync_waits:…`), and the database has what it had. While others wait, your server has to send
+  at least 1 MB a second over a minute, or its copy begins again later; half of that is enough the next
+  time, and a quarter after that.
 - **What comes later has to fit, too.** If your server grows more than an eighth over the memory your database
   may have, the link ends in the same way, and what the database has by then can still be read. A replica
   removes no keys to make room, whatever its eviction policy: that begins with `REPLICAOF NO ONE`.
@@ -44,6 +48,8 @@ roll without stopping it.
 - `REPLICAOF` and `REPLICAOF NO ONE` are answered once that's stored. They aren't possible inside `MULTI`.
 - A database that follows stays awake, and is billed as awake, also with nobody connected to it. Once it has
   been without its link to your server for a day, it sleeps like any other, until somebody connects.
+- What your server runs in one go (`MULTI` … `EXEC`, a script) is there in one go here, too, up to about 16 MB. A
+  larger one arrives piece by piece.
 - All logical databases (`SELECT`) and function libraries come along. A library whose code takes over half
   a second to load is refused, and the copy with it.
 - Read replicas of the database take the copy over by themselves, a few seconds later.

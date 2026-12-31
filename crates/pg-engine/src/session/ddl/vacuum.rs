@@ -1343,7 +1343,7 @@ impl Ddl<'_, '_> {
                 }
                 m
             }
-            None => self.measure_rows_from(t, Some(None), None, None, repack)?.expect("a measure"),
+            None => self.measure_rows_from(t, Some(None), None, false, None, repack)?.expect("a measure"),
         };
         let pages = self.heap_pages(t, &m);
         let tuples = m.rows as f64;
@@ -2075,7 +2075,7 @@ impl Ddl<'_, '_> {
                 crate::exec::sizing::index_built(t, index.oid, crate::exec::sizing::models_build(&index.method), None, self.ctx)?;
             }
             let given = rows.is_some();
-            let m = self.measure_rows_from(t, Some(None), None, rows, None)?.expect("a measure");
+            let m = self.measure_rows_from(t, Some(None), None, false, rows, None)?.expect("a measure");
             // (Debug builds measure the rows as stored too: the given rows' measure is the scan's.)
             if cfg!(debug_assertions) && given {
                 let scanned = self.measure_rows(t, Some(None))?;
@@ -2154,7 +2154,7 @@ impl Ddl<'_, '_> {
     /// rows' tuples when the table is too big to model), and for its indexes (`indexes`:
     /// None, none; Some(None), all of them; else that one) their pages and tuples.
     fn measure_rows(&self, t: &Table, indexes: Option<Option<u32>>) -> Result<RowMeasure> {
-        Ok(self.measure_rows_with(t, indexes, None)?.expect("a measure"))
+        Ok(self.measure_rows_with(t, indexes, None, false)?.expect("a measure"))
     }
 
     /// Whether building index `ix` of `t` measures them in the build's own pass over the
@@ -2172,14 +2172,16 @@ impl Ddl<'_, '_> {
     /// `measure_rows`, handing `each` (when given) the data key, index values and decoded
     /// row of the one index measured, as its measure computes them: a build's own pass
     /// (`measures_in_build`), so the rows are read and the keys computed once. None (nothing
-    /// read): the index isn't measured by its keys alone after all.
+    /// read): the index isn't measured by its keys alone after all. `own`: `each` measures its
+    /// pages (`parbuild::SerialBuild`), which are 0 here (`RowMeasure::set_pages`).
     pub(super) fn measure_rows_with(
         &self,
         t: &Table,
         indexes: Option<Option<u32>>,
         each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
+        own: bool,
     ) -> Result<Option<RowMeasure>> {
-        self.measure_rows_from(t, indexes, each, None, None)
+        self.measure_rows_from(t, indexes, each, own, None, None)
     }
 
     /// `measure_rows_with`, its rows given (`rows`: data key and row, in key order, which is
@@ -2192,6 +2194,7 @@ impl Ddl<'_, '_> {
         t: &Table,
         indexes: Option<Option<u32>>,
         mut each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
+        own: bool,
         rows_in: Option<super::table::RewrittenRows>,
         mut repack: Option<Box<crate::exec::sizing::Repack>>,
     ) -> Result<Option<RowMeasure>> {
@@ -2219,7 +2222,7 @@ impl Ddl<'_, '_> {
             modelled: Option<u32>,
             tuples: usize,
             /// (sort key, index tuple size), when its pages aren't modelled.
-            keys: Vec<MeasureKey>,
+            keys: super::parbuild::MeasureKeys,
             /// A btree's keys as its model has them, when its pages aren't modelled: sized
             /// by the model's sorted build (`sizing::btree_build_blocks`).
             btree_keys: Option<Vec<(crate::catalog::btsim::Key, Vec<u8>)>>,
@@ -2243,6 +2246,8 @@ impl Ddl<'_, '_> {
                 Some(_) => crate::exec::derive::indexes_for_one(&mut self.binder(), &table, self.ctx)?,
                 None => self.binder().bound_indexes(&table)?,
             };
+            // (What the lists of them all hold together, or beside a build's entries.)
+            let room = super::parbuild::maintenance_share(self, if each.is_some() { 2 } else { all.len() });
             for bix in all.iter().cloned() {
                 if only.is_some_and(|o| o != bix.index.oid) {
                     continue;
@@ -2267,7 +2272,7 @@ impl Ddl<'_, '_> {
                     && bix.index.method == "btree"
                     && crate::exec::sizing::within_model(t.oid, db))
                     .then(Vec::new);
-                // (A GIN index over its model's limit too: `ginsim::MODEL_BYTES`.)
+                // (A GIN index over its model's limit too: `ginsim::model_bytes`.)
                 let own = (modelled.is_none() && (!heap_modelled || bix.index.method == "gin"))
                     .then(|| super::am_measure::AmMeasure::of(&bix, &types, mwm_kb))
                     .flatten();
@@ -2279,7 +2284,7 @@ impl Ddl<'_, '_> {
                     types,
                     modelled,
                     tuples: 0,
-                    keys: Vec::new(),
+                    keys: super::parbuild::MeasureKeys::new(&db.store, room),
                     btree_keys,
                     own,
                     big,
@@ -2390,7 +2395,7 @@ impl Ddl<'_, '_> {
                         keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &$row, self.ctx), $dkey.to_vec()));
                     } else if let Some(big) = &mut ix.big {
                         big.add(&vals);
-                    } else if ix.modelled.is_none() {
+                    } else if ix.modelled.is_none() && !own {
                         let sort = super::table::key_bytes(&vals);
                         vals.extend(ix.bix.index.include.iter().map(|&i| $row[i].clone()));
                         let size = relsize::index_tuple(&ix.types, &vals, &text);
@@ -2398,7 +2403,7 @@ impl Ddl<'_, '_> {
                         if sort.len() > 1 << 14 {
                             self.ctx.check_now()?;
                         }
-                        ix.keys.push(measure_key(&sort, size));
+                        ix.keys.push(measure_key(&sort, size))?;
                     }
                 }
             };
@@ -2427,7 +2432,7 @@ impl Ddl<'_, '_> {
             (cols, relsize::fixed_index_tuple(&ix.types))
         }).collect();
         let mut key = Vec::new();
-        let mut measure_plain = |ixs: &mut [Ix], row: &[Value]| {
+        let mut measure_plain = |ixs: &mut [Ix], row: &[Value]| -> Result<()> {
             for (ix, (cols, fixed)) in ixs.iter_mut().zip(&keys) {
                 ix.tuples += 1;
                 key.clear();
@@ -2441,20 +2446,18 @@ impl Ddl<'_, '_> {
                     }
                     size.size()
                 });
-                ix.keys.push(measure_key(&key, size));
+                ix.keys.push(measure_key(&key, size))?;
             }
+            Ok(())
         };
         let mut packed_live = None;
         if let Some(given) = rows_in {
             if plain {
                 packed_live = given.live;
                 rows = given.rows.len();
-                for ix in &mut ixs {
-                    ix.keys.reserve(rows);
-                }
                 for (_, row) in given.rows {
                     self.ctx.check()?;
-                    measure_plain(&mut ixs, &row);
+                    measure_plain(&mut ixs, &row)?;
                 }
             } else {
                 for (dkey, mut row) in given.rows {
@@ -2650,16 +2653,32 @@ impl Ddl<'_, '_> {
                         }
                     }
                     if $full && plain {
-                        measure_plain(&mut ixs, &row);
+                        measure_plain(&mut ixs, &row)?;
                     } else {
                         measure_indexes!(dkey, row, tid);
                     }
                 }
             };
         }
+        // (ANALYZE of a table modelled with all its indexes, those on columns and of every row:
+        // the pages are the models', the tuples of each the rows. Counted, none read. A
+        // VACUUM's measure, of no index, wants the rows' xmins.)
+        let counted = !given_done && repack.is_none() && each.is_none() && indexes.is_some()
+            && modelled.is_some() && need.is_some() && ixs.iter().all(|ix| ix.modelled.is_some());
+        if counted {
+            loop {
+                self.ctx.check()?;
+                let n = scan.fill_count(&mut batch, 4096)?;
+                if n == 0 {
+                    break;
+                }
+                rows += n;
+            }
+            ixs.iter_mut().for_each(|ix| ix.tuples = rows);
+        }
         // Ordinary VACUUM never stamps rows or resolves raw TOAST
         // pointers here. Keep both tests outside its row loop.
-        match (given_done, fast, repack.is_some()) {
+        match (given_done || counted, fast, repack.is_some()) {
             (true, _, _) => {}
             (false, true, _) => measure_loop!(true, false),
             (false, false, false) => measure_loop!(false, false),
@@ -2691,8 +2710,9 @@ impl Ddl<'_, '_> {
                 (None, Some(own)) => own.pages(live as u32, &|| self.ctx.check_now())?,
                 (None, None) => match ix.big.take().map(|b| b.pages(t, &ix.bix, self.ctx)) {
                     Some(n) => n.min(i32::MAX as u64) as i32,
+                    None if own => 0,
                     None => {
-                        let (pages, est) = btree_pages_est(&ix.bix, &ix.types, &mut ix.keys);
+                        let (pages, est) = ix.keys.pages(&ix.bix, &ix.types, &|| self.ctx.check_now())?;
                         if ix.bix.index.method == "btree" {
                             crate::exec::sizing::btree_estimated(t.oid, ix.bix.index.oid, est, db);
                         }
@@ -2831,6 +2851,13 @@ impl RowMeasure {
             live,
             estimated: false,
             indexes,
+        }
+    }
+
+    /// The pages of an index that its build measured (`measure_rows_with`'s `own`).
+    pub(super) fn set_pages(&mut self, index: u32, pages: i32) {
+        if let Some(i) = self.indexes.iter_mut().find(|i| i.0 == index) {
+            i.1 = pages;
         }
     }
 

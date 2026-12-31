@@ -123,6 +123,12 @@ impl LitStmt {
         &self.text[l.start..l.end]
     }
 
+    /// A hash of the texts of its literals `fixed`, those a plan kept for its template has as constants (a string, a LIMIT).
+    fn constants(&self, fixed: &[(u32, Box<str>)]) -> u64 {
+        use std::hash::BuildHasher;
+        fixed.iter().fold(0, |h, (k, _)| crate::exec::fasthash::FastState::default().hash_one((h, self.lit_text(*k))))
+    }
+
     /// The value (and type) of literal `k`, negated or not, as its A_Const binds.
     fn value(&self, k: u32, neg: bool) -> Option<(Value, DataType)> {
         let text = self.lit_text(k);
@@ -151,6 +157,8 @@ pub(crate) struct LitPlans {
     map: hashbrown::HashMap<Box<str>, KeyPlans>,
     /// Queries run with a kept plan (tests).
     uses: u64,
+    /// Plans made to be kept (tests).
+    made: u64,
     /// Queries planned from their template's analysis (tests).
     from_values: u64,
 }
@@ -159,6 +167,13 @@ pub(crate) struct LitPlans {
 struct KeyPlans {
     /// Times a plan couldn't be kept for the template: it stops trying after a few.
     failures: u32,
+    /// Plans thrown out one after the other that no query had run, and the queries still to go by before another is made: a
+    /// text that differs each time (a string is no parameter) made a plan of its own each time, at several times the cost of
+    /// planning the query.
+    unused: u32,
+    wait: u32,
+    /// While it waits: what the plans' constants are in its last query (`LitStmt::constants`), and how many in a row had those.
+    last: (u64, u32),
     plans: Vec<Kept>,
     /// When no plan fits every value: the template's analysis its queries are planned from.
     values: Option<Values>,
@@ -182,6 +197,10 @@ struct Values {
 const MAX_KEYS: usize = 256;
 const MAX_PER_KEY: usize = 4;
 const MAX_FAILURES: u32 = 2;
+/// The most queries that go by before a template whose plans went unused gets another (2 to this power).
+const MAX_WAIT: u32 = 8;
+/// So many queries with the same constants one after the other end the wait.
+const AGAIN: u32 = 8;
 
 struct Kept {
     /// The literals it has as constants, with their texts.
@@ -195,6 +214,8 @@ struct Kept {
     unplanned: Option<Arc<Analyzed>>,
     env: Env,
     reads: Watched,
+    /// A query ran it.
+    used: std::cell::Cell<bool>,
 }
 
 /// What a plan read (`SizeRead`), with a watch on each read's relation taken before the
@@ -327,6 +348,10 @@ impl Session {
         self.lit_plans.uses
     }
 
+    pub fn kept_plans_made(&self) -> u64 {
+        self.lit_plans.made
+    }
+
     fn lit_plan(&mut self, p: &Prepared) -> Option<(Arc<BoundQuery>, Vec<Value>)> {
         let l = p.lit.as_deref()?;
         if self.lit_plans.map.get(&l.scan.shape)?.plans.is_empty() {
@@ -345,6 +370,7 @@ impl Session {
             (k.env, k.unplanned) = (was, u);
         }
         let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
+        k.used.set(true);
         let mut vals = Vec::with_capacity(k.params.len());
         for (i, neg, ty) in &k.params {
             let (v, t) = l.value(*i, *neg)?;
@@ -447,6 +473,7 @@ impl Session {
     fn lit_bind(&mut self, generic: &Node, types: Vec<DataType>, path: &crate::catalog::names::RawPath) -> (Option<Bound>, Vec<SizeRead>) {
         let (bound, reads) = crate::sql::literals::recording(|| {
             self.with_ctx_path(&[], Some(path.clone()), |ctx| {
+                let _own = ctx.own_planning();
                 let (bq, unplanned) = analyzed_bound(Binder::new(ctx, types).analyze_statement(generic)?, ctx)?;
                 Ok(Bound { bq, unplanned })
             })
@@ -457,7 +484,10 @@ impl Session {
     /// `u`'s statement planned again, and what the planner read.
     fn lit_replan(&mut self, u: &Analyzed, path: &crate::catalog::names::RawPath) -> (Option<BoundQuery>, Vec<SizeRead>) {
         let (bound, reads) =
-            crate::sql::literals::recording(|| self.with_ctx_path(&[], Some(path.clone()), |ctx| u.plan(ctx)));
+            crate::sql::literals::recording(|| self.with_ctx_path(&[], Some(path.clone()), |ctx| {
+                let _own = ctx.own_planning();
+                u.plan(ctx)
+            }));
         let mut bound = bound.ok().filter(|_| !reads.contains(&SizeRead::Data));
         if let Some(bq) = &mut bound {
             bq.procs.ends = reads.iter().any(|r| matches!(r, SizeRead::End(_)));
@@ -479,15 +509,22 @@ impl Session {
         // (Not the first time the session sees the template: a query sent once isn't bound
         // twice.)
         let full = self.lit_plans.map.len() >= MAX_KEYS;
-        match self.lit_plans.map.get(&l.scan.shape) {
+        match self.lit_plans.map.get_mut(&l.scan.shape) {
             None if !full => {
                 self.lit_plans.map.insert(l.scan.shape.clone(), KeyPlans::default());
                 return;
             }
             Some(kp) if kp.failures >= MAX_FAILURES => return,
+            Some(kp) if kp.wait > 0 => {
+                let s = kp.plans.last().map_or(0, |k| l.constants(&k.fixed));
+                kp.last = (s, if kp.last.0 == s { kp.last.1 + 1 } else { 1 });
+                kp.wait = if kp.last.1 < AGAIN { kp.wait - 1 } else { 0 };
+                return;
+            }
             _ => {}
         }
         let kept = self.lit_make(l, stmt, planned);
+        self.lit_plans.made += 1;
         if self.lit_plans.map.len() >= MAX_KEYS && !self.lit_plans.map.contains_key(&l.scan.shape) {
             self.lit_plans.map.clear();
         }
@@ -496,7 +533,12 @@ impl Session {
             Some(k) => {
                 kp.plans.retain(|o| o.fixed != k.fixed);
                 if kp.plans.len() >= MAX_PER_KEY {
-                    kp.plans.remove(0);
+                    // (One that no query ran goes before one that some did.)
+                    let idle = kp.plans.iter().position(|k| !k.used.get());
+                    kp.plans.remove(idle.unwrap_or(0));
+                    kp.unused = idle.map_or(0, |_| (kp.unused + 1).min(MAX_WAIT));
+                    // (Even: of queries that take turns each has its try.)
+                    kp.wait = (1 << kp.unused) & !1;
                 }
                 kp.plans.push(k);
             }
@@ -558,7 +600,7 @@ impl Session {
         if let Some(r) = named.and_then(|n| self.txn.as_ref()?.borrow().with_catalog(|cat| (cat.version == env.version).then(|| super::plandeps::Reads::of(cat, &bq, n)).flatten())) {
             let _ = bq.reads.set(Arc::new(r));
         }
-        Some(Kept { fixed, params, generic, bq: Arc::new(bq), unplanned, env, reads: Watched::new(reads) })
+        Some(Kept { fixed, params, generic, bq: Arc::new(bq), unplanned, env, reads: Watched::new(reads), used: false.into() })
     }
 
     /// The analysis of a SELECT template whose plan depends on its values (`Values`).
