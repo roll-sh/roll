@@ -83,7 +83,7 @@ fn local(v: &Value) -> Option<&Arc<Local>> {
     if let Value::Large(l) = v { l.local.as_ref() } else { None }
 }
 
-fn beside(v: &Value) -> u64 {
+pub fn beside(v: &Value) -> u64 {
     local(v).map_or(0, |l| l.bytes)
 }
 

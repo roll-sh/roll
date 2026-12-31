@@ -296,6 +296,35 @@ async fn what_is_left_is_left_once_however_often_it_opens() {
     assert_eq!(n.mysql.control.catalog.held("usr_a").unwrap().stored_bytes, 0);
 }
 
+/// Whoever deletes another database has no more than before of what they have written since the last count.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_written_isnt_given_back_by_making_room() {
+    use tenant_control::{Allowance, Limits, Payer};
+    let shared = Shared::new("mysql_made_room");
+    let n = shared.node("a", None).await;
+    let limits = Some(Limits::new(5, 2_000_000, 10));
+    n.mysql.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    n.mysql.control.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let ((_, url), all) = (n.create("a").await, "/v1/mysql/databases");
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a BLOB)").await.unwrap();
+    // (It keeps the database open.)
+    let mut open = n.connect(&url).await.unwrap();
+    open.query_drop("BEGIN").await.unwrap();
+    open.query_drop("SELECT * FROM t").await.unwrap();
+    let rows = |many: u32| format!("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {many} / 2) SELECT CONCAT(RANDOM_BYTES(1000), RANDOM_BYTES(1000)) FROM n");
+    c.query_drop(rows(1_200)).await.unwrap();
+    for _ in 0..2 {
+        let (other, _) = n.create("other").await;
+        n.ok("DELETE", &format!("{all}/{other}"), Value::Null).await;
+        n.ok("DELETE", &format!("{all}/{other}/trash"), Value::Null).await;
+        let e = c.query_drop(rows(1_200)).await.unwrap_err();
+        assert!(matches!(&e, mysql_async::Error::Server(e) if e.code == 1114), "{e}");
+    }
+    c.query_drop(rows(500)).await.unwrap();
+}
+
 /// A client that never lets a database close: what it stores counts all the same, also where nobody set limits or pays for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_that_never_closes_shows_what_it_stores() {

@@ -58,6 +58,8 @@ struct TxState {
     /// Just before it was taken.
     snapshot_at: Option<Instant>,
     writes: Writes,
+    /// They are committed.
+    in_tree: bool,
     /// The memory `writes` takes.
     counted: Counted,
 }
@@ -446,8 +448,15 @@ impl TxInner {
         if saw > self.db.visible() { self.db.stored(saw).await } else { Ok(()) }
     }
 
+    /// What the database gets larger by once this commits: nothing any more if it has.
     pub fn changed_bytes(&self) -> u64 {
-        self.state.lock().writes.row_bytes()
+        let st = self.state.lock();
+        if st.in_tree { 0 } else { st.writes.row_bytes() }
+    }
+
+    /// Its changes count as the database's from here on, though it has them for a moment yet.
+    pub fn is_in_tree(&self) {
+        self.state.lock().in_tree = true;
     }
 
     pub fn spilled(&self) -> u64 {
@@ -581,7 +590,7 @@ impl TxInner {
     async fn write(self: &Arc<Self>, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
-        let more = key.len() + value.size();
+        let more = (key.len() + value.size()) as u64 + writes::beside(&value);
         let bytes = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
@@ -595,7 +604,7 @@ impl TxInner {
             };
             (bytes > options.tx_memory || spills).then_some(bytes as u64)
         };
-        if self.grows.load(Relaxed) && !self.db.has_room(more) {
+        if !self.db.has_room(more, self.grows.load(Relaxed)) {
             return Err(Error::Full);
         }
         let Some(bytes) = bytes else { return Ok(()) };
@@ -1138,7 +1147,7 @@ impl Tx {
                     let rows = from.copied(Copied::for_the_log()).1.into_iter();
                     let rows = rows.filter(|(k, n, _)| !writes::dropped(&drops, k, *n)).map(|(k, _, v)| (k, v)).collect();
                     let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-                    from.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room)
+                    from.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room, &from)
                 };
                 let lsn = all.aside(append).await.expect("a commit broke off")?;
                 let counted = std::mem::take(&mut all.state.lock().counted);
@@ -1158,7 +1167,7 @@ impl Tx {
                 };
                 let (bytes, largest) = all.state.lock().writes.table_bytes();
                 let tables = all.db.write_unversioned(heads, bytes, largest, &drops).await?;
-                Ok((all.db.commit_tables(tables, ranges, &counters).await?, Counted::default()))
+                Ok((all.db.commit_tables(tables, ranges, &counters, &all).await?, Counted::default()))
             })
             .await;
         };
@@ -1166,7 +1175,7 @@ impl Tx {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
             let body = commit.pieces()?;
-            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"))?
+            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"), &tx)?
         };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);

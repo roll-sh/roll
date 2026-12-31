@@ -826,7 +826,9 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
   open database is told how many bytes are left, when it's opened and about every minute, and a statement that comes to that end fails with
   the same error and is undone, whoever else has a transaction open. What is left is the account's: each of its open databases may use
-  it up until they are told again, so several together can go past it, each by as much as was left.
+  it up until they are told again, so several together can go past it, each by as much as was left. A large statement
+  that was refused counts until its transaction is over, or idle for ten minutes: until then others may be refused too early. (Not
+  bound by this, but by what an account may have with its history: a branch that writes over what it shares with its parent. Its size stays.)
 
 ## Bills and the spend cap
 
