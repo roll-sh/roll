@@ -765,6 +765,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(r) = &redis {
         let follow = databases::branch_follows(workspace.clone(), roll_workspace::Kind::Redis);
         r.control.on_branch(Box::new(move |parent, branch| follow(&parent.id, &branch.id)));
+        r.control.copies.halve(listen::held());
+        r.control.copies.accounts(databases::accounts(workspace.clone(), roll_workspace::Kind::Redis));
     }
     if let Some(d) = &databases {
         d.at_home_in(&workspace);
@@ -1811,10 +1813,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             write("ROLL_SERVING_FILE", b"serving\n")?;
             info!("taking connections on the shared listeners");
             // The process before this one is gone by then, or is ended.
-            let room = room.clone();
+            let (room, copies) = (room.clone(), redis.as_ref().map(|r| r.control.copies.clone()));
             tokio::spawn(async move {
                 tokio::time::sleep(supervise::retire_deadline()).await;
                 room.halve(false);
+                if let Some(c) = copies {
+                    c.halve(false);
+                }
             });
         } else {
             code_sql::starting(false);

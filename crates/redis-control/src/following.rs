@@ -5,7 +5,8 @@
 //!
 //! A load that takes its node down with it, or the copy after it, mustn't go around the fleet: each try is
 //! counted before it begins, and waits longer than the one before. After [`TRIES`] that nobody heard the end
-//! of only a client loads the database.
+//! of only a client loads the database. While a copy waits for its turn the try doesn't count: it does again
+//! before the copy begins.
 
 use crate::control::{Control, now, spec_for};
 use crate::store::Store;
@@ -79,11 +80,32 @@ impl Store {
         )? == 1)
     }
 
+    /// The copy that a load is for begins, after it had to wait.
+    fn begins(&self, id: &str) -> anyhow::Result<()> {
+        self.sql().execute("UPDATE redis_following SET tries = tries + 1 WHERE db_id = ?1", [id])?;
+        Ok(())
+    }
+
     /// A try ended, with an error: nothing went down with it.
     fn tried(&self, id: &str) -> anyhow::Result<()> {
         self.sql().execute("UPDATE redis_following SET tries = tries - 1 WHERE db_id = ?1 AND tries > 0", [id])?;
         Ok(())
     }
+}
+
+/// A copy that had to wait is a try again once it begins.
+pub(crate) fn count_copies(control: &Arc<Control>) {
+    let weak = Arc::downgrade(control);
+    control.copies.before_one_begins(move |id| {
+        let control = weak.upgrade();
+        Box::pin(async move {
+            let Some(control) = control.filter(|c| c.in_line.lock().unwrap().remove(&id)) else { return };
+            let counted = tokio::task::spawn_blocking(move || control.store.begins(&id)).await;
+            if let Ok(Err(e)) = counted {
+                tracing::warn!(error = %e, "a redis database's copy couldn't be counted before it began");
+            }
+        })
+    });
 }
 
 /// Look every now and then, for as long as there's a control plane.
@@ -124,13 +146,23 @@ impl Control {
                 continue;
             }
             any = true;
-            // (Never yet: the day counts from when it was first seen here.)
-            let heard = psync::heard_ms(&db).map_or(row.map_or(now, |r| r.heard), |ms| ms as i64 / 1000);
+            let waits = psync::waits(&db);
+            if waits && row.is_some_and(|r| r.tries > 0) && self.in_line.lock().unwrap().insert(db.id.clone()) {
+                self.store.tried(&db.id)?;
+            }
+            let heard = match psync::heard_ms(&db) {
+                // (In line it's not without its primary.)
+                _ if waits => now,
+                Some(ms) => ms as i64 / 1000,
+                // (Never yet: the day counts from when it was first seen here.)
+                None => row.map_or(now, |r| r.heard),
+            };
             let well = psync::went_well(&db);
             if row.is_none_or(|r| heard >= r.heard + HEARD_S || well && r.waits > 0) {
                 self.store.follows(&db.id, heard, well)?;
             }
         }
+        self.in_line.lock().unwrap().retain(|id| self.node.get_loaded(id).is_some());
         for row in listed.into_values() {
             any = true;
             if row.next <= now && row.tries < TRIES && now < row.heard + WITHOUT_S && self.may_load(&row.id).await {

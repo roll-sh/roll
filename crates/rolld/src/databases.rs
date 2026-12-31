@@ -119,6 +119,14 @@ fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
     })
 }
 
+/// Whose a database of `kind` is: the account of the project it's at home in.
+pub fn accounts(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str) -> Option<String> + Send + Sync {
+    move |id| {
+        let project = ws.home_of(kind, id).ok().flatten()?;
+        account_of(&ws, &project).ok().flatten()
+    }
+}
+
 /// Who hears of what an account's databases do: the person, or the org's owners and admins who can sign in.
 fn people_of(ws: &Workspace, account: &str) -> Result<Vec<String>, String> {
     use roll_workspace::{Actor, orgs::OrgRole};

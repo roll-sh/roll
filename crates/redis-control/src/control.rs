@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -59,6 +59,9 @@ pub struct RedisConfig {
     /// Seals whom a database follows (`REPLICAOF`). Without it that isn't kept, and following ends with
     /// the database's stay on a node.
     pub keys: Option<roll_keyring::DeploymentKeys>,
+    /// The memory that copies of servers outside may take while they're made, all of them on this node
+    /// together ([`redis_server::copies`]).
+    pub copies_mb: usize,
     pub defaults: Defaults,
     pub pricing: Pricing,
 }
@@ -107,6 +110,7 @@ impl RedisConfig {
             handoff_spread: Duration::from_secs(2),
             public_only: false,
             keys: None,
+            copies_mb: 2048,
             defaults: Defaults {
                 max_memory_mb: 256,
                 eviction_policy: "noeviction".into(),
@@ -129,6 +133,10 @@ impl RedisConfig {
 pub struct Control {
     pub cfg: RedisConfig,
     pub store: Arc<Store>,
+    /// Copies of servers outside take turns in it.
+    pub copies: Arc<redis_server::copies::Copies>,
+    /// Databases whose copy waits for its turn: loading them went well so far ([`crate::following`]).
+    pub(crate) in_line: Mutex<HashSet<String>>,
     pub node: Arc<Node>,
     pub shipper: Arc<Shipper>,
     /// The fleet this node is part of ([`Control::join`]); none on a node of its own.
@@ -263,6 +271,7 @@ impl Control {
         let store = Arc::new(store);
         let seal = cfg.keys.as_ref().map(|k| Arc::new(crate::seal::Sealer::new(k)) as Arc<dyn redis_server::follows::Seal>);
         let shipper = Shipper::start(&cfg.node_name, objects, ShipperConfig { flush_interval: cfg.flush_interval, codec: Some(Arc::new(redis_server::RdbCodec)), seal, ..Default::default() }).await?;
+        let copies = redis_server::copies::Copies::new(cfg.copies_mb << 20);
         let node = Node::new(
             Arc::new(StoreCatalog(store.clone())),
             Some(shipper.clone()),
@@ -271,10 +280,12 @@ impl Control {
                 domain: cfg.domain.clone(),
                 handoff_spread: cfg.handoff_spread,
                 public_only: cfg.public_only,
+                copies: Some(copies.clone()),
                 ..Default::default()
             },
         );
-        let control = Arc::new(Self { cfg, store, node, shipper, cluster: Default::default(), on_branch: Default::default() });
+        let control = Arc::new(Self { cfg, store, node, shipper, copies, cluster: Default::default(), on_branch: Default::default(), in_line: Default::default() });
+        crate::following::count_copies(&control);
         control.clone().start_metering();
         let weak = Arc::downgrade(&control);
         tokio::spawn(async move {

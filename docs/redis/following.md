@@ -26,6 +26,10 @@ roll without stopping it.
   the database keeps what it has, and `INFO replication` says why (`master_sync_refused:…`). Raise the
   database's memory, or make room on the old server. It asks again after a minute, then less and less often,
   up to an hour apart; the same `REPLICAOF` once more asks at once.
+- **Copies take turns** when many databases want one at once, after a release, say. `INFO replication` says
+  so then (`master_sync_waits:…`), and the database has what it had. While others wait, your server has to send
+  at least 1 MB a second over a minute, or its copy begins again later; half of that is enough the next
+  time, and a quarter after that.
 - **What comes later has to fit, too.** If your server grows more than an eighth over the memory your database
   may have, the link ends in the same way, and what the database has by then can still be read. A replica
   removes no keys to make room, whatever its eviction policy: that begins with `REPLICAOF NO ONE`.

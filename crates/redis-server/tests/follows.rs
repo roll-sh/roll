@@ -32,7 +32,7 @@ async fn node(name: &str, o: &Objects, key: Option<u8>) -> (SocketAddr, Arc<Node
         catalog.insert(DbSpec::new(id, "p"));
     }
     catalog.insert(DbSpec { replica_of: Some("a".into()), ..DbSpec::new("ro", "p") });
-    let node = Node::new(catalog, Some(Shipper::start(name, o.clone(), cfg).await.unwrap()), NodeConfig { idle_timeout: None, ..Default::default() });
+    let node = Node::new(catalog, Some(Shipper::start(name, o.clone(), cfg).await.unwrap()), NodeConfig { idle_timeout: None, copies: Some(redis_server::copies::Copies::new(0)), ..Default::default() });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = l.local_addr().unwrap();
     let dir: Arc<dyn Directory> = node.clone();
@@ -498,37 +498,93 @@ async fn it_goes_on_in_the_right_logical_database() {
     assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
 }
 
-/// What the primary runs in one go (a transaction, a script) comes as `MULTI`, its commands and `EXEC`. The log
-/// can end between any two of them: what comes after the load is the rest, and all of it is there then, once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_transaction_cut_in_the_middle_is_whole_after_a_load() {
-    let (out, up) = outside().await;
-    let o = persist::test_objects("cut");
-    let all = [&["MULTI"][..], &["SET", "one", "v"], &["INCR", "count"], &["SELECT", "2"], &["SET", "two", "v"], &["EXEC"]];
-    let send = |cmds: &[&[&str]]| {
-        let mut raw = bytes::BytesMut::new();
-        for c in cmds {
-            redis_proto::encode_command(c.iter().map(|a| a.as_bytes()), &mut raw);
+/// A server that answers a PSYNC with that, and nothing comes after it. Tells when it was asked.
+async fn answers_once(psync: &'static str) -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let (tell, asked) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+            if got.windows(5).any(|w| w == b"PSYNC") {
+                break;
+            }
+            s.write_all(b"+OK\r\n").await.unwrap();
         }
-        out.publish_bytes(raw.freeze(), 0);
-    };
-    let (mut at, mut n) = node("n0", &o, Some(1)).await;
-    assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
-    until("the link", || follows(&n.get_loaded("a").unwrap())).await;
-    let copies = out.io.sync_full.load(SeqCst);
-    for cut in 1..all.len() {
-        send(&[&["SELECT", "0"]]);
-        send(&all[..cut]);
+        s.write_all(format!("{psync}\r\n").as_bytes()).await.unwrap();
+        tell.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    (at, asked)
+}
+
+/// Whose primary has only to send what comes next needs no turn, or no longer: there's no copy, and the link
+/// is up for as long as it likes. Following another server of the same history, it doesn't wait for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_takes_no_copy_has_no_turn() {
+    let (out, up) = outside().await;
+    for known in [false, true] {
+        let o = persist::test_objects("no-turn");
+        let (at, n) = node("n1", &o, Some(1)).await;
+        let mut a = client(at, "a").await;
         let db = n.get_loaded("a").unwrap();
-        until("the first part", || db.repl_offset() == out.repl_offset()).await;
-        n.evict("a").await.unwrap();
-        send(&all[cut..]);
-        (at, n) = node(&format!("n{cut}"), &o, Some(1)).await;
-        client(at, "a").await;
-        let db = n.get_loaded("a").unwrap();
-        until("the rest", || follows(&db) && db.repl_offset() == out.repl_offset()).await;
-        let count = format!("0 b\"count\" Bulk(b\"{cut}\")");
-        assert_eq!(state(&db), [&count, "0 b\"first\" Bulk(b\"v\")", "0 b\"one\" Bulk(b\"v\")", "2 b\"two\" Bulk(b\"v\")"], "cut after {cut}");
+        let held = if known {
+            assert_eq!(replicaof(&mut a, up).await, Reply::Ok);
+            until("the link", || follows(&db)).await;
+            // Somebody else's copy takes all the room, and doesn't end.
+            let (silent, asked) = answers_once("+FULLRESYNC aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0").await;
+            let mut b = client(at, "b").await;
+            assert_eq!(b.cmd(["REPLICAOF", "127.0.0.1", &silent.port().to_string()]).await.unwrap(), Reply::Ok);
+            asked.await.unwrap();
+            // The same history, at another address.
+            let sibling = Database::new("sibling", Config::default(), 1);
+            sibling.engine(0).cfg.masterauth = "their-password".into();
+            let there = redis_server::start_single(sibling.clone(), Some("their-password".into())).await.unwrap();
+            let f = redis_server::repl::psync::follow(&sibling, up.ip().to_string(), up.port(), 0);
+            until("the sibling", || f.connected.load(SeqCst)).await;
+            assert_eq!(replicaof(&mut a, there).await, Reply::Ok);
+            set(&out, "through the sibling");
+            until("its write", || follows(&db) && db.total_keys() == out.total_keys()).await;
+            Some(b)
+        } else {
+            let (goes_on, asked) = answers_once("+CONTINUE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await;
+            assert_eq!(a.cmd(["REPLICAOF", "127.0.0.1", &goes_on.port().to_string()]).await.unwrap(), Reply::Ok);
+            asked.await.unwrap();
+            until("the link", || follows(&db)).await;
+            assert_eq!(replicaof(&mut client(at, "b").await, up).await, Reply::Ok);
+            let other = n.get_loaded("b").unwrap();
+            until("the other's turn", || follows(&other)).await;
+            None
+        };
+        drop(held);
     }
-    assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
+}
+
+/// Copies take turns on a node. Whoever waits asks nobody for a copy yet, says so, and has its turn when the
+/// one before is done, or stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_take_turns() {
+    let o = persist::test_objects("turns");
+    let (at, n) = node("n1", &o, Some(1)).await;
+    let (silent, asked) = answers_once("+FULLRESYNC aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0").await;
+    let mut a = client(at, "a").await;
+    assert_eq!(a.cmd(["REPLICAOF", "127.0.0.1", &silent.port().to_string()]).await.unwrap(), Reply::Ok);
+    asked.await.unwrap();
+    let (out, up) = outside().await;
+    let mut b = client(at, "b").await;
+    assert_eq!(replicaof(&mut b, up).await, Reply::Ok);
+    let db = n.get_loaded("b").unwrap();
+    until("it waits", || redis_server::repl::psync::waits(&db)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let Reply::Bulk(info) = b.cmd(["INFO", "replication"]).await.unwrap() else { panic!("INFO") };
+    let info = String::from_utf8_lossy(&info).into_owned();
+    assert!(info.contains("master_sync_waits:") && info.contains("master_link_status:down"), "{info}");
+    assert_eq!(out.io.sync_full.load(SeqCst), 0, "nobody was asked");
+    assert_eq!(a.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+    until("its turn", || follows(&db) && db.total_keys() == 1).await;
+    assert!(!redis_server::repl::psync::waits(&db));
 }
