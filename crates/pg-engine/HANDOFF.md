@@ -51745,6 +51745,12 @@ their literals with that; not those of a function's body merged into it, a view'
 **A DO block reads its literals for itself** (`Interp::of_this_run`, a364, 2027-01-01; found by rv-a368-4). Its plans were kept by its text (`PLANS`), so a block sent again after a SET of DateStyle or TimeZone stored the dates the first one had read. A plan whose binding
 read a literal by the clock or a setting (`datetime::read_by_session`) is its run's now, where it is found again whatever the block sets, as 18.6 reads a literal once. Other plans are shared between blocks of the same text as before. Test: golden a364_do_literals.
 
+**An ALTER TABLE that rewrites goes row by row past maintenance_work_mem** (`Ddl::rewrite_streamed`, a364, 2026-12-31). It held the table twice, decoded, with every index entry: 4 to 5 million rows of about 70 bytes
+took an engine with 2 GB down. Up to maintenance_work_mem of rows, and where the heap is modelled (400,000 row versions), nothing has changed. Past it the scan that began before the old heap went is read on while the new
+rows are written, each as it comes; a heap too big to model lies in key order, so nothing is sorted. Where only a column no index has changes, the rows keep their ids and the indexes stay (`begin_heap_replacement`), as before; else
+the indexes are built from the new heap, what they fail with after what a row fails with, as reindex_relation does. The builds' measures, of an index ALTER COLUMN TYPE makes again too, are the end of the ALTER's (`RewrittenRows::measure`); where the indexes stayed, it reads the table once more. Test: `tests/rewrite_rows.rs`, 14 ALTERs
+held and streamed. **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their rows.
+
 **A materialized view's rows aren't held past maintenance_work_mem** (a364, 2026-12-31). REFRESH and CREATE MATERIALIZED VIEW collected the whole result: at 10 million rows of about 70 bytes they took an engine
 with 2 GB down (18.6: 13 MB). CREATE streams its rows as CREATE TABLE AS does (`stream_new_rows`). REFRESH can't: a function in its query may read the view's old rows, and new ones have the same storage. Its rows wait for the
 query's end in memory up to maintenance_work_mem, in a file past it (`exec::heldrows`), and are streamed out of that; those that fit go the way they went. The file (`exec::blockfile`, LZ4) stands for none of PostgreSQL's temporary files:

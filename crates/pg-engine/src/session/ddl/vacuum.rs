@@ -1717,7 +1717,7 @@ impl Ddl<'_, '_> {
                 let ix = crate::catalog::Index { unique: b.index.unique && b.index.valid, ..(*b.index).clone() };
                 let built = self.build_index_from(t, &ix, given.as_ref())?;
                 match (&mut measured, built) {
-                    (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
+                    (Some(m), Some(ix)) if !ix.estimated => m.indexes.extend(ix.indexes),
                     _ => measured = None,
                 }
             }
@@ -2075,10 +2075,19 @@ impl Ddl<'_, '_> {
                 crate::exec::sizing::index_built(t, index.oid, crate::exec::sizing::models_build(&index.method), None, self.ctx)?;
             }
             let given = rows.is_some();
-            let m = self.measure_rows_from(t, Some(None), None, false, rows, None)?.expect("a measure");
+            let (measure, rows) = match rows {
+                Some(r) if r.rows.is_empty() => (r.measure.and_then(|m| m.of(indexes)), None),
+                rows => (None, rows),
+            };
+            let m = match measure {
+                Some(m) => m,
+                None => self.measure_rows_from(t, Some(None), None, false, rows, None)?.expect("a measure"),
+            };
             // (Debug builds measure the rows as stored too: the given rows' measure is the scan's.)
             if cfg!(debug_assertions) && given {
-                let scanned = self.measure_rows(t, Some(None))?;
+                let mut scanned = self.measure_rows(t, Some(None))?;
+                let place = |i: &(u32, i32, f64)| m.indexes.iter().position(|x| x.0 == i.0);
+                scanned.indexes.sort_by_key(place);
                 assert_eq!(scanned, m, "the measure of {}'s rows as given and as stored", t.name);
             }
             self.store_table_measure(t, m)
@@ -2859,6 +2868,25 @@ impl RowMeasure {
         if let Some(i) = self.indexes.iter_mut().find(|i| i.0 == index) {
             i.1 = pages;
         }
+    }
+
+    /// The measure `all`, of builds over the same rows, with `m`'s index.
+    pub(super) fn add(all: &mut Option<RowMeasure>, m: &RowMeasure) {
+        let Some(all) = all else {
+            *all = Some(m.clone());
+            return;
+        };
+        if all.estimated && !m.estimated {
+            (all.live, all.estimated) = (m.live, false);
+        }
+        all.indexes.retain(|i| m.indexes.iter().all(|x| x.0 != i.0));
+        all.indexes.extend_from_slice(&m.indexes);
+    }
+
+    /// The measure when it has all of `indexes`, of those alone, and of the heap's rows.
+    pub(super) fn of(self, indexes: &[crate::catalog::Index]) -> Option<RowMeasure> {
+        let found: Option<Vec<_>> = indexes.iter().map(|ix| self.indexes.iter().find(|m| m.0 == ix.oid).copied()).collect();
+        found.filter(|_| !self.estimated).map(|indexes| RowMeasure { indexes, ..self })
     }
 
     /// `new`, its heap's pages the estimate when `estimated` (`measure_rows_with`'s).

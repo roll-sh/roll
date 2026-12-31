@@ -5080,6 +5080,9 @@ fn index_entries_checked(
 #[doc(hidden)]
 pub static CTAS_STORED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Tables an ALTER rewrote row by row (`Ddl::rewrite_streamed`; tests).
+pub static REWRITES_STREAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// INSERT … SELECT statements whose unique checks `FreshUnique` answered (tests).
 #[doc(hidden)]
 pub static SELECT_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
