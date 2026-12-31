@@ -14079,6 +14079,54 @@ async fn files_go_to_and_from_an_instance() {
     assert!(trail.to_string().contains("audit.files.written") && trail.to_string().contains("audit.files.read"), "{trail}");
 }
 
+/// What takes a while to arrive (an archive, files for an instance or a sandbox) is asked about once
+/// more when it's there (`roll_auth::stay::still`): refused, nothing of it goes anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whats_sent_does_nothing_once_its_sender_may_not() {
+    use roll_auth::stay::{LetIn, LongRequest, Question, Said, Stays, Still, StillIn};
+    struct Says(Mutex<Still>);
+    impl StillIn for Says {
+        fn still_in<'a>(&'a self, _: &'a Question) -> roll_auth::BoxFuture<'a, Result<Said<'a>, String>> {
+            Box::pin(async { Ok(Said::Answer(LetIn::Yes)) })
+        }
+        fn still_lets_in<'a>(&'a self, _: &'a LongRequest, _: i64) -> roll_auth::BoxFuture<'a, Result<Still, String>> {
+            let answer = self.0.lock().clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80, "min_instances": 1})).await;
+    let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
+    get_until(&w.api, &env, |e| e["state"] == "running").await;
+    let (st, sbx) = call(&w.api, "POST", &format!("{env}/sandboxes"), Some(json!({"ttl_s": 600}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{sbx}");
+    let says = Arc::new(Says(Mutex::new(Still::Yes(None))));
+    let scope = serde_json::from_value(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow", "admin": "allow", "reveal": "allow" } }])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
+    let gated = w.api.clone().layer(axum::middleware::from_fn_with_state(Stays::new(says.clone(), roll_auth::stay::EVERY), roll_auth::stay::watch)).layer(axum::Extension(grant)).layer(axum::Extension(roll_auth::Operator));
+    let send = async |method: &str, uri: &str, kind: &str, bytes: &'static str| {
+        let req = Request::builder().method(method).uri(uri).header("content-type", kind).body(Body::from(bytes)).unwrap();
+        gated.clone().oneshot(req).await.unwrap().status()
+    };
+    let read = async |uri: &str| {
+        let r = w.api.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        r.into_body().collect().await.unwrap().to_bytes()
+    };
+    let files = format!("{env}/files?path=/data");
+    let file = format!("{env}/sandboxes/{}/files?path=/tmp/in", sbx["id"].as_str().unwrap());
+    let deploys = format!("{env}/deploys");
+    let count = async || call(&w.api, "GET", &deploys, None).await.1.as_array().unwrap().len();
+    let before = count().await;
+    assert_eq!((send("PUT", &files, "application/x-tar", "first").await, send("PUT", &file, "text/plain", "first").await), (StatusCode::OK, StatusCode::OK));
+    for (answer, status) in [(Still::Gone, StatusCode::UNAUTHORIZED), (Still::NotThis, StatusCode::FORBIDDEN)] {
+        *says.0.lock() = answer;
+        assert_eq!(send("PUT", &files, "application/x-tar", "second").await, status);
+        assert_eq!(send("PUT", &file, "text/plain", "second").await, status);
+        assert_eq!(send("POST", &deploys, "application/gzip", "second").await, status);
+    }
+    assert_eq!((read(&files).await, read(&file).await, count().await), ("first".into(), "first".into(), before));
+}
+
 /// A public Git host (read-only, in memory): what a `git` source fetches from.
 #[derive(Default)]
 struct GitHost {
@@ -15934,6 +15982,8 @@ async fn a_service_beside_one_with_keys_moves_with_their_ca() {
     *vault.1.lock() = "FAKECA2".into();
     let v3 = vault.clone();
     w.restart_on(move |d| d.secrets = v3, |_| {}).await;
+    // (Whoever comes first takes the service here; `ca` only looks at it.)
+    active(&w).await;
     let trusts = ca(&w).await;
     assert!(trusts.contains("FAKECA2"), "{trusts}");
     let e = get_until(&w.api, &staging(&beside), |e| e["active"]["id"].is_string() && e["active"]["id"] != was).await;

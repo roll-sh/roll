@@ -157,7 +157,7 @@ impl Apps {
         let _ = wr.shutdown().await;
         match over.why() {
             Some(why) => crate::open::say(&mut tx, None, why).await,
-            None => drop(tx.send(Message::Close(None)).await),
+            None => over.last(tx.send(Message::Close(None))).await,
         }
         drop(lease);
     }
