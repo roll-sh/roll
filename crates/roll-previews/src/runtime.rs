@@ -6623,7 +6623,7 @@ mod tests {
             }
         });
 
-        let (_, other) = two_nodes(&store, &row.id, up).await;
+        let (_, other, _) = two_nodes(&store, &row.id, up, None).await;
         let token = store.access(&row.id).unwrap().unwrap().token;
         let ask = |addr: SocketAddr, host: &'static str, path: String| {
             let cookie = format!("roll_access_{}={token}", row.id);
@@ -6657,14 +6657,18 @@ mod tests {
     /// Two nodes on one previews database: `preview`'s lease on its preferred node (where
     /// rebalancing leaves it), whose runtime runs its `web` at `up`, each node's API behind
     /// `route` and `accept_forwarded` as rolld serves it. The holder's address and the other's.
-    async fn two_nodes(store: &Arc<Store>, preview: &str, up: SocketAddr) -> (SocketAddr, SocketAddr) {
+    async fn two_nodes(store: &Arc<Store>, preview: &str, up: SocketAddr, container: Option<&str>) -> (SocketAddr, SocketAddr, Arc<roll_cluster::Cluster>) {
         use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
         let listeners = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
         let backend = MemoryStore::new();
         let nodes: Vec<Arc<Cluster>> = ["a", "b"]
             .iter()
             .zip(&listeners)
-            .map(|(id, l)| Cluster::join(Box::new(Memory::new(backend.clone())), ClusterConfig::for_tests(*id, format!("http://{}", l.local_addr().unwrap()), "0123456789abcdef0123")).unwrap())
+            .map(|(id, l)| {
+                let mut c = ClusterConfig::for_tests(*id, format!("http://{}", l.local_addr().unwrap()), "0123456789abcdef0123");
+                c.handoff_timeout = Duration::from_secs(20);
+                Cluster::join(Box::new(Memory::new(backend.clone())), c).unwrap()
+            })
             .collect();
         let end = Instant::now() + Duration::from_secs(10);
         while nodes.iter().any(|n| n.nodes().len() < 2) && Instant::now() < end {
@@ -6680,6 +6684,7 @@ mod tests {
             rt.set_cluster(node.clone());
             if i == holder {
                 rt.pretend_running(preview, "web", up);
+                *rt.live(preview, "web").container.lock() = container.map(str::to_string);
             }
             let app = axum::Router::new()
                 .fallback(|| async { "api" })
@@ -6688,7 +6693,7 @@ mod tests {
             addrs.push(l.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         }
-        (addrs[holder], addrs[other])
+        (addrs[holder], addrs[other], nodes[holder].clone())
     }
 
     /// A visitor's request that reaches the node that doesn't hold the preview gets in, forwarded
@@ -6745,7 +6750,7 @@ mod tests {
                 });
             }
         });
-        let (_, other) = two_nodes(&store, &row.id, up).await;
+        let (_, other, _) = two_nodes(&store, &row.id, up, None).await;
         let token = store.access(&row.id).unwrap().unwrap().token;
         let post = |path: &'static str| {
             let cookie = format!("roll_access_{}={token}", row.id);
@@ -6770,6 +6775,80 @@ mod tests {
         let out = post("/busy").await;
         assert!(out.starts_with("HTTP/1.1 503") && !out.to_ascii_lowercase().contains("x-roll-code-unavailable"), "the app's 503 is the app's: {out}");
         assert_eq!(sent("/busy").len(), 1, "a write the app answered isn't sent again");
+    }
+
+    /// An answer that is still on its way to a visitor on another node when the preview's holder
+    /// stops: the preview moves at once, and the holder leaves only once the answer is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_holder_that_stops_stays_for_the_answer_it_sends() {
+        if !std::process::Command::new("docker").arg("info").output().is_ok_and(|o| o.status.success()) {
+            assert!(std::env::var_os("ROLL_CODE_DOCKER_REQUIRED").is_none(), "docker isn't available");
+            eprintln!("skipped: docker isn't available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: false,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        // Its container, which cuts what it sends when it's stopped: half of its answer, and the other half five seconds later.
+        let docker = async |args: &[&str]| {
+            let o = tokio::process::Command::new("docker").args(args).output().await.unwrap();
+            assert!(o.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let name = super::container_name("web-pr1-shop");
+        code_preview::docker::remove(&name).await;
+        let slow = r#"mkdir -p /tmp/w/cgi-bin; printf '#!/bin/sh\necho "Content-Length: 10"; echo; printf first; sleep 5; printf " last"\n' > /tmp/w/cgi-bin/slow; chmod +x /tmp/w/cgi-bin/slow; httpd -f -p 8080 -h /tmp/w"#;
+        docker(&["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::8080", "busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec", "sh", "-c", slow]).await;
+        let up: SocketAddr = docker(&["port", &name, "8080/tcp"]).await.lines().next().unwrap().parse().unwrap();
+        while !super::answers(up).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (_, other, holder) = two_nodes(&store, &row.id, up, Some(&name)).await;
+        let token = store.access(&row.id).unwrap().unwrap().token;
+        let mut visitor = tokio::net::TcpStream::connect(other).await.unwrap();
+        visitor.write_all(format!("GET /cgi-bin/slow HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nCookie: roll_access_{}={token}\r\nConnection: close\r\n\r\n", row.id).as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        while !got.windows(5).any(|w| w == b"first") {
+            let n = tokio::time::timeout(Duration::from_secs(20), visitor.read_buf(&mut got)).await.expect("the first half").unwrap();
+            assert!(n > 0, "{}", String::from_utf8_lossy(&got));
+        }
+
+        let key = crate::engine::preview_key(&row.id);
+        let mut drain = tokio::spawn({
+            let holder = holder.clone();
+            async move { holder.drain(Duration::from_secs(20)).await }
+        });
+        let began = Instant::now();
+        while holder.owns(&key) {
+            assert!(began.elapsed() < Duration::from_secs(10), "the preview moves at once");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut drain).await.is_err(), "it left with half an answer sent");
+        visitor.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(b"last"), "{}", String::from_utf8_lossy(&got));
+        tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves once the answer is sent").unwrap();
+        while code_preview::docker::running(&name).await {
+            assert!(began.elapsed() < Duration::from_secs(18), "the container stops once the answer is sent");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// An app's own `roll` entries in its `Server-Timing` (another visitor's line's id, echoed)
