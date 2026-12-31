@@ -1455,11 +1455,17 @@ impl Session {
     // -- answers made here
 
     /// A result of rows the engine made up: SHOW and its like.
-    pub(crate) fn table<'s>(&'s mut self, columns: &'s [Column], mut rows: Vec<Row>, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
+    pub(crate) fn table<'s>(&'s mut self, columns: &'s [Column], rows: Vec<Row>, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
+        self.table_of(columns, std::iter::once(rows), more, sink)
+    }
+
+    /// The same of rows that are made some at a time, once those before are on their way.
+    pub(crate) fn table_of<'s>(&'s mut self, columns: &'s [Column], parts: impl Iterator<Item = Vec<Row>> + Send + 's, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
         Box::pin(async move {
             // What the server says of itself is in utf8mb4, and is sent in what the client reads.
             let results = self.vars.results().filter(|c| c.charset() != Charset::Binary);
             let mut columns = columns.to_vec();
+            let mut converts = Vec::new();
             if let Some(to) = results.filter(|to| *to != Collation::DEFAULT) {
                 for (n, c) in columns.iter_mut().enumerate().filter(|(_, c)| c.collation == Collation::DEFAULT.id()) {
                     (c.collation, c.ty.collation) = (to.id(), to);
@@ -1467,18 +1473,24 @@ impl Session {
                         continue;
                     }
                     c.length = c.length / Charset::Utf8mb4.max_len() * to.charset().max_len();
-                    for r in &mut rows {
-                        if let Value::Bytes(b) = &r[n] {
-                            r[n] = Value::bytes(Charset::Utf8mb4.convert(b, to.charset()).0);
-                        }
-                    }
+                    converts.push((n, to.charset()));
                 }
             }
             sink.columns(&columns).await?;
-            self.found_rows = rows.len() as u64;
+            self.found_rows = 0;
             self.row_count = -1;
-            for part in rows.chunks(crate::exec::BATCH) {
-                sink.rows(part).await?;
+            for mut rows in parts {
+                for r in &mut rows {
+                    for (n, to) in &converts {
+                        if let Value::Bytes(b) = &r[*n] {
+                            r[*n] = Value::bytes(Charset::Utf8mb4.convert(b, *to).0);
+                        }
+                    }
+                }
+                self.found_rows += rows.len() as u64;
+                for part in rows.chunks(crate::exec::BATCH) {
+                    sink.rows(part).await?;
+                }
             }
             sink.done(&self.done(more)).await
         })

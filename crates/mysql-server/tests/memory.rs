@@ -699,6 +699,44 @@ mod given_back {
         });
     }
 
+    /// The node has nothing left for anybody. Whoever is connected sees what runs, whether their session is asleep or not, and ends it.
+    #[test]
+    fn on_a_full_node_what_runs_can_be_seen_and_ended() {
+        alone(async {
+            let memory = Budget::for_plans(Share { node: 64 * MB, owner: 32 * MB, database: 32 * MB }, 16 * MB);
+            let addr = super::real(Config { turn: Duration::ZERO, memory: memory.clone(), sleep_after: Duration::from_millis(300), ..quick() }).await;
+            let mut awake = Client::connect(addr, "app.my-1").await;
+            let mut asleep = Client::connect(addr, "app.my-1").await;
+            asleep.query("SELECT 1").await.unwrap();
+            let mut long = Vec::new();
+            for _ in 0..4 {
+                let mut c = Client::connect(addr, "app.my-1").await;
+                let id = c.query("SELECT CONNECTION_ID()").await.unwrap()[0].clone();
+                c.command(format!("\x03SELECT SLEEP(100), '{}'", "x".repeat(200_000)).as_bytes()).await;
+                long.push((id, c));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut others = memory.nothing(&budget::Who::new("others", "others"));
+            others.must_grow(64 * MB);
+            for (who, c) in [("awake", &mut awake), ("asleep", &mut asleep)] {
+                for sql in ["SHOW PROCESSLIST", "SHOW FULL PROCESSLIST"] {
+                    let began = Instant::now();
+                    c.command(format!("\x03{sql}").as_bytes()).await;
+                    let said = c.result().await;
+                    assert!(said.iter().all(|p| p[0] != 0xff), "{who}: {sql}: {:?}", said.last().map(|e| error(e)));
+                    let seen = |p: &&Vec<u8>| p.windows(17).any(|w| w == b"SELECT SLEEP(100)");
+                    assert_eq!(said.iter().filter(seen).count(), 4, "{who}: {sql}");
+                    assert!(began.elapsed() < Duration::from_secs(5), "{who}: {sql}: {:?}", began.elapsed());
+                }
+            }
+            for (n, (id, mut c)) in long.into_iter().enumerate() {
+                awake.query(&format!("KILL {} {id}", ["QUERY", "CONNECTION"][n % 2])).await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), c.recv()).await.expect("it was ended");
+            }
+            drop(others);
+        });
+    }
+
     /// Changes that were made one after the other in open transactions, each while there was still room.
     #[test]
     fn a_full_database_can_still_commit_and_roll_back() {

@@ -495,6 +495,13 @@ rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, th
 for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
 counts for both, down to 32 MB, which any database has.
 
+- **A small statement has room beside large ones of the same owner.** Whoever holds much can fill half of the node; what takes at most half a
+  megabyte goes on up to seven eighths of it, 7.8 MB for all such of an owner together. The last eighth is for owners who hold next to nothing.
+- **`SHOW PROCESSLIST` and `KILL` get in always**, whoever's memory is full, on a connection that is there. Of lists that is so for 16 at a time of a
+  database; one more is asked whether there is room. While memory is short, `FULL` shows 4,096
+  characters of each statement. A list is read as it's sent. `information_schema.processlist` waits for room like any query, and so
+  may the login of a user made in SQL: the owner's own users, and the dashboard, have a little kept for them.
+
 **Before a password is checked** a client is a stranger, and has this (`mysql_server::Config`, `logins.rs`):
 
 | | |
