@@ -70,6 +70,9 @@ if [ "$marker" != 10002 ]; then
   exit 1
 fi
 echo "$image runs its daemon and its agents as two users"
+# Names of the machine itself need no name server: a dev server's `app.localhost` too.
+docker exec --user 10002 "$name" sh -ec 'for n in localhost app.localhost "$(hostname)"; do getent hosts "$n" >/dev/null || { echo "$n does not resolve" >&2; exit 1; }; done'
+echo "$image resolves localhost"
 # What an agent runs can compile and link, as the user it runs as.
 docker exec --user 10002 -w /tmp "$name" sh -ec \
   'echo "int main(void) { return 0; }" > ok.c; cc -o ok ok.c; ./ok; ld --version | grep -q mold; command -v cargo c++ cmake pkg-config >/dev/null'

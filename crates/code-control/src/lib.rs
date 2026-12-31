@@ -756,6 +756,8 @@ pub struct Code {
     pub(crate) duties: cluster::Duties,
     /// One memory budget for every git request this node serves.
     pub git_budget: code_git::MemoryBudget,
+    /// What git reads ask for, while it's on its way.
+    pub git_arrivals: code_git::Arrivals,
     /// In which packs ask the database ([`git::GitAdapter`]).
     pub(crate) git_turns: code_sql::Turns,
     clone_packs: clone_packs::Jobs,
@@ -872,9 +874,11 @@ impl Code {
         kept::seal_at_rest(&db, ai.sealer.as_ref())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&db, ai.sealer.as_ref());
+        // An eighth of git's memory is for requests on their way.
+        let arriving = config.git_memory_budget_bytes / 8;
         let git_budget = code_git::ServerConfig {
-            memory_budget_bytes: config.git_memory_budget_bytes,
-            max_request_memory_bytes: config.git_max_request_memory_bytes,
+            memory_budget_bytes: config.git_memory_budget_bytes - arriving,
+            max_request_memory_bytes: Some(config.git_max_request_memory_bytes.unwrap_or(config.git_memory_budget_bytes / 4 * 3)),
             memory_wait: config.git_memory_wait,
             ..code_git::ServerConfig::default()
         }
@@ -947,6 +951,7 @@ impl Code {
             cluster: std::sync::OnceLock::new(),
             duties: cluster::Duties::default(),
             git_budget,
+            git_arrivals: code_git::Arrivals::new(arriving),
             git_turns: code_sql::Turns::default(),
             clone_packs: Default::default(),
             prepared: Default::default(),

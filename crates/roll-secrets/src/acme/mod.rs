@@ -167,7 +167,7 @@ const NO_BINDING: &str = "";
 
 /// What accounts and orders without a binding are counted by (`acme_accounts.ip`,
 /// `acme_orders.ip`): an IPv4 address, or an IPv6 address's /64 (one host has a whole one).
-fn rate_key(ip: Option<&str>) -> String {
+pub(crate) fn rate_key(ip: Option<&str>) -> String {
     match ip.map(str::trim).and_then(|i| i.parse::<std::net::IpAddr>().ok()) {
         Some(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
             Some(v4) => v4.to_string(),
@@ -202,6 +202,8 @@ const DEVICE_ASKS_PER_CA_MINUTE: u32 = 1_000;
 const DEVICE_ACCOUNT_UNUSED_MS: i64 = 24 * 60 * 60_000;
 const DEVICE_ACCOUNT_IDLE_MS: i64 = 30 * 24 * 60 * 60_000;
 const HOUR_MS: i64 = 60 * 60_000;
+/// Requests signed by a key rather than an account (newAccount, revokeCert) that one address makes in a minute, on this node.
+const KEYS_PER_ADDRESS_MINUTE: u32 = 120;
 /// How long a nonce, an order and its authorizations last; how long an order's row is kept after.
 const NONCE_MS: i64 = 60 * 60_000;
 const ORDER_MS: i64 = 24 * 60 * 60_000;
@@ -681,6 +683,10 @@ impl Secrets {
             (None, Some(_)) => return Err(Problem::malformed("a new account is signed by its key: jwk, not kid")),
             _ => return Err(Problem::malformed("the protected header has exactly one of jwk and kid")),
         };
+        // Anybody can sign with a key of their own.
+        if account.is_none() && !self.logins.allow(&format!("acme-key:{}", rate_key(req.ip.as_deref())), KEYS_PER_ADDRESS_MINUTE) {
+            return Err(Error::TooMany("too many requests signed by keys without an account from this address: try again in a minute".into()).into());
+        }
         key.verify(&jws.header.alg, &jws.signing_input, &jws.signature)?;
         self.use_nonce(jws.header.nonce.as_deref())?;
         // An account acts while it's valid and its binding is live.

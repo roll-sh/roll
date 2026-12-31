@@ -108,7 +108,7 @@ impl Nodes {
     /// What `mq-cluster` does with the feed.
     async fn follow(&mut self) {
         let (changes, latest) = self.meta.changes_since(self.from).await.unwrap();
-        self.b.apply_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect()).await;
+        self.b.apply_changes(changes).await;
         self.from = latest;
     }
 
@@ -243,7 +243,7 @@ async fn a_change_that_came_while_the_vhost_woke_up_is_tried_again() {
     queue(&there, "jobs").await;
     bind(&there, "all", "jobs").await;
     let changes = meta.changes_since(from).await.unwrap().0;
-    b.apply_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect()).await;
+    b.apply_changes(changes).await;
     meta.fail("get", kind::BINDING, "jobs", 1);
     meta.fail("get", kind::QUEUE, "jobs", 1);
     let here = waking.await.unwrap();

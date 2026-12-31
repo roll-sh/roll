@@ -854,8 +854,12 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
+| `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041 and 1105 in the last minute (docs/databases/README.md, "What to watch"); only where it's on, like the next |
+| `MysqlMemory`, `MysqlUnflushed` | Percent | `service` | how much is taken of what its clients may hold of this node's memory, and of what commits may take until they are in tables, once a minute |
+| `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
+| `GateBodiesTooLarge`, `GateBodiesBusy` | Count | `service` | requests whose body the gate didn't read (docs/permissions.md, "What the gate reads of a body"): too long, or while as much was being read already. A minute without one has no line |
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 

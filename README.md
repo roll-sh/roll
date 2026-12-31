@@ -881,8 +881,8 @@ How it works:
    MinIO's `mc` (`bitnamilegacy/minio-client`).
 
 It skips itself when nothing storage-related changed. `--force` runs anyway, and `--unit` skips
-Docker. CI is `.github/workflows/storage.yml`, which also runs the store and server suites
-against S3 (SeaweedFS). To do that locally, set `ROLL_E2E_S3_BUCKET` and `ROLL_E2E_S3_ENDPOINT`.
+Docker. CI is `.github/workflows/storage.yml`, which runs the parts of `--unit` side by side
+(`--only build|clippy|crates|server|cli`), and also the store and server suites against S3 (SeaweedFS). To do that locally, set `ROLL_E2E_S3_BUCKET` and `ROLL_E2E_S3_ENDPOINT`.
 
 ## License
 

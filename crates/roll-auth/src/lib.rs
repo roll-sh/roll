@@ -41,6 +41,7 @@ pub mod credentials;
 pub mod dpop;
 pub mod lockdown;
 pub mod mcp;
+pub mod passwords;
 pub mod person_only;
 pub mod roles;
 pub mod scope;

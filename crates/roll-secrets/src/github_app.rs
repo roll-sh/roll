@@ -12,7 +12,7 @@
 use crate::access::{Action, Caller, Scope};
 use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
-use crate::links::{Field, Issued, Link, LinkProvider, Mode};
+use crate::links::{Field, Issued, Link, LinkProvider, Mode, named};
 use crate::{Error, Result, Secrets, Value, audit, names};
 use base64::Engine;
 use code_sql::{Db, OptionalExtension, params};
@@ -282,7 +282,7 @@ impl LinkProvider for Provider {
     }
 
     fn revoke(&self, r#ref: &str, handle: &Json) -> Result<()> {
-        let Some(sealed) = handle["token"].as_str() else { return Ok(()) };
+        let sealed = named(handle, "token", &format!("GitHub App {ref}"))?;
         let o = self.open(r#ref)?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(sealed).map_err(|_| Error::Internal("a lease's token isn't base64".into()))?;
         let token = o.dek.open(&token_aad(&o.project, r#ref), &bytes)?;

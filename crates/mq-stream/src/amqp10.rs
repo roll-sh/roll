@@ -407,8 +407,10 @@ fn is_internal_header(k: &[u8]) -> bool {
 }
 
 /// Append a 0-9-1 field value (tag and data). False (and nothing written) if it has no 0-9-1
-/// equivalent.
-fn put_field(out: &mut BytesMut, v: Val<'_>, depth: usize) -> bool {
+/// equivalent, or more values than are `left`.
+fn put_field(out: &mut BytesMut, v: Val<'_>, depth: usize, left: &mut usize) -> bool {
+    let Some(l) = left.checked_sub(1) else { return false };
+    *left = l;
     let at = out.len();
     let ok = match v {
         Val::Null => {
@@ -484,8 +486,14 @@ fn put_field(out: &mut BytesMut, v: Val<'_>, depth: usize) -> bool {
             let len_at = out.len();
             out.put_u32(0);
             let mut each = |e: R<Val<'_>>| match e {
-                Ok(e) if !unconvertible(&e) => put_field(out, e, depth + 1),
-                Ok(_) => true,
+                Ok(e) if !unconvertible(&e) => put_field(out, e, depth + 1, left),
+                Ok(_) => match left.checked_sub(1) {
+                    Some(l) => {
+                        *left = l;
+                        true
+                    }
+                    None => false,
+                },
                 Err(_) => false,
             };
             let ok = match v {
@@ -500,7 +508,7 @@ fn put_field(out: &mut BytesMut, v: Val<'_>, depth: usize) -> bool {
             out.put_u8(b'F');
             let len_at = out.len();
             out.put_u32(0);
-            let ok = put_table_entries(out, m, depth + 1, |_| true);
+            let ok = put_table_entries(out, m, depth + 1, left, |_| true);
             patch_len(out, len_at);
             ok
         }
@@ -519,7 +527,7 @@ fn patch_len(out: &mut BytesMut, at: usize) {
 
 /// Table entries for a map whose keys are strings or symbols of at most 255 bytes; `keep`
 /// filters keys. Returns false if the map is malformed.
-fn put_table_entries(out: &mut BytesMut, m: Seq<'_>, depth: usize, keep: impl Fn(&[u8]) -> bool) -> bool {
+fn put_table_entries(out: &mut BytesMut, m: Seq<'_>, depth: usize, left: &mut usize, keep: impl Fn(&[u8]) -> bool) -> bool {
     for kv in m.pairs() {
         let Ok((k, v)) = kv else { return false };
         let key = match k {
@@ -529,16 +537,16 @@ fn put_table_entries(out: &mut BytesMut, m: Seq<'_>, depth: usize, keep: impl Fn
         if unconvertible(&v) || !keep(key) {
             continue;
         }
-        put_entry(out, key, v, depth);
+        put_entry(out, key, v, depth, left);
     }
     true
 }
 
-fn put_entry(out: &mut BytesMut, key: &[u8], v: Val<'_>, depth: usize) -> bool {
+fn put_entry(out: &mut BytesMut, key: &[u8], v: Val<'_>, depth: usize, left: &mut usize) -> bool {
     let at = out.len();
     out.put_u8(key.len() as u8);
     out.put_slice(key);
-    if put_field(out, v, depth) {
+    if put_field(out, v, depth, left) {
         true
     } else {
         out.truncate(at);
@@ -644,6 +652,7 @@ pub fn convert_in<'a>(msg: &'a [u8], stream: &'a str, props: &mut BytesMut, body
     };
     let kind = if amqp_type { Some(AMQP10_TYPE) } else { map_get(ma, b"x-basic-type").and_then(|v| shortstr(&v)) };
 
+    let mut left = msg.len() + 64;
     let flags_at = props.len();
     props.put_u16(0);
     let mut flags = 0u16;
@@ -665,23 +674,23 @@ pub fn convert_in<'a>(msg: &'a [u8], stream: &'a str, props: &mut BytesMut, body
             let Val::Sym(k) = k else { continue };
             match k {
                 b"x-cc" if !unconvertible(&v) => {
-                    put_entry(props, b"CC", v, 0);
+                    put_entry(props, b"CC", v, 0, &mut left);
                 }
                 b"x-opt-rabbitmq-received-time" => {
                     if let Val::Timestamp(ts) = v {
-                        put_entry(props, b"timestamp_in_ms", Val::Long(ts), 0);
+                        put_entry(props, b"timestamp_in_ms", Val::Long(ts), 0, &mut left);
                     }
                 }
                 b"x-opt-deaths" => {}
                 k if k.starts_with(b"x-") && k.len() <= 255 && !unconvertible(&v) && !is_internal_header(k) => {
-                    put_entry(props, k, v, 0);
+                    put_entry(props, k, v, 0, &mut left);
                 }
                 _ => {}
             }
         }
     }
     if let Id::Header(v) = corr_id {
-        put_entry(props, b"x-correlation-id", v, 0);
+        put_entry(props, b"x-correlation-id", v, 0, &mut left);
     }
     if let Id::Header(v) = msg_id {
         // Binary ids keep their type (`x`), long strings become long strings.
@@ -692,7 +701,7 @@ pub fn convert_in<'a>(msg: &'a [u8], stream: &'a str, props: &mut BytesMut, body
             props.put_u32(b.len() as u32);
             props.put_slice(b);
         } else {
-            put_entry(props, b"x-message-id", v, 0);
+            put_entry(props, b"x-message-id", v, 0, &mut left);
         }
     }
     if let Some(ap) = s.app_properties {
@@ -701,7 +710,7 @@ pub fn convert_in<'a>(msg: &'a [u8], stream: &'a str, props: &mut BytesMut, body
                 && k.len() <= 255
                 && !unconvertible(&v)
             {
-                put_entry(props, k, v, 0);
+                put_entry(props, k, v, 0, &mut left);
             }
         }
     }

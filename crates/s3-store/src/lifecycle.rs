@@ -9,7 +9,7 @@
 //! delete (to the trash, or a delete marker in a versioned bucket); noncurrent expiration is a
 //! permanent delete, to the trash.
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::model::*;
 use crate::rows;
 use crate::store::{Store, find_bucket};
@@ -25,14 +25,25 @@ impl Store {
         let now = self.now();
         let mut n = 0;
         for b in self.buckets()? {
-            for rule in b.lifecycle.iter().filter(|r| r.enabled) {
-                n += self.expire_current_versions(&b.name, rule, now).await?;
-                if let Some(days) = rule.noncurrent_days {
-                    n += self.expire_noncurrent(&b.name, rule, now - days as i64 * DAY_MS, now).await?;
-                }
-                if rule.expire_delete_markers {
-                    n += self.expire_delete_markers(&b.name, rule).await?;
-                }
+            n += match crate::named::with_bucket(&b.name, &b.id, self.expire(&b, now)).await {
+                // Deleted meanwhile.
+                Err(StoreError::NoSuchBucket(_)) => 0,
+                r => r?,
+            };
+        }
+        Ok(n)
+    }
+
+    /// Apply `b`'s enabled rules once.
+    async fn expire(&self, b: &Bucket, now: i64) -> Result<u64> {
+        let mut n = 0;
+        for rule in b.lifecycle.iter().filter(|r| r.enabled) {
+            n += self.expire_current_versions(&b.name, rule, now).await?;
+            if let Some(days) = rule.noncurrent_days {
+                n += self.expire_noncurrent(&b.name, rule, now - days as i64 * DAY_MS, now).await?;
+            }
+            if rule.expire_delete_markers {
+                n += self.expire_delete_markers(&b.name, rule).await?;
             }
         }
         Ok(n)

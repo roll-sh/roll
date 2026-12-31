@@ -1952,6 +1952,11 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   from it. The token is never written to disk. With a login file the file wins, and the variables
   are dropped the same way. Providers and terminals run as another user ("Two users" below), so
   they can't read the daemon's `/proc` or its data either.
+- **`localhost`** needs no name server: roll's machines come without `/etc/hosts`, so `roll agent up`
+  writes one while it is still root (`agent_host::user`): `localhost` and the machine's own name, with
+  `::1` only where the machine has it. A file that is there stays (Docker and Fargate bring their own).
+  `*.localhost`, and sandboxes that don't start as root, are answered by the image's
+  `libnss-myhostname`. A sandbox gets both at its next start on a new image.
 - **Creating** makes the machine and its token at once and records the sandbox as `creating`; the
   token and the owner's env (provider keys such as `ANTHROPIC_API_KEY`) are sealed with
   `ROLL_SECRET_KEY`, bound to the sandbox, until the backend has them, then dropped. They go to the

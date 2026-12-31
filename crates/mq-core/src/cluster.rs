@@ -82,6 +82,8 @@ pub trait Placement: Send + Sync {
     }
     /// The queue's row names another log now (its generation): it's the same queue.
     fn renamed(&self, _vhost: &str, _name: &str, _generation: &str) {}
+    /// A queue's row has changed, and that's applied here.
+    async fn row_changed(&self, _row: &str) {}
     /// Where the queue runs now (`None`: not placed by the cluster).
     fn locate(&self, _vhost: &str, _name: &str) -> Option<Located> {
         None

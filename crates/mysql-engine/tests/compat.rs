@@ -464,7 +464,7 @@ async fn answers_are_the_real_servers() {
     assert!(right.is_empty(), "right now, take them out of pending.txt (ROLL_COMPAT=accept): {right:?}");
 }
 
-/// Changes whose constants are sent (`sent_changes.txt`): which rows they take isn't in a script's record. `ROLL_COMPAT=record` asks MySQL and
+/// Changes and queries whose constants are sent (`sent_changes.txt`): what is made of a sent one isn't in a script's record. `ROLL_COMPAT=record` asks MySQL and
 /// writes the file anew.
 #[tokio::test(flavor = "multi_thread")]
 async fn sent_changes_take_the_real_servers_rows() {
@@ -488,7 +488,7 @@ async fn sent_changes_take_the_real_servers_rows() {
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), changes.len(), wrong.join("\n"));
 }
 
-/// How many rows each of these changes takes, on a server of its own or the one at `real`.
+/// How many rows each of these changes takes, or what a query answers, on a server of its own or the one at `real`.
 async fn took(real: Option<String>, tables: String, changes: Vec<Vec<String>>) -> Vec<String> {
     let ours = if real.is_none() { Some(ours::Server::start().await) } else { None };
     let url = real.clone().unwrap_or_else(|| ours.as_ref().unwrap().url.clone());
@@ -508,7 +508,11 @@ async fn took(real: Option<String>, tables: String, changes: Vec<Vec<String>>) -
         // (MySQL counts a DELETE's rows down, and not up again on ROLLBACK: it would plan the next for fewer.)
         let sql = format!("START TRANSACTION;\n{};\nROLLBACK;\nANALYZE TABLE t;\n", c[2]);
         let said = play(&url, &script::parse(&sql), numbers).await;
-        let its = said[1].text.lines().next().unwrap_or_default().split("  Warnings").next().unwrap();
+        let mut lines = said[1].text.lines();
+        let its = match lines.next().unwrap_or_default() {
+            names if names.starts_with("  = ") => lines.take_while(|l| !l.starts_with("  rows ")).map(|l| l.trim().replace(" | ", ", ")).collect::<Vec<_>>().join("; "),
+            done => done.split("  Warnings").next().unwrap().to_string(),
+        };
         out.push(its.split_whitespace().collect::<Vec<_>>().join(" "));
     }
     out

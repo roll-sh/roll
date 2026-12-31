@@ -18,6 +18,7 @@ use code_git::{
 };
 use code_store::{Asker, ChangesetId, Expect, Kind, Oid};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) async fn serve_read(
@@ -31,11 +32,24 @@ pub(crate) async fn serve_read(
     }
     // Who it is isn't known yet: starting goes by the address.
     let from = address(&req);
+    // What it asks for is here before it takes a place to start. Only a POST asks for anything beside its address.
+    let body = std::mem::take(req.body_mut());
+    let (body, len) = match *req.method() == axum::http::Method::POST {
+        true => match code.git_arrivals.whole(&from, body, code.config.git_asks_within).await {
+            Ok((body, len)) => (body, Some(len)),
+            Err(e) => return e.into_response(),
+        },
+        false => (axum::body::Body::empty(), None),
+    };
+    *req.body_mut() = body;
+    req.headers_mut().remove(axum::http::header::TRANSFER_ENCODING);
+    req.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+    if let Some(len) = len {
+        req.headers_mut().insert(axum::http::header::CONTENT_LENGTH, len.into());
+    }
     let Some(asked) = Asked::new(code.git_budget.gate(), &from, code_git::server::LINE_WAIT).await else {
         return busy(&code);
     };
-    let body = std::mem::take(req.body_mut());
-    *req.body_mut() = axum::body::Body::new(Timely { body, ends: Box::pin(tokio::time::sleep(code.config.git_asks_within)) });
     req.extensions_mut().insert(asked.clone());
     req.extensions_mut().insert(from);
     code_git::server::offload(async move {
@@ -52,33 +66,6 @@ pub(crate) fn busy(code: &Code) -> axum::response::Response {
     match code.git_budget.gate().is_closed() {
         true => roll_cluster::unavailable(std::time::Duration::from_millis(50)),
         false => code_git::server::busy_response(),
-    }
-}
-
-/// A request's body, which ends with an error if it isn't whole in time.
-struct Timely {
-    body: axum::body::Body,
-    ends: std::pin::Pin<Box<tokio::time::Sleep>>,
-}
-
-impl http_body::Body for Timely {
-    type Data = bytes::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, axum::Error>>> {
-        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
-        if frame.is_pending() && self.ends.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(Some(Err(axum::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut)))));
-        }
-        frame
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
     }
 }
 
@@ -318,9 +305,16 @@ impl GitBackend for GitAdapter {
         Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
     }
 
-    async fn has_object(&self, repo: &str, oid: &ObjectId) -> GitResult<bool> {
-        let r = self.repo(repo)?;
-        self.code.store.has_git_object(&r.id, &to_store(oid)).map_err(internal)
+    async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, code_git::Kind>> {
+        let ids: Vec<Oid> = oids.iter().map(to_store).collect();
+        let kinds = code_sql::in_turn(&self.packs, async { self.code.store.object_kinds(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
+        Ok(kinds.iter().map(|(id, k)| (to_git(id), kind_to_git(*k))).collect())
+    }
+
+    async fn blob_sizes(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, u64>> {
+        let ids: Vec<Oid> = oids.iter().map(to_store).collect();
+        let sizes = code_sql::in_turn(&self.packs, async { self.code.store.blob_sizes(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
+        Ok(sizes.iter().map(|(id, n)| (to_git(id), *n)).collect())
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {

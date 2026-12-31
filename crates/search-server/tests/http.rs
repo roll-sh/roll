@@ -564,6 +564,49 @@ async fn native_users_api_keys_and_tokens() {
     assert_eq!((r.status, json(&r)["username"].as_str()), (200, Some("alice")), "{}", r.text());
 }
 
+/// Passwords of a cluster's own users are checked a few at a time: an address with many wrong ones waits, while who is known is
+/// answered from there as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_with_many_wrong_passwords_waits() {
+    use base64::Engine;
+    let t = start(NodeConfig::default(), ListenOptions::default()).await;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (owner, ct) = (basic("c1", "pw1"), ("Content-Type", "application/json"));
+    let mut hash = [0u8; 32];
+    roll_crypto::kdf::pbkdf2(roll_crypto::kdf::Prf::Sha512, b"alicepw1", b"0123456789abcdef", 200_000, &mut hash);
+    let dear = format!("{{PBKDF2}}200000${}${}", b64(b"0123456789abcdef"), b64(&hash));
+    for (user, body) in [("alice", serde_json::json!({ "password_hash": dear, "roles": [] })), ("bob", serde_json::json!({ "password": "bobspw1", "roles": [] }))] {
+        let r = send(t.addr, "PUT", &format!("/_security/user/{user}"), &[("Authorization", &owner), ct], body.to_string().as_bytes()).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    let ask = |user: &str, password: &str| {
+        let auth = basic(&format!("{user}@c1"), password);
+        async move { send(t.addr, "GET", "/_security/_authenticate", &[("Authorization", &auth)], b"").await }
+    };
+    // Many clients of one user at once, whose password is checked for the first time.
+    let first: Vec<_> = (0..100).map(|_| tokio::spawn(ask("alice", "alicepw1"))).collect();
+    for r in first {
+        let r = r.await.unwrap();
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    let mut wrong = 0;
+    let refused = loop {
+        let r = ask("alice", &format!("wrong{wrong}")).await;
+        if r.status != 401 {
+            break r;
+        }
+        wrong += 1;
+        assert!(wrong < 1000, "still checked");
+    };
+    assert_eq!(refused.status, 429, "{}", refused.text());
+    assert!(refused.header("Retry-After").is_some_and(|s| (1..=60).contains(&s.parse::<u64>().unwrap())));
+    assert!(wrong >= 4, "a few mistakes are nothing: {wrong}");
+    // The password that was right is, and the cluster's own credentials are too; another has to wait.
+    assert_eq!(ask("alice", "alicepw1").await.status, 200);
+    assert_eq!(send(t.addr, "GET", "/", &[("Authorization", &owner)], b"").await.status, 200);
+    assert_eq!(ask("bob", "bobspw1").await.status, 429);
+}
+
 /// `serve_until` stops accepting, lets the request in flight finish (its connection then
 /// closes) and returns once every connection is gone.
 #[tokio::test]

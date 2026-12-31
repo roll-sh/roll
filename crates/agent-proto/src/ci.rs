@@ -289,21 +289,6 @@ pub struct RunnerLogin {
     pub owner: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_piece_reads_back_and_a_cut_one_is_none() {
-        let p = Piece { job: "cij_1".into(), seq: 7, kind: PieceKind::Output, data: b"\xffhello".to_vec() };
-        let b = p.encode();
-        assert_eq!(Piece::decode(&b), Some(p));
-        // Cut anywhere before its data, or of a kind nobody sends: nothing, never a panic.
-        assert!((0..15).all(|n| Piece::decode(&b[..n]).is_none()));
-        assert_eq!(Piece::decode(&[&[9u8][..], &b[1..]].concat()), None);
-    }
-}
-
 /// Where a job's machine serves the cache's uploads and downloads itself (`http://10.0.0.5:7071`),
 /// said with each of its calls: the URLs it's answered start with it.
 pub const CACHE_AT: &str = "x-roll-cache-at";
@@ -357,3 +342,18 @@ pub const CACHE_OBJECTS: usize = 64;
 /// The name of an object that lists an archive's parts (`[["<object>", <bytes>], …]`) starts with
 /// this.
 pub const CACHE_LIST: &str = "list-";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_piece_reads_back_and_a_cut_one_is_none() {
+        let p = Piece { job: "cij_1".into(), seq: 7, kind: PieceKind::Output, data: b"\xffhello".to_vec() };
+        let b = p.encode();
+        assert_eq!(Piece::decode(&b), Some(p));
+        // Cut anywhere before its data, or of a kind nobody sends: nothing, never a panic.
+        assert!((0..15).all(|n| Piece::decode(&b[..n]).is_none()));
+        assert_eq!(Piece::decode(&[&[9u8][..], &b[1..]].concat()), None);
+    }
+}

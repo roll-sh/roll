@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
-/// The most bytes of a `/Groups` body read.
-pub const BODY_MAX: usize = 1 << 20;
+/// The most bytes of a body read.
+pub const BODY_MAX: usize = 256 << 10;
 /// The most member values one `POST`, `PUT` or `PATCH` value carries.
 pub const MEMBERS_PER_REQUEST: usize = 1_000;
 /// The most operations one `PATCH` holds.
@@ -153,8 +153,8 @@ fn groups_connection(a: &Accounts, headers: &HeaderMap) -> std::result::Result<(
 }
 
 /// A body read up to [`BODY_MAX`]: past it, a 413 and nothing parsed.
-async fn json_body(body: Body) -> std::result::Result<Value, ScimError> {
-    let bytes = axum::body::to_bytes(body, BODY_MAX).await.map_err(|_| ScimError(StatusCode::PAYLOAD_TOO_LARGE, Some("tooLarge"), format!("a /Groups body is at most {BODY_MAX} bytes")))?;
+pub(crate) async fn json_body(body: Body) -> std::result::Result<Value, ScimError> {
+    let bytes = axum::body::to_bytes(body, BODY_MAX).await.map_err(|_| ScimError(StatusCode::PAYLOAD_TOO_LARGE, Some("tooLarge"), format!("a SCIM body is at most {BODY_MAX} bytes")))?;
     serde_json::from_slice(&bytes).map_err(|_| ScimError(StatusCode::BAD_REQUEST, Some("invalidSyntax"), "the body isn't JSON".into()))
 }
 

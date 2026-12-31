@@ -219,7 +219,7 @@ async fn end_session(State(m): State<Mcp>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::http::Uri, headers: HeaderMap, req: axum::extract::Request) -> Response {
     if !origin_ok(&m.code, &headers) {
         return http_error(StatusCode::FORBIDDEN, "Origin not allowed");
     }
@@ -236,9 +236,14 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
-    let msg: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32700, format!("parse error: {e}")))).into_response(),
+    let body = match crate::api::body_of(&m.code, req).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    let msg = match crate::api::decoded(&body).await {
+        Ok(Ok(v)) => v,
+        Err(e) => return e.into_response(),
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32700, format!("parse error: {e}")))).into_response(),
     };
     let batch = msg.is_array();
     let messages: Vec<Value> = match msg {

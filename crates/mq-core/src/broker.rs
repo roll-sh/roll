@@ -5,7 +5,7 @@ use crate::auth::{Access, DEFAULT_EXCHANGE, Permission, RegexCache, TopicPermiss
 use crate::error::{ACCESS_REFUSED, AmqpError, INTERNAL_ERROR, NOT_ALLOWED, Result};
 use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind};
 use crate::log::LogStore;
-use crate::meta::{self, MetaStore, kind};
+use crate::meta::{self, Change, MetaStore, kind};
 use crate::picture::Picture;
 use crate::policy::{self, Policy};
 use crate::queue::{ChannelId, ConnId, unopened};
@@ -112,6 +112,82 @@ impl<'a> Waking<'a> {
 impl Drop for Waking<'_> {
     fn drop(&mut self) {
         self.0.waking.lock().remove(self.1);
+    }
+}
+
+/// Applies the changes of one vhost, or those that belong to none. There's one for each that has some, and each asks the
+/// metadata one thing at a time, which answers in turn: so none can keep the others waiting, however long its own take.
+struct Work {
+    b: Arc<Broker>,
+    of: Option<String>,
+    /// What it's at. (Left there if that panics.)
+    at: Option<(String, String)>,
+    ended: bool,
+}
+
+impl Work {
+    async fn run(mut self) {
+        // With the store gone each try may take as long as it lets one wait.
+        let mut in_vain = std::time::Duration::ZERO;
+        while in_vain < IN_VAIN {
+            let Some(due) = self.b.picture.due(&self.of) else {
+                self.ended = true;
+                break;
+            };
+            let mut bindings = Bindings(HashMap::new(), true);
+            for (change, last) in due {
+                let began = tokio::time::Instant::now();
+                self.at = Some(change.clone());
+                let applied = self.apply(&change, last, &mut bindings).await;
+                self.at = None;
+                if !applied {
+                    in_vain += began.elapsed();
+                }
+                if self.b.picture.is_closed() {
+                    return;
+                }
+                // The others are left for the next time.
+                if in_vain >= IN_VAIN {
+                    break;
+                }
+            }
+            self.b.picture.passed();
+        }
+    }
+
+    async fn apply(&self, change: &(String, String), last: u64, bindings: &mut Bindings) -> bool {
+        let ((kind, key), picture) = (change, &self.b.picture);
+        if let Err(e) = self.b.apply(kind, key, bindings).await {
+            let tries = picture.miss(kind, key, true);
+            if tries == 1 {
+                warn!(%kind, %key, error = %e, "a metadata change can't be applied yet; trying again");
+            }
+            // The row was read, and this version can't do anything with it.
+            if tries >= UNFIT_AFTER && e.is::<AmqpError>() && picture.is_unfit(kind, key) {
+                error!(%kind, %key, error = %e, "a metadata row can't be applied; messages go on without it");
+            }
+            return false;
+        }
+        picture.applied(change, last);
+        if kind == kind::QUEUE
+            && let Some(p) = self.b.placement()
+        {
+            p.row_changed(key).await;
+        }
+        true
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        if let Some((kind, key)) = self.at.take() {
+            error!(%kind, %key, "applying a metadata change ended before its time; it's tried again after the others");
+            self.b.picture.miss(&kind, &key, true);
+        }
+        // (If it ended by itself that's been said, and somebody else may be at work already.)
+        if !self.ended {
+            self.b.picture.done_with(&self.of);
+        }
     }
 }
 
@@ -616,7 +692,11 @@ impl Broker {
         if missed {
             // In a task of its own, which goes on without whoever woke the vhost.
             let b = self.clone();
-            let applied = tokio::spawn(async move { b.apply_changes(Vec::new()).await });
+            let of = Some(name.to_string());
+            let applied = tokio::spawn(async move {
+                b.take_changes(Vec::new());
+                b.picture.at_rest(|w| !w.contains(&of)).await
+            });
             let _ = tokio::time::timeout(APPLIED_WITHIN, applied).await;
         }
         info!(vhost = name, took_ms = t.elapsed().as_millis() as u64, "vhost woke up");
@@ -1107,6 +1187,8 @@ impl Broker {
     /// Flush and stop every queue (shutdown).
     pub async fn stop(&self) {
         self.settle().await;
+        // A queue that another node declared just now would be opened, and nobody would stop it.
+        self.picture.close(APPLIED_WITHIN).await;
         for vh in self.vhosts() {
             vh.stop().await;
         }
@@ -1473,37 +1555,15 @@ impl Broker {
         self.placement.read().clone()
     }
 
-    /// Apply what other nodes changed (kind and key, oldest first), and try again what failed
-    /// earlier.
-    pub async fn apply_changes(self: &Arc<Self>, new: Vec<(String, String)>) {
-        let _g = self.picture.applying.lock().await;
+    /// Apply what other nodes changed (oldest first; the rows are read when it's done), and try again what failed
+    /// earlier. Each vhost's changes are gone through by themselves: none waits for another's. This doesn't wait for any.
+    pub fn take_changes(self: &Arc<Self>, new: Vec<Change>) {
         // Kept until it's applied: whoever does that here may be gone before it's through.
-        for (kind, key) in &new {
-            self.picture.miss(kind, key, false);
+        for c in &new {
+            self.picture.note(&c.kind, &c.key, c.version.max(0) as u64, false);
         }
-        // With the store gone each try may take as long as it lets one wait.
-        let mut in_vain = std::time::Duration::ZERO;
-        let mut bindings = Bindings::default();
-        for (change, last) in self.picture.due() {
-            let (kind, key) = &change;
-            let began = tokio::time::Instant::now();
-            match self.apply(kind, key, &mut bindings).await {
-                Ok(()) => self.picture.applied(&change, last),
-                Err(e) => {
-                    in_vain += began.elapsed();
-                    let tries = self.picture.miss(kind, key, true);
-                    if tries == 1 {
-                        warn!(%kind, %key, error = %e, "a metadata change can't be applied yet; trying again");
-                    }
-                    // The row was read, and this version can't do anything with it.
-                    if tries >= UNFIT_AFTER && e.is::<AmqpError>() && self.picture.is_unfit(kind, key) {
-                        error!(%kind, %key, error = %e, "a metadata row can't be applied; messages go on without it");
-                    }
-                    if in_vain >= IN_VAIN {
-                        break;
-                    }
-                }
-            }
+        for of in self.picture.start_on() {
+            tokio::spawn(Work { b: self.clone(), of, at: None, ended: false }.run());
         }
         self.picture.passed();
     }
@@ -1512,6 +1572,12 @@ impl Broker {
         let mut turns = self.delayed_turns.lock();
         turns.retain(|_, t| Arc::strong_count(t) > 1);
         turns.entry(log.into()).or_default().clone()
+    }
+
+    /// [`Broker::take_changes`], and wait until each was tried.
+    pub async fn apply_changes(self: &Arc<Self>, new: Vec<Change>) {
+        self.take_changes(new);
+        self.picture.at_rest(|w| w.is_empty()).await;
     }
 
     /// This node isn't in line with the metadata for this key: bring it there, for as long as it takes.
@@ -1557,7 +1623,7 @@ impl Broker {
             Some(vh) => Some(vh.topo.lock().await),
             None => None,
         };
-        let current = self.meta.get(kind_name, key).await?;
+        let current = self.picture.asks(self.meta.get(kind_name, key)).await?;
         match kind_name {
             kind::VHOST => match current {
                 Some(v) => {
@@ -1703,7 +1769,7 @@ impl Broker {
                         let bindings = bindings.of(self, &vh, |b| b.dest == Dest::queue(name)).await?;
                         if let Some(q) = vh.queue(name).filter(|q| !q.is_deleted()) {
                             let named = meta::generation_of(&v);
-                            let same = q.meta.generation == named || meta::same_queue(&self.meta.history(kind::QUEUE, key).await?, &q.meta.generation);
+                            let same = q.meta.generation == named || meta::same_queue(&self.picture.asks(self.meta.history(kind::QUEUE, key)).await?, &q.meta.generation);
                             if same {
                                 bindings.into_iter().for_each(|b| vh.restore_binding(b));
                                 // It keeps its handle, whoever runs it its log.
@@ -1753,12 +1819,13 @@ impl Broker {
 /// The bindings of vhosts, each vhost's read once: a node that hears of many queues would read them
 /// all for every one otherwise. A binding made since comes with its own change.
 #[derive(Default)]
-pub(crate) struct Bindings(HashMap<String, Vec<Binding>>);
+pub(crate) struct Bindings(HashMap<String, Vec<Binding>>, bool);
 
 impl Bindings {
     pub(crate) async fn of(&mut self, b: &Broker, vh: &VHost, which: impl Fn(&Binding) -> bool) -> anyhow::Result<Vec<Binding>> {
         if !self.0.contains_key(&vh.name) {
-            let rows = b.meta.list_vhost(kind::BINDING, &vh.name).await?;
+            let rows = b.meta.list_vhost(kind::BINDING, &vh.name);
+            let rows = if self.1 { b.picture.asks(rows).await? } else { rows.await? };
             self.0.insert(vh.name.clone(), rows.iter().map(|(_, b)| binding_from_json(b)).collect());
         }
         Ok(self.0[&vh.name].iter().filter(|b| which(b)).cloned().collect())

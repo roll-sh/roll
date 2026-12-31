@@ -1,8 +1,9 @@
 //! What the git server needs from storage. code-control implements this over code-store; the
 //! tests implement it in memory.
 
-use crate::object::{Object, ObjectId};
+use crate::object::{Kind, Object, ObjectId};
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 /// Credentials from HTTP auth. `Authorization: Basic` gives a username and password;
 /// `Authorization: Bearer <token>` gives an empty username and the token as password.
@@ -223,8 +224,26 @@ pub trait GitBackend: Send + Sync {
         Ok(out)
     }
 
-    async fn has_object(&self, repo: &str, oid: &ObjectId) -> GitResult<bool> {
-        Ok(self.read_object(repo, oid).await?.is_some())
+    /// What those of `oids` are that the repo has. A store answers many in one lookup.
+    async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, Kind>> {
+        let mut kinds = HashMap::new();
+        for oid in oids {
+            if let Some(o) = self.read_object(repo, oid).await? {
+                kinds.insert(*oid, o.kind);
+            }
+        }
+        Ok(kinds)
+    }
+
+    /// How large those of `oids` are that are blobs of the repo's. A store knows it without reading them.
+    async fn blob_sizes(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, u64>> {
+        let mut sizes = HashMap::new();
+        for oid in oids {
+            if let Some(o) = self.read_object(repo, oid).await?.filter(|o| o.kind == Kind::Blob) {
+                sizes.insert(*oid, o.data.len() as u64);
+            }
+        }
+        Ok(sizes)
     }
 
     /// Which objects a fetch sends. The default walks commits and trees through `read_object`

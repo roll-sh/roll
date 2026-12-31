@@ -11,6 +11,7 @@ use crate::manage;
 use crate::proto::*;
 use crate::sac::{Key as SacKey, Notice};
 use crate::Server;
+use budget::{Hold, Share, Who};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use mq_core::auth::{Access, User};
 use mq_core::broker::{ConnectionInfo, Event, PRODUCT, RABBITMQ_VERSION};
@@ -21,6 +22,7 @@ use mq_core::value::FieldTable;
 use mq_core::vhost::VHost;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -394,6 +396,7 @@ pub(crate) async fn run_split(server: Arc<Server>, rd: ConnRead, mut wr: ConnWri
     });
     let writer = tokio::spawn(writer_loop(wr, out_rx, shared.clone(), s.heartbeat));
     let max_inflight = server.config.max_unconfirmed.max(1);
+    let who = Who::new(&s.vhost_name, &format!("{}/{id}", s.vhost_name));
     let mut conn = Conn {
         server: server.clone(),
         id,
@@ -413,10 +416,12 @@ pub(crate) async fn run_split(server: Arc<Server>, rd: ConnRead, mut wr: ConnWri
         closing: None,
         inflight: Arc::new(Semaphore::new(max_inflight)),
         max_inflight,
+        who,
         resp: BytesMut::with_capacity(4096),
         entries: BytesMut::new(),
         props: BytesMut::with_capacity(256),
         body: Vec::new(),
+        msg: Vec::new(),
     };
     let result = conn.serve(&mut fin, ctl_rx, sac_rx).await;
     conn.cleanup().await;
@@ -447,10 +452,14 @@ struct Conn {
     closing: Option<Instant>,
     inflight: Arc<Semaphore>,
     max_inflight: usize,
+    /// Whose share of [`ROOM`] it takes.
+    who: Who,
     resp: BytesMut,
     entries: BytesMut,
     props: BytesMut,
     body: Vec<u8>,
+    /// A message of a batch.
+    msg: Vec<u8>,
 }
 
 impl Conn {
@@ -477,6 +486,8 @@ impl Conn {
                                 self.close_with(UNKNOWN_FRAME, "unknown frame");
                             }
                         }
+                        // (That may have waited for room, and nobody read meanwhile.)
+                        last_read = Instant::now();
                     }
                 }
             }
@@ -768,9 +779,12 @@ impl Conn {
         let (stream, queue, reference) = (p.stream.clone(), p.queue.clone(), p.reference.clone());
         let now = mq_core::now_ms();
         let cap = count.min(r.remaining() / 12 + 1);
-        let (mut ids, mut entries, mut rejected) = (Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::new());
+        let (mut part, mut rejected) = (Part { ids: Vec::with_capacity(cap), entries: Vec::with_capacity(cap), bytes: 0 }, Vec::new());
+        let names = 2 * stream.len() + reference.as_ref().map_or(0, |r| r.len());
+        let mut hold = self.room(r.remaining() * 2 + cap * (ENTRY + names)).await;
+        let mut unpacked = 0;
         self.entries.reserve(r.remaining() * 2 + cap * 64);
-        for _ in 0..count {
+        for nth in 1..=count {
             let id = r.u64()?;
             let filter = if version >= 2 { r.opt_str()? } else { None };
             let writer = reference.as_deref().map(|w| (w.as_bytes(), id));
@@ -778,52 +792,127 @@ impl Conn {
             if head & 0x8000_0000 == 0 {
                 let len = r.u32()? as usize;
                 let msg = r.take(len)?;
-                entries.push((id, self.encode_entry(&stream, writer, filter, msg, now)));
+                part.push(id, self.encode_entry(&stream, writer, filter, msg, now));
             } else {
                 let flags = r.u8()?;
-                let n = r.u16()?;
+                let n = r.u16()? as usize;
                 let uncompressed = r.u32()? as usize;
                 let size = r.u32()? as usize;
                 let data = r.take(size)?;
-                // Compressed batches are unpacked here and stored as plain entries, so every
-                // reader (0-9-1, AMQP 1.0, streams) sees ordinary messages.
-                let data: std::borrow::Cow<'_, [u8]> = match (flags >> 4) & 0x7 {
-                    0 => data.into(),
-                    codec => match decompress(codec, data, uncompressed) {
-                        Some(d) => d.into(),
-                        None => {
-                            rejected.push(id);
-                            continue;
-                        }
-                    },
-                };
-                let mut sub = Rd::new(&data);
-                for _ in 0..n {
-                    let len = (sub.u32()? & 0x7fff_ffff) as usize;
-                    let msg = sub.take(len)?;
-                    entries.push((id, self.encode_entry(&stream, writer, filter, msg, now)));
+                let codec = (flags >> 4) & 0x7;
+                let size = if codec == 0 { size } else { uncompressed };
+                unpacked += size;
+                let rest = n * (ENTRY + names + filter.map_or(0, |f| f.len()));
+                if unpacked > ROOM.database || size + rest > ROOM.database {
+                    rejected.push(id);
+                    continue;
+                }
+                // Its messages take about as much again in the form in which they're stored.
+                let takes = (2 * size + rest).min(ROOM.database);
+                if hold.grow(takes).is_err() {
+                    // What it has goes on first: nobody waits for room and keeps some.
+                    self.send_part(publisher, &queue, &reference, std::mem::take(&mut part), hold).await;
+                    hold = self.room(takes + PART).await;
+                }
+                let batch = Batch { id, codec, n, size, data };
+                let mut read = self.unpack(&batch, &stream, writer, filter, now, &mut part, &mut hold);
+                if read == Err(Not::Now) {
+                    // It has become more than was thought. Again, with all the room there is for one.
+                    self.send_part(publisher, &queue, &reference, std::mem::take(&mut part), hold).await;
+                    hold = self.room(ROOM.database).await;
+                    read = self.unpack(&batch, &stream, writer, filter, now, &mut part, &mut hold);
+                }
+                if read.is_err() {
+                    rejected.push(id);
+                    continue;
                 }
             }
-            ids.push(id);
+            part.ids.push(id);
+            if part.bytes >= PART {
+                self.send_part(publisher, &queue, &reference, std::mem::take(&mut part), hold).await;
+                hold = if nth < count { self.room(PART).await } else { self.server.room.nothing(&self.who) };
+            }
         }
         self.publish_error(publisher, rejected, PRECONDITION_FAILED);
-        if ids.is_empty() {
-            return Ok(());
+        self.send_part(publisher, &queue, &reference, part, hold).await;
+        Ok(())
+    }
+
+    /// Put a batch's messages into `part`, all or none. They're unpacked here and stored as plain entries, so every reader (0-9-1,
+    /// AMQP 1.0, streams) sees ordinary messages.
+    #[allow(clippy::too_many_arguments)]
+    fn unpack(&mut self, batch: &Batch<'_>, stream: &str, writer: Option<(&[u8], u64)>, filter: Option<&[u8]>, now: u64, part: &mut Part, hold: &mut Hold) -> Result<(), Not> {
+        let (first, before) = (part.entries.len(), part.bytes);
+        let done = self.unpack_into(batch, stream, writer, filter, now, part, hold);
+        if done.is_err() {
+            part.entries.truncate(first);
+            part.bytes = before;
         }
-        let bytes: usize = entries.iter().map(|(_, e)| e.len()).sum();
-        self.vhost.throttle(entries.len() as u64, bytes as u64).await;
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_into(&mut self, batch: &Batch<'_>, stream: &str, writer: Option<(&[u8], u64)>, filter: Option<&[u8]>, now: u64, part: &mut Part, hold: &mut Hold) -> Result<(), Not> {
+        let (mut from, mut left, before) = (reader(batch.codec, batch.data).ok_or(Not::Ever)?, batch.size, part.bytes);
+        let mut msg = std::mem::take(&mut self.msg);
+        for _ in 0..batch.n {
+            let mut len = [0; 4];
+            from.read_exact(&mut len).map_err(|_| Not::Ever)?;
+            let len = (u32::from_be_bytes(len) & 0x7fff_ffff) as usize;
+            left = left.checked_sub(len + 4).filter(|_| len as u64 <= self.server.broker.config.max_message_size).ok_or(Not::Ever)?;
+            msg.clear();
+            if from.by_ref().take(len as u64).read_to_end(&mut msg).map_err(|_| Not::Ever)? != len {
+                return Err(Not::Ever);
+            }
+            part.push(batch.id, self.encode_entry(stream, writer, filter, &msg, now));
+            if part.bytes - before > ROOM.database {
+                return Err(Not::Ever);
+            }
+            if part.bytes > hold.size() {
+                hold.grow(part.bytes - hold.size()).map_err(|_| Not::Now)?;
+            }
+        }
+        if msg.capacity() <= 1 << 20 {
+            self.msg = msg;
+        }
+        Ok(())
+    }
+
+    /// Room for `n` bytes until they're stored.
+    async fn room(&self, n: usize) -> Hold {
+        loop {
+            match self.server.room.wait(&self.who, n.min(ROOM.database), Instant::now() + Duration::from_secs(60)).await {
+                Ok(hold) => return hold,
+                // Too many wait already.
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    }
+
+    /// Have the stream store `part`, which has `hold` until then.
+    async fn send_part(&self, publisher: u8, queue: &QueueRef, reference: &Option<Arc<str>>, part: Part, mut hold: Hold) {
+        let Part { ids, entries, bytes } = part;
+        if ids.is_empty() {
+            return;
+        }
+        match bytes.checked_sub(hold.size()) {
+            Some(more) => hold.must_grow(more),
+            None => hold.shrink_to(bytes),
+        }
+        let payload: usize = entries.iter().map(|(_, e)| e.len()).sum();
+        self.vhost.throttle(entries.len() as u64, payload as u64).await;
         let permits = ids.len().min(self.max_inflight) as u32;
         if let Ok(p) = self.inflight.clone().acquire_many_owned(permits).await {
             p.forget();
         }
         let (out, sem) = (self.shared.out.clone(), self.inflight.clone());
         let confirm = ConfirmTicket::new(move |ok| {
+            drop(hold);
             sem.add_permits(permits as usize);
             let _ = out.send(if ok { Out::Confirm { publisher, ids } } else { Out::Error { publisher, ids, code: STREAM_NOT_AVAILABLE } });
         });
         // A failed send drops the ticket, which reports the error.
-        let _ = queue.stream_publish(NativePublish { writer: reference, entries, confirm, passed: None }).await;
-        Ok(())
+        let _ = queue.stream_publish(NativePublish { writer: reference.clone(), entries, confirm, passed: None }).await;
     }
 
     // ── consuming ──
@@ -1327,27 +1416,67 @@ impl Conn {
     }
 }
 
-/// Largest sub-entry batch we inflate (its declared uncompressed size).
-const MAX_UNCOMPRESSED: usize = 64 << 20;
+/// What published messages may take until they're stored: on a node, of a vhost, and of a connection. A frame may unpack to as much as
+/// a connection may have.
+pub(crate) const ROOM: Share = Share { node: 256 << 20, owner: 128 << 20, database: 64 << 20 };
+/// A frame's messages are handed on in parts of about this size.
+const PART: usize = 4 << 20;
+/// What an entry takes beside its message and the names in it.
+const ENTRY: usize = 96;
 
-/// Inflate a compressed sub-entry batch (the client's codecs: gzip, Snappy framed, LZ4 frame,
-/// zstd); `None` if it is corrupt, unknown or not the size it claims.
-fn decompress(codec: u8, data: &[u8], uncompressed: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    if uncompressed > MAX_UNCOMPRESSED {
-        return None;
+/// Messages of a frame, to be stored and confirmed together.
+#[derive(Default)]
+struct Part {
+    ids: Vec<u64>,
+    /// (publishing id, encoded entry)
+    entries: Vec<(u64, Bytes)>,
+    bytes: usize,
+}
+
+impl Part {
+    fn push(&mut self, id: u64, entry: Bytes) {
+        self.bytes += entry.len() + 64;
+        self.entries.push((id, entry));
     }
-    let reader: Box<dyn Read + '_> = match codec {
-        1 => Box::new(flate2::read::GzDecoder::new(data)),
-        2 => Box::new(snap::read::FrameDecoder::new(data)),
-        3 => Box::new(lz4_flex::frame::FrameDecoder::new(data)),
-        4 => Box::new(zstd::stream::read::Decoder::new(data).ok()?),
+}
+
+/// `n` messages with one publishing id, each behind its length: `size` bytes, packed into `data` with `codec`.
+struct Batch<'a> {
+    id: u64,
+    codec: u8,
+    n: usize,
+    size: usize,
+    data: &'a [u8],
+}
+
+/// Why a batch wasn't taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Not {
+    /// There's no room for it just now.
+    Now,
+    /// It isn't what it says, or too large.
+    Ever,
+}
+
+/// Reads what `data` was before it was packed (the clients' codecs: none, gzip, Snappy framed, LZ4 frame, zstd).
+fn reader(codec: u8, data: &[u8]) -> Option<Box<dyn Read + '_>> {
+    // (Messages are small, and each is asked for by itself.)
+    fn some<'a>(from: impl Read + 'a) -> Box<dyn Read + 'a> {
+        Box::new(std::io::BufReader::with_capacity(32 << 10, from))
+    }
+    Some(match codec {
+        0 => Box::new(data),
+        1 => some(flate2::read::GzDecoder::new(data)),
+        2 => some(snap::read::FrameDecoder::new(data)),
+        3 => some(lz4_flex::frame::FrameDecoder::new(data)),
+        4 => {
+            let mut from = zstd::stream::read::Decoder::new(data).ok()?;
+            // (It keeps so much of what it has unpacked: 32 MiB. The clients' libraries ask for 8 at most by default.)
+            from.window_log_max(25).ok()?;
+            some(from)
+        }
         _ => return None,
-    };
-    let mut out = Vec::with_capacity(uncompressed);
-    // One byte past the declared size tells a lying header from an exact one.
-    reader.take(uncompressed as u64 + 1).read_to_end(&mut out).ok()?;
-    (out.len() == uncompressed).then_some(out)
+    })
 }
 
 /// Skip a published entry (simple or sub-batch).
@@ -1528,15 +1657,13 @@ mod tests {
             e.finish().unwrap()
         };
         let zstd = zstd::encode_all(&plain[..], 3).unwrap();
-        for (codec, data) in [(1, gzip), (2, snappy), (3, lz4), (4, zstd)] {
-            assert_eq!(decompress(codec, &data, plain.len()).as_deref(), Some(&plain[..]), "codec {codec}");
-            // A header that lies about the size is refused, either way.
-            assert_eq!(decompress(codec, &data, plain.len() - 1), None, "codec {codec} short");
-            assert_eq!(decompress(codec, &data, plain.len() + 1), None, "codec {codec} long");
+        for (codec, data) in [(0, plain.clone()), (1, gzip), (2, snappy), (3, lz4), (4, zstd)] {
+            let mut out = Vec::new();
+            reader(codec, &data).unwrap().read_to_end(&mut out).unwrap();
+            assert!(out == plain, "codec {codec}");
         }
-        assert_eq!(decompress(5, b"x", 1), None);
-        assert_eq!(decompress(1, b"not gzip", 8), None);
-        assert_eq!(decompress(1, b"", MAX_UNCOMPRESSED + 1), None);
+        assert!(reader(5, b"x").is_none());
+        assert!(reader(1, b"not gzip").unwrap().read_to_end(&mut Vec::new()).is_err());
     }
 
     #[test]

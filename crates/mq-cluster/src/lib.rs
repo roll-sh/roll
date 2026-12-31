@@ -295,7 +295,7 @@ impl Cluster {
 
     /// Whether this node has followed the metadata of the vhost up to there.
     pub(crate) fn knows(&self, vhost: &str, seen: u64) -> bool {
-        self.version.load(Ordering::Acquire) >= seen && self.broker().is_some_and(|b| !b.picture.has_missed_in(vhost))
+        self.version.load(Ordering::Acquire) >= seen && self.broker().is_some_and(|b| !b.picture.lacks(vhost, seen))
     }
 
     /// Queues this node runs.
@@ -481,13 +481,9 @@ impl Cluster {
                     continue;
                 }
             };
-            let queues: Vec<String> = changes.iter().filter(|ch| ch.kind == mq_core::meta::kind::QUEUE).map(|ch| ch.key.clone()).collect();
             // Those that fail stay with the broker, which tries them again the next time.
             if missed || !changes.is_empty() {
-                broker.apply_changes(changes.into_iter().map(|ch| (ch.kind, ch.key)).collect()).await;
-            }
-            for row in queues {
-                self.keep_log(&row).await;
+                broker.take_changes(changes);
             }
             self.version.store(latest.max(from) as u64, Ordering::Release);
         }
@@ -749,7 +745,7 @@ impl Cluster {
                 });
             }
             Req::Consume { sub, channel, conn: cid, tag, no_ack, exclusive, priority, credit, .. } => {
-                let args = blobs.into_iter().next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
+                let args = blobs.into_iter().next().and_then(|mut b| FieldTable::decode_stored(&mut b).ok()).unwrap_or_default();
                 let sink = Arc::new(RemoteSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), paused: owned.paused.clone(), sent: Default::default() });
                 let spec = ConsumerSpec { tag: Arc::from(tag.as_str()), channel, conn: cid, no_ack, exclusive, priority, args, sink: sink.clone() };
                 conn.channels.lock().insert((key.clone(), channel));
@@ -815,7 +811,7 @@ impl Cluster {
                 conn.reply(rpc::ok_frame(id, Value::Null, vec![]));
             }
             Req::Modify { channel, seqs, failed, undeliverable, .. } => {
-                let annotations = blobs.into_iter().next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
+                let annotations = blobs.into_iter().next().and_then(|mut b| FieldTable::decode_stored(&mut b).ok()).unwrap_or_default();
                 let modification = mq_core::queue::Modification { annotations, delivery_failed: failed, undeliverable_here: undeliverable };
                 let _ = q.send(QueueCmd::Modify { channel, seqs, modification: Box::new(modification) }).await;
                 conn.reply(rpc::ok_frame(id, Value::Null, vec![]));
@@ -915,7 +911,7 @@ impl Cluster {
             }
             Req::StreamSubscribe { sub, conn: cid, tag, offset, filtered, match_unfiltered, credit, max_bytes, .. } => {
                 let mut blobs = blobs.into_iter();
-                let properties = blobs.next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
+                let properties = blobs.next().and_then(|mut b| FieldTable::decode_stored(&mut b).ok()).unwrap_or_default();
                 let filters = filtered.then(|| blobs.collect());
                 let Some(broker) = self.broker() else { return };
                 let reg = broker.next_id();
@@ -1043,6 +1039,10 @@ impl Placement for ClusterPlacement {
             }
         }
         Router::spawn(c, key, start).await
+    }
+
+    async fn row_changed(&self, row: &str) {
+        self.0.keep_log(row).await;
     }
 
     fn renamed(&self, vhost: &str, name: &str, generation: &str) {

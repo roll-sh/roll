@@ -109,12 +109,21 @@ async fn internal_record(State(api): S, Path((s, t)): Path<(String, String)>, Js
 /// The stream a request is about, for routing it to the stream's owner: `/v1/streams/{s}/…`,
 /// `/kafka/v3/clusters/{cluster id}/…` and the internal routes. `None` for everything else
 /// (listing and creating streams run anywhere) and for streams that don't exist (their 404).
-fn routed_stream(b: &Broker, path: &str) -> Option<Arc<Stream>> {
+///
+/// With a key (`key`) it's the key's own stream, whichever the path names: the handler refuses
+/// another's.
+fn routed_stream(b: &Broker, path: &str, key: Option<&Credential>) -> Option<Arc<Stream>> {
     let mut parts = path.trim_start_matches('/').split('/');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some("v1" | "internal"), Some("streams"), Some(s)) if !s.is_empty() => b.find_stream(s),
+        (Some("v1" | "internal"), Some("streams"), Some(s)) if !s.is_empty() => match key {
+            Some(k) => b.stream(&k.stream_id),
+            None => b.find_stream(s),
+        },
         (Some("kafka"), Some("v3"), Some("clusters")) => {
             let c = parts.next().filter(|c| !c.is_empty())?;
+            if let Some(k) = key {
+                return b.stream(&k.stream_id);
+            }
             let found = |b: &Broker| b.streams().into_iter().find(|s| s.cluster_id == c);
             found(b).or_else(|| b.refresh_streams().ok().and_then(|_| found(b))).or_else(|| b.find_stream(c))
         }
@@ -122,10 +131,24 @@ fn routed_stream(b: &Broker, path: &str) -> Option<Arc<Stream>> {
     }
 }
 
+/// The data plane's callers show their key first: before their stream is looked for or opened, and before a body is read.
+async fn key_first(State(api): S, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (operator, auth) = (roll_auth::Operator::on(req.extensions()), req.headers().get(header::AUTHORIZATION).cloned());
+    match principal(&api, operator, auth).await {
+        Ok(Some(cred)) => _ = req.extensions_mut().insert(Key(Arc::new(cred))),
+        Ok(None) => {}
+        Err(e) if req.uri().path().starts_with("/kafka/") => return confluent::V3Error(e).into_response(),
+        Err(e) => return e.into_response(),
+    }
+    next.run(req).await
+}
+
 /// The fleet: run a request about a stream on the stream's owner (forwarded there if that's
 /// another node; riding out a move), holding the stream's lease until the answer is sent.
 async fn route_to_owner(State(api): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let (Some(fleet), Some(stream)) = (&api.b.fleet, routed_stream(&api.b, req.uri().path())) else { return next.run(req).await };
+    let Some(fleet) = &api.b.fleet else { return next.run(req).await };
+    let key = req.extensions().get::<Key>().map(|k| &*k.0);
+    let Some(stream) = routed_stream(&api.b, req.uri().path(), key) else { return next.run(req).await };
     let b = api.b.clone();
     fleet
         .cluster
@@ -162,7 +185,7 @@ fn held(resp: Response, lease: crate::fleet::Lease) -> Response {
 pub fn router(b: Arc<Broker>) -> Router {
     let api = Arc::new(Api { b, leases: leases::Leases::default(), rr: AtomicUsize::new(0) });
     let fleet = api.b.fleet.as_ref().map(|f| f.cluster.clone());
-    let router = Router::new()
+    let control = Router::new()
         .route("/v1/kafka", get(info))
         .route("/v1/streams", get(list_streams).post(create_stream))
         .route("/v1/streams/{s}", get(get_stream).patch(update_stream).delete(delete_stream))
@@ -175,16 +198,18 @@ pub fn router(b: Arc<Broker>) -> Router {
         .route("/v1/streams/{s}/groups", get(list_groups))
         .route("/v1/streams/{s}/groups/{g}", get(get_group).delete(delete_group))
         .route("/v1/streams/{s}/groups/{g}/reset", post(reset_group))
-        .route("/v1/streams/{s}/usage", get(usage))
-        .merge(data::routes())
-        .merge(confluent::routes());
-    let Some(cluster) = fleet else { return router.with_state(api) };
+        .route("/v1/streams/{s}/usage", get(usage));
+    let data = data::routes().merge(confluent::routes());
+    let key_first = axum::middleware::from_fn_with_state(api.clone(), key_first);
+    let Some(cluster) = fleet else { return control.merge(data.route_layer(key_first)).with_state(api) };
+    let to_owner = axum::middleware::from_fn_with_state(api.clone(), route_to_owner);
     let internal = Router::new()
         .route("/internal/streams/{s}/topics/{t}/record", post(internal_record))
         .route_layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::require_signed));
-    router
+    control
         .merge(internal)
-        .layer(axum::middleware::from_fn_with_state(api.clone(), route_to_owner))
+        .layer(to_owner.clone())
+        .merge(data.route_layer(to_owner).route_layer(key_first))
         .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::accept_forwarded))
         .with_state(api)
 }
@@ -256,9 +281,9 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// A 503 says when to ask again.
+/// A 503 or a 429 says when to ask again.
 fn ask_later(resp: &mut Response) {
-    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+    if matches!(resp.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS) {
         resp.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     }
 }
@@ -267,10 +292,15 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 // ── auth ──
 
-/// A data-plane request's headers, and whether rolld's gate found the operator's token in them
-/// (`roll_auth::Operator`): the operator reaches every stream.
+/// In the extensions of a request that [`key_first`] found a good API key in.
+#[derive(Clone)]
+struct Key(Arc<Credential>);
+
+/// A data-plane request's headers, the API key found in them ([`key_first`]), and whether rolld's
+/// gate found the operator's token there (`roll_auth::Operator`): the operator reaches every stream.
 pub struct Caller {
     headers: HeaderMap,
+    key: Option<Arc<Credential>>,
     pub operator: bool,
 }
 
@@ -278,7 +308,8 @@ impl<St: Send + Sync> axum::extract::FromRequestParts<St> for Caller {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &St) -> Result<Self, Self::Rejection> {
-        Ok(Self { headers: parts.headers.clone(), operator: roll_auth::Operator::on(&parts.extensions) })
+        let key = parts.extensions.get::<Key>().map(|k| k.0.clone());
+        Ok(Self { headers: parts.headers.clone(), key, operator: roll_auth::Operator::on(&parts.extensions) })
     }
 }
 
@@ -297,12 +328,14 @@ fn ask_again(e: anyhow::Error) -> ApiError {
 }
 
 /// The API key in `Authorization` (Basic `user:secret`, or Bearer `user:secret`), verified. None
-/// for the operator.
-fn principal(api: &Api, headers: &Caller) -> ApiResult<Option<Credential>> {
-    if headers.operator {
+/// for the operator, and where nobody needs one.
+async fn principal(api: &Api, operator: bool, auth: Option<header::HeaderValue>) -> ApiResult<Option<Credential>> {
+    if operator {
         return Ok(None);
     }
-    let Some(h) = headers.get(header::AUTHORIZATION) else { return Ok(None) };
+    let Some(h) = auth else {
+        return if api.b.config.http_require_auth { Err(key_required()) } else { Ok(None) };
+    };
     let unauthorized = || ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid API key");
     let h = h.to_str().map_err(|_| unauthorized())?;
     let pair = if let Some(b) = h.strip_prefix("Basic ") {
@@ -314,10 +347,15 @@ fn principal(api: &Api, headers: &Caller) -> ApiResult<Option<Credential>> {
     };
     let (user, secret) = pair.split_once(':').ok_or_else(unauthorized)?;
     let cred = api.b.credential(user).map_err(ask_again)?.ok_or_else(unauthorized)?;
-    if !api.b.plain.verify(&cred, secret) {
-        return Err(unauthorized());
+    match api.b.plain.verify(&cred, secret).await {
+        Ok(true) => Ok(Some(cred)),
+        Ok(false) => Err(unauthorized()),
+        Err(roll_auth::passwords::Busy) => Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "too many API keys are being checked: try again")),
     }
-    Ok(Some(cred))
+}
+
+fn key_required() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "an API key is required")
 }
 
 /// The stream a data-plane request targets, checked against its API key.
@@ -327,18 +365,18 @@ pub fn data_stream(api: &Api, headers: &Caller, key: &str) -> ApiResult<Arc<Stre
 
 /// [`data_stream`], and the key it was opened with.
 fn data_stream_as(api: &Api, headers: &Caller, key: &str) -> ApiResult<(Arc<Stream>, Option<String>)> {
-    let cred = principal(api, headers)?;
+    let cred = &headers.key;
+    if cred.is_none() && api.b.config.http_require_auth && !headers.operator {
+        return Err(key_required());
+    }
     let stream = stream_of(api, key)?;
-    match &cred {
+    match cred {
         Some(c) if c.stream_id == stream.id => {}
         Some(_) => return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", "this API key belongs to another stream")),
-        None if api.b.config.http_require_auth && !headers.operator => {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "an API key is required"));
-        }
         None => {}
     }
     stream.usage.requests.fetch_add(1, Ordering::Relaxed);
-    Ok((stream, cred.map(|c| c.username)))
+    Ok((stream, cred.as_ref().map(|c| c.username.clone())))
 }
 
 /// A large body, taken in only once the caller's key was checked (`data_stream`): extracted by the

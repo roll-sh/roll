@@ -14,7 +14,7 @@
 //! row; `versions` the noncurrent ones (see `versioning`).
 
 use crate::error::{Result, StoreError};
-use crate::model::{Checksum, ObjectHeaders, ObjectLock, ObjectMeta};
+use crate::model::{NewObject, Checksum, ObjectHeaders, ObjectLock, ObjectMeta};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::VecDeque;
 
@@ -58,6 +58,19 @@ impl Row {
             is_null: true,
             delete_marker: false,
             lock: ObjectLock::default(),
+        }
+    }
+
+    /// A plain write's: `obj` as `key`'s new version.
+    pub fn of_put(key: &str, obj: &NewObject, lock: &ObjectLock, now: i64) -> Self {
+        Self {
+            blob_id: Some(obj.blob_id.clone()),
+            size: obj.size,
+            etag: obj.etag.clone(),
+            headers: obj.headers.clone(),
+            checksum: obj.checksum.clone(),
+            lock: lock.clone(),
+            ..Self::tombstone(key, now)
         }
     }
 

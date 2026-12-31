@@ -11,8 +11,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, RequestExt, Router};
 use futures::StreamExt;
+use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -23,6 +24,15 @@ type S = State<Arc<Code>>;
 
 /// Largest JSON body the API takes (axum's default is 2 MB).
 const MAX_BODY: usize = 64 << 20;
+/// As much of a body as anybody may send. A longer one is read on only for a caller roll code knows.
+const ANYBODYS: usize = 64 << 10;
+/// The most that one body may take once it's decoded.
+const DECODED: usize = 128 << 20;
+/// Room for what a node decodes at a time, in KiB, with the bytes it's decoded from. Taken for as long as decoding takes and no
+/// longer, so nobody who has some waits for more: a handler may call the API again.
+static DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new((256 << 20) >> 10);
+/// So long a body waits for that.
+const DECODING_WAIT: Duration = Duration::from_secs(5);
 
 /// The token from `Authorization: Bearer …`, or the password of `Authorization: Basic …`.
 fn token(parts: &Parts) -> Option<String> {
@@ -119,16 +129,75 @@ impl<St: Send + Sync> FromRequestParts<St> for Via {
 /// The JSON body, or a 400 that says what's wrong with it.
 pub(crate) struct Body(pub(crate) Value);
 
-impl<St: Send + Sync> axum::extract::FromRequest<St> for Body {
+impl axum::extract::FromRequest<Arc<Code>> for Body {
     type Rejection = Error;
 
-    async fn from_request(req: axum::extract::Request, state: &St) -> Result<Self, Self::Rejection> {
-        let bytes = axum::body::Bytes::from_request(req, state).await.map_err(|e| Error::Invalid(e.to_string()))?;
+    async fn from_request(req: axum::extract::Request, code: &Arc<Code>) -> Result<Self, Self::Rejection> {
+        let bytes = body_of(code, req).await?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Body(json!({})));
         }
-        serde_json::from_slice(&bytes).map(Body).map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))
+        decoded(&bytes).await?.map(Body).map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))
     }
+}
+
+/// A request's body, read as far as its caller may send one: past [`ANYBODYS`] only once it's known who that is.
+pub(crate) async fn body_of(code: &Code, req: axum::extract::Request) -> Result<bytes::Bytes> {
+    let (parts, mut body) = req.with_limited_body().into_parts();
+    let (mut read, mut known) = (bytes::BytesMut::new(), false);
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|e| Error::Invalid(format!("reading the body: {e}")))?.into_data() else { continue };
+        if !known && read.len() + data.len() > ANYBODYS {
+            let refused = match Opener::of(&parts).caller(code) {
+                Ok(Caller::Anonymous) => Some(Error::Unauthorized),
+                Ok(_) => None,
+                Err(e) => Some(e),
+            };
+            if let Some(e) = refused {
+                // (Whoever is still sending it is to hear why.)
+                roll_cluster::read_off(body);
+                return Err(e);
+            }
+            known = true;
+        }
+        read.extend_from_slice(&data);
+    }
+    Ok(read.freeze())
+}
+
+/// `json` decoded, if that takes no more than one body may, and as soon as the node has room for it.
+pub(crate) async fn decoded(json: &[u8]) -> Result<serde_json::Result<Value>> {
+    let takes = takes_decoded(json);
+    if takes > DECODED {
+        return Err(Error::Coded(413, "too_large", "the body has too many values for one request: send it in parts".into()));
+    }
+    let room = DECODING.acquire_many(((takes + json.len()) >> 10) as u32 + 1);
+    let _room = tokio::time::timeout(DECODING_WAIT, room).await.ok().and_then(Result::ok).ok_or_else(|| Error::Unavailable("roll is reading as many large requests as it can just now: try again".into()))?;
+    Ok(serde_json::from_slice(json))
+}
+
+/// What `json` takes once it's decoded, by its bytes alone and never too little (measured, with what an allocator adds): an object has
+/// room for eleven fields from its first on; a list doubles, and has its old room beside the new while it does; a string is a piece of
+/// its own. What stands inside a string is text.
+fn takes_decoded(json: &[u8]) -> usize {
+    let (mut takes, mut at) = (json.len(), 0);
+    while at < json.len() {
+        match json[at] {
+            b'"' => {
+                takes += 32;
+                at += 1;
+                while at < json.len() && json[at] != b'"' {
+                    at += 1 + usize::from(json[at] == b'\\');
+                }
+            }
+            b'{' => takes += 700,
+            b'[' => takes += 150,
+            b',' | b':' => takes += 100,
+            _ => {}
+        }
+        at += 1;
+    }
+    takes
 }
 
 /// The query string, or a JSON 400 (axum's own `Query` rejection is plain text).

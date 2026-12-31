@@ -18,7 +18,7 @@
 //!   and `/Groups` while they're off, are SCIM 404s).
 
 use crate::{Accounts, Error, normalize_email, sha256_hex};
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -138,6 +138,19 @@ pub(crate) fn connection_of(a: &Accounts, headers: &HeaderMap) -> crate::Result<
     }
     let id = a.db.read(|c| c.query_row("SELECT connection_id FROM scim_tokens WHERE token_hash = ? AND leaked IS NULL", [sha256_hex(token)], |r| r.get::<_, String>(0)).optional())?.ok_or_else(unauthorized)?;
     a.sso_connections()?.into_iter().find(|c| c.id == id).ok_or_else(unauthorized)
+}
+
+/// What a connection sends of a user: read once its token is known to be one.
+struct Sent(Value);
+
+impl FromRequest<Arc<Accounts>> for Sent {
+    type Rejection = ScimError;
+
+    async fn from_request(req: Request, a: &Arc<Accounts>) -> std::result::Result<Self, ScimError> {
+        let headers = req.headers().clone();
+        blocking(a, move |a| connection_of(a, &headers).map(drop)).await?;
+        crate::scim_groups::json_body(req.into_body()).await.map(Sent)
+    }
 }
 
 /// A person the connection may see: in its verified domains, not an admin.
@@ -482,7 +495,7 @@ async fn get_user(State(a): S, headers: HeaderMap, Path(id): Path<String>) -> R 
     Ok(scim_json(StatusCode::OK, body))
 }
 
-async fn create_user(State(a): S, ip: Ip, headers: HeaderMap, Json(v): Json<Value>) -> R {
+async fn create_user(State(a): S, ip: Ip, headers: HeaderMap, Sent(v): Sent) -> R {
     let who = crate::audit::Who::of(ip, &headers);
     let (id, body) = blocking(&a, move |a| {
         let conn = connection_of(a, &headers)?;
@@ -510,7 +523,7 @@ async fn create_user(State(a): S, ip: Ip, headers: HeaderMap, Json(v): Json<Valu
     Ok(r)
 }
 
-async fn replace_user(State(a): S, ip: Ip, headers: HeaderMap, Path(id): Path<String>, Json(v): Json<Value>) -> R {
+async fn replace_user(State(a): S, ip: Ip, headers: HeaderMap, Path(id): Path<String>, Sent(v): Sent) -> R {
     let who = crate::audit::Who::of(ip, &headers);
     let body = blocking(&a, move |a| {
         let conn = connection_of(a, &headers)?;
@@ -538,7 +551,7 @@ async fn replace_user(State(a): S, ip: Ip, headers: HeaderMap, Path(id): Path<St
     Ok(scim_json(StatusCode::OK, body))
 }
 
-async fn patch_user(State(a): S, ip: Ip, headers: HeaderMap, Path(id): Path<String>, Json(v): Json<Value>) -> R {
+async fn patch_user(State(a): S, ip: Ip, headers: HeaderMap, Path(id): Path<String>, Sent(v): Sent) -> R {
     let who = crate::audit::Who::of(ip, &headers);
     let body = blocking(&a, move |a| {
         let conn = connection_of(a, &headers)?;

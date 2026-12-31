@@ -222,6 +222,11 @@ impl FairScheduler {
         self.state.lock().waiters.values().map(VecDeque::len).sum()
     }
 
+    /// Requests of `cluster` waiting.
+    pub fn waiting_of(&self, cluster: &Arc<str>) -> usize {
+        self.state.lock().waiters.get(cluster).map_or(0, VecDeque::len)
+    }
+
     /// Waits for a slot for a request of `cluster`.
     pub async fn acquire(self: &Arc<Self>, cluster: &Arc<str>) -> FairPermit {
         let rx = {

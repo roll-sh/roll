@@ -125,7 +125,8 @@
 //! `forward_buffer` (4 MiB) are buffered so the forward can be retried once, after routing
 //! again, on a connection error or on an Unavailable answer (a 503 carrying
 //! `x-roll-code-unavailable`, from [`unavailable`]); bigger or unsized bodies stream with one
-//! attempt. Past [`MAX_HOPS`] forwards the answer is 508. HTTP/1.1 upgrades (WebSockets) go over a
+//! attempt. Past [`MAX_HOPS`] forwards, and instead of a forward back to the node that sent it, the
+//! answer is Unavailable. HTTP/1.1 upgrades (WebSockets) go over a
 //! connection of their own: once the owner switches protocols, bytes are copied both ways. A safe
 //! request (`GET`, `HEAD`, `OPTIONS`) with a buffered body whose connection breaks before an
 //! answer is sent again. A node that is gone counts as a broken connection, for a request that waits for its
@@ -159,7 +160,7 @@ pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats, Stay};
 pub use config::ClusterConfig;
 pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, hops, is_upgrade, require_signed, unavailable};
 pub use hop::{Attached, while_client_is_there};
-pub use keep::{Counted, Keep, Kept, read_off};
+pub use keep::{Counted, Keep, Kept, Visitor, read_off};
 pub use sign::VerifyError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

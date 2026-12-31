@@ -27,6 +27,7 @@ pub struct Databases {
     pub mysql: Option<Arc<Mysql>>,
     /// rolld's own port of the data API, bound at start, until it's served.
     pub sqlite_listener: Option<TcpListener>,
+    mysql_engine: Option<Arc<mysql_control::engine::Engine>>,
     /// Every connection of roll mysql's.
     pub mysql_front: Option<Arc<Front>>,
     /// rolld's own port of MySQL's protocol, bound at start, until it's served.
@@ -181,7 +182,7 @@ impl Databases {
         } else {
             None
         };
-        let (mut mysql_front, mut mysql_listener) = (None, None);
+        let (mut mysql_front, mut mysql_listener, mut mysql_engine) = (None, None, None);
         let mysql = if on.on(Product::Mysql) {
             let catalog = catalog(args, &home, clustered, mysql_control::PRODUCT)?;
             let usage = Usage::new(catalog.clone());
@@ -213,12 +214,13 @@ impl Databases {
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
             let control = Arc::downgrade(&mysql.control);
+            mysql_engine = Some(engine.clone());
             engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
             Some(mysql)
         } else {
             None
         };
-        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_front, mysql_listener };
+        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener };
         if clustered {
             me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
         }
@@ -428,10 +430,21 @@ impl Databases {
         }
     }
 
+    /// Once this node has given its databases away, and before the edge closes what is left: roll mysql's clients go when nobody
+    /// waits for anything on their connection, and who waited for their database hears its next owner.
+    pub async fn close_clients(&self, most: Duration) {
+        if let Some(f) = self.mysql_front.clone() {
+            // (It runs on when the time is over: a database isn't to be left half closed.)
+            let ends = tokio::spawn(async move { f.shutdown_within(most).await });
+            let _ = tokio::time::timeout(most, ends).await;
+        }
+    }
+
     /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
-        let (log, controls) = (self.log.clone(), self.controls());
+        let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
+            mysql: mysql.as_ref().map(|m| m.signals()),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }

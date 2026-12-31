@@ -143,17 +143,10 @@ fn walk(v: &Value, depth: usize, product: &str, named: &[&str], mode: Named) -> 
     }
 }
 
-/// A request body as an approval keeps it: JSON redacted, anything else only its size. The row's
-/// [`Row::redacts_body`] fields stay whole for the person deciding in the dashboard; wherever the
-/// approval leaves roll they're [`outward`].
-pub fn body(row: &Row, body: &[u8]) -> Value {
-    if body.is_empty() {
-        return Value::Null;
-    }
-    match serde_json::from_slice::<Value>(body) {
-        Ok(v) => walk(&v, 0, row.product, row.redacts_body, Named::Whole),
-        Err(_) => serde_json::json!({ "bytes": body.len() }),
-    }
+/// A request's JSON body as an approval keeps it, redacted. The row's [`Row::redacts_body`] fields stay whole for the person
+/// deciding in the dashboard; wherever the approval leaves roll they're [`outward`].
+pub fn asked(row: &Row, body: &Value) -> Value {
+    walk(body, 0, row.product, row.redacts_body, Named::Whole)
 }
 
 /// An approval's arguments as they leave roll (a chat card): its route's [`Row::redacts_body`]
@@ -324,7 +317,7 @@ mod tests {
         let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
         let text = format!("SELECT * FROM t WHERE k = 'sk_live_1' {}", "x".repeat(3000));
         let sent = serde_json::json!({ "name": "keys", "query": text });
-        let mut kept = body(row, sent.to_string().as_bytes());
+        let mut kept = asked(row, &sent);
         assert_eq!((&kept["query"], &kept["name"]), (&sent["query"], &sent["name"]), "whole, never cut, for the approver");
         let hidden = serde_json::json!(format!("[redacted, {} bytes]", text.len()));
         assert_eq!(value_hiding(&sent, row.product, row.redacts_body)["query"], hidden);
@@ -335,7 +328,7 @@ mod tests {
             let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
             let text = "INSERT INTO keys VALUES ('sk_live_1')";
             let sent = serde_json::json!({ field: text });
-            let mut kept = body(row, sent.to_string().as_bytes());
+            let mut kept = asked(row, &sent);
             assert_eq!(kept[field], sent[field], "{route}: whole for the approver");
             outward("POST", route, path, &mut kept);
             assert_eq!(kept[field], serde_json::json!(format!("[redacted, {} bytes]", text.len())), "{route}");
@@ -345,7 +338,7 @@ mod tests {
         let route = "/v1/redis/databases/{id}/command";
         let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
         let sent = serde_json::json!({ "command": ["SET", "session:1", "sk_live_1"] });
-        let mut kept = body(row, sent.to_string().as_bytes());
+        let mut kept = asked(row, &sent);
         assert_eq!(kept["command"], sent["command"], "whole for the approver");
         outward("POST", route, "/v1/redis/databases/rds_1/command", &mut kept);
         assert_eq!(kept["command"], serde_json::json!(format!("[redacted, {} bytes]", sent["command"].to_string().len())));

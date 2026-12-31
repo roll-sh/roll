@@ -116,7 +116,8 @@ impl Turns {
     /// After the grace period: the old login's password replaced by one nobody knows, unless the
     /// login was handed out again since.
     pub fn retire(&self, db: &Db, id: &str, logins: &[String], handle: &Json, password: impl Fn() -> String, set: impl Fn(&str, &str) -> std::result::Result<(), String>) -> Result<()> {
-        let (Some(login), Some(generation)) = (handle[self.key].as_str(), handle["generation"].as_u64()) else { return Ok(()) };
+        let login = crate::links::named(handle, self.key, id)?;
+        let generation = handle["generation"].as_u64().ok_or_else(|| Error::Internal(format!("what roll kept of {login}'s password on {id} doesn't say which it is: change it there")))?;
         if db.read(|c| self.state(c, id))?.generation.get(login).copied() != Some(generation) {
             return Ok(());
         }
@@ -156,5 +157,39 @@ impl Turns {
     /// A fresh state whose first issue takes login `next` (the other is in use outside roll).
     pub fn initial_at(next: usize) -> String {
         serde_json::to_string(&State { next, ..State::default() }).expect("state")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A login's password is retired once, by the handle of its latest issue. A handle that doesn't say which login or which issue is an
+    /// error, so its lease stays to be ended.
+    #[test]
+    fn only_a_whole_handle_retires_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "turns").unwrap();
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY, state TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+        db.write(|c| c.execute("INSERT INTO places (id, state) VALUES ('p', '{}')", ())).unwrap();
+        let (turns, logins, sets) = (Turns { table: "places", kind: "place", key: "role" }, ["app".to_string()], Cell::new(0));
+        let set = |login: &str, _: &str| {
+            assert_eq!(login, "app");
+            sets.set(sets.get() + 1);
+            Ok(())
+        };
+        let retire = |handle: &Json| turns.retire(&db, "p", &logins, handle, || "nobody-knows".into(), set);
+        let (_, _, handle) = turns.issue(&db, "p", &logins, || "first".into(), set).unwrap();
+        assert_eq!((&handle, sets.get()), (&json!({ "role": "app", "generation": 1 }), 1));
+        for lacks in [json!({}), json!({ "generation": 1 }), json!({ "role": "", "generation": 1 }), json!({ "role": "app" })] {
+            assert!(retire(&lacks).is_err(), "{lacks}");
+        }
+        assert_eq!(sets.get(), 1);
+        // One of an issue before the latest has nothing left to end.
+        retire(&json!({ "role": "app", "generation": 0 })).unwrap();
+        assert_eq!(sets.get(), 1);
+        retire(&handle).unwrap();
+        assert_eq!(sets.get(), 2);
     }
 }

@@ -2,7 +2,7 @@
 //! then walk only the requested roots, one breadth of unique trees at a time. On Postgres
 //! this avoids a round trip for every parent, directory and object in the pack.
 
-use crate::{EMPTY_TREE, Kind, Mode, Oid, Store, git};
+use crate::{ChangesetId, EMPTY_TREE, Kind, Mode, Oid, Store, git};
 use bytes::Bytes;
 use code_sql::{
     ValueRef::{Blob, Text},
@@ -41,6 +41,26 @@ impl Store {
     /// The sizes of those of `ids` that are the repo's blobs, a page of them a round trip.
     pub fn blob_sizes(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashMap<Oid, u64>> {
         Ok(self.git_rows::<i64>(repo, ids, "blobs", "size")?.into_iter().map(|(o, n)| (o, n as u64)).collect())
+    }
+
+    /// What those of `ids` are that the repo has, a page of them a round trip.
+    pub fn object_kinds(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashMap<Oid, Kind>> {
+        let mut kinds: HashMap<Oid, Kind> = ids.iter().filter(|id| **id == EMPTY_TREE).map(|id| (*id, Kind::Tree)).collect();
+        let missing = |kinds: &HashMap<Oid, Kind>| ids.iter().copied().filter(|id| !kinds.contains_key(id)).collect::<Vec<_>>();
+        // (Commits first: they're what a client says it has.)
+        for (table, kind) in [("git_commits", Kind::Commit), ("trees", Kind::Tree), ("blobs", Kind::Blob)] {
+            kinds.extend(self.git_rows::<Vec<u8>>(repo, &missing(&kinds), table, "oid")?.into_keys().map(|id| (id, kind)));
+        }
+        for (id, kind) in self.git_rows::<i64>(repo, &missing(&kinds), "git_raw", "kind")? {
+            kinds.insert(id, Kind::from_code(kind).ok_or_else(|| anyhow::anyhow!("invalid git kind"))?);
+        }
+        Ok(kinds)
+    }
+
+    /// The changesets of those of `commits` that the repo has.
+    pub(crate) fn changesets_of_git(&self, repo: &str, commits: &[Oid]) -> anyhow::Result<HashMap<Oid, ChangesetId>> {
+        let rows = self.git_rows::<Vec<u8>>(repo, commits, "git_commits", "cs")?;
+        Ok(rows.into_iter().filter_map(|(id, cs)| Some((id, ChangesetId::from_bytes(&cs)?))).collect())
     }
 
     /// Fetch membership, inline data and blob sizes in one round trip per page.

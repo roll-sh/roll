@@ -164,6 +164,7 @@ impl Store {
         let min_age = self.cfg.orphan_min_age.as_millis() as i64;
         let max_age = self.cfg.orphan_max_age.as_millis() as i64;
         self.barrier("orphan_scan").await?;
+        self.forget_handed().await?;
         let recorded: std::collections::HashMap<String, i64> = self.read(|c| {
             Ok(c.prepare("SELECT blob_key, found_at FROM orphans")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
         })?;

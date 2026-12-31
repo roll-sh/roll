@@ -215,8 +215,8 @@ where
     cluster
         .dispatch(&key(name), req, |req, guard| async move {
             let r = run(req).await;
-            drop(guard);
-            r
+            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
+            guard.let_go().until_sent(r)
         })
         .await
 }
@@ -478,8 +478,8 @@ async fn send(cluster: &Cluster, key: &str, mut req: axum::extract::Request, for
             *req.uri_mut() = original.clone();
             req.extensions_mut().insert(axum::extract::OriginalUri(original));
             let r = local(node, req).await;
-            drop(guard);
-            r
+            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
+            guard.let_go().until_sent(r)
         })
         .await
 }

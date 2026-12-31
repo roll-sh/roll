@@ -139,5 +139,5 @@ pub async fn serve(listener: tokio::net::TcpListener, api: Arc<Api>) -> std::io:
 
 async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    req::dispatch(api, peer, req).await
+    s3_store::named::one_bucket_a_name(req::dispatch(api, peer, req)).await
 }

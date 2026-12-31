@@ -181,7 +181,8 @@ impl Cluster {
         // Of a queue in parts only the first one's node: two that disagree would write it over in turn.
         let Some(served) = self.owned.read().get(&queue_key(vhost, name, 0)).map(|o| o.generation.clone()) else { return };
         let kept = async {
-            let history = self.meta.history(kind::QUEUE, row).await?;
+            let Some(broker) = self.broker() else { return Ok(true) };
+            let history = broker.picture.asks(self.meta.history(kind::QUEUE, row)).await?;
             match meta::generations(&history).last() {
                 // (Else it was deleted and declared again, and this node is about to hear of it.)
                 Some(named) if *named != served && meta::same_queue(&history, &served) => self.name_log(row, named, &served).await,

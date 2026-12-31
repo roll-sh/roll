@@ -1248,7 +1248,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
     // The gate parsed the body once to decide the call: what goes out is that same parse, never
     // the bytes read again (a second reader could take another of two `repo` keys).
     let body: Value = match decided.and_then(|d| d.body.as_deref()) {
-        Some(parsed) => parsed.clone(),
+        Some(parsed) => Value::clone(parsed),
         None if body.iter().all(u8::is_ascii_whitespace) => json!({}),
         None => serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?,
     };

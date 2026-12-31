@@ -1516,7 +1516,9 @@ What was decided, and why (2026-12-02):
    deployment it made on the upstream (`stdio.deployed`). It keeps the `Idempotency-Key` it
    deploys with before the deploy starts, then the deployment's id. Before each message, it
    checks that what's live in `mcp` is that deployment. Until the new one takes over, the
-   gateway's deployment that was live when it was made also counts. When anything else is live,
+   gateway's deployment that was live when it was made also counts. So does one that roll apps
+   moved its instances to by itself, with the same image (a new interception CA, another node
+   that took the service over). When anything else is live,
    nothing is sent: the request is a 502, every tool of the upstream is held (as an upstream that
    can't be read is), and the audit log has a row (`mcp.stdio.replaced`, source `gateway`).
    This lasts until what it runs is changed through `PATCH … {stdio}`. An upstream registered

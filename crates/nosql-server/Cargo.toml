@@ -13,8 +13,10 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 futures.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 nosql-alternator.workspace = true
@@ -25,6 +27,7 @@ nosql-types.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
@@ -41,4 +44,5 @@ reqwest.workspace = true
 scylla.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

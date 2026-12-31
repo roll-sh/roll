@@ -348,7 +348,7 @@ impl Secrets {
         self.project(project)?;
         self.db.read(|c| {
             let rows = c.query(
-                &format!("{LEASE_SELECT} WHERE l.project_id = ? ORDER BY l.issued_at DESC LIMIT 500"),
+                &format!("{LEASE_SELECT} WHERE l.project_id = ? AND (l.revoked_at IS NULL OR e.forgotten_at IS NULL) ORDER BY l.issued_at DESC LIMIT 500"),
                 [project],
                 lease_row,
             )?;
@@ -370,7 +370,10 @@ impl Secrets {
         self.project(project)?;
         let now = self.db.now_ms()?;
         let l = self.lease(project, id)?;
-        let handle: Option<String> = self.db.read(|c| c.query_row("SELECT handle FROM leases WHERE id = ?", [id], |r| r.get(0)).optional())?;
+        let (handle, ending): (Option<String>, bool) = self.db.read(|c| {
+            let row = c.query_row("SELECT handle, revoke_failures FROM leases WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.is_some()))).optional()?;
+            Ok::<_, Error>(row.unwrap_or_default())
+        })?;
         let (env, kind, issued_at, expires_at, revoked_at) = (l.environment.clone(), l.kind.clone(), l.issued_at, l.expires_at, l.revoked_at);
         // As ending one: whoever may delete there, or the caller it was issued to (the person,
         // through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (keeping another's credential alive is as much theirs to decide).
@@ -387,7 +390,8 @@ impl Secrets {
         if kind != "dynamic" {
             return Err(Error::BadRequest(format!("{id} is a retired credential's: only dynamic leases renew")));
         }
-        if revoked_at.is_some() || expires_at <= now {
+        // (One whose credential couldn't be ended yet has ended too: `expires_at` says when that's tried again.)
+        if revoked_at.is_some() || ending || expires_at <= now {
             return Err(Error::Conflict("conflict", format!("{id} has ended: resolve again for a new credential")));
         }
         let link: Link = l.link.ok_or_else(|| Error::Internal("a lease's link isn't JSON".into()))?;
@@ -406,7 +410,7 @@ impl Secrets {
         if !self.members(project)?.contains(&(link.kind.clone(), link.r#ref.clone())) {
             return Err(Error::Conflict("conflict", format!("{} {} isn't in this project any more: {id} ends when it's due", link.kind, link.r#ref)));
         }
-        let handle: Json = handle.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or_default();
+        let handle: Json = serde_json::from_str(&handle.unwrap_or_default()).map_err(|_| unread(id, "handle"))?;
         // The product first: if recording fails, the old expiry stands and the sweeper revokes then.
         self.provider_for(&link.kind, &link.r#ref)?.renew(&link.r#ref, &handle, until)?;
         let n = self.db.write(|c| c.execute("UPDATE leases SET expires_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at = ?", params![until, id, expires_at]))?;
@@ -454,43 +458,96 @@ impl Secrets {
         }
     }
 
-    /// Claim and revoke one lease. `Ok(false)`: someone else did.
+    /// End one lease now, whatever it waits for. `Ok(false)`: someone else did. If another is at it
+    /// just now, this waits a little for how that goes, and is an error if it's still going on: it
+    /// isn't ended yet, and nobody may take it for that.
     pub(crate) fn revoke_one(&self, id: &str) -> Result<bool> {
-        let now = self.db.now_ms()?;
-        type Claimed = (String, String, String, Option<String>, Option<String>);
-        let claimed: Option<Claimed> = self.db.write(|c| {
-            let row = c
-                .query_row(
-                    "SELECT l.link, l.handle, l.project_id, e.slug, l.path FROM leases l LEFT JOIN environments e ON e.id = l.env_id WHERE l.id = ? AND l.revoked_at IS NULL",
-                    [id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)),
-                )
-                .optional()?;
-            if row.is_some() {
-                c.execute("UPDATE leases SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", params![now, id])?;
+        for tries in 0.. {
+            match self.end_lease(id)? {
+                End::Now => return Ok(true),
+                End::Before => return Ok(false),
+                End::Underway if tries < 20 => std::thread::sleep(std::time::Duration::from_millis(250)),
+                End::Underway => break,
             }
-            Ok::<_, Error>(row)
+        }
+        Err(Error::Conflict("conflict", format!("{id} is being ended just now: look again in a moment")))
+    }
+
+    /// Claim one lease, end its credential at the product, and only then record that it's revoked.
+    /// A node that stops in between leaves a claim that lapses, and the lease is due: the sweeper
+    /// ends it again, which harms nothing if it was ended.
+    fn end_lease(&self, id: &str) -> Result<End> {
+        let now = self.db.now_ms()?;
+        struct Claimed {
+            link: String,
+            handle: String,
+            project: String,
+            env: Option<String>,
+            path: Option<String>,
+            key: String,
+            failures: i64,
+        }
+        let claimed = self.db.write(|c| {
+            let due = "expires_at = CASE WHEN expires_at > ? THEN ? ELSE expires_at END";
+            let n = c.execute(&format!("UPDATE leases SET claimed_until = ?, {due} WHERE id = ? AND revoked_at IS NULL AND (claimed_until IS NULL OR claimed_until <= ?)"), params![now + REVOKE_CLAIM_MS, now, now, id, now])?;
+            if n == 0 {
+                let open = c.query_row("SELECT 1 FROM leases WHERE id = ? AND revoked_at IS NULL", [id], |_| Ok(())).optional()?.is_some();
+                return Ok(Err(if open { End::Underway } else { End::Before }));
+            }
+            Ok::<_, Error>(Ok(c.query_row(
+                "SELECT l.link, l.handle, l.project_id, e.slug, l.path, l.key, COALESCE(l.revoke_failures, 0) FROM leases l LEFT JOIN environments e ON e.id = l.env_id WHERE l.id = ?",
+                [id],
+                |r| Ok(Claimed { link: r.get(0)?, handle: r.get(1)?, project: r.get(2)?, env: r.get(3)?, path: r.get(4)?, key: r.get(5)?, failures: r.get(6)? }),
+            )?))
         })?;
-        let Some((link, handle, project, env, path)) = claimed else { return Ok(false) };
-        let link: Link = serde_json::from_str(&link).map_err(|_| Error::Internal("a lease's link isn't JSON".into()))?;
-        let handle: Json = serde_json::from_str(&handle).unwrap_or_default();
-        let revoked = self.links.get(&link.kind).and_then(|p| p.revoke_or_gone(&link.r#ref, &handle));
+        let l = match claimed {
+            Ok(l) => l,
+            Err(end) => return Ok(end),
+        };
+        // (A row that can't be read says nothing of the credential, which may still work: that is a failure like the product's.)
+        let ended = (|| {
+            let link: Link = serde_json::from_str(&l.link).map_err(|_| unread(id, "link"))?;
+            let handle: Json = serde_json::from_str(&l.handle).map_err(|_| unread(id, "handle"))?;
+            let gone = self.links.get(&link.kind)?.revoke_or_gone(&link.r#ref, &handle)?;
+            Ok::<_, Error>(gone.then_some(link))
+        })();
+        let now = self.db.now_ms()?;
+        let gone = match ended {
+            Ok(gone) => gone,
+            Err(e) => {
+                // The sweeper tries again, less and less often. Kept for health (`revoke_failing`) meanwhile.
+                let why: String = e.to_string().chars().take(300).collect();
+                crate::metrics::Counters::add(&self.counters.revoke_failures, 1);
+                let failures = l.failures + 1;
+                self.db.write(|c| {
+                    c.execute(
+                        "UPDATE leases SET claimed_until = NULL, revoke_failures = ?, expires_at = ?, revoke_error = ? WHERE id = ? AND revoked_at IS NULL",
+                        params![failures, now + revoke_wait(failures), why, id],
+                    )
+                })?;
+                if failures == REVOKE_TOLD_AT {
+                    // (In a write of its own, and only logged if that fails: a project whose log is closed takes no notice, and the lease waits all the same.)
+                    let keys: Vec<String> = Some(l.key.clone()).filter(|k| !k.is_empty()).into_iter().collect();
+                    let event = crate::events::Event::new(crate::events::Kind::RotationFailed, serde_json::json!({ "reason": why, "via": "revoke" }));
+                    let summary = format!("{id}: its credential couldn't be ended {failures} times, and roll keeps trying: {why}");
+                    self.audit_now_event(&l.project, &Caller::consumer("roll:leases"), "lease.revoke_failed", l.env.as_deref(), l.path.as_deref(), &keys, &summary, Some(event));
+                }
+                return Err(Error::Link(format!("revoking {id}: {e}")));
+            }
+        };
+        // (Whoever else ended it too, after this claim had lapsed, may have said so first.)
+        let first = self.db.write(|c| c.execute("UPDATE leases SET revoked_at = ?, claimed_until = NULL, revoke_failures = NULL, revoke_error = NULL WHERE id = ? AND revoked_at IS NULL", params![now, id]))? == 1;
+        if !first {
+            return Ok(End::Before);
+        }
         // Its resource went first, and the credential with it: ended, and said so (a deleted
         // environment or project then purges, which waits for its last lease).
-        if let Ok(true) = revoked {
+        if let Some(link) = gone {
             let roll = Caller::consumer("roll:leases");
-            self.audit_now(&project, &roll, "lease.revoke", env.as_deref(), path.as_deref(), &[], &format!("{id} ended with {} {}: what it was issued on is gone", link.kind, link.r#ref));
-        }
-        if let Err(e) = revoked {
-            // Give it back to the sweeper, which tries again.
-            // Kept for health (`revoke_failing`) while the sweeper retries.
-            let why: String = e.to_string().chars().take(300).collect();
-            crate::metrics::Counters::add(&self.counters.revoke_failures, 1);
-            self.db.write(|c| c.execute("UPDATE leases SET revoked_at = NULL, expires_at = ?, revoke_error = ? WHERE id = ?", params![now + 60_000, why, id]))?;
-            return Err(Error::Link(format!("revoking {id}: {e}")));
+            self.audit_now(&l.project, &roll, "lease.revoke", l.env.as_deref(), l.path.as_deref(), &[], &format!("{id} ended with {} {}: what it was issued on is gone", link.kind, link.r#ref));
         }
         crate::metrics::Counters::add(&self.counters.leases_revoked, 1);
-        Ok(true)
+        Ok(End::Now)
     }
 
     /// Revoke every live lease matching `cond` (`env_id = ?`, `project_id = ?`), best effort.
@@ -1498,11 +1555,11 @@ impl Secrets {
         }
         let now = self.db.now_ms()?;
         // Expired leases: dynamic credentials and retired managed ones.
-        let due = self.db.read(|c| c.query("SELECT id FROM leases WHERE revoked_at IS NULL AND expires_at <= ? LIMIT 200", [now], |r| r.get::<_, String>(0)))?;
+        let due = self.db.read(|c| c.query("SELECT id FROM leases WHERE revoked_at IS NULL AND expires_at <= ? AND (claimed_until IS NULL OR claimed_until <= ?) ORDER BY expires_at LIMIT 200", [now, now], |r| r.get::<_, String>(0)))?;
         for id in due {
-            match self.revoke_one(&id) {
-                Ok(true) => out.revoked += 1,
-                Ok(false) => {}
+            match self.end_lease(&id) {
+                Ok(End::Now) => out.revoked += 1,
+                Ok(End::Before | End::Underway) => {}
                 Err(e) => {
                     out.failed += 1;
                     tracing::warn!(lease = %id, "revoking an expired lease failed: {e}");
@@ -1705,13 +1762,43 @@ impl Secrets {
 
 /// [`Secrets::managed_where`] on `c` (inside a write that retires them).
 pub(crate) fn managed_in(c: &code_sql::Conn<'_>, cond: &str, arg: &str) -> Result<Vec<(Link, Json)>> {
-    let rows = c.query(&format!("SELECT link, link_state FROM secrets WHERE link_state IS NOT NULL AND {cond}"), [arg], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = c.query(&format!("SELECT link, link_state, project_id, key FROM secrets WHERE link_state IS NOT NULL AND {cond}"), [arg], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
     let mut seen = std::collections::BTreeSet::new();
     Ok(rows
         .into_iter()
-        .filter_map(|(l, s)| Some((serde_json::from_str::<Link>(&l).ok()?, serde_json::from_str::<Json>(&s).ok()?)))
+        .filter_map(|(l, s, project, key)| {
+            let read = serde_json::from_str::<Link>(&l).ok().zip(serde_json::from_str::<Json>(&s).ok());
+            if read.is_none() {
+                tracing::error!(%project, %key, "what is stored of a managed credential can't be read, so roll can't end it: it has to be ended at its product");
+            }
+            read
+        })
         .filter(|(_, s)| s.get("credential").and_then(Json::as_str).is_some_and(|c| seen.insert(c.to_string())))
         .collect())
+}
+
+/// How ending a lease went ([`Secrets::end_lease`]).
+enum End {
+    Now,
+    /// Somebody did before.
+    Before,
+    /// Somebody is at it.
+    Underway,
+}
+
+/// So long a node has for ending one lease's credential before another may: longer than any product takes to answer.
+const REVOKE_CLAIM_MS: i64 = 300_000;
+/// At this failure in a row, some quarter of an hour after the first, the project's feed hears of it, once.
+const REVOKE_TOLD_AT: i64 = 5;
+
+/// How long after its `failures`th failure in a row a lease waits: a minute, then twice as long each time, up to an hour.
+fn revoke_wait(failures: i64) -> i64 {
+    (60_000 << (failures - 1).clamp(0, 6)).min(3_600_000)
+}
+
+/// What is stored of lease `id` can't be read.
+fn unread(id: &str, what: &str) -> Error {
+    Error::Internal(format!("{id}'s {what} can't be read"))
 }
 
 /// Why [`Secrets::end_credential`] ends one.

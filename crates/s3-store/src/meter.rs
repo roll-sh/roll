@@ -14,7 +14,7 @@ pub enum Class {
     Free,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counters {
     pub class_a: u64,
     pub class_b: u64,
@@ -23,6 +23,13 @@ pub struct Counters {
     pub egress_internal: u64,
     /// Bytes sent to the CDN on its cache misses (origin pulls).
     pub egress_cdn_origin: u64,
+}
+
+/// What a meter held, to be counted by another: by bucket id, and by who pays and bucket id.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Usage {
+    counters: Vec<(String, Counters)>,
+    paid: Vec<(String, String, Counters)>,
 }
 
 #[derive(Default)]
@@ -34,6 +41,18 @@ pub struct Meter {
 }
 
 impl Meter {
+    /// Everything counted since the last flush, taken out. `None`: nothing.
+    pub(crate) fn left(&self) -> Option<Usage> {
+        let u = Usage { counters: self.take().into_iter().collect(), paid: self.take_paid().into_iter().map(|((p, b), c)| (p, b, c)).collect() };
+        (!u.counters.is_empty() || !u.paid.is_empty()).then_some(u)
+    }
+
+    /// Count what another meter held.
+    pub(crate) fn put_back(&self, u: Usage) {
+        self.restore(u.counters.into_iter().collect());
+        self.restore_paid(u.paid.into_iter().map(|(p, b, c)| ((p, b), c)).collect());
+    }
+
     /// A request, billed to `payer`'s account when it's `Some` (a Requester Pays bucket's
     /// requester), else to the bucket's owner.
     pub fn request_by(&self, bucket_id: &str, payer: Option<&str>, class: Class) {

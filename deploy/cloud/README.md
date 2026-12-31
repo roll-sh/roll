@@ -223,6 +223,12 @@
   between were superseded. Now each of those calls, and the dashboard assets' export, has its own
   limit (`bounded`: 2 to 10 minutes, then it's stopped and named in the log): a stuck release
   costs minutes, and the push goes on, since the deploy makes a missing release itself (#2343).
+- **One broken push ended a deploy** (2026-12-30, d6f1f2dea). The fleet's image was pushed; then the push
+  of `roll-cloud-cache:dashboard-assets`, a second or two as a rule, took 201 s and ended with "The
+  upload with id … does not exist" from ECR. It had one try and no limit. Now each push of an image
+  has a limit and three tries in all, from BuildKit's cache (`build_image`, `BUILD_SECONDS`), and the
+  sign-in to ECR and the upload of the assets to S3 are tried again too. One that fails for good
+  still fails the deploy: the next images carry this build's assets from there.
 - **A deploy and a stack update at once** (2026-12-10, 31692c858, issue #2309). The stack update
   for #2302 (agent37 removed) ran while 31692c858 swapped: it took the agent37 secret out of the
   task execution role and began rolling `rolld` onto its new revision (08:38 UTC). The swap's watch
@@ -882,6 +888,7 @@ mail through an SNS topic whose subscriptions are confirmed already (`TopicArn`)
 | --- | --- |
 | `roll-cloud-site-down`, `roll-cloud-api-down` | `https://roll.sh/` or `https://api.roll.sh/v1/info` fails from outside AWS (Route 53's checkers, every 30 s) |
 | `roll-cloud-crashes` | rolld or the dashboard's server died while serving, whether or not its task stopped |
+| `roll-cloud-bodies-busy` | the gate answered more than 10 requests with 503 `busy` in five minutes, as much was being read already (docs/permissions.md, "What the gate reads of a body") |
 | `roll-cloud-fleet` | `healthy-nodes`, `task-failures` or `errors` is in ALARM |
 
 `latency` isn't mailed: it goes off by itself. The stack is its own, so a change to it never touches

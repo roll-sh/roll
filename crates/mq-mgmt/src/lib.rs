@@ -65,6 +65,8 @@ pub struct Mgmt {
     pub broker: Arc<Broker>,
     pub config: Config,
     pub(crate) stats: stats::Stats,
+    /// What requests take while they're at work.
+    pub(crate) room: Arc<budget::Budget>,
     shovels: RwLock<Option<StatusProvider>>,
     shovel_restart: RwLock<Option<RestartHook>>,
     federation: RwLock<Option<StatusProvider>>,
@@ -81,6 +83,7 @@ impl Mgmt {
     pub fn new(broker: Arc<Broker>, config: Config) -> Arc<Self> {
         let m = Arc::new(Mgmt {
             stats: stats::Stats::new(config.sample_interval),
+            room: budget::Budget::new(api::ROOM),
             broker,
             config,
             shovels: RwLock::new(None),

@@ -816,7 +816,7 @@ impl Secrets {
     /// `identity` in, a scoped token out.
     pub fn login(&self, identity: &str, proof: Proof, ip: Option<String>) -> Result<Login> {
         // Before any work: a login is public, and verifying one can mean fetching keys.
-        let busy = !self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) || ip.as_ref().is_some_and(|ip| !self.logins.allow(&format!("ip:{ip}"), LOGINS_PER_IP));
+        let busy = !self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) || ip.as_deref().is_some_and(|ip| !self.logins.allow(&format!("ip:{}", crate::acme::rate_key(Some(ip))), LOGINS_PER_IP));
         if busy {
             return Err(Error::TooMany("too many logins: try again in a minute".into()));
         }
@@ -1170,7 +1170,7 @@ impl Secrets {
     /// machine identity's bootstrap token, or its current machine credential, for the next machine
     /// credential. The one presented is spent; a spent one presented again revokes its chain.
     pub fn machine_credential(&self, identity: &str, secret: &str, from_bootstrap: bool, ip: Option<String>) -> Result<MachineSecret> {
-        let busy = !self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) || ip.as_ref().is_some_and(|ip| !self.logins.allow(&format!("ip:{ip}"), LOGINS_PER_IP));
+        let busy = !self.logins.allow(&format!("identity:{identity}"), LOGINS_PER_IDENTITY) || ip.as_deref().is_some_and(|ip| !self.logins.allow(&format!("ip:{}", crate::acme::rate_key(Some(ip))), LOGINS_PER_IP));
         if busy {
             return Err(Error::TooMany("too many logins: try again in a minute".into()));
         }

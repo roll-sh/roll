@@ -8,6 +8,7 @@ use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use crate::socket::Link;
+use crate::told::tell;
 use budget::Full;
 use budget::cores::{Gate, Runs, Timed, waited};
 use bytes::Bytes;
@@ -222,7 +223,7 @@ impl<E: Engine> Node<E> {
         let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
-                wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+                tell(&mut wire.output.packets, &e, true);
                 wire.farewell().await;
                 return None;
             }
@@ -411,6 +412,9 @@ impl<E: Engine> Conn<E> {
                 let spread = self.node.cfg.spread.as_millis() as u64;
                 let mine = u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1);
                 tokio::select! {
+                    biased;
+                    // (Its client doesn't know, and what it asks until then is answered.)
+                    r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => return self.arrived(r),
                     _ = close.cancelled() => {}
                     _ = tokio::time::sleep(Duration::from_millis(mine)) => {}
                 }
@@ -486,7 +490,8 @@ impl<E: Engine> Conn<E> {
         if matches!(self.life, Life::Awake { .. }) {
             return Ok(());
         }
-        if self.node.stopping.is_cancelled() {
+        // (In a cluster the database's next owner answers.)
+        if self.node.stopping.is_cancelled() && !self.entry.of.elsewhere() {
             return Err(Stop::Close(Some(shutdown())));
         }
         let login = matches!(self.life, Life::New { .. });
@@ -513,6 +518,7 @@ impl<E: Engine> Conn<E> {
         };
         let lease = opened.map_err(|e| match e {
             OpenError::Elsewhere(node) => Stop::Elsewhere(node),
+            OpenError::Moving if self.node.stopping.is_cancelled() => Stop::Close(Some(shutdown())),
             e => {
                 tracing::warn!(db = self.db, error = %e, "mysql: the database couldn't be opened");
                 Stop::Sql(try_again(" couldn't be opened", login))
@@ -614,7 +620,7 @@ impl<E: Engine> Conn<E> {
     }
 
     fn error(&mut self, e: &SqlError) {
-        self.wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+        tell(&mut self.wire.output.packets, e, true);
     }
 
     fn ok(&mut self, changes: &[Change]) {

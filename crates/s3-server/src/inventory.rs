@@ -134,7 +134,6 @@ impl Report<'_> {
         let headers = ObjectHeaders { content_type: Some(content_type.into()), ..Default::default() };
         crate::put_object(store, &self.dest, key, headers, s3_store::bytes_body(bytes::Bytes::from(body)), len, &WriteCondition::none()).await.map_err(|e| e.to_string())?;
         store.meter.request(&self.dest.id, Class::A);
-        store.meter.bytes_in(&self.dest.id, len);
         Ok(())
     }
 
@@ -246,36 +245,44 @@ pub(crate) async fn run(server: &Server, force: bool) -> usize {
     };
     let mut written = 0;
     for b in buckets {
-        let mut after: Option<String> = None;
-        loop {
-            let Ok(cfgs) = store.list_bucket_config(&b.name, kind::INVENTORY, after.as_deref(), 100) else { break };
-            let Some(last) = cfgs.last().map(|(id, _)| id.clone()) else { break };
-            for (id, v) in &cfgs {
-                let Ok(n) = xml::parse(v.as_bytes()) else { continue };
-                if !enabled(&n) {
-                    continue;
-                }
-                let period = if n.child("Schedule").and_then(|s| s.text_of("Frequency")).map(str::trim) == Some("Weekly") { 7 * DAY_MS } else { DAY_MS };
-                let job = format!("inventory:{}:{id}", b.id);
-                let last_run: i64 = store.job_state(&job).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let now = store.now();
-                if !force && now - last_run < period {
-                    continue;
-                }
-                match report(server, &b, id, &n).await {
-                    Ok(()) => {
-                        written += 1;
-                        if let Err(e) = store.set_job_state(&job, &now.to_string()).await {
-                            tracing::warn!(error = %e, "recording an inventory report failed");
-                        }
+        written += s3_store::named::with_bucket(&b.name, &b.id, reports(server, &b, force)).await;
+    }
+    written
+}
+
+/// Write `b`'s reports that are due (all of them with `force`).
+async fn reports(server: &Server, b: &Bucket, force: bool) -> usize {
+    let store = &server.store;
+    let mut written = 0;
+    let mut after: Option<String> = None;
+    loop {
+        let Ok(cfgs) = store.list_bucket_config(&b.name, kind::INVENTORY, after.as_deref(), 100) else { break };
+        let Some(last) = cfgs.last().map(|(id, _)| id.clone()) else { break };
+        for (id, v) in &cfgs {
+            let Ok(n) = xml::parse(v.as_bytes()) else { continue };
+            if !enabled(&n) {
+                continue;
+            }
+            let period = if n.child("Schedule").and_then(|s| s.text_of("Frequency")).map(str::trim) == Some("Weekly") { 7 * DAY_MS } else { DAY_MS };
+            let job = format!("inventory:{}:{id}", b.id);
+            let last_run: i64 = store.job_state(&job).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let now = store.now();
+            if !force && now - last_run < period {
+                continue;
+            }
+            match report(server, b, id, &n).await {
+                Ok(()) => {
+                    written += 1;
+                    if let Err(e) = store.set_job_state(&job, &now.to_string()).await {
+                        tracing::warn!(error = %e, "recording an inventory report failed");
                     }
-                    Err(e) => tracing::warn!(bucket = b.name, config = id, error = e, "inventory report failed; retrying at the next check"),
                 }
+                Err(e) => tracing::warn!(bucket = b.name, config = id, error = e, "inventory report failed; retrying at the next check"),
             }
-            after = Some(last);
-            if cfgs.len() < 100 {
-                break;
-            }
+        }
+        after = Some(last);
+        if cfgs.len() < 100 {
+            break;
         }
     }
     written

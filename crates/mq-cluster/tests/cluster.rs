@@ -2991,7 +2991,8 @@ fn what_a_dead_node_held_is_not_the_next_exchanges() {
     });
 }
 
-/// A row that this version can't do anything with holds the vhost's delayed messages up for a few tries only.
+/// A row that this version can't do anything with holds the vhost's delayed messages up for a few tries only, and none that was sent
+/// before the row was written.
 #[test]
 fn a_row_that_can_not_be_applied_holds_no_delayed_message_up_for_long() {
     let env = Env::memory();
@@ -3001,11 +3002,15 @@ fn a_row_that_can_not_be_applied_holds_no_delayed_message_up_for_long() {
         let vh = slash(&a);
         declare_later(&vh, "later").await;
         bind_new_queue(&vh, "later", "jobs").await;
+        assert!(later(&vh, "later", "early", 1500).await);
         let row = serde_json::json!({ "name": "odd", "vhost": "/", "type": "x-from-the-future", "durable": true, "arguments": {} });
         env.meta.put(mq_core::meta::kind::EXCHANGE, &mq_core::meta::key(&["/", "odd"]), &row).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(later(&vh, "later", "job", 10).await);
-        wait_until("it arrives", Duration::from_secs(20), async || vh.queue("jobs").unwrap().shared.messages() == 1).await;
+        // (The other one waits for three tries, which take three seconds.)
+        wait_until("the early one arrives", Duration::from_secs(2), async || vh.queue("jobs").unwrap().shared.messages() == 1).await;
+        wait_until("the other one does", Duration::from_secs(20), async || vh.queue("jobs").unwrap().shared.messages() == 2).await;
+        assert_eq!(come_to_rest(&vh, "jobs", Duration::from_millis(200)).await, ["early", "job"]);
     });
 }
 

@@ -1097,3 +1097,86 @@ async fn truncate_and_cassandra_grant_warnings() {
         ["Role 'a' was not granted DROP on <table ks.t>"]
     );
 }
+
+/// A password has a longest length: one over it is a wrong one, and no role gets it.
+#[tokio::test]
+async fn a_password_has_a_longest_length() {
+    let mut cfg = DbConfig::new("db", Dialect::Scylla);
+    cfg.settings.authenticator = "org.apache.cassandra.auth.PasswordAuthenticator".into();
+    cfg.settings.authorizer = "CassandraAuthorizer".into();
+    cfg.superuser = Some(crate::config::Superuser { name: "admin".into(), password: "s3cret".into() });
+    let (db, _store) = open(cfg).await;
+    let mut a = login(&db, "admin", "s3cret").await;
+    let (longest, over) = ("a".repeat(auth::hash::LONGEST), "a".repeat(auth::hash::LONGEST + 1));
+    ok(&mut a, &format!("CREATE ROLE long WITH LOGIN = true AND PASSWORD = '{longest}'")).await;
+    login(&db, "long", &longest).await;
+    let refused = (0x2200, "A password can't be longer than 1024 bytes".to_string());
+    assert_eq!(err(&mut a, &format!("CREATE ROLE longer WITH LOGIN = true AND PASSWORD = '{over}'")).await, refused);
+    assert_eq!(err(&mut a, &format!("ALTER ROLE long WITH PASSWORD = '{over}'")).await, refused);
+    let wrong = db.connect(Default::default()).authenticate(&plain("admin", "wrong")).await.unwrap_err();
+    for sent in [over, "a".repeat(1 << 20)] {
+        let e = db.connect(Default::default()).authenticate(&plain("admin", &sent)).await.unwrap_err();
+        assert_eq!((e.code, e.message), (wrong.code, wrong.message.clone()));
+    }
+    login(&db, "long", &longest).await;
+}
+
+/// A stored hash has a highest cost, however it came there.
+#[tokio::test]
+async fn a_stored_hash_has_a_highest_cost() {
+    let salt = "9tOsOB7hv7yuTpOaO0rnZ.8PkletfBblQxxL38KQdry4bTgbUyaiS";
+    for d in BOTH {
+        let mut cfg = DbConfig::new("db", d);
+        cfg.settings.authenticator = "org.apache.cassandra.auth.PasswordAuthenticator".into();
+        cfg.settings.authorizer = "CassandraAuthorizer".into();
+        cfg.settings.auth_bcrypt_log2_rounds = 4;
+        cfg.superuser = Some(crate::config::Superuser { name: "admin".into(), password: "s3cret".into() });
+        let (db, _store) = open(cfg).await;
+        let mut a = login(&db, "admin", "s3cret").await;
+        let refused = (0x2200, "A hashed password can't have a cost over 14 (bcrypt) or 1000000 rounds (SHA-crypt)".to_string());
+        assert_eq!(err(&mut a, &format!("CREATE ROLE r WITH LOGIN = true AND HASHED PASSWORD = '$2a$30${salt}'")).await, refused, "{d}");
+        ok(&mut a, "CREATE ROLE r WITH LOGIN = true AND PASSWORD = 'pw'").await;
+        if !d.is_scylla() {
+            assert_eq!(err(&mut a, &format!("ALTER ROLE r WITH HASHED PASSWORD = '$2a$30${salt}'")).await, refused);
+        }
+        login(&db, "r", "pw").await;
+        // Many at once: each is answered.
+        let many = (0..12).map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move { db.connect(Default::default()).authenticate(&plain("r", "wrong")).await.unwrap_err().code })
+        });
+        for one in futures::future::join_all(many).await {
+            assert_eq!(one.unwrap(), ErrorCode::BadCredentials, "{d}");
+        }
+        login(&db, "r", "pw").await;
+    }
+}
+
+/// A login whose turn doesn't come is told to come back, and one that nobody waits for any more is in no one's way.
+#[tokio::test]
+async fn a_login_waits_for_its_turn_and_not_for_ever() {
+    let mut cfg = DbConfig::new("db", Dialect::Scylla);
+    cfg.settings.authenticator = "org.apache.cassandra.auth.PasswordAuthenticator".into();
+    cfg.superuser = Some(crate::config::Superuser { name: "admin".into(), password: "s3cret".into() });
+    let (db, _store) = open(cfg).await;
+    login(&db, "admin", "s3cret").await;
+    let (places, ours) = (db.auth.turns.places.clone(), db.auth.turns.ours.clone());
+    let free = places.available_permits();
+    let busy = ours.clone().acquire_many_owned(ours.available_permits() as u32).await.unwrap();
+    let left = tokio::spawn({
+        let db = db.clone();
+        async move { db.connect(Default::default()).authenticate(&plain("admin", "s3cret")).await.is_ok() }
+    });
+    while places.available_permits() == free {
+        tokio::task::yield_now().await;
+    }
+    left.abort();
+    assert!(left.await.unwrap_err().is_cancelled());
+    assert_eq!(places.available_permits(), free);
+    tokio::time::pause();
+    let e = db.connect(Default::default()).authenticate(&plain("admin", "s3cret")).await.unwrap_err();
+    tokio::time::resume();
+    assert_eq!((e.code, places.available_permits()), (ErrorCode::Overloaded, free));
+    drop(busy);
+    login(&db, "admin", "s3cret").await;
+}

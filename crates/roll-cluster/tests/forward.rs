@@ -305,6 +305,36 @@ async fn a_forward_without_room_goes_once() {
     assert_eq!(client().get(a.url(&format!("/r/{key}/flaky"))).send().await.unwrap().text().await.unwrap(), "ok 0 bytes");
 }
 
+/// While nobody can say who a key's owner is (the backend can't be reached), only so many requests wait for it, on a node and for one
+/// key. More are told at once to come back, and those who waited are served once it's there again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_so_many_wait_for_a_next_owner() {
+    let (_env, a, _b) = pair_with("fwd_waits", |c| (c.waits, c.waits_for_one, c.handoff_timeout) = (5, 3, Duration::from_secs(20))).await;
+    let keys = [key_for(&["a", "b"], "a", "one"), key_for(&["a", "b"], "a", "two")];
+    let ask = |key: &str| {
+        let (cluster, key) = (a.cluster.clone(), key.to_string());
+        async move { cluster.dispatch_waiting(&key, Request::new(Body::empty()), |_| async { StatusCode::OK.into_response() }).await }
+    };
+    a.cluster.fault_db(true);
+    let asked: Vec<_> = [0, 0, 0, 0, 1, 1, 1, 1].map(|k| tokio::spawn(ask(&keys[k]))).into_iter().collect();
+    let told = || asked.iter().filter(|r| r.is_finished()).count();
+    let began = Instant::now();
+    while told() < 3 {
+        assert!(began.elapsed() < Duration::from_secs(10), "{} were told to come back", told());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((told(), asked[..4].iter().filter(|r| !r.is_finished()).count() <= 3), (3, true), "five wait, and no more than three of them for one");
+    a.cluster.fault_db(false);
+    let mut ok = 0;
+    for r in asked {
+        let r = r.await.unwrap();
+        ok += usize::from(r.status() == 200);
+        assert!(r.status() == 200 || (r.status() == 503 && r.headers().contains_key("retry-after")), "{r:?}");
+    }
+    assert_eq!(ok, 5, "those who waited are served");
+}
+
 /// A body that takes long to arrive is passed on as it comes, whole, and others have its place meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_body_that_takes_long_gives_up_its_place() {
@@ -504,14 +534,16 @@ async fn an_owners_indexing_answer_is_marked_here_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_to_forward_past_the_hop_limit() {
+async fn a_request_that_goes_round_is_to_come_again() {
     let (_env, a, b) = pair("fwd_hops").await;
     let resp = client().get(a.url("/loop/x")).send().await.unwrap();
-    assert_eq!(resp.status(), 508);
-    // a (0) → b (1) → a (2) → b (3), which refuses.
-    assert_eq!(a.loops.load(Ordering::SeqCst) + b.loops.load(Ordering::SeqCst), MAX_HOPS as usize + 1);
+    let again = |status: u16, h: &HeaderMap| status == 503 && h.contains_key("x-roll-code-unavailable") && h.contains_key("retry-after");
+    assert!(again(resp.status().as_u16(), resp.headers()), "{resp:?}");
+    // a (0) → b (1) → a (2) → b (3), which refuses; each of them tried twice.
+    assert_eq!(a.loops.load(Ordering::SeqCst) + b.loops.load(Ordering::SeqCst), (1 << (MAX_HOPS + 1)) - 1);
     let req = Request::builder().uri("/r/x/echo").body(Body::empty()).unwrap();
-    assert_eq!(a.cluster.forward(&b.cluster.node(), req, MAX_HOPS).await.status(), 508);
+    let resp = a.cluster.forward(&b.cluster.node(), req, MAX_HOPS).await;
+    assert!(again(resp.status().as_u16(), resp.headers()), "{resp:?}");
 }
 
 fn manual_sig(secret: &[u8], node: &str, ts: i64, method: &str, pq: &str, hop: &str, client: &str) -> HeaderMap {
