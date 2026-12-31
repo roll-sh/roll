@@ -313,6 +313,21 @@ mod tests {
         assert_eq!(p.ttl_ms(), Some(60_000));
     }
 
+    /// A queue that has one opens as before.
+    #[test]
+    fn a_stored_message_is_read_however_deep_its_headers_are() {
+        let mut deep = FieldTable::new();
+        for _ in 0..100 {
+            deep = [("k", FieldValue::Table(deep))].into_iter().collect();
+        }
+        let props = Properties { headers: Some(deep), ..Default::default() };
+        assert!(Message::from_wire("".into(), "q".into(), props.to_bytes(), Bytes::new()).is_err(), "a client can't send it");
+        let m = Message::new("", "q", props, Bytes::from_static(b"hi"));
+        let mut b = BytesMut::new();
+        m.encode(&mut b);
+        assert_eq!(Message::decode(&mut b.freeze()).unwrap().props, m.props);
+    }
+
     #[test]
     fn message_roundtrip() {
         let m = Message::new("ex", "rk", Properties { delivery_mode: Some(2), ..Default::default() }, Bytes::from_static(b"hi"));

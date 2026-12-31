@@ -11,6 +11,7 @@ parking_lot.workspace = true
 rustix = { workspace = true, features = ["time"] }
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

@@ -21,6 +21,7 @@ pub mod domains;
 pub mod drain;
 pub mod hosts;
 pub mod http;
+pub mod leaving;
 pub mod listener;
 pub mod pg;
 pub mod proxy_protocol;
