@@ -221,9 +221,10 @@ pub(crate) async fn release_idle(control: Weak<crate::Control>) {
 /// Runs a `/v1/search/clusters/{id}/…` call about cluster `name` on its owner (a cluster's
 /// settings, credentials, indices and console reach it where it's loaded); here off a fleet. The
 /// API resolves the cluster and checks the caller first (`crate::api`).
+/// While the cluster moves the call waits for its next owner, as one on the REST port does.
 pub(crate) async fn on_owner<F, Fut>(c: &crate::Control, name: &str, mut req: axum::extract::Request, run: F) -> axum::response::Response
 where
-    F: FnOnce(axum::extract::Request) -> Fut,
+    F: FnOnce(axum::extract::Request) -> Fut + Clone,
     Fut: std::future::Future<Output = axum::response::Response>,
 {
     let Some(cluster) = c.cluster_leases().map(|l| l.cluster().clone()) else { return run(req).await };
@@ -241,8 +242,11 @@ where
         }
     }
     cluster
-        .dispatch(&key(name), req, |req, guard| async move {
-            let r = run(req).await;
+        .dispatch_waiting_with(&key(name), req, |req, guard| async move {
+            let mut r = run(req).await;
+            // Whatever it answers, the call ran, and isn't sent again: that another node had no owner
+            // for it isn't a handler's to pass on.
+            r.headers_mut().remove(roll_cluster::sign::UNAVAILABLE_HEADER);
             // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
             guard.let_go().until_sent(r)
         })
