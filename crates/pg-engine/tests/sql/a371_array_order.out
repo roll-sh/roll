@@ -1,0 +1,62 @@
+> create collation aoc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table aot(z text collate aoc, y text collate "de-x-icu")
+-- CREATE TABLE
+
+> insert into aot select v, v from unnest(array['a', 'A', 'b']) v
+-- INSERT 0 3
+
+> select array[z, y] < array[]::text[] from aot
+?column?:bool
+f
+f
+f
+-- SELECT 3
+
+> select array[z, y] < array[null, 'b'] from aot
+?column?:bool
+t
+t
+t
+-- SELECT 3
+
+> select array[z, y] >= array[z, y, y] from aot limit 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array[z, y] > '{}', '{}' < array[z, y], '{}'::text[] <= (array[z, y])[3:4], array[null, z, y] < array[null, 'a'], (array[z, y])[3:4] >= (array[y, z])[3:4] from aot limit 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array[z, y] <= array[null, null] from aot limit 1
+?column?:bool
+t
+-- SELECT 1
+
+> select array[null, z, y] > array[null]::text[] from aot limit 1
+?column?:bool
+t
+-- SELECT 1
+
+> select greatest(array[z, y], '{}') from aot limit 1
+greatest:text[]
+{a,a}
+-- SELECT 1
+
+> select count(*) from aot where array[z, y] between '{}' and '{}'
+count:int8
+0
+-- SELECT 1
+
+> select array[z,y] is distinct from '{}' from aot limit 1
+?column?:bool
+t
+-- SELECT 1
+
+> drop table aot
+-- DROP TABLE
+
+> drop collation aoc
+-- DROP COLLATION
+

@@ -2488,7 +2488,12 @@ that the person asks for it themselves (403 `reveal_approval_required`).
     (`api.rs::a_deployment_whose_maker_cant_be_checked_yet_isnt_held`): what runs is kept with what
     it has, one that crashes starts again as the same instance, and nothing else starts (a data
     copy's own tools do: they get nothing of the app's). A restart is refused (409), and a visitor
-    to a sleeping one gets the "Starting up" page, which names nothing.
+    to a sleeping one gets a 503 with `Retry-After` ("Not available right now"), which names nothing.
+  - A product or a store that doesn't answer at all counts as one that can't be read after five
+    seconds (`LiveConfig::load_within`). All who come at once wait for one reading, which goes on
+    if they leave; where nothing runs, they wait for a second one too, as long at most. Nothing
+    starts then, also where only a link's product is silent: unlike one that answers with an error
+    (below), it may be back in a moment, and nobody knows yet what's missing.
   - Only a link's variables missing: they're read once more before anything starts (a database
     product is often up only a moment after roll), and if they still can't be, or the product
     hasn't answered in five seconds, an instance starts without them, so a database that was
@@ -8554,7 +8559,9 @@ storage bucket on the project's own canvas, nothing is pasted in (`roll apps dra
 drain a key of its own through the bucket link's provider (the permissions catalogue asks the
 caller for write on that bucket, as a link asks reveal), reaches roll storage's own endpoint
 past the public-only client, and revokes the key when the drain goes (the drain and its key's record are written and deleted in
-one transaction; the operator's projects, as a stream must be). `api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`.
+one transaction; the operator's projects, as a stream must be). A key just made is recorded in `retired_drain_keys` before it's
+used, due in ten minutes, and the write that gives it to its drain takes it out of there: one that no drain got ends by itself.
+`api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`.
 
 
 **Into a roll search cluster** (Elastic's and OpenSearch's ingestion, `{ search, namespace?,

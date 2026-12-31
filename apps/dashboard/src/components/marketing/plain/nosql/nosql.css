@@ -1,0 +1,469 @@
+/* The NoSQL page: a table that goes to the horizon, its drawers, and an empty one at the end. */
+.pl-ns-scene,
+.pl-ns-start {
+  position: relative;
+  margin-top: 2.25rem;
+  text-align: left;
+}
+.pl-ns-scene {
+  display: flex;
+  flex-direction: column;
+  height: clamp(28rem, calc(100svh - 27.9rem), 46rem);
+}
+.pl-ns-far {
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  gap: clamp(1rem, 4vw, 4.5rem);
+  border-bottom: 1px solid var(--line-2);
+}
+.pl-ns-crew {
+  display: flex;
+  gap: clamp(0.5rem, 1.6vw, 1.75rem);
+  overflow: clip;
+  overflow-clip-margin: 0;
+  padding: 1.25rem 1rem 0;
+  margin-inline: -1rem;
+}
+.pl-ns-crew .ab-bot {
+  width: clamp(3.25rem, 6vw, 5.75rem);
+  margin-bottom: clamp(-1.1rem, -1.2vw, -0.6rem);
+}
+.pl-ns-count {
+  padding-bottom: 0.9rem;
+  text-align: center;
+  white-space: nowrap;
+}
+.pl-ns-count b {
+  display: block;
+  font-size: clamp(2.25rem, 4.4vw, 4rem);
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.05em;
+  font-variant-numeric: tabular-nums;
+}
+.pl-ns-count span {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 14px;
+  color: var(--muted);
+}
+.pl-ns-floor {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--fg);
+}
+.pl-ns-floor canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  mask-image: linear-gradient(to bottom, transparent, black 26%);
+}
+.pl-ns-found {
+  position: absolute;
+  left: 50%;
+  bottom: 17%;
+  width: min(36rem, calc(100% - 2.5rem));
+  translate: -50% 0;
+  padding: 1.25rem 1.5rem 1.15rem;
+  border-radius: 0.75rem;
+  background: var(--fg);
+  color: var(--bg);
+  transform-origin: 50% -90%;
+}
+.pl-ns-found p {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.pl-ns-found strong {
+  display: block;
+  margin-block: 0.75rem 1rem;
+  font-size: clamp(1.6rem, 3.4vw, 2.75rem);
+  line-height: 1.05;
+  letter-spacing: -0.045em;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.pl-ns-edge {
+  position: relative;
+  border-top: 1px solid var(--line-2);
+  background: var(--panel);
+}
+.pl-ns-tools {
+  display: flex;
+  gap: 0.625rem;
+  padding-block: 0.875rem;
+  justify-content: center;
+}
+.pl-ns-tools input {
+  flex: 0 1 25rem;
+  min-width: 0;
+  height: 3rem;
+  padding-inline: 1rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 16px;
+}
+.pl-ns-tools input::placeholder {
+  color: var(--muted);
+}
+.pl-ns-tools button {
+  white-space: nowrap;
+}
+@media (max-width: 47.99rem) {
+  .pl-ns-scene {
+    height: clamp(35rem, 86svh, 44rem);
+  }
+  .pl-ns-far {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+    margin-inline: auto;
+    width: 100%;
+  }
+  .pl-ns-count {
+    grid-column: 1 / -1;
+    order: -1;
+    padding-bottom: 0.25rem;
+  }
+  .pl-ns-crew {
+    justify-content: center;
+    margin: 0;
+    padding-inline: 0.5rem;
+  }
+  .pl-ns-tools {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .pl-ns-tools input {
+    grid-column: 1 / -1;
+  }
+  .pl-ns-tools button {
+    padding-inline: 0.5rem;
+    font-size: 14px;
+  }
+  .pl-ns-tools button[type="submit"] {
+    grid-column: 1 / -1;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-ns-found {
+    animation: pl-ns-come 0.75s var(--pl-out);
+  }
+}
+@keyframes pl-ns-come {
+  from {
+    transform: scale(0.01);
+    opacity: 0.4;
+  }
+}
+
+/* The drawers a table's rows are kept in. */
+.pl-ns-read {
+  display: flex;
+  flex-direction: column;
+  white-space: nowrap;
+}
+.pl-ns-read b {
+  font-size: clamp(3.5rem, 7vw, 6.5rem);
+  line-height: 0.9;
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  font-variant-numeric: tabular-nums;
+}
+.pl-ns-read span {
+  margin-top: 0.75rem;
+  font-size: 15px;
+  color: var(--muted);
+}
+@media (min-width: 64rem) {
+  .pl-ns-read {
+    align-items: flex-end;
+  }
+}
+.pl-ns-asks {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.875rem 2rem;
+}
+.pl-ns-asks > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+.pl-ns-asks span {
+  margin-right: 0.5rem;
+  font-size: 14px;
+  color: var(--muted);
+}
+.pl-ns-asks button {
+  height: 2.75rem;
+  padding-inline: 1rem;
+  border-radius: 99px;
+  border: 1px solid var(--line-2);
+  font-size: 14px;
+  color: var(--muted);
+  transition: color 0.2s, border-color 0.2s, background 0.2s;
+}
+.pl-ns-asks button[aria-pressed="true"] {
+  color: var(--bg);
+  background: var(--fg);
+  border-color: var(--fg);
+}
+@media (hover: hover) {
+  .pl-ns-asks button:not([aria-pressed="true"]):hover {
+    color: var(--fg);
+    border-color: var(--subtle);
+  }
+}
+.pl-ns-names {
+  display: grid;
+  margin-top: 2.25rem;
+  align-items: end;
+  min-height: 2.75rem;
+}
+.pl-ns-names li {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0 0 0.625rem 0.25rem;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: color 0.3s;
+}
+.pl-ns-names li[data-open] {
+  color: var(--fg);
+}
+.pl-ns-drawers {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  height: clamp(17rem, 27vw, 25rem);
+  color: var(--fg);
+}
+.pl-ns-drawers canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.pl-ns-drawers i {
+  border: 1px solid var(--line-2);
+  border-left-width: 0;
+  transition: background 0.3s, box-shadow 0.3s;
+}
+.pl-ns-drawers i:first-of-type {
+  border-left-width: 1px;
+}
+.pl-ns-drawers i[data-open] {
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--fg);
+}
+.pl-ns-said {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  margin-top: 1.5rem;
+}
+.pl-ns-said b {
+  font-size: clamp(1.15rem, 1.7vw, 1.5rem);
+  letter-spacing: -0.03em;
+  font-weight: 600;
+}
+.pl-ns-said code {
+  font-size: 13px;
+  color: var(--muted);
+}
+.pl-ns-said em {
+  font-style: normal;
+  color: var(--danger);
+}
+@media (max-width: 47.99rem) {
+  .pl-ns-names li {
+    flex-direction: column;
+    align-items: center;
+    gap: 0.25rem;
+    padding-inline: 0;
+    font-size: 12.5px;
+  }
+  .pl-ns-asks > div {
+    width: 100%;
+  }
+  .pl-ns-asks span {
+    width: 100%;
+  }
+  .pl-ns-asks button {
+    padding-inline: 0.875rem;
+  }
+}
+
+/* What somebody knows already, in letters as big as they go. */
+.pl-ns-known {
+  display: grid;
+  gap: 2.5rem clamp(2rem, 5vw, 5rem);
+  align-items: center;
+}
+.pl-ns-known > div:first-child {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.pl-ns-known button {
+  font-size: clamp(3rem, 6.6vw, 6.25rem);
+  line-height: 1.08;
+  letter-spacing: -0.06em;
+  font-weight: 600;
+  text-align: left;
+  color: var(--muted);
+  border-radius: 0.5rem;
+  transition: color 0.25s;
+}
+@media (hover: hover) {
+  .pl-ns-known button:hover {
+    color: var(--fg);
+  }
+}
+.pl-ns-known button[aria-pressed="true"] {
+  color: var(--fg);
+}
+.pl-ns-code {
+  min-width: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 0.875rem;
+  background: var(--panel);
+  overflow: hidden;
+  font-size: 13px;
+}
+.pl-ns-code p {
+  padding: 0.875rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+.pl-ns-says {
+  font-size: 15px;
+}
+.pl-ns-make {
+  font-family: var(--font-mono);
+}
+.pl-ns-make i {
+  font-style: normal;
+  color: var(--muted);
+}
+.pl-ns-code .pl-ns-file {
+  padding-block: 0.875rem 0;
+  border: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+.pl-ns-code pre {
+  min-height: 17.5rem;
+  padding-block: 0.75rem 1.25rem;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  line-height: 1.75;
+  color: var(--muted);
+}
+.pl-ns-code pre span {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: 1.25rem;
+}
+.pl-ns-code pre span[data-new] {
+  background: color-mix(in oklab, var(--fg) 9%, transparent);
+  color: var(--fg);
+}
+.pl-ns-over {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 1.5rem;
+  margin-top: 3.5rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--line);
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.pl-ns-over svg {
+  flex: none;
+}
+.pl-ns-over p {
+  flex: 1 1 22rem;
+  max-width: 34rem;
+}
+.pl-ns-over b {
+  font-weight: 500;
+  color: var(--fg);
+}
+.pl-ns-over code {
+  font-size: 13px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+@media (min-width: 64rem) {
+  .pl-ns-known {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .pl-ns-over > code {
+    margin-left: auto;
+  }
+}
+
+/* The empty table at the end. */
+.pl-ns-start .pl-ns-far {
+  display: flex;
+  gap: clamp(3rem, 22vw, 20rem);
+}
+.pl-ns-start .pl-ns-crew .ab-bot {
+  width: clamp(5.5rem, 11vw, 10rem);
+}
+.pl-ns-start .pl-ns-floor {
+  height: clamp(15rem, 26vw, 24rem);
+}
+.pl-ns-first {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  width: min(73.75rem, 94%);
+  margin: 0 auto;
+  padding: 0.75rem;
+  padding-left: 1.25rem;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-bottom: 0;
+  border-radius: 0.5rem 0.5rem 0 0;
+  font-size: clamp(1.15rem, 2vw, 1.5rem);
+}
+.pl-ns-first span {
+  color: var(--muted);
+}
+.pl-ns-first input {
+  flex: 1;
+  min-width: 0;
+  height: 3rem;
+  background: none;
+  color: var(--fg);
+  letter-spacing: -0.02em;
+  outline: none;
+}
+.pl-ns-first:focus-within {
+  border-color: var(--fg);
+}
+.pl-ns-first input::placeholder {
+  color: var(--muted);
+}

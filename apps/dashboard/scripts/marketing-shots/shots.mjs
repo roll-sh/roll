@@ -7,7 +7,8 @@
 //
 // It needs playwright-core (`npm i --prefix /tmp/roll-pw playwright-core`, or run it with
 // `npx -p playwright-core node …`) and Google Chrome. PNGs go to /tmp/roll-dash-shots, WebPs to
-// src/assets/marketing/dash-<name>.webp (cwebp). `deploy [dark-3…]` renders the home page's hero.
+// src/assets/marketing/dash-<name>.webp (cwebp).
+// `orders [dark-shop…]` renders the home page's first screen (components/marketing/home/hero.tsx).
 // `probe <path>` renders one page and lists what it asked for that the fixtures don't answer.
 
 import { execFileSync } from "node:child_process";
@@ -16,7 +17,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NOW, standInAcme } from "./account.mjs";
-import { SHOP, answerAda, setScene } from "./fixtures.mjs";
+import { answerAda, setScene } from "./fixtures.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright-core");
 
@@ -32,7 +33,6 @@ const WEBP_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src/assets
 const SHOTS = {
   streams: { path: "/dashboard/open/stream/st_orders", locale: "en-GB" },
   service: { path: "/dashboard/open/service/svc_web" },
-  secrets: { path: `/dashboard/projects/${SHOP}?card=secrets&item=%2FDATABASE_URL` },
   // What people typed stays hidden until somebody asks for it.
   search: {
     path: "/dashboard/open/search/sc_catalog",
@@ -40,17 +40,6 @@ const SHOTS = {
     before: async (page) => {
       await page.getByRole("button", { name: "Show the words" }).click();
       await page.waitForTimeout(500);
-    },
-  },
-  // The repo's pages load on the server when opened directly, out of the fixtures' reach: open
-  // the code page and follow the link, so they load in the browser.
-  code: {
-    path: "/dashboard/code",
-    before: async (page) => {
-      await page.getByTitle("acme/shop").click();
-      await page.waitForURL("**/acme/shop");
-      await page.getByRole("link", { name: /^Queue/ }).click();
-      await page.waitForTimeout(2500);
     },
   },
   postgres: { path: "/dashboard/open/postgres/proj_main" },
@@ -63,7 +52,7 @@ async function open(browser, shot, unmatched) {
   // The day stands still, so no clock or count is caught between two digits.
   await ctx.clock.setFixedTime(NOW * 1000);
   await ctx.addInitScript(standInAcme);
-  if (shot.init) await ctx.addInitScript(shot.init);
+  if (shot.init) await ctx.addInitScript(shot.init, shot.arg);
   await ctx.route(`${API}/**`, (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -128,9 +117,9 @@ try {
     await page.screenshot({ path: join(PNG_DIR, "probe.png") });
     await ctx.close();
     for (const u of unmatched) console.log(u);
-  } else if (first === "deploy") {
-    const { deploymentShots } = await import("./deploy.mjs");
-    for (const shot of deploymentShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);
+  } else if (first === "orders") {
+    const { orderShots } = await import("./orders.mjs");
+    for (const shot of orderShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);
   } else {
     const names = first ? [first, ...rest] : Object.keys(SHOTS);
     for (const name of names) await shoot(browser, name, SHOTS[name]);

@@ -26,6 +26,7 @@ impl IntoResponse for Error {
                 tracing::warn!(error = %e, "notify");
                 (StatusCode::INTERNAL_SERVER_ERROR, "that didn't work; try again".into())
             }
+            Error::Db(code_sql::Error::Unfit(why)) => (StatusCode::BAD_REQUEST, (*why).into()),
             Error::Db(e) => {
                 tracing::warn!(error = %e, "notify: database");
                 (if e.is_unavailable() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR }, "roll's database failed; try again".into())

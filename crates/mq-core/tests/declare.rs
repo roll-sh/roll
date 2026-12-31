@@ -5,7 +5,7 @@ use mq_core::log::MemStore;
 use mq_core::meta::{Change, MemMeta, MetaStore, generation_of, kind};
 use mq_core::value::FieldValue;
 use mq_core::vhost::{DeclareQueue, VHost};
-use mq_core::{Broker, BrokerConfig, FieldTable, Message};
+use mq_core::{Broker, BrokerConfig, FieldTable, Message, Properties};
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,4 +149,15 @@ async fn a_queue_that_was_there_has_its_bindings() {
     declare(&b, None).await.unwrap();
     let msg = Message::new("amq.fanout", "", Default::default(), Default::default());
     assert_eq!(b.publish("amq.fanout", msg, None).await.unwrap().routed, 1);
+}
+
+#[tokio::test]
+async fn a_message_that_may_wait_for_ever_does() {
+    let b = Broker::start(BrokerConfig::default(), MemMeta::new(), MemStore::new()).await.unwrap();
+    let vh = b.vhost("/").unwrap();
+    declare(&vh, None).await.unwrap();
+    let props = Properties { expiration: Some(u64::MAX.to_string()), ..Default::default() };
+    vh.publish("", Message::new("", "jobs", props, bytes::Bytes::from_static(b"job")), None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(vh.queue("jobs").unwrap().get(1, true).await.unwrap().is_some());
 }

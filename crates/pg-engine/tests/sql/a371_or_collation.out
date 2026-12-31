@@ -1,0 +1,83 @@
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create collation de(provider=icu,locale='de')
+-- CREATE COLLATION
+
+> create table s(id int, t text, v varchar(9))
+-- CREATE TABLE
+
+> insert into s values (1,'a','a'),(2,'A','A'),(3,'b','b'),(4,'B','B'),(5,'~','~'),(6,null,null)
+-- INSERT 0 6
+
+> create table o(ci text collate ci, d text collate de, c text collate "C", t text)
+-- CREATE TABLE
+
+> insert into o values ('a','a','a','a')
+-- INSERT 0 1
+
+> create index s_t on s(t)
+-- CREATE INDEX
+
+> create index s_c on s(t collate "C")
+-- CREATE INDEX
+
+> create index s_p on s(t text_pattern_ops)
+-- CREATE INDEX
+
+> create index s_d on s(t collate de)
+-- CREATE INDEX
+
+> create index s_i on s(t collate ci)
+-- CREATE INDEX
+
+> create index s_v on s(v)
+-- CREATE INDEX
+
+> create index s_n on s(id, t)
+-- CREATE INDEX
+
+> create function q(cond text) returns table(by_index text, by_table text) language plpgsql as $$ begin
+>   set local enable_hashjoin = off; set local enable_mergejoin = off; set local enable_seqscan = off; set local enable_indexscan = on; set local enable_bitmapscan = on; set local enable_indexonlyscan = on;
+>   execute 'select string_agg(s.id::text, '','' order by s.id) from o join s on ' || cond into by_index;
+>   set local enable_seqscan = on; set local enable_indexscan = off; set local enable_bitmapscan = off; set local enable_indexonlyscan = off;
+>   execute 'select string_agg(s.id::text, '','' order by s.id) from o join s on ' || cond into by_table; return next; end $$
+-- CREATE FUNCTION
+
+> select c, q.* from unnest(array['s.t = o.ci', 's.t = o.ci or s.t = ''b''', 's.t = ''b'' or s.t = o.ci', 's.t in (o.ci, ''b'')', 's.t in (''b'', o.ci, ''~'')', 'o.ci = s.t or ''b'' = s.t', 's.t = any (array[o.ci, ''b''])',
+>   's.v = o.ci or s.v = ''b''', 's.v in (o.ci, ''b'')', '(s.id = 2 or s.id = 3) and (s.t = o.ci or s.t = ''b'')', 's.t = o.d or s.t = ''b''', 's.t in (o.c, ''B'')', 's.t = o.t or s.t = o.ci', 's.t = o.t or s.t = ''b''', 's.t < o.ci or s.t < ''B''',
+>   's.t collate ci = ''a'' or s.t collate ci = ''B''', 's.t = o.ci collate "C" or s.t = ''b'' collate "C"', 's.t = o.ci collate "C" or s.t = ''b''', 's.t = o.ci or s.t is null']) with ordinality u(c, n), q(c) order by n
+c:text | by_index:text | by_table:text
+s.t = o.ci | 1,2 | 1,2
+s.t = o.ci or s.t = 'b' | 1,2,3 | 1,2,3
+s.t = 'b' or s.t = o.ci | 1,2,3 | 1,2,3
+s.t in (o.ci, 'b') | 1,2,3 | 1,2,3
+s.t in ('b', o.ci, '~') | 1,2,3,5 | 1,2,3,5
+o.ci = s.t or 'b' = s.t | 1,2,3 | 1,2,3
+s.t = any (array[o.ci, 'b']) | 1,2,3,4 | 1,2,3,4
+s.v = o.ci or s.v = 'b' | 1,2,3 | 1,2,3
+s.v in (o.ci, 'b') | 1,2,3 | 1,2,3
+(s.id = 2 or s.id = 3) and (s.t = o.ci or s.t = 'b') | 2,3 | 2,3
+s.t = o.d or s.t = 'b' | 1,3 | 1,3
+s.t in (o.c, 'B') | 1,4 | 1,4
+s.t = o.t or s.t = o.ci | 1,2 | 1,2
+s.t = o.t or s.t = 'b' | 1,3 | 1,3
+s.t < o.ci or s.t < 'B' | 2,5 | 2,5
+s.t collate ci = 'a' or s.t collate ci = 'B' | 1,2,3,4 | 1,2,3,4
+s.t = o.ci collate "C" or s.t = 'b' collate "C" | 1,3 | 1,3
+s.t = o.ci collate "C" or s.t = 'b' | 1,3 | 1,3
+s.t = o.ci or s.t is null | 1,2,6 | 1,2,6
+-- SELECT 19
+
+> drop function q
+-- DROP FUNCTION
+
+> drop table s, o
+-- DROP TABLE
+
+> drop collation ci
+-- DROP COLLATION
+
+> drop collation de
+-- DROP COLLATION
+

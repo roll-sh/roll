@@ -14,6 +14,7 @@ use nosql_engine::Dialect;
 use nosql_proto::client::{Client, ClientConfig, ClientError, TlsConfig};
 use nosql_proto::event::{EventType, StatusChangeType};
 use nosql_proto::{Event, QueryParams, ResultBody, Value, Version, code};
+use nosql_server::node::MOVE_SPREAD;
 use nosql_server::{Catalog, DbSpec, Directory, ListenOptions, Node, NodeConfig, net};
 use nosql_storage::store::{Store, StoreConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -324,6 +325,55 @@ async fn cut_off<F: Future>(f: F, n: usize) -> bool {
     .await
 }
 
+/// A database that moves away waits for the statements that run, and each is answered before its connection ends, also one that takes
+/// seconds. What a client doesn't take of its answers keeps the database for a moment only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_that_runs_when_its_database_moves_is_answered() {
+    let n = start(NodeConfig::default(), ListenOptions::default()).await;
+    let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await.unwrap();
+    create(&c, "srv_slow").await;
+    c.query("INSERT INTO srv_slow.t (k, v) VALUES (1, 'old')", q()).await.unwrap();
+    let token = rows(c.query("SELECT token(k) FROM srv_slow.t", q()).await.unwrap()).to_vec()[0][0].clone().unwrap();
+    let token = i64::from_be_bytes(token.as_ref().try_into().unwrap());
+    // Another statement of the row's is before it for a while.
+    let loaded = n.node.get_loaded("n1").unwrap();
+    let table = loaded.db.schema().table("srv_slow", "t").unwrap().id;
+    let before = loaded.db.lock_partition(&table, token).await;
+    let statement = c.query("UPDATE srv_slow.t SET v = 'new' WHERE k = 1 IF v = 'old'", q());
+    let moves = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let node = n.node.clone();
+        let released = tokio::spawn(async move { node.release("n1").await });
+        tokio::time::sleep(MOVE_SPREAD + Duration::from_millis(1500)).await;
+        assert!(!released.is_finished(), "it doesn't go while a statement runs");
+        drop(before);
+        released.await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(statement, moves);
+    assert_eq!(rows(answer.expect("it was done, and its client hears so")).to_vec()[0][0].as_deref(), Some(&[1u8][..]));
+    drop(loaded);
+
+    // Answers of some 60 MB, more than find a place in the connection's queue, and nobody reads them: neither a move nor an eviction (a
+    // delete, a restore) waits long for that.
+    let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await.unwrap();
+    assert_eq!(rows(c.query("SELECT v FROM srv_slow.t", q()).await.unwrap()).to_vec(), vec![vec![Some(text("new"))]]);
+    c.query(&format!("INSERT INTO srv_slow.t (k, v) VALUES (2, '{}')", "x".repeat(100 << 10)), q()).await.unwrap();
+    for moves in [true, false] {
+        let mut deaf = Raw::connect(n.addr).await;
+        deaf.send(&envelope(4, 0, 1, 1, &startup_body(&[("CQL_VERSION", "3.0.0")]))).await;
+        assert_eq!(deaf.read().await.unwrap().opcode, 3);
+        let login = b"\0cassandra@n1\0pw1";
+        deaf.send(&envelope(4, 0, 2, 15, &[&(login.len() as u32).to_be_bytes()[..], login].concat())).await;
+        assert_eq!(deaf.read().await.unwrap().opcode, 0x10);
+        for stream in 0..600 {
+            deaf.send(&envelope(4, 0, stream, 7, &query_body("SELECT v FROM srv_slow.t WHERE k = 2", 0))).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let goes = async { if moves { n.node.release("n1").await } else { assert!(n.node.evict("n1").await.expect("it has clients still")) } };
+        tokio::time::timeout(Duration::from_secs(4), goes).await.expect("it waits for a client that takes nothing");
+    }
+}
+
 /// A database asked to unload by a request whose client hangs up (a delete, a restore, a setting)
 /// is asleep in the end or serves again, wherever the unload was: the next client gets in and
 /// finds every row.
@@ -581,6 +631,77 @@ async fn a_copy_that_cant_be_written_out_doesnt_keep_its_database_shut() {
     check().await;
 }
 
+/// How an unload that disconnects everybody fails.
+#[derive(Clone, Copy, Debug)]
+enum Fails {
+    /// The tables can't be written out: the database takes writes again at once.
+    Tables,
+    /// Nor can the manifest: it takes them again once storage answers.
+    Manifest,
+    /// Something still uses the database after everybody was told to leave.
+    InUse,
+}
+
+/// A database whose unload failed after its clients were disconnected serves again: whoever comes
+/// next gets in, stays in and finds every row, over CQL and the DynamoDB API.
+#[tokio::test]
+async fn an_unload_that_fails_after_the_disconnect_lets_the_next_client_in() {
+    let one = async |fails: Fails| -> Result<(), String> {
+        let n = start(NodeConfig { alternator_domain: Some("db.test".into()), ..Default::default() }, ListenOptions::default()).await;
+        let http = nosql_server::alternator::start(n.node.clone(), Default::default(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let c = Client::connect(user(n.addr, "x@n2", "x")).await.unwrap();
+        create(&c, "srv_back").await;
+        c.query("INSERT INTO srv_back.t (k, v) VALUES (1, 'kept')", q()).await.unwrap();
+        // A first clean unload, so that its folders exist.
+        n.node.evict("n2").await.unwrap();
+        let c = Client::connect(user(n.addr, "x@n2", "x")).await.unwrap();
+        let mut want = vec![vec![Some(text("kept"))]];
+        if matches!(fails, Fails::Tables) {
+            c.query("INSERT INTO srv_back.t (k, v) VALUES (2, 'in memory')", q()).await.unwrap();
+            want.push(vec![Some(text("in memory"))]);
+            want.sort();
+        }
+        let loaded = n.node.get_loaded("n2").unwrap();
+        {
+            let (_down, _lease) = match fails {
+                Fails::Tables => (Some(Down::sstables(&n.store).ok_or("skipped")?), None),
+                Fails::Manifest => (Some(Down::manifests(&n.store).ok_or("skipped")?), None),
+                Fails::InUse => (None, Some(nosql_server::Lease::acquire(&loaded).unwrap())),
+            };
+            assert!(n.node.evict("n2").await.is_err(), "{fails:?}: unloaded");
+            assert!(c.query("SELECT key FROM system.local", q()).await.is_err(), "{fails:?}: its client is still there");
+            assert_eq!(loaded.is_closed(), matches!(fails, Fails::Manifest), "{fails:?}");
+        }
+        let next = async {
+            let c = Client::connect(user(n.addr, "x@n2", "x")).await?;
+            let mut got = rows(c.query("SELECT v FROM srv_back.t", q()).await?).to_vec();
+            got.sort();
+            assert_eq!(got, want, "{fails:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c.query("SELECT key FROM system.local", q()).await
+        };
+        let cql = tokio::time::timeout(Duration::from_secs(5), next).await;
+        let r = reqwest::Client::new()
+            .post(format!("http://{http}/"))
+            .header("Host", "n2.db.test")
+            .header("Content-Type", "application/x-amz-json-1.0")
+            .header("X-Amz-Target", "DynamoDB_20120810.ListTables")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+        assert!(Arc::ptr_eq(&loaded, &n.node.get_loaded("n2").unwrap()), "{fails:?}: loaded anew");
+        match cql {
+            Ok(Ok(_)) if status == 200 => Ok(()),
+            cql => Err(format!("{fails:?}: CQL: {:?}; HTTP: {status} {body}", cql.map(|r| r.map(|_| "ok")))),
+        }
+    };
+    let (a, b, c) = tokio::join!(one(Fails::Tables), one(Fails::Manifest), one(Fails::InUse));
+    let wrong: Vec<_> = [a, b, c].into_iter().filter_map(Result::err).filter(|e| e != "skipped").collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// Nobody loads a database while somebody holds its turn to change what's stored. Who waited gets
 /// it as the catalog has it afterwards, or is refused if it's gone.
 #[tokio::test]
@@ -733,4 +854,39 @@ async fn token_routing() {
     assert!(dir.route_token(Some("n1_wrong")).await.unwrap().is_none());
     assert!(dir.route_token(Some("n2_tok1")).await.unwrap().is_none(), "n2 has no tokens");
     assert!(dir.route_token(None).await.unwrap().is_none());
+}
+
+/// A client has its place until its login: one that doesn't log in is let go when that is lost, and one that did stays.
+#[tokio::test]
+async fn who_does_not_log_in_is_let_go() {
+    let n = start(NodeConfig::default(), ListenOptions::default()).await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let node = n.node.clone();
+    tokio::spawn(async move {
+        let places = roll_sign_in::SignIns::new("test", 10);
+        while let Ok((sock, peer)) = l.accept().await {
+            let accepted = nosql_server::conn::Accepted { peer, sni: None, shard_aware: false, tls: None, certificate: None };
+            tokio::spawn(nosql_server::conn::serve_placed(Box::new(sock), accepted, node.clone(), places.enter(peer.ip(), Duration::from_millis(1500)).into()));
+        }
+    });
+    let mut c = ClientConfig::new(addr.to_string()).version(Version::V4);
+    c.credentials = Some(("cassandra@n1".into(), "pw1".into()));
+    let logged_in = Client::connect(c).await.unwrap();
+    let mut asks = Raw::connect(addr).await;
+    asks.send(&envelope(4, 0, 1, 5, &[])).await;
+    assert_eq!(asks.read().await.unwrap().opcode, 6);
+    assert!(tokio::time::timeout(Duration::from_secs(5), asks.closed()).await.expect("let go"));
+    logged_in.query("SELECT key FROM system.local", q()).await.unwrap();
+
+    // Nor is anything left of one that doesn't take what it asked for.
+    use tokio::io::AsyncWriteExt;
+    let (mut takes_nothing, theirs) = tokio::io::duplex(64);
+    let accepted = nosql_server::conn::Accepted { peer: addr, sni: None, shard_aware: false, tls: None, certificate: None };
+    let place = roll_sign_in::SignIns::new("test", 10).enter(addr.ip(), Duration::from_millis(300)).into();
+    let served = tokio::spawn(nosql_server::conn::serve_placed(Box::new(theirs), accepted, n.node.clone(), place));
+    takes_nothing.write_all(&envelope(4, 0, 1, 5, &[])).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), served).await.expect("let go").unwrap();
+    let gone = async { while takes_nothing.write_all(&[0]).await.is_ok() {} };
+    tokio::time::timeout(Duration::from_secs(5), gone).await.expect("its connection is closed");
 }

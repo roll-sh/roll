@@ -51,6 +51,33 @@ async fn a_slow_put_ends_with_its_bucket() {
 }
 
 #[tokio::test]
+async fn a_slow_form_ends_with_its_bucket() {
+    let t = start().await;
+    t.client.create_bucket().bucket("slow-form").send().await.unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let date = s3_proto::time::amz_date(now);
+    let credential = format!("{}/{}/{}/s3/aws4_request", common::ACCESS, &date[..8], common::REGION);
+    let conditions = serde_json::json!([{ "bucket": "slow-form" }, { "key": "k" }, { "x-amz-algorithm": "AWS4-HMAC-SHA256" }, { "x-amz-credential": credential }, { "x-amz-date": date }]);
+    let policy = s3_proto::checksum::b64(serde_json::json!({ "expiration": s3_proto::time::iso8601_ms((now + 600) * 1000), "conditions": conditions }).to_string().as_bytes());
+    let signature = s3_proto::sigv4::sign(&s3_proto::sigv4::signing_key(common::SECRET, &date[..8], common::REGION, "s3"), &policy);
+    let mut first = String::new();
+    for (k, v) in [("key", "k"), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", &credential), ("x-amz-date", &date), ("policy", &policy), ("x-amz-signature", &signature)] {
+        first.push_str(&format!("--b\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+    }
+    first.push_str("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nmine");
+    let (go, wait) = tokio::sync::oneshot::channel();
+    let body = slow(wait, first.leak().as_bytes(), b"mine\r\n--b--\r\n");
+    let post = tokio::spawn(reqwest::Client::new().post(format!("{}/slow-form", t.endpoint)).header("content-type", "multipart/form-data; boundary=b").body(body).send());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    takes_over(&t, "slow-form").await;
+    go.send(()).unwrap();
+    let r = post.await.unwrap().unwrap();
+    let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+    assert_eq!(keys(&t, "slow-form"), Vec::<String>::new(), "{status} {body}");
+    assert!(status == 404 && body.contains("NoSuchBucket"), "{status} {body}");
+}
+
+#[tokio::test]
 async fn a_slow_part_ends_with_its_bucket() {
     let t = start().await;
     t.client.create_bucket().bucket("slow-part").send().await.unwrap();

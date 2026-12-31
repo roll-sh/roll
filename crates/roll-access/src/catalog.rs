@@ -1397,7 +1397,17 @@ pub fn by_path(method: &str, path: &str) -> Option<Found> {
             prefix_fits(r.route, path).then_some(((r.route.len(), rank), r))
         })
         .max_by_key(|(k, _)| *k)
-        .map(|(_, row)| Found { row, params: match_prefix(row.route, path) })
+        .map(|(_, row)| Found { row, params: prefix_params(method, path).or_else(|| match_prefix(row.route, path)) })
+}
+
+/// What the path of a request that a prefix row decides names, all of it: the environment may come after the prefix
+/// (`…/projects/{project}/` for `…/projects/{project}/environments/{env}/folders`). The gate has it from the route that matched.
+/// By the path alone it's read from the routes themselves, each of which is listed (rolld's auth test sees to that).
+fn prefix_params(method: &str, path: &str) -> Option<Vec<(String, String)>> {
+    static ROUTES: std::sync::LazyLock<Vec<(&'static str, &'static str)>> = std::sync::LazyLock::new(|| prefix_reviewed_routes().collect());
+    let of = |m: &str| m == method || m == "*" || (method == "HEAD" && m == "GET");
+    let (_, route) = ROUTES.iter().filter(|(m, _)| of(m)).filter_map(|(_, r)| Some((score(r, path)?, *r))).max_by_key(|(n, _)| *n)?;
+    match_pattern(route, path).map(|(_, params)| params)
 }
 
 /// How a route pattern is classified for grants, whatever the method: its product, `by path` (a

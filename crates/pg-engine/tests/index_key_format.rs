@@ -768,11 +768,14 @@ fn an_index_the_format_doesnt_touch_outlives_a_failed_rebuild() {
     engine.without_index_upgrade_for_test("postgres", "ALTER FUNCTION norm_pl RESET ALL; ALTER FUNCTION live RESET ALL; ALTER FUNCTION fw RESET ALL; ALTER FUNCTION fq RESET ALL; ALTER FUNCTION fr RESET ALL; ALTER FUNCTION norm_sql RESET ALL; ALTER FUNCTION single RESET ALL").unwrap();
     let failed = engine.without_index_upgrade_for_test("postgres", "CREATE UNIQUE INDEX CONCURRENTLY xc_u ON xc (j)").unwrap_err();
     assert_eq!(failed.code, "23505");
+    // (An upgrade looks at them by their owner's path: the owner has another by then.)
+    engine.without_index_upgrade_for_test("postgres", "ALTER ROLE postgres SET search_path = pg_catalog").unwrap();
     engine.set_index_key_format_for_test("postgres", 4).unwrap();
     engine.shutdown();
     drop(engine);
     let engine = open(dir.path());
     let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    s.query("ALTER ROLE postgres RESET search_path; SET search_path = public").unwrap();
     let invalid = "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1";
     assert_eq!(rows(&mut s, invalid), ["c_array", "c_rec", "c_row", "c_value", "w1_u", "xc_u", "xe_fr_excl", "xo_u", "xp_u", "xq_u", "xw_u"].map(|n| format!("Text({n:?})")));
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
@@ -1018,11 +1021,11 @@ fn a_prepared_transaction_stops_only_its_databases_upgrade() {
         let mut s = engine.connect(2, "other", "postgres", "t").unwrap();
         check(&mut s);
     }
-    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("other").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
     engine.drop_prepared_for_test("postgres").unwrap();
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     check(&mut s);
-    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
     {
         let mut c = engine.connect(4, "clean", "postgres", "t").unwrap();
         assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(0)"]);
@@ -1094,8 +1097,9 @@ fn partitions_in_the_labels_text_order_are_found() {
     assert_eq!((warned("public.misplaced"), warned("public.crossed"), warned("public.fine")), (1, 1, 0), "{text}");
 }
 
-/// What an upgrade computes of a table's, it computes as the table's owner and by restricted names, as a REINDEX does:
-/// an index's expression and a partition key's. Neither runs as the superuser whose session the upgrade is.
+/// What an upgrade computes of a table's, it computes as the table's owner and by the owner's search_path: an index's
+/// expression and a partition key's. (By that path they were computed: a REINDEX, which has none, fails where a function finds
+/// its helpers by it.) Neither runs as the superuser whose session the upgrade is.
 #[test]
 fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     let log = logged();
@@ -1129,13 +1133,15 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
             )
             .unwrap();
         });
+        // (A statement of a session's that computes them does it by restricted names, as in PostgreSQL. `by_one` below
+        // tells which path the upgrade has.)
         let only = |who: &str| {
-            format!("IF current_user <> '{who}' OR current_setting('search_path') <> 'pg_catalog, pg_temp' THEN RAISE EXCEPTION 'owner function run by % with %', current_user, current_setting('search_path'); END IF;")
+            format!("IF current_user <> '{who}' OR current_setting('search_path') NOT IN ('\"$user\", public', 'pg_catalog, pg_temp') THEN RAISE EXCEPTION 'owner function run by % with %', current_user, current_setting('search_path'); END IF;")
         };
         s.query(&(f("one", &only("upg_one")) + &f("two", &only("upg_two")))).unwrap();
         // (An operator class's function: what it says to anybody else is wrong, and its table stays in the old order.)
         s.query("CREATE OR REPLACE FUNCTION by_one(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN \
-                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$; \
+                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = '\"$user\", public' THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$; \
                  CREATE OR REPLACE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'broken comparison'; END $$").unwrap();
     }
     engine.downgrade_index_keys_for_test("postgres").unwrap();
@@ -1151,7 +1157,7 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     // said so, and works once that is mended.)
     let marked = "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
     assert_eq!(rows(&mut s, marked), [r#"Text("bad")"#]);
-    assert!(text.lines().any(|l| l.contains("public.bad") && l.contains("broken comparison")), "{text}");
+    assert!(text.lines().any(|l| l.contains("public.bad") && l.contains("SQLSTATE P0001")), "{text}");
     // (Read whole, it compares nothing.)
     assert_eq!(rows(&mut s, "SELECT n FROM bad WHERE v = 'a' AND n = 8"), ["Int4(8)"]);
     assert_eq!(s.query("INSERT INTO bad VALUES ('a', 3)").unwrap_err().message, "broken comparison");
@@ -1264,4 +1270,369 @@ fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
         let scans = got(&format!("EXPLAIN (COSTS OFF) SELECT n FROM {t} WHERE k = '[7,9)'")).iter().filter(|l| l.contains("Seq Scan")).count();
         assert_eq!(scans, if t == "part" { 4 } else { 1 }, "{t}");
     }
+}
+
+/// Partitions that a build before left without a foreign key of their table's (ALTER TABLE .. ADD COLUMN .. REFERENCES gave it to
+/// the table alone): the upgrade names them in the log, once, and changes nothing.
+#[test]
+fn partitions_an_older_build_gave_no_foreign_key_are_named() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/old_partition_keys.tar.gz");
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    for _ in 0..2 {
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // (p2's own partition gets the key with p2's. p3 was made after the key, and has it.)
+        assert_eq!(rows(&mut s, "SELECT string_agg(conrelid::regclass::text, ' ' ORDER BY conrelid) FROM pg_constraint WHERE conname = 'gap'"), [r#"Text("\"S\".p p3")"#]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM \"S\".p WHERE d = 7"), ["Int8(2)"]);
+        drop(s);
+        engine.shutdown();
+    }
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    let said: Vec<&str> = text.lines().filter(|l| l.contains("lack it: an older version")).collect();
+    // (Keys that refer to a partitioned table are whole, but one: `whole`, `later` and `own` aren't named.)
+    assert_eq!(said.len(), 2, "{text}");
+    for named in ["foreign key gap of table \"S\".p: its partitions public.p1, public.p2 lack it", "foreign key \"k = 1\" of table public.odd: its partitions public.odd1 lack it"] {
+        assert!(said.iter().any(|l| l.contains("WARN") && l.contains(named)), "{named}: {said:?}");
+    }
+}
+
+/// Format 6: what an index's expression or predicate compares inside, it compares under another collation than before where one
+/// that isn't the bytes' own is in use: such an index is built again. (The function here is replaced under the indexes, which
+/// then hold what the build before would have written.) A stored generated column keeps its values, whatever its expression
+/// gives now, and a warning names it.
+#[test]
+fn an_index_that_compares_under_a_collation_is_built_again() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let f = |c: &str| format!("CREATE OR REPLACE FUNCTION f(text) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT CASE {c} WHEN 'A' THEN 1 ELSE 0 END $$");
+    let make = "CREATE TABLE t (z text, i int, g int GENERATED ALWAYS AS (f(z)) STORED, h int GENERATED ALWAYS AS (i + 1) STORED); \
+                CREATE INDEX t_f ON t (f(z)); CREATE INDEX t_p ON t (i) WHERE f(z) = 1; CREATE INDEX t_g ON t (g); INSERT INTO t VALUES ('a', 1), ('A', 2), ('b', 3)";
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE plain").unwrap();
+    for db in ["postgres", "plain"] {
+        let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+        s.query(&f("$1")).unwrap();
+        s.query(make).unwrap();
+        if db == "postgres" {
+            s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+            s.query(&f("$1 COLLATE public.ci")).unwrap();
+        } else {
+            s.query(&f("upper($1)")).unwrap();
+        }
+        drop(s);
+        engine.set_index_key_format_for_test(db, 5).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut names = engine.reencoded_indexes_for_test("postgres", 5).unwrap();
+    names.sort();
+    assert_eq!(names, ["public.t_f", "public.t_p"]);
+    // (Nothing of a database without such a collation is touched.)
+    assert_eq!(engine.reencoded_indexes_for_test("plain", 5).unwrap(), [""; 0]);
+    let old = ["Int4(0)", "Int4(1)", "Int4(0)"];
+    let mut s = engine.connect(2, "plain", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT g FROM t ORDER BY i"), old);
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    assert_eq!(rows(&mut s, "SELECT g FROM t ORDER BY i"), old);
+    s.query("SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off").unwrap();
+    for q in ["SELECT i FROM t WHERE f(z) = 1 ORDER BY f(z), i", "SELECT i FROM t WHERE f(z) = 1 AND i > 0 ORDER BY i"] {
+        assert_eq!(rows(&mut s, q), ["Int4(1)", "Int4(2)"], "{q}");
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    let named: Vec<&str> = text.lines().filter(|l| l.contains("stored generated columns are left as they are")).collect();
+    assert!(named.len() == 1 && named[0].contains("public.t") && named[0].contains("\"g\"") && !named[0].contains("\"h\""), "{text}");
+}
+
+/// An upgrade that ended half way goes on with the indexes still INVALID where this build began it. Where a build before did, for its
+/// own format, what that one has made valid is in its keys, and is built again too.
+#[test]
+fn an_upgrade_a_build_before_began_starts_over() {
+    let current = pg_engine::storage::keys::INDEX_KEY_FORMAT;
+    for (to, again) in [(0, true), (current - 1, true), (current, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); \
+                 CREATE FUNCTION f(text) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT CASE $1 COLLATE public.ci WHEN 'A' THEN 1 ELSE 0 END $$; \
+                 CREATE TABLE t (z text, i int); CREATE INDEX t_f ON t (f(z)); CREATE INDEX t_p ON t (i) WHERE f(z) = 1; INSERT INTO t VALUES ('a', 1), ('A', 2), ('b', 3)")
+            .unwrap();
+        let files = |s: &mut Session| rows(s, "SELECT pg_relation_filenode('t_f') UNION ALL SELECT pg_relation_filenode('t_p')");
+        let before = files(&mut s);
+        drop(s);
+        engine.set_index_key_format_for_test("postgres", 5).unwrap();
+        engine.begin_index_upgrade_for_test("postgres", to, "t_p").unwrap();
+        engine.shutdown();
+        drop(engine);
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        let after = files(&mut s);
+        assert_eq!((before[0] != after[0], before[1] != after[1]), (again, true), "begun for {to}: {before:?} {after:?}");
+        assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), current);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+        s.query("SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off").unwrap();
+        assert_eq!(rows(&mut s, "SELECT i FROM t WHERE f(z) = 1 AND i > 0 ORDER BY i"), ["Int4(1)", "Int4(2)"]);
+        engine.shutdown();
+    }
+}
+
+/// Rows a build before let into an exclusion constraint conflict under its keys now: it takes new rows and refuses further
+/// conflicts, as a unique index does, and is whole again once the owner has deleted them and says REINDEX.
+#[test]
+fn an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE EXTENSION btree_gist; CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+    s.query("CREATE FUNCTION f(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$").unwrap();
+    for m in ["btree", "gist"] {
+        s.query(&format!("CREATE TABLE {m}_t (i int, z text, CONSTRAINT {m}_x EXCLUDE USING {m} (f(z) WITH =)); INSERT INTO {m}_t VALUES (1, 'a'), (2, 'A'), (3, 'b')")).unwrap();
+    }
+    s.query("CREATE OR REPLACE FUNCTION f(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT lower($1) $$").unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", 5).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    for m in ["btree", "gist"] {
+        assert_eq!(rows(&mut s, &format!("SELECT indisvalid FROM pg_index WHERE indexrelid = '{m}_x'::regclass")), ["Bool(false)"], "{m}");
+        s.query(&format!("INSERT INTO {m}_t VALUES (4, 'new')")).unwrap();
+        for z in ["NEW", "B"] {
+            let e = s.query(&format!("INSERT INTO {m}_t VALUES (5, '{z}')")).unwrap_err();
+            assert_eq!(e.code, "23P01", "{m} {z}: {}", e.message);
+        }
+        assert_eq!(s.query(&format!("REINDEX INDEX {m}_x")).unwrap_err().code, "23P01", "{m}");
+        s.query(&format!("DELETE FROM {m}_t WHERE i = 2; REINDEX INDEX {m}_x")).unwrap();
+        assert_eq!(rows(&mut s, &format!("SELECT indisvalid FROM pg_index WHERE indexrelid = '{m}_x'::regclass")), ["Bool(true)"], "{m}");
+        assert_eq!(s.query(&format!("INSERT INTO {m}_t VALUES (6, 'A')")).unwrap_err().code, "23P01", "{m}");
+    }
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    for m in ["btree", "gist"] {
+        let line = text.lines().find(|l| l.contains("index left INVALID") && l.contains(&format!("constraint {m}_x"))).unwrap_or_else(|| panic!("{m}: {text}"));
+        assert!(line.contains("delete the ones the detail names") && line.contains("REINDEX") && !line.contains("search_path"), "{line}");
+    }
+}
+
+/// A unique index by a made operator class that holds rows its function finds equal now (as one under a nondeterministic collation could, which the function
+/// wasn't told before a371-110): INVALID after the upgrade, it refuses a further duplicate and takes every other row, until its owner mends it.
+#[test]
+fn a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let compare = |of: &str| format!("CREATE OR REPLACE FUNCTION cmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT CASE WHEN {of}($1) < {of}($2) THEN -1 WHEN {of}($1) = {of}($2) THEN 0 ELSE 1 END $$");
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+    s.query(&compare("")).unwrap();
+    s.query("CREATE OPERATOR CLASS mine FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 cmp(text, text)").unwrap();
+    s.query("CREATE TABLE t (i int, z text); CREATE UNIQUE INDEX t_x ON t ((z || '') mine); INSERT INTO t VALUES (1, 'a'), (2, 'A'), (3, 'b')").unwrap();
+    s.query(&compare("lower")).unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", 5).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let valid = "SELECT indisvalid FROM pg_index WHERE indexrelid = 't_x'::regclass";
+    assert_eq!(rows(&mut s, valid), ["Bool(false)"]);
+    s.query("INSERT INTO t VALUES (4, 'c')").unwrap();
+    for z in ["A", "B", "C"] {
+        assert_eq!(s.query(&format!("INSERT INTO t VALUES (5, '{z}')")).unwrap_err().code, "23505", "{z}");
+    }
+    assert_eq!(s.query("REINDEX INDEX t_x").unwrap_err().code, "23505");
+    s.query("DELETE FROM t WHERE i = 2; REINDEX INDEX t_x").unwrap();
+    assert_eq!(rows(&mut s, valid), ["Bool(true)"]);
+    assert_eq!(s.query("INSERT INTO t VALUES (6, 'A')").unwrap_err().code, "23505");
+}
+
+/// An index by a made operator class over a built-in comparison (`bttextcmp`, or a LANGUAGE internal function of a user's) has the keys the
+/// type's own class has since format 8, and is built again, from format 7 too: before, its entries were the strings' bytes, and a unique one could hold two its
+/// collation finds equal. One over numbers isn't touched. (A unique one is left INVALID where it does hold two:
+/// `a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates`.)
+#[test]
+fn an_index_by_a_class_over_a_built_in_is_built_again() {
+    // (From the format before, and from 7, whose rules grew after databases had been opened with it.)
+    for start in [6, 7] {
+        built_again_by_class(start);
+    }
+}
+
+fn built_again_by_class(start: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let by = |name: &str, ty: &str, f: &str| format!("CREATE OPERATOR CLASS {name} FOR TYPE {ty} USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 {f}({ty}, {ty})");
+    s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); CREATE FUNCTION mine(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp'").unwrap();
+    for (name, ty, f) in [("k_text", "text", "bttextcmp"), ("k_mine", "text", "mine"), ("k_int", "int", "btint4cmp")] {
+        s.query(&by(name, ty, f)).unwrap();
+    }
+    s.query("CREATE TABLE t (i int, a text COLLATE ci, b text COLLATE ci); CREATE UNIQUE INDEX t_a ON t (a k_text); CREATE UNIQUE INDEX t_b ON t (b k_mine); CREATE UNIQUE INDEX t_i ON t (i k_int); \
+             CREATE INDEX t_n ON t (a k_text); INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y')").unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", start).unwrap();
+    let mut names = engine.reencoded_indexes_for_test("postgres", start).unwrap();
+    names.sort();
+    assert_eq!(names, ["public.t_a", "public.t_b", "public.t_n"], "from {start}");
+    assert_eq!(engine.reencoded_indexes_for_test("postgres", 8).unwrap(), [""; 0]);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"], "from {start}");
+    for new in ["(3, 'A', 'z')", "(3, 'c', 'X')", "(1, 'd', 'w')"] {
+        assert_eq!(s.query(&format!("INSERT INTO t VALUES {new}")).unwrap_err().code, "23505", "{new}");
+    }
+    s.query("INSERT INTO t VALUES (3, 'c', 'z')").unwrap();
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    assert_eq!(rows(&mut s, "SELECT i FROM t WHERE a = 'A'"), ["Int4(1)"]);
+}
+
+/// The rows of a CHECK that calls a function are looked at from every format before 8, as the indexes are built again: from 7 too, whose
+/// rules grew after databases had been opened with it. One that a row breaks isn't VALID any more; from 8 nothing is looked at.
+#[test]
+fn the_rows_of_checks_are_looked_at_from_each_format_before() {
+    for start in [6, 7, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        let known = |bad: &str| format!("CREATE OR REPLACE FUNCTION known(text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT $1 <> '{bad}' COLLATE ci $$");
+        s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+        s.query(&known("x")).unwrap();
+        s.query("CREATE TABLE t (v text, CONSTRAINT breaks CHECK (known(v)), CONSTRAINT holds CHECK (v <> 'z')); INSERT INTO t VALUES ('A')").unwrap();
+        // (As if the build before had called it otherwise.)
+        s.query(&known("a")).unwrap();
+        drop(s);
+        engine.set_index_key_format_for_test("postgres", start).unwrap();
+        engine.shutdown();
+        drop(engine);
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        let valid = rows(&mut s, "SELECT convalidated FROM pg_constraint WHERE conname IN ('breaks', 'holds') ORDER BY conname");
+        assert_eq!(valid, [format!("Bool({})", start == 8), "Bool(true)".to_string()], "from {start}");
+    }
+}
+
+/// A partitioned table whose operator class orders its key otherwise than builds before took it (a371-110) and whose rows lie by the order before stays on that,
+/// its new rows too: an UPDATE moves none to where its value belongs now. The upgrade's report says to load it through its root, not to UPDATE it, as it does
+/// where a key goes by what it compares now (one that calls a function). (`check_partition_order`: `reordered` has what `reordered_by_class` adds.)
+#[test]
+fn a_table_that_stays_on_its_classs_order_is_not_told_to_update_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let compare = |by: &str| format!("CREATE OR REPLACE FUNCTION cmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT CASE WHEN $1 < $2{by} THEN -1 WHEN $1 = $2{by} THEN 0 ELSE 1 END $$");
+    let key = |of: &str| format!("CREATE OR REPLACE FUNCTION key(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT {of}($1) $$");
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(&compare(" COLLATE \"C\"")).unwrap();
+    s.query(&key("")).unwrap();
+    s.query("CREATE OPERATOR CLASS mine FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 cmp(text, text)").unwrap();
+    for (t, collate, by) in [("by_class", "COLLATE \"en-US-x-icu\"", "d mine"), ("by_call", "", "(key(d))")] {
+        s.query(&format!("CREATE TABLE {t}(d text {collate}) PARTITION BY RANGE ({by}); CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM ('a') TO ('m'); CREATE TABLE {t}_d PARTITION OF {t} DEFAULT; INSERT INTO {t} VALUES ('b'), ('B')")).unwrap();
+    }
+    // (By the bytes, as the build before took both, 'B' isn't beside 'b'. By what they are now it is.)
+    s.query(&compare("")).unwrap();
+    s.query(&key("lower")).unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", 6).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let log = logged();
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    for (t, update) in [("by_class", false), ("by_call", true)] {
+        let told: Vec<&str> = text.lines().filter(|l| l.contains(&format!("public.{t}"))).collect();
+        assert!(told.iter().any(|l| l.contains("--load-via-partition-root")), "{t}: {text}");
+        assert_eq!(told.iter().any(|l| l.contains(&format!("UPDATE public.{t} SET d = d"))), update, "{t}: {told:#?}");
+        // (And that is so.)
+        s.query(&format!("UPDATE {t} SET d = d")).unwrap();
+        let first = if update { r#"Text("B b")"# } else { r#"Text("b")"# };
+        assert_eq!(rows(&mut s, &format!("SELECT string_agg(d, ' ' ORDER BY d COLLATE \"C\") FROM {t}_1")), [first], "{t}");
+    }
+}
+
+/// Format 7: a function's result has the collation of the domain it is declared to return. A build with format 6 and without that
+/// left out of a partial index what belongs in, and kept other values of an expression that compares inside; its database says 6
+/// already. Such an index is built again, and no other: not one whose expression calls no function of a user's, nor a plain one over
+/// such a call, nor any where no collation is written down. (The function between is replaced under the indexes, which then hold what
+/// the build before would have written.)
+#[test]
+fn an_index_that_asks_for_a_functions_collation_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let new = "CREATE OR REPLACE FUNCTION is_a(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT public.letter($1) = 'A' $$";
+    let make = "CREATE TABLE t (i int, z text); INSERT INTO t SELECT x, x FROM generate_series(1, 6) x; CREATE INDEX t_f ON t (is_a(i)); CREATE INDEX t_p ON t (i) WHERE is_a(i); \
+                CREATE INDEX t_direct ON t ((letter(i) = 'A')); CREATE INDEX t_plain ON t (z); CREATE INDEX t_lower ON t (lower(z)); CREATE INDEX t_part ON t (i) WHERE i > 3 AND z <> 'q'";
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE plain").unwrap();
+    for (db, domain) in [("postgres", "COLLATE public.ci"), ("plain", "")] {
+        let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+        if db == "postgres" {
+            s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+        }
+        s.query(&format!("CREATE DOMAIN d AS text {domain}; CREATE FUNCTION letter(int) RETURNS d LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN (ARRAY['a', 'A', 'b'])[1 + $1 % 3]; END $$")).unwrap();
+        // (What the build before made of it: the default collation, where only 'A' is 'A'.)
+        s.query("CREATE FUNCTION is_a(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT public.letter($1) COLLATE \"C\" = 'A' $$").unwrap();
+        s.query(make).unwrap();
+        s.query(new).unwrap();
+        drop(s);
+        engine.set_index_key_format_for_test(db, 6).unwrap();
+    }
+    // Where nobody wrote a collation down: a name has "C", another one than this database. And one only a view has.
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE unsaid LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0").unwrap();
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE viewed").unwrap();
+    let less = |by: &str| format!("CREATE OR REPLACE FUNCTION less(name) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT x < 'b'{by} FROM (SELECT string_to_table($1::text, ',') x OFFSET 0) z $$");
+    for (db, view) in [("unsaid", ""), ("viewed", "CREATE VIEW v AS SELECT 'a' COLLATE \"en-US-x-icu\" k")] {
+        let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+        s.query(&less(" COLLATE \"en-US-x-icu\"")).unwrap();
+        s.query("CREATE TABLE t (i int, n name); INSERT INTO t SELECT x, (ARRAY['a', 'B', 'c'])[1 + x % 3] FROM generate_series(1, 6) x; CREATE INDEX t_f ON t (less(n)); CREATE INDEX t_p ON t (i) WHERE less(n); CREATE INDEX t_n ON t (n)").unwrap();
+        // (One in C with a DEFAULT, whose collation counted in the call's; and one without: a built-in's of a user's own didn't take the call's at all.)
+        s.query("CREATE FUNCTION below(text, text DEFAULT ('b' COLLATE \"C\")) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'text_lt'; CREATE FUNCTION under(text, text) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'text_lt'; \
+                 CREATE INDEX t_d ON t (below(n::text)); CREATE INDEX t_i ON t (under(n::text, 'b'))").unwrap();
+        // (By name, those that give the larger or the smaller of two and didn't take the call's either; bttextcmp always did.)
+        s.query("CREATE INDEX t_l ON t (bpchar_larger(n::text::bpchar, 'b'::bpchar)); CREATE INDEX t_c ON t (bttextcmp(n::text, 'b'))").unwrap();
+        s.query(&less("")).unwrap();
+        if !view.is_empty() {
+            s.query(view).unwrap();
+        }
+        drop(s);
+        engine.set_index_key_format_for_test(db, 6).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut names = engine.reencoded_indexes_for_test("postgres", 6).unwrap();
+    names.sort();
+    assert_eq!(names, ["public.t_direct", "public.t_f", "public.t_p"]);
+    assert_eq!(engine.reencoded_indexes_for_test("plain", 6).unwrap(), [""; 0]);
+    for db in ["unsaid", "viewed"] {
+        let mut names = engine.reencoded_indexes_for_test(db, 6).unwrap();
+        names.sort();
+        assert_eq!(names, ["public.t_d", "public.t_f", "public.t_i", "public.t_l", "public.t_p"], "{db}");
+        let mut s = engine.connect(2, db, "postgres", "t").unwrap();
+        s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+        for q in ["less(n) AND i > 0", "less(n) = true"] {
+            assert_eq!(rows(&mut s, &format!("SELECT string_agg(i::text, ' ' ORDER BY i) FROM t WHERE {q}")), [r#"Text("1 3 4 6")"#], "{db}: {q}");
+        }
+    }
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
+    for off in ["SET enable_seqscan = off; SET enable_bitmapscan = off", "SET enable_seqscan = on; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off"] {
+        s.query(off).unwrap();
+        for q in ["is_a(i)", "is_a(i) AND i > 0", "(letter(i) = 'A') = true"] {
+            assert_eq!(rows(&mut s, &format!("SELECT string_agg(i::text, ' ' ORDER BY i) FROM t WHERE {q}")), [r#"Text("1 3 4 6")"#], "{q}, {off}");
+        }
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+    // Once: nothing is left to do for the next login.
+    drop(s);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    engine.connect(3, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
 }

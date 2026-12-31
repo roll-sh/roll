@@ -1,0 +1,569 @@
+> create schema q
+-- CREATE SCHEMA
+
+> set search_path = q
+-- SET
+
+> create type en as enum ('a', 'b', 'c')
+-- CREATE TYPE
+
+> create type ct as (a int, e en, t text)
+-- CREATE TYPE
+
+> create type er as range (subtype = en)
+-- CREATE TYPE
+
+> create table t(id int, c ct, e en default 'a', es en[] default '{a,b}', check (e <> 'c'), check ((c).a > 0), check (es <> '{c}'))
+-- CREATE TABLE
+
+> insert into t values (1, row(1, 'a', 'x')), (2, '(2,b,y)')
+-- INSERT 0 2
+
+> update t set e = 'b', es = '{b}' where id = 2
+-- UPDATE 1
+
+> insert into t values (3, null), (4, null, 'a')
+ERROR 42601: VALUES lists must all be the same length (at 34)
+
+> create view v1 as select id, (c).e, (c).t as tt, c, '(5,a,"q r")'::ct as lit, array['(6,b,)', row(7, 'a', 'w')]::ct[] as arr, '{"(8,a,)"}'::ct[] as arr2 from t
+-- CREATE VIEW
+
+> create view v2 as select (c).* from t
+-- CREATE VIEW
+
+> create view v3 as select x.* from (select (c).* from t) x
+-- CREATE VIEW
+
+> create view v4 as select '[a,b)'::er as r, 'a'::en < 'b' as lt, e in ('a', 'c') as inl, e = any ('{a,b}') as an, case e when 'a' then 1 else 2 end as cs, coalesce(e, 'b') as co from t
+-- CREATE VIEW
+
+> create function f(c ct, e en) returns text language sql begin atomic select c.t || (c).a || (f.c).e || case when e = 'a' then 'A' else 'O' end; end
+-- CREATE FUNCTION
+
+> create function g(c ct) returns setof ct language sql return (c.a + 1, 'b', c.t)::ct
+-- CREATE FUNCTION
+
+> create function h() returns setof ct language sql as $$ select 1, 'a'::q.en, 'z' $$
+-- CREATE FUNCTION
+
+> create view v5 as select f(c, e), g(c), (g(c)).t, a(c), (t.c).a from t
+ERROR 42701: column "a" specified more than once
+
+> create view v6 as select * from h()
+-- CREATE VIEW
+
+> create view v7 as select h.a, h.t from h()
+-- CREATE VIEW
+
+> create view v8 as select h from h()
+-- CREATE VIEW
+
+> create rule r1 as on update to v2 do instead update t set c.t = new.t, c.a = (new).a where (t.c).a = old.a
+-- CREATE RULE
+
+> create rule r2 as on insert to v2 do instead insert into t(id, c.a, c.e) values (new.a, new.a, 'b')
+-- CREATE RULE
+
+> create policy p on t using ((c).e = 'a' or e in ('b', 'c'))
+-- CREATE POLICY
+
+> create index ti on t (((c).t)) where e = 'a'
+-- CREATE INDEX
+
+> create view w as select pg_get_viewdef(c.oid, true) as d, relname from pg_class c where relnamespace = 'q'::regnamespace and relkind = 'v' and relname ~ '^v[0-9]' order by relname
+-- CREATE VIEW
+
+> create view x as select relname, conname, pg_get_constraintdef(c.oid) as d from pg_constraint c join pg_class r on r.oid = conrelid order by 1, 2
+-- CREATE VIEW
+
+> alter type en rename value 'a' to 'aa'
+-- ALTER TYPE
+
+> alter type en rename value 'c' to 'it''s, c'
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT '[aa,b)'::er AS r,
+    'aa'::en < 'b'::en AS lt,
+    e = ANY (ARRAY['aa'::en, 'it''s, c'::en]) AS inl,
+    e = ANY ('{aa,b}'::en[]) AS an,
+        CASE e
+            WHEN 'aa'::en THEN 1
+            ELSE 2
+        END AS cs,
+    COALESCE(e, 'b'::en) AS co
+   FROM t; | v4
+ SELECT (c).a AS a,
+    (c).e AS e,
+    (c).t AS t
+   FROM t; | v2
+ SELECT a,
+    e,
+    t
+   FROM ( SELECT (t.c).a AS a,
+            (t.c).e AS e,
+            (t.c).t AS t
+           FROM t) x; | v3
+ SELECT a,
+    e,
+    t
+   FROM h() h(a, e, t); | v6
+ SELECT a,
+    t
+   FROM h() h(a, e, t); | v7
+ SELECT h.*::ct AS h
+   FROM h() h(a, e, t); | v8
+ SELECT id,
+    (c).e AS e,
+    (c).t AS tt,
+    c,
+    '(5,aa,"q r")'::ct AS lit,
+    ARRAY['(6,b,)'::ct, ROW(7, 'aa'::en, 'w'::text)::ct] AS arr,
+    '{"(8,aa,)"}'::ct[] AS arr2
+   FROM t; | v1
+-- SELECT 7
+
+> select * from x where relname = 't'
+relname:name | conname:name | d:text
+t | t_c_check | CHECK (((c).a > 0))
+t | t_e_check | CHECK ((e <> 'it''s, c'::en))
+t | t_es_check | CHECK ((es <> '{"it''s, c"}'::en[]))
+-- SELECT 3
+
+> select * from v1
+id:int4 | e:user | tt:text | c:user | lit:user | arr:user | arr2:user
+1 | aa | x | (1,aa,x) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+2 | b | y | (2,b,y) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+-- SELECT 2
+
+> select * from v4
+r:user | lt:bool | inl:bool | an:bool | cs:int4 | co:user
+[aa,b) | t | f | t | 2 | b
+[aa,b) | t | t | t | 1 | aa
+-- SELECT 2
+
+> select * from v5
+ERROR 42P01: relation "v5" does not exist (at 15)
+
+> select f(row(1,'aa','m'), 'aa')
+f:text
+m1aaA
+-- SELECT 1
+
+> insert into t(id) values (3) returning e, es
+e:user | es:user
+aa | {aa,b}
+-- INSERT 0 1
+
+> insert into t(e) values ('it''s, c')
+ERROR 23514: new row for relation "t" violates check constraint "t_e_check"
+DETAIL: Failing row contains (null, null, it's, c, {aa,b}).
+OBJECTS: schema=q table=t constraint=t_e_check
+
+> select pg_get_functiondef('f'::regproc), pg_get_expr(polqual, polrelid), pg_get_indexdef('ti'::regclass) from pg_policy
+pg_get_functiondef:text | pg_get_expr:text | pg_get_indexdef:text
+CREATE OR REPLACE FUNCTION q.f(c ct, e en)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ((((c).t || (c).a) || (c).e) ||
+         CASE
+             WHEN (e = 'aa'::en) THEN 'A'::text
+             ELSE 'O'::text
+         END);
+END
+ | (((c).e = 'aa'::en) OR (e = ANY (ARRAY['b'::en, 'it''s, c'::en]))) | CREATE INDEX ti ON q.t USING btree (((c).t)) WHERE (e = 'aa'::en)
+-- SELECT 1
+
+> alter type ct rename attribute t to txt
+-- ALTER TYPE
+
+> alter type ct rename attribute a to aaa
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT '[aa,b)'::er AS r,
+    'aa'::en < 'b'::en AS lt,
+    e = ANY (ARRAY['aa'::en, 'it''s, c'::en]) AS inl,
+    e = ANY ('{aa,b}'::en[]) AS an,
+        CASE e
+            WHEN 'aa'::en THEN 1
+            ELSE 2
+        END AS cs,
+    COALESCE(e, 'b'::en) AS co
+   FROM t; | v4
+ SELECT (c).aaa AS a,
+    (c).e AS e,
+    (c).txt AS t
+   FROM t; | v2
+ SELECT a,
+    e,
+    t
+   FROM ( SELECT (t.c).aaa AS a,
+            (t.c).e AS e,
+            (t.c).txt AS t
+           FROM t) x; | v3
+ SELECT a,
+    e,
+    t
+   FROM h() h(a, e, t); | v6
+ SELECT a,
+    t
+   FROM h() h(a, e, t); | v7
+ SELECT h.*::ct AS h
+   FROM h() h(a, e, t); | v8
+ SELECT id,
+    (c).e AS e,
+    (c).txt AS tt,
+    c,
+    '(5,aa,"q r")'::ct AS lit,
+    ARRAY['(6,b,)'::ct, ROW(7, 'aa'::en, 'w'::text)::ct] AS arr,
+    '{"(8,aa,)"}'::ct[] AS arr2
+   FROM t; | v1
+-- SELECT 7
+
+> select * from x where relname = 't'
+relname:name | conname:name | d:text
+t | t_c_check | CHECK (((c).aaa > 0))
+t | t_e_check | CHECK ((e <> 'it''s, c'::en))
+t | t_es_check | CHECK ((es <> '{"it''s, c"}'::en[]))
+-- SELECT 3
+
+> select * from v1
+id:int4 | e:user | tt:text | c:user | lit:user | arr:user | arr2:user
+1 | aa | x | (1,aa,x) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+2 | b | y | (2,b,y) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+3 | NULL | NULL | NULL | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+-- SELECT 3
+
+> select * from v2
+a:int4 | e:user | t:text
+1 | aa | x
+2 | b | y
+NULL | NULL | NULL
+-- SELECT 3
+
+> select * from v3
+a:int4 | e:user | t:text
+1 | aa | x
+2 | b | y
+NULL | NULL | NULL
+-- SELECT 3
+
+> select * from v5
+ERROR 42P01: relation "v5" does not exist (at 15)
+
+> select * from v6
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select * from v7
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select * from v8
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select pg_get_functiondef('f'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION q.f(c ct, e en)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ((((c).txt || (c).aaa) || (c).e) ||
+         CASE
+             WHEN (e = 'aa'::en) THEN 'A'::text
+             ELSE 'O'::text
+         END);
+END
+
+-- SELECT 1
+
+> select pg_get_functiondef('g'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION q.g(c ct)
+ RETURNS SETOF ct
+ LANGUAGE sql
+RETURN ROW(((c).aaa + 1), 'b'::en, (c).txt)::ct
+
+-- SELECT 1
+
+> update v2 set t = 'up' where a = 1
+-- UPDATE 1
+
+> insert into v2 values (9)
+-- INSERT 0 1
+
+> select * from t order by id
+id:int4 | c:user | e:user | es:user
+1 | (1,aa,up) | aa | {aa,b}
+2 | (2,b,y) | b | {b}
+3 | NULL | aa | {aa,b}
+9 | (9,b,) | aa | {aa,b}
+-- SELECT 4
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename in ('r1', 'r2') order by rulename
+pg_get_ruledef:text
+CREATE RULE r1 AS
+    ON UPDATE TO q.v2 DO INSTEAD  UPDATE t SET c.txt = new.t, c.aaa = new.a
+  WHERE ((t.c).aaa = old.a);
+CREATE RULE r2 AS
+    ON INSERT TO q.v2 DO INSTEAD  INSERT INTO t (id, c.aaa, c.e)
+  VALUES (new.a, new.a, 'b'::en);
+-- SELECT 2
+
+> alter type ct add attribute n int
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT '[aa,b)'::er AS r,
+    'aa'::en < 'b'::en AS lt,
+    e = ANY (ARRAY['aa'::en, 'it''s, c'::en]) AS inl,
+    e = ANY ('{aa,b}'::en[]) AS an,
+        CASE e
+            WHEN 'aa'::en THEN 1
+            ELSE 2
+        END AS cs,
+    COALESCE(e, 'b'::en) AS co
+   FROM t; | v4
+ SELECT (c).aaa AS a,
+    (c).e AS e,
+    (c).txt AS t
+   FROM t; | v2
+ SELECT a,
+    e,
+    t
+   FROM ( SELECT (t.c).aaa AS a,
+            (t.c).e AS e,
+            (t.c).txt AS t
+           FROM t) x; | v3
+ SELECT a,
+    e,
+    t
+   FROM h() h(a, e, t); | v6
+ SELECT a,
+    t
+   FROM h() h(a, e, t); | v7
+ SELECT h.*::ct AS h
+   FROM h() h(a, e, t); | v8
+ SELECT id,
+    (c).e AS e,
+    (c).txt AS tt,
+    c,
+    '(5,aa,"q r",)'::ct AS lit,
+    ARRAY['(6,b,,)'::ct, ROW(7, 'aa'::en, 'w'::text, NULL)::ct] AS arr,
+    '{"(8,aa,,)"}'::ct[] AS arr2
+   FROM t; | v1
+-- SELECT 7
+
+> select * from v1
+id:int4 | e:user | tt:text | c:user | lit:user | arr:user | arr2:user
+1 | aa | up | (1,aa,up,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+2 | b | y | (2,b,y,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+3 | NULL | NULL | NULL | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+9 | b | NULL | (9,b,,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+-- SELECT 4
+
+> select * from v2
+a:int4 | e:user | t:text
+1 | aa | up
+2 | b | y
+9 | b | NULL
+NULL | NULL | NULL
+-- SELECT 4
+
+> select * from v3
+a:int4 | e:user | t:text
+1 | aa | up
+2 | b | y
+9 | b | NULL
+NULL | NULL | NULL
+-- SELECT 4
+
+> select * from v5
+ERROR 42P01: relation "v5" does not exist (at 15)
+
+> select * from v6
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select * from v7
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select * from v8
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select * from g(row(1, 'aa', 'm', 4))
+aaa:int4 | e:user | txt:text | n:int4
+2 | b | m | NULL
+-- SELECT 1
+
+> insert into v2 values (10)
+-- INSERT 0 1
+
+> select * from t order by id
+id:int4 | c:user | e:user | es:user
+1 | (1,aa,up,) | aa | {aa,b}
+2 | (2,b,y,) | b | {b}
+3 | NULL | aa | {aa,b}
+9 | (9,b,,) | aa | {aa,b}
+10 | (10,b,,) | aa | {aa,b}
+-- SELECT 5
+
+> alter type ct add attribute a text
+-- ALTER TYPE
+
+> select (c).a from t
+a:text
+NULL
+NULL
+NULL
+NULL
+NULL
+-- SELECT 5
+
+> select * from v2
+a:int4 | e:user | t:text
+1 | aa | up
+10 | b | NULL
+2 | b | y
+9 | b | NULL
+NULL | NULL | NULL
+-- SELECT 5
+
+> select * from v5
+ERROR 42P01: relation "v5" does not exist (at 15)
+
+> select pg_get_viewdef('v5')
+ERROR 42P01: relation "v5" does not exist
+
+> alter type ct drop attribute n
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT '[aa,b)'::er AS r,
+    'aa'::en < 'b'::en AS lt,
+    e = ANY (ARRAY['aa'::en, 'it''s, c'::en]) AS inl,
+    e = ANY ('{aa,b}'::en[]) AS an,
+        CASE e
+            WHEN 'aa'::en THEN 1
+            ELSE 2
+        END AS cs,
+    COALESCE(e, 'b'::en) AS co
+   FROM t; | v4
+ SELECT (c).aaa AS a,
+    (c).e AS e,
+    (c).txt AS t
+   FROM t; | v2
+ SELECT a,
+    e,
+    t
+   FROM ( SELECT (t.c).aaa AS a,
+            (t.c).e AS e,
+            (t.c).txt AS t
+           FROM t) x; | v3
+ SELECT a,
+    e,
+    t
+   FROM h() h(a, e, t); | v6
+ SELECT a,
+    t
+   FROM h() h(a, e, t); | v7
+ SELECT h.*::ct AS h
+   FROM h() h(a, e, t); | v8
+ SELECT id,
+    (c).e AS e,
+    (c).txt AS tt,
+    c,
+    '(5,aa,"q r",)'::ct AS lit,
+    ARRAY['(6,b,,)'::ct, ROW(7, 'aa'::en, 'w'::text, NULL)::ct] AS arr,
+    '{"(8,aa,,)"}'::ct[] AS arr2
+   FROM t; | v1
+-- SELECT 7
+
+> select * from v1
+id:int4 | e:user | tt:text | c:user | lit:user | arr:user | arr2:user
+1 | aa | up | (1,aa,up,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+10 | b | NULL | (10,b,,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+2 | b | y | (2,b,y,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+3 | NULL | NULL | NULL | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+9 | b | NULL | (9,b,,) | (5,aa,"q r",) | {"(6,b,,)","(7,aa,w,)"} | {"(8,aa,,)"}
+-- SELECT 5
+
+> select * from v5
+ERROR 42P01: relation "v5" does not exist (at 15)
+
+> select * from v8
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> select * from h()
+ERROR 22P02: invalid input value for enum en: "a"
+QUERY:  select 1, 'a'::q.en, 'z'  (at 12)
+CONTEXT: SQL function "h" statement 1
+
+> alter type ct drop attribute txt
+ERROR 2BP01: cannot drop column txt of composite type ct because other objects depend on it
+DETAIL: view v1 depends on column txt of composite type ct
+DETAIL: view v2 depends on column txt of composite type ct
+DETAIL: view v3 depends on column txt of composite type ct
+DETAIL: function f(ct,en) depends on column txt of composite type ct
+DETAIL: function g(ct) depends on column txt of composite type ct
+DETAIL: view v6 depends on column txt of composite type ct
+DETAIL: view v7 depends on column txt of composite type ct
+DETAIL: index ti depends on column txt of composite type ct
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter type ct drop attribute a
+-- ALTER TYPE
+
+> select * from v1
+id:int4 | e:user | tt:text | c:user | lit:user | arr:user | arr2:user
+1 | aa | up | (1,aa,up) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+10 | b | NULL | (10,b,) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+2 | b | y | (2,b,y) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+3 | NULL | NULL | NULL | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+9 | b | NULL | (9,b,) | (5,aa,"q r") | {"(6,b,)","(7,aa,w)"} | {"(8,aa,)"}
+-- SELECT 5
+
+> select * from v5
+ERROR 42P01: relation "v5" does not exist (at 15)
+
+> drop view v1, v2, v3, v5, v6, v7, v8 cascade
+ERROR 42P01: view "v5" does not exist
+
+> drop view w, x
+-- DROP VIEW
+
+> drop schema q cascade
+NOTICE 00000: drop cascades to 14 other objects
+DETAIL: drop cascades to type en
+DETAIL: drop cascades to type ct
+DETAIL: drop cascades to type er
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to view v3
+DETAIL: drop cascades to view v4
+DETAIL: drop cascades to function f(ct,en)
+DETAIL: drop cascades to function g(ct)
+DETAIL: drop cascades to function h()
+DETAIL: drop cascades to view v6
+DETAIL: drop cascades to view v7
+DETAIL: drop cascades to view v8
+-- DROP SCHEMA
+

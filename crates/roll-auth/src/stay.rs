@@ -29,14 +29,20 @@
 //! asked is whether the product would open the same with it again ([`Who::Own`]). Only about an event
 //! stream: a WebSocket opened with one (a machine's link) is the product's to end.
 //!
+//! **A request whose body takes a while** (an upload: minutes, or hours) was let in when it began.
+//! Its handler asks once more when everything is there, before it does what the request came for:
+//! [`still`]. What's limited in time (a token's end, a rule's hours, temporary rights) counts as
+//! when it began, for [`GOES_ON`] at most; what was taken away since counts at once.
+//!
 //! The operator's own token, an open daemon's caller and a public route's aren't the gate's to take
 //! away: nothing is asked. The operator's token changes only when rolld starts again, and nothing
 //! stays open then.
 
-use crate::{Approved, BoxFuture, ClientIp, Grant, GrantKind, Operator, SignedIn, TokenSecret, is_upgrade};
+use crate::scope::Scope;
+use crate::{AgentCall, Approved, BoxFuture, ClientIp, Grant, GrantKind, Operator, SessionGrant, SignedIn, TokenSecret, is_upgrade};
 use axum::body::Body;
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use futures::StreamExt;
@@ -47,7 +53,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, watch as latest};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 /// How often it's asked.
 pub const EVERY: Duration = Duration::from_secs(60);
@@ -61,9 +67,17 @@ const THERE: usize = 2;
 /// was no place to ask.
 const NO_ANSWER: u32 = 3;
 const NO_PLACE: u32 = 10;
-/// How long a call's answer may go on when its token gets old meanwhile, as a command in roll apps
-/// does: one that only listens wouldn't end by itself.
-const GOES_ON: Duration = Duration::from_secs(3600);
+/// How long what somebody began goes on when their rights only got old meanwhile: a call's answer
+/// (one that only listens wouldn't end by itself), and an upload.
+pub const GOES_ON: Duration = Duration::from_secs(3600);
+/// Questions at once about requests that took a while ([`still`]): whoever sent one waits for it.
+const AFTERWARDS: usize = 3;
+/// How long one of those is asked again while there's no answer. A database that moves is back by
+/// then, and the upload isn't lost.
+const TRIED_FOR: Duration = Duration::from_secs(30);
+const TRY_AGAIN: Duration = Duration::from_secs(2);
+/// The headers that make a request need more than its route says, where a handler asks [`still`].
+const NEEDS_MORE: [&str; 1] = ["x-roll-override"];
 
 /// Why something ended, for whoever is looking.
 const NOT_ANY_MORE: &str = "You can't do this here any more.";
@@ -134,6 +148,40 @@ pub enum Said<'a> {
     Ask { node: String, rest: BoxFuture<'a, Result<LetIn, String>> },
 }
 
+/// A request that may take a while, as the gate let it in.
+#[derive(Clone, Debug)]
+pub struct LongRequest {
+    /// Whose it is. Its `path` is None: this has it.
+    pub q: Question,
+    pub method: Method,
+    /// With its query.
+    pub path: String,
+    /// Those of [`NEEDS_MORE`] it came with, no other: this is printed.
+    pub headers: HeaderMap,
+    /// Made through roll's MCP server.
+    pub agent: bool,
+}
+
+/// Whether whoever made a request would be let in with it now.
+#[derive(Clone, Debug)]
+pub enum Still {
+    /// And their rules now, where rules decide.
+    Yes(Option<Rules>),
+    /// They're still somebody, but may not do this any more.
+    NotThis,
+    /// Their session or token is gone.
+    Gone,
+    /// Nobody here can be asked about this request, now or later.
+    CantSay,
+}
+
+/// What a request's [`Grant`] and [`SessionGrant`] allow now.
+#[derive(Clone, Debug)]
+pub struct Rules {
+    pub scope: Arc<Scope>,
+    pub within: Option<Arc<Scope>>,
+}
+
 /// Who knows (rolld: roll-access and roll accounts).
 pub trait StillIn: Send + Sync + 'static {
     /// Whether whoever opened something would be let in now. An error is no answer, never a no.
@@ -144,6 +192,12 @@ pub trait StillIn: Send + Sync + 'static {
         let _ = (req, q);
         true
     }
+    /// Whether whoever made `r` would be let in with it now, what's limited in time counted as at
+    /// `at` (unix ms). An error is no answer, never a no.
+    fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
+        let _ = (r, at);
+        Box::pin(async { Err("nobody here can say".to_string()) })
+    }
 }
 
 /// Everything that's open on this node and asked about here.
@@ -151,6 +205,7 @@ pub struct Stays {
     who_knows: Arc<dyn StillIn>,
     every: Duration,
     here: Semaphore,
+    afterwards: Semaphore,
     there: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// What's asked about now, for whoever opens the same.
     asking: Mutex<HashMap<Question, Weak<Asking>>>,
@@ -189,7 +244,7 @@ impl Drop for Asking {
 
 impl Stays {
     pub fn new(who_knows: Arc<dyn StillIn>, every: Duration) -> Arc<Stays> {
-        Arc::new(Stays { who_knows, every, here: Semaphore::new(HERE), there: Mutex::default(), asking: Mutex::default(), opened: AtomicU32::new(0), now: broadcast::channel(64).0 })
+        Arc::new(Stays { who_knows, every, here: Semaphore::new(HERE), afterwards: Semaphore::new(AFTERWARDS), there: Mutex::default(), asking: Mutex::default(), opened: AtomicU32::new(0), now: broadcast::channel(64).0 })
     }
 
     /// Something happened to `person`'s rights: what they have open on this node is asked about
@@ -292,6 +347,23 @@ impl Stays {
         (waited, if place.is_ok() { in_time(q, rest).await } else { None })
     }
 
+    /// Asks about `r`, let in at `began` (unix ms), until there's an answer. None: there was none.
+    async fn afterwards(&self, r: &LongRequest, began: i64) -> Option<Still> {
+        let until = Instant::now() + TRIED_FOR;
+        loop {
+            let asked = async {
+                let _place = self.afterwards.acquire().await.ok()?;
+                let now = now_ms();
+                let at = if now - began <= GOES_ON.as_millis() as i64 { began } else { now };
+                in_time(&r.q, self.who_knows.still_lets_in(r, at)).await
+            };
+            if let Some(answer) = timeout_at(until, asked).await.ok()? {
+                return Some(answer);
+            }
+            timeout_at(until, sleep(TRY_AGAIN)).await.ok()?;
+        }
+    }
+
     /// The places for questions to `node`.
     fn places(&self, node: String) -> Arc<Semaphore> {
         let mut there = self.there.lock().unwrap();
@@ -363,9 +435,103 @@ pub async fn ended(stay: Option<&Stay>) -> &'static str {
     }
 }
 
+/// In the extensions of a request that isn't a GET, for [`still`].
+#[derive(Clone)]
+struct Began {
+    stays: Arc<Stays>,
+    r: Arc<LongRequest>,
+    at: i64,
+}
+
+/// Why a request that took a while isn't gone on with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// 401: their session or token is gone.
+    Gone,
+    /// 403: they may not do this any more.
+    NotThis,
+    /// 503: nobody could say.
+    Unsure,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refused::Gone => "nothing was changed: the token or session this was sent with has ended meanwhile. Sign in again, or use another token, and send it again",
+            Refused::NotThis => "nothing was changed: whoever sent this may not do it here any more. Their access changed while it was on its way",
+            Refused::Unsure => "nothing was changed: roll couldn't check whether you may still do this. Try again in a moment",
+        })
+    }
+}
+
+/// Asks once more whether whoever sent the request with these extensions may do what it came for,
+/// after its body took a while, and before anything is done with it. Afterwards the request's
+/// [`Grant`] and [`SessionGrant`] allow what they allow now, so the product's own questions are
+/// about that. The operator, and anybody on an open daemon, is asked nothing.
+///
+/// What an approval added to the grant for this request alone isn't in it any more. No handler that
+/// asks this needs it then; one whose route lends or copies something (the catalogue's `lends`,
+/// `copies_from`) would.
+pub async fn still(ext: &mut Extensions) -> Result<(), Refused> {
+    let Some(b) = ext.get::<Began>().cloned() else {
+        // Somebody the gate knows, on a way in that forgot to say so: never a yes.
+        if Grant::on(ext).is_some() || ext.get::<SignedIn>().is_some() {
+            tracing::error!("a request that took a while came past the gate without what's asked about it");
+            return Err(Refused::Unsure);
+        }
+        return Ok(());
+    };
+    let no = match b.stays.afterwards(&b.r, b.at).await {
+        Some(Still::Yes(rules)) => {
+            if let Some(rules) = rules {
+                if let Some(g) = ext.get_mut::<Grant>() {
+                    g.scope = rules.scope;
+                }
+                if let (Some(s), Some(within)) = (ext.get_mut::<SessionGrant>(), rules.within) {
+                    s.0.scope = within;
+                }
+            }
+            return Ok(());
+        }
+        Some(Still::NotThis) => Refused::NotThis,
+        Some(Still::Gone) => Refused::Gone,
+        Some(Still::CantSay) | None => Refused::Unsure,
+    };
+    tracing::info!(route = %b.r.q.route, why = ?no, "a request that took a while wasn't gone on with");
+    Err(no)
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// What [`still`] needs of `req`. None: a GET, or nobody whose rights the gate could take away.
+fn began(stays: &Arc<Stays>, req: &Request) -> Option<Began> {
+    if *req.method() == Method::GET {
+        return None;
+    }
+    let mut q = question(req)?;
+    // What else is known about it. That its answer isn't asked about here says nothing about this.
+    let _ = stays.who_knows.asks_about(req, &mut q);
+    let mut headers = HeaderMap::new();
+    for name in NEEDS_MORE {
+        for v in req.headers().get_all(name) {
+            headers.append(name, v.clone());
+        }
+    }
+    let path = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
+    let r = LongRequest { q, method: req.method().clone(), path, headers, agent: req.extensions().get::<AgentCall>().is_some() };
+    Some(Began { stays: stays.clone(), r: Arc::new(r), at: now_ms() })
+}
+
 /// The middleware, right inside the gate.
 pub async fn watch(State(stays): State<Arc<Stays>>, mut req: Request, next: Next) -> Response {
-    let Some(q) = question(&req).and_then(|mut q| stays.who_knows.asks_about(&req, &mut q).then_some(q)) else { return next.run(req).await };
+    if let Some(began) = began(&stays, &req) {
+        req.extensions_mut().insert(began);
+    }
+    // A call with a token of its product's own is the product's to end.
+    let its_own = |q: &Question| q.path.is_none() && matches!(q.who, Who::Own(_));
+    let Some(q) = question(&req).filter(|q| !its_own(q)).and_then(|mut q| stays.who_knows.asks_about(&req, &mut q).then_some(q)) else { return next.run(req).await };
     // Whoever holds a socket opened with a token of its product's own ends it by itself.
     if is_upgrade(req.headers()) && !matches!(q.who, Who::Own(_)) {
         req.extensions_mut().insert(stays.open(q.clone()));
@@ -391,7 +557,7 @@ fn question(req: &Request) -> Option<Question> {
         (Some(g), _) => Who::Token { id: g.id.clone(), person: g.user.clone(), secret: ext.get().cloned() },
         (None, Some(s)) => Who::Person { user: s.user.clone(), session: s.session.clone() },
         // An operator's, or nobody's.
-        (None, None) if ext.get::<Operator>().is_some() || req.method() != Method::GET => return None,
+        (None, None) if ext.get::<Operator>().is_some() => return None,
         (None, None) => Who::Own(OwnToken(req.headers().get(header::AUTHORIZATION)?.clone())),
     };
     Some(Question {

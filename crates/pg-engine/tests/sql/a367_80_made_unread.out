@@ -1,0 +1,201 @@
+> set check_function_bodies = off
+-- SET
+
+> create schema app
+-- CREATE SCHEMA
+
+> create table app.m(x int, y text)
+-- CREATE TABLE
+
+> insert into app.m values (7, 'm')
+-- INSERT 0 1
+
+> create table app.t(a int, b int)
+-- CREATE TABLE
+
+> insert into app.t values (1, 2)
+-- INSERT 0 1
+
+> create view app.v as select a, b from app.t
+-- CREATE VIEW
+
+> create function app.tf() returns trigger language plpgsql as 'begin new.b := 0; return new; end'
+-- CREATE FUNCTION
+
+> create function app.f1(int) returns int language sql stable as 'select max(x) + $1 from m'
+-- CREATE FUNCTION
+
+> create function app.i1(int) returns int language sql immutable as 'select max(x) + $1 from m'
+-- CREATE FUNCTION
+
+> create function app.f3(out p int, out q text) language sql stable as 'select x, y from m'
+-- CREATE FUNCTION
+
+> set search_path = ''
+-- SET
+
+> create table app.c1(c int check (app.f1(c) > 0))
+-- CREATE TABLE
+
+> create table app.lk(like app.c1 including all)
+-- CREATE TABLE
+
+> create table app.ch(d int) inherits (app.c1)
+-- CREATE TABLE
+
+> alter table app.t add constraint k check (app.f1(a) > 0) not valid
+-- ALTER TABLE
+
+> create domain app.d1 as int check (app.f1(value) > 0)
+-- CREATE DOMAIN
+
+> create table app.td(x app.d1)
+-- CREATE TABLE
+
+> alter domain app.d1 add constraint z check (app.f1(value) > 1) not valid
+-- ALTER DOMAIN
+
+> create function app.g(a int default app.f1(1)) returns int language sql as 'select a'
+-- CREATE FUNCTION
+
+> alter view app.v alter column b set default app.f1(1)
+-- ALTER VIEW
+
+> create statistics app.s on (app.i1(a)), b from app.t
+-- CREATE STATISTICS
+
+> create trigger tr before insert on app.t for each row when (app.f1(new.a) > 0) execute function app.tf()
+-- CREATE TRIGGER
+
+> create view app.v3 as select (app.f3()).q as q
+-- CREATE VIEW
+
+> create view app.v4 as select (app.f3()).*
+-- CREATE VIEW
+
+> alter table app.t add constraint k2 check (app.f1(a) > 0)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> alter table app.t validate constraint k
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.c1 values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.t values (1, 1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> select 1::app.d1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> select app.g()
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> select * from app.v3
+ERROR 42P01: relation "m" does not exist
+QUERY: select x, y from m (at 18)
+CONTEXT: SQL function "f3" statement 1
+
+> create index on app.t ((app.i1(a)))
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "i1" during inlining
+
+> create table app.c2(c int check (app.nope(c) > 0))
+ERROR 42883: function app.nope(integer) does not exist (at 34)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create table app.c3(c int check (app.f1(c)))
+ERROR 42804: argument of CHECK must be type boolean, not type integer (at 34)
+
+> create table app.c4(c int check (d > 0))
+ERROR 42703: column "d" does not exist (at 34)
+
+> set search_path = app
+-- SET
+
+> insert into c1 values (1), (-1) returning *
+c:int4
+-1
+1
+-- INSERT 0 2
+
+> insert into c1 values (-9)
+ERROR 23514: new row for relation "c1" violates check constraint "c1_c_check"
+DETAIL: Failing row contains (-9).
+OBJECTS: schema=app table=c1 constraint=c1_c_check
+
+> insert into lk values (-9)
+ERROR 23514: new row for relation "lk" violates check constraint "c1_c_check"
+DETAIL: Failing row contains (-9).
+OBJECTS: schema=app table=lk constraint=c1_c_check
+
+> insert into ch values (-9, 1)
+ERROR 23514: new row for relation "ch" violates check constraint "c1_c_check"
+DETAIL: Failing row contains (-9, 1).
+OBJECTS: schema=app table=ch constraint=c1_c_check
+
+> alter table t validate constraint k
+-- ALTER TABLE
+
+> insert into t values (1, 1) returning *
+a:int4 | b:int4
+1 | 0
+-- INSERT 0 1
+
+> insert into t values (-20, 1) returning *
+ERROR 23514: new row for relation "t" violates check constraint "k"
+DETAIL: Failing row contains (-20, 1).
+OBJECTS: schema=app table=t constraint=k
+
+> insert into v(a) values (-3) returning *
+a:int4 | b:int4
+-3 | 0
+-- INSERT 0 1
+
+> select 1::d1
+d1:int4
+1
+-- SELECT 1
+
+> select (-9)::d1
+ERROR 23514: value for domain d1 violates check constraint "d1_check"
+OBJECTS: schema=app datatype=d1 constraint=d1_check
+
+> select g()
+g:int4
+8
+-- SELECT 1
+
+> select * from v3
+q:text
+m
+-- SELECT 1
+
+> select * from v4
+p:int4 | q:text
+7 | m
+-- SELECT 1
+
+> select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where connamespace = 'app'::regnamespace and contype = 'c' order by 1, 2
+conrelid:regclass | conname:name | pg_get_constraintdef:text
+- | d1_check | CHECK ((f1(VALUE) > 0))
+- | z | CHECK ((f1(VALUE) > 1)) NOT VALID
+t | k | CHECK ((f1(a) > 0))
+c1 | c1_c_check | CHECK ((f1(c) > 0))
+lk | c1_c_check | CHECK ((f1(c) > 0))
+ch | c1_c_check | CHECK ((f1(c) > 0))
+-- SELECT 6
+

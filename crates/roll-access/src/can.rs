@@ -221,7 +221,7 @@ impl Access {
             }
             Who::Grant(g) => {
                 let user = g.user.as_deref().map(str::to_string);
-                let held = crate::decide::Held { scope: g.scope.as_ref().clone(), ask_otherwise: g.ask_otherwise, user, named: None, person: false, admin: false, session: None };
+                let held = crate::decide::Held { scope: g.scope.as_ref().clone(), ask_otherwise: g.ask_otherwise, user, named: None, person: false, admin: false, token: true, session: None };
                 let held = self.person_of(held).await?.map_err(|d| Error::Forbidden(d.why.unwrap_or_default()))?;
                 let (a, id) = (self.clone(), g.id.to_string());
                 blocking(move || {

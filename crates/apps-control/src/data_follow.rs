@@ -907,7 +907,7 @@ impl Apps {
             Ok(t) => (Some(t), None),
             Err(e) => {
                 let why = self.stops_on(&svc.id, env, None, None).await.ok().flatten().map_or_else(|| e.to_string(), |u| u.why);
-                (self.template_kept(svc, &row, &dep).await.ok(), Some(why))
+                (self.template_kept(svc, &row, &dep, Some(self.cfg.live.load_within)).await.ok(), Some(why))
             }
         }
     }

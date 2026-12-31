@@ -102,6 +102,7 @@ impl From<Error> for ScimError {
             Error::BadRequest(m, _) => ScimError(StatusCode::BAD_REQUEST, Some("invalidValue"), m),
             Error::Forbidden(m, _) => ScimError(StatusCode::FORBIDDEN, None, m),
             Error::Unauthorized(m) => ScimError(StatusCode::UNAUTHORIZED, None, m),
+            Error::Db(code_sql::Error::Unfit(why)) => ScimError(StatusCode::BAD_REQUEST, Some("invalidValue"), why.into()),
             e => {
                 tracing::warn!(error = %e, "accounts: a SCIM request failed");
                 ScimError(StatusCode::INTERNAL_SERVER_ERROR, None, "internal error".into())

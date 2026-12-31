@@ -1,0 +1,204 @@
+> CREATE TABLE po (a int, b int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE po1 PARTITION OF po FOR VALUES FROM (0) TO (9)
+-- CREATE TABLE
+
+> CREATE TABLE px (a int, b serial NULL)
+ERROR 42601: conflicting NULL/NOT NULL declarations for column "b" of table "px" (at 34)
+
+> CREATE TABLE px (a int, b int, UNIQUE (b) INCLUDE (b))
+-- CREATE TABLE
+
+> SELECT relname FROM pg_class WHERE relname LIKE 'px%' ORDER BY 1
+relname:name
+px
+px_b_b1_key
+-- SELECT 2
+
+> CREATE INDEX poi ON ONLY po (a)
+-- CREATE INDEX
+
+> CREATE INDEX po1i ON po1 (a)
+-- CREATE INDEX
+
+> CREATE INDEX pxi ON px (a)
+-- CREATE INDEX
+
+> ALTER INDEX pxi ATTACH PARTITION po1i
+ERROR 42809: ALTER action ATTACH PARTITION cannot be performed on relation "pxi"
+DETAIL: This operation is not supported for indexes.
+
+> ALTER INDEX po1i ATTACH PARTITION nope
+ERROR 42809: ALTER action ATTACH PARTITION cannot be performed on relation "po1i"
+DETAIL: This operation is not supported for indexes.
+
+> ALTER INDEX poi ATTACH PARTITION pxi
+ERROR 55000: cannot attach index "pxi" as a partition of index "poi"
+DETAIL: Index "pxi" is not an index on any partition of table "po".
+
+> ALTER INDEX poi ATTACH PARTITION poi
+ERROR 55000: cannot attach index "poi" as a partition of index "poi"
+DETAIL: Index "poi" is not an index on any partition of table "po".
+
+> ALTER INDEX poi ATTACH PARTITION nope
+ERROR 42P01: relation "nope" does not exist
+
+> ALTER INDEX poi ATTACH PARTITION px
+ERROR 42P17: "px" is not an index
+
+> ALTER INDEX poi ATTACH PARTITION po1i
+-- ALTER INDEX
+
+> CREATE INDEX po1j ON po1 (a)
+-- CREATE INDEX
+
+> ALTER INDEX poi ATTACH PARTITION po1j
+ERROR 55000: cannot attach index "po1j" as a partition of index "poi"
+DETAIL: Another index is already attached for partition "po1".
+
+> CREATE INDEX pob ON ONLY po (b)
+-- CREATE INDEX
+
+> ALTER INDEX pob ATTACH PARTITION po1j
+ERROR 42P17: cannot attach index "po1j" as a partition of index "pob"
+DETAIL: The index definitions do not match.
+
+> ALTER INDEX pob ATTACH PARTITION po1i
+ERROR 55000: cannot attach index "po1i" as a partition of index "pob"
+DETAIL: Index "po1i" is already attached to another index.
+
+> ALTER TABLE po ADD CONSTRAINT z CHECK (a > 0), ADD CONSTRAINT n NOT NULL a
+-- ALTER TABLE
+
+> ALTER TABLE ONLY po ALTER CONSTRAINT z NOT ENFORCED
+ERROR 42P16: constraint must be altered in child tables too
+HINT: Do not specify the ONLY keyword.
+
+> ALTER TABLE ONLY po ALTER CONSTRAINT nope DEFERRABLE
+ERROR 42P16: constraint must be altered in child tables too
+HINT: Do not specify the ONLY keyword.
+
+> ALTER TABLE ONLY po ALTER CONSTRAINT n NO INHERIT
+ERROR 42P16: constraint must be altered in child tables too
+HINT: Do not specify the ONLY keyword.
+
+> ALTER TABLE ONLY po1 ALTER CONSTRAINT z NOT ENFORCED
+ERROR 42809: cannot alter enforceability of constraint "z" of relation "po1"
+
+> DROP TABLE po, px
+-- DROP TABLE
+
+> CREATE TABLE pk (a int, b int NOT NULL) PARTITION BY RANGE (b)
+-- CREATE TABLE
+
+> CREATE TABLE pk1 PARTITION OF pk (CONSTRAINT u UNIQUE (b)) FOR VALUES FROM (0) TO (9)
+-- CREATE TABLE
+
+> CREATE TABLE pk2 PARTITION OF pk (CONSTRAINT v PRIMARY KEY (b)) FOR VALUES FROM (9) TO (20)
+-- CREATE TABLE
+
+> ALTER TABLE pk ADD PRIMARY KEY (b)
+-- ALTER TABLE
+
+> CREATE TABLE pk3 (a int, b int NOT NULL, UNIQUE (b))
+-- CREATE TABLE
+
+> ALTER TABLE pk ATTACH PARTITION pk3 FOR VALUES FROM (20) TO (30)
+-- ALTER TABLE
+
+> SELECT i.indexrelid::regclass, i.indisprimary, h.inhparent::regclass, c.contype, c.conislocal, c.coninhcount
+>   FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
+>  WHERE i.indrelid IN ('pk'::regclass, 'pk1'::regclass, 'pk2'::regclass, 'pk3'::regclass) ORDER BY i.indexrelid::regclass::text
+indexrelid:regclass | indisprimary:bool | inhparent:regclass | contype:char | conislocal:bool | coninhcount:int2
+pk3_b_key | f | NULL | u | t | 0
+pk3_pkey | t | pk_pkey | p | f | 1
+pk_pkey | t | NULL | p | t | 0
+u | f | pk_pkey | u | f | 1
+v | t | pk_pkey | p | f | 1
+-- SELECT 5
+
+> INSERT INTO pk VALUES (1, 1)
+-- INSERT 0 1
+
+> INSERT INTO pk1 VALUES (2, 1)
+ERROR 23505: duplicate key value violates unique constraint "u"
+DETAIL: Key (b)=(1) already exists.
+OBJECTS: schema=public table=pk1 constraint=u
+
+> INSERT INTO pk VALUES (2, 1) ON CONFLICT (b) DO UPDATE SET a = 7 RETURNING *
+a:int4 | b:int4
+7 | 1
+-- INSERT 0 1
+
+> CREATE TABLE pkr (b int REFERENCES pk)
+-- CREATE TABLE
+
+> INSERT INTO pkr VALUES (1), (2)
+ERROR 23503: insert or update on table "pkr" violates foreign key constraint "pkr_b_fkey"
+DETAIL: Key (b)=(2) is not present in table "pk".
+OBJECTS: schema=public table=pkr constraint=pkr_b_fkey
+
+> DELETE FROM pk1
+-- DELETE 1
+
+> INSERT INTO pkr VALUES (1)
+ERROR 23503: insert or update on table "pkr" violates foreign key constraint "pkr_b_fkey"
+DETAIL: Key (b)=(1) is not present in table "pk".
+OBJECTS: schema=public table=pkr constraint=pkr_b_fkey
+
+> DELETE FROM pk1
+-- DELETE 0
+
+> DROP TABLE pk, pkr
+-- DROP TABLE
+
+> CREATE TABLE ip (a int)
+-- CREATE TABLE
+
+> CREATE TABLE ic () INHERITS (ip)
+-- CREATE TABLE
+
+> ALTER TABLE ONLY ip ADD PRIMARY KEY (a)
+ERROR XX000: column "a" of table "ic" is not marked NOT NULL
+
+> ALTER TABLE ic ADD CONSTRAINT n NOT NULL a NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE ONLY ip ADD PRIMARY KEY (a)
+ERROR 55000: cannot create primary key on column "a"
+DETAIL: The constraint "n" on column "a" of table "ic", marked NOT VALID, is incompatible with a primary key.
+HINT: You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.
+
+> ALTER TABLE ic VALIDATE CONSTRAINT n
+-- ALTER TABLE
+
+> ALTER TABLE ONLY ip ADD PRIMARY KEY (a)
+-- ALTER TABLE
+
+> SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid IN ('ip'::regclass, 'ic'::regclass) ORDER BY 1::text, 2
+conrelid:regclass | conname:name | conislocal:bool | coninhcount:int2
+ip | ip_a_not_null | t | 0
+ip | ip_pkey | t | 0
+ic | n | t | 1
+-- SELECT 3
+
+> DROP TABLE ip CASCADE
+NOTICE 00000: drop cascades to table ic
+-- DROP TABLE
+
+> CREATE TABLE ip (a int NOT NULL, d int GENERATED ALWAYS AS (1) STORED)
+-- CREATE TABLE
+
+> CREATE TABLE ic (a int CONSTRAINT n NOT NULL, e int CONSTRAINT n NOT NULL) INHERITS (ip)
+NOTICE 00000: merging column "a" with inherited definition
+ERROR 42710: constraint "n" for relation "ic" already exists
+
+> CREATE TABLE ic (d serial) INHERITS (ip)
+NOTICE 00000: moving and merging column "d" with inherited definition
+DETAIL: User-specified column moved to the position of the inherited column.
+ERROR 42611: column "d" inherits from generated column but specifies default
+
+> DROP TABLE ip
+-- DROP TABLE
+

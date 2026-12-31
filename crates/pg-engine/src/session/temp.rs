@@ -5,7 +5,7 @@
 //! former session's table there under its own name, with its rows.
 
 use super::{Session, ddl::temp::TempDrop};
-use crate::catalog::depend::{temporary_objects, temporary_slots};
+use crate::catalog::depend::{temporary_empty, temporary_slots};
 use crate::error::{Result, code};
 use crate::txn::limits::Limits;
 use crate::txn::procs::Proc;
@@ -29,7 +29,7 @@ impl Session {
     pub(super) fn discard_temp(&mut self) -> Result<()> {
         let own = self.state.proc.number();
         // (Mostly there are none, when a pooler says DISCARD ALL: no transaction for that.)
-        if temporary_objects(&self.catalog_now(), |s| s == own).is_empty() {
+        if temporary_empty(&self.catalog_now(), |s| s == own) {
             return Ok(());
         }
         self.drop_temporary(&TempDrop::Slots(vec![own]))
@@ -40,10 +40,10 @@ impl Session {
     /// long for a lock somebody has on one of them (None: as long as it takes).
     fn empty_slots_once(&mut self, slots: &[i32], wait: Option<Duration>) -> Result<()> {
         // (A connection's thread that is left early, by a panic say, drops its session with the client's end still known.)
-        crate::exec::without_client(|| self.empty_slots_now(slots, wait))
+        crate::exec::without_client(|| self.empty_slots_as_server(slots, wait))
     }
 
-    fn empty_slots_now(&mut self, slots: &[i32], wait: Option<Duration>) -> Result<()> {
+    fn empty_slots_as_server(&mut self, slots: &[i32], wait: Option<Duration>) -> Result<()> {
         if self.txn.is_some() {
             let _ = self.finish_txn(false);
         }
@@ -64,33 +64,40 @@ impl Session {
     /// Whether the temporary schemas of `slots` are empty, for everybody: the version of the catalog in which they are.
     fn empty_at(&self, slots: &[i32]) -> Option<u64> {
         let cat = self.state.db.catalog();
-        (slots.is_empty() || temporary_objects(&cat, |s| slots.contains(&s)).is_empty()).then_some(cat.version)
+        (slots.is_empty() || temporary_empty(&cat, |s| slots.contains(&s))).then_some(cat.version)
     }
 
-    /// `empty_at`, made so. Nothing but the end of the server stops it: whoever has a lock there is waited for, as a session's
-    /// end does in PostgreSQL, and a cancel or pg_terminate_backend has ended the session already.
-    fn empty_slots(&mut self, slots: &[i32]) -> Option<u64> {
-        // (This clears the flag itself, below.)
+    /// Whether a session that ends can still remove anything: not once the server stops, or a failed sync closed the database,
+    /// which opens again only without this session. A cancel or pg_terminate_backend has ended the session already.
+    fn goes_on(&mut self) -> bool {
         self.reads_clear_cancel = true;
+        // (First the flag, then the questions: a shutdown says that it is one, then sets the flag, which ends a wait. So does
+        // a failed sync.)
+        self.cancel.store(false, Ordering::SeqCst);
+        !self.state.cluster.is_stopping() && !self.state.db.store.fenced()
+    }
+
+    /// `empty_slots_once` that waits for nobody. A login waits for it (`temp_cleanups`), so that its first statements don't
+    /// meet this one's DDL.
+    fn empty_slots_now(&mut self, slots: &[i32]) -> Result<()> {
+        self.state.db.temp_cleanups.fetch_add(1, Ordering::SeqCst);
+        let r = self.empty_slots_once(slots, Some(Duration::from_millis(20)));
+        self.state.db.temp_cleanups.fetch_sub(1, Ordering::SeqCst);
+        r
+    }
+
+    /// `empty_at`, made so. Nothing but the end of the server, or of the database by a failed sync, stops it (`goes_on`): whoever
+    /// has a lock there is waited for, as a session's end does in PostgreSQL.
+    fn empty_slots(&mut self, slots: &[i32]) -> Option<u64> {
         let (mut tries, mut failed) = (0, 0);
         loop {
             let empty = self.empty_at(slots);
-            // (First the flag, then the question: a shutdown says that it is one, then sets the flag, which ends the wait.)
-            self.cancel.store(false, Ordering::SeqCst);
-            if empty.is_some() || failed == 20 || self.state.cluster.is_stopping() {
+            if !self.goes_on() || empty.is_some() || failed == 20 {
                 return empty;
             }
-            // (A login waits for `temp_cleanups`, so that its first statements don't meet this one's DDL: for the first
-            // tries only, not as long as somebody has a lock.)
-            let brief = tries < 3;
+            // (Logins wait for the first tries only, not as long as somebody has a lock.)
             tries += 1;
-            if brief {
-                self.state.db.temp_cleanups.fetch_add(1, Ordering::SeqCst);
-            }
-            let r = self.empty_slots_once(slots, brief.then_some(Duration::from_millis(20)));
-            if brief {
-                self.state.db.temp_cleanups.fetch_sub(1, Ordering::SeqCst);
-            }
+            let r = if tries <= 3 { self.empty_slots_now(slots) } else { self.empty_slots_once(slots, None) };
             match r.map_err(|e| e.code) {
                 // The wait for a lock was ended: again.
                 Err(code::LOCK_NOT_AVAILABLE | code::QUERY_CANCELED) => {}
@@ -156,9 +163,13 @@ impl Session {
             slots.extend(left.iter().map(|s| (*s, TempSchema::Held)));
             left
         };
-        let all = self.empty_slots(&left);
+        // (Each by itself, and without waiting: they aren't this session's, and no session gets a slot that isn't empty. What
+        // a killed server left may have a prepared transaction's lock on it, which stays until somebody finishes that.)
         for s in left {
-            self.let_go(s, all.or_else(|| self.empty_at(&[s])));
+            if self.empty_at(&[s]).is_none() && self.goes_on() {
+                let _ = self.empty_slots_now(&[s]);
+            }
+            self.let_go(s, self.empty_at(&[s]));
         }
     }
 
@@ -213,5 +224,40 @@ mod tests {
         let other = e.connect(2, "postgres", "postgres", "").unwrap();
         assert!(!held.contains(&other.state.proc.number()));
         db.temp_slots.lock().clear();
+    }
+
+    /// A session's end waits for a table a prepared transaction has. A failed sync closes the database, which opens again
+    /// once nobody is there: it doesn't wait on.
+    #[test]
+    fn a_failed_sync_ends_the_wait_of_a_sessions_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), max_prepared_transactions: 5, ..EngineOptions::default() }).unwrap();
+        let connect = |e: &Arc<Engine>| e.connect(e.register_backend(None, None, 4).0, "postgres", "postgres", "").unwrap();
+        let mut other = connect(&e);
+        let (tell, told) = std::sync::mpsc::channel();
+        let (go, end) = std::sync::mpsc::channel::<()>();
+        let engine = e.clone();
+        std::thread::spawn(move || {
+            let mut ends = connect(&engine);
+            ends.query("CREATE TYPE pg_temp.y AS ENUM ('a'); CREATE TABLE t (a int, b pg_temp.y)").unwrap();
+            tell.send(()).unwrap();
+            end.recv().unwrap();
+            drop(ends);
+            tell.send(())
+        });
+        told.recv().unwrap();
+        other.query("BEGIN; SELECT a FROM t; PREPARE TRANSACTION 'p'").unwrap();
+        go.send(()).unwrap();
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_err(), "it didn't wait");
+        other.state.db.store.fail_next_wal_sync();
+        other.query("CREATE TABLE z ()").unwrap_err();
+        drop(other);
+        told.recv_timeout(Duration::from_secs(20)).expect("it waits on");
+        let mut s = connect(&e);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), "[[Int8(1)]]");
+        s.query("ROLLBACK PREPARED 'p'").unwrap();
+        drop(s);
+        let mut s = connect(&e);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_type WHERE typname = 'y'"), "[[Int8(0)]]");
     }
 }

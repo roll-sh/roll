@@ -193,6 +193,11 @@ pub struct Node {
 
 /// Over how long the connections of a database that moves to another node are closed.
 pub const MOVE_SPREAD: Duration = Duration::from_secs(1);
+/// So long a connection that its database ends waits for the statements that still run.
+pub(crate) const LAST_STATEMENTS: Duration = Duration::from_secs(5);
+/// So long the database waits for its connections: a second more than that and what their answers have to be written
+/// (`conn::last_answers`).
+const LAST_USERS: Duration = Duration::from_secs(7);
 
 /// The database is served by another node (or is moving): open it there.
 #[derive(Debug)]
@@ -289,7 +294,7 @@ impl Node {
         l.announce(eng::Event::StatusChange { change: "DOWN", address: l.address() });
         tokio::task::yield_now().await;
         l.kick_within(MOVE_SPREAD);
-        let deadline = tokio::time::Instant::now() + MOVE_SPREAD + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + MOVE_SPREAD + LAST_USERS;
         while l.users() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -542,10 +547,8 @@ impl Node {
             // Let the event reach the connections before they close.
             tokio::task::yield_now().await;
             l.kick();
-            for _ in 0..500 {
-                if l.users() == 0 {
-                    break;
-                }
+            let until = tokio::time::Instant::now() + LAST_USERS;
+            while l.users() > 0 && tokio::time::Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         } else {

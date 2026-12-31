@@ -9,7 +9,7 @@ use mq_core::auth::{Permission, TopicPermission, User};
 use mq_core::broker::{ChannelInfo, ConnectionInfo, PRODUCT, RABBITMQ_VERSION};
 use mq_core::exchange::{Binding, DestKind, Exchange};
 use mq_core::policy::{self, Policy, Target};
-use mq_core::queue::config::DEFAULT_CONSUMER_TIMEOUT_MS;
+use mq_core::queue::config::{DEFAULT_CONSUMER_TIMEOUT_MS, QueueConfig};
 use mq_core::queue::{ConsumerInfo, QueueHandle, QueueType};
 use mq_core::value::FieldTable;
 use mq_core::vhost::{VHost, VHostInfo};
@@ -72,7 +72,8 @@ fn effective_definition(p: &Option<Policy>, o: &Option<Policy>) -> Value {
     if let Some(o) = o {
         for (k, v) in obj(o.definition.clone()) {
             let merged = match (def.get(&k).and_then(|x| x.as_i64()), v.as_i64()) {
-                (Some(a), Some(b)) => json!(a.min(b)),
+                // (A negative delivery limit is none.)
+                (Some(a), Some(b)) if a >= 0 => json!(a.min(b)),
                 _ => v,
             };
             def.insert(k, merged);
@@ -148,8 +149,10 @@ pub(crate) fn queue(m: &Mgmt, q: &QueueHandle, ages: &Ages) -> Value {
         }
     }
     if q.kind == QueueType::Quorum {
-        let limit = q.meta.arguments.get_i64("x-delivery-limit").unwrap_or(mq_core::queue::config::DEFAULT_DELIVERY_LIMIT as i64);
-        out.insert("delivery_limit".into(), json!(limit));
+        let (p, o) = (p.as_ref().map(|p| (p.name.as_str(), &p.definition)), o.as_ref().map(|p| (p.name.as_str(), &p.definition)));
+        if let Ok(c) = QueueConfig::resolve(q.kind, &q.meta.arguments, name, vh, p, o) {
+            out.insert("delivery_limit".into(), c.delivery_limit.map_or(json!("unlimited"), |n| json!(n)));
+        }
     }
     if q.kind == QueueType::Stream {
         out.insert("first_offset".into(), json!(s.first_offset.load(Relaxed)));

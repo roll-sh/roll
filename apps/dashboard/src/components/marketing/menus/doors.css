@@ -1,0 +1,332 @@
+/* The header's menus (doors.tsx). */
+/* A page that's dark in both themes has a dark header, and what floats from it is dark too. */
+.night .do-root {
+  --popover: #1a1b1f;
+  --highlight: inset 0 1px 0 0 rgb(255 255 255 / 5%);
+  --pop-shadow: 0 2px 6px rgb(0 0 0 / 30%), 0 12px 28px -8px rgb(0 0 0 / 45%), 0 32px 64px -20px rgb(0 0 0 / 65%);
+  --kind-service-mark: oklch(0.74 0.025 255);
+  --kind-mcp_upstream-mark: oklch(0.74 0.025 255);
+  --kind-bucket-mark: oklch(0.74 0.16 150);
+  --kind-queue-mark: oklch(0.74 0.16 300);
+  --kind-stream-mark: oklch(0.74 0.17 345);
+  --kind-search-mark: oklch(0.83 0.15 95);
+  --kind-nosql-mark: oklch(0.74 0.12 188);
+  --kind-secrets-mark: oklch(0.74 0.13 228);
+  --kind-tasks-mark: oklch(0.74 0.16 322);
+  --kind-repo-mark: oklch(0.78 0.17 122);
+  --family-build: oklch(0.74 0.135 253);
+}
+
+.do-root {
+  --do-ease: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .do-root,
+  .do-root * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+.do-wrap {
+  position: absolute;
+  inset: 100% 0 auto;
+  padding-top: 4px;
+}
+.do-panel {
+  position: relative;
+  height: 462px;
+  border-radius: 22px;
+  overflow: hidden;
+  transform-origin: 10% 0;
+  --doors: 0.3s;
+}
+.do-panel:not([inert]) {
+  transition:
+    height 0.3s var(--do-ease),
+    scale 0.24s var(--do-ease),
+    translate 0.24s var(--do-ease),
+    opacity 0.14s ease-out,
+    filter 0.18s ease-out;
+}
+.do-panel[data-shown="developers"] {
+  height: 218px;
+}
+.do-row {
+  position: absolute;
+  inset: 8px;
+  display: flex;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 0.18s ease-out;
+}
+#nav-products.do-row {
+  bottom: 44px;
+}
+.do-all {
+  position: absolute;
+  right: 12px;
+  bottom: -32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+  outline: none;
+  transition: color 0.15s;
+}
+.do-all:is(:hover, :focus-visible) {
+  color: var(--fg);
+}
+.do-all:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.do-row[data-on="true"] {
+  opacity: 1;
+}
+.do-door {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 15px;
+  text-align: left;
+  outline: none;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  transition:
+    flex-grow var(--doors) var(--do-ease),
+    background-color 0.3s;
+}
+.do-door[data-open] {
+  flex-grow: 2.45;
+  background: color-mix(in oklab, var(--ink) 8%, color-mix(in oklab, var(--fg) 7%, var(--popover)));
+}
+.do-door :is(h3, .do-title) {
+  padding: 18px 18px 0;
+  font-size: 16px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--fg);
+  text-wrap: balance;
+}
+/* The drawing keeps its size while the door moves: closed, you see a slice of it. */
+.do-art {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0.4;
+  outline: none;
+  transition: opacity 0.25s;
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 40px), transparent);
+  mask-image: linear-gradient(to right, black calc(100% - 40px), transparent);
+  --accent: var(--ink);
+  --line-2: color-mix(in oklab, var(--ink) 34%, var(--popover));
+  --subtle: color-mix(in oklab, var(--ink) 58%, var(--muted));
+}
+.do-art > span {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 350px;
+  margin: -109px 0 0 -175px;
+}
+.do-door:not([data-open]) .do-art > span {
+  left: 14px;
+  margin-left: 0;
+}
+.do-door[data-open] .do-art {
+  opacity: 1;
+}
+.do-door ul {
+  padding: 8px;
+}
+.do-door li a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 42px;
+  padding-inline: 10px;
+  border-radius: 10px;
+  white-space: nowrap;
+  outline: none;
+  transition: background-color 0.15s;
+}
+.do-door li a[data-on] {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+}
+.do-door li a:focus-visible,
+.do-copy:focus-visible,
+.do-link:focus-visible,
+.do-slide > button:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.do-name {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+.do-what {
+  position: absolute;
+  left: 150px;
+  right: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.do-door[data-open] .do-what {
+  opacity: 1;
+  transition: opacity 0.22s 0.14s;
+}
+
+@media (max-width: 79.99rem) {
+  .do-door[data-open]:not(.do-copy) {
+    flex-grow: 1.9;
+  }
+  .do-art > span {
+    width: 272px;
+    margin: -85px 0 0 -136px;
+  }
+  .do-door li a {
+    gap: 9px;
+    padding-inline: 8px;
+  }
+  .do-name {
+    font-size: 13.5px;
+  }
+}
+
+/* The three doors with a line to copy. */
+.do-copy {
+  cursor: pointer;
+}
+.do-copy[data-open] {
+  flex-grow: 1.55;
+  background: color-mix(in oklab, var(--fg) 9%, transparent);
+}
+.do-picture {
+  position: absolute;
+  top: 16px;
+  right: 18px;
+  display: flex;
+  gap: 10px;
+  font: 500 20px / 22px var(--font-mono);
+  color: var(--muted);
+}
+.do-picture > svg {
+  width: 20px;
+  height: 20px;
+}
+.do-copy code {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding: 0 18px;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  line-height: 1.5;
+  letter-spacing: -0.02em;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  transition: color 0.2s;
+}
+.do-copy[data-open] code {
+  color: var(--fg);
+}
+.do-body {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 56px;
+  padding: 0 14px 14px 18px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.do-pill {
+  flex-shrink: 0;
+  padding: 5px 11px;
+  border-radius: 99px;
+  font-size: 12.5px;
+  line-height: 1.3;
+  font-weight: 500;
+  color: var(--fg);
+  background: color-mix(in oklab, var(--fg) 10%, transparent);
+  transition:
+    background-color 0.15s,
+    color 0.15s;
+}
+.do-copy[data-open] .do-pill {
+  color: var(--bg);
+  background: var(--fg);
+}
+
+/* The phone's doors. */
+.do-slide {
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: color-mix(in oklab, var(--fg) 11%, var(--bg));
+  transition: background-color 0.25s;
+}
+.do-slide[data-open] {
+  background: color-mix(in oklab, var(--ink) 28%, var(--bg));
+}
+.do-slide > button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 16px;
+  border-radius: inherit;
+  text-align: left;
+  outline: none;
+}
+.do-marks {
+  display: flex;
+  gap: 9px;
+  transition: opacity 0.2s;
+}
+.do-slide[data-open] .do-marks {
+  opacity: 0;
+}
+.do-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.28s var(--do-ease);
+}
+.do-slide[data-open] .do-fold {
+  grid-template-rows: 1fr;
+}
+.do-fold > div {
+  min-height: 0;
+  overflow: hidden;
+  padding-inline: 6px;
+}
+.do-link {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 11px 10px;
+  border-radius: 12px;
+  outline: none;
+}
+.do-link:last-child {
+  margin-bottom: 6px;
+}
+.do-link:active {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+}

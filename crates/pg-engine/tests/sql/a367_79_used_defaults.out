@@ -1,0 +1,205 @@
+> set check_function_bodies = off
+-- SET
+
+> create schema app
+-- CREATE SCHEMA
+
+> create table app.m(x int)
+-- CREATE TABLE
+
+> insert into app.m values (7)
+-- INSERT 0 1
+
+> create function app.f1(int) returns int language sql as 'select max(x) + $1 from m'
+-- CREATE FUNCTION
+
+> create function app.s1() returns setof int language sql as 'select x from m'
+-- CREATE FUNCTION
+
+> create domain app.dd as int default app.f1(2)
+-- CREATE DOMAIN
+
+> set search_path = ''
+-- SET
+
+> create table app.d(c int default app.f1(1), e int)
+-- CREATE TABLE
+
+> create table app.dom(c app.dd, e int)
+-- CREATE TABLE
+
+> create table app.p(c int default app.f1(1), e int) partition by range (e)
+-- CREATE TABLE
+
+> create table app.p1 partition of app.p for values from (0) to (10)
+-- CREATE TABLE
+
+> create view app.v as select c, e from app.d
+-- CREATE VIEW
+
+> insert into app.d(c, e) values (1, 2)
+-- INSERT 0 1
+
+> insert into app.d select 3, 4
+-- INSERT 0 1
+
+> insert into app.d(e, c) values (5, 6), (7, 8) returning *
+c:int4 | e:int4
+6 | 5
+8 | 7
+-- INSERT 0 2
+
+> insert into app.dom values (1, 2)
+-- INSERT 0 1
+
+> insert into app.p values (1, 2)
+-- INSERT 0 1
+
+> insert into app.v values (9, 10)
+-- INSERT 0 1
+
+> update app.d set e = 0 where c = 1
+-- UPDATE 1
+
+> update app.d set c = 2 where c = 1
+-- UPDATE 1
+
+> delete from app.d where c = 9
+-- DELETE 1
+
+> merge into app.d using (values (1), (50)) s(k) on d.c = s.k when not matched then insert (c, e) values (k, k)
+-- MERGE 2
+
+> copy app.d (c, e) from stdin
+>> 10	11
+-- COPY 1
+
+> copy app.p (c, e) from stdin
+>> 10	3
+-- COPY 1
+
+> select * from app.d order by 1
+c:int4 | e:int4
+1 | 1
+2 | 0
+3 | 4
+6 | 5
+8 | 7
+10 | 11
+50 | 50
+-- SELECT 7
+
+> select * from app.p order by 1
+c:int4 | e:int4
+1 | 2
+10 | 3
+-- SELECT 2
+
+> insert into app.d(e) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.d values (default, 1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.d(e) select 1 where false
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.d default values
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.dom(e) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.p(e) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.v(e) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> update app.d set c = default
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> copy app.d (e) from stdin
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> merge into app.d using (values (60)) s(k) on d.c = s.k when not matched then insert (e) values (k)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> alter table app.d add column z int default app.f1(3)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> prepare ins as insert into app.d(e) values (1)
+-- PREPARE
+
+> create function app.w() returns void language sql begin atomic insert into app.d(e) values (77); end
+-- CREATE FUNCTION
+
+> create rule r as on delete to app.dom do also insert into app.d(e) values (78)
+-- CREATE RULE
+
+> set search_path = app
+-- SET
+
+> insert into d(e) values (20) returning *
+c:int4 | e:int4
+8 | 20
+-- INSERT 0 1
+
+> insert into dom(e) values (20) returning *
+c:int4 | e:int4
+9 | 20
+-- INSERT 0 1
+
+> insert into p(e) values (5) returning *
+c:int4 | e:int4
+8 | 5
+-- INSERT 0 1
+
+> update d set c = default where e = 11 returning *
+c:int4 | e:int4
+8 | 11
+-- UPDATE 1
+
+> copy d (e) from stdin
+>> 30
+-- COPY 1
+
+> select w()
+w:void
+NULL
+-- SELECT 1
+
+> delete from dom
+-- DELETE 2
+
+> select * from d where e >= 20 order by 2
+c:int4 | e:int4
+8 | 20
+8 | 30
+50 | 50
+8 | 77
+8 | 78
+-- SELECT 5
+

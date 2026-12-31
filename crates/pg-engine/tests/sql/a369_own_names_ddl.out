@@ -1,0 +1,446 @@
+> create schema evil
+-- CREATE SCHEMA
+
+> create schema oth
+-- CREATE SCHEMA
+
+> create function oth.mine(int) returns int language sql immutable as 'select 1000'
+-- CREATE FUNCTION
+
+> create function evil.mine(int) returns int language sql immutable as 'select $1 + 100'
+-- CREATE FUNCTION
+
+> create function evil.abs(int) returns int language sql immutable as 'select 50'
+-- CREATE FUNCTION
+
+> create function evil.no(int, int) returns bool language sql immutable as 'select false'
+-- CREATE FUNCTION
+
+> create operator evil.<> (leftarg = int, rightarg = int, function = evil.no)
+-- CREATE OPERATOR
+
+> create type evil.en as enum ('z', 'a')
+-- CREATE TYPE
+
+> create type oth.en as enum ('a', 'z')
+-- CREATE TYPE
+
+> create aggregate oth.ag(int) (sfunc = int4pl, stype = int, initcond = '1000')
+-- CREATE AGGREGATE
+
+> create aggregate evil.ag(int) (sfunc = int4pl, stype = int)
+-- CREATE AGGREGATE
+
+> create domain oth.dm as int check (value > 1000000)
+-- CREATE DOMAIN
+
+> create domain evil.dm as int check (value > 0)
+-- CREATE DOMAIN
+
+> set search_path = evil, pg_catalog
+-- SET
+
+> create table evil.t(i int, s text)
+-- CREATE TABLE
+
+> insert into evil.t values (1, 'a'), (-2, 'z')
+-- INSERT 0 2
+
+> alter table evil.t add column a int default abs(-1)
+-- ALTER TABLE
+
+> alter table evil.t add column m int default mine(1)
+-- ALTER TABLE
+
+> alter table evil.t add column g int generated always as (abs(i)) stored
+-- ALTER TABLE
+
+> alter table evil.t add column g2 int generated always as (mine(i)) stored
+-- ALTER TABLE
+
+> alter table evil.t add column e en default 'a'
+-- ALTER TABLE
+
+> alter table evil.t add column d dm default mine(2)
+-- ALTER TABLE
+
+> select * from evil.t order by i
+i:int4 | s:text | a:int4 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+-2 | z | 50 | 101 | 50 | 98 | a | 102
+1 | a | 50 | 101 | 50 | 101 | a | 102
+-- SELECT 2
+
+> alter table evil.t alter column g set expression as (mine(i) + 1)
+-- ALTER TABLE
+
+> alter table evil.t add check (abs(i) = 50)
+-- ALTER TABLE
+
+> alter table evil.t add check (mine(i) < 1000)
+-- ALTER TABLE
+
+> alter table evil.t add check (mine(i) < 50)
+ERROR 23514: check constraint "t_i_check2" of relation "t" is violated by some row
+OBJECTS: schema=evil table=t constraint=t_i_check2
+
+> alter table evil.t alter column a type bigint using mine(i)
+-- ALTER TABLE
+
+> alter table evil.t alter column s type en using s::en
+-- ALTER TABLE
+
+> create index on evil.t (mine(i))
+-- CREATE INDEX
+
+> create unique index on evil.t (mine(i)) where mine(i) > 99
+-- CREATE INDEX
+
+> select * from evil.t order by i
+i:int4 | s:user | a:int8 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+-2 | z | 98 | 101 | 99 | 98 | a | 102
+1 | a | 101 | 101 | 102 | 101 | a | 102
+-- SELECT 2
+
+> select i from evil.t order by s
+i:int4
+-2
+1
+-- SELECT 2
+
+> insert into evil.t(i) values (5)
+-- INSERT 0 1
+
+> select * from evil.t where i = 5
+i:int4 | s:user | a:int8 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+5 | NULL | 50 | 101 | 106 | 105 | a | 102
+-- SELECT 1
+
+> create table evil.p(i int, j int default mine(7)) partition by range (mine(i))
+-- CREATE TABLE
+
+> create table evil.p1 partition of evil.p for values from (100) to (200)
+-- CREATE TABLE
+
+> insert into evil.p(i) values (3)
+-- INSERT 0 1
+
+> create table evil.p2(i int, j int)
+-- CREATE TABLE
+
+> insert into evil.p2 values (150)
+-- INSERT 0 1
+
+> alter table evil.p attach partition evil.p2 for values from (200) to (300)
+-- ALTER TABLE
+
+> select tableoid::regclass, * from evil.p order by i
+tableoid:regclass | i:int4 | j:int4
+p1 | 3 | 107
+p2 | 150 | NULL
+-- SELECT 2
+
+> create table evil.pd partition of evil.p default
+-- CREATE TABLE
+
+> insert into evil.p values (2000, 1)
+-- INSERT 0 1
+
+> create table evil.p3 partition of evil.p for values from (2000) to (3000)
+ERROR 23514: updated partition constraint for default partition "pd" would be violated by some row
+OBJECTS: schema=evil table=pd
+
+> create table evil.p4 partition of evil.p for values from (4000) to (mine(4000))
+-- CREATE TABLE
+
+> select tableoid::regclass, i from evil.p order by 2
+tableoid:regclass | i:int4
+p1 | 3
+p2 | 150
+pd | 2000
+-- SELECT 3
+
+> create view evil.v as select mine(i) as m, abs(i) as a, ag(i) over () as ag, i <> 1 as n, 'a'::en as e, 5::dm as d from evil.t
+-- CREATE VIEW
+
+> create materialized view evil.mv as select mine(i) as m, abs(i) as a, i <> 1 as n from evil.t
+-- SELECT 3
+
+> create table evil.ct as select mine(i) as m, abs(i) as a from evil.t
+-- SELECT 3
+
+> select * from evil.v order by m
+m:int4 | a:int4 | ag:int4 | n:bool | e:user | d:int4
+98 | 50 | 4 | f | a | 5
+101 | 50 | 4 | f | a | 5
+105 | 50 | 4 | f | a | 5
+-- SELECT 3
+
+> select * from evil.mv order by m
+m:int4 | a:int4 | n:bool
+98 | 50 | f
+101 | 50 | f
+105 | 50 | f
+-- SELECT 3
+
+> select * from evil.ct order by m
+m:int4 | a:int4
+98 | 50
+101 | 50
+105 | 50
+-- SELECT 3
+
+> create function evil.at(int) returns int language sql begin atomic select mine($1) + abs($1); end
+-- CREATE FUNCTION
+
+> create function evil.df(a int default mine(1), b int default abs(-9), c en default 'z') returns text language sql as 'select concat_ws('','', $1, $2, $3)'
+-- CREATE FUNCTION
+
+> select evil.at(1), evil.df()
+at:int4 | df:text
+151 | 101,50,z
+-- SELECT 1
+
+> create domain evil.d2 as int default mine(3) check (mine(value) > 100) check (abs(value) = 50)
+-- CREATE DOMAIN
+
+> select 4::evil.d2
+d2:int4
+4
+-- SELECT 1
+
+> select (-4)::evil.d2
+ERROR 23514: value for domain d2 violates check constraint "d2_check"
+OBJECTS: schema=evil datatype=d2 constraint=d2_check
+
+> alter domain evil.d2 add check (mine(value) < 105)
+-- ALTER DOMAIN
+
+> select 6::evil.d2
+ERROR 23514: value for domain d2 violates check constraint "d2_check2"
+OBJECTS: schema=evil datatype=d2 constraint=d2_check2
+
+> create table evil.dd(x evil.d2, y int)
+-- CREATE TABLE
+
+> insert into evil.dd(y) values (1)
+ERROR 23514: value for domain d2 violates check constraint "d2_check2"
+OBJECTS: schema=evil datatype=d2 constraint=d2_check2
+
+> select * from evil.dd
+x:int4 | y:int4
+-- SELECT 0
+
+> alter domain evil.d2 add check (mine(value) < 50)
+-- ALTER DOMAIN
+
+> create rule r as on insert to evil.ct where mine(new.m) > 100 do also insert into evil.dd values (new.m, abs(new.a))
+-- CREATE RULE
+
+> insert into evil.ct values (2, 2)
+ERROR 23514: value for domain d2 violates check constraint "d2_check3"
+OBJECTS: schema=evil datatype=d2 constraint=d2_check3
+
+> select * from evil.dd order by 2
+x:int4 | y:int4
+-- SELECT 0
+
+> create function evil.tr() returns trigger language plpgsql as 'begin new.a := 9; return new; end'
+-- CREATE FUNCTION
+
+> create trigger tr before insert on evil.ct for each row when (mine(new.m) = 107) execute function evil.tr()
+-- CREATE TRIGGER
+
+> insert into evil.ct values (7, 7), (8, 8)
+ERROR 23514: value for domain d2 violates check constraint "d2_check2"
+OBJECTS: schema=evil datatype=d2 constraint=d2_check2
+
+> select * from evil.ct order by m
+m:int4 | a:int4
+98 | 50
+101 | 50
+105 | 50
+-- SELECT 3
+
+> create policy po on evil.ct using (mine(m) > 105)
+-- CREATE POLICY
+
+> create statistics evil.st on (mine(i)), (abs(i)) from evil.t
+-- CREATE STATISTICS
+
+> analyze evil.t
+-- ANALYZE
+
+> create table evil.lk (like evil.t including all)
+-- CREATE TABLE
+
+> insert into evil.lk(i) values (6)
+-- INSERT 0 1
+
+> select * from evil.lk
+i:int4 | s:user | a:int8 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+6 | NULL | 50 | 101 | 107 | 106 | a | 102
+-- SELECT 1
+
+> alter table evil.t alter column i type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "i" is used by generated column "g2".
+
+> select * from evil.t order by i
+i:int4 | s:user | a:int8 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+-2 | z | 98 | 101 | 99 | 98 | a | 102
+1 | a | 101 | 101 | 102 | 101 | a | 102
+5 | NULL | 50 | 101 | 106 | 105 | a | 102
+-- SELECT 3
+
+> reset search_path
+-- RESET
+
+> insert into evil.t(i, s) values (11, 'a')
+-- INSERT 0 1
+
+> select * from evil.t order by i
+i:int4 | s:user | a:int8 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+-2 | z | 98 | 101 | 99 | 98 | a | 102
+1 | a | 101 | 101 | 102 | 101 | a | 102
+5 | NULL | 50 | 101 | 106 | 105 | a | 102
+11 | a | 50 | 101 | 112 | 111 | a | 102
+-- SELECT 4
+
+> insert into evil.p(i) values (4)
+-- INSERT 0 1
+
+> insert into evil.p(i) values (2500)
+-- INSERT 0 1
+
+> select tableoid::regclass, * from evil.p order by i
+tableoid:regclass | i:int4 | j:int4
+evil.p1 | 3 | 107
+evil.p1 | 4 | 107
+evil.p2 | 150 | NULL
+evil.pd | 2000 | 1
+evil.pd | 2500 | 107
+-- SELECT 5
+
+> select * from evil.v order by m
+m:int4 | a:int4 | ag:int4 | n:bool | e:user | d:int4
+98 | 50 | 15 | f | a | 5
+101 | 50 | 15 | f | a | 5
+105 | 50 | 15 | f | a | 5
+111 | 50 | 15 | f | a | 5
+-- SELECT 4
+
+> select evil.at(1), evil.df()
+at:int4 | df:text
+151 | 101,50,z
+-- SELECT 1
+
+> insert into evil.dd(y) values (3)
+ERROR 23514: value for domain evil.d2 violates check constraint "d2_check2"
+OBJECTS: schema=evil datatype=d2 constraint=d2_check2
+
+> select * from evil.dd order by 2
+x:int4 | y:int4
+-- SELECT 0
+
+> refresh materialized view evil.mv
+-- REFRESH MATERIALIZED VIEW
+
+> select * from evil.mv order by m
+m:int4 | a:int4 | n:bool
+98 | 50 | f
+101 | 50 | f
+105 | 50 | f
+111 | 50 | f
+-- SELECT 4
+
+> insert into evil.lk(i) values (12)
+-- INSERT 0 1
+
+> select * from evil.lk order by i
+i:int4 | s:user | a:int8 | m:int4 | g:int4 | g2:int4 | e:user | d:int4
+6 | NULL | 50 | 101 | 107 | 106 | a | 102
+12 | NULL | 50 | 101 | 113 | 112 | a | 102
+-- SELECT 2
+
+> select pg_get_viewdef('evil.v'::regclass)
+pg_get_viewdef:text
+ SELECT evil.mine(i) AS m,
+    evil.abs(i) AS a,
+    evil.ag(i) OVER () AS ag,
+    (i OPERATOR(evil.<>) 1) AS n,
+    'a'::evil.en AS e,
+    (5)::evil.dm AS d
+   FROM evil.t;
+-- SELECT 1
+
+> select pg_get_functiondef('evil.at'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION evil.at(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT (evil.mine($1) + evil.abs($1));
+END
+
+-- SELECT 1
+
+> select adrelid::regclass, pg_get_expr(adbin, adrelid) from pg_attrdef order by 1, 2
+adrelid:regclass | pg_get_expr:text
+evil.t | 'a'::evil.en
+evil.t | (evil.mine(i) + 1)
+evil.t | evil.abs('-1'::integer)
+evil.t | evil.mine(1)
+evil.t | evil.mine(2)
+evil.t | evil.mine(i)
+evil.p | evil.mine(7)
+evil.p1 | evil.mine(7)
+evil.pd | evil.mine(7)
+evil.p4 | evil.mine(7)
+evil.lk | 'a'::evil.en
+evil.lk | (evil.mine(i) + 1)
+evil.lk | evil.abs('-1'::integer)
+evil.lk | evil.mine(1)
+evil.lk | evil.mine(2)
+evil.lk | evil.mine(i)
+-- SELECT 16
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'evil.t'::regclass order by 1
+conname:name | pg_get_constraintdef:text
+t_i_check | CHECK ((evil.abs(i) = 50))
+t_i_check1 | CHECK ((evil.mine(i) < 1000))
+-- SELECT 2
+
+> select indexdef from pg_indexes where schemaname = 'evil' order by 1
+indexdef:text
+CREATE INDEX lk_mine_idx ON evil.lk USING btree (evil.mine(i))
+CREATE INDEX t_mine_idx ON evil.t USING btree (evil.mine(i))
+CREATE UNIQUE INDEX lk_mine_idx1 ON evil.lk USING btree (evil.mine(i)) WHERE (evil.mine(i) > 99)
+CREATE UNIQUE INDEX t_mine_idx1 ON evil.t USING btree (evil.mine(i)) WHERE (evil.mine(i) > 99)
+-- SELECT 4
+
+> drop schema evil, oth cascade
+NOTICE 00000: drop cascades to 22 other objects
+DETAIL: drop cascades to function oth.mine(integer)
+DETAIL: drop cascades to type oth.en
+DETAIL: drop cascades to function oth.ag(integer)
+DETAIL: drop cascades to type oth.dm
+DETAIL: drop cascades to function evil.mine(integer)
+DETAIL: drop cascades to function evil.abs(integer)
+DETAIL: drop cascades to function evil.no(integer,integer)
+DETAIL: drop cascades to operator evil.<>(integer,integer)
+DETAIL: drop cascades to type evil.en
+DETAIL: drop cascades to function evil.ag(integer)
+DETAIL: drop cascades to type evil.dm
+DETAIL: drop cascades to table evil.t
+DETAIL: drop cascades to table evil.p
+DETAIL: drop cascades to view evil.v
+DETAIL: drop cascades to materialized view evil.mv
+DETAIL: drop cascades to table evil.ct
+DETAIL: drop cascades to function evil.at(integer)
+DETAIL: drop cascades to function evil.df(integer,integer,evil.en)
+DETAIL: drop cascades to type evil.d2
+DETAIL: drop cascades to table evil.dd
+DETAIL: drop cascades to function evil.tr()
+DETAIL: drop cascades to table evil.lk
+-- DROP SCHEMA
+

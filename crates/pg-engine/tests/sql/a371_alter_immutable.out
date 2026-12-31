@@ -1,0 +1,101 @@
+> create table a(id int, x timestamp, y timestamp, z timestamp, n int)
+-- CREATE TABLE
+
+> insert into a values (1, '2020-01-01', '2020-01-02', '2020-01-03', 1)
+-- INSERT 0 1
+
+> create index a_x on a ((x + interval '1 day'))
+-- CREATE INDEX
+
+> alter table a alter x type timestamptz
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> alter table a alter x type timestamp(0)
+-- ALTER TABLE
+
+> drop index a_x
+-- DROP INDEX
+
+> create index a_p on a (id) where x > timestamp '2019-01-01'
+-- CREATE INDEX
+
+> alter table a alter x type timestamptz
+ERROR 42P17: functions in index predicate must be marked IMMUTABLE
+
+> alter table a alter x type date
+-- ALTER TABLE
+
+> drop index a_p
+-- DROP INDEX
+
+> create index a_d on a ((y - z))
+-- CREATE INDEX
+
+> alter table a alter y type timestamptz
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> alter table a alter y type timestamptz, alter z type timestamptz
+-- ALTER TABLE
+
+> create index a_e on a ((extract(day from x)))
+-- CREATE INDEX
+
+> alter table a alter x type timestamptz
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> alter table a alter x type date
+-- ALTER TABLE
+
+> create index a_n on a ((n + 1)) where n > 0
+-- CREATE INDEX
+
+> alter table a alter n type bigint
+-- ALTER TABLE
+
+> alter table a alter n type numeric
+-- ALTER TABLE
+
+> create index a_t on a ((x::text))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index a_c on a ((n::text))
+-- CREATE INDEX
+
+> alter table a alter n type float8
+-- ALTER TABLE
+
+> select c.relname, indisvalid, pg_get_indexdef(indexrelid) from pg_index join pg_class c on c.oid = indexrelid where indrelid = 'a'::regclass order by 1
+relname:name | indisvalid:bool | pg_get_indexdef:text
+a_c | t | CREATE INDEX a_c ON public.a USING btree (((n)::text))
+a_d | t | CREATE INDEX a_d ON public.a USING btree (((y - z)))
+a_e | t | CREATE INDEX a_e ON public.a USING btree (EXTRACT(day FROM x))
+a_n | t | CREATE INDEX a_n ON public.a USING btree (((n + ((1)::numeric)::double precision))) WHERE (n > ((0)::numeric)::double precision)
+-- SELECT 4
+
+> create table p(k int, x timestamp) partition by list (k)
+-- CREATE TABLE
+
+> create table p1 partition of p default
+-- CREATE TABLE
+
+> create index p_x on p ((x + interval '1 day'))
+-- CREATE INDEX
+
+> alter table p alter x type timestamptz
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create table e(x timestamp, exclude using gist ((x + interval '1 day') with =))
+-- CREATE TABLE
+
+> alter table e alter x type timestamptz
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> drop table a, p, e
+-- DROP TABLE
+
+> drop extension btree_gist
+-- DROP EXTENSION
+

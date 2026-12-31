@@ -181,7 +181,10 @@ pub(crate) fn auth_error(e: S3Error) -> StsError {
 pub(crate) fn store_failure(e: s3_store::StoreError) -> StsError {
     match e {
         s3_store::StoreError::InvalidArgument(m) => validation(m),
-        s3_store::StoreError::Unavailable(_) => StsError::new("ServiceUnavailable", 503, "Service is unable to handle request."),
+        s3_store::StoreError::Unavailable(why) => {
+            tracing::error!(why, "sts: storage unavailable");
+            StsError::new("ServiceUnavailable", 503, "Service is unable to handle request.")
+        }
         e => {
             tracing::error!(error = %e, "sts: storage error");
             StsError::new("InternalFailure", 500, "The request processing has failed because of an unknown error, exception or failure.")
@@ -342,7 +345,7 @@ impl Params {
             return Err(validation(format!("1 validation error detected: Value at 'policyArns' failed to satisfy constraint: Member must have length less than or equal to {MAX_POLICY_ARNS}")));
         }
         for arn in &arns {
-            if crate::identity::managed_document(store, account, arn).is_none() {
+            if crate::identity::managed_document(store, account, arn).map_err(store_failure)?.is_none() {
                 return Err(StsError::new("InvalidParameterValue", 400, format!("Policy {arn} does not exist or is not attachable.")));
             }
         }
@@ -666,7 +669,7 @@ pub(crate) fn trusted(store: &Store, role: &Role, who: &Principal, caller_key: O
     match &role.iam.trust_policy {
         Some(doc) => {
             // As it reads now: a principal deleted (or replaced) since matches nobody.
-            let doc = crate::principals::rewrite(store, doc, &role.iam.trust_principals);
+            let doc = crate::principals::rewrite(store, doc, &role.iam.trust_principals).map_err(store_failure)?;
             let Ok(policy) = Policy::parse_trust(doc.as_bytes(), crate::iam::MAX_TRUST_POLICY_BYTES) else {
                 tracing::error!(role = role.name, "a role's trust policy doesn't parse");
                 return Err(denied());

@@ -1856,7 +1856,8 @@ impl Code {
         let list: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| Error::Invalid("labels must be a list of strings".into()))?;
         let mut out: Vec<String> = Vec::new();
         for l in list {
-            let l: String = l.trim().chars().take(50).collect();
+            // (Shown and looked for as they are: nothing in them that can't be seen.)
+            let l: String = l.trim().chars().filter(|c| !c.is_control()).take(50).collect();
             if !l.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&l)) {
                 out.push(l);
             }

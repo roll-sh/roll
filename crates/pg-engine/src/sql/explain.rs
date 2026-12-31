@@ -830,6 +830,8 @@ impl Built {
 }
 
 struct Builder<'c, 'a> {
+    /// What a stored definition means is decided before it is planned: what is looked up here is not in it.
+    _open: crate::catalog::seal::Seal,
     ctx: &'c ExecCtx<'a>,
     o: &'c Options,
     /// More than one relation in the statement: upper expressions qualify columns.
@@ -4806,6 +4808,11 @@ fn uncollated(k: &str) -> String {
     k.strip_suffix(" COLLATE \"C\"").unwrap_or(k).to_string()
 }
 
+/// A collation as EXPLAIN names it (show_sortorder_options' get_collation_name): without a schema.
+fn coll_name(id: &str) -> String {
+    quote_ident(&crate::types::collation::label(id))
+}
+
 /// The equalities of the joins under `n`, at its query level (`ExNode::eq_names`).
 fn level_eqs(n: &ExNode, out: &mut Vec<(String, String)>) {
     out.extend(n.eq_names.iter().cloned());
@@ -4847,6 +4854,9 @@ fn sort_suffix(k: &SortKey) -> String {
         .and_then(|c| crate::catalog::partition::comparator_op(c))
     {
         let _ = write!(s, " USING {op}");
+        if k.nulls_first != k.desc {
+            s.push_str(if k.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+        }
         return s;
     }
     // A key sorted under its (non-byte-order) collation shows it (not the database default, nor
@@ -4863,7 +4873,7 @@ fn sort_suffix(k: &SortKey) -> String {
         .and_then(|op| op.coll.as_ref())
         .filter(|_| !default_coll)
     {
-        let _ = write!(s, " COLLATE {}", crate::catalog::quote_ident(&coll.name));
+        let _ = write!(s, " COLLATE {}", coll_name(&coll.name));
         if k.desc {
             s.push_str(" DESC");
         }
@@ -4871,7 +4881,13 @@ fn sort_suffix(k: &SortKey) -> String {
         !(matches!(op.name, "<" | ">")
             && default_coll)
     }) {
-        let _ = write!(s, " USING {}", op.name);
+        // (`~<~` with the descending mark is `~>~`.)
+        let name = match (op.name, k.desc) {
+            ("~<~", true) => "~>~",
+            ("*<", true) => "*>",
+            (n, _) => n,
+        };
+        let _ = write!(s, " USING {name}");
     } else if k.desc {
         s.push_str(" DESC");
     }
@@ -5199,7 +5215,7 @@ impl Builder<'_, '_> {
         match key_collation(input, &e).filter(|n| n != own) {
             Some(n) => {
                 let base = presorted_name(k);
-                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+                format!("{base} COLLATE {}{}", coll_name(&n), &k[base.len()..])
             }
             None => k.to_string(),
         }
@@ -5207,8 +5223,8 @@ impl Builder<'_, '_> {
 
     /// `sort_collated` for column `col` of a set operation over `arms`: under the collation
     /// its arms' columns have in common (`optimize::arms_collation`), which every arm's sort
-    /// orders by.
-    fn sort_collated_arms(&self, arms: &[&Arc<Plan>], k: &str, col: usize) -> String {
+    /// orders by. `stated`: the operation's `nondet`, which says it where the arms' plans can't.
+    fn sort_collated_arms(&self, arms: &[&Arc<Plan>], stated: &[Option<String>], k: &str, col: usize) -> String {
         if k.contains(" COLLATE ") {
             return k.to_string();
         }
@@ -5216,13 +5232,41 @@ impl Builder<'_, '_> {
         let types = crate::sql::paths::analyzejoins::col_types(first);
         let Some(ty) = types.get(col).filter(|t| t.collatable()) else { return k.to_string() };
         let own = if *ty == DataType::Name { "C" } else { "default" };
-        match crate::sql::binder::optimize::arms_collation(arms, col).filter(|n| n != own) {
+        match stated.get(col).cloned().flatten().or_else(|| crate::sql::binder::optimize::arms_collation(arms, col)).filter(|n| n != own) {
             Some(n) => {
                 let base = presorted_name(k);
-                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+                format!("{base} COLLATE {}{}", coll_name(&n), &k[base.len()..])
             }
             None => k.to_string(),
         }
+    }
+
+    /// Whether an arm's column is of another collation than the union's (`types`: its columns'): generate_setop_tlist relabels it, which is a conversion
+    /// too, so the arms aren't merged (`setop_unmerged`). Of strings equal under a nondeterministic one the Sort of them all keeps another.
+    fn converts_collation(&self, arms: &[&Arc<Plan>], stated: &[Option<String>], types: &[DataType]) -> bool {
+        types.iter().enumerate().filter(|(_, t)| t.collatable()).any(|(j, t)| {
+            let own = if *t == DataType::Name { "C" } else { "default" };
+            let common = stated.get(j).cloned().flatten().or_else(|| crate::sql::binder::optimize::arms_collation(arms, j));
+            let common = common.as_deref().unwrap_or(own);
+            arms.iter().any(|a| crate::sql::paths::colls::run_col_collation(a, j, self.ctx).as_deref().unwrap_or(own) != common)
+        })
+    }
+
+    /// Whether an arm of a set operation over `arms` comes in the order that one compares by: `order`, the arm's own, starts with
+    /// `names`, its columns under the collations the arms have in common. A column's name without a collation (`plain`) is its order
+    /// under the arm's own (`arm`; None: one of them, not known which), so it counts only where that is the common one.
+    fn arm_in_order(&self, order: &[String], names: &[String], plain: &[String], arm: Option<&Arc<Plan>>, arms: &[&Arc<Plan>], stated: &[Option<String>]) -> bool {
+        use crate::sql::binder::optimize::arms_collation;
+        let own = |j: usize| {
+            let common = stated.get(j).cloned().flatten().or_else(|| arms_collation(arms, j));
+            // (`arms_collation` says nothing of an arm under the default.)
+            let differs = |a: &Arc<Plan>| crate::sql::paths::colls::run_col_collation(a, j, self.ctx).is_some_and(|c| common.as_ref().is_some_and(|n| *n != c));
+            match arm {
+                Some(a) => !differs(a),
+                None => !arms.iter().any(|a| differs(a)),
+            }
+        };
+        order.len() >= names.len() && (0..names.len()).all(|j| if names[j] == plain[j] { order[j] == plain[j] } else { order[j] == names[j] || (order[j] == plain[j] && own(j)) })
     }
 
     /// A sort's keys as shown: a column by the first entry of its input's target list
@@ -5563,7 +5607,7 @@ impl Builder<'_, '_> {
                                 && items.iter().any(|i| !matches!(i, Expr::Const(..))) =>
                         {
                             let arr = Expr::Array(items, t.clone());
-                            match crate::sql::expr::eval(&arr, &[], ctx) {
+                            match crate::sql::expr::eval_now(&arr, &[], ctx) {
                                 Ok(v) => Expr::Const(v, t),
                                 Err(_) => arr,
                             }
@@ -7768,7 +7812,7 @@ impl Builder<'_, '_> {
                         let scan = match e {
                             Expr::Col(..) => continue,
                             Expr::Collate(x, coll, _) if matches!(**x, Expr::Col(..)) => {
-                                format!("{} COLLATE {}", self.show(x, &jcols, Cx::Upper), quote_ident(coll))
+                                format!("{} COLLATE {}", self.show(x, &jcols, Cx::Upper), coll_name(coll))
                             }
                             e if !e.columns().is_empty() => self.pick(&internal[i], Cx::Upper),
                             _ => continue,
@@ -8593,7 +8637,7 @@ impl Builder<'_, '_> {
                                 DataType::Name => coll != "C",
                                 _ => coll != "default",
                             };
-                            let coll = if shown { format!(" COLLATE {}", quote_ident(coll)) } else { String::new() };
+                            let coll = if shown { format!(" COLLATE {}", coll_name(coll)) } else { String::new() };
                             return t + &coll + &dirs;
                         }
                         // (A member's sort over a scan computing a UNION ALL arm's values:
@@ -8673,7 +8717,7 @@ impl Builder<'_, '_> {
                             (coll != own).then_some(coll)
                         });
                         let t = match declared {
-                            Some(n) => format!("{t} COLLATE {}", quote_ident(&n)),
+                            Some(n) => format!("{t} COLLATE {}", coll_name(&n)),
                             None => t,
                         };
                         t + &sort_suffix(k)
@@ -9712,7 +9756,7 @@ impl Builder<'_, '_> {
                                 if let Some((ty, coll)) = relabeled {
                                     let base = presorted_name(k);
                                     let bare = base.strip_prefix('(').and_then(|x| x.strip_suffix(')')).filter(|x| balanced(x)).unwrap_or(&base);
-                                    format!("(({bare})::{ty}) COLLATE {}{}", quote_ident(&coll), &k[base.len()..])
+                                    format!("(({bare})::{ty}) COLLATE {}{}", coll_name(&coll), &k[base.len()..])
                                 } else if derived {
                                     let base = presorted_name(k);
                                     format!("{base} COLLATE \"C\"{}", &k[base.len()..])
@@ -9887,6 +9931,7 @@ impl Builder<'_, '_> {
             Plan::SetOp {
                 kind: SetOpKind::Union,
                 all,
+                nondet,
                 ..
             } => {
                 let mut arms = Vec::new();
@@ -9936,7 +9981,7 @@ impl Builder<'_, '_> {
                     .exported
                     .iter()
                     .enumerate()
-                    .map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j))
+                    .map(|(j, k)| self.sort_collated_arms(&arms, nondet, &self.pick(k, Cx::Upper), j))
                     .collect();
                 let mut best: Option<ExNode> = None;
                 if can_sort {
@@ -9972,16 +10017,15 @@ impl Builder<'_, '_> {
                     best = Some(u);
                     // The Merge Append: each arm in the keys' order already, or sorted.
                     let kids_in: Vec<ExNode> = app.node.children.to_vec();
-                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &kids_in.iter().collect::<Vec<_>>());
+                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &kids_in.iter().collect::<Vec<_>>()) || self.converts_collation(&arms, nondet, &types);
                     if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() && !unmerged {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
-                        for k in kids_in {
+                        let each = kids_in.len() == arms.len();
+                        for (i, k) in kids_in.into_iter().enumerate() {
                             let plain: Vec<String> = k.out_names.clone();
-                            let kn: Vec<String> = plain.iter().enumerate().map(|(j, x)| self.sort_collated_arms(&arms, x, j)).collect();
-                            let presorted = !kn.is_empty()
-                                && k.order.len() >= kn.len()
-                                && (k.order[..kn.len()] == kn[..] || k.order[..kn.len()] == plain[..]);
+                            let kn: Vec<String> = plain.iter().enumerate().map(|(j, x)| self.sort_collated_arms(&arms, nondet, x, j)).collect();
+                            let presorted = !kn.is_empty() && self.arm_in_order(&k.order, &kn, &plain, each.then(|| arms[i]), &arms, nondet);
                             let kid = if presorted {
                                 k
                             } else {
@@ -10056,6 +10100,7 @@ impl Builder<'_, '_> {
                 all,
                 left,
                 right,
+                nondet,
                 ..
             } => {
                 let mut l = self.node(left);
@@ -10083,9 +10128,11 @@ impl Builder<'_, '_> {
                 // (A Sort over an input: the executor counts it as the input's plan node's
                 // address + 1, `SortedSetOpNode::sorted`.)
                 let (mut lkey, mut rkey) = (addr(left) + 1, addr(right) + 1);
+                let (mut larm, mut rarm) = (left, right);
                 if *kind == SetOpKind::Intersect && lgroups > rgroups {
                     std::mem::swap(&mut l, &mut r);
                     std::mem::swap(&mut lkey, &mut rkey);
+                    std::mem::swap(&mut larm, &mut rarm);
                     groups = rgroups;
                 }
                 n.rows = match (kind, all) {
@@ -10119,13 +10166,11 @@ impl Builder<'_, '_> {
                 let can_sort = types.iter().all(setop_sortable);
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
                 n.disabled = !g.hashagg || entry * groups > g.work_mem * g.hash_mem_multiplier * 1024.0;
-                let sorted_in = |b: &mut Self, c: &Built, key: usize, sides: &[&Arc<Plan>]| -> ExNode {
+                let sorted_in = |b: &mut Self, c: &Built, key: usize, arm: &Arc<Plan>, sides: &[&Arc<Plan>]| -> ExNode {
                     let plain: Vec<String> = c.exported.iter().map(|k| b.pick(k, Cx::Upper)).collect();
                     // (Each column under its collation.)
-                    let names: Vec<String> = plain.iter().enumerate().map(|(j, k)| b.sort_collated_arms(sides, k, j)).collect();
-                    if c.node.order.len() >= names.len()
-                        && (c.node.order[..names.len()] == names[..] || c.node.order[..names.len()] == plain[..])
-                    {
+                    let names: Vec<String> = plain.iter().enumerate().map(|(j, k)| b.sort_collated_arms(sides, nondet, k, j)).collect();
+                    if b.arm_in_order(&c.node.order, &names, &plain, Some(arm), sides, nondet) {
                         return c.node.clone();
                     }
                     let mut sn = ExNode::new("Sort");
@@ -10141,8 +10186,8 @@ impl Builder<'_, '_> {
                     sn.children.push(c.node.clone().child("Outer"));
                     sn
                 };
-                let sl = sorted_in(self, &l, lkey, &[left, right]);
-                let sr = sorted_in(self, &r, rkey, &[left, right]);
+                let sl = sorted_in(self, &l, lkey, larm, &[left, right]);
+                let sr = sorted_in(self, &r, rkey, rarm, &[left, right]);
                 let mut so = n.clone();
                 so.strategy = Some("Sorted");
                 so.title = format!("SetOp {cmd}");
@@ -10534,7 +10579,7 @@ impl Builder<'_, '_> {
                             })
                             .collect()
                     };
-                    cte_push(name.clone(), node.rows, cols.clone(), plan_output_order(cte, self.ctx));
+                    cte_push(name.clone(), node.rows, cols.clone(), plan_output_order(cte, self.ctx), cte_colls(cte));
                     self.ctes.insert(name.clone(), (node.rows, cols));
                     self.next_plan_id(None, self.events.len(), false);
                     node.relationship = Some("InitPlan");
@@ -10674,7 +10719,7 @@ impl Builder<'_, '_> {
                         groups: None,
                     })
                     .collect();
-                cte_push(format!("\u{1}{id}"), b.node.rows * 10.0, wcols, Vec::new());
+                cte_push(format!("\u{1}{id}"), b.node.rows * 10.0, wcols, Vec::new(), Vec::new());
                 let r = term(self, recursive);
                 pop_cte_estimates(1);
                 // cost_recursive_union: about ten iterations of the recursive term, and a
@@ -10898,12 +10943,18 @@ impl Builder<'_, '_> {
                     self.foreign_insert_returning(&mut n, ip);
                 }
                 self.check_option_subplans(&mut n, &ip.rules.view_checks, t, &refname);
+                // (The row's system columns, where the statement, or a view it goes through, reads one.)
+                let sys: Vec<Name> = match ip.sys {
+                    true => crate::exec::scan::SYS_COLS.iter().map(|(c, _)| Name::col(&refname, c)).collect(),
+                    false => Vec::new(),
+                };
                 // (RETURNING's sub-selects show without VERBOSE too: its list is shown to
                 // find them.)
                 if !returning.is_empty() {
                     let names = self.table_names(t, &refname);
                     // (The source is a range table entry of its own: columns qualified.)
-                    let names: Vec<Name> = names.into_iter().map(|n| Name::same(n.full)).collect();
+                    let mut names: Vec<Name> = names.into_iter().map(|n| Name::same(n.full)).collect();
+                    names.extend(sys.iter().map(|n| Name::same(n.full.clone())));
                     let names = old_new_names(names, ip.old_new.as_ref(), t);
                     let out = returning
                         .iter()
@@ -10939,6 +10990,7 @@ impl Builder<'_, '_> {
                     {
                         let mut both = names.clone();
                         both.extend(t.columns.iter().map(|c| Name::col("excluded", &c.name)));
+                        both.extend(sys);
                         let text = self.show(f, &both, Cx::Upper);
                         n.details.push(Detail::Text("Conflict Filter", text));
                     }
@@ -12140,7 +12192,7 @@ impl Builder<'_, '_> {
         if types.iter().all(setop_sortable) && ncols > 0 {
             // (Each column under its collation: the first arm's.)
             let names: Vec<String> =
-                exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
+                exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &[], &self.pick(k, Cx::Upper), j)).collect();
             let mut us = ExNode::new("Sort");
             us.details.push(Detail::List("Sort Key", names.clone()));
             us.details.push(Detail::SortInfo);
@@ -12182,7 +12234,11 @@ impl Builder<'_, '_> {
         // union's pathkeys are its columns ascending, in the select list's order
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
-        let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
+        let stated = match &**input {
+            Plan::SetOp { nondet, .. } => &nondet[..],
+            _ => &[],
+        };
+        let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>()) || self.converts_collation(&arms, stated, &types);
         if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
@@ -12194,7 +12250,7 @@ impl Builder<'_, '_> {
                     .enumerate()
                     .map(|(j, x)| {
                         let name = self.pick(x, Cx::Upper);
-                        (self.sort_collated_arms(&arms, &name, j), Some(j))
+                        (self.sort_collated_arms(&arms, &[], &name, j), Some(j))
                     })
                     .unzip();
                 if i == 0 {
@@ -12249,7 +12305,7 @@ impl Builder<'_, '_> {
                 let mut ma = ExNode::new("Merge Append");
                 ma.key = Some(addr(input) + 1);
                 let names: Vec<String> =
-                    exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
+                    exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &[], &self.pick(k, Cx::Upper), j)).collect();
                 ma.details.push(Detail::List("Sort Key", arm_list));
                 ma.rows = rows;
                 ma.width = width;
@@ -12395,14 +12451,17 @@ impl Builder<'_, '_> {
             _ => (plan, node),
         };
         let mut target = None;
+        // (Whether an ORDER BY or a LIMIT makes the arm a query of its own over the set operation in it.)
+        let mut own = false;
         loop {
             match plan {
                 Plan::Project { input, exprs } => {
                     target.get_or_insert(exprs);
                     plan = input;
                 }
-                Plan::Limit { input, .. } | Plan::Sort { input, .. }
-                | Plan::Filter { input, .. } | Plan::Context { input, .. } => plan = input,
+                Plan::Limit { input, .. } | Plan::Sort { input, .. } => (own, plan) = (true, input),
+                Plan::SetOp { .. } | Plan::Append { inh: None, pw: None, .. } if own => return self.first_query_groups(plan, node.rows),
+                Plan::Filter { input, .. } | Plan::Context { input, .. } => plan = input,
                 Plan::With { body, .. } => plan = body,
                 // Grouped and DISTINCT inputs are assumed unique. A nested
                 // set operation also contributes its estimated row count.
@@ -12419,6 +12478,24 @@ impl Builder<'_, '_> {
             return self.group_num_groups(exprs, &node.proj_in, node.rows);
         }
         self.num_groups_as(&node.cols, node.rows, true)
+    }
+
+    /// The groups of a query over the set operation `plan`, `rows` in all: such a query's own target list reads the set operation's first query
+    /// (estimate_num_groups over subroot->parse->targetList), a constant's one row say.
+    fn first_query_groups(&self, plan: &Plan, rows: f64) -> f64 {
+        let (mut p, mut first) = (plan, None);
+        loop {
+            let next = match p {
+                Plan::SetOp { left, .. } => left,
+                Plan::Append { inh: None, pw: None, inputs, .. } if !inputs.is_empty() => &inputs[0],
+                Plan::Project { input, .. } if matches!(&**input, Plan::SetOp { .. }) => input,
+                _ => break,
+            };
+            (p, first) = (next, Some(next));
+        }
+        let Some(first) = first else { return rows };
+        let first = level_node(first, self.ctx);
+        self.num_groups(&first.cols, first.rows).min(rows).max(1.0)
     }
 
     /// estimate_num_groups: the product of the columns' distinct counts (a default for an
@@ -14288,7 +14365,7 @@ impl Builder<'_, '_> {
                         };
                         let own = if matches!(k.expr.ty(), DataType::Name) { "C" } else { "default" };
                         let coll = match coll {
-                            Some(c) if c != own => format!(" COLLATE {}", quote_ident(c)),
+                            Some(c) if c != own => format!(" COLLATE {}", coll_name(c)),
                             _ => String::new(),
                         };
                         shown + &coll + &sort_suffix(k)
@@ -15496,7 +15573,7 @@ impl Builder<'_, '_> {
             let scan = match g {
                 Expr::Col(..) => continue,
                 Expr::Collate(e, coll, _) if matches!(**e, Expr::Col(..)) => {
-                    format!("{} COLLATE {}", self.show(e, &c.exported, Cx::Upper), quote_ident(coll))
+                    format!("{} COLLATE {}", self.show(e, &c.exported, Cx::Upper), coll_name(coll))
                 }
                 g if c.node.is_scan() && !g.columns().is_empty() => self.show(g, &c.exported, Cx::Upper),
                 _ => continue,
@@ -15828,7 +15905,7 @@ impl Builder<'_, '_> {
                         let coll = if e.ty().collatable() && !sfx.contains(" USING ") && !sfx.contains(" COLLATE ") {
                             key_collation(input, e)
                                 .filter(|n| *n != if e.ty() == DataType::Name { "C" } else { "default" })
-                                .map_or_else(String::new, |n| format!(" COLLATE {}", quote_ident(&n)))
+                                .map_or_else(String::new, |n| format!(" COLLATE {}", coll_name(&n)))
                         } else {
                             String::new()
                         };
@@ -16462,7 +16539,7 @@ impl Builder<'_, '_> {
                 .map(|(i, g)| match named.iter().find(|n| n.0 == i) {
                     Some((_, sfx)) => sfx.clone(),
                     None => match group_key_collation(input, g) {
-                        Some(n) => format!(" COLLATE {}", crate::catalog::quote_ident(&n)),
+                        Some(n) => format!(" COLLATE {}", coll_name(&n)),
                         None => String::new(),
                     },
                 })
@@ -17011,7 +17088,7 @@ impl Builder<'_, '_> {
                 .zip(&part)
                 .map(|(k, p)| match &k.expr {
                     Expr::Collate(x, n, -1) if matches!(&**x, Expr::Col(..)) => {
-                        format!("{p} COLLATE {}{}", quote_ident(n), sort_suffix(k))
+                        format!("{p} COLLATE {}{}", coll_name(n), sort_suffix(k))
                     }
                     _ => p.clone() + &sort_suffix(k),
                 })
@@ -18534,7 +18611,7 @@ impl Builder<'_, '_> {
                         || (matches!(kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Anti)
                             && own_coll(&a[0], cols).as_deref() != d.coll.as_ref().map(|c| c.name.as_str()))) =>
             {
-                let t = t.strip_suffix(&format!(" COLLATE {}", d.coll.as_ref().map_or("", |c| c.name.as_str()))).unwrap_or(&t).to_string();
+                let t = t.strip_suffix(&format!(" COLLATE {}", d.coll.as_ref().map_or_else(String::new, |c| coll_name(&c.name)))).unwrap_or(&t).to_string();
                 format!("({t})::{}", type_name(&a[0].ty()))
             }
             _ => t,
@@ -18907,7 +18984,8 @@ impl Builder<'_, '_> {
             // on x too, as a merge join's keys are. A grouping or DISTINCT on x reads it
             // presorted.)
             if method == JoinMethod::NestLoop && kind == JoinKind::Inner && !swapped && !params.is_empty() {
-                for (j, k) in param_equalities(right) {
+                for (j, k, under) in param_equalities(right) {
+                    let under = under.map(|c| format!(" COLLATE {}", coll_name(&c)));
                     let Some(pe @ Expr::Col(..)) = params.get(k) else { continue };
                     if j >= r.exported.len() {
                         continue;
@@ -18934,6 +19012,7 @@ impl Builder<'_, '_> {
                     for (i, o) in n.order.iter().enumerate() {
                         if let Some(rest) = o.strip_prefix(a.as_str())
                             && (rest.is_empty() || rest.starts_with(' '))
+                            && under.as_ref().is_none_or(|u| rest == u || rest.starts_with(&format!("{u} ")))
                         {
                             if !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str())) {
                                 n.order_eq[i].push(format!("{b}{rest}"));
@@ -19592,22 +19671,30 @@ fn lock_rows(child: ExNode) -> ExNode {
 }
 
 fn union_arms<'p>(p: &'p Arc<Plan>, all: bool, out: &mut Vec<&'p Arc<Plan>>) {
-    match &**p {
-        Plan::SetOp {
-            kind: SetOpKind::Union,
-            all: a,
-            left,
-            right,
-            ..
-        } if *a == all => {
-            union_arms(left, all, out);
-            union_arms(right, all, out);
+    fn arms<'p>(p: &'p Arc<Plan>, all: bool, top: &[Option<String>], out: &mut Vec<&'p Arc<Plan>>) {
+        match &**p {
+            Plan::SetOp {
+                kind: SetOpKind::Union,
+                all: a,
+                left,
+                right,
+                nondet,
+                ..
+            } if *a == all && crate::sql::plan::same_nondet(nondet, top) => {
+                arms(left, all, top, out);
+                arms(right, all, top, out);
+            }
+            Plan::Append { inputs, inh: None, .. } if all => {
+                inputs.iter().for_each(|i| arms(i, all, top, out))
+            }
+            _ => out.push(p),
         }
-        Plan::Append { inputs, inh: None, .. } if all => {
-            inputs.iter().for_each(|i| union_arms(i, all, out))
-        }
-        _ => out.push(p),
     }
+    let top: &[Option<String>] = match &**p {
+        Plan::SetOp { nondet, .. } => nondet,
+        _ => &[],
+    };
+    arms(p, all, top, out);
 }
 
 /// A system catalog's tuples as the planner estimates them (its RelOptInfo.tuples).
@@ -19745,7 +19832,7 @@ impl CtePlan {
         CtePlan(cte.clone(), Default::default())
     }
 
-    pub fn plan(&self) -> &Plan {
+    pub fn plan(&self) -> &Arc<Plan> {
         &self.0
     }
 }
@@ -19781,7 +19868,7 @@ pub(crate) fn push_cte_estimates(ctes: &[(usize, Arc<Plan>)], names: &[String], 
     let mut n = 0;
     for ((_, cte), name) in ctes.iter().zip(names) {
         let e = CteEstimate::of(cte, ctx);
-        cte_push(name.clone(), e.rows, e.cols.clone(), e.order.clone());
+        cte_push(name.clone(), e.rows, e.cols.clone(), e.order.clone(), cte_colls(cte));
         n += 1;
         let kept = (Arc::downgrade(cte), ctx.sess.settings.borrow().generation(), std::rc::Rc::new(e));
         KEPT_CTES.with_borrow_mut(|m| {
@@ -19813,7 +19900,7 @@ pub(crate) fn push_work_estimate(id: usize, base: &Arc<Plan>, ctx: &ExecCtx) {
             groups: None,
         })
         .collect();
-    cte_push(format!("\u{1}{id}"), e.rows * 10.0, cols, Vec::new());
+    cte_push(format!("\u{1}{id}"), e.rows * 10.0, cols, Vec::new(), cte_colls(base));
 }
 
 pub(crate) fn pop_cte_estimates(n: usize) {
@@ -19888,8 +19975,8 @@ fn cte_col_width(estimated: u32, ty: &DataType) -> u32 {
     }
 }
 
-fn cte_push(name: String, rows: f64, cols: Vec<ColInfo>, order: Vec<SortKey>) {
-    CTE_ORDERS.with(|m| m.borrow_mut().push((name.clone(), order)));
+fn cte_push(name: String, rows: f64, cols: Vec<ColInfo>, order: Vec<SortKey>, colls: Vec<Option<String>>) {
+    CTE_ORDERS.with(|m| m.borrow_mut().push((name.clone(), order, colls)));
     CTE_ESTIMATES.with(|m| m.borrow_mut().push((name, rows, cols)));
 }
 
@@ -19947,6 +20034,16 @@ fn plan_output_order(p: &Arc<Plan>, ctx: &ExecCtx) -> Vec<SortKey> {
     out
 }
 
+/// The collations of a CTE's columns, by name (None: not known).
+fn cte_colls(p: &Plan) -> Vec<Option<String>> {
+    (0..super::binder::plan_width(p)).map(|c| super::paths::colls::plan_col_collation(p, c)).collect()
+}
+
+/// The collation of column `c` of the CTE `name` of the WITH being planned.
+pub(crate) fn cte_collation(name: &str, c: usize) -> Option<String> {
+    CTE_ORDERS.with(|m| m.borrow().iter().rev().find(|x| x.0 == name).and_then(|x| x.2.get(c).cloned().flatten()))
+}
+
 /// A CTE Scan's order (`plan_output_order` of its query), by the CTE's name.
 pub(crate) fn cte_order(name: &str) -> Vec<SortKey> {
     CTE_ORDERS.with(|m| m.borrow().iter().rev().find(|x| x.0 == name).map(|x| x.1.clone()).unwrap_or_default())
@@ -19958,8 +20055,8 @@ thread_local! {
     /// The CTEs of the WITH bodies being planned (`push_cte_estimates`).
     static CTE_ESTIMATES: std::cell::RefCell<Vec<(String, f64, Vec<ColInfo>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Beside each CTE_ESTIMATES entry: the CTE's output order (its query's pathkeys, which
-    /// a CTE Scan keeps).
-    static CTE_ORDERS: std::cell::RefCell<Vec<(String, Vec<SortKey>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// a CTE Scan keeps), and its columns' collations.
+    static CTE_ORDERS: std::cell::RefCell<Vec<(String, Vec<SortKey>, Vec<Option<String>>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Converting a filter's input that is a FROM subquery's windows.
     static FILTER_OVER_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Converting the input of a node that asks it for no exact target list (an Aggregate:
@@ -21640,6 +21737,7 @@ fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Optio
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o,
         prefix: true,
@@ -22330,6 +22428,7 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
         // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
         let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(p) };
         let mut b = Builder {
+            _open: crate::catalog::seal::seal(false),
             ctx,
             o: &o,
             prefix: true,
@@ -22438,6 +22537,7 @@ pub fn set_group_estimates(
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(input) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -22651,6 +22751,7 @@ pub fn agg_redundant_keys(
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(input) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -22748,6 +22849,7 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -22964,6 +23066,7 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -23535,8 +23638,9 @@ fn plan_estimate(n: &ExNode, width_of: usize) -> PlanEstimate {
 }
 
 /// A parameterized scan's equalities of one of its columns with a value of the outer side,
-/// `col = $k` either way round, of one type: (the column, the parameter).
-pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize)> {
+/// `col = $k` either way round, of one type: (the column, the parameter, the collation when it
+/// takes strings of other bytes for equal: the two then have one place in its order only).
+pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize, Option<String>)> {
     let Plan::Scan(s) = p else { return Vec::new() };
     let Some(f) = &s.filter else { return Vec::new() };
     let mut parts = Vec::new();
@@ -23552,7 +23656,7 @@ pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize)> {
                 (Expr::Col(j, t), Expr::Outer(1, k, u)) | (Expr::Outer(1, k, u), Expr::Col(j, t))
                     if t.without_typmod() == u.without_typmod() =>
                 {
-                    Some((*j, *k))
+                    Some((*j, *k, d.coll.as_ref().filter(|c| !c.deterministic).map(|c| c.name.clone())))
                 }
                 _ => None,
             }
@@ -24424,7 +24528,12 @@ pub(crate) fn distinct_keys_fixed(input: &Plan) -> bool {
             Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 => {
                 let is_col = |e: &Expr| matches!(strip_relabel(e), Expr::Col(i, _) if *i == c);
                 let is_const = |e: &Expr| matches!(strip_relabel(e), Expr::Const(..));
-                (is_col(&args[0]) && is_const(&args[1])) || (is_col(&args[1]) && is_const(&args[0]))
+                // (Under another collation than the column's own it is another class, make_canonical_pathkey: the DISTINCT keeps its key.)
+                let own = || scan.table.columns.get(c).and_then(|x| x.collation.clone().or_else(|| x.ty.default_collation().map(str::to_string)));
+                let same = |k: &crate::types::collation::Collation| k.oid == crate::types::collation::DEFAULT_OID || own().as_deref() == Some(k.name.as_str());
+                ((is_col(&args[0]) && is_const(&args[1])) || (is_col(&args[1]) && is_const(&args[0])))
+                    && d.coll.as_ref().is_none_or(|k| same(k))
+                    && !args.iter().any(|a| !a.columns().is_empty() && crate::sql::binder::optimize::blank_trims(a))
             }
             _ => false,
         })
@@ -24634,6 +24743,7 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o,
         // (An inheritance tree's parent is a range table entry besides its members.)

@@ -446,7 +446,8 @@ CREATE TABLE IF NOT EXISTS drain_links (
     kept TEXT NOT NULL
 );
 -- A drain's key to revoke from `due` (unix ms, the database's clock): one replaced, after a grace
--- (batches on their way, other nodes, still send with it), or one whose drain went. Tried again,
+-- (batches on their way, other nodes, still send with it), one whose drain went, or one just made,
+-- until the write that gives it to its drain takes the row out ([`Store::hold_drain_key`]). Tried again,
 -- waiting twice as long each time (an hour at most), until it's gone; a pass claims a row first.
 CREATE TABLE IF NOT EXISTS retired_drain_keys (
     kind TEXT NOT NULL,
@@ -8823,7 +8824,23 @@ impl Store {
 
     // ── log drains ──
 
-    /// A drain, and (a bucket drain's) the minted key to revoke when it goes, in one write.
+    /// A key just made for a drain (`kept`: what revokes it): revoked in [`DRAIN_KEY_HELD_MS`], unless
+    /// the write that gives it to its drain was done by then. So none stays that no drain has, whatever
+    /// becomes of that write, its answer or the node.
+    pub fn hold_drain_key(&self, kind: &str, r#ref: &str, kept: &str) -> Result<()> {
+        let due = self.now()? + DRAIN_KEY_HELD_MS;
+        Ok(self.write(|c| retire_drain_key(c, kind, r#ref, kept, due))?)
+    }
+
+    /// A held key that no drain gets, revoked from now. One that its drain has after all isn't held
+    /// any more, and stays.
+    pub fn free_drain_key(&self, kind: &str, r#ref: &str, kept: &str) -> Result<()> {
+        self.execute("UPDATE retired_drain_keys SET due = 0 WHERE kind = ? AND ref = ? AND kept = ?", [kind, r#ref, kept])?;
+        Ok(())
+    }
+
+    /// A drain, and (a bucket drain's) the minted key to revoke when it goes ([held](Store::hold_drain_key)
+    /// until this), in one write.
     /// `metrics`: a search drain's metrics data stream, its minutes going there from now.
     #[allow(clippy::too_many_arguments)]
     pub fn add_drain_linked(&self, id: &str, project: &str, host: &str, url: &str, secret: &str, format: &str, d: &DrainSettings, link: Option<(&str, &str, &str)>, streams: Option<(&str, Option<&str>)>) -> Result<LogDrain> {
@@ -8839,6 +8856,7 @@ impl Store {
             )?;
             if let Some((kind, r, kept)) = link {
                 c.execute("INSERT INTO drain_links (drain, kind, ref, kept) VALUES (?, ?, ?, ?)", params![id, kind, r, kept])?;
+                take_drain_key(c, kind, r, kept)?;
             }
             Ok::<(), Error>(())
         })?;
@@ -8893,8 +8911,8 @@ impl Store {
     }
 
     /// A search drain that had no metrics data stream gets one: its headers are its new key's
-    /// (minted for both streams), and what revokes that key replaces the old one's, in one write.
-    /// What revokes the old key (it's ended after this).
+    /// (minted for both streams, [held](Store::hold_drain_key) until this), and what revokes that key
+    /// replaces the old one's, which is ended after `grace_ms`, in one write.
     pub fn rekey_drain_for_metrics(&self, project: &str, id: &str, stream: &str, headers: &[(String, String)], kept: &str, grace_ms: i64) -> Result<()> {
         let h = self.seal_drain_headers(id, headers);
         let names = to_json(&headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
@@ -8903,12 +8921,10 @@ impl Store {
             if c.execute("UPDATE log_drains SET metrics_stream = ?, metrics = 1, headers_sealed = ?, header_names = ? WHERE id = ? AND project = ? AND metrics_stream IS NULL", params![stream, h, names, id, project])? == 0 {
                 return Err(Error::Conflict(format!("log drain {id} changed meanwhile")));
             }
-            let old: Option<(String, String, String)> = c.query_row("SELECT kind, ref, kept FROM drain_links WHERE drain = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let (kind, r, old): (String, String, String) = c.query_row("SELECT kind, ref, kept FROM drain_links WHERE drain = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             c.execute("UPDATE drain_links SET kept = ? WHERE drain = ?", params![kept, id])?;
-            if let Some((kind, r, old)) = old {
-                retire_drain_key(c, &kind, &r, &old, due)?;
-            }
-            Ok(())
+            take_drain_key(c, &kind, &r, kept)?;
+            Ok(retire_drain_key(c, &kind, &r, &old, due)?)
         })
     }
 
@@ -9467,6 +9483,17 @@ fn job_row(r: &code_sql::Row<'_>) -> code_sql::Result<Job> {
         retries: r.get::<_, i64>(8)? as u32,
         parallelism: r.get::<_, i64>(9)? as u32,
     })
+}
+
+/// How long a key just made for a drain waits for it ([`Store::hold_drain_key`]): the write follows at once.
+const DRAIN_KEY_HELD_MS: i64 = 600_000;
+
+/// The drain has its key from this transaction on. Refused once it's being revoked, or that was tried: nobody can say whether it works.
+fn take_drain_key(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str, kept: &str) -> Result<()> {
+    match c.execute("DELETE FROM retired_drain_keys WHERE kind = ? AND ref = ? AND kept = ? AND claimed_at IS NULL AND tries = 0", [kind, r#ref, kept])? {
+        0 => Err(Error::Refused(Code::Stale, "the drain's key was held for too long and isn't used: try again".into())),
+        _ => Ok(()),
+    }
 }
 
 /// A drain's key retired in the caller's transaction, to be revoked from `due` ([`Store::claim_retired_drain_keys`]).

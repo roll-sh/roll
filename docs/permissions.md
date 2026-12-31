@@ -1655,7 +1655,8 @@ and roll apps). Making a project is the person's own
   allowed, anything else is decided on the same indices (a token limited to some indices of a
   cluster reaches the cluster in them). search narrows lists and checks a remote cluster with it.
 - `POST /v1/access/check` decides a person's token as the gate does: held within their session,
-  and on what the request lends.
+  and on what the request lends. What only a person does, or only their signed-in session, is a
+  `deny` there for a token too, with the gate's own `code` (`not_a_person`, `needs_session`).
 - A session's request that changes something (anything but a GET, HEAD or OPTIONS) is an audit
   row, allowed or refused (`source: "session"`, "Audit" below): who, the route, what it was
   about and how it ended. Its reads aren't rows. search also records what anyone changes on a
@@ -3376,7 +3377,8 @@ yes; the live request can still be refused for one of those. A product's pre-che
 (`Access::acting_may`, roll apps' rollback with its data) decides this way too, as an agent's when
 the request it acts for was one (`roll_auth::AgentCall`), and the call it then makes still goes
 through the gate. So does what's asked every minute about a token that has something open
-(`Access::would_let_in`; "What's open asks again"), which reads the `ip_allow` too, and the secret it
+(`Access::would_let_in`; "What's open asks again") and about an upload once it's there
+(`Access::still_lets_in`; "An upload asks again"), which reads the `ip_allow` too, and the secret it
 was opened with (one that was rotated away is a no, and so is an access token whose client has a new
 credential since): a no ends it, and an ask does unless a person said yes when it opened, or it's for
 a quota or unusual behaviour. That yes was for opening it: one "for 1 hour" doesn't end what was
@@ -3796,6 +3798,29 @@ What isn't asked about here:
 - an answer that only takes long: a file, a git clone, an image, an exported log. It has an end of its
   own, so it's let go on. What's told apart is the answer's type: only `text/event-stream` and
   WebSockets are asked about.
+
+## An upload asks again
+
+The body of a request can take minutes, or hours. The gate decides it when it begins, and it's asked
+about once more when all of it is there, before anything is done with it (`roll_auth::stay::still`;
+`Access::still_lets_in`): a deploy's archive, files for a service's instance or a sandbox, and files
+for a preview's service. On a fleet the service's owner asks.
+
+- **What was taken away meanwhile counts at once:** a token revoked or rotated away, narrowed, or
+  used from an address its list doesn't have now; a session signed out; a role lost; an admin who
+  isn't one any more. Nothing is deployed or written, and what arrived is deleted. The answer is 401
+  when the token or session is gone, 403 when they may just not do this any more. What the product
+  asks for itself (reveal on production) is asked of their rights as they are now.
+- **What's only limited in time counts as when the upload began, for an hour at most:** a token's
+  end, a rule's hours, a temporary rule, a time-boxed elevation. After an hour it's asked with the
+  time as it is. An elevation somebody ended is taken away, not lapsed. So is a session: one that
+  ended by itself is a no too.
+- **To stop a token, revoke it.** One whose end is moved to now looks like one that ran out: what it
+  began goes on for up to an hour. Disabling, re-keying or deleting a workload identity, deleting its
+  project and cutting off what reaches a secret also revoke logins of the last hour that ran out.
+- **An approval was for this very request**, and a used up quota refuses nothing here. An approval
+  "for an hour" that's withdrawn while an upload it let in goes on isn't noticed.
+- **No answer isn't a yes:** it's asked for half a minute, then the answer is 503 and nothing was done.
 
 ## Org admins
 

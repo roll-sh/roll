@@ -218,8 +218,18 @@ pub fn varstr_cmp(a: &[u8], b: &[u8]) -> i32 {
     if let Some(c) = crate::types::collation::default_unless_bytewise()
         && let (Ok(x), Ok(y)) = (std::str::from_utf8(a), std::str::from_utf8(b))
     {
-        return c.cmp(x, y) as i32;
+        // (The collator's -1, 0 or 1; strings it takes for equal by their bytes.)
+        return match c.strcoll(x, y) {
+            Ordering::Equal => memcmp(a, b),
+            o => o as i32,
+        };
     }
+    memcmp(a, b)
+}
+
+/// memcmp and then the lengths, whatever any collation says: the first differing bytes'
+/// difference, else the shorter string first.
+pub fn memcmp(a: &[u8], b: &[u8]) -> i32 {
     match a.iter().zip(b).find(|(x, y)| x != y) {
         Some((x, y)) => *x as i32 - *y as i32,
         None => match a.len().cmp(&b.len()) {

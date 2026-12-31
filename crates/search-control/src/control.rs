@@ -1117,6 +1117,8 @@ pub struct Control {
     history_windows: Mutex<(i64, i64)>,
     /// The roll-cluster fleet this node serves clusters in ([`Control::join`]).
     leases: OnceLock<Arc<crate::cluster::ClusterLeases>>,
+    /// Whose the names are that requests come with, there.
+    pub(crate) names: Arc<crate::cluster::Names>,
     /// Resolves snapshot repositories' credential references ([`Control::set_secrets`]).
     secret_refs: Arc<crate::secret_refs::CatalogRefs>,
     /// roll streams, for `roll_stream` connectors ([`Control::set_streams`]).
@@ -1270,6 +1272,7 @@ impl Control {
             refreshed: Mutex::new(HashMap::new()),
             history_windows: Mutex::new(history_windows),
             leases: OnceLock::new(),
+            names: Default::default(),
             secret_refs,
             streams,
             postgres,

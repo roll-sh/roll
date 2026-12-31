@@ -10,6 +10,7 @@
 //!
 //! What it keys: one range, geometric or ordered scalar column (an interval per row, two
 //! for a box), and the columns of integer-like types compared by `=` (a partition each).
+//! One text column (`Words`, SP-GiST's text_ops and btree_gist's): the rows by their strings' bytes.
 //! Other conditions narrow nothing; an index with nothing to key, a scan whose snapshot is
 //! older than the structure, or a serializable scan (its predicate locks are the full
 //! scan's) reads every row. KNN scans walk a structure nearest-first instead (`near`,
@@ -90,8 +91,9 @@ struct Posting {
 }
 
 impl Posting {
-    /// Appends `row` (greater than every row in it).
-    fn push(&mut self, row: u32) {
+    /// Appends `row` (greater than every row in it); the memory it took for it.
+    fn push(&mut self, row: u32) -> usize {
+        let held = self.bytes.capacity();
         let mut d = if self.len == 0 { row } else { row - self.last };
         while d >= 0x80 {
             self.bytes.push((d as u8) | 0x80);
@@ -100,6 +102,7 @@ impl Posting {
         self.bytes.push(d as u8);
         self.last = row;
         self.len += 1;
+        self.bytes.capacity() - held
     }
     fn len(&self) -> usize {
         self.len as usize
@@ -145,7 +148,10 @@ fn intersect_posting(a: &[u32], b: &Posting) -> Vec<u32> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
+    /// A range by its bounds, a multirange by its first and last one.
     Range,
+    /// An inet or cidr by the first and last address of its network.
+    Net,
     Geo,
     Scalar,
 }
@@ -187,18 +193,25 @@ fn fits(ty: &DataType, v: &Value) -> bool {
     )
 }
 
+/// Whether a range type's bounds are ordered as their `ord_key`s are.
+fn ordered_bounds(rt: &crate::types::range::RangeType) -> bool {
+    rt.subtype_opclass.is_none() && (ordered_scalar(&rt.subtype) || matches!(rt.subtype, DataType::Numeric(_)))
+}
+
 fn shape(bix: &BoundIndex) -> Option<Shape> {
     let mut dim = None;
     let mut parts = Vec::new();
     let tys: Vec<DataType> = bix.keys.iter().map(|k| k.ty()).collect();
     for (i, ty) in tys.iter().enumerate() {
         let kind = match ty {
-            DataType::Range(rt) if matches!(rt.oid, 3904 | 3926 | 3908 | 3910 | 3912) => Some(Kind::Range),
+            DataType::Range(rt) | DataType::Multirange(rt) if ordered_bounds(rt) => Some(Kind::Range),
+            DataType::Inet | DataType::Cidr => Some(Kind::Net),
             DataType::Point | DataType::GBox | DataType::Polygon | DataType::Circle => Some(Kind::Geo),
             _ => None,
         };
         match kind {
-            Some(k) if dim.is_none_or(|(_, d)| d == Kind::Scalar) => dim = Some((i, k)),
+            // (A range tells more rows apart than a network beside it.)
+            Some(k) if dim.is_none_or(|(_, d)| d == Kind::Scalar || d == Kind::Net && k != Kind::Net) => dim = Some((i, k)),
             Some(_) => {}
             None => {
                 // (Byte-equal exactly when `=`: no collations, no -0, no numeric scales.)
@@ -235,6 +248,8 @@ fn ord_key(v: &Value) -> Option<u64> {
         Value::Float8(x) => f(*x),
         // (By its span, as interval_cmp orders intervals: a float's key, as near as an f64 is.)
         Value::Interval(iv) => f(iv.cmp_key() as f64),
+        // (Two next to each other may be one f64, but never the other way round.)
+        Value::Numeric(n) => f(n.to_f64()),
         _ => None,
     }
 }
@@ -261,17 +276,39 @@ fn geo_box(v: &Value, fuzz: bool) -> Option<((u64, u64), (u64, u64))> {
     Some(((k(w(lx, -1.0))?, k(w(hx, 1.0))?), (k(w(ly, -1.0))?, k(w(hy, 1.0))?)))
 }
 
-/// A range's bounds as keys (unbounded: the ends of the key space); None: empty.
-fn range_keys(v: &Value) -> Option<Option<(u64, u64)>> {
-    let Value::Range(r) = v else { return None };
-    if r.empty {
-        return Some(None);
+/// The first and last address of an inet's or cidr's network, IPv4's before IPv6's (of those the first 63 bits).
+fn net_keys(v: &Value) -> Option<(u64, u64)> {
+    let Value::Inet(a, bits) = v else { return None };
+    match a.len() {
+        4 => {
+            let (x, host) = (u32::from_be_bytes(a[..4].try_into().ok()?), u32::MAX.checked_shr(*bits as u32).unwrap_or(0));
+            Some(((x & !host) as u64, (x | host) as u64))
+        }
+        16 => {
+            let (x, host) = (u64::from_be_bytes(a[..8].try_into().ok()?), u64::MAX.checked_shr(*bits as u32).unwrap_or(0));
+            let key = |x: u64| 1 << 63 | x >> 1;
+            Some((key(x & !host), key(x | host)))
+        }
+        _ => None,
     }
-    let lo = match &r.lower {
+}
+
+/// A range's bounds as keys (unbounded: the ends of the key space), a multirange's outermost ones; None: empty.
+fn range_keys(v: &Value) -> Option<Option<(u64, u64)>> {
+    let (first, last) = match v {
+        Value::Range(r) if !r.empty => (&**r, &**r),
+        Value::Range(_) => return Some(None),
+        Value::Multirange(m) => match (m.first(), m.last()) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Some(None),
+        },
+        _ => return None,
+    };
+    let lo = match &first.lower {
         None => 0,
         Some(b) => ord_key(b)?,
     };
-    let hi = match &r.upper {
+    let hi = match &last.upper {
         None => u64::MAX,
         Some(b) => ord_key(b)?,
     };
@@ -304,6 +341,10 @@ fn place(sh: &Shape, vals: &[Value]) -> Place {
         Kind::Range => match range_keys(v) {
             Some(Some(x)) => Place::At(part, x, all),
             Some(None) => Place::Empty(part),
+            None => Place::Always,
+        },
+        Kind::Net => match net_keys(v) {
+            Some(x) => Place::At(part, x, all),
             None => Place::Always,
         },
         Kind::Geo => match geo_box(v, false) {
@@ -373,7 +414,7 @@ fn narrow(q: &mut Query, kind: Kind, op: &str, arg: &Value) {
         Kind::Range => {
             // An element (`@>` a value) is the range [v, v].
             let a = match arg {
-                Value::Range(_) => match range_keys(arg) {
+                Value::Range(_) | Value::Multirange(_) => match range_keys(arg) {
                     Some(Some(a)) => a,
                     // (Empty, or bounds without keys: nothing narrows.)
                     _ => return,
@@ -412,6 +453,24 @@ fn narrow(q: &mut Query, kind: Kind, op: &str, arg: &Value) {
                 ">>" | "&>" => {
                     q.x.lo_min(if op == ">>" { a.1 } else { a.0 });
                     q.empties = false;
+                }
+                _ => return,
+            }
+        }
+        Kind::Net => {
+            let Some((lo, hi)) = net_keys(arg) else { return };
+            match op {
+                "&&" => {
+                    q.x.lo_max(hi);
+                    q.x.hi_min(lo);
+                }
+                "=" | "<<" | "<<=" => {
+                    q.x.lo_min(lo);
+                    q.x.hi_max(hi);
+                }
+                ">>" | ">>=" => {
+                    q.x.lo_max(lo);
+                    q.x.hi_min(hi);
                 }
                 _ => return,
             }
@@ -465,11 +524,11 @@ fn narrow(q: &mut Query, kind: Kind, op: &str, arg: &Value) {
 
 /// The query of conditions `conds` (index column, operator, argument) on an index of
 /// shape `sh`.
-fn query(sh: &Shape, conds: &[(usize, &str, Value)]) -> Query {
+fn query(sh: &Shape, conds: &Conds) -> Query {
     let mut q = Query { part: None, x: ANY, y: ANY, empties: true, narrowed: false, disc: None };
     let mut part = Vec::new();
     for &p in &sh.parts {
-        match conds.iter().find(|(c, op, v)| *c == p && *op == "=" && fits(&sh.tys[p], v)) {
+        match conds.list.iter().find(|(c, op, v)| *c == p && *op == "=" && fits(&sh.tys[p], v)) {
             Some((_, _, v)) => encode_index_value(&mut part, v, false, false, None),
             None => {
                 part.clear();
@@ -482,7 +541,7 @@ fn query(sh: &Shape, conds: &[(usize, &str, Value)]) -> Query {
         q.narrowed = true;
     }
     if let Some((i, kind)) = sh.dim {
-        for (c, op, v) in conds {
+        for (c, op, v) in &conds.list {
             // (A range's or a geometric column's argument: keyed by its own type.)
             if *c == i && !v.is_null() && (kind != Kind::Scalar || fits(&sh.tys[i], v)) {
                 narrow(&mut q, kind, op, v);
@@ -517,8 +576,10 @@ impl Quant {
         (x.saturating_sub(self.base) >> self.shift).min(u32::MAX as u64) as u32
     }
 
-    /// One that keeps most of `keys` apart: from their 0.1th to their 99.9th percentile
-    /// (unbounded ends left out).
+    /// One that keeps most of `keys` apart: from their 0.1th to their 99.9th percentile (unbounded ends
+    /// left out) at 24 bits, or each by itself where they span less; and as well what comes past
+    /// either end, up to a hundred times as far (rows are added later, and times and numbers that
+    /// count up all come past the last one: clamped there, every search found them all).
     fn fit(mut keys: Vec<u64>) -> Quant {
         keys.retain(|&k| k != 0 && k != u64::MAX);
         if keys.is_empty() {
@@ -527,7 +588,8 @@ impl Quant {
         let n = keys.len();
         let lo = *keys.select_nth_unstable(n / 1000).1;
         let hi = *keys.select_nth_unstable(n - 1 - n / 1000).1;
-        Quant { base: lo, shift: (64 - (hi - lo).leading_zeros()).saturating_sub(32) }
+        let shift = (64 - (hi - lo).leading_zeros()).saturating_sub(24).min(32);
+        Quant { base: lo.saturating_sub(1 << (shift + 31)), shift }
     }
 
     /// The least float whose key maps to `q` (an f64 key's, `ord_key`; -inf past the
@@ -594,6 +656,8 @@ struct Grid {
     /// The time its rows were read at: older snapshots can't use it.
     ts: u64,
     parts: HashMap<Vec<u8>, u32>,
+    /// The memory of `parts` (`heap_bytes`).
+    part_bytes: usize,
     /// Each entry's row: its data key past the table's prefix, and its second interval
     /// (a box's y; two-dimensional shapes only).
     rows: RowKeys,
@@ -628,6 +692,9 @@ struct Grid {
     /// A point column's grid: each row's point as placed (NaN: not placed), which decides a
     /// condition on it without reading the row (`candidate_points`).
     pts: Option<Vec<(f64, f64)>>,
+    /// The entries' keys before they were mapped, of a grid that isn't built at once but grows (a
+    /// transaction's own rows): mapped anew as it does (`refit`).
+    log: Option<Vec<RawEnt>>,
 }
 
 impl Grid {
@@ -637,6 +704,7 @@ impl Grid {
             fingerprint,
             ts,
             parts: HashMap::new(),
+            part_bytes: 0,
             rows: RowKeys::default(),
             ys: Vec::new(),
             qx: Quant::TOP,
@@ -655,6 +723,7 @@ impl Grid {
             ypmax: Vec::new(),
             built: 0,
             pts: None,
+            log: None,
         }
     }
 
@@ -664,7 +733,11 @@ impl Grid {
 
     fn part_id(&mut self, p: Vec<u8>) -> u32 {
         let n = self.parts.len() as u32;
-        *self.parts.entry(p).or_insert(n)
+        let held = &mut self.part_bytes;
+        *self.parts.entry(p).or_insert_with_key(|k| {
+            *held += k.capacity() + std::mem::size_of::<(Vec<u8>, u32)>() + 1;
+            n
+        })
     }
 
     /// Adds row `suffix` (its data key past the table's prefix) with index values `vals`
@@ -695,6 +768,9 @@ impl Grid {
             Place::At(p, x, yy) => {
                 let part = self.part_id(p);
                 y = yy;
+                if let Some(log) = &mut self.log {
+                    log.push((part, x, yy, row));
+                }
                 match &mut self.raw {
                     Some(raw) => raw.push((part, x, yy, row)),
                     None => self.delta.push(Ent { part, lo: self.qx.q(x.0), hi: self.qx.q(x.1), row }),
@@ -727,6 +803,15 @@ impl Grid {
                 self.ys[row as usize] = (self.qy.q(y.0), self.qy.q(y.1));
             }
         }
+    }
+
+    /// Every entry mapped again, by quantizers fit to all of them (`log`).
+    fn refit(&mut self) {
+        self.raw = self.log.clone();
+        self.sorted.clear();
+        self.delta.clear();
+        self.map_raw();
+        self.merge();
     }
 
     fn merge(&mut self) {
@@ -964,8 +1049,15 @@ impl Zones {
 /// rows: 30-60 bytes each placed one by one, a byte or two per trigram or element). Past
 /// it, its table's scans read every row.
 fn budget(ctx: &ExecCtx) -> usize {
-    (ctx.sess.db.store.cache_capacity() / 2).max(128 << 20)
+    match BUDGET_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => (ctx.sess.db.store.cache_capacity() / 2).max(128 << 20),
+        n => n,
+    }
 }
+
+/// `budget`, where a test sets another (0: none).
+#[doc(hidden)]
+pub static BUDGET_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// An index whose structure would hold more than `budget` (its definition's fingerprint).
 struct TooBig(String);
@@ -981,11 +1073,15 @@ trait Placing: Send + Sized + 'static {
     fn fingerprint(&self) -> &str;
     /// Rows added again (written again, deleted) have piled up: built afresh.
     fn stale(&self) -> bool;
-    /// The memory it holds (bytes).
+    /// The memory it holds (bytes), kept count of as rows are added: asked after each.
     fn heap_bytes(&self) -> usize;
     /// Whether its row keys are as many bytes as it can address.
     fn full(&self) -> bool {
         false
+    }
+    /// Whether it holds more than one may (`budget`).
+    fn too_big(&self, budget: usize) -> bool {
+        Self::ROW_CAP && (self.full() || self.heap_bytes() > budget)
     }
     /// A commit wrote a row of the table since it was built (`structure` passes its writes
     /// on as they are logged; a deletion is passed on only so).
@@ -1016,12 +1112,14 @@ impl Placing for Grid {
         &self.fingerprint
     }
     fn stale(&self) -> bool {
-        self.rows.len() > 2 * self.built + 4096
+        // (Sooner while it is small: its keys are mapped by the rows it was built of, and by a
+        // handful, or none, every later one may be the same.)
+        self.rows.len() > 2 * self.built + self.built.clamp(16, 4096)
     }
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         self.rows.heap_bytes()
-            + self.parts.keys().map(|k| k.capacity() + size_of::<(Vec<u8>, u32)>() + 1).sum::<usize>()
+            + self.part_bytes
             + self.ys.capacity() * size_of::<(u32, u32)>()
             + self.raw.as_ref().map_or(0, |r| r.capacity() * size_of::<RawEnt>())
             + (self.sorted.capacity() + self.delta.capacity()) * size_of::<Ent>()
@@ -1078,6 +1176,12 @@ fn placed_by(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Option<BoundIndex> {
     }
 }
 
+/// Whether index `index` of `table` has a structure made of its rows already, or being made.
+pub fn has_structure(db: &crate::txn::Database, table: u32, index: u32) -> bool {
+    let st = db.watch.state(table, crate::txn::watch::slot(index, false));
+    st.is_some_and(|st| st.try_lock().is_none_or(|g| !g.is::<TooBig>()))
+}
+
 /// Whether index `index` of `table` has a structure now (for tests).
 #[doc(hidden)]
 pub fn has_structure_for_test(db: &crate::txn::Database, table: u32, index: u32) -> bool {
@@ -1124,58 +1228,99 @@ fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx)
     let db = &ctx.sess.db;
     let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
     let fp = fingerprint(&nopred);
-    if let Some(st) = db.watch.state(t.oid, crate::txn::watch::slot(bix.index.oid, false)) {
-        let mut g = held(&st, ctx)?;
-        if g.downcast_ref::<TooBig>().is_some_and(|b| b.0 == fp) {
-            return Ok(None);
-        }
-        if let Some(p) = g.downcast_mut::<P>()
-            && p.fingerprint() == fp
-            && let Some(writes) = db.watch.pending(t.oid, crate::txn::watch::slot(bix.index.oid, false), &st)
-        {
-            for (k, v) in writes {
-                p.written();
-                if let Some(v) = v {
-                    let v = spliced(db, &k, v);
-                    p.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+    let at = crate::txn::watch::slot(bix.index.oid, false);
+    // (Again where somebody else made it anew, or gave it up, while this search waited for it: one makes it, the rest use that.)
+    loop {
+        let seen = db.watch.state(t.oid, at);
+        if let Some(st) = &seen {
+            let mut g = held(st, ctx)?;
+            if g.downcast_ref::<TooBig>().is_some_and(|b| b.0 == fp) {
+                return Ok(None);
+            }
+            if let Some(p) = g.downcast_mut::<P>()
+                && p.fingerprint() == fp
+                && let Some(writes) = db.watch.pending(t.oid, at, st)
+            {
+                let budget = budget(ctx);
+                let mut big = false;
+                for (k, v) in writes {
+                    p.written();
+                    if let Some(v) = v {
+                        let v = spliced(db, &k, v);
+                        p.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+                        big = p.too_big(budget);
+                        if big {
+                            break;
+                        }
+                    }
+                }
+                if big {
+                    // (Given up in a place of its own: a nearest-first walk goes on with the one it has.)
+                    let none: State = Arc::new(parking_lot::Mutex::new(Box::new(TooBig(fp.clone()))));
+                    if db.watch.replace(t.oid, at, Some(st), none, false) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if !p.stale() {
+                    drop(g);
+                    return Ok(Some(st.clone()));
                 }
             }
-            if !p.stale() {
-                drop(g);
-                return Ok(Some(st));
-            }
+        }
+        if let Some(made) = build::<P>(t, &nopred, sh, &fp, seen, ctx)? {
+            return Ok(made);
         }
     }
-    build::<P>(t, &nopred, sh, fp, ctx)
 }
 
-/// Builds index `bix`'s structure: registered (so every commit after is logged for it),
-/// then the table's rows read as of a time every commit before is visible at. (`bix`: `placed_by`'s.)
-fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &ExecCtx) -> Result<Option<State>> {
+/// How many structures were built (for tests).
+#[doc(hidden)]
+pub static BUILT_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Registers `st` for what is in `slot` of table `t`, in place of `seen`, so that every commit after is logged for it, and pins
+/// the time every commit before is visible at. None: somebody else was first (`Watch::replace`).
+pub(super) fn registered(t: &Table, slot: u64, seen: Option<State>, st: &State, ctx: &ExecCtx) -> Result<Option<crate::storage::SnapshotPin>> {
     let db = &ctx.sess.db;
-    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
-    let mut g = st.lock();
-    let last = db.store.with_commit_lock(|last| {
-        db.watch.register(t.oid, crate::txn::watch::slot(bix.index.oid, false), st.clone());
-        last
-    });
+    // (Most who come too late are told without the commit lock.)
+    let now = db.watch.state(t.oid, slot);
+    if !match (&now, &seen) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    } {
+        return Ok(None);
+    }
+    let last = db.store.with_commit_lock(|last| db.watch.replace(t.oid, slot, seen.as_ref(), st.clone(), true).then_some(last));
+    // (What was there goes before the new one grows beside it.)
+    drop((now, seen));
+    let Some(last) = last else { return Ok(None) };
     if let Err(e) = db.store.wait_visible(last) {
-        db.watch.forget_index(t.oid, crate::txn::watch::slot(bix.index.oid, false));
+        db.watch.forget_index(t.oid, slot, st);
         return Err(e);
     }
-    let pin = db.store.pin_visible();
-    let mut p = P::make(sh.clone(), fp, pin.ts);
+    Ok(Some(db.store.pin_visible()))
+}
+
+/// Builds index `bix`'s structure in place of `seen`: registered, then the table's rows read. (`bix`: `placed_by`'s.) Outer None:
+/// somebody else is at it. A builder that is cancelled leaves nothing registered: the first of those who waited makes it then.
+fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: &str, seen: Option<State>, ctx: &ExecCtx) -> Result<Option<Option<State>>> {
+    let db = &ctx.sess.db;
+    let at = crate::txn::watch::slot(bix.index.oid, false);
+    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
+    let mut g = st.lock();
+    let Some(pin) = registered(t, at, seen, &st, ctx)? else { return Ok(None) };
+    BUILT_FOR_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut p = P::make(sh.clone(), fp.to_string(), pin.ts);
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     let budget = budget(ctx);
     let read = (|| -> Result<bool> {
-        let mut n = 0usize;
         for r in db.store.scan(&start, &end, pin.ts) {
             let (k, v) = r?;
             ctx.check()?;
             p.add(&k[8..], row_values(t, bix, &v, ctx).as_deref());
-            n += 1;
-            if P::ROW_CAP && (p.full() || (n.is_multiple_of(65536) && p.heap_bytes() > budget)) {
+            if p.too_big(budget) {
                 return Ok(false);
             }
         }
@@ -1184,13 +1329,14 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     match read {
         Ok(true) => {}
         // (Too big to hold: the scans read every row, as before, without trying again until
-        // the table's log overflows.)
+        // many more are written. It reads no log.)
         Ok(false) => {
-            *g = Box::new(TooBig(fingerprint(bix)));
-            return Ok(None);
+            *g = Box::new(TooBig(fp.to_string()));
+            db.watch.replace(t.oid, at, Some(&st), st.clone(), false);
+            return Ok(Some(None));
         }
         Err(e) => {
-            db.watch.forget_index(t.oid, crate::txn::watch::slot(bix.index.oid, false));
+            db.watch.forget_index(t.oid, at, &st);
             return Err(e);
         }
     }
@@ -1198,13 +1344,47 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     tracing::debug!(table = t.oid, index = bix.index.oid, bytes = p.heap_bytes(), "search structure built");
     *g = Box::new(p);
     drop(g);
-    Ok(Some(st))
+    Ok(Some(Some(st)))
 }
 
-/// The rows of `t` (all of them, and maybe more) for which every one of `conds` (index
-/// column, operator name, argument) may hold, among those committed as of `snapshot` (None:
-/// the latest) and the transaction's own writes. None: the index has no structure, or the
-/// conditions narrow nothing: every row is to be read.
+/// Conditions on an index's columns as the structures take them: (index column, operator,
+/// argument). One they can't take is left out, and `whole` says so: rows found by the others
+/// aren't all rows it holds for, so nothing found is exact.
+pub struct Conds {
+    list: Vec<(usize, &'static str, Value)>,
+    whole: bool,
+    /// Whether every one of `list` compares strings by their bytes (its own collation does).
+    by_bytes: bool,
+}
+
+impl Conds {
+    pub fn new() -> Conds {
+        Conds { list: Vec::new(), whole: true, by_bytes: true }
+    }
+
+    /// A condition the structures are told nothing of.
+    pub fn leave_out(&mut self) {
+        self.whole = false;
+    }
+
+    /// Adds condition `e` on index column `col`, `arg` its second operand's value. Left out: what
+    /// isn't an operator with an argument, and one under a nondeterministic collation, where
+    /// equal strings differ in the bytes the structures go by.
+    pub fn add(&mut self, col: usize, e: &Expr, arg: impl FnOnce(&Expr) -> Result<Value>) -> Result<()> {
+        match e {
+            Expr::Call(def, args, _) if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) => {
+                self.by_bytes &= def.coll.as_ref().is_none_or(|c| c.bytewise());
+                self.list.push((col, def.name, arg(&args[1])?));
+            }
+            _ => self.whole = false,
+        }
+        Ok(())
+    }
+}
+
+/// The rows of `t` (all of them, and maybe more) for which every one of `conds` may hold, among
+/// those committed as of `snapshot` (None: the latest) and the transaction's own writes. None: the
+/// index has no structure, or the conditions narrow nothing: every row is to be read.
 pub enum Found {
     /// Data keys, ascending.
     Keys(Vec<Vec<u8>>),
@@ -1221,7 +1401,7 @@ pub enum Found {
 pub fn candidates(
     t: &Table,
     bix: &BoundIndex,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Found>> {
@@ -1247,7 +1427,7 @@ enum Prep {
 pub fn prepare(
     t: &Table,
     bix: &BoundIndex,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Prepared>> {
@@ -1256,6 +1436,9 @@ pub fn prepare(
     }
     if bix.index.method == "gin" {
         return Ok(element_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
+    }
+    if words_index(bix) {
+        return Ok(word_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
     }
     let Some(sh) = shape(bix) else { return Ok(None) };
     let mut q = query(&sh, conds);
@@ -1326,7 +1509,7 @@ impl Prepared {
         let end = prefix_end(&prefix);
         match &mut found {
             Found::Keys(keys) => {
-                match own_rows(t, bix, &sh, &q, ctx)? {
+                match own_rows::<Grid>(t, bix, &sh, snapshot.is_none(), ctx, |g, out| g.search(&q, out))? {
                     Some(rows) => keys.extend(rows),
                     None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
                 }
@@ -1353,7 +1536,7 @@ impl Prepared {
 pub fn candidate_points(
     t: &Table,
     bix: &BoundIndex,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<(usize, usize, Vec<(Vec<u8>, Option<crate::types::geo::Point>)>)>> {
@@ -1388,7 +1571,7 @@ pub fn candidate_points(
             .collect()
     };
     let end = prefix_end(&prefix);
-    let own = match own_rows(t, bix, &sh, &q, ctx)? {
+    let own = match own_rows::<Grid>(t, bix, &sh, snapshot.is_none(), ctx, |g, out| g.search(&q, out))? {
         Some(rows) => rows,
         None => ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k).collect(),
     };
@@ -1418,7 +1601,7 @@ pub fn nearest(
     col: usize,
     op: &str,
     arg: &Value,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Near>> {
@@ -1475,43 +1658,145 @@ pub fn nearest(
     Ok(Some(Near { own: own.into_iter(), walk }))
 }
 
-/// A transaction's own writes to the table placed for index `bix` (`Txn::derived`), and
-/// the journal position it has read them to.
-struct Own {
-    pos: usize,
+/// The rows given placed for a GiST or SP-GiST index, to be checked against each other
+/// (`dml::first_conflict`).
+pub struct Placed {
+    sh: Shape,
     grid: Grid,
 }
 
-/// The data keys of the transaction's own writes `q` may hold for: every version it wrote
-/// placed as it reads them from its journal (so a snapshot of an earlier command finds
-/// what it sees too). None: its journal was spilled (every own write is to be read).
-fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, ctx: &ExecCtx) -> Result<Option<Vec<Vec<u8>>>> {
-    let prefix = index_prefix(t.oid, 0);
-    let (own, new) = {
-        let mut txn = ctx.txn.borrow_mut();
-        let own = match txn.derived.remove(&bix.index.oid).and_then(|b| b.downcast::<Own>().ok()) {
-            Some(o) if o.grid.shape == *sh => *o,
-            _ => Own { pos: 0, grid: Grid::new(sh.clone(), String::new(), 0) },
-        };
-        let pos = txn.journal_pos();
-        let Some(new) = txn.written_since(&prefix, &prefix_end(&prefix), own.pos) else {
-            return Ok(None);
-        };
-        (Own { pos, ..own }, new)
-    };
-    let mut own = own;
-    let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
-    for (k, now, before) in new {
-        for v in [now, before].into_iter().flatten() {
-            own.grid.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref());
+impl Placed {
+    /// `rows`: their key values. None: the index's types have no structure.
+    pub fn of(bix: &BoundIndex, rows: &[Vec<Value>], ctx: &ExecCtx) -> Result<Option<Placed>> {
+        let Some(sh) = shape(bix).filter(|_| matches!(bix.index.method.as_str(), "gist" | "spgist")) else { return Ok(None) };
+        let mut grid = <Grid as Placing>::make(sh.clone(), String::new(), 0);
+        for vals in rows {
+            ctx.check()?;
+            grid.add(&[], Some(vals));
+        }
+        grid.built();
+        Ok(Some(Placed { sh, grid }))
+    }
+
+    /// The numbers of the rows `conds` may all hold for, ascending. False: they narrow nothing.
+    pub fn search(&self, conds: &Conds, out: &mut Vec<u32>) -> bool {
+        let q = query(&self.sh, conds);
+        if !q.narrowed {
+            return false;
+        }
+        out.clear();
+        self.grid.search(&q, out);
+        out.sort_unstable();
+        out.dedup();
+        true
+    }
+}
+
+/// A transaction's own writes to the table placed for index `bix` (`Txn::derived`), and
+/// the journal position it has read them to.
+struct Own<P> {
+    pos: usize,
+    placed: P,
+    /// How many rows it had when their keys were last mapped (`Grid::refit`).
+    fitted: usize,
+    /// It was made after the journal was spilled, of the rows as they were then: for `latest` alone.
+    latest: bool,
+}
+
+/// A structure that takes a transaction's own writes too (`own_rows`).
+trait PlacingOwn: Placing {
+    fn of_own(sh: &Shape) -> Self;
+    /// Whether it places rows as `sh` has them.
+    fn placed_as(&self, sh: &Shape) -> bool;
+    /// Rows were added since the last search, or none (`grown`); `fitted`: `Own::fitted`.
+    fn before_search(&mut self, _grown: bool, _fitted: &mut usize) {}
+    fn rows(&self) -> &RowKeys;
+}
+
+impl PlacingOwn for Grid {
+    fn of_own(sh: &Shape) -> Grid {
+        Grid { log: Some(Vec::new()), ..Grid::new(sh.clone(), String::new(), 0) }
+    }
+    fn placed_as(&self, sh: &Shape) -> bool {
+        self.shape == *sh
+    }
+    fn before_search(&mut self, grown: bool, fitted: &mut usize) {
+        // (A new grid's mapping (`Quant::TOP`) takes whole numbers for one and the same: every search
+        // found every row, and a check of each row a statement writes was quadratic.)
+        let n = self.rows.len();
+        if n >= 2 * (*fitted).max(8) {
+            self.refit();
+            *fitted = n;
+        } else if !grown && !self.delta.is_empty() {
+            // (Searched again without a row more: worth sorting.)
+            self.merge();
         }
     }
+    fn rows(&self) -> &RowKeys {
+        &self.rows
+    }
+}
+
+impl PlacingOwn for Words {
+    fn of_own(sh: &Shape) -> Words {
+        Words::make(sh.clone(), String::new(), 0)
+    }
+    fn placed_as(&self, _: &Shape) -> bool {
+        true
+    }
+    fn rows(&self) -> &RowKeys {
+        &self.rows
+    }
+}
+
+/// The data keys of the transaction's own writes `search` finds: every version it wrote
+/// placed as it reads them from its journal (so a snapshot of an earlier command finds
+/// what it sees too). None: its journal was spilled (every own write is to be read). `latest`: only
+/// the rows as they are now are asked for; a spill then costs one read of them, not one each time.
+fn own_rows<P: PlacingOwn>(t: &Table, bix: &BoundIndex, sh: &Shape, latest: bool, ctx: &ExecCtx, search: impl FnOnce(&P, &mut Vec<u32>)) -> Result<Option<Vec<Vec<u8>>>> {
+    let prefix = index_prefix(t.oid, 0);
+    let end = prefix_end(&prefix);
+    let fresh = || Own { pos: 0, placed: P::of_own(sh), fitted: 0, latest: false };
+    let (mut own, new) = {
+        let mut txn = ctx.txn.borrow_mut();
+        let own = match txn.derived.remove(&bix.index.oid).and_then(|b| b.downcast::<Own<P>>().ok()) {
+            Some(o) if o.placed.placed_as(sh) && (latest || !o.latest) => *o,
+            _ => fresh(),
+        };
+        let pos = txn.journal_pos();
+        match txn.written_since(&prefix, &end, own.pos, latest) {
+            Some(new) => (Own { pos, ..own }, new),
+            None if latest => {
+                let now = txn.writes_in(&prefix, &end)?.into_iter().map(|(k, v)| (k, v, None)).collect();
+                (Own { pos, latest: true, ..fresh() }, now)
+            }
+            None => return Ok(None),
+        }
+    };
+    let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
+    let grown = !new.is_empty();
+    for (k, now, before) in new {
+        ctx.check()?;
+        // (With what is stored out of line, a long value of any column: without it no row could be placed.)
+        if let Some(v) = now {
+            let v = match crate::storage::toast::has_external(&v) {
+                true => ctx.txn.borrow().whole_own(&k, v)?,
+                false => Some(v),
+            };
+            own.placed.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+        }
+        // (What a replaced version had out of line may be gone: it is always a candidate, or, where only
+        // the rows as they are now are asked for, none.)
+        match before {
+            Some(v) if latest && crate::storage::toast::has_external(&v) => own.latest = true,
+            Some(v) => own.placed.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref()),
+            None => {}
+        }
+    }
+    own.placed.before_search(grown, &mut own.fitted);
     let mut rows = Vec::new();
-    own.grid.search(q, &mut rows);
-    let keys = rows
-        .into_iter()
-        .map(|r| own.grid.rows.key(&prefix, r))
-        .collect();
+    search(&own.placed, &mut rows);
+    let keys = rows.into_iter().map(|r| own.placed.rows().key(&prefix, r)).collect();
     ctx.txn.borrow_mut().derived.insert(bix.index.oid, Box::new(own));
     Ok(Some(keys))
 }
@@ -1523,6 +1808,8 @@ struct Trigrams {
     ts: u64,
     rows: RowKeys,
     post: HashMap<[u8; 3], Posting>,
+    /// The memory of the lists in `post`.
+    list_bytes: usize,
     /// Each row's number of trigrams (at most `u16::MAX`), for KNN's bounds.
     counts: Vec<u16>,
     always: Vec<u32>,
@@ -1538,6 +1825,7 @@ impl Placing for Trigrams {
             ts,
             rows: RowKeys::default(),
             post: HashMap::new(),
+            list_bytes: 0,
             counts: Vec::new(),
             always: Vec::new(),
             nulls: Vec::new(),
@@ -1552,7 +1840,7 @@ impl Placing for Trigrams {
                 let ts = crate::ext::pg_trgm::trgm::generate(s);
                 n = ts.len().min(u16::MAX as usize) as u16;
                 for t in ts {
-                    self.post.entry(t).or_default().push(row);
+                    self.list_bytes += self.post.entry(t).or_default().push(row);
                 }
             }
             // (NULL: no operator holds for it.)
@@ -1565,6 +1853,7 @@ impl Placing for Trigrams {
         self.built = self.rows.len();
         self.rows.shrink();
         self.post.values_mut().for_each(|l| l.bytes.shrink_to_fit());
+        self.list_bytes = self.post.values().map(Posting::heap_bytes).sum();
         self.counts.shrink_to_fit();
     }
     fn fingerprint(&self) -> &str {
@@ -1577,7 +1866,7 @@ impl Placing for Trigrams {
         // (A hash table entry: its key and list, and a control byte.)
         self.rows.heap_bytes()
             + self.post.capacity() * (std::mem::size_of::<([u8; 3], Posting)>() + 1)
-            + self.post.values().map(Posting::heap_bytes).sum::<usize>()
+            + self.list_bytes
             + self.counts.capacity() * 2
             + (self.always.capacity() + self.nulls.capacity()) * 4
     }
@@ -1696,8 +1985,8 @@ fn every(mut lists: Vec<&Posting>) -> Vec<u32> {
 }
 
 /// `candidates` for a pg_trgm index.
-fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)], snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
-    if !conds.iter().any(|(_, op, v)| similarity_share(op, ctx).is_some() || !required_trigrams(op, v).is_empty()) {
+fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+    if !conds.list.iter().any(|(_, op, v)| similarity_share(op, ctx).is_some() || !required_trigrams(op, v).is_empty()) {
         return Ok(None);
     }
     let sh = Shape { dim: None, parts: Vec::new(), tys: Vec::new(), path_ops: Vec::new() };
@@ -1708,14 +1997,146 @@ fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
         return Ok(None);
     }
     let by_gin = bix.index.method == "gin";
-    let sel = conds.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(tg.select(op, v, by_gin, ctx)));
+    let sel = conds.list.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(tg.select(op, v, by_gin, ctx)));
     selected(t, &tg.rows, sel, &tg.always, false, ctx)
 }
 
+/// The rows of one text column by their strings, in the order of the strings' bytes.
+struct Words {
+    fingerprint: String,
+    ts: u64,
+    rows: RowKeys,
+    words: std::collections::BTreeMap<Box<[u8]>, Posting>,
+    /// The memory of `words`: its strings and lists, and a share of its nodes for each.
+    word_bytes: usize,
+    always: Vec<u32>,
+    nulls: Vec<u32>,
+    built: usize,
+}
+
+impl Placing for Words {
+    const ROW_CAP: bool = true;
+    fn make(_: Shape, fingerprint: String, ts: u64) -> Words {
+        Words { fingerprint, ts, rows: RowKeys::default(), words: Default::default(), word_bytes: 0, always: Vec::new(), nulls: Vec::new(), built: 0 }
+    }
+    fn add(&mut self, suffix: &[u8], vals: Option<&[Value]>) {
+        let row = self.rows.push(suffix);
+        match vals.and_then(|v| v.first()) {
+            Some(Value::Text(s)) => {
+                self.word_bytes += match self.words.get_mut(s.as_bytes()) {
+                    Some(l) => l.push(row),
+                    None => s.len() + gin::ENTRY + self.words.entry(s.as_bytes().into()).or_default().push(row),
+                };
+            }
+            // (NULL: no operator holds for it.)
+            Some(Value::Null) => self.nulls.push(row),
+            _ => self.always.push(row),
+        }
+    }
+    fn built(&mut self) {
+        self.built = self.rows.len();
+        self.rows.shrink();
+        self.words.values_mut().for_each(|l| l.bytes.shrink_to_fit());
+        self.word_bytes = self.words.iter().map(|(k, l)| k.len() + l.heap_bytes() + gin::ENTRY).sum();
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    fn stale(&self) -> bool {
+        self.rows.len() > 2 * self.built + 4096
+    }
+    fn heap_bytes(&self) -> usize {
+        self.rows.heap_bytes() + self.word_bytes + (self.always.capacity() + self.nulls.capacity()) * 4
+    }
+    fn full(&self) -> bool {
+        self.rows.full()
+    }
+}
+
+impl Words {
+    /// The rows `op arg` may hold for, where `op` is one of those a string's bytes decide (`narrows`).
+    fn select(&self, op: &str, arg: &Value, narrows: bool) -> gin::Sel {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let Value::Text(s) = arg else { return gin::Sel::All };
+        if !narrows {
+            return gin::Sel::All;
+        }
+        let b = s.as_bytes();
+        let op = match op {
+            "~<~" => "<",
+            "~<=~" => "<=",
+            "~>~" => ">",
+            "~>=~" => ">=",
+            op => op,
+        };
+        let after = prefix_end(b);
+        let (lo, hi) = match op {
+            "=" => (Included(b), Included(b)),
+            "<" => (Unbounded, Excluded(b)),
+            "<=" => (Unbounded, Included(b)),
+            ">" => (Excluded(b), Unbounded),
+            ">=" => (Included(b), Unbounded),
+            // (No string starts with a byte 0xff, so a prefix has an end; the empty one is every string's.)
+            "^@" if b.is_empty() => (Unbounded, Unbounded),
+            "^@" => (Included(b), Excluded(&after[..])),
+            _ => return gin::Sel::All,
+        };
+        let mut rows: Vec<u32> = self.words.range::<[u8], _>((lo, hi)).flat_map(|(_, l)| l.iter()).collect();
+        rows.sort_unstable();
+        gin::Sel::Rows(rows)
+    }
+}
+
+/// Whether `bix` is a GiST or SP-GiST index of one text column (not pg_trgm's: `trigram_index`).
+fn words_index(bix: &BoundIndex) -> bool {
+    matches!(bix.index.method.as_str(), "gist" | "spgist")
+        && bix.index.columns.len() == 1
+        && matches!(bix.keys.first().map(|k| k.ty()), Some(DataType::Text | DataType::Varchar(_)))
+}
+
+/// `candidates` for an index of one text column (`Words`).
+fn word_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+    // (What a string's bytes decide, whatever the index's collation: `<` under one that orders by
+    // them, as `~<~` does under any. `=` under any here: `Conds` takes no nondeterministic one.)
+    let narrows = |op: &str| match op {
+        "=" | "^@" | "~<~" | "~<=~" | "~>~" | "~>=~" => true,
+        "<" | "<=" | ">" | ">=" => conds.by_bytes,
+        _ => false,
+    };
+    if !conds.list.iter().any(|(_, op, v)| narrows(op) && matches!(v, Value::Text(_))) {
+        return Ok(None);
+    }
+    let sh = Shape { dim: None, parts: Vec::new(), tys: Vec::new(), path_ops: Vec::new() };
+    let Some(st) = structure::<Words>(t, bix, &sh, ctx)? else { return Ok(None) };
+    let g = st.lock();
+    let Some(w) = g.downcast_ref::<Words>() else { return Ok(None) };
+    if snapshot.is_some_and(|s| s < w.ts) {
+        return Ok(None);
+    }
+    let find = |w: &Words, out: &mut Vec<u32>| {
+        if let gin::Sel::Rows(sel) = conds.list.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(w.select(op, v, narrows(op)))) {
+            out.extend(sel);
+            out.extend_from_slice(&w.always);
+        }
+    };
+    let mut rows = Vec::new();
+    find(w, &mut rows);
+    let prefix = index_prefix(t.oid, 0);
+    let mut keys: Vec<Vec<u8>> = rows.into_iter().map(|r| w.rows.key(&prefix, r)).collect();
+    drop(g);
+    match own_rows::<Words>(t, bix, &sh, snapshot.is_none(), ctx, find)? {
+        Some(own) => keys.extend(own),
+        None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &prefix_end(&prefix))?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(Some(Found::Keys(keys)))
+}
+
 /// `candidates` for a GIN index over arrays, jsonb or tsvector (`gin::Elements`).
-fn element_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)], snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+fn element_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
     let cols = gin::element_columns(bix, ctx);
-    if !conds.iter().any(|(c, _, _)| cols.contains(c)) {
+    if !conds.list.iter().any(|(c, _, _)| cols.contains(c)) {
         return Ok(None);
     }
     let path_ops = cols.iter().copied().filter(|&c| gin::path_ops(bix, c)).collect();
@@ -1726,7 +2147,7 @@ fn element_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
     if snapshot.is_some_and(|s| s < el.ts) {
         return Ok(None);
     }
-    let sel = conds.iter().fold(gin::Sel::All, |acc, (c, op, v)| {
+    let sel = conds.list.iter().fold(gin::Sel::All, |acc, (c, op, v)| {
         acc.and(match (*op, v) {
             // (jsonb `@?` / `@@` jsonpath: the jsonpath's text.)
             ("@?" | "@@", Value::Text(p)) if bix.keys.get(*c).is_some_and(|k| k.ty() == DataType::Jsonb) => {
@@ -1748,7 +2169,8 @@ fn element_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
     let exact = snapshot.is_some_and(|s| s >= el.ts)
         && !el.written
         && bix.predicate.is_none()
-        && conds.iter().all(|(c, op, v)| builtin(*c) && el.exact(*c, op, v));
+        && conds.whole
+        && conds.list.iter().all(|(c, op, v)| builtin(*c) && el.exact(*c, op, v));
     selected(t, &el.rows, sel, &el.always, exact, ctx)
 }
 

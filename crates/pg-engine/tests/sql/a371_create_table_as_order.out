@@ -1,0 +1,218 @@
+> create table ct_e(a int)
+-- CREATE TABLE
+
+> create role ct_r
+-- CREATE ROLE
+
+> create schema ct_s
+-- CREATE SCHEMA
+
+> create table ct_e as select nope from ct_e
+ERROR 42703: column "nope" does not exist (at 29)
+
+> create table ct_e as select 1/0
+ERROR 42P07: relation "ct_e" already exists
+
+> create table if not exists ct_e as select nope from ct_e
+ERROR 42703: column "nope" does not exist (at 43)
+
+> create table if not exists ct_e as select 1/0
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> create table ct_e as select * from missing
+ERROR 42P01: relation "missing" does not exist (at 36)
+
+> create table if not exists ct_e as select * from missing
+ERROR 42P01: relation "missing" does not exist (at 50)
+
+> create table nosuch.ct_e as select nope from ct_e
+ERROR 42703: column "nope" does not exist (at 36)
+
+> create table nosuch.ct_e as select 1/0
+ERROR 3F000: schema "nosuch" does not exist
+
+> create table nosuch.ct_e as select 1
+ERROR 3F000: schema "nosuch" does not exist
+
+> create materialized view ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 41)
+
+> create materialized view if not exists ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 55)
+
+> create materialized view if not exists ct_e as select 1/0
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE MATERIALIZED VIEW
+
+> create materialized view ct_e as select 1/0
+ERROR 42P07: relation "ct_e" already exists
+
+> create materialized view nosuch.ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 48)
+
+> create table ct_e(x, y) as select 1
+ERROR 42P07: relation "ct_e" already exists
+
+> create table if not exists ct_e(x, y) as select 1
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> create table ct_n1(x, y) as select 1
+ERROR 42601: too many column names were specified
+
+> create table ct_n1(x, y) as select 1/0
+ERROR 22012: division by zero
+
+> create table ct_e as select 1 a, 2 a
+ERROR 42P07: relation "ct_e" already exists
+
+> create table if not exists ct_e as select 1 a, 2 a
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> create temp table ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 34)
+
+> create table ct_e on commit drop as select nope
+ERROR 42703: column "nope" does not exist (at 44)
+
+> create table ct_n2 on commit drop as select 1/0
+ERROR 22012: division by zero
+
+> create table ct_e as select 'x' as ctid
+ERROR 42P07: relation "ct_e" already exists
+
+> create table ct_n3 as select 1 as ctid, 1/0
+ERROR 22012: division by zero
+
+> create table ct_n3 as select 1/0 with no data
+-- CREATE TABLE AS
+
+> create table ct_e as select 1/0 with no data
+ERROR 42P07: relation "ct_e" already exists
+
+> prepare p as select 1
+-- PREPARE
+
+> create table ct_e as execute p
+ERROR 42P07: relation "ct_e" already exists
+
+> create table ct_e as execute nop
+ERROR 42P07: relation "ct_e" already exists
+
+> create table if not exists ct_e as execute nop
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> create table if not exists ct_e as execute p
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> create table nosuch.ct_e as execute nop
+ERROR 3F000: schema "nosuch" does not exist
+
+> prepare q as select 1/0
+-- PREPARE
+
+> create table ct_e as execute q
+ERROR 42P07: relation "ct_e" already exists
+
+> create table ct_n4 as execute q
+ERROR 22012: division by zero
+
+> prepare q3(int) as select $1
+-- PREPARE
+
+> create table ct_e as execute q3
+ERROR 42P07: relation "ct_e" already exists
+
+> create table ct_e as execute q3(1/0)
+ERROR 42P07: relation "ct_e" already exists
+
+> create table if not exists ct_e as execute q3('x')
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> set role ct_r
+-- SET
+
+> create table ct_s.t as select nope
+ERROR 42703: column "nope" does not exist (at 31)
+
+> create table ct_s.t as select 1/0
+ERROR 22012: division by zero
+
+> create table ct_s.t as select 1
+ERROR 42501: permission denied for schema ct_s
+
+> create table ct_s.ct_e as select a from public.ct_e
+ERROR 42501: permission denied for table ct_e
+
+> create table public.t as select a from public.ct_e
+ERROR 42501: permission denied for table ct_e
+
+> create table ct_e as select a from public.ct_e
+ERROR 42P07: relation "ct_e" already exists
+
+> create table if not exists ct_e as select a from public.ct_e
+NOTICE 42P07: relation "ct_e" already exists, skipping
+-- CREATE TABLE AS
+
+> reset role
+-- RESET
+
+> create view ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 28)
+
+> create view nosuch.ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 35)
+
+> create view ct_e as select 1
+ERROR 42P07: relation "ct_e" already exists
+
+> select * into ct_e from missing
+ERROR 42P01: relation "missing" does not exist (at 25)
+
+> select 1/0 into ct_e
+ERROR 42P07: relation "ct_e" already exists
+
+> select nope into ct_e
+ERROR 42703: column "nope" does not exist (at 8)
+
+> explain create table ct_e as select nope
+ERROR 42703: column "nope" does not exist (at 37)
+
+> explain create table ct_e as select 1/0
+ERROR 42P07: relation "ct_e" already exists
+
+> explain create table if not exists ct_e as select 1/0
+NOTICE 42P07: relation "ct_e" already exists, skipping
+QUERY PLAN:text
+-- EXPLAIN
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop table ct_e
+-- DROP TABLE
+
+> drop table if exists ct_n1, ct_n3
+NOTICE 00000: table "ct_n1" does not exist, skipping
+-- DROP TABLE
+
+> drop schema ct_s cascade
+-- DROP SCHEMA
+
+> drop role ct_r
+-- DROP ROLE
+
+> create table ct_k(a int)
+-- CREATE TABLE
+
+> create table ct_f(a int references ct_k)
+ERROR 42704: there is no primary key for referenced table "ct_k"
+
+> drop table ct_k
+-- DROP TABLE
+

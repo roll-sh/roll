@@ -355,7 +355,7 @@ const PROMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 /// (`ROLL_DRAIN_TIMEOUT`, 30 s by default) and its products' shutdown, plus a margin. Without a
 /// limit, one child hung in shutdown would hold its slot (and, rolld, the room for another
 /// child) for good, and a rollback on that node would never start.
-fn retire_deadline() -> Duration {
+pub fn retire_deadline() -> Duration {
     let drain = std::env::var("ROLL_DRAIN_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(30);
     Duration::from_secs(drain + 60)
 }

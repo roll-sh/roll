@@ -56,8 +56,8 @@ impl D {
                 self.s(", version ");
                 match &arg(1)?.node {
                     Some(E::AConst(c)) if c.isnull => self.s("no value"),
-                    Some(E::AConst(_)) => self.expr(arg(1)?, Ctx::AExpr)?,
-                    _ => return Err(Unhandled),
+                    // (Any expression: 18.6 prints the version as `'1.0'::text`, which libpg_query's deparser refuses.)
+                    _ => self.expr(arg(1)?, Ctx::AExpr)?,
                 }
                 let Some(E::AConst(c)) = &arg(2)?.node else {
                     return Err(Unhandled);

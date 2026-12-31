@@ -1,0 +1,272 @@
+> CREATE DOMAIN dm1 AS varchar(5)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm2 AS dm1[]
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm3 AS dm1 CHECK (VALUE > '0')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm4 AS numeric(6,2)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm5 AS dm4[] DEFAULT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm6 AS int DEFAULT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm7 AS varchar(5) DEFAULT 'abcdefg'
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm8 AS dm4 DEFAULT 99999
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dm9 AS int DEFAULT 5
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dma AS dm9 DEFAULT NULL
+-- CREATE DOMAIN
+
+> ALTER DOMAIN dm4 SET DEFAULT 123456
+-- ALTER DOMAIN
+
+> CREATE DOMAIN dmb AS int DEFAULT 'x'
+ERROR 22P02: invalid input syntax for type integer: "x" (at 34)
+
+> SELECT typname, format_type(typbasetype, typtypmod), typtypmod, typdefault, typdefaultbin IS NULL AS none, typndims FROM pg_type WHERE typname LIKE 'dm_' ORDER BY 1
+typname:name | format_type:text | typtypmod:int4 | typdefault:text | none:bool | typndims:int4
+dm1 | character varying(5) | 9 | NULL | t | 0
+dm2 | dm1[] | -1 | NULL | t | 1
+dm3 | dm1 | -1 | NULL | t | 0
+dm4 | numeric(6,2) | 393222 | 123456 | f | 0
+dm5 | dm4[] | -1 | NULL | t | 1
+dm6 | integer | -1 | NULL | t | 0
+dm7 | character varying(5) | 9 | 'abcdefg'::character varying | f | 0
+dm8 | dm4 | -1 | 99999 | f | 0
+dm9 | integer | -1 | 5 | f | 0
+dma | dm9 | -1 | NULL::integer | f | 0
+-- SELECT 10
+
+> CREATE TABLE dmt (a int, b dm7, c dm8, d dm9, e dma, f dm6)
+-- CREATE TABLE
+
+> INSERT INTO dmt (a) VALUES (1)
+ERROR 22001: value too long for type character varying(5)
+
+> INSERT INTO dmt (a, b) VALUES (1, 'x')
+ERROR 22003: numeric field overflow
+DETAIL: A field with precision 6, scale 2 must round to an absolute value less than 10^4.
+
+> INSERT INTO dmt (a, b, c) VALUES (1, 'x', 2) RETURNING *
+a:int4 | b:varchar | c:numeric | d:int4 | e:int4 | f:int4
+1 | x | 2.00 | 5 | NULL | NULL
+-- INSERT 0 1
+
+> SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'dmt'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text
+a | integer
+b | dm7
+c | dm8
+d | dm9
+e | dma
+f | dm6
+-- SELECT 6
+
+> ALTER DOMAIN dm3 RENAME CONSTRAINT nope TO dm3_check
+ERROR 42704: constraint "nope" for domain dm3 does not exist
+
+> ALTER DOMAIN dm3 RENAME CONSTRAINT dm3_check TO dm3_check
+ERROR 42710: constraint "dm3_check" for domain dm3 already exists
+
+> CREATE DOMAIN dmc AS dm3 CHECK (VALUE > 1)
+ERROR 42883: operator does not exist: dm3 > integer
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE DOMAIN dmc AS dm3 CHECK (VALUE::text <> 'x' AND length(VALUE) < 4 AND VALUE IS DISTINCT FROM 'y')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dmd AS dm2 CHECK (VALUE[1] <> 'x' AND VALUE[3] IS NULL)
+-- CREATE DOMAIN
+
+> SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid IN ('dm3'::regtype, 'dmc'::regtype, 'dmd'::regtype) ORDER BY 1
+conname:name | pg_get_constraintdef:text
+dm3_check | CHECK (((VALUE)::text > '0'::text))
+dmc_check | CHECK ((((VALUE)::text <> 'x'::text) AND (length((VALUE)::text) < 4) AND ((VALUE)::text IS DISTINCT FROM 'y'::text)))
+dmd_check | CHECK (((((VALUE)[1])::text <> 'x'::text) AND ((VALUE)[3] IS NULL)))
+-- SELECT 3
+
+> SELECT 'ab'::dmc, '{a}'::dmd
+dmc:varchar | dmd:user
+ab | {a}
+-- SELECT 1
+
+> SELECT 'x'::dmc
+ERROR 23514: value for domain dmc violates check constraint "dmc_check"
+OBJECTS: schema=public datatype=dmc constraint=dmc_check
+
+> SELECT '{a,b,c}'::dmd
+ERROR 23514: value for domain dmd violates check constraint "dmd_check"
+OBJECTS: schema=public datatype=dmd constraint=dmd_check
+
+> SELECT 'y'::dmc
+ERROR 23514: value for domain dmc violates check constraint "dmc_check"
+OBJECTS: schema=public datatype=dmc constraint=dmc_check
+
+> DROP DOMAIN dmc, dmd
+-- DROP DOMAIN
+
+> CREATE SCHEMA dms
+-- CREATE SCHEMA
+
+> CREATE TYPE dmr AS RANGE (SUBTYPE = int, MULTIRANGE_TYPE_NAME = dmmr)
+-- CREATE TYPE
+
+> ALTER TYPE dmr SET SCHEMA dms
+-- ALTER TYPE
+
+> SELECT typname, typnamespace::regnamespace FROM pg_type WHERE typname IN ('dmr', '_dmr', 'dmmr', '_dmmr') ORDER BY 1
+typname:name | typnamespace:4089
+_dmmr | public
+_dmr | dms
+dmmr | public
+dmr | dms
+-- SELECT 4
+
+> SELECT '{[1,3)}'::dmmr, multirange('[1,3)'::dms.dmr)
+dmmr:user | multirange:user
+{[1,3)} | {[1,3)}
+-- SELECT 1
+
+> DROP SCHEMA dms CASCADE
+NOTICE 00000: drop cascades to type dms.dmr
+-- DROP SCHEMA
+
+> DROP TABLE dmt
+-- DROP TABLE
+
+> DROP DOMAIN dm1, dm2, dm3, dm4, dm5, dm6, dm7, dm8, dm9, dma
+-- DROP DOMAIN
+
+> CREATE TYPE dmc AS (p int)
+-- CREATE TYPE
+
+> CREATE DOMAIN dmd AS dmc
+-- CREATE DOMAIN
+
+> CREATE TYPE dme AS (q dmc)
+-- CREATE TYPE
+
+> CREATE TYPE dmr AS RANGE (SUBTYPE = dmc)
+-- CREATE TYPE
+
+> ALTER TYPE dmc ALTER ATTRIBUTE p TYPE dmc
+ERROR 42P16: composite type dmc cannot be made a member of itself
+
+> ALTER TYPE dmc ALTER ATTRIBUTE p TYPE dmd[]
+ERROR 42P16: composite type dmc cannot be made a member of itself
+
+> ALTER TYPE dmc ALTER ATTRIBUTE p TYPE dme
+ERROR 42P16: composite type dmc cannot be made a member of itself
+
+> ALTER TYPE dmc ALTER ATTRIBUTE p TYPE dmr
+ERROR 42P16: composite type dmc cannot be made a member of itself
+
+> ALTER TYPE dmc ADD ATTRIBUTE z dmr
+ERROR 42P16: composite type dmc cannot be made a member of itself
+
+> ALTER TYPE dmc ADD ATTRIBUTE z dme
+ERROR 42P16: composite type dmc cannot be made a member of itself
+
+> DROP TYPE dmc CASCADE
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to type dmd
+DETAIL: drop cascades to column q of composite type dme
+DETAIL: drop cascades to type dmr
+-- DROP TYPE
+
+> CREATE DOMAIN dmx AS int DEFAULT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dmy AS dmx CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> SELECT typname, typdefault, typdefaultbin IS NULL AS none FROM pg_type WHERE typname IN ('dmx', 'dmy') ORDER BY 1
+typname:name | typdefault:text | none:bool
+dmx | NULL | t
+dmy | NULL | t
+-- SELECT 2
+
+> CREATE TABLE dmt (a dmx, b dmy)
+-- CREATE TABLE
+
+> CREATE VIEW dmv AS SELECT a, b + 1 AS c FROM (SELECT a, b FROM dmt UNION SELECT a, b FROM dmt) x WHERE a > 1 AND b IS NOT NULL
+-- CREATE VIEW
+
+> CREATE VIEW dmw AS SELECT v.a > 1 AS b FROM (SELECT DISTINCT a FROM dmt) v JOIN dmt USING (a)
+-- CREATE VIEW
+
+> SELECT viewname, definition FROM pg_views WHERE viewname IN ('dmv', 'dmw') ORDER BY 1
+viewname:name | definition:text
+dmv |  SELECT a,
+    ((b)::integer + 1) AS c
+   FROM ( SELECT dmt.a,
+            dmt.b
+           FROM dmt
+        UNION
+         SELECT dmt.a,
+            dmt.b
+           FROM dmt) x
+  WHERE (((a)::integer > 1) AND (b IS NOT NULL));
+dmw |  SELECT ((v.a)::integer > 1) AS b
+   FROM (( SELECT DISTINCT dmt_1.a
+           FROM dmt dmt_1) v
+     JOIN dmt USING (a));
+-- SELECT 2
+
+> INSERT INTO dmt VALUES (2, 3), (NULL, 1)
+-- INSERT 0 2
+
+> SELECT * FROM dmv
+a:int4 | c:int4
+2 | 4
+-- SELECT 1
+
+> SELECT * FROM dmw
+b:bool
+t
+-- SELECT 1
+
+> DROP TABLE dmt CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view dmv
+DETAIL: drop cascades to view dmw
+-- DROP TABLE
+
+> DROP DOMAIN dmx, dmy
+-- DROP DOMAIN
+
+> CREATE TABLE dmp (a int, b int NOT NULL) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE dmp1 PARTITION OF dmp (b DEFAULT 4) FOR VALUES FROM (0) TO (9)
+-- CREATE TABLE
+
+> ALTER TABLE dmp ALTER b ADD GENERATED ALWAYS AS IDENTITY
+ERROR 55000: column "b" of relation "dmp1" already has a default value
+
+> ALTER TABLE dmp1 ALTER b DROP DEFAULT
+-- ALTER TABLE
+
+> ALTER TABLE dmp ALTER b ADD GENERATED ALWAYS AS IDENTITY
+-- ALTER TABLE
+
+> INSERT INTO dmp (a) VALUES (1), (2) RETURNING tableoid::regclass, *
+tableoid:regclass | a:int4 | b:int4
+dmp1 | 1 | 1
+dmp1 | 2 | 2
+-- INSERT 0 2
+
+> DROP TABLE dmp
+-- DROP TABLE
+

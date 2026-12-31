@@ -4,7 +4,8 @@
 use crate::catalog::Row;
 use axum::body::Body;
 use axum::http::StatusCode;
-use budget::{Budget, Hold, Share, Who};
+use budget::Who;
+use budget::room::{NoRoom, Place, Product, Room, arrives_by};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
@@ -18,16 +19,12 @@ use tokio::time::Instant;
 
 /// The longest body the gate reads. (Twice as much is kept of an account's room for bytes, so what they become can have the rest.)
 pub(crate) const MOST: usize = 4 << 20;
-/// It has arrived so long after it began, and a second later for each [`SLOWLY`] of it: a slow line takes its time, one that only
-/// drips doesn't keep its place.
-const ARRIVES: Duration = Duration::from_secs(60);
-const SLOWLY: usize = 32 << 10;
 /// So long one waits for room.
 const WAITS: Duration = Duration::from_secs(5);
-/// What a node reads at a time for everybody, and for one account: about, as what a body becomes is counted, not measured.
-const ROOM: Share = Share { node: 256 << 20, owner: 64 << 20, database: 64 << 20 };
+/// What one account may have of the node's [`Room`] here: about, as what a body becomes is counted, not measured.
+const ACCOUNT: usize = 64 << 20;
 /// The most that one body may become.
-const BECOMES: usize = ROOM.owner - 2 * MOST;
+const BECOMES: usize = ACCOUNT - 2 * MOST;
 /// The same of one that a person is asked about, and of a message: there is room beside it for what the gate decodes of the same
 /// request, or of the call that it leads to.
 const ASKED: usize = 24 << 20;
@@ -61,6 +58,12 @@ pub enum Unread {
     Bad(String),
 }
 
+impl From<NoRoom> for Unread {
+    fn from(no: NoRoom) -> Unread {
+        if no == NoRoom::TooLarge { Unread::TooLarge } else { Unread::Busy }
+    }
+}
+
 impl Unread {
     pub fn says(self) -> (StatusCode, &'static str, String) {
         match self {
@@ -76,7 +79,7 @@ impl Unread {
 /// Bytes that are counted until nobody has them any more, the route included.
 struct Counted {
     bytes: Vec<u8>,
-    _place: Hold,
+    _place: Place,
 }
 
 impl AsRef<[u8]> for Counted {
@@ -88,7 +91,7 @@ impl AsRef<[u8]> for Counted {
 /// A body as the gate decoded it, counted while anybody has it.
 pub struct Json {
     value: Value,
-    place: Hold,
+    place: Place,
 }
 
 impl Deref for Json {
@@ -114,9 +117,6 @@ impl Whose {
     }
 }
 
-/// Room that a decoded body has, until this is dropped.
-pub struct Place(#[allow(dead_code)] Hold);
-
 /// Who calls with the operator's own credential.
 pub(crate) fn operator() -> Who {
     Who::new("operator", "operator")
@@ -124,9 +124,9 @@ pub(crate) fn operator() -> Who {
 
 /// What is being read, of everybody.
 pub struct Bodies {
-    room: Arc<Budget>,
-    /// The operator's own, which nobody else can fill.
-    operators: Arc<Budget>,
+    everybodys: Arc<Product>,
+    /// The operator's own, in a room of its own: nobody else can fill it.
+    operators: Arc<Product>,
     too_large: AtomicU64,
     busy: AtomicU64,
 }
@@ -141,28 +141,35 @@ pub struct Refusals {
 }
 
 impl Default for Bodies {
+    /// In a room that nothing else takes from.
     fn default() -> Self {
-        Bodies { room: Budget::new(ROOM), operators: Budget::new(Share { node: ROOM.owner, ..ROOM }), too_large: AtomicU64::new(0), busy: AtomicU64::new(0) }
+        Bodies::of(&Room::new(0))
     }
 }
 
 impl Bodies {
+    /// What is read of bodies is taken from `room`.
+    pub fn of(room: &Arc<Room>) -> Self {
+        let part = |room: &Arc<Room>, name| room.product(name, ACCOUNT, ACCOUNT);
+        Bodies { everybodys: part(room, "gate"), operators: part(&Room::new(0), "operator"), too_large: AtomicU64::new(0), busy: AtomicU64::new(0) }
+    }
+
     /// All of a JSON body of up to `most` bytes that nobody has read yet, for a server that takes it apart itself. It counts as what
     /// the gate reads does, for whose request it is (`ext`).
     pub async fn message(&self, ext: &axum::http::Extensions, body: Body, most: usize) -> Result<(Value, Place), Unread> {
         let who = Whose::of(ext);
         let bytes = self.bytes(&who, body, most).await?;
         let json = self.counted(self.decoded(&who, &bytes, None, ASKED).await)?;
-        Ok((json.value, Place(json.place)))
+        Ok((json.value, json.place))
     }
 
-    fn room(&self, who: &Who) -> &Arc<Budget> {
-        if *who == operator() { &self.operators } else { &self.room }
+    fn room(&self, who: &Who) -> &Arc<Product> {
+        if *who == operator() { &self.operators } else { &self.everybodys }
     }
 
     /// How much all bodies take that are being read or kept now, about.
     pub fn held(&self) -> usize {
-        self.room.held() + self.operators.held()
+        self.everybodys.held() + self.operators.held()
     }
 
     pub fn refusals(&self) -> Refusals {
@@ -186,10 +193,14 @@ impl Bodies {
     }
 
     async fn arrived(&self, who: &Who, mut body: Body, most: usize) -> Result<Bytes, Unread> {
-        let (mut place, mut read, until) = (self.room(who).nothing(who), Vec::new(), Instant::now() + ARRIVES);
+        let (room, began) = (self.room(who), Instant::now());
+        let (mut place, mut read) = (None::<Place>, Vec::new());
         loop {
-            let until = until + Duration::from_secs((read.len() / SLOWLY) as u64);
-            let frame = match tokio::time::timeout_at(until, body.frame()).await {
+            let frame = tokio::select! {
+                () = async { match &place { Some(place) => place.told().await, None => std::future::pending().await } } => return Err(Unread::Busy),
+                frame = tokio::time::timeout_at(arrives_by(began, read.len()), body.frame()) => frame,
+            };
+            let frame = match frame {
                 Err(_) => return Err(Unread::Late),
                 Ok(None) => break,
                 Ok(Some(Err(_))) => return Err(Unread::Broken),
@@ -202,19 +213,22 @@ impl Bodies {
             }
             // (By what has arrived: who only says that much is coming takes nobody's room.)
             if all > read.capacity() {
-                let room = all.max(2 * read.capacity()).clamp(SHORT, most.max(SHORT));
-                let more = place.wait_more(room - place.size(), Instant::now() + WAITS).await.map_err(|_| Unread::Busy)?;
-                place.join(more);
-                read.reserve_exact(room - read.len());
+                let size = all.max(2 * read.capacity()).clamp(SHORT, most.max(SHORT));
+                let until = Instant::now() + WAITS;
+                match &mut place {
+                    Some(place) => room.more(place, size - place.size(), until).await?,
+                    none => *none = Some(room.arriving(who, size, until).await?),
+                }
+                read.reserve_exact(size - read.len());
             }
             read.extend_from_slice(&data);
+            place.iter().for_each(|place| place.read(read.len()));
         }
-        if read.is_empty() {
-            return Ok(Bytes::new());
-        }
+        let Some(place) = place else { return Ok(Bytes::new()) };
         read.shrink_to_fit();
-        place.shrink_to(read.capacity());
-        Ok(Bytes::from_owner(Counted { bytes: read, _place: place }))
+        // It's no longer among those that arrive: the route has it, for as long as it likes.
+        let _place = place.arrived(room, read.capacity(), Instant::now() + WAITS).await?;
+        Ok(Bytes::from_owner(Counted { bytes: read, _place }))
     }
 
     /// The JSON that `row` is decided by, `None` for an empty body and for one the row reads as bytes: the one way the gate decodes
@@ -240,7 +254,7 @@ impl Bodies {
         // Most of a body is text and becomes about as long. One that becomes more is begun again with more room.
         let (mut room, until) = (2 * bytes.len() + SHORT, Instant::now() + WAITS);
         loop {
-            let mut place = self.room(who).wait(who, room, until).await.map_err(|_| Unread::Busy)?;
+            let mut place = self.room(who).wait(who, room, until).await?;
             match decode(bytes, room, short) {
                 Ok((value, takes)) => {
                     place.shrink_to(takes);
@@ -546,13 +560,29 @@ mod tests {
         assert_eq!(decode(br#"{"sql":"abc"}"#, 8, Some(SHORT)), Err(Refused::Room));
     }
 
+    /// One that stops arriving gives its place to who waits for it, whoever's product that is.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stops_gives_way() {
+        use futures::StreamExt as _;
+        let room = Room::new(0);
+        let (bodies, other, who) = (Arc::new(Bodies::of(&room)), room.product("other", budget::room::LARGEST, budget::room::BODY), |n: &str| Who::new(n, n));
+        let part = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![b' '; MOST / 2]))]).chain(futures::stream::pending());
+        let (stops, me) = (bodies.clone(), who("usr_1"));
+        let stops = tokio::spawn(async move { stops.bytes(&me, Body::from_stream(part), MOST).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        assert!(other.arriving(&who("usr_2"), budget::room::BODY, began + Duration::from_secs(60)).await.is_ok());
+        assert!((19..22).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        assert_eq!((stops.await.unwrap(), bodies.held()), (Err(Unread::Busy), 0));
+    }
+
     /// A body counts until nobody has it. Who has no room waits, and others don't; the operator's is their own.
     #[tokio::test(start_paused = true)]
     async fn a_body_counts_for_as_long_as_it_is_kept() {
         let (bodies, long) = (Bodies::default(), || Body::from(vec![b' '; MOST]));
         let who = |n: usize| Who::new(&format!("usr_{n}"), &format!("usr_{n}"));
         let mut kept = Vec::new();
-        for _ in 0..ROOM.owner / MOST {
+        for _ in 0..ACCOUNT / MOST {
             kept.push(bodies.bytes(&who(1), long(), MOST).await.unwrap());
         }
         assert_eq!(bodies.bytes(&who(1), long(), MOST).await, Err(Unread::Busy));
@@ -565,12 +595,12 @@ mod tests {
                 kept.push(b);
             }
         }
-        assert!(kept.len() * MOST <= ROOM.node, "{}", kept.len());
+        assert!(kept.len() * MOST <= 512 << 20, "{}", kept.len());
         assert_eq!(bodies.bytes(&operator(), long(), MOST).await.unwrap().len(), MOST);
         // And who asks for little has room beside them.
         assert!(bodies.bytes(&who(99), Body::from("{}"), MOST).await.is_ok());
         drop(kept);
-        assert_eq!((bodies.room.held(), bodies.operators.held()), (0, 0));
+        assert_eq!(bodies.held(), 0);
         assert_eq!(bodies.bytes(&who(1), Body::from(vec![b' '; MOST + 1]), MOST).await, Err(Unread::TooLarge));
         assert!(bodies.refusals().busy > 10 && bodies.refusals().too_large == 1);
     }

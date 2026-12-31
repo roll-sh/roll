@@ -103,6 +103,7 @@ impl Ddl<'_, '_> {
         self.lock_rule_actions(s)?;
         let actions = {
             let mut b = self.binder();
+            b.unplanned = true;
             b.check_rule(
                 &table,
                 event,
@@ -120,9 +121,8 @@ impl Ddl<'_, '_> {
                 format!("non-view rule for \"{rel_name}\" must not be named \"_RETURN\""),
             ));
         }
-        let qual = s.where_clause.as_deref().map(ast::deparse_expr).transpose()?;
         // The rule names its objects for good (its tree holds their oids).
-        let (qual, actions) = self.qualified_rule(&table, event, s.instead, qual, actions)?;
+        let (qual, actions) = self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_rule(&table, (event, s.instead), s.where_clause.as_deref(), actions)))?;
         let existing = self
             .cat
             .rules
@@ -248,6 +248,7 @@ impl Ddl<'_, '_> {
         }
         let cols = {
             let mut b = self.binder();
+            b.unplanned = true;
             b.bind_select_stmt(sel)?.1
         };
         let bad = |m: String| Error::new(code::INVALID_OBJECT_DEFINITION, m);
@@ -290,7 +291,8 @@ impl Ddl<'_, '_> {
             )));
         }
         let mut nv = (*v).clone();
-        nv.query = ast::deparse_stmt(&s.actions[0])?;
+        let names: Vec<String> = nv.columns.iter().map(|c| c.0.clone()).collect();
+        nv.query = self.store_view_query(&s.actions[0], &cols, &names)?;
         self.cat.put_view(nv);
         self.save()?;
         Ok("CREATE RULE".into())
@@ -351,9 +353,11 @@ impl Ddl<'_, '_> {
         }
         // (get_object_address_relobject: ACCESS SHARE; dropping it locks the relation, `drop_objects`.)
         let rv = Self::name_rv(relp);
-        let rel = self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)?.ok_or_else(|| {
-            crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)
-        })?;
+        let rel = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)? {
+            Some(r) => r,
+            None if missing_ok && self.skip_missing_relation(relp) => return Ok(None),
+            None => return Err(crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)),
+        };
         let (oid, owner, rname) = match &rel {
             Relation::Table(t) => (t.oid, t.owner, t.name.clone()),
             Relation::View(v) => (v.oid, v.owner, v.name.clone()),

@@ -141,6 +141,12 @@ impl<'a> Deparser<'a> {
         }
     }
 
+    /// For the text of `s`, whose rows have their system columns behind the key.
+    pub fn of(cat: &'a Catalog, s: &'a crate::sql::plan::ScanPlan, fmt: &crate::types::text::FormatCtx) -> Deparser<'a> {
+        let ctid_col = s.sys.then(|| s.table.columns.len() + usize::from(s.with_key));
+        Deparser { ctid_col, ..Deparser::new(cat, &s.table, fmt) }
+    }
+
     /// The relation (and its column) a join row column belongs to.
     pub fn rel_of(&self, g: usize) -> Option<(&RelRef<'a>, usize)> {
         self.rels.iter().find_map(|r| r.cols.iter().position(|c| *c == Some(g)).map(|k| (r, k)))

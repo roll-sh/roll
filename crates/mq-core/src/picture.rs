@@ -4,7 +4,7 @@
 use crate::meta::{kind, split_key};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{error, info};
@@ -22,6 +22,12 @@ struct Missed {
     last: u64,
     tries: u32,
     next: Instant,
+    /// It could be read, but not applied: it won't be better for waiting.
+    unfit: bool,
+    /// The version of the first change that isn't applied yet; 0 if that isn't known.
+    since: u64,
+    /// The same of those that were noted since it was `due`.
+    again: Option<u64>,
 }
 
 #[derive(Default)]
@@ -46,6 +52,8 @@ pub struct Picture {
     places: Places,
     /// The node stops: nothing is applied any more.
     closed: AtomicBool,
+    /// The latest version this node wrote that its clients count on.
+    wrote: AtomicU64,
 }
 
 /// How many of the workers' questions to the metadata are under way at a time. It answers one after the other: whoever else asks,
@@ -80,6 +88,26 @@ impl Picture {
 
     pub fn has_missed(&self) -> bool {
         self.missed.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether a change to the vhost's exchanges, queues or bindings that came with `version` or before is still to be applied, and
+    /// it's worth waiting for it. (One that came without a version may be of any time.)
+    pub fn lacks(&self, vhost: &str, version: u64) -> bool {
+        let of_it = |k: &str, key: &str| [kind::EXCHANGE, kind::QUEUE, kind::BINDING].contains(&k) && split_key(key).first() == Some(&vhost);
+        self.has_missed() && self.state.lock().missed.iter().any(|((k, key), m)| !m.unfit && m.since <= version && of_it(k, key))
+    }
+
+    /// Nobody waits for this one any more, unless it changes. Whether that's new.
+    pub(crate) fn is_unfit(&self, kind: &str, key: &str) -> bool {
+        self.state.lock().missed.get_mut(&(kind.into(), key.into())).is_some_and(|m| !std::mem::replace(&mut m.unfit, true))
+    }
+
+    pub(crate) fn wrote(&self, version: i64) {
+        self.wrote.fetch_max(version.max(0) as u64, Ordering::AcqRel);
+    }
+
+    pub fn last_written(&self) -> u64 {
+        self.wrote.load(Ordering::Acquire)
     }
 
     /// Whose changes it's time to try and nobody does yet: whoever asks does, until [`Picture::done_with`] them.
@@ -133,25 +161,39 @@ impl Picture {
     /// tried least come first: some that always fail don't keep the others waiting. None: there are none, and nobody is at
     /// work on them any more.
     pub(crate) fn due(&self, of: &Option<String>) -> Option<Vec<((String, String), u64)>> {
-        let (s, now) = (self.state.lock(), Instant::now());
-        let mut due: Vec<_> = s.missed.iter().filter(|((kind, key), m)| m.next <= now && whose(kind, key) == *of).collect();
+        let (mut s, now) = (self.state.lock(), Instant::now());
+        let mut due: Vec<_> = s.missed.iter_mut().filter(|((kind, key), m)| m.next <= now && whose(kind, key) == *of).collect();
         if due.is_empty() {
             // (Under the lock that whoever notes a new one takes: either it's seen here, or they start on it.)
             self.done_with(of);
             return None;
         }
         due.sort_by_key(|(_, m)| (m.tries, m.nth));
-        Some(due.into_iter().map(|(k, m)| (k.clone(), m.last)).collect())
+        let handed_out = due.into_iter().map(|(k, m)| {
+            m.again = None;
+            (k.clone(), m.last)
+        });
+        Some(handed_out.collect())
     }
 
-    /// Keep a change, `tried` or not. Returns how often it has failed.
+    /// Keep a change that is of no known version, `tried` or not. Returns how often it has failed.
     pub(crate) fn miss(&self, kind: &str, key: &str, tried: bool) -> u32 {
+        self.note(kind, key, 0, tried)
+    }
+
+    /// Keep a change that came with `version`. (One that was tried has kept its own.)
+    pub(crate) fn note(&self, kind: &str, key: &str, version: u64, tried: bool) -> u32 {
         let (mut s, now) = (self.state.lock(), Instant::now());
         s.noted += 1;
         let nth = s.noted;
-        let m = s.missed.entry((kind.into(), key.into())).or_insert(Missed { nth, last: nth, tries: 0, next: now });
+        let m = s.missed.entry((kind.into(), key.into())).or_insert(Missed { nth, last: nth, tries: 0, next: now, unfit: false, since: version, again: None });
+        if !tried {
+            m.since = m.since.min(version);
+            m.again = Some(m.again.unwrap_or(version).min(version));
+        }
         m.last = nth;
         m.tries += tried as u32;
+        m.unfit &= tried;
         m.next = now + if tried { (Duration::from_secs(1) * m.tries).min(TRY_AGAIN) } else { Duration::ZERO };
         let tries = m.tries;
         self.missed.store(s.missed.len(), Ordering::Release);
@@ -162,10 +204,14 @@ impl Picture {
     /// woken up may have kept it for afterwards.
     pub(crate) fn applied(&self, change: &(String, String), last: u64) {
         let mut s = self.state.lock();
-        if s.missed.get(change).is_some_and(|m| m.last == last) {
-            s.missed.remove(change);
-            self.missed.store(s.missed.len(), Ordering::Release);
+        let Some(m) = s.missed.get_mut(change) else { return };
+        if m.last != last {
+            // (Nothing was noted again if it only failed.)
+            m.since = m.again.unwrap_or(m.since);
+            return;
         }
+        s.missed.remove(change);
+        self.missed.store(s.missed.len(), Ordering::Release);
     }
 
     /// The changes at hand have been gone through.
@@ -212,5 +258,26 @@ mod tests {
         let (change, last) = p.due(&of).unwrap().remove(0);
         p.applied(&change, last);
         assert!(!p.has_missed());
+    }
+
+    #[test]
+    fn only_a_change_from_before_is_waited_for() {
+        let (p, of, key) = (Picture::default(), Some("jobs".to_string()), crate::meta::key(&["jobs", "q"]));
+        p.note(kind::QUEUE, &key, 5, false);
+        assert!(!p.lacks("jobs", 4) && p.lacks("jobs", 5) && p.lacks("jobs", 9) && !p.lacks("other", 9));
+        // It comes again: the first one counts, until that is applied.
+        p.note(kind::QUEUE, &key, 8, false);
+        assert!(p.lacks("jobs", 5));
+        let (change, last) = p.due(&of).unwrap().remove(0);
+        p.note(kind::QUEUE, &key, 11, false);
+        p.note(kind::QUEUE, &key, 12, false);
+        p.applied(&change, last);
+        assert!(!p.lacks("jobs", 10) && p.lacks("jobs", 11));
+        // One that fails is waited for as before, and one of no known version whatever is asked for.
+        p.due(&of).unwrap();
+        p.miss(kind::QUEUE, &key, true);
+        assert!(!p.lacks("jobs", 10) && p.lacks("jobs", 11));
+        p.miss(kind::QUEUE, &key, false);
+        assert!(p.lacks("jobs", 0));
     }
 }

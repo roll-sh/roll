@@ -3,7 +3,8 @@
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
 //! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`), foreign keys' actions
 //! (`actions.txt`) and what they do with a row they had to wait for (`actions_wait.txt`), DDL that a command's functions run (`nested.txt`), as whom SECURITY DEFINER functions
-//! do it (`definer.txt`), transactions that ran DDL going on with what others commit (`moved.txt`), and what
+//! do it (`definer.txt`), transactions that ran DDL going on with what others commit (`moved.txt`), definitions changed and used
+//! beside each other (`stored.txt`), and what
 //! statements of every kind do once they have the locks they waited for (`bound.txt`). The files, in
 //! `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
@@ -295,7 +296,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 12] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "bound", "asked_again", "large_objects"];
+const FILES: [&str; 13] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "stored", "bound", "asked_again", "large_objects"];
 
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {

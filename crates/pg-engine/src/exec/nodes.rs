@@ -4,7 +4,6 @@ use super::{BoxNode, ExecCtx, Node, Row, collect, eval_all};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::func::{FnCtx, SrfIter, call2};
-use crate::sql::paths::analyzejoins::row_types;
 use crate::sql::plan::{JoinKind, Plan, SetOpKind, SortKey, SrfCall};
 use crate::types::Value;
 use std::cell::RefCell;
@@ -55,6 +54,8 @@ fn bounded_scan(mut p: &Plan) -> Option<usize> {
 }
 
 pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
+    let others = super::others::opened(plan, ctx);
+    let plan = others.as_ref().unwrap_or(plan);
     // (Taken first: a mask is for this node alone, whatever happens next.)
     let mut need = ctx.need.take();
     // (Under EXPLAIN ANALYZE a join or a window is told what its parent reads all the
@@ -565,6 +566,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             scan,
             custom,
             definer,
+            folds,
         } => {
             // STRICT: over a NULL a function in FROM isn't called. (A select list's call has seen to
             // it.)
@@ -593,16 +595,22 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let mut ran = None;
             let mut snap = None;
             let run = || {
+                let _caller = ctx.sess.still_uses();
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
                     let planned = match custom {
-                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?,
-                        None => None,
+                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds.as_deref()),
+                        None => Ok(None),
                     };
+                    let failed = |e| Ok(Box::new(FailedNode(e)) as Box<dyn Node>);
                     let (plan, own) = match planned {
-                        Some((plan, own)) => (plan, Some(Arc::new(own))),
-                        None => (input.clone(), perms.clone()),
+                        Ok(Some((plan, own))) => (plan, Some(Arc::new(own))),
+                        Ok(None) => match folds.as_ref().map_or_else(|| crate::sql::binder::planning_error(input, &[], ctx), |f| f.of_generic(input, ctx)) {
+                            Some(e) => return failed(e),
+                            None => (input.clone(), perms.clone()),
+                        },
+                        Err(e) => return failed(e),
                     };
                     let plan = match own {
                         Some(own) => {
@@ -860,7 +868,16 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
             // plan has no Sort, and its rows go up as the grouping makes them.)
             if super::pghash::sort_elided(plan, ctx) {
-                let node = open_need(input, need.map(<[bool]>::to_vec), ctx)?;
+                // (By a collation too, which `output_order` doesn't say: a Sort bounded by a LIMIT would leave its ties in another order than they come in.)
+                let collated = keys.iter().all(|k| !k.desc && !k.nulls_first) && same_orders(input, keys, ctx);
+                let read = match collated {
+                    true => nd::add(need.map(<[bool]>::to_vec), nd::keys(keys)),
+                    false => need.map(<[bool]>::to_vec),
+                };
+                let node = open_need(input, read, ctx)?;
+                if collated {
+                    return Ok(super::widths::in_order(node, "an ORDER BY", keys));
+                }
                 let in_order = node.output_order(ctx).is_some_and(|o| {
                     keys.len() <= o.len()
                         && keys.iter().zip(&o).all(|(k, &(c, desc, nf))| {
@@ -947,22 +964,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 if *sorted {
                     super::widths::still_sorted(input, ctx);
                 }
-                // (A grouping right below runs in the form the LIMIT's plan has of it.)
-                {
-                    let mut q = input;
-                    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
-                        q = i;
-                    }
-                    match &**q {
-                        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
-                        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
-                        // The Limit can favor a sorted SetOp even without ORDER BY.
-                        Plan::Sort { .. } | Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, .. } => {
-                            super::pghash::note_order_grouping(plan, q, ctx)
-                        }
-                        _ => {}
-                    }
-                }
+                note_below_limit(plan, input, ctx);
                 // ExecSetTupleBound: a sort right below needs only LIMIT + OFFSET rows; a
                 // scan right below is read for them (its choice of workers).
                 ctx.sort_bound.set(tuple_bound(input, limit, offset, with_ties, ctx));
@@ -1023,7 +1025,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             right,
             nondet,
             ..
-        } => match SortedSetOpNode::of(*kind, *all, left, right, nondet, plan) {
+        } => match SortedSetOpNode::of(*kind, *all, left, right, nondet, plan, ctx) {
             Some(n) => n,
             None => Box::new(SetOpNode::new(*kind, *all, left.clone(), right.clone()).nondet(nondet).planned(plan.clone())),
         },
@@ -1100,10 +1102,10 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let lkeys = lk.iter().zip(&keys).map(|(e, k)| SortKey { expr: e.clone(), ..k.clone() }).collect();
                     // (An order only the planner's word gives isn't counted on: `sorted_for`,
                     // `merge_passed`, `in_merge_order`.)
-                    if comes_sorted(left, ctx) && keys_by_value(left, lk, ctx) == lk.len() {
+                    if comes_sorted(left, ctx) && keys_by_value(left, lk, &meta.merge_dirs, ctx) == lk.len() {
                         super::widths::expect(left, "a merge join's outer side", lkeys, &lnorm, ctx);
                     }
-                    if comes_sorted(right, ctx) && keys_by_value(right, rk, ctx) == rk.len() {
+                    if comes_sorted(right, ctx) && keys_by_value(right, rk, &meta.merge_dirs, ctx) == rk.len() {
                         super::widths::expect(right, "a merge join's inner side", keys, &rnorm, ctx);
                     }
                 }
@@ -1128,7 +1130,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 );
                 join.filter_key = Arc::as_ptr(plan) as usize;
                 if meta.method == Some(crate::sql::plan::JoinMethod::Merge) {
-                    join.outer_by_value = keys_by_value(left, lk, ctx);
+                    join.outer_by_value = keys_by_value(left, lk, &meta.merge_dirs, ctx);
                 }
                 Box::new(join)
             } else if *kind == JoinKind::Full
@@ -3713,6 +3715,12 @@ impl ProjectNode {
         }
     }
 
+    /// The input's rows are this projection's already (`compute_below`'s first arm), so its columns are numbered as
+    /// this node's, not as `exprs` reads them.
+    fn made_below(&self) -> bool {
+        self.passed && self.plain.is_none()
+    }
+
     /// Hand pgvector distances, or a bounded sort's whole numeric column projection, to
     /// a parallel scan below, when there is one.
     fn compute_below(&mut self, ctx: &ExecCtx) -> Result<()> {
@@ -3838,7 +3846,7 @@ impl ProjectNode {
     }
 }
 /// Whether a filter or an inner join's condition has quals that gate it (`GateNode`).
-fn gating(pred: &Expr) -> bool {
+pub(super) fn gating(pred: &Expr) -> bool {
     let gate = crate::sql::binder::optimize::pseudo_constant;
     match pred {
         Expr::And(list) => list.iter().any(gate),
@@ -3847,7 +3855,7 @@ fn gating(pred: &Expr) -> bool {
 }
 
 /// The gating quals of `pred` (`gating`).
-fn gates_of(pred: &Expr) -> Vec<Expr> {
+pub(super) fn gates_of(pred: &Expr) -> Vec<Expr> {
     match pred {
         Expr::And(list) => list.iter().filter(|e| gating(e)).cloned().collect(),
         e => vec![e.clone()],
@@ -3990,6 +3998,9 @@ impl Node for ProjectNode {
     /// Its outputs that are one input column passed through twice, or two that are equal in
     /// every row of the input (a join's output that reads either side's equated column).
     fn equal_cols(&self) -> Vec<(usize, usize)> {
+        if self.made_below() {
+            return self.input.equal_cols();
+        }
         let cols: Vec<(usize, usize)> = self
             .exprs
             .iter()
@@ -4019,6 +4030,9 @@ impl Node for ProjectNode {
     /// row, `equal_cols`) are passed through as they are.
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         let below = self.input.key_order()?;
+        if self.made_below() {
+            return Some(below);
+        }
         let equal = self.input.equal_cols();
         let passed = |c: usize| self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c));
         let mut out = Vec::new();
@@ -4277,6 +4291,8 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
             let v = (call.func.imp)(&args, &fc)?;
             let row = match (&v, call.ncols) {
                 (Value::Record(fields), n) if n > 1 => fields.as_ref().clone(),
+                // (A void result is a non-null empty value: `eval` too.)
+                (Value::Null, _) if call.ty == crate::types::DataType::Void => vec![Value::Text(Arc::from(""))],
                 _ => vec![v],
             };
             Ok(Box::new(std::iter::once(Ok(row))))
@@ -4680,7 +4696,7 @@ pub fn sort_rows_bounded(
             }
             Ok(Ordering::Equal)
         };
-        if let Some(order) = super::fastsort::order(rows.len(), keys, |i, k| &rows[i][cols[k]], |i| &rows[i], bound) {
+        if let Some(order) = super::fastsort::order(&|| ctx.check_now(), rows.len(), keys, |i, k| &rows[i][cols[k]], |i| &rows[i], bound)? {
             return Ok(super::fastsort::permute(rows, &order));
         }
         let mut cmp = super::pgsort::Cmp::new(&mut f);
@@ -4694,7 +4710,7 @@ pub fn sort_rows_bounded(
     for r in rows {
         keyed.push((key_values(keys, &r, ctx)?, r));
     }
-    if let Some(order) = super::fastsort::order(keyed.len(), keys, |i, k| &keyed[i].0[k], |i| &keyed[i].1, bound) {
+    if let Some(order) = super::fastsort::order(&|| ctx.check_now(), keyed.len(), keys, |i, k| &keyed[i].0[k], |i| &keyed[i].1, bound)? {
         let rows: Vec<Row> = keyed.into_iter().map(|(_, r)| r).collect();
         return Ok(super::fastsort::permute(rows, &order));
     }
@@ -6242,7 +6258,7 @@ impl Node for ConstFalseFullNode {
 fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
     let Plan::Sort { input, keys } = &**plan else { return None };
     let Plan::Distinct { input: below, on: None, nondet, .. } = &**input else { return None };
-    let types = row_types(below);
+    let types = crate::sql::paths::colls::run_types(below, ctx);
     // (Values a nondeterministic collation finds equal differ as much as `1.0` and `1.00`.)
     if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !super::pghash::sort_is_unique(plan, ctx) {
         return None;
@@ -6275,7 +6291,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
 /// "<" of type `ty` under collation `name` (a nondeterministic DISTINCT's column's order).
 fn lt_under(ty: &crate::types::DataType, name: &str, ctx: &ExecCtx) -> Option<Arc<crate::sql::func::FuncDef>> {
     let c = crate::types::collation::for_strings(crate::types::collation::by_name(&ctx.catalog(), name)?, ty)?;
-    let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+    let lt = crate::sql::func::family_op("<", ty).ok()?.def;
     Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 
@@ -6609,7 +6625,7 @@ fn hashed_input<K: DistinctKey + 'static>(
 /// asked once a column here), as the Sort PostgreSQL puts under the Unique or SetOp orders
 /// them.
 fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) -> Result<()> {
-    let types = row_types(plan);
+    let types = crate::sql::paths::colls::run_types(plan, ctx);
     let keys: Vec<SortKey> = cols
         .iter()
         .map(|&c| {
@@ -6699,7 +6715,7 @@ impl Node for DistinctNode {
             };
             // (Whole rows compare as their columns do: bpchar without trailing spaces, a
             // column under a nondeterministic collation by what it finds equal.)
-            let types = row_types(&input);
+            let types = crate::sql::paths::colls::run_types(&input, ctx);
             let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() && !types.iter().any(|t| t.own_order()) {
                 true => Vec::new(),
                 false => {
@@ -6709,10 +6725,13 @@ impl Node for DistinctNode {
                         .enumerate()
                         .map(|(i, t)| {
                             let n = self.nondet.get(i).and_then(|n| n.as_deref());
+                            // (One named that is deterministic: by the bytes, whatever the input's column says.)
+                            let bpchar = matches!(t, crate::types::DataType::Bpchar(_));
+                            let loose = |c: &Arc<crate::types::collation::Collation>| if bpchar { !c.exact() } else { !c.deterministic };
                             match t.own_order() {
-                                true if t.collatable() => super::agg::string_order(&cat, n, t),
+                                true if t.collatable() => super::agg::string_order(&cat, n, t).filter(|c| n.is_none() || loose(c)),
                                 true => crate::types::collation::for_type(&cat, t).filter(|c| !c.deterministic),
-                                false => n.and_then(|n| crate::types::collation::by_name(&cat, n)),
+                                false => n.and_then(|n| crate::types::collation::by_name(&cat, n)).filter(loose),
                             }
                         })
                         .collect()
@@ -6751,7 +6770,7 @@ impl Node for DistinctNode {
             // (Over the ORDER BY's own Sort: in its order, whatever an estimate of the DISTINCT
             // alone makes of it.)
             } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { super::pghash::distinct_order(&plan, ctx) } {
-                let ties = !self.nondet.is_empty() || row_types(&input).iter().any(|t| !equal_is_identical(t));
+                let ties = !self.nondet.is_empty() || crate::sql::paths::colls::run_types(&input, ctx).iter().any(|t| !equal_is_identical(t));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 let mut out: Vec<Row> = Vec::new();
                 if ties {
@@ -6849,7 +6868,7 @@ impl UniqueNode {
         if !plain {
             return Ok(None);
         }
-        let types = row_types(input);
+        let types = crate::sql::paths::colls::run_types(input, ctx);
         if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || !equal_is_identical(t)) {
             return Ok(None);
         }
@@ -6991,7 +7010,7 @@ struct SortedSetOpNode {
 
 impl SortedSetOpNode {
     #[inline(never)]
-    fn of(kind: SetOpKind, all: bool, left: &Arc<Plan>, right: &Arc<Plan>, nondet: &[Option<String>], plan: &Arc<Plan>) -> Option<BoxNode> {
+    fn of(kind: SetOpKind, all: bool, left: &Arc<Plan>, right: &Arc<Plan>, nondet: &[Option<String>], plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
         if !matches!(kind, SetOpKind::Intersect | SetOpKind::Except) {
             return None;
         }
@@ -7001,7 +7020,7 @@ impl SortedSetOpNode {
         // (Values that can be equal and differ, and nondeterministic collations, too: the keys
         // compare as the columns' types and collations do, `sort_keys`, and a group's row is
         // the first input's first in its Sort's order.)
-        let types = row_types(left);
+        let types = crate::sql::paths::colls::run_types(left, ctx);
         if types.is_empty() || types.contains(&crate::types::DataType::Unknown) {
             return None;
         }
@@ -7386,14 +7405,14 @@ impl SetOpNode {
     /// Whether two of its rows can be equal and differ (`1.0` and `1.00`, a bpchar's trailing
     /// spaces, a nondeterministic collation's strings): the row a sorted form keeps of a group
     /// then shows, and follows the order PostgreSQL's plan reads them in (`setop_sorted`).
-    fn ties_differ(&self) -> bool {
-        self.nondet.iter().any(Option::is_some) || self.col_types().iter().any(|t| !equal_is_identical(t))
+    fn ties_differ(&self, ctx: &ExecCtx) -> bool {
+        self.nondet.iter().any(Option::is_some) || self.col_types(ctx).iter().any(|t| !equal_is_identical(t))
     }
 
     /// Its columns' types: its first arm's (its left input may be a set operation itself), as
     /// `sort_rows_by` types them.
-    fn col_types(&self) -> Vec<crate::types::DataType> {
-        row_types(&self.left)
+    fn col_types(&self, ctx: &ExecCtx) -> Vec<crate::types::DataType> {
+        crate::sql::paths::colls::run_types(&self.left, ctx)
     }
 
     fn nondet(mut self, nondet: &[Option<String>]) -> Self {
@@ -7409,26 +7428,27 @@ impl SetOpNode {
     /// A UNION's arms: plan_union_children folds nested UNIONs (and UNION ALLs) into its
     /// Append.
     fn union_arms(&self) -> Vec<Arc<Plan>> {
-        fn arms(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
+        fn arms(p: &Arc<Plan>, top: &[Option<String>], out: &mut Vec<Arc<Plan>>) {
             match &**p {
                 Plan::SetOp {
                     kind: SetOpKind::Union,
                     left,
                     right,
+                    nondet,
                     ..
-                } => {
-                    arms(left, out);
-                    arms(right, out);
+                } if crate::sql::plan::same_nondet(nondet, top) => {
+                    arms(left, top, out);
+                    arms(right, top, out);
                 }
                 Plan::Append { inputs, inh: None, .. } => {
-                    inputs.iter().for_each(|i| arms(i, out));
+                    inputs.iter().for_each(|i| arms(i, top, out));
                 }
                 _ => out.push(p.clone()),
             }
         }
         let mut list = Vec::new();
-        arms(&self.left, &mut list);
-        arms(&self.right, &mut list);
+        arms(&self.left, &self.nondet, &mut list);
+        arms(&self.right, &self.nondet, &mut list);
         list
     }
 
@@ -7468,13 +7488,13 @@ impl SetOpNode {
     /// hashed form reads its arms, then sorted on every column (no two of them tie, so that is
     /// the Unique's output).
     fn sorted_union(&self, o: &crate::sql::explain::SetOpOrder, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Box<dyn HashedRows>> {
-        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(ctx), plan, ctx);
         // (Every arm comes in the form's order, an index's, `SetOpOrder::presorted`: merged
         // as they are read, the first row of each run kept; nothing is hashed, sorted or
         // held. The planner orders arms only where equal rows are the same row, so which is
         // kept doesn't show; under EXPLAIN ANALYZE the form runs with its figures.)
         if !ctx.instrumented()
-            && !self.ties_differ()
+            && !self.ties_differ(ctx)
             && !o.presorted.is_empty()
             && o.presorted.iter().all(|p| *p)
             && self.key_norms(ctx).iter().all(Option::is_none)
@@ -7484,7 +7504,7 @@ impl SetOpNode {
                 return Ok(Box::new(super::setop_sorted::union_merged(&list, order, ctx)?));
             }
         }
-        if self.ties_differ() || ctx.instrumented() {
+        if self.ties_differ(ctx) || ctx.instrumented() {
             let list = self.union_arms();
             // (The Sort over the arms, or their Merge Append, is counted at the set
             // operation's address + 1: a key of its own, apart from the Unique's, which is
@@ -7556,7 +7576,7 @@ impl SetOpNode {
         plan: &Arc<Plan>,
         ctx: &ExecCtx,
     ) -> Result<Vec<(Row, usize)>> {
-        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(ctx), plan, ctx);
         let norms = self.key_norms(ctx);
         let (intersect, all) = (self.kind == SetOpKind::Intersect, self.all);
         let mut n = 0usize;
@@ -7601,7 +7621,7 @@ impl SetOpNode {
             }
             // (A sorted one of rows that can be equal and differ, as composites can: its
             // second input counted into the first's groups.)
-            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
+            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ(ctx)) {
                 return Ok(SetOut::Groups(self.sorted_groups(a, second, o, plan, ctx)?));
             }
             let b = collect(second, ctx, None)?;
@@ -7618,7 +7638,7 @@ impl SetOpNode {
     fn key_norms(&self, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
         // (The first arm's: a three-arm UNION's left is a set operation, whose own types
         // aren't known, and its bpchar columns were then grouped with their trailing spaces.)
-        let types = self.col_types();
+        let types = self.col_types(ctx);
         let width = types.len().max(self.nondet.len());
         let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.own_order())).then(|| ctx.catalog());
         (0..width)
@@ -7627,7 +7647,8 @@ impl SetOpNode {
                     (Some(cat), Some(Some(n)), t) => match t {
                         Some(t) if t.own_order() => super::agg::string_order(cat, Some(n), t),
                         _ => crate::types::collation::by_name(cat, n),
-                    },
+                    }
+                    .filter(|c| !c.deterministic),
                     // (Composites with fields under nondeterministic collations.)
                     (Some(cat), _, Some(t)) if t.own_order() => {
                         crate::types::collation::for_type(cat, t).filter(|c| !c.deterministic)
@@ -7670,11 +7691,11 @@ impl SetOpNode {
             SetOpKind::Intersect | SetOpKind::Except => {
                 // (Rows that can be equal and differ: a group's row is the first of the input
                 // read first, in its Sort's order.)
-                if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
+                if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ(ctx)) {
                     let intersect = self.kind == SetOpKind::Intersect;
                     let swapped = intersect && super::pghash::setop_shape(&self.left, &self.right, true, ctx).0;
                     let (first, second) = if swapped { (right, left) } else { (left, right) };
-                    let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+                    let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(ctx), plan, ctx);
                     let mut second = second.into_iter();
                     let groups = super::setop_sorted::nonunion(intersect, self.all, first, &mut || Ok(second.next()), &order, &colls, ctx)?;
                     for (row, n) in groups {
@@ -7940,8 +7961,14 @@ impl Node for AppendNode {
                     }
                     return Ok(None);
                 };
-                if self.commands && self.i > 0 {
-                    ctx.next_command();
+                if self.commands {
+                    if self.i > 0 {
+                        ctx.next_command();
+                    }
+                    // (What the ones before it had open is closed.)
+                    let mut open = Vec::new();
+                    crate::sql::binder::perms::plan_reads(p, true, &mut open);
+                    ctx.sess.uses(open.into_iter().map(|o| (o, crate::session::state::Use::Writes)));
                 }
                 // (ExecAppendAsyncBegin: each async member's request goes out now, one per
                 // connection: a member sharing one sends its own when its turn comes.)
@@ -9334,8 +9361,9 @@ impl Node for NestLoopNode {
         }
         crate::sql::explain::param_equalities(&self.right_plan)
             .into_iter()
-            .filter_map(|(j, k)| match self.params.get(k) {
-                Some(Expr::Col(i, _)) if j < self.nright => Some((self.at(*i)?, self.at(self.nleft + j)?)),
+            // (Not where other strings are equal too, `x COLLATE ci = y`.)
+            .filter_map(|(j, k, under)| match self.params.get(k) {
+                Some(Expr::Col(i, _)) if j < self.nright && under.is_none() => Some((self.at(*i)?, self.at(self.nleft + j)?)),
                 _ => None,
             })
             .collect()
@@ -9666,7 +9694,7 @@ struct HashJoinNode {
     nbuckets: Option<u32>,
     merge: bool,
     /// A merge join's key directions (`JoinMeta::merge_dirs`).
-    merge_dirs: Vec<(bool, bool)>,
+    merge_dirs: Vec<(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)>,
     /// A merge join: how many of its keys, from the first, its outer rows come by the values of (`keys_by_value`), the order it
     /// compares by. (A key in an ICU collation's order isn't one, nor is one after it.)
     outer_by_value: usize,
@@ -9933,27 +9961,174 @@ fn sorted_for(node: BoxNode, plan: &Arc<Plan>, mut keys: Vec<SortKey>, ctx: &Exe
 /// How many of `keys`, a merge join's, from the first, `p`'s rows come sorted by the values of: the order the join compares by. A
 /// key of an index or a Sort in another order, a made operator class's, a collation's that doesn't sort by bytes, an enum's, isn't
 /// one; nor is one whose order isn't known. (The column's own order counts as well: a Sort by value may be left out over rows that
-/// come in that, `sort_elided`.)
-fn keys_by_value(p: &Plan, keys: &[Expr], ctx: &ExecCtx) -> usize {
+/// come in that, `sort_elided`. A key the join compares under a collation, `dirs`, isn't one.)
+fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)], ctx: &ExecCtx) -> usize {
     let sorted = comes_sorted(p, ctx);
-    let by_value = |k: &&Expr| {
-        matches!(column_order(p, k, ctx), Some(None)) && (!sorted || ordered_by_value(p, k, ctx) == Some(true))
+    let by_value = |&(i, k): &(usize, &Expr)| {
+        dirs.get(i).is_none_or(|d| d.2.is_none())
+            && matches!(column_order(p, k, ctx), Some(None))
+            && (!sorted || matches!(found_order(p, k, ctx), Some(By::Value)))
     };
-    keys.iter().take_while(by_value).count()
+    keys.iter().enumerate().take_while(by_value).count()
 }
 
-/// Whether what `p` says of its order agrees with `keys`, which the plan takes it to come sorted by: each by the values, or neither.
-/// The Sort a merge join has its outer side in is by the values, an ORDER BY or a set operation above the join by the column's
-/// collation or enum. Whoever leaves a sort out because of its input's order asks this first.
-fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
-    keys.iter().all(|k| match ordered_by_value(p, &k.expr, ctx) {
-        Some(v) => v == key_by_value(k),
-        // (Not found: a merge join may have sorted them by the values.)
-        None => key_by_value(k) || !over_merge(p, ctx),
-    })
+/// What a column's rows are in the order of.
+#[derive(Clone)]
+enum By {
+    /// The values as they are (`Value`'s own order).
+    Value,
+    /// A collation, an enum's places, a composite's fields, a made operator class (`Collation`: its oid is that order's identity).
+    Coll(Arc<crate::types::collation::Collation>),
+    /// Another operator, `USING`'s, by its name.
+    Op(Arc<str>),
 }
 
-/// Whether the rows of `p` may come in the order a merge join below has its outer side in. (Of every kind of node, each by name: one
+impl By {
+    fn coll(c: Option<Arc<crate::types::collation::Collation>>) -> By {
+        // (A made operator class's comparison function stands in as a collation that has nothing else of one.)
+        c.filter(|c| !c.bytewise() || crate::catalog::partition::comparator_fn(c).is_some()).map_or(By::Value, By::Coll)
+    }
+
+    fn using(u: Option<&Arc<crate::sql::func::FuncDef>>) -> By {
+        match u {
+            None => By::Value,
+            Some(u) if u.coll.is_some() => By::coll(u.coll.clone()),
+            Some(u) => By::Op(u.name.to_string().into()),
+        }
+    }
+
+    fn same(&self, o: &By) -> bool {
+        match (self, o) {
+            (By::Value, By::Value) => true,
+            (By::Coll(a), By::Coll(b)) => match (crate::catalog::partition::comparator_order(a), crate::catalog::partition::comparator_order(b)) {
+                (None, None) => a.oid == b.oid,
+                (f, g) => f == g,
+            },
+            (By::Op(a), By::Op(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Whether what `p` says of its order agrees with `keys`, which the plan takes it to come sorted by: each in the same order, not only
+/// sorted (two collations' orders of one column are two: a set operation over a DISTINCT read in the one's while it compares by the
+/// other's loses rows, and invents some). The Sort a merge join has its outer side in is by the values, or by the collation it
+/// compares under (`merge_dirs`), a window's by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort
+/// out because of its input's order asks this first.
+fn same_orders(p: &Arc<Plan>, keys: &[SortKey], ctx: &ExecCtx) -> bool {
+    runs_sorted(p, &keys.iter().map(|k| KeyBelow { e: Some(k.expr.clone()), desc: k.desc, nulls_first: k.nulls_first }).collect::<Vec<_>>(), ctx) && keys.iter().all(|k| order_of(p, &k.expr, false, &own_order, ctx).is_some_and(|o| o.same(&By::using(k.using.as_ref()))))
+}
+
+/// The order of `e` over the rows of `p`, a node that names no key of its own for it: its column's (a DISTINCT, a grouping, a window
+/// and a set operation sort by that). None: not known, or a merge join (`merged`: one above, below which `p` is) may have sorted
+/// them by the values. By the values: certain of a column that sorts by them whoever sorts it.
+fn own_order(p: &Plan, e: &Expr, merged: bool, ctx: &ExecCtx) -> Option<By> {
+    match By::coll(column_order(p, e, ctx)?) {
+        By::Value => Some(By::Value),
+        o => (!merged && !over_merge(p, ctx)).then_some(o),
+    }
+}
+
+/// A grouping right below the LIMIT `limit`, over `input`, runs in the form the LIMIT's plan has of it.
+fn note_below_limit(limit: &Arc<Plan>, input: &Arc<Plan>, ctx: &ExecCtx) {
+    let mut q = input;
+    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
+        q = i;
+    }
+    match &**q {
+        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(limit, q, ctx),
+        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(limit, q, ctx),
+        // The Limit can favor a sorted SetOp even without ORDER BY.
+        Plan::Sort { .. } | Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, .. } => super::pghash::note_order_grouping(limit, q, ctx),
+        _ => {}
+    }
+}
+
+/// A sort key of a node above as an expression over the rows of one below it (None: not of its columns).
+#[derive(Clone)]
+struct KeyBelow {
+    e: Option<Expr>,
+    desc: bool,
+    nulls_first: bool,
+}
+
+impl KeyBelow {
+    fn is_col(&self, c: usize) -> bool {
+        matches!(self.e.as_ref().map(Expr::uncollated), Some(Expr::Col(i, _)) if *i == c)
+    }
+
+    fn all(keys: &[KeyBelow], f: impl Fn(&Expr) -> Option<Expr>) -> Vec<KeyBelow> {
+        keys.iter().map(|k| KeyBelow { e: k.e.as_ref().and_then(&f), ..*k }).collect()
+    }
+}
+
+/// Whether what gives `p` its order, as it runs, sorts by `keys` one after the other: a DISTINCT, a GROUP BY or a set operation may be hashed,
+/// which is decided for it alone, whatever the plan above took it to be (with sorts and hashed grouping both disabled, sorted there and hashed
+/// here), and a plan tells columns by their names, which two constants can share.
+fn runs_sorted(p: &Arc<Plan>, keys: &[KeyBelow], ctx: &ExecCtx) -> bool {
+    match &**p {
+        // (None named: a Unique over an input in some order already.)
+        Plan::Distinct { on: None, input, .. } => match super::pghash::distinct_order(p, ctx) {
+            Some(cols) if cols.is_empty() => runs_sorted(input, keys, ctx),
+            Some(cols) => keys.len() <= cols.len() && keys.iter().zip(&cols).all(|(k, c)| k.is_col(*c)),
+            None => false,
+        },
+        // (With a DISTINCT or ordered aggregate it sorts its groups in any case: `AggNode::group_order`.)
+        Plan::Agg { groups, sets: None, aggs, .. } => {
+            groups.is_empty()
+                || aggs.iter().any(|a| a.distinct || !a.order_by.is_empty())
+                || super::pghash::agg_estimate(p, ctx)
+                    .sorted
+                    .as_ref()
+                    .is_some_and(|by| keys.iter().zip(by).all(|(k, &(c, desc, nulls_first))| k.is_col(c) && (k.desc, k.nulls_first) == (desc, nulls_first)))
+        }
+        Plan::Agg { sets: Some(_), .. } => false,
+        Plan::SetOp { kind, all, .. } => {
+            !(*all && *kind == SetOpKind::Union)
+                && super::pghash::setop_order(p, ctx)
+                    .is_some_and(|o| keys.len() <= o.cols.len() && keys.iter().zip(&o.cols).all(|(k, c)| k.is_col(*c) && !k.desc && !k.nulls_first))
+        }
+        // (Of a column its ORDER BY doesn't name nothing is known, whatever order its input has it in: a Sort bounded by a LIMIT leaves ties as they fall.)
+        Plan::Sort { keys: by, .. } => {
+            let same = |k: &KeyBelow, b: &SortKey| {
+                k.e.as_ref().is_some_and(|e| b.expr.uncollated().same_as(e.uncollated())) && (k.desc, k.nulls_first) == (b.desc, b.nulls_first)
+            };
+            keys.len() <= by.len() && keys.iter().zip(by).all(|(k, b)| same(k, b))
+        }
+        Plan::CteScan { id, .. } => {
+            let cte = ctx.cte_plans.borrow().get(id).cloned();
+            cte.is_none_or(|c| runs_sorted(c.plan(), keys, ctx))
+        }
+        Plan::With { body, .. } => runs_sorted(body, keys, ctx),
+        // (Asked before the LIMIT's node is opened, which says so then: the first estimate asked for is the one it runs by.)
+        Plan::Limit { input, .. } => {
+            note_below_limit(p, input, ctx);
+            runs_sorted(input, keys, ctx)
+        }
+        Plan::Project { input, exprs } => runs_sorted(input, &KeyBelow::all(keys, |e| super::agg::through_projection(e.uncollated(), exprs)), ctx),
+        Plan::Join { left, nleft, hash, .. } => {
+            // (A column of the inner side by the outer's that it equals, as `order_of` has it.)
+            let outer = |e: &Expr| match e.columns().iter().all(|c| c < nleft) {
+                true => Some(e.clone()),
+                false => hash.as_ref().and_then(|(l, r)| Some(l[r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e.uncollated()))?].clone())),
+            };
+            runs_sorted(left, &KeyBelow::all(keys, outer), ctx)
+        }
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Context { input, .. } | Plan::LockRows { input, .. } => runs_sorted(input, keys, ctx),
+        _ => true,
+    }
+}
+
+/// Whether nobody can say how `p`'s output column `c` sorts.
+fn blind(p: &Plan, c: usize, ctx: &ExecCtx) -> bool {
+    let ty = match p {
+        Plan::Agg { groups, .. } => groups[c].ty(),
+        _ => crate::sql::paths::colls::run_types(p, ctx).get(c).cloned().unwrap_or(crate::types::DataType::Unknown),
+    };
+    (ty.collatable() || ty == crate::types::DataType::Unknown) && column_collation(p, c, ctx).is_none()
+}
+
+/// Whether the rows of `p` may come in the order a merge join below has its outer side in, or a grouping in one it couldn't name. (Of every kind of node, each by name: one
 /// that hands on its input's rows and isn't followed here is taken for sorted by whoever asks, and loses rows.)
 fn over_merge(p: &Plan, ctx: &ExecCtx) -> bool {
     over_merge_in(p, &mut Vec::new(), ctx)
@@ -9971,9 +10146,11 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
         | Plan::Context { input, .. }
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
-        | Plan::Distinct { input, .. }
-        | Plan::Window { input, .. }
-        | Plan::Agg { input, .. } => over(input),
+        | Plan::Distinct { input, on: Some(_), .. }
+        | Plan::Window { input, .. } => over(input),
+        // (Sorted by keys whose collation it may not have found, either.)
+        Plan::Distinct { input, on: None, .. } => over(input) || (0..crate::sql::binder::plan_width(p)).any(|c| blind(p, c, ctx)),
+        Plan::Agg { input, groups, .. } => over(input) || (0..groups.len()).any(|c| blind(p, c, ctx)),
         Plan::Append { inputs, .. } => inputs.iter().any(|i| over(i)),
         Plan::SetOp { left, right, .. } => over(left) || over(right),
         Plan::Recursive { base, recursive, .. } => over(base) || over(recursive),
@@ -9987,7 +10164,7 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
         }
         // (What RETURNING gives comes as the rows were found.)
         Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
-        // (In an order of its own, which `ordered_by_value` reads.)
+        // (In an order of its own, which `order_of` reads.)
         Plan::Sort { .. } => false,
         // (No join below.)
         Plan::One
@@ -10005,41 +10182,73 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
 
 /// Whether a Sort by `k` compares the values as they are.
 fn key_by_value(k: &SortKey) -> bool {
-    k.using.as_ref().is_none_or(|u| u.coll.as_ref().is_some_and(|c| c.bytewise()))
+    matches!(By::using(k.using.as_ref()), By::Value)
 }
 
-/// Of a Sort or an index scan that gives `p` its order: whether `e` is a key of it that goes by the values. None: not a key of it, or
-/// none is found.
-fn ordered_by_value(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<bool> {
+/// Of a Sort or an index scan that gives `p` its order: the order `e`, a key of it, is in. None: not a key of it, or none is found.
+fn found_order(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<By> {
+    order_of(p, e, false, &|_, _, _, _| None, ctx)
+}
+
+/// `found_order`, and what `own` says of the node none is found below (`merged`: of one a merge join above it takes its order from).
+fn order_of(p: &Plan, e: &Expr, merged: bool, own: &dyn Fn(&Plan, &Expr, bool, &ExecCtx) -> Option<By>, ctx: &ExecCtx) -> Option<By> {
     let e = e.uncollated();
-    match p {
+    let found = match p {
         Plan::Sort { keys, .. } => match keys.iter().find(|k| k.expr.uncollated().same_as(e)) {
-            Some(k) => Some(key_by_value(k)),
+            Some(k) => Some(By::using(k.using.as_ref())),
             // (By another member of its class: certain only where all of the Sort is by the values.)
-            None => keys.iter().all(key_by_value).then_some(true),
+            None => keys.iter().all(key_by_value).then_some(By::Value),
         },
-        Plan::Scan(s) => {
-            let (Expr::Col(c, _), (ix, b)) = (e, s.index.as_ref()?) else { return None };
-            let i = ix.columns.iter().position(|k| matches!(k.key, crate::catalog::IndexKey::Column(at) if at == *c))?;
+        Plan::Scan(s) => match (e, s.index.as_ref()) {
             // (`order`: by a made operator class, all of the index's keys in it.)
-            Some(b.order.get(i).is_none_or(|k| k.using.is_none()) && b.coll(i).is_none_or(|k| k.trims_only()))
-        }
-        Plan::Project { input, exprs } => ordered_by_value(input, &super::agg::through_projection(e, exprs)?, ctx),
-        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => ordered_by_value(input, e, ctx),
-        Plan::Join { left, hash, nleft, .. } => {
+            (Expr::Col(c, _), Some((ix, b))) => ix
+                .columns
+                .iter()
+                .position(|k| matches!(k.key, crate::catalog::IndexKey::Column(at) if at == *c))
+                .map(|i| match (b.order.get(i).and_then(|k| k.using.as_ref()), b.coll(i)) {
+                    (Some(u), _) => By::using(Some(u)),
+                    (None, Some(k)) if !k.trims_only() => By::Coll(if k.bpchar { k.coll.blank_trimmed() } else { k.coll.clone() }),
+                    _ => By::Value,
+                }),
+            _ => None,
+        },
+        Plan::Project { input, exprs } => match super::agg::through_projection(e, exprs) {
+            Some(e) => return order_of(input, &e, merged, own, ctx),
+            None => None,
+        },
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => return order_of(input, e, merged, own, ctx),
+        Plan::Join { left, right, hash, nleft, meta, .. } => {
+            let merge = meta.method == Some(crate::sql::plan::JoinMethod::Merge);
+            // (A key it compares under a collation: its rows come in that one's order where they are sorted for it, `sorted_for`. An index's
+            // or a Sort's below stay as they come, by a pattern class's bytes say, whatever it compares under.)
+            let for_it = merge && !comes_sorted(left, ctx);
+            let collated = |i: usize| meta.merge_dirs.get(i).filter(|_| for_it).and_then(|d| d.2.as_ref()).map(|u| By::using(Some(u)));
+            let below = |e: &Expr| order_of(left, e, merged || merge, own, ctx);
             if e.columns().iter().all(|c| c < nleft) {
-                return ordered_by_value(left, e, ctx);
+                let key = hash.as_ref().and_then(|(l, _)| l.iter().position(|x| x.uncollated().same_as(e)));
+                return key.and_then(collated).or_else(|| below(e));
             }
             // (A column of the inner side comes in the order of the outer's that it equals.)
-            let (l, r) = hash.as_ref()?;
-            let i = r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?;
-            ordered_by_value(left, &l[i], ctx)
+            // (Of a hash join or a nested loop: not where they are equal under a nondeterministic collation, which 'a' and 'A' can be.
+            // Nobody takes such rows for sorted today; if a plan does, they are sorted.)
+            let exact = |p: &Plan, x: &Expr| {
+                (matches!(x, Expr::Col(..)) || !x.ty().collatable()) && column_order(p, x, ctx).is_some_and(|o| o.is_none_or(|c| c.deterministic))
+            };
+            match hash.as_ref().and_then(|(l, r)| Some((l, r, r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?))) {
+                Some((l, r, i)) if merge || (exact(left, &l[i]) && exact(right, &r[i])) => return collated(i).or_else(|| below(&l[i])),
+                Some(_) => return None,
+                None => None,
+            }
         }
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| ordered_by_value(p.plan(), e, ctx)),
+        Plan::CteScan { id, .. } => match ctx.cte_plans.borrow().get(id).cloned() {
+            Some(p) => return order_of(p.plan(), e, merged, own, ctx),
+            None => None,
+        },
         // (A system table's columns: a name, an oid, a number.)
-        Plan::SysScan { .. } => Some(true),
+        Plan::SysScan { .. } => Some(By::Value),
         _ => None,
-    }
+    };
+    found.or_else(|| own(p, e, merged, ctx))
 }
 
 /// The order of `e` over `plan`'s rows as its type and collation sort it. Some(None): by value; None: not known.
@@ -10048,14 +10257,16 @@ fn column_order(plan: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<Option<Arc<crate
     match (ty.collatable(), e) {
         (false, _) => Some(crate::types::collation::for_type(&cat, &ty)),
         (true, Expr::Col(c, _)) => column_collation(plan, *c, ctx).map(|n| super::agg::string_order(&cat, Some(&n), &ty)),
-        (true, _) => by_bytes(plan, e, ctx).then_some(None),
+        (true, _) => match crate::sql::paths::colls::run_expr_collation(plan, e, ctx) {
+            Some(n) => Some(super::agg::string_order(&cat, Some(&n), &ty)),
+            None => by_bytes(plan, e, ctx).then_some(None),
+        },
     }
 }
 
-/// The name of the collation of `p`'s output column `c`: a table's column's, or "C" of a computed one that no other one can reach.
-fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
-    match p {
-        Plan::Scan(s) => s.table.columns.get(c).map(|x| x.collation.clone().unwrap_or_else(|| x.ty.default_collation().unwrap_or("default").into())),
+/// The name of the collation of `p`'s output column `c` (`colls`), or "C" of a computed one that no other one can reach.
+pub(super) fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
+    crate::sql::paths::colls::run_col_collation(p, c, ctx).or_else(|| match p {
         Plan::Project { input, exprs } => match exprs.get(c)? {
             Expr::Col(j, _) => column_collation(input, *j, ctx),
             e => by_bytes(input, e, ctx).then(|| "C".into()),
@@ -10065,21 +10276,9 @@ fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
         | Plan::Distinct { input, .. }
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
-        | Plan::Barrier { input, .. }
-        | Plan::Context { input, .. } => column_collation(input, c, ctx),
-        Plan::Agg { input, groups, .. } => match groups.get(c)? {
-            Expr::Col(j, _) => column_collation(input, *j, ctx),
-            _ => None,
-        },
-        Plan::Join { left, right, nleft, .. } => match c.checked_sub(*nleft) {
-            None => column_collation(left, c, ctx),
-            Some(c) => column_collation(right, c, ctx),
-        },
-        Plan::SetOp { left, right, .. } => column_collation(left, c, ctx).filter(|l| column_collation(right, c, ctx).as_ref() == Some(l)),
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| column_collation(p.plan(), c, ctx)),
-        Plan::SysScan { .. } => Some("C".into()),
+        | Plan::Barrier { input, .. } => column_collation(input, c, ctx),
         _ => None,
-    }
+    })
 }
 
 /// Whether `e` over `p`'s rows sorts by bytes whatever collation it derives: the database's default does, and every one in it.
@@ -10102,7 +10301,7 @@ fn by_bytes(p: &Plan, e: &Expr, ctx: &ExecCtx) -> bool {
 
 /// `<` over values of type `ty` in the order `by`.
 fn lt_by(ty: &crate::types::DataType, by: Arc<crate::types::collation::Collation>) -> Option<Arc<crate::sql::func::FuncDef>> {
-    let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+    let lt = crate::sql::func::family_op("<", ty).ok()?.def;
     Some(Arc::new(crate::sql::func::FuncDef { coll: Some(by), ..(*lt).clone() }))
 }
 
@@ -10141,10 +10340,10 @@ fn in_merge_order(rows: Vec<Row>, keys: Vec<Vec<Value>>, cmp: &dyn Fn(&[Value], 
 
 /// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort (else
 /// ascending).
-fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool)]) -> Vec<SortKey> {
+fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)]) -> Vec<SortKey> {
     let key = |(i, k): (usize, &Expr)| {
         let found = match (right, dirs.get(i)) {
-            (_, Some(&(desc, nulls_first))) => Some(SortKey { expr: k.clone(), desc, nulls_first, using: None }),
+            (_, Some((desc, nulls_first, using))) => Some(SortKey { expr: k.clone(), desc: *desc, nulls_first: *nulls_first, using: using.clone() }),
             (Plan::Sort { keys, .. }, None) => keys.iter().find(|s| s.expr.same_as(k)).cloned(),
             _ => None,
         };
@@ -10408,7 +10607,7 @@ impl HashJoinNode {
             let mut keys = self.merge_keys();
             keys.truncate(by_value);
             let t = self.table.as_ref().unwrap();
-            let sorted = comes_sorted(&self.right_plan, ctx) && keys_by_value(&self.right_plan, &self.rkeys, ctx) >= by_value;
+            let sorted = comes_sorted(&self.right_plan, ctx) && keys_by_value(&self.right_plan, &self.rkeys, &self.merge_dirs, ctx) >= by_value;
             let mut last: Option<Vec<Value>> = None;
             for j in (0..t.rows.len()).rev() {
                 let ik = normed(eval_all(&self.rkeys, &t.inner(j).to_row(), ctx)?, &self.rnorm);
@@ -12009,7 +12208,7 @@ impl Drop for CteScanNode {
 /// when every column's are.
 fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
     use super::agg::KeyNorm;
-    let types = crate::sql::paths::analyzejoins::col_types(plan);
+    let types = crate::sql::paths::colls::run_types(plan, ctx);
     if !types.iter().any(|t| t.collatable() || t.own_order()) {
         return Vec::new();
     }
@@ -12017,7 +12216,7 @@ fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> 
     let norms: Vec<_> = (types.iter().enumerate())
         .map(|(i, t)| {
             let c = match t.collatable() {
-                true => super::agg::string_order(&cat, crate::sql::binder::optimize::output_collation(plan, i).as_deref(), t),
+                true => super::agg::string_order(&cat, column_collation(plan, i, ctx).as_deref(), t),
                 false => crate::types::collation::for_type(&cat, t),
             }
             .filter(|c| if matches!(t, crate::types::DataType::Bpchar(_)) { !c.exact() } else { !c.deterministic });
@@ -12235,6 +12434,16 @@ fn sql_fn_frame(scan: bool) -> usize {
     crate::stack::PG_SQL_FN_FRAME + if scan { crate::stack::PG_FUNCSCAN_FRAME } else { 0 }
 }
 
+/// A function's statement whose planning failed: the function's error once its first row is asked for, when it is called. (A
+/// join that never reads it, a LIMIT 0, has none.)
+struct FailedNode(crate::error::Error);
+
+impl Node for FailedNode {
+    fn next(&mut self, _: &ExecCtx) -> Result<Option<Row>> {
+        Err(self.0.clone())
+    }
+}
+
 impl Node for ContextNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(e) = &self.failed {
@@ -12276,6 +12485,7 @@ impl ContextNode {
         let frame = &self.frame;
         let pg_frame = self.pg_frame;
         let mut run = || {
+            let _caller = ctx.sess.still_uses();
             ctx.sess.framed(frame.clone(), |_| {
                 let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                 input.next(ctx)

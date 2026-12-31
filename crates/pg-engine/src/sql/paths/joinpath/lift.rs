@@ -294,6 +294,14 @@ pub(super) fn bound_tree(p: &Plan, bound: &[crate::sql::paths::BoundTree], unbin
     Some((Arc::new(tree), b.semi))
 }
 
+/// Whether clauses were pushed into the planned join `p` since (`JoinMeta::bound_pushed`): `bound_tree` has them in a filter over the tree.
+pub(super) fn has_pushed(mut p: &Plan) -> bool {
+    while let Plan::Project { input, .. } = p {
+        p = input;
+    }
+    matches!(p, Plan::Join { meta, .. } if !meta.bound_pushed.is_empty())
+}
+
 /// A FROM subquery (`p`, perhaps under a clause pushed down onto it) with the join tree its
 /// level had before planning in place of the planned one (`ExecCtx::bound_trees`); whether
 /// that tree has semi / anti joins. Trees without them only when `unbind`.
@@ -1379,7 +1387,7 @@ fn lift(
                         let (a, bad, coll) = crate::sql::binder::hash_key_operand(a);
                         let (b, _, _) = crate::sql::binder::hash_key_operand(b);
                         let (a, b) = if meta.key_flipped.get(i) == Some(&true) { (b, a) } else { (a, b) };
-                        if let Ok(r) = crate::sql::func::resolve_binop("=", &a.ty(), &b.ty()) {
+                        if let Ok(r) = crate::sql::func::planner_op("=", &a.ty(), &b.ty()) {
                             let e = crate::sql::binder::eq_under(Expr::Call(r.def, vec![a, b], DataType::Bool), coll);
                             eqs.push(if bad { crate::sql::binder::indeterminate_eq(e) } else { e });
                         }
@@ -1413,7 +1421,7 @@ fn lift(
                             eqs.push(None);
                             continue;
                         }
-                        if let Ok(r) = crate::sql::func::resolve_binop("=", &a.ty(), &b.ty()) {
+                        if let Ok(r) = crate::sql::func::planner_op("=", &a.ty(), &b.ty()) {
                             let e = crate::sql::binder::eq_under(Expr::Call(r.def, vec![a, b], DataType::Bool), coll);
                             eqs.push(Some(if bad { crate::sql::binder::indeterminate_eq(e) } else { e }));
                         }
@@ -2751,7 +2759,7 @@ fn ec_lifted_constants(
         _ => false,
     };
     let eq_of = |a: &Expr, k: &Expr| -> Option<Expr> {
-        let res = crate::sql::func::resolve_binop("=", &a.ty(), &k.ty()).ok()?;
+        let res = crate::sql::func::planner_op("=", &a.ty(), &k.ty()).ok()?;
         Some(Expr::Call(res.def, vec![a.clone(), k.clone()], DataType::Bool))
     };
     let (mut lpush, mut rpush) = (Vec::new(), Vec::new());

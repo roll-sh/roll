@@ -37,8 +37,7 @@ pub fn statlist(ctx: &ExecCtx, t: &Arc<Table>, inh: bool) -> Vec<StatInfo> {
             .exprs
             .iter()
             .map(|e| {
-                let n = crate::sql::binder::ast::parse_expr(e)?;
-                b.bind_over_table(t, &n, crate::sql::binder::Clause::StatsExpr)
+                b.bind_def_at(crate::sql::binder::place::Place::Key(t), e)
             })
             .collect();
         let Ok(exprs) = exprs else {
@@ -713,7 +712,7 @@ impl<'s, 'c> ExtSel<'s, 'c> {
             DataType::Bool,
         );
         matches!(
-            crate::sql::expr::eval(&e, &[], self.ctx),
+            crate::sql::expr::eval_now(&e, &[], self.ctx),
             Ok(Value::Bool(true))
         )
     }

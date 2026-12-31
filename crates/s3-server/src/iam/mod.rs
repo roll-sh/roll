@@ -193,7 +193,7 @@ impl Call<'_> {
         if doc.len() > max {
             return Err(limit(format!("Cannot exceed quota for PolicySize: {max}")));
         }
-        Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity()).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.message))?;
+        Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity().and_then(|()| p.storable())).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.message))?;
         serde_json::from_str::<serde_json::Value>(doc).map(|v| v.to_string()).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.to_string()))
     }
 

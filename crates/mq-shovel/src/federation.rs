@@ -9,10 +9,11 @@
 //! - Queue links consume from the upstream queue only while the local queue has consumers
 //!   and nothing ready for them.
 
-use crate::endpoint::{Control, HeldMessage, Session};
+use crate::endpoint::{Control, Session};
 use crate::pump::{AckMode, Out, Pump};
 use crate::shovel::{backoff, seconds, uris};
 use crate::status::{LinkStatus, State};
+use crate::stopped::Stops;
 use crate::uri::{self, Target};
 use anyhow::{Context, anyhow};
 use mq_core::message::Message;
@@ -224,28 +225,29 @@ fn link_id(key: &LinkKey) -> String {
 }
 
 /// Run a link until aborted, reconnecting with backoff.
-pub async fn run(broker: Arc<Broker>, key: LinkKey, def: UpstreamDef, status: Arc<LinkStatus>) {
+pub async fn run(broker: Arc<Broker>, key: LinkKey, def: UpstreamDef, stops: Arc<Stops>) {
+    let status = &stops.status;
     let mut attempt = 0usize;
     let mut failures = 0u32;
     loop {
         status.set(State::Starting, None);
         let started = Instant::now();
         let r = match key.kind {
-            LinkKind::Exchange => run_exchange(&broker, &key, &def, &status, attempt).await,
-            LinkKind::Queue => run_queue(&broker, &key, &def, &status, attempt).await,
+            LinkKind::Exchange => run_exchange(&broker, &key, &def, &stops, attempt).await,
+            LinkKind::Queue => run_queue(&broker, &key, &def, &stops, attempt).await,
         };
-        let held = r.as_ref().is_err_and(|e| e.is::<HeldMessage>());
         let reason = match r {
             Ok(()) => "link stopped".to_string(),
             Err(e) => format!("{e:#}"),
         };
         warn!(vhost = %key.vhost, local = %key.local, upstream = %key.upstream, error = %reason, "federation link failed");
-        if held {
-            status.hold();
+        if let Some(s) = stops.now() {
+            status.stopped(s.reason, s.at_ms);
+            return;
         }
         status.set(State::Terminated, Some(reason));
         status.set_connection(None);
-        if held || def.reconnect_delay.is_zero() {
+        if def.reconnect_delay.is_zero() {
             return;
         }
         if started.elapsed() > Duration::from_secs(30) {
@@ -253,7 +255,10 @@ pub async fn run(broker: Arc<Broker>, key: LinkKey, def: UpstreamDef, status: Ar
         }
         failures += 1;
         attempt += 1;
-        tokio::time::sleep(backoff(def.reconnect_delay, failures)).await;
+        tokio::select! {
+            () = tokio::time::sleep(backoff(def.reconnect_delay, failures)) => {}
+            s = stops.wait() => return status.stopped(s.reason, s.at_ms),
+        }
     }
 }
 
@@ -261,7 +266,8 @@ fn label(key: &LinkKey) -> String {
     format!("Federation link (upstream: {}, {}: {})", key.upstream, if key.kind == LinkKind::Exchange { "exchange" } else { "queue" }, key.local)
 }
 
-async fn run_exchange(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, status: &LinkStatus, attempt: usize) -> anyhow::Result<()> {
+async fn run_exchange(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, stops: &Stops, attempt: usize) -> anyhow::Result<()> {
+    let status = &*stops.status;
     let raw_uri = &def.uris[attempt % def.uris.len()];
     let target = uri::parse(raw_uri, &key.vhost).map_err(anyhow::Error::msg)?;
     let vh = broker.open_vhost(&key.vhost).await.ok_or_else(|| anyhow!("vhost '{}' does not exist", key.vhost))?;
@@ -317,6 +323,7 @@ async fn run_exchange(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, st
     };
 
     let mut dst = Session::connect(&Target::Local { vhost: key.vhost.clone() }, broker, &label(key)).await?;
+    stops.goes_on()?;
     up.consume(&queue, def.prefetch, def.ack_mode == AckMode::NoAck, FieldTable::new(), true).await.context("upstream")?;
     status.set_connection(Some(dst.connection_name()));
     status.set(State::Running, None);
@@ -325,7 +332,7 @@ async fn run_exchange(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, st
     let own = broker.config.cluster_name.clone();
     let shown_uri = uri::redact(raw_uri);
     let local = key.local.clone();
-    let pump = Pump { src: &mut up, dst: &mut dst, status, ack: def.ack_mode, limit: None, gate: None, src_queue: None };
+    let pump = Pump { src: &mut up, dst: &mut dst, status, stops, ack: def.ack_mode, limit: None, gate: None, src_queue: None };
     let r = pump
         .run(|m| {
             let history: Vec<FieldValue> = m.msg.props.header("x-received-from").and_then(|v| v.as_array()).map(|a| a.to_vec()).unwrap_or_default();
@@ -354,7 +361,8 @@ async fn run_exchange(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, st
     r
 }
 
-async fn run_queue(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, status: &LinkStatus, attempt: usize) -> anyhow::Result<()> {
+async fn run_queue(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, stops: &Stops, attempt: usize) -> anyhow::Result<()> {
+    let status = &*stops.status;
     let raw_uri = &def.uris[attempt % def.uris.len()];
     let target = uri::parse(raw_uri, &key.vhost).map_err(anyhow::Error::msg)?;
     let vh = broker.open_vhost(&key.vhost).await.ok_or_else(|| anyhow!("vhost '{}' does not exist", key.vhost))?;
@@ -363,6 +371,7 @@ async fn run_queue(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, statu
     let mut up = Session::connect(&target, broker, &label(key)).await.context("upstream")?;
     up.ensure_queue(&upstream_q, &local_q.meta.arguments).await.context("upstream queue")?;
     let mut dst = Session::connect(&Target::Local { vhost: key.vhost.clone() }, broker, &label(key)).await?;
+    stops.goes_on()?;
     up.consume(&upstream_q, def.prefetch, def.ack_mode == AckMode::NoAck, FieldTable::new(), false).await.context("upstream")?;
     status.set_connection(Some(dst.connection_name()));
     status.set(State::Running, None);
@@ -379,7 +388,7 @@ async fn run_queue(broker: &Arc<Broker>, key: &LinkKey, def: &UpstreamDef, statu
         on
     };
     let local = key.local.clone();
-    let pump = Pump { src: &mut up, dst: &mut dst, status, ack: def.ack_mode, limit: None, gate: Some(Box::new(gate)), src_queue: None };
+    let pump = Pump { src: &mut up, dst: &mut dst, status, stops, ack: def.ack_mode, limit: None, gate: Some(Box::new(gate)), src_queue: None };
     pump.run(|m| {
         let mut props = m.msg.props.clone();
         if !def.trust_user_id {

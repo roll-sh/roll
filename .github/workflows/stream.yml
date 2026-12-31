@@ -30,6 +30,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # librdkafka is built from source for the client tests; it includes the curl headers on Linux.
       # A mirror that won't answer (security.ubuntu.com, 2026-11-11) mustn't stop the install: the
       # packages come from the main archive.
@@ -50,6 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: (sudo apt-get update -o Acquire::Retries=3 || true) && sudo apt-get install -y -o Acquire::Retries=3 cmake libcurl4-openssl-dev libsasl2-dev
       - name: Pull the Kafka image
         run: docker pull -q "$ROLL_E2E_KAFKA_IMAGE"

@@ -791,8 +791,12 @@ async fn nul_in_text_is_a_400_on_postgres() {
         assert_eq!((s2, list), (StatusCode::OK, json!([])));
     }
     // Nothing was half-written: the next item gets the next number.
-    let w = a.ok("POST", "/v1/code/repos/acme/app/work", Some(json!({ "title": "fine" }))).await;
+    let w = a.ok("POST", "/v1/code/repos/acme/app/work", Some(json!({ "title": "fine", "labels": ["b\u{0}ug", "\u{0}"] }))).await;
     assert_eq!(w["number"], if postgres { 1 } else { 2 });
+    // A label has none anywhere: it's in a list that is looked through for others' labels too.
+    assert_eq!(w["labels"], json!(["bug"]));
+    let list = a.ok("GET", "/v1/code/repos/acme/app/work?label=bug", None).await;
+    assert_eq!(list.as_array().map(Vec::len), Some(1), "{list}");
 }
 
 /// Orgs (docs/orgs.md): a signed-in person's reach into an org's owner is what rolld's

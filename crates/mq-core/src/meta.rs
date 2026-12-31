@@ -26,6 +26,8 @@ pub mod kind {
     pub const TOKEN: &str = "token";
     pub const WEBHOOK: &str = "webhook";
     pub const DELAYED: &str = "delayed";
+    /// A shovel or federation link that stopped until somebody starts it again (mq-shovel's).
+    pub const HELD_LINK: &str = "held_link";
 }
 
 /// Join key parts with a separator that can't appear in AMQP names.
@@ -56,9 +58,18 @@ pub struct Change {
     pub value: Option<Value>,
 }
 
+/// That of a row that names none: an older version wrote it.
+pub const NO_GENERATION: &str = "0";
+
+/// Whether the row, which has this generation, is still about the exchange that `had` that one. A row that
+/// has lost it was written again by an older version, not declared anew.
+pub fn same_exchange(row: &str, had: &str) -> bool {
+    row == had || row == NO_GENERATION
+}
+
 /// The log a queue's row names.
 pub fn generation_of(row: &Value) -> &str {
-    row["generation"].as_str().unwrap_or("0")
+    row["generation"].as_str().unwrap_or(NO_GENERATION)
 }
 
 /// The logs a queue was given since it was last deleted, by its row's [`MetaStore::history`], the

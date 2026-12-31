@@ -43,10 +43,9 @@ pub struct ListenOptions {
     /// ([`Drain::set_held`]): the socket is shared with the process this one takes over from,
     /// which keeps accepting meanwhile.
     pub until_serving: bool,
-    /// The edge itself ends the clients' connections when the node leaves, each between two commands ([`crate::leaving`]). For a
-    /// protocol whose clients ask and wait, not for one with several requests at once on a connection, nor for a product that tells its
-    /// clients in their protocol (the queues). Only [`serve_tls`]'s, and Postgres' always.
-    pub between_commands: bool,
+    /// Who ends the clients' connections when the node leaves, and when ([`crate::leaving`]). Not the edge for a product that tells its
+    /// clients in their protocol (the queues). Only [`serve_tls`]'s; Postgres' always end between two commands.
+    pub ends: Ends,
     /// So many connections may be at the point where nobody has signed in yet ([`roll_sign_in`]). With one more, one of the
     /// address that has the most ends.
     pub places: usize,
@@ -57,7 +56,7 @@ pub struct ListenOptions {
 
 impl Default for ListenOptions {
     fn default() -> Self {
-        Self { proxy_protocol: false, handshake_timeout: Duration::from_secs(10), until_serving: false, between_commands: false, places: roll_sign_in::PLACES, signs_in: None }
+        Self { proxy_protocol: false, handshake_timeout: Duration::from_secs(10), until_serving: false, ends: Ends::Served, places: roll_sign_in::PLACES, signs_in: None }
     }
 }
 
@@ -124,10 +123,10 @@ where
                         if opts.signs_in.is_none() {
                             place.signed_in();
                         }
-                        let stream = Leaving::new(stream, &drain, if opts.between_commands { Ends::Quiet } else { Ends::Served }).with_place(place);
+                        let stream = Leaving::new(stream, &drain, opts.ends).with_place(place);
                         let conn = handler(stream, accepted);
                         // (Nobody waits for a client that the product tells: it's gone at once.)
-                        if if opts.between_commands { drain.until_cut(conn).await } else { drain.until_closing(conn).await }.is_none() {
+                        if if opts.ends != Ends::Served { drain.until_cut(conn).await } else { drain.until_closing(conn).await }.is_none() {
                             debug!(%peer, "edge: connection closed by the drain");
                         }
                     }

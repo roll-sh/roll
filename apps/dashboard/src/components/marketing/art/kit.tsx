@@ -6,7 +6,7 @@ const Tones = createContext("");
 const LEVELS = { 25: [[0, 0]], 50: [[0, 0], [3, 3]], 75: [[0, 0], [3, 3], [3, 0]] } as const;
 
 /**
- * The bento's line art: one drawing per product, saying what it does at a glance. They're
+ * The products' line art: one drawing per product, saying what it does at a glance. They're
  * concepts, never a picture of a dashboard page (those are real screenshots). Every drawing is
  * 320×200, hairlines in the theme's own inks (`stroke-line-2` faint, `stroke-subtle` mid,
  * `stroke-fg` bright) with the accent on one thing at most, and solid areas as an ordered dither

@@ -27,7 +27,7 @@ mod http;
 mod model;
 mod webhook;
 
-pub use webhook::{delivery_id, parse_all, repository_id, sign, verify, HOOK_EVENTS, PARSE_HEADERS};
+pub use webhook::{delivery_id, parse_all, repository_id, sign, signature, verify, HOOK_EVENTS, PARSE_HEADERS};
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;

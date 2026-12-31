@@ -194,11 +194,11 @@ async fn create_bucket(State(c): State<AppState>, Acct(a): Acct, JsonBody(r): Js
     Ok(Json(c.bucket_view(&b)))
 }
 
-async fn show_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, Path(name): Path<String>) -> ApiResult<Value> {
+async fn show_bucket(State(c): State<AppState>, Acct(a): Acct, user: Option<axum::Extension<crate::console::Caller>>, lists: Option<axum::Extension<crate::console::ListsAccessPoints>>, Path(name): Path<String>) -> ApiResult<Value> {
     let b = c.bucket_in(&a, &name)?;
     let mut v = c.bucket_view(&b);
     // (An IAM user may see the bucket and not its access points.)
-    if user.is_none() {
+    if user.is_none() || lists.is_some() {
         v["access_points"] = json!(c.store.attached(&b.account_id, &b.name)?);
     }
     Ok(Json(v))
@@ -277,18 +277,35 @@ struct DeleteQuery {
     object_lambda: String,
 }
 
-async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
+/// Names with commas between them.
+pub(crate) fn names(s: &str) -> Vec<String> {
+    s.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()
+}
+
+/// Whether the request may list the product's keys, as `GET /v1/storage/keys` is decided: a grant for some buckets may not.
+fn lists_keys(ext: &axum::http::Extensions) -> bool {
+    use roll_auth::scope::{Action, Outcome, Target};
+    let storage = Target::Product { product: "storage".into() };
+    [roll_auth::Grant::on(ext), roll_auth::SessionGrant::on(ext)].into_iter().flatten().all(|g| g.scope.outcome(&storage, Action::Read) == Outcome::Allow)
+}
+
+async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, ext: axum::http::Extensions, Path(name): Path<String>, Params(q): Params<DeleteQuery>) -> ApiResult<Value> {
     c.bucket_in(&a, &name)?;
     if q.force && c.mfa_delete(&name)? {
         return Err(ControlError::Conflict(format!("bucket {name} has MFA Delete on: its versions can only be deleted through the S3 API with x-amz-mfa")));
     }
-    let names = |s: &str| s.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect::<Vec<_>>();
     let object_lambda = names(&q.object_lambda);
     let with: Vec<_> = names(&q.access_points).into_iter().map(|name| s3_store::Attached { name, object_lambda: object_lambda.clone() }).collect();
     let went = c.store.delete_bucket_with(&name, q.force, &with).await?;
     let mut v = json!({ "deleted": name });
     if !went.is_empty() {
         v["access_points"] = json!(went);
+    }
+    // (The bucket is gone, whatever comes of looking. The account's keys aren't an IAM user's to see.)
+    if ext.get::<crate::console::Caller>().is_none()
+        && let Ok(Some(by)) = c.named_by(&a, &name, lists_keys(&ext))
+    {
+        v["named_by"] = by;
     }
     Ok(Json(v))
 }

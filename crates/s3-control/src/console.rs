@@ -38,6 +38,10 @@ type AppState = Arc<Control>;
 #[derive(Clone)]
 pub(crate) struct Caller(pub Arc<Signed>);
 
+/// On a signed-in user's request for a bucket, if they may list its access points.
+#[derive(Clone, Copy)]
+pub(crate) struct ListsAccessPoints;
+
 /// Largest body of a sign-in, which anybody may send.
 const MAX_SIGN_IN: usize = 64 << 10;
 
@@ -173,10 +177,12 @@ pub(crate) struct Check {
     pub bucket: Option<String>,
     pub key: Option<String>,
     pub identity: bool,
+    /// The access point of the bucket it's about (`true`: an Object Lambda one).
+    pub point: Option<(String, bool)>,
 }
 
 fn check(action: &str, bucket: Option<&str>, key: Option<&str>) -> Check {
-    Check { action: action.into(), bucket: bucket.map(str::to_string), key: key.map(str::to_string), identity: false }
+    Check { action: action.into(), bucket: bucket.map(str::to_string), key: key.map(str::to_string), identity: false, point: None }
 }
 
 /// The S3 action a field of a bucket `PATCH` stands for (`null`: its removal).
@@ -233,8 +239,8 @@ pub(crate) fn checks(method: &Method, route: &str, path: &str, query: &[(String,
                 v.push(check("s3:DeleteObject", b, Some("*")));
             }
             for (points, action) in [("access_points", "s3:DeleteAccessPoint"), ("object_lambda", "s3:DeleteAccessPointForObjectLambda")] {
-                if q(points).is_some_and(|p| !p.is_empty()) {
-                    v.push(Check { identity: true, ..check(action, b, None) });
+                for name in crate::api::names(q(points).unwrap_or_default()) {
+                    v.push(Check { identity: true, point: Some((name, points == "object_lambda")), ..check(action, b, None) });
                 }
             }
             v
@@ -319,11 +325,23 @@ pub(crate) async fn guard(State(c): State<AppState>, req: Request, next: Next) -
     };
     let (ip, ua) = (peer(&parts.extensions), user_agent(&parts.headers).map(str::to_string));
     for ch in &needed {
-        if let Err(e) = signed.authorize(&s, s3_server::console::Origin { peer: ip, user_agent: ua.as_deref() }, &ch.action, ch.bucket.as_deref(), ch.key.as_deref(), ch.identity) {
+        let from = s3_server::console::Origin { peer: ip, user_agent: ua.as_deref() };
+        let asked = match &ch.point {
+            Some((name, object_lambda)) => signed.may_delete_access_point(&s, from, ch.bucket.as_deref().unwrap_or_default(), name, *object_lambda),
+            None => signed.authorize(&s, from, &ch.action, ch.bucket.as_deref(), ch.key.as_deref(), ch.identity),
+        };
+        if let Err(e) = asked {
             return error(e);
         }
     }
+    // (Asked as S3 Control's ListAccessPoints asks it: of no bucket.)
+    let lists = method == Method::GET
+        && route == "/v1/storage/buckets/{name}"
+        && signed.authorize(&s, s3_server::console::Origin { peer: ip, user_agent: ua.as_deref() }, "s3:ListAccessPoints", None, None, true).is_ok();
     let mut req = Request::from_parts(parts, body);
+    if lists {
+        req.extensions_mut().insert(ListsAccessPoints);
+    }
     req.extensions_mut().insert(Caller(signed));
     next.run(req).await
 }
@@ -365,7 +383,7 @@ mod tests {
         // Access points that go with a bucket are deletes of their own.
         let gone = |query: &str| checks(&Method::DELETE, "/v1/storage/buckets/{name}", "/v1/storage/buckets/b", &q(query), None).unwrap().into_iter().map(|c| c.action).collect::<Vec<_>>();
         assert_eq!(gone("access_points="), ["s3:DeleteBucket"]);
-        assert_eq!(gone("force=true&access_points=a&object_lambda=o"), ["s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteAccessPoint", "s3:DeleteAccessPointForObjectLambda"]);
+        assert_eq!(gone("force=true&access_points=a,b&object_lambda=o"), ["s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteAccessPoint", "s3:DeleteAccessPoint", "s3:DeleteAccessPointForObjectLambda"]);
         let del = json!({"keys": ["x", "y"], "prefix": "p/"});
         let c = checks(&Method::POST, "/v1/storage/buckets/{name}/delete", "/v1/storage/buckets/b/delete", &[], Some(&del)).unwrap();
         assert_eq!(c.iter().map(|c| c.key.clone().unwrap()).collect::<Vec<_>>(), vec!["x", "y", "p/*"]);

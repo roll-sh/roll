@@ -1,0 +1,1195 @@
+> set client_min_messages = warning
+-- SET
+
+> create table pk(a int primary key)
+-- CREATE TABLE
+
+> create table fk(a int constraint k references pk) partition by list(a)
+-- CREATE TABLE
+
+> create table other(a int)
+-- CREATE TABLE
+
+> create function tf() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create view trg as select t.tgrelid::regclass::text as rel, p.proname, t.tgenabled, t.tgparentid<>0 as child, c.conrelid::regclass::text as con from pg_trigger t join pg_proc p on p.oid=t.tgfoid left join pg_constraint c on c.oid=t.tgconstraint where t.tgisinternal
+-- CREATE VIEW
+
+> create view dup as select count(*) as shared from (select oid from pg_trigger group by oid having count(*)>1) x
+-- CREATE VIEW
+
+> insert into pk values (1)
+-- INSERT 0 1
+
+> create table fk1 partition of fk default
+-- CREATE TABLE
+
+> create trigger t1 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger t2 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger t3 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger t4 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> alter table fk1 disable trigger all
+-- ALTER TABLE
+
+> select * from trg order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+fk | RI_FKey_check_ins | O | f | fk
+fk | RI_FKey_check_upd | O | f | fk
+fk1 | RI_FKey_check_ins | D | t | fk1
+fk1 | RI_FKey_check_upd | D | t | fk1
+pk | RI_FKey_noaction_del | O | f | fk
+pk | RI_FKey_noaction_upd | O | f | fk
+-- SELECT 6
+
+> insert into fk1 values (5)
+-- INSERT 0 1
+
+> delete from fk1
+-- DELETE 1
+
+> alter table fk detach partition fk1
+-- ALTER TABLE
+
+> select * from trg order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+fk | RI_FKey_check_ins | O | f | fk
+fk | RI_FKey_check_upd | O | f | fk
+fk1 | RI_FKey_check_ins | D | f | fk1
+fk1 | RI_FKey_check_upd | D | f | fk1
+pk | RI_FKey_noaction_del | O | f | fk
+pk | RI_FKey_noaction_del | O | f | fk1
+pk | RI_FKey_noaction_upd | O | f | fk
+pk | RI_FKey_noaction_upd | O | f | fk1
+-- SELECT 8
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> insert into fk1 values (5)
+-- INSERT 0 1
+
+> delete from fk1
+-- DELETE 1
+
+> insert into fk1 values (1)
+-- INSERT 0 1
+
+> delete from pk
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "k" on table "fk1"
+DETAIL: Key (a)=(1) is still referenced from table "fk1".
+OBJECTS: schema=public table=fk1 constraint=k
+
+> delete from fk1
+-- DELETE 1
+
+> delete from pk
+-- DELETE 1
+
+> insert into pk values (1)
+-- INSERT 0 1
+
+> alter table fk1 enable trigger all
+-- ALTER TABLE
+
+> insert into fk1 values (5)
+ERROR 23503: insert or update on table "fk1" violates foreign key constraint "k"
+DETAIL: Key (a)=(5) is not present in table "pk".
+OBJECTS: schema=public table=fk1 constraint=k
+
+> insert into fk1 values (1)
+-- INSERT 0 1
+
+> delete from pk
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "k" on table "fk1"
+DETAIL: Key (a)=(1) is still referenced from table "fk1".
+OBJECTS: schema=public table=fk1 constraint=k
+
+> update pk set a=2
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "k" on table "fk1"
+DETAIL: Key (a)=(1) is still referenced from table "fk1".
+OBJECTS: schema=public table=fk1 constraint=k
+
+> delete from fk1
+-- DELETE 1
+
+> drop trigger t1 on other
+-- DROP TRIGGER
+
+> drop trigger t2 on other
+-- DROP TRIGGER
+
+> drop trigger t3 on other
+-- DROP TRIGGER
+
+> drop trigger t4 on other
+-- DROP TRIGGER
+
+> create table o2(a int constraint k2 references pk)
+-- CREATE TABLE
+
+> create table keep2 as select oid, tgname from pg_trigger where tgrelid='o2'::regclass
+-- SELECT 2
+
+> alter table o2 disable trigger all
+-- ALTER TABLE
+
+> select * from trg order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+fk | RI_FKey_check_ins | O | f | fk
+fk | RI_FKey_check_upd | O | f | fk
+fk1 | RI_FKey_check_ins | O | f | fk1
+fk1 | RI_FKey_check_upd | O | f | fk1
+o2 | RI_FKey_check_ins | D | f | o2
+o2 | RI_FKey_check_upd | D | f | o2
+pk | RI_FKey_noaction_del | O | f | fk
+pk | RI_FKey_noaction_del | O | f | fk1
+pk | RI_FKey_noaction_del | O | f | o2
+pk | RI_FKey_noaction_upd | O | f | fk
+pk | RI_FKey_noaction_upd | O | f | fk1
+pk | RI_FKey_noaction_upd | O | f | o2
+-- SELECT 12
+
+> alter table fk attach partition o2 for values in (1,5)
+-- ALTER TABLE
+
+> select * from trg order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+fk | RI_FKey_check_ins | O | f | fk
+fk | RI_FKey_check_upd | O | f | fk
+fk1 | RI_FKey_check_ins | O | f | fk1
+fk1 | RI_FKey_check_upd | O | f | fk1
+o2 | RI_FKey_check_ins | D | t | o2
+o2 | RI_FKey_check_upd | D | t | o2
+pk | RI_FKey_noaction_del | O | f | fk
+pk | RI_FKey_noaction_del | O | f | fk1
+pk | RI_FKey_noaction_upd | O | f | fk
+pk | RI_FKey_noaction_upd | O | f | fk1
+-- SELECT 10
+
+> select count(*) as same_name from pg_trigger t join keep2 using (oid, tgname) where tgrelid='o2'::regclass
+same_name:int8
+2
+-- SELECT 1
+
+> insert into o2 values (5)
+-- INSERT 0 1
+
+> delete from o2
+-- DELETE 1
+
+> alter table fk detach partition o2
+-- ALTER TABLE
+
+> select * from trg order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+fk | RI_FKey_check_ins | O | f | fk
+fk | RI_FKey_check_upd | O | f | fk
+fk1 | RI_FKey_check_ins | O | f | fk1
+fk1 | RI_FKey_check_upd | O | f | fk1
+o2 | RI_FKey_check_ins | D | f | o2
+o2 | RI_FKey_check_upd | D | f | o2
+pk | RI_FKey_noaction_del | O | f | fk
+pk | RI_FKey_noaction_del | O | f | fk1
+pk | RI_FKey_noaction_del | O | f | o2
+pk | RI_FKey_noaction_upd | O | f | fk
+pk | RI_FKey_noaction_upd | O | f | fk1
+pk | RI_FKey_noaction_upd | O | f | o2
+-- SELECT 12
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> select count(*) as same_name from pg_trigger t join keep2 using (oid, tgname) where tgrelid='o2'::regclass
+same_name:int8
+2
+-- SELECT 1
+
+> insert into o2 values (5)
+-- INSERT 0 1
+
+> delete from o2
+-- DELETE 1
+
+> create table s(a int) partition by list(a)
+-- CREATE TABLE
+
+> create table s1 partition of s for values in (7)
+-- CREATE TABLE
+
+> alter table fk attach partition s for values in (7)
+-- ALTER TABLE
+
+> create trigger u1 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger u2 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger u3 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger u4 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> alter table s1 disable trigger all
+-- ALTER TABLE
+
+> alter table fk detach partition s
+-- ALTER TABLE
+
+> select * from trg where rel in ('s','s1') or con in ('s','s1') order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+pk | RI_FKey_noaction_del | O | f | s
+pk | RI_FKey_noaction_upd | O | f | s
+s | RI_FKey_check_ins | O | f | s
+s | RI_FKey_check_upd | O | f | s
+s1 | RI_FKey_check_ins | D | t | s1
+s1 | RI_FKey_check_upd | D | t | s1
+-- SELECT 6
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> insert into s values (7)
+-- INSERT 0 1
+
+> alter table s1 enable trigger all
+-- ALTER TABLE
+
+> insert into s values (7)
+ERROR 23503: insert or update on table "s1" violates foreign key constraint "k"
+DETAIL: Key (a)=(7) is not present in table "pk".
+OBJECTS: schema=public table=s1 constraint=k
+
+> create table pp(a int primary key) partition by list(a)
+-- CREATE TABLE
+
+> create table pp1 partition of pp for values in (1)
+-- CREATE TABLE
+
+> create table f(a int references pp) partition by list(a)
+-- CREATE TABLE
+
+> create table f1 partition of f default
+-- CREATE TABLE
+
+> create trigger v1 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger v2 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> create trigger v3 before insert on other for each row execute function tf()
+-- CREATE TRIGGER
+
+> alter table f detach partition f1
+-- ALTER TABLE
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> select * from trg where rel in ('f','f1','pp','pp1') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+f | RI_FKey_check_ins | O | f | f
+f | RI_FKey_check_upd | O | f | f
+f1 | RI_FKey_check_ins | O | f | f1
+f1 | RI_FKey_check_upd | O | f | f1
+pp | RI_FKey_noaction_del | O | f | f
+pp | RI_FKey_noaction_del | O | f | f1
+pp | RI_FKey_noaction_upd | O | f | f
+pp | RI_FKey_noaction_upd | O | f | f1
+pp1 | RI_FKey_noaction_del | O | t | f
+pp1 | RI_FKey_noaction_del | O | t | f1
+pp1 | RI_FKey_noaction_upd | O | t | f
+pp1 | RI_FKey_noaction_upd | O | t | f1
+-- SELECT 12
+
+> insert into f1 values (9)
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "f_a_fkey"
+DETAIL: Key (a)=(9) is not present in table "pp".
+OBJECTS: schema=public table=f1 constraint=f_a_fkey
+
+> insert into pp values (1)
+-- INSERT 0 1
+
+> insert into f1 values (1)
+-- INSERT 0 1
+
+> delete from pp
+ERROR 23503: update or delete on table "pp1" violates foreign key constraint "f_a_fkey_2" on table "f1"
+DETAIL: Key (a)=(1) is still referenced from table "f1".
+OBJECTS: schema=public table=f1 constraint=f_a_fkey_2
+
+> drop table f1
+-- DROP TABLE
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> drop table other
+-- DROP TABLE
+
+> drop function tf()
+-- DROP FUNCTION
+
+> create table qp(a int primary key) partition by list(a)
+-- CREATE TABLE
+
+> create table qp1 partition of qp for values in (1)
+-- CREATE TABLE
+
+> create table qp2 partition of qp for values in (2)
+-- CREATE TABLE
+
+> create table g(a int) partition by list(a)
+-- CREATE TABLE
+
+> create table g1(a int constraint own references qp on delete cascade)
+-- CREATE TABLE
+
+> alter table g attach partition g1 default
+-- ALTER TABLE
+
+> create view cons as select conname, conrelid::regclass::text as rel, confrelid::regclass::text as ref, (select conname from pg_constraint p where p.oid=c.conparentid) as parent, coninhcount, conislocal from pg_constraint c where contype='f' order by 1,2,3
+-- CREATE VIEW
+
+> select * from cons
+conname:name | rel:text | ref:text | parent:name | coninhcount:int2 | conislocal:bool
+f_a_fkey | f | pp | NULL | 0 | t
+f_a_fkey_1 | f | pp1 | f_a_fkey | 1 | f
+k | fk | pk | NULL | 0 | t
+k | fk1 | pk | NULL | 0 | t
+k | s | pk | NULL | 0 | t
+k | s1 | pk | k | 1 | f
+k2 | o2 | pk | NULL | 0 | t
+own | g1 | qp | NULL | 0 | t
+own_1 | g1 | qp1 | own | 1 | f
+own_2 | g1 | qp2 | own | 1 | f
+-- SELECT 10
+
+> select count(*) from pg_trigger where tgisinternal
+count:int8
+32
+-- SELECT 1
+
+> alter table g detach partition g1
+-- ALTER TABLE
+
+> select * from cons
+conname:name | rel:text | ref:text | parent:name | coninhcount:int2 | conislocal:bool
+f_a_fkey | f | pp | NULL | 0 | t
+f_a_fkey_1 | f | pp1 | f_a_fkey | 1 | f
+k | fk | pk | NULL | 0 | t
+k | fk1 | pk | NULL | 0 | t
+k | s | pk | NULL | 0 | t
+k | s1 | pk | k | 1 | f
+k2 | o2 | pk | NULL | 0 | t
+own | g1 | qp | NULL | 0 | t
+own_1 | g1 | qp1 | own | 1 | f
+own_2 | g1 | qp2 | own | 1 | f
+-- SELECT 10
+
+> select count(*) from pg_trigger where tgisinternal
+count:int8
+32
+-- SELECT 1
+
+> insert into qp values (1)
+-- INSERT 0 1
+
+> insert into g1 values (1)
+-- INSERT 0 1
+
+> delete from qp1
+-- DELETE 1
+
+> select count(*) from g1
+count:int8
+0
+-- SELECT 1
+
+> insert into g1 values (2)
+ERROR 23503: insert or update on table "g1" violates foreign key constraint "own"
+DETAIL: Key (a)=(2) is not present in table "qp".
+OBJECTS: schema=public table=g1 constraint=own
+
+> alter table g1 drop constraint own
+-- ALTER TABLE
+
+> select * from cons
+conname:name | rel:text | ref:text | parent:name | coninhcount:int2 | conislocal:bool
+f_a_fkey | f | pp | NULL | 0 | t
+f_a_fkey_1 | f | pp1 | f_a_fkey | 1 | f
+k | fk | pk | NULL | 0 | t
+k | fk1 | pk | NULL | 0 | t
+k | s | pk | NULL | 0 | t
+k | s1 | pk | k | 1 | f
+k2 | o2 | pk | NULL | 0 | t
+-- SELECT 7
+
+> create table h(a int constraint hk references pk) partition by list(a)
+-- CREATE TABLE
+
+> create table h1 partition of h for values in (1,9)
+-- CREATE TABLE
+
+> alter table h detach partition h1
+-- ALTER TABLE
+
+> alter table h attach partition h1 for values in (1,9)
+-- ALTER TABLE
+
+> alter table h1 disable trigger all
+-- ALTER TABLE
+
+> alter table h detach partition h1
+-- ALTER TABLE
+
+> alter table h attach partition h1 for values in (1,9)
+-- ALTER TABLE
+
+> select * from trg where rel like 'h%' or con like 'h%' order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+h | RI_FKey_check_ins | O | f | h
+h | RI_FKey_check_upd | O | f | h
+h1 | RI_FKey_check_ins | D | t | h1
+h1 | RI_FKey_check_upd | D | t | h1
+pk | RI_FKey_noaction_del | O | f | h
+pk | RI_FKey_noaction_upd | O | f | h
+-- SELECT 6
+
+> insert into h values (9)
+-- INSERT 0 1
+
+> alter table h1 enable trigger all
+-- ALTER TABLE
+
+> insert into h values (9)
+ERROR 23503: insert or update on table "h1" violates foreign key constraint "hk"
+DETAIL: Key (a)=(9) is not present in table "pk".
+OBJECTS: schema=public table=h1 constraint=hk
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> alter table h drop constraint hk
+-- ALTER TABLE
+
+> select * from trg where rel like 'h%' or con like 'h%' order by 1,2,5
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+-- SELECT 0
+
+> insert into h values (9)
+-- INSERT 0 1
+
+> create table spk(a int primary key)
+-- CREATE TABLE
+
+> insert into spk values (1),(2)
+-- INSERT 0 2
+
+> create table sf(a int constraint sk references spk) partition by list(a)
+-- CREATE TABLE
+
+> alter table spk disable trigger all
+-- ALTER TABLE
+
+> alter table sf disable trigger all
+-- ALTER TABLE
+
+> create table sf1 partition of sf for values in (1)
+-- CREATE TABLE
+
+> alter table spk enable trigger all
+-- ALTER TABLE
+
+> alter table sf enable trigger all
+-- ALTER TABLE
+
+> create table sf2 partition of sf for values in (2)
+-- CREATE TABLE
+
+> select * from trg where rel in ('spk','sf','sf1','sf2') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+sf | RI_FKey_check_ins | O | f | sf
+sf | RI_FKey_check_upd | O | f | sf
+sf1 | RI_FKey_check_ins | O | t | sf1
+sf1 | RI_FKey_check_upd | O | t | sf1
+sf2 | RI_FKey_check_ins | O | t | sf2
+sf2 | RI_FKey_check_upd | O | t | sf2
+spk | RI_FKey_noaction_del | O | f | sf
+spk | RI_FKey_noaction_upd | O | f | sf
+-- SELECT 8
+
+> alter table sf detach partition sf1
+-- ALTER TABLE
+
+> select * from trg where rel in ('spk','sf','sf1','sf2') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+sf | RI_FKey_check_ins | O | f | sf
+sf | RI_FKey_check_upd | O | f | sf
+sf1 | RI_FKey_check_ins | O | f | sf1
+sf1 | RI_FKey_check_upd | O | f | sf1
+sf2 | RI_FKey_check_ins | O | t | sf2
+sf2 | RI_FKey_check_upd | O | t | sf2
+spk | RI_FKey_noaction_del | O | f | sf
+spk | RI_FKey_noaction_del | O | f | sf1
+spk | RI_FKey_noaction_upd | O | f | sf
+spk | RI_FKey_noaction_upd | O | f | sf1
+-- SELECT 10
+
+> insert into sf1 values (1)
+-- INSERT 0 1
+
+> delete from spk where a=1
+ERROR 23503: update or delete on table "spk" violates foreign key constraint "sk" on table "sf1"
+DETAIL: Key (a)=(1) is still referenced from table "sf1".
+OBJECTS: schema=public table=sf1 constraint=sk
+
+> insert into sf1 values (7)
+ERROR 23503: insert or update on table "sf1" violates foreign key constraint "sk"
+DETAIL: Key (a)=(7) is not present in table "spk".
+OBJECTS: schema=public table=sf1 constraint=sk
+
+> select count(*) as dangling from sf1 where a not in (select a from spk)
+dangling:int8
+0
+-- SELECT 1
+
+> create table qpk(a int primary key) partition by list(a)
+-- CREATE TABLE
+
+> create table qpk1 partition of qpk for values in (1)
+-- CREATE TABLE
+
+> insert into qpk values (1)
+-- INSERT 0 1
+
+> create table qf(a int constraint qk references qpk) partition by list(a)
+-- CREATE TABLE
+
+> create table qf1 partition of qf default
+-- CREATE TABLE
+
+> alter table qpk disable trigger all
+-- ALTER TABLE
+
+> alter table qf disable trigger all
+-- ALTER TABLE
+
+> create table qpk2 partition of qpk for values in (2)
+-- CREATE TABLE
+
+> insert into qpk values (2)
+-- INSERT 0 1
+
+> select * from trg where rel like 'q%' and rel not in ('qp','qp1','qp2') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+qf | RI_FKey_check_ins | D | f | qf
+qf | RI_FKey_check_upd | D | f | qf
+qf1 | RI_FKey_check_ins | D | t | qf1
+qf1 | RI_FKey_check_upd | D | t | qf1
+qpk | RI_FKey_noaction_del | D | f | qf
+qpk | RI_FKey_noaction_upd | D | f | qf
+qpk1 | RI_FKey_noaction_del | D | t | qf
+qpk1 | RI_FKey_noaction_upd | D | t | qf
+qpk2 | RI_FKey_noaction_del | O | t | qf
+qpk2 | RI_FKey_noaction_upd | O | t | qf
+-- SELECT 10
+
+> alter table qpk enable trigger all
+-- ALTER TABLE
+
+> alter table qf enable trigger all
+-- ALTER TABLE
+
+> alter table qf detach partition qf1
+-- ALTER TABLE
+
+> insert into qf1 values (1),(2)
+-- INSERT 0 2
+
+> delete from qpk where a=2
+ERROR 23503: update or delete on table "qpk2" violates foreign key constraint "qk_4" on table "qf1"
+DETAIL: Key (a)=(2) is still referenced from table "qf1".
+OBJECTS: schema=public table=qf1 constraint=qk_4
+
+> delete from qpk where a=1
+ERROR 23503: update or delete on table "qpk1" violates foreign key constraint "qk_3" on table "qf1"
+DETAIL: Key (a)=(1) is still referenced from table "qf1".
+OBJECTS: schema=public table=qf1 constraint=qk_3
+
+> insert into qf1 values (3)
+ERROR 23503: insert or update on table "qf1" violates foreign key constraint "qk"
+DETAIL: Key (a)=(3) is not present in table "qpk".
+OBJECTS: schema=public table=qf1 constraint=qk
+
+> create table dpk(a int primary key)
+-- CREATE TABLE
+
+> insert into dpk values (1),(2)
+-- INSERT 0 2
+
+> create table df(a int constraint dk references dpk deferrable initially deferred) partition by list(a)
+-- CREATE TABLE
+
+> create table df1 partition of df default
+-- CREATE TABLE
+
+> begin
+-- BEGIN
+
+> insert into df1 values (77)
+-- INSERT 0 1
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(77) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> select count(*) from df1
+count:int8
+0
+-- SELECT 1
+
+> select relispartition from pg_class where relname='df1'
+relispartition:bool
+t
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> insert into df values (77)
+-- INSERT 0 1
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> set constraints all immediate
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(77) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> rollback
+-- ROLLBACK
+
+> insert into df1 values (1)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> update df1 set a=77
+-- UPDATE 1
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(77) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> begin
+-- BEGIN
+
+> insert into df1 values (77)
+-- INSERT 0 1
+
+> savepoint s
+-- SAVEPOINT
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> rollback to s
+-- ROLLBACK
+
+> commit
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(77) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> begin
+-- BEGIN
+
+> savepoint s
+-- SAVEPOINT
+
+> insert into df1 values (77)
+-- INSERT 0 1
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> release s
+-- RELEASE
+
+> commit
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(77) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> begin
+-- BEGIN
+
+> insert into df1 values (77)
+-- INSERT 0 1
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> alter table df attach partition df1 default
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(77) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> begin
+-- BEGIN
+
+> insert into df1 values (2)
+-- INSERT 0 1
+
+> alter table df detach partition df1
+-- ALTER TABLE
+
+> commit
+-- COMMIT
+
+> select * from df1 order by 1
+a:int4
+1
+2
+-- SELECT 2
+
+> begin
+-- BEGIN
+
+> insert into df1 values (78)
+-- INSERT 0 1
+
+> alter table df attach partition df1 default
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "df1" violates foreign key constraint "dk"
+DETAIL: Key (a)=(78) is not present in table "dpk".
+OBJECTS: schema=public table=df1 constraint=dk
+
+> begin
+-- BEGIN
+
+> delete from dpk where a=1
+-- DELETE 1
+
+> alter table df attach partition df1 default
+-- ALTER TABLE
+
+> commit
+ERROR 23503: update or delete on table "dpk" violates foreign key constraint "dk" on table "df"
+DETAIL: Key (a)=(1) is still referenced from table "df".
+OBJECTS: schema=public table=df constraint=dk
+
+> select a from dpk order by 1
+a:int4
+1
+2
+-- SELECT 2
+
+> select * from df1 order by 1
+a:int4
+1
+2
+-- SELECT 2
+
+> select relispartition from pg_class where relname='df1'
+relispartition:bool
+f
+-- SELECT 1
+
+> create table npk(a int primary key)
+-- CREATE TABLE
+
+> insert into npk values (1)
+-- INSERT 0 1
+
+> create table nf(a int constraint nk references npk not enforced) partition by list(a)
+-- CREATE TABLE
+
+> create table nf1(a int constraint own references npk)
+-- CREATE TABLE
+
+> alter table npk disable trigger all
+-- ALTER TABLE
+
+> alter table nf1 alter constraint own not enforced
+-- ALTER TABLE
+
+> alter table npk enable trigger all
+-- ALTER TABLE
+
+> alter table nf attach partition nf1 default
+-- ALTER TABLE
+
+> alter table nf alter constraint nk enforced
+-- ALTER TABLE
+
+> select * from trg where rel in ('npk','nf','nf1') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+nf | RI_FKey_check_ins | O | f | nf
+nf | RI_FKey_check_upd | O | f | nf
+nf1 | RI_FKey_check_ins | O | t | nf1
+nf1 | RI_FKey_check_upd | O | t | nf1
+npk | RI_FKey_noaction_del | O | f | nf
+npk | RI_FKey_noaction_upd | O | f | nf
+-- SELECT 6
+
+> insert into nf1 values (77)
+ERROR 23503: insert or update on table "nf1" violates foreign key constraint "own"
+DETAIL: Key (a)=(77) is not present in table "npk".
+OBJECTS: schema=public table=nf1 constraint=own
+
+> create table e1(a int constraint ek references npk)
+-- CREATE TABLE
+
+> alter table e1 disable trigger all
+-- ALTER TABLE
+
+> alter table e1 alter constraint ek enforced
+-- ALTER TABLE
+
+> select * from trg where rel='e1' order by 1,2
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+e1 | RI_FKey_check_ins | D | f | e1
+e1 | RI_FKey_check_upd | D | f | e1
+-- SELECT 2
+
+> alter table e1 alter constraint ek not enforced
+-- ALTER TABLE
+
+> alter table e1 alter constraint ek enforced
+-- ALTER TABLE
+
+> select * from trg where rel='e1' order by 1,2
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+e1 | RI_FKey_check_ins | O | f | e1
+e1 | RI_FKey_check_upd | O | f | e1
+-- SELECT 2
+
+> insert into e1 values (77)
+ERROR 23503: insert or update on table "e1" violates foreign key constraint "ek"
+DETAIL: Key (a)=(77) is not present in table "npk".
+OBJECTS: schema=public table=e1 constraint=ek
+
+> create table e2(a int, b int constraint ek2 references npk not enforced) partition by list(a)
+-- CREATE TABLE
+
+> create table e21 partition of e2 default
+-- CREATE TABLE
+
+> create table oth(a int)
+-- CREATE TABLE
+
+> alter table e2 alter b type bigint
+-- ALTER TABLE
+
+> create trigger w1 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create trigger w2 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create trigger w3 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create trigger w4 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create table e3(a int constraint ek3 references npk not enforced)
+-- CREATE TABLE
+
+> alter table e3 alter a type bigint
+-- ALTER TABLE
+
+> create trigger w5 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create trigger w6 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create trigger w7 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create trigger w8 before insert on oth for each statement execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> alter table e3 alter constraint ek3 enforced
+-- ALTER TABLE
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> insert into e3 values (77)
+ERROR 23503: insert or update on table "e3" violates foreign key constraint "ek3"
+DETAIL: Key (a)=(77) is not present in table "npk".
+OBJECTS: schema=public table=e3 constraint=ek3
+
+> alter table e2 alter constraint ek2 enforced
+-- ALTER TABLE
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> alter table e2 detach partition e21
+-- ALTER TABLE
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> insert into e2 values (1, 77)
+ERROR 23514: no partition of relation "e2" found for row
+DETAIL: Partition key of the failing row contains (a) = (1).
+OBJECTS: schema=public table=e2
+
+> insert into e21 values (1, 77)
+ERROR 23503: insert or update on table "e21" violates foreign key constraint "ek2"
+DETAIL: Key (b)=(77) is not present in table "npk".
+OBJECTS: schema=public table=e21 constraint=ek2
+
+> insert into e21 values (1, 1)
+-- INSERT 0 1
+
+> delete from npk where a=1
+ERROR 23503: update or delete on table "npk" violates foreign key constraint "ek2" on table "e21"
+DETAIL: Key (a)=(1) is still referenced from table "e21".
+OBJECTS: schema=public table=e21 constraint=ek2
+
+> drop table oth
+-- DROP TABLE
+
+> create table apk(a int primary key)
+-- CREATE TABLE
+
+> insert into apk values (1)
+-- INSERT 0 1
+
+> create table af(a int constraint ak references apk) partition by list(a)
+-- CREATE TABLE
+
+> create table af1(a int constraint ak references apk)
+-- CREATE TABLE
+
+> alter table apk disable trigger all
+-- ALTER TABLE
+
+> alter table af attach partition af1 default
+-- ALTER TABLE
+
+> alter table apk enable trigger all
+-- ALTER TABLE
+
+> alter table af detach partition af1
+-- ALTER TABLE
+
+> select * from trg where rel in ('apk','af','af1') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+af | RI_FKey_check_ins | O | f | af
+af | RI_FKey_check_upd | O | f | af
+af1 | RI_FKey_check_ins | O | f | af1
+af1 | RI_FKey_check_upd | O | f | af1
+apk | RI_FKey_noaction_del | O | f | af
+apk | RI_FKey_noaction_del | O | f | af1
+apk | RI_FKey_noaction_upd | O | f | af
+apk | RI_FKey_noaction_upd | O | f | af1
+-- SELECT 8
+
+> insert into af1 values (1)
+-- INSERT 0 1
+
+> delete from apk
+ERROR 23503: update or delete on table "apk" violates foreign key constraint "ak" on table "af1"
+DETAIL: Key (a)=(1) is still referenced from table "af1".
+OBJECTS: schema=public table=af1 constraint=ak
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> create table tpk(a int primary key)
+-- CREATE TABLE
+
+> insert into tpk values (1)
+-- INSERT 0 1
+
+> create table tc(a int constraint tk references tpk)
+-- CREATE TABLE
+
+> create table tp(a int, b int constraint tpk2 references tpk) partition by list(a)
+-- CREATE TABLE
+
+> create table tp1(a int, b int constraint tpk2 references tpk)
+-- CREATE TABLE
+
+> alter table tp attach partition tp1 default
+-- ALTER TABLE
+
+> alter table tc disable trigger all
+-- ALTER TABLE
+
+> alter table tp disable trigger all
+-- ALTER TABLE
+
+> alter table tpk disable trigger all
+-- ALTER TABLE
+
+> select rel, tgenabled, count(*) from trg where rel in ('tc','tp','tp1','tpk') group by 1,2 order by 1,2
+rel:text | tgenabled:char | count:int8
+tc | D | 2
+tp | D | 2
+tp1 | D | 2
+tpk | D | 4
+-- SELECT 4
+
+> alter table tc alter a type bigint
+-- ALTER TABLE
+
+> alter table tp alter b type bigint
+-- ALTER TABLE
+
+> select * from trg where rel in ('tc','tp','tp1','tpk') order by 1,2,5,3,4
+rel:text | proname:name | tgenabled:char | child:bool | con:text
+tc | RI_FKey_check_ins | O | f | tc
+tc | RI_FKey_check_upd | O | f | tc
+tp | RI_FKey_check_ins | O | f | tp
+tp | RI_FKey_check_upd | O | f | tp
+tp1 | RI_FKey_check_ins | O | t | tp1
+tp1 | RI_FKey_check_upd | O | t | tp1
+tpk | RI_FKey_noaction_del | O | f | tc
+tpk | RI_FKey_noaction_del | O | f | tp
+tpk | RI_FKey_noaction_upd | O | f | tc
+tpk | RI_FKey_noaction_upd | O | f | tp
+-- SELECT 10
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> insert into tc values (77)
+ERROR 23503: insert or update on table "tc" violates foreign key constraint "tk"
+DETAIL: Key (a)=(77) is not present in table "tpk".
+OBJECTS: schema=public table=tc constraint=tk
+
+> insert into tp values (1, 77)
+ERROR 23503: insert or update on table "tp1" violates foreign key constraint "tpk2"
+DETAIL: Key (b)=(77) is not present in table "tpk".
+OBJECTS: schema=public table=tp1 constraint=tpk2
+
+> insert into tc values (1)
+-- INSERT 0 1
+
+> insert into tp values (1, 1)
+-- INSERT 0 1
+
+> delete from tpk
+ERROR 23503: update or delete on table "tpk" violates foreign key constraint "tk" on table "tc"
+DETAIL: Key (a)=(1) is still referenced from table "tc".
+OBJECTS: schema=public table=tc constraint=tk
+
+> alter table tc disable trigger all
+-- ALTER TABLE
+
+> alter table tp disable trigger all
+-- ALTER TABLE
+
+> alter table tpk disable trigger all
+-- ALTER TABLE
+
+> alter table tpk alter a type bigint
+-- ALTER TABLE
+
+> select rel, tgenabled, count(*) from trg where rel in ('tc','tp','tp1','tpk') group by 1,2 order by 1,2
+rel:text | tgenabled:char | count:int8
+tc | O | 2
+tp | O | 2
+tp1 | O | 2
+tpk | O | 4
+-- SELECT 4
+
+> alter table tp detach partition tp1
+-- ALTER TABLE
+
+> select * from dup
+shared:int8
+0
+-- SELECT 1
+
+> insert into tp1 values (1, 77)
+ERROR 23503: insert or update on table "tp1" violates foreign key constraint "tpk2"
+DETAIL: Key (b)=(77) is not present in table "tpk".
+OBJECTS: schema=public table=tp1 constraint=tpk2
+
+> insert into tc values (77)
+ERROR 23503: insert or update on table "tc" violates foreign key constraint "tk"
+DETAIL: Key (a)=(77) is not present in table "tpk".
+OBJECTS: schema=public table=tc constraint=tk
+
+> delete from tpk
+ERROR 23503: update or delete on table "tpk" violates foreign key constraint "tk" on table "tc"
+DETAIL: Key (a)=(1) is still referenced from table "tc".
+OBJECTS: schema=public table=tc constraint=tk
+
+> create table u(a int unique deferrable)
+-- CREATE TABLE
+
+> alter table u disable trigger all
+-- ALTER TABLE
+
+> select rel, proname, tgenabled from trg where rel='u'
+rel:text | proname:name | tgenabled:char
+u | unique_key_recheck | D
+-- SELECT 1
+
+> alter table u alter a type bigint
+-- ALTER TABLE
+
+> select rel, proname, tgenabled from trg where rel='u'
+rel:text | proname:name | tgenabled:char
+u | unique_key_recheck | O
+-- SELECT 1
+

@@ -371,7 +371,7 @@ pub enum DataType {
     /// A user enum type: its oid, name and array type's oid. (Catalogs stored before the
     /// array oid was kept have just the first two; their array type is oid + 1.)
     #[serde(deserialize_with = "de_enum")]
-    Enum(u32, Arc<str>, u32),
+    Enum(u32, EnumName, u32),
     /// A range type, and the multirange over it.
     Range(Arc<range::RangeType>),
     Multirange(Arc<range::RangeType>),
@@ -398,6 +398,37 @@ pub enum DataType {
     /// A base type made by CREATE TYPE with input and output functions, or a shell type
     /// (CREATE TYPE name).
     Base(Arc<BaseType>),
+}
+
+/// An enum type's name as it was when its column or signature was made. Two are the same type when
+/// their oids are, so names are all equal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EnumName(Arc<str>);
+
+impl PartialEq for EnumName {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for EnumName {}
+
+impl std::hash::Hash for EnumName {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+impl std::ops::Deref for EnumName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for EnumName {
+    fn from(name: &str) -> Self {
+        EnumName(name.into())
+    }
 }
 
 /// A base type CREATE TYPE made. Its values are those of `repr`, the built-in type whose
@@ -1214,6 +1245,40 @@ impl DataType {
         )
     }
 
+    /// Whether a value of this type cast to `to` is the same value, compared as before: a comparison over the cast is one over what is
+    /// cast (a RelabelType, or an operator's of two types of one family). Not a cast that cuts or rounds (`varchar(1)`, `timestamp(0)`,
+    /// float8 to float4, numeric to int), nor one between bpchar, whose trailing spaces don't count, and the other strings.
+    pub fn cast_keeps(&self, to: &DataType) -> bool {
+        use DataType as T;
+        let bytes = |t: &DataType| match t {
+            T::Int2 => 2,
+            T::Int4 => 4,
+            T::Int8 => 8,
+            _ => 0,
+        };
+        // (A length or precision that takes every value of the type.)
+        let wide = || to.typmod() < 0 || (self.oid() == to.oid() && self.typmod() >= 0 && self.typmod() <= to.typmod());
+        // (6 is what a timestamp has without: TemporalSimplify.)
+        let whole = || wide() || to.typmod() >= 6;
+        match (self, to) {
+            (a, b) if bytes(a) > 0 && bytes(b) > 0 => bytes(a) <= bytes(b),
+            (a, T::Numeric(_)) if bytes(a) > 0 => to.typmod() < 0,
+            // (numeric_support: of the same scale, as many digits or more.)
+            (T::Numeric(m), T::Numeric(n)) => *n < 0 || *m >= 0 && (m - 4) & 0x7ff == (n - 4) & 0x7ff && (m - 4) >> 16 <= (n - 4) >> 16,
+            (T::Float4, T::Float4 | T::Float8) | (T::Float8, T::Float8) => true,
+            (T::Date, T::Date | T::Timestamp(_) | T::Timestamptz(_)) => true,
+            (T::Timestamp(_), T::Timestamp(_)) | (T::Timestamptz(_), T::Timestamptz(_)) => whole(),
+            (T::Time(_), T::Time(_)) | (T::Timetz(_), T::Timetz(_)) => whole(),
+            // (interval_support: of all fields, to the microsecond.)
+            (T::Interval(_), T::Interval(n)) => wide() || n >> 16 == 0x7fff && n & 0xffff >= 6,
+            (T::Varbit(_), T::Varbit(_)) => wide(),
+            (T::Cidr, T::Inet) => true,
+            (T::Bpchar(_), T::Bpchar(_)) => wide(),
+            (T::Text | T::Varchar(_) | T::Name, T::Text | T::Varchar(_)) => wide(),
+            (a, b) => a == b,
+        }
+    }
+
     /// `type_is_collatable`: the string types and arrays of them.
     pub fn collatable(&self) -> bool {
         match self {
@@ -1745,10 +1810,10 @@ pub fn type_unsupported(name: &str) -> crate::error::Error {
 /// array oid was kept, when the array type's oid was always the enum's + 1.
 fn de_enum<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> std::result::Result<(u32, Arc<str>, u32), D::Error> {
+) -> std::result::Result<(u32, EnumName, u32), D::Error> {
     struct V;
     impl<'de> serde::de::Visitor<'de> for V {
-        type Value = (u32, Arc<str>, u32);
+        type Value = (u32, EnumName, u32);
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("an enum type's oid, name and array oid")
         }
@@ -1760,7 +1825,7 @@ fn de_enum<'de, D: serde::Deserializer<'de>>(
             let oid: u32 = s
                 .next_element()?
                 .ok_or_else(|| A::Error::invalid_length(0, &self))?;
-            let name: Arc<str> = s
+            let name: EnumName = s
                 .next_element()?
                 .ok_or_else(|| A::Error::invalid_length(1, &self))?;
             let array = s.next_element::<u32>()?.unwrap_or(oid + 1);

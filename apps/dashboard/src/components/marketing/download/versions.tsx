@@ -1,6 +1,7 @@
 import { ArrowDownToLine } from "lucide-react";
 import type { DesktopOs } from "@/lib/desktop-os";
 import type { DesktopChip, DesktopDownload, LinuxKind } from "@/lib/desktop-release";
+import { SystemMark } from "../system-marks";
 
 export const SYSTEMS: { os: DesktopOs; name: string; needs: string }[] = [
   { os: "mac", name: "macOS", needs: "macOS 13 or later" },
@@ -42,29 +43,45 @@ export function commandOf({ linux, name }: DesktopDownload): string | null {
 export const megabytes = (bytes: number) => `${Math.round(bytes / 1e6)} MB`;
 export const FOCUS = "outline-none focus-visible:ring-2 focus-visible:ring-accent/70";
 
+const ROW = `group flex items-center gap-3 rounded-lg px-2.5 py-2 text-[14px] transition-colors duration-150 hover:bg-fg/[0.06] ${FOCUS}`;
+
+function Row({ file, name, note }: { file: DesktopDownload; name: string; note?: string }) {
+  return (
+    <a href={file.href} className={ROW}>
+      <span className="min-w-0 flex-1 truncate">{name} {note && <span className="text-subtle">{note}</span>}</span>
+      <span className="font-mono text-[12px] text-subtle">{megabytes(file.size)}</span>
+      <ArrowDownToLine className="size-4 text-subtle transition-[color,translate] duration-150 group-hover:translate-y-0.5 group-hover:text-fg" strokeWidth={1.5} />
+    </a>
+  );
+}
+
 /** Every download there is, by system: the ones the picker leads to, all at once. */
 export function EveryVersion({ downloads }: { downloads: DesktopDownload[] }) {
   return (
-    <div className="grid gap-x-12 gap-y-10 md:grid-cols-3">
-      {SYSTEMS.map((s) => (
-        <div key={s.os}>
-          <h3 className="text-[17px] font-semibold tracking-[-0.02em]">{s.name}</h3>
-          <p className="mt-0.5 text-[13px] text-subtle">{s.needs}</p>
-          <ul className="-mx-2.5 mt-3">
-            {downloads.filter((d) => d.os === s.os).map((d) => (
-              <li key={d.href}>
-                <a href={d.href} className={`group flex items-center gap-3 rounded-lg px-2.5 py-2 text-[14px] transition-colors duration-150 hover:bg-fg/[0.06] ${FOCUS}`}>
-                  <span className="min-w-0 flex-1 truncate">
-                    {d.linux ? (d.linux === "any" ? "AppImage" : linuxOf(d)!.name) : chipOf(d).name} <span className="text-subtle">{d.linux ? chipOf(d).name : chipOf(d).note}</span>
-                  </span>
-                  <span className="font-mono text-[12px] text-subtle">{megabytes(d.size)}</span>
-                  <ArrowDownToLine className="size-4 text-subtle transition-[color,translate] duration-150 group-hover:translate-y-0.5 group-hover:text-fg" strokeWidth={1.5} />
-                </a>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
+    <div className="grid gap-x-12 gap-y-10 md:grid-cols-2 lg:grid-cols-[1fr_1fr_1.7fr]">
+      {SYSTEMS.map((s) => {
+        const mine = downloads.filter((d) => d.os === s.os);
+        return (
+          <div key={s.os} className={s.os === "linux" ? "md:max-lg:col-span-2" : ""}>
+            <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-[-0.02em]"><SystemMark os={s.os} className="size-4" />{s.name}</h3>
+            <p className="mt-0.5 text-[13px] text-subtle">{s.needs}</p>
+            {s.os === "linux" ? (
+              <ul className="mt-3 max-sm:space-y-3">
+                {LINUXES.map((l) => ({ ...l, files: mine.filter((d) => d.linux === l.kind) })).filter((l) => l.files.length > 0).map((l) => (
+                  <li key={l.kind} className="grid items-center sm:grid-cols-[8.5rem_1fr_1fr]">
+                    <span className="text-[14px]">{l.kind === "any" ? "AppImage" : l.name}</span>
+                    {l.files.map((d) => <div key={d.href} className="max-sm:-mx-2.5"><Row file={d} name={chipOf(d).name} /></div>)}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <ul className="-mx-2.5 mt-3">
+                {mine.map((d) => <li key={d.href}><Row file={d} name={chipOf(d).name} note={chipOf(d).note} /></li>)}
+              </ul>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

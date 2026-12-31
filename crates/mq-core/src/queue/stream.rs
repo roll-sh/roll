@@ -480,7 +480,7 @@ fn with_number(entry: Bytes, number: &Option<Number>) -> Bytes {
 pub fn parse_offset(v: Option<&FieldValue>) -> std::result::Result<StreamOffset, AmqpError> {
     let Some(v) = v else { return Ok(StreamOffset::Next) };
     match v {
-        FieldValue::Timestamp(t) => Ok(StreamOffset::Timestamp(t * 1000)),
+        FieldValue::Timestamp(t) => Ok(StreamOffset::Timestamp(t.saturating_mul(1000))),
         _ => {
             if let Some(s) = v.as_str() {
                 return match s {
@@ -1064,7 +1064,7 @@ impl Stream {
         // the second-oldest one ages out.
         let age = self.config.max_age_ms?;
         let next_cut = self.ts_index.get(1)?.1;
-        Some(Duration::from_millis((next_cut + age).saturating_sub(crate::now_ms())).max(soon))
+        Some(Duration::from_millis(next_cut.saturating_add(age).saturating_sub(crate::now_ms())).max(soon))
     }
 
     async fn retention(&mut self) {
@@ -1203,7 +1203,7 @@ mod tests {
             let confirm = ConfirmTicket::new(move |ok| {
                 let _ = told.send(ok);
             });
-            q.stream_publish(NativePublish { writer: None, entries: entries.collect(), confirm, passed: passed.map(|number| Box::new(Passed { number, held: None })) }).await.unwrap();
+            q.stream_publish(NativePublish { writer: None, entries: entries.collect(), confirm, passed: passed.map(|number| Box::new(Passed { number, held: None, seen: 0, generation: String::new() })) }).await.unwrap();
             assert!(stored.await.unwrap());
         };
         let has = async || -> Vec<u8> { log.read(0, 100, 1 << 20).await.unwrap().into_iter().map(|(_, e)| Native::decode(e).unwrap().amqp[0]).collect() };

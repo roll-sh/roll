@@ -30,6 +30,9 @@ impl KafkaError {
         if crate::store::is_fenced(&e) {
             return Self::code(ResponseError::NotLeaderOrFollower);
         }
+        if let Some(why) = code_sql::callers_mistake(&e) {
+            return Self::new(ResponseError::InvalidRequest, why);
+        }
         match code_sql::unavailable(&e) {
             true => Self::storage(e),
             false => Self::internal(e),

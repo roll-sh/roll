@@ -1,8 +1,6 @@
-import { Database, GitMerge, KeyRound, Rocket, Search, Waves, type LucideIcon } from "lucide-react";
-import code from "@/assets/marketing/dash-code.webp";
+import { Database, Rocket, Search, Waves, type LucideIcon } from "lucide-react";
 import postgres from "@/assets/marketing/dash-postgres.webp";
 import search from "@/assets/marketing/dash-search.webp";
-import secrets from "@/assets/marketing/dash-secrets.webp";
 import service from "@/assets/marketing/dash-service.webp";
 import streams from "@/assets/marketing/dash-streams.webp";
 
@@ -39,9 +37,9 @@ export const SHOTS = {
     label: "Postgres",
     icon: Database,
     beats: [
-      { title: "Postgres, serverless", body: "Branches of one database, compute that follows the traffic, and what it cost this month." },
-      { title: "Compute that keeps up", body: "Up to 1 CU for the evening's orders, down to a quarter overnight. With nobody connected, zero.", focus: [262, 376, 1062, 116] },
-      { title: "Branches with their own compute", body: "main, one for a pull request and dev, which is asleep until something connects.", focus: [262, 534, 680, 294] },
+      { title: "A day of one database", body: "Every query, how big it was while they ran, and what it cost this month." },
+      { title: "Busy evening, quiet night", body: "What it used over the same day. With nobody connected it sleeps.", focus: [262, 376, 1062, 116] },
+      { title: "Every copy of it", body: "main, one for a pull request and dev, which is asleep until something connects.", focus: [262, 534, 680, 294] },
     ],
     alt: "A Postgres database on roll: a day of queries, its compute over the same day, three branches and the month's spend",
   },
@@ -65,33 +63,9 @@ export const SHOTS = {
     beats: [
       { title: "An app you can read", body: "Its requests, its instances, every deploy and what it cost, on one page." },
       { title: "Instances follow the traffic", body: "Three for the evening, one through the night. An app nobody visits sleeps.", focus: [262, 314, 1062, 114] },
-      { title: "One live, the rest kept", body: "Every deploy is kept. A rollback runs an old image again, without a rebuild.", focus: [262, 464, 544, 378] },
+      { title: "One live, the rest kept", body: "The last ten. An old one goes back online without being built again.", focus: [262, 464, 544, 378] },
     ],
     alt: "A web app on roll: a day of requests, its instances, its deployments with a button to roll back, and the month's spend",
-  },
-  code: {
-    src: code,
-    ...size,
-    label: "Merge queue",
-    icon: GitMerge,
-    beats: [
-      { title: "The merge queue", body: "Pull requests tested together on main's tip. Only trees that passed land, and nobody rebases by hand." },
-      { title: "A batch in flight", body: "Two pull requests on top of the default branch, tested once, together.", focus: [104, 388, 1206, 182] },
-      { title: "The queue at a glance", body: "Who's waiting, what's being tested, and what landed in the last hour.", focus: [104, 264, 1206, 100] },
-    ],
-    alt: "roll code's merge queue for a repo: a batch of two pull requests being tested, one waiting, and recent landings",
-  },
-  secrets: {
-    src: secrets,
-    ...size,
-    label: "Secrets",
-    icon: KeyRound,
-    beats: [
-      { title: "One table, every environment", body: "A project's keys across development, staging and production, and who uses each." },
-      { title: "Linked, not pasted", body: "These values come from the project's own database, cache, stream, bucket and search, so a rotation reaches every place that uses them.", focus: [244, 248, 738, 188] },
-      { title: "Drift, caught", body: "A key that's missing from an environment says so in its row.", focus: [262, 742, 718, 38] },
-    ],
-    alt: "roll secrets for a project: its keys across development, staging and production, with the one that links to its database open",
   },
   search: {
     src: search,
@@ -99,7 +73,7 @@ export const SHOTS = {
     label: "Search",
     icon: Search,
     beats: [
-      { title: "Search that sleeps", body: "An Elasticsearch-compatible cluster: a day of searches, its indexes and what it cost. Asleep until the next query." },
+      { title: "Search that sleeps", body: "A day of searches, what’s in it and what it cost. Asleep until somebody looks for something." },
       { title: "What people didn't find", body: "The searches that came back empty today, the most asked first.", focus: [262, 540, 384, 284] },
       { title: "Every index", body: "How many documents each holds, and the space it takes.", focus: [670, 540, 292, 284] },
     ],
@@ -108,15 +82,3 @@ export const SHOTS = {
 } satisfies Record<string, ShotInfo>;
 
 export type ShotName = keyof typeof SHOTS;
-
-/** The dashboard page that shows a product, where there is one of its own. */
-const FOR: Partial<Record<string, ShotName>> = {
-  postgres: "postgres",
-  search: "search",
-  streams: "streams",
-  apps: "service",
-  code: "code",
-  secrets: "secrets",
-};
-
-export const shotFor = (slug: string): ShotName | undefined => FOR[slug];

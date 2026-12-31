@@ -1,5 +1,5 @@
-/* Bots leaning in from the edges of the screen (crew-sides.tsx): six around their section's text,
-   one (`Peek`) beside another section.
+/* Bots leaning in from the edges of the screen : six around a night at work (home/night.tsx),
+   one (peek.tsx) beside another section.
    On a phone they lean in from alternate sides under it. */
 .crew-sides {
   --head: 7rem;

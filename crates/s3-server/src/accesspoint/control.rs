@@ -212,14 +212,14 @@ fn bucket_of(ctx: &Ctx, call: &Call, ap: &AccessPoint) -> Result<String, S3Error
 
 /// The request's key may do `need` on the access point's bucket, and its session policies
 /// allow `action`.
-fn permit(ctx: &Ctx, bucket: &str, need: Need, action: &str) -> Result<(), S3Error> {
+fn permit(ctx: &Ctx, call: &Call, bucket: &str, need: Need, action: &str) -> Result<(), S3Error> {
     let k = &ctx.auth.as_ref().ok_or_else(|| S3Error::new(Code::AccessDenied))?.key;
     let ok = match need {
         Need::Read => k.can_read(bucket),
         Need::Write => k.can_write(bucket),
         Need::Admin => k.is_admin() && k.covers(bucket),
     };
-    ctx.require_identity(action, Some(bucket), ok)
+    ctx.require_identity_on(action, Some(bucket), Some(&call.arn()), ok)
 }
 
 fn action(kind: AccessPointKind, base: &str) -> String {
@@ -241,7 +241,7 @@ async fn create(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
             {
                 return Err(S3Error::msg(Code::InvalidRequest, "BucketAccountId must be the bucket owner's account (this deployment's)"));
             }
-            permit(ctx, &bucket, Need::Admin, "s3:CreateAccessPoint")?;
+            permit(ctx, call, &bucket, Need::Admin, "s3:CreateAccessPoint")?;
             let vpc_id = n.child("VpcConfiguration").and_then(|v| v.text_of("VpcId")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
             let block = parse_block(n.child("PublicAccessBlockConfiguration"))?;
             let ap = ctx.store().create_access_point(AccessPointKind::Standard, NewAccessPoint { account: call.account.clone(), name: name.clone(), bucket, vpc_id, block, config: None }).await.map_err(|e| store_err(e, &name))?;
@@ -253,7 +253,7 @@ async fn create(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
             let n = body_xml(ctx, body, "CreateAccessPointForObjectLambdaRequest").await?;
             let cfg = super::lambda::OlapConfig::parse(n.child("Configuration").ok_or_else(|| S3Error::new(Code::MalformedXML))?)?;
             let supporting = ctx.store().access_point(&call.account, AccessPointKind::Standard, &cfg.supporting).s3()?.ok_or_else(|| S3Error::msg(Code::InvalidRequest, format!("The supporting access point {} doesn't exist", cfg.supporting)))?;
-            permit(ctx, &supporting.bucket, Need::Admin, "s3:CreateAccessPointForObjectLambda")?;
+            permit(ctx, call, &supporting.bucket, Need::Admin, "s3:CreateAccessPointForObjectLambda")?;
             let config = serde_json::to_string(&cfg).map_err(|_| S3Error::new(Code::InternalError))?;
             let ap = ctx
                 .store()
@@ -277,7 +277,7 @@ fn endpoints(ctx: &Ctx, call: &Call, ap: &AccessPoint) -> String {
 fn get(ctx: &Ctx, call: &Call<'_>) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Read, &action(call.kind, "GetAccessPoint"))?;
+    permit(ctx, call, &bucket, Need::Read, &action(call.kind, "GetAccessPoint"))?;
     let created = s3_proto::time::iso8601_ms(ap.created_at);
     match call.kind {
         AccessPointKind::Standard => {
@@ -370,22 +370,27 @@ fn list(ctx: &Ctx, call: &Call<'_>) -> Reply {
 async fn delete(ctx: &mut Ctx, call: &Call<'_>) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Admin, &action(call.kind, "DeleteAccessPoint"))?;
+    permit(ctx, call, &bucket, Need::Admin, &action(call.kind, "DeleteAccessPoint"))?;
     ctx.store().delete_access_point(&call.account, call.kind, call.name()).await.map_err(|e| store_err(e, call.name()))?;
     Ok(response::empty(StatusCode::NO_CONTENT))
 }
 
 /// The public access block in force for an access point's policy: its own, its bucket's and
 /// the deployment's.
-fn blocks_public_policy(ctx: &Ctx, bucket: &str, ap: &AccessPoint) -> bool {
-    let bucket_block = ctx.store().bucket(bucket).ok().and_then(|b| ctx.store().public_access_block(&b.id).ok()).map(|(_, eff)| eff).unwrap_or_default();
-    ap.block.block_public_policy || bucket_block.block_public_policy || ctx.store().cfg.block_public_access
+fn blocks_public_policy(ctx: &Ctx, bucket: &str, ap: &AccessPoint) -> Result<bool, S3Error> {
+    let bucket_block = match ctx.store().bucket(bucket) {
+        Ok(b) => ctx.store().public_access_block(&b.id).map_err(crate::identity::not_now).s3()?.1,
+        // It's gone, and has nothing to block any more.
+        Err(StoreError::NoSuchBucket(_)) => PublicAccessBlock::default(),
+        Err(e) => return Err(crate::error::store_error(crate::identity::not_now(e))),
+    };
+    Ok(ap.block.block_public_policy || bucket_block.block_public_policy || ctx.store().cfg.block_public_access)
 }
 
 async fn put_policy(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Admin, &action(call.kind, "PutAccessPointPolicy"))?;
+    permit(ctx, call, &bucket, Need::Admin, &action(call.kind, "PutAccessPointPolicy"))?;
     let root = match call.kind {
         AccessPointKind::Standard => "PutAccessPointPolicyRequest",
         AccessPointKind::ObjectLambda => "PutAccessPointPolicyForObjectLambdaRequest",
@@ -400,7 +405,7 @@ async fn put_policy(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
         Some(_) => S3Error::msg(Code::MalformedPolicy, crate::principals::INVALID),
         None => S3Error::new(Code::InternalError),
     })?;
-    if public && blocks_public_policy(ctx, &bucket, &ap) {
+    if public && blocks_public_policy(ctx, &bucket, &ap)? {
         return Err(S3Error::msg(Code::AccessDenied, "Access Denied: public access is blocked (BlockPublicPolicy)"));
     }
     ctx.store().set_access_point_policy(&call.account, call.kind, call.name(), Some(&doc)).await.map_err(|e| store_err(e, call.name()))?;
@@ -410,7 +415,7 @@ async fn put_policy(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
 fn get_policy(ctx: &Ctx, call: &Call<'_>) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Read, &action(call.kind, "GetAccessPointPolicy"))?;
+    permit(ctx, call, &bucket, Need::Read, &action(call.kind, "GetAccessPointPolicy"))?;
     let p = ap.policy.ok_or_else(|| S3Error::new(Code::NoSuchAccessPointPolicy).with("AccessPointName", ap.name.clone()))?;
     let root = match call.kind {
         AccessPointKind::Standard => "GetAccessPointPolicyResult",
@@ -424,7 +429,7 @@ fn get_policy(ctx: &Ctx, call: &Call<'_>) -> Reply {
 async fn delete_policy(ctx: &mut Ctx, call: &Call<'_>) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Admin, &action(call.kind, "DeleteAccessPointPolicy"))?;
+    permit(ctx, call, &bucket, Need::Admin, &action(call.kind, "DeleteAccessPointPolicy"))?;
     ctx.store().set_access_point_policy(&call.account, call.kind, call.name(), None).await.map_err(|e| store_err(e, call.name()))?;
     Ok(response::empty(StatusCode::NO_CONTENT))
 }
@@ -432,7 +437,7 @@ async fn delete_policy(ctx: &mut Ctx, call: &Call<'_>) -> Reply {
 fn policy_status(ctx: &Ctx, call: &Call<'_>) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Read, &action(call.kind, "GetAccessPointPolicyStatus"))?;
+    permit(ctx, call, &bucket, Need::Read, &action(call.kind, "GetAccessPointPolicyStatus"))?;
     let public = match &ap.policy {
         Some(p) => super::validate_policy(p, &call.arn()).unwrap_or(false),
         None => false,
@@ -451,7 +456,7 @@ fn policy_status(ctx: &Ctx, call: &Call<'_>) -> Reply {
 fn get_configuration(ctx: &Ctx, call: &Call<'_>) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Read, "s3:GetAccessPointConfigurationForObjectLambda")?;
+    permit(ctx, call, &bucket, Need::Read, "s3:GetAccessPointConfigurationForObjectLambda")?;
     let cfg = super::lambda::OlapConfig::of(&ap)?;
     let mut d = Doc::new("GetAccessPointConfigurationForObjectLambdaResult");
     d.raw(&cfg.render(&call.region, &call.account));
@@ -461,7 +466,7 @@ fn get_configuration(ctx: &Ctx, call: &Call<'_>) -> Reply {
 async fn put_configuration(ctx: &mut Ctx, call: &Call<'_>, body: Body) -> Reply {
     let ap = call.find(ctx)?;
     let bucket = bucket_of(ctx, call, &ap)?;
-    permit(ctx, &bucket, Need::Admin, "s3:PutAccessPointConfigurationForObjectLambda")?;
+    permit(ctx, call, &bucket, Need::Admin, "s3:PutAccessPointConfigurationForObjectLambda")?;
     let n = body_xml(ctx, body, "PutAccessPointConfigurationForObjectLambdaRequest").await?;
     let cfg = super::lambda::OlapConfig::parse(n.child("Configuration").ok_or_else(|| S3Error::new(Code::MalformedXML))?)?;
     if cfg.supporting != ap.bucket {

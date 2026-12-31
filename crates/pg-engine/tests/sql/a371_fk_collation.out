@@ -1,0 +1,178 @@
+> create collation fkc_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create collation fkc_ci2 (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table fkc_p(a text collate fkc_ci primary key, b text collate "C" unique)
+-- CREATE TABLE
+
+> create table fkc_c(a text collate fkc_ci references fkc_p, b text collate "C" references fkc_p(b))
+-- CREATE TABLE
+
+> insert into fkc_p values ('a', 'x')
+-- INSERT 0 1
+
+> insert into fkc_c values ('A', 'x')
+-- INSERT 0 1
+
+> alter table fkc_c alter a type text collate "C"
+ERROR 42P21: foreign key constraint "fkc_c_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_c alter a type text collate fkc_ci2
+ERROR 42P21: foreign key constraint "fkc_c_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "fkc_ci2" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_c alter a type varchar(9) collate fkc_ci
+-- ALTER TABLE
+
+> alter table fkc_c alter a type text
+ERROR 42P21: foreign key constraint "fkc_c_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "default" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_p alter a type text collate "C"
+ERROR 42P21: foreign key constraint "fkc_c_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "fkc_ci" and "C".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_p alter a type varchar(5) collate fkc_ci
+-- ALTER TABLE
+
+> alter table fkc_p alter a type text
+ERROR 42P21: foreign key constraint "fkc_c_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "fkc_ci" and "default".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_c alter b type text collate "en-x-icu"
+-- ALTER TABLE
+
+> alter table fkc_p alter b type text collate "de-x-icu"
+-- ALTER TABLE
+
+> alter table fkc_p alter b type text collate fkc_ci
+ERROR 42P21: foreign key constraint "fkc_c_b_fkey" cannot be implemented
+DETAIL: Key columns "b" of the referencing table and "b" of the referenced table have incompatible collations: "en-x-icu" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_c alter b type text collate fkc_ci
+ERROR 42P21: foreign key constraint "fkc_c_b_fkey" cannot be implemented
+DETAIL: Key columns "b" of the referencing table and "b" of the referenced table have incompatible collations: "fkc_ci" and "de-x-icu".  If either collation is nondeterministic, then both collations have to be the same.
+
+> create table fkc_s(a text collate fkc_ci primary key, r text collate fkc_ci references fkc_s)
+-- CREATE TABLE
+
+> alter table fkc_s alter r type text collate "C"
+ERROR 42P21: foreign key constraint "fkc_s_r_fkey" cannot be implemented
+DETAIL: Key columns "r" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_s alter r type text collate "C", alter a type text collate "C"
+-- ALTER TABLE
+
+> alter table fkc_s alter r type text collate fkc_ci, alter a type text collate fkc_ci
+-- ALTER TABLE
+
+> create table fkc_p2(x text collate fkc_ci, y int, primary key (x, y))
+-- CREATE TABLE
+
+> create table fkc_c2(x text collate fkc_ci, y int, constraint c2fk foreign key (y, x) references fkc_p2 (y, x))
+-- CREATE TABLE
+
+> alter table fkc_c2 alter x type text collate "C"
+ERROR 42P21: foreign key constraint "c2fk" cannot be implemented
+DETAIL: Key columns "x" of the referencing table and "x" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_c2 alter y type bigint
+-- ALTER TABLE
+
+> alter table fkc_p2 alter x type text collate fkc_ci2
+ERROR 42P21: foreign key constraint "c2fk" cannot be implemented
+DETAIL: Key columns "x" of the referencing table and "x" of the referenced table have incompatible collations: "fkc_ci" and "fkc_ci2".  If either collation is nondeterministic, then both collations have to be the same.
+
+> create table fkc_pp(k int, a text collate fkc_ci references fkc_p) partition by list (k)
+-- CREATE TABLE
+
+> create table fkc_pp1 partition of fkc_pp for values in (1)
+-- CREATE TABLE
+
+> alter table fkc_pp alter a type text collate "C"
+ERROR 42P21: foreign key constraint "fkc_pp_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_pp1 alter a type text collate "C"
+ERROR 42P16: cannot alter inherited column "a" (at 27)
+
+> create table fkc_n1(a text collate fkc_ci)
+-- CREATE TABLE
+
+> alter table fkc_n1 add constraint nv foreign key (a) references fkc_p not valid
+-- ALTER TABLE
+
+> alter table fkc_n1 alter a type text collate "C"
+ERROR 42P21: foreign key constraint "nv" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> create table fkc_n2(a text collate fkc_ci constraint ne references fkc_p not enforced)
+-- CREATE TABLE
+
+> alter table fkc_n2 alter a type text collate "C"
+ERROR 42P21: foreign key constraint "ne" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> create table fkc_n3(a text collate "C" references fkc_p)
+ERROR 42P21: foreign key constraint "fkc_n3_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> create domain fkc_dci as text collate fkc_ci
+-- CREATE DOMAIN
+
+> create table fkc_n4(a fkc_dci references fkc_p)
+-- CREATE TABLE
+
+> alter table fkc_n4 alter a type text
+ERROR 42P21: foreign key constraint "fkc_n4_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "default" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table fkc_n4 alter a type text collate "C"
+ERROR 42P21: foreign key constraint "fkc_n4_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "fkc_ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> select conrelid::regclass, conname, convalidated, pg_get_constraintdef(oid) from pg_constraint where contype = 'f' and conrelid::regclass::text like 'fkc%' order by conrelid::regclass::text, conname
+conrelid:regclass | conname:name | convalidated:bool | pg_get_constraintdef:text
+fkc_c | fkc_c_a_fkey | t | FOREIGN KEY (a) REFERENCES fkc_p(a)
+fkc_c | fkc_c_b_fkey | t | FOREIGN KEY (b) REFERENCES fkc_p(b)
+fkc_c2 | c2fk | t | FOREIGN KEY (y, x) REFERENCES fkc_p2(y, x)
+fkc_n1 | nv | f | FOREIGN KEY (a) REFERENCES fkc_p(a) NOT VALID
+fkc_n2 | ne | f | FOREIGN KEY (a) REFERENCES fkc_p(a) NOT ENFORCED
+fkc_n4 | fkc_n4_a_fkey | t | FOREIGN KEY (a) REFERENCES fkc_p(a)
+fkc_pp | fkc_pp_a_fkey | t | FOREIGN KEY (a) REFERENCES fkc_p(a)
+fkc_pp1 | fkc_pp_a_fkey | t | FOREIGN KEY (a) REFERENCES fkc_p(a)
+fkc_s | fkc_s_r_fkey | t | FOREIGN KEY (r) REFERENCES fkc_s(a)
+-- SELECT 9
+
+> select attrelid::regclass, attname, attcollation::regcollation from pg_attribute where attrelid in ('fkc_p'::regclass, 'fkc_c'::regclass, 'fkc_s'::regclass, 'fkc_p2'::regclass, 'fkc_c2'::regclass, 'fkc_pp'::regclass, 'fkc_n1'::regclass, 'fkc_n2'::regclass, 'fkc_n4'::regclass) and attnum > 0 and attcollation <> 0 order by attrelid::regclass::text, attname
+attrelid:regclass | attname:name | attcollation:4191
+fkc_c | a | fkc_ci
+fkc_c | b | "en-x-icu"
+fkc_c2 | x | fkc_ci
+fkc_n1 | a | fkc_ci
+fkc_n2 | a | fkc_ci
+fkc_n4 | a | fkc_ci
+fkc_p | a | fkc_ci
+fkc_p | b | "de-x-icu"
+fkc_p2 | x | fkc_ci
+fkc_pp | a | fkc_ci
+fkc_s | a | fkc_ci
+fkc_s | r | fkc_ci
+-- SELECT 12
+
+> drop table fkc_n4, fkc_n2, fkc_n1, fkc_pp, fkc_c2, fkc_p2, fkc_s, fkc_c, fkc_p
+-- DROP TABLE
+
+> drop table if exists fkc_n3
+NOTICE 00000: table "fkc_n3" does not exist, skipping
+-- DROP TABLE
+
+> drop domain fkc_dci
+-- DROP DOMAIN
+
+> drop collation fkc_ci, fkc_ci2
+-- DROP COLLATION
+

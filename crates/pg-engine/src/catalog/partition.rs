@@ -17,6 +17,23 @@ pub fn keeps_old_places(cat: &super::Catalog, t: &super::Table) -> bool {
     cat.partition_old_order.contains(&t.oid) || key_collations(cat, t).iter().flatten().any(|c| c.legacy_hash)
 }
 
+/// The partitioned tables whose key an operator class orders other than builds before index key format 8 took it (a371-110): a pattern
+/// class under a collation that isn't its bytes', a made one whose function runs under another than the database's.
+pub fn reordered_by_class(cat: &super::Catalog) -> Vec<u32> {
+    let other = |t: &super::Table, i: usize, k: &PartKeyCol| {
+        let name = k.collation.as_deref().or_else(|| t.columns.get(k.col?)?.collation.as_deref()).unwrap_or("default");
+        match cat.btree_support_function(t, i) {
+            Some(_) => k.ty.collatable() && name != "default",
+            None => cat.partition_class_is_bytewise(k) && crate::types::collation::by_name(cat, name).is_some_and(|c| !c.bytewise() || !c.deterministic),
+        }
+    };
+    let asked = |t: &super::Table| {
+        let key = t.partkey.as_ref().filter(|p| p.strategy != PartStrategy::Hash);
+        key.is_some_and(|p| p.cols.iter().enumerate().any(|(i, k)| other(t, i, k)))
+    };
+    cat.tables.values().filter(|t| !cat.partition_old_order.contains(&t.oid) && asked(t)).map(|t| t.oid).collect()
+}
+
 /// The collations a partition key's columns compare under (`partcollation`): an explicit
 /// COLLATE, else the column's, or the order of the column's type (`collation::for_type`); None
 /// where values compare as they are.
@@ -29,11 +46,22 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
         // A made btree operator class whose comparison function is a made one: bounds
         // and keys compare by calling it.
         if let Some(f) = cat.btree_support_function(t, i) {
-            return comparator(f);
+            // (A table of the order before goes on by it: the database's collation, whatever its key's.)
+            let own = || k.collation.clone().or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()));
+            let under = k.ty.collatable().then(|| own().filter(|_| !old_order).unwrap_or_else(|| "default".into()));
+            let order = under.as_deref().and_then(|u| crate::types::collation::by_name(cat, u)).and_then(|c| c.order_oid());
+            let mut c = (*comparator(f, under.as_deref())?).clone();
+            c.under_order = order;
+            return Some(Arc::new(c));
         }
         if !k.ty.collatable() {
             // (Enums, composites, arrays and ranges by their own.)
             return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
+        }
+        // (A pattern class's order: the bytes, a bpchar's without its trailing spaces. Not in a table of the order before.)
+        if !old_order && key.strategy != PartStrategy::Hash && cat.partition_class_is_bytewise(k) {
+            let c = matches!(k.ty, DataType::Bpchar(_)).then(|| crate::types::collation::by_name(cat, "C")).flatten()?;
+            return crate::types::collation::for_strings(c, &k.ty);
         }
         // (No collation of its own: the database default's.)
         let name = k
@@ -118,8 +146,8 @@ fn key_coll(k: usize) -> Option<Arc<Collation>> {
 /// function orders (the function's oid follows).
 const COMPARATOR: &str = "\0comparator:";
 
-/// A stand-in collation naming comparison function `f`.
-pub fn comparator(f: u32) -> Option<Arc<Collation>> {
+/// A stand-in collation naming comparison function `f`, which compares under the collation of identity `under`: its column's.
+pub fn comparator(f: u32, under: Option<&str>) -> Option<Arc<Collation>> {
     let def = crate::types::collation::CollationDef {
         oid: 0,
         name: String::new(),
@@ -136,6 +164,7 @@ pub fn comparator(f: u32) -> Option<Arc<Collation>> {
     };
     let mut c = Collation::open(&def).ok()?;
     c.name = format!("{COMPARATOR}{f}");
+    c.under = under.map(Into::into);
     Some(Arc::new(c))
 }
 
@@ -171,7 +200,7 @@ fn failed(e: Error) {
 
 /// Call comparison function `f` on two values (with the running statement's context); None when it
 /// can't be. Its error is `compared`'s, and it isn't called again before.
-fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
+fn call_comparator(f: u32, under: Option<&str>, a: &Value, b: &Value) -> Option<Ordering> {
     let first = FAILED.take();
     if first.is_some() {
         FAILED.set(first);
@@ -180,14 +209,18 @@ fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
     crate::session::current::with_current(|ctx| {
         let cat = ctx.catalog();
         let func = cat.functions.get(&f)?.clone();
+        // (Nor is it where none may run. What is planned there isn't run, or rests on no order: `PartLevel::old_order`.)
+        if func.language != "c" && crate::sql::binder::looks_only() {
+            return None;
+        }
         let called = match func.language == "c" {
             true => {
                 let types: Vec<DataType> = func.args.iter().map(|x| x.1.clone()).collect();
-                crate::ext::call_native(ctx, &func, &[a.clone(), b.clone()], &types)
+                crate::ext::call_native(ctx, &func, &[a.clone(), b.clone()], &types, under)
                     .unwrap_or_else(|| Err(crate::error::internal(format!("function {} has no code", func.name))))
                     .map(|v| v.as_i64())
             }
-            false => crate::plpgsql::call_function(ctx, &func, vec![a.clone(), b.clone()]).map(|rows| rows.first().and_then(|r| r.first()?.as_i64())),
+            false => crate::plpgsql::call_function_coll(ctx, &func, vec![a.clone(), b.clone()], under).map(|rows| rows.first().and_then(|r| r.first()?.as_i64())),
         };
         match called {
             Ok(Some(v)) => return Some(v.cmp(&0)),
@@ -210,7 +243,7 @@ pub fn hashed(r: Result<Value>) -> Option<Value> {
 pub fn comparator_cmp(c: &Collation, a: &Value, b: &Value) -> Option<Ordering> {
     let rest = c.name.strip_prefix(COMPARATOR)?;
     let f = rest.split(':').next()?.parse().ok()?;
-    call_comparator(f, a, b)
+    call_comparator(f, c.under.as_deref(), a, b)
 }
 
 /// The comparison function a `comparator` stand-in collation names.
@@ -218,10 +251,15 @@ pub fn comparator_fn(c: &Collation) -> Option<u32> {
     c.name.strip_prefix(COMPARATOR)?.split(':').next()?.parse().ok()
 }
 
+/// `comparator_fn`, and the oid of the collation it compares under: what order it is.
+pub fn comparator_order(c: &Collation) -> Option<(u32, u32)> {
+    Some((comparator_fn(c)?, crate::types::collation::oid_of(c.under.as_deref())))
+}
+
 /// A `comparator` stand-in for `ORDER BY ... USING op`, naming the operator too and
 /// carrying its oid (`op_oid`: what EXPLAIN and postgres_fdw's deparse name it by).
-pub fn comparator_for_op(f: u32, op: &str, op_oid: u32) -> Option<Arc<Collation>> {
-    let mut c = (*comparator(f)?).clone();
+pub fn comparator_for_op(f: u32, op: &str, op_oid: u32, under: Option<&str>) -> Option<Arc<Collation>> {
+    let mut c = (*comparator(f, under)?).clone();
     c.name = format!("{COMPARATOR}{f}:{op}");
     c.oid = op_oid;
     Some(Arc::new(c))
@@ -245,7 +283,7 @@ pub fn key_cmp(k: usize, a: &Value, b: &Value) -> Ordering {
         && !a.is_null()
         && !b.is_null()
     {
-        if let Some(o) = f.parse().ok().and_then(|f| call_comparator(f, a, b)) {
+        if let Some(o) = f.parse().ok().and_then(|f| call_comparator(f, c.under.as_deref(), a, b)) {
             return o;
         }
         return a.cmp_total(b);
@@ -296,8 +334,8 @@ impl PartStrategy {
 pub struct PartKeyCol {
     /// The column, or None for an expression.
     pub col: Option<usize>,
-    /// The expression (SQL over the table's columns).
-    pub expr: Option<String>,
+    /// The expression over the table's columns.
+    pub expr: Option<super::Def>,
     /// The key's type.
     pub ty: DataType,
     /// Explicit COLLATE.
@@ -765,17 +803,17 @@ pub fn bound_text(
 }
 
 /// A bound value as typed SQL (`'x'::text`), for partition constraint expressions.
-fn typed_literal(v: &Value, ty: &DataType) -> String {
+fn typed_literal(cat: &super::Catalog, v: &Value, ty: &DataType) -> String {
     if v.is_null() {
-        return format!("NULL::{}", ty.display());
+        return format!("NULL::{}", cat.format_type(ty, None, &[]));
     }
     let s = crate::types::text::format_value(v, ty, &crate::types::text::FormatCtx::default());
-    format!("'{}'::{}", s.replace('\'', "''"), ty.display())
+    format!("'{}'::{}", s.replace('\'', "''"), cat.format_type(ty, None, &[]))
 }
 
 /// Bound values as one typed array constant (`'{1,2}'::integer[]`), as array_out writes
 /// its elements.
-fn array_literal(vals: &[&Value], ty: &DataType) -> String {
+fn array_literal(cat: &super::Catalog, vals: &[&Value], ty: &DataType) -> String {
     let fmt = crate::types::text::FormatCtx::default();
     let items: Vec<String> = vals
         .iter()
@@ -795,7 +833,7 @@ fn array_literal(vals: &[&Value], ty: &DataType) -> String {
         })
         .collect();
     let text = format!("{{{}}}", items.join(","));
-    format!("'{}'::{}[]", text.replace('\'', "''"), ty.display())
+    format!("'{}'::{}[]", text.replace('\'', "''"), cat.format_type(ty, None, &[]))
 }
 
 /// The key of a partitioned table as SQL over its rows.
@@ -807,7 +845,7 @@ fn key_sql(t: &super::Table, key: &PartKey, leaf: Option<(&str, &str)>) -> Vec<S
             (Some(i), _) => super::quote_ident(&t.columns[i].name),
             // A whole-row key over the partition: its row as the parent's
             // (ConvertRowtypeExpr).
-            (_, Some(e)) if leaf.is_some() && (*e == me || *e == format!("{me}.*")) => {
+            (_, Some(e)) if leaf.is_some() && (e.sql == me || e.sql == format!("{me}.*")) => {
                 let (schema, name) = leaf.unwrap();
                 format!(
                     "({}.*)::{}.{me}",
@@ -815,7 +853,7 @@ fn key_sql(t: &super::Table, key: &PartKey, leaf: Option<(&str, &str)>) -> Vec<S
                     super::quote_ident(schema)
                 )
             }
-            (_, Some(e)) => format!("({e})"),
+            (_, Some(e)) => format!("({})", e.sql),
             _ => String::new(),
         })
         .collect()
@@ -838,6 +876,7 @@ fn key_null_test(k: &str, ty: &crate::types::DataType, not: bool) -> String {
 
 /// One level's partition constraint as a list of ANDed SQL items (get_qual_from_partbound).
 fn level_items(
+    cat: &super::Catalog,
     parent: &super::Table,
     key: &PartKey,
     bound: &PartBound,
@@ -851,21 +890,21 @@ fn level_items(
         let k = &ks[0];
         let cmp = match vals {
             [] => None,
-            [v] => Some(format!("({k} = {})", typed_literal(v, &types[0]))),
+            [v] => Some(format!("({k} = {})", typed_literal(cat, v, &types[0]))),
             // An array key can't be compared with = ANY: an OR of equalities.
             vs if types[0].is_array() => Some(format!(
                 "({})",
                 vs.iter()
-                    .map(|v| format!("({k} = {})", typed_literal(v, &types[0])))
+                    .map(|v| format!("({k} = {})", typed_literal(cat, v, &types[0])))
                     .collect::<Vec<_>>()
                     .join(" OR ")
             )),
             // (Folded by eval_const_expressions: an array constant.)
-            vs if folded => Some(format!("({k} = ANY ({}))", array_literal(vs, &types[0]))),
+            vs if folded => Some(format!("({k} = ANY ({}))", array_literal(cat, vs, &types[0]))),
             vs => Some(format!(
                 "({k} = ANY (ARRAY[{}]))",
                 vs.iter()
-                    .map(|v| typed_literal(v, &types[0]))
+                    .map(|v| typed_literal(cat, v, &types[0]))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -884,7 +923,7 @@ fn level_items(
         while i < n {
             match (&from[i], &to[i]) {
                 (RangeDatum::Value(a), RangeDatum::Value(b)) if a == b => {
-                    out.push(format!("({} = {})", ks[i], typed_literal(&a.0, &types[i])));
+                    out.push(format!("({} = {})", ks[i], typed_literal(cat, &a.0, &types[i])));
                     i += 1;
                 }
                 _ => break,
@@ -904,7 +943,7 @@ fn level_items(
                 let mut parts: Vec<String> = (i..j)
                     .map(|k| match &ds[k] {
                         RangeDatum::Value(w) => {
-                            format!("({} = {})", ks[k], typed_literal(&w.0, &types[k]))
+                            format!("({} = {})", ks[k], typed_literal(cat, &w.0, &types[k]))
                         }
                         _ => String::new(),
                     })
@@ -912,7 +951,7 @@ fn level_items(
                 parts.push(format!(
                     "({} {op} {})",
                     ks[j],
-                    typed_literal(&v.0, &types[j])
+                    typed_literal(cat, &v.0, &types[j])
                 ));
                 arms.push(if parts.len() == 1 {
                     parts.pop().unwrap()
@@ -1039,7 +1078,7 @@ fn constraint_sql_with(cat: &super::Catalog, oid: u32, folded: bool) -> Option<S
             .filter(|c| **c != cur)
             .filter_map(|c| cat.tables.get(c).and_then(|s| s.partbound.clone()))
             .collect();
-        levels.push(level_items(parent, key, bound, &siblings, leaf, folded));
+        levels.push(level_items(cat, parent, key, bound, &siblings, leaf, folded));
         cur = parent.oid;
     }
     let items: Vec<String> = levels.into_iter().rev().flatten().collect();
@@ -1047,4 +1086,19 @@ fn constraint_sql_with(cat: &super::Catalog, oid: u32, folded: bool) -> Option<S
         return None;
     }
     Some(items.join(" AND "))
+}
+
+/// What the names of the keys in partition `oid`'s constraint (`constraint_sql`) mean; an error when that
+/// can't be told of one.
+pub fn constraint_uses(cat: &super::Catalog, oid: u32) -> crate::Result<crate::sql::binder::decisions::Decisions> {
+    let mut uses = crate::sql::binder::decisions::Decisions::recording();
+    let mut cur = oid;
+    while let Some(parent) = cat.tables.get(&cur).filter(|t| t.partbound.is_some()).and_then(|t| cat.tables.get(t.inherits.first()?)) {
+        for d in parent.partkey.iter().flat_map(|k| &k.cols).filter_map(|k| k.expr.as_ref()) {
+            d.uses.usable()?;
+            uses.keep(&d.uses);
+        }
+        cur = parent.oid;
+    }
+    Ok(uses)
 }

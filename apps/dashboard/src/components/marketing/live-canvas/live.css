@@ -1,0 +1,41 @@
+/* The live canvas in the home page's first screen (stage.tsx). The cards, lines, ground and chat are the
+   dashboard's (canvas.css); this is how they come and go here, under one pointer. */
+.lc-camera { position: absolute; top: 0; left: 0; width: var(--w); aspect-ratio: 2; --w: max(100cqw, 200cqh); will-change: transform; }
+@media (width < 1024px) {
+  .lc-camera { --w: max(200cqh, min(1370px, 366vw)); }
+}
+.lc-stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+/* Up to the chat, which is all live. */
+.lc-bar { position: absolute; inset: 0; width: 100%; clip-path: inset(0 356px 0 0); opacity: 0; transition: opacity 0.4s ease-out; }
+.lc-bar[data-on] { opacity: 1; }
+
+/* A finger goes past it to the rest of the page: only its way across is the canvas's. */
+.lc .pc-stage { overflow: visible; touch-action: pan-y; clip-path: inset(0 round 0 0 0 11px); }
+.lc .pc-card { cursor: grab; }
+/* How they arrive and move is motion.ts's. */
+.lc .pc-node { animation: none; will-change: transform; transition: opacity 0.6s ease-out; }
+.lc .pc-edges { animation: none; }
+.lc .pc-edges g { transition: opacity 0.6s ease-out, color 0.3s ease-out; }
+.lc .pc-edges .pc-hit { pointer-events: none; }
+
+/* What was built goes as the next one comes. */
+.lc-in, .lc-out { position: absolute; inset: 0; }
+.lc-out { animation: lc-out 0.5s ease-in-out both; pointer-events: none; }
+.lc-in { animation: lc-in 0.4s ease-out 0.1s backwards; }
+@keyframes lc-out { to { opacity: 0; } }
+@keyframes lc-in { from { opacity: 0; } }
+
+.lc-over { position: absolute; z-index: 0; overflow: visible; pointer-events: none; }
+.lc-over circle { fill: var(--accent); }
+
+.lc-cursor { position: absolute; z-index: 9; top: 0; left: 0; pointer-events: none; transition: opacity 0.3s ease-out; will-change: transform; }
+.lc[data-held] .lc-cursor { opacity: 0; }
+/* A click: the pointer gives, and a ring goes out from its tip. */
+.lc-point { position: absolute; top: -4px; left: -4px; transform-origin: 4px 4px; }
+.lc-ring { position: absolute; top: -26px; left: -26px; width: 52px; height: 52px; border: 2px solid var(--accent); border-radius: 50%; background: color-mix(in oklab, var(--accent) 22%, transparent); opacity: 0; }
+[data-clicks] > .lc-point { animation: lc-click 0.42s ease-out; }
+[data-clicks] > .lc-ring { animation: lc-ring 0.6s ease-out; }
+@keyframes lc-click { 28% { transform: scale(0.72); } }
+@keyframes lc-ring { from { opacity: 1; transform: scale(0.2); } 45% { opacity: 0.9; } to { opacity: 0; transform: none; } }
+/* Its time goes by in a hurry here: the digits change, they do not turn. */
+.lc .bot-digit { transition: none; }

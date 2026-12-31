@@ -1,0 +1,295 @@
+> CREATE ROLE a364_o1
+-- CREATE ROLE
+
+> CREATE ROLE a364_o2
+-- CREATE ROLE
+
+> CREATE ROLE a364_s
+-- CREATE ROLE
+
+> GRANT a364_o1 TO a364_s
+-- GRANT ROLE
+
+> CREATE SCHEMA a364_own
+-- CREATE SCHEMA
+
+> GRANT USAGE, CREATE ON SCHEMA a364_own TO a364_o1, a364_o2, a364_s
+-- GRANT
+
+> SET search_path = a364_own, pg_catalog
+-- SET
+
+> CREATE FUNCTION f1(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f2(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE new_owner (k int, c int, v varchar(9))
+-- CREATE TABLE
+
+> CREATE TABLE old_owner (k int, c int, v varchar(9))
+-- CREATE TABLE
+
+> CREATE TABLE text_key (k int, c int, v varchar(9))
+-- CREATE TABLE
+
+> INSERT INTO new_owner VALUES (1, 1, 'a'), (2, 2, 'b')
+-- INSERT 0 2
+
+> INSERT INTO old_owner VALUES (1, 1, 'a'), (2, 2, 'b')
+-- INSERT 0 2
+
+> INSERT INTO text_key VALUES (1, 1, 'a'), (2, 2, 'b')
+-- INSERT 0 2
+
+> CREATE INDEX n_i ON new_owner (f2(k))
+-- CREATE INDEX
+
+> CREATE INDEX o_i ON old_owner (f1(k)) WHERE f1(k) > 0
+-- CREATE INDEX
+
+> CREATE INDEX t_i ON text_key (f1(length(v)))
+-- CREATE INDEX
+
+> ALTER TABLE new_owner OWNER TO a364_o1
+-- ALTER TABLE
+
+> ALTER TABLE old_owner OWNER TO a364_o1
+-- ALTER TABLE
+
+> ALTER TABLE text_key OWNER TO a364_o1
+-- ALTER TABLE
+
+> CREATE OR REPLACE FUNCTION f1(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN IF current_user <> ''a364_o1'' THEN RAISE ''f1 as %'', current_user; END IF; RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE OR REPLACE FUNCTION f2(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN IF current_user <> ''a364_o2'' THEN RAISE ''f2 as %'', current_user; END IF; RETURN $1; END'
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE new_owner OWNER TO a364_o2, ALTER c TYPE bigint
+-- ALTER TABLE
+
+> SELECT relowner::regrole FROM pg_class WHERE oid = 'new_owner'::regclass
+relowner:4096
+a364_o2
+-- SELECT 1
+
+> SET LOCAL ROLE a364_o2
+-- SET
+
+> SET LOCAL enable_seqscan = off
+-- SET
+
+> SELECT c FROM new_owner WHERE f2(k) = 2
+c:int8
+2
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE new_owner ALTER c TYPE bigint, OWNER TO a364_o2
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE new_owner OWNER TO a364_o2, ADD z float8 DEFAULT random()
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE new_owner SET UNLOGGED, ALTER v TYPE text, ADD EXCLUDE USING btree (f2(c) WITH =), OWNER TO a364_o2
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER TABLE old_owner OWNER TO a364_o2, ALTER c TYPE bigint
+ERROR P0001: f1 as a364_o2
+CONTEXT: PL/pgSQL function f1(integer) line 1 at RAISE
+
+> ALTER TABLE old_owner ADD z float8 DEFAULT random(), OWNER TO a364_o2
+ERROR P0001: f1 as a364_o2
+CONTEXT: PL/pgSQL function f1(integer) line 1 at RAISE
+
+> ALTER TABLE old_owner OWNER TO a364_o2, SET UNLOGGED
+ERROR P0001: f1 as a364_o2
+CONTEXT: PL/pgSQL function f1(integer) line 1 at RAISE
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE text_key OWNER TO a364_o2, ALTER v TYPE text
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE text_key OWNER TO a364_o2, ADD EXCLUDE USING btree (f1(c) WITH =)
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER TABLE text_key OWNER TO a364_o2, ADD EXCLUDE USING btree (f2(c) WITH =)
+ERROR P0001: f2 as a364_o1
+CONTEXT: PL/pgSQL function f2(integer) line 1 at RAISE
+
+> CREATE TABLE text_excl (k int, v varchar(9))
+-- CREATE TABLE
+
+> INSERT INTO text_excl VALUES (1, 'a'), (2, 'bb')
+-- INSERT 0 2
+
+> CREATE FUNCTION f3(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> ALTER TABLE text_excl ADD EXCLUDE USING btree (f3(length(v)) WITH =)
+-- ALTER TABLE
+
+> ALTER TABLE text_excl OWNER TO a364_o1
+-- ALTER TABLE
+
+> CREATE OR REPLACE FUNCTION f3(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN IF current_user <> ''a364_o1'' THEN RAISE ''f3 as %'', current_user; END IF; RETURN $1; END'
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE text_excl ALTER v TYPE text, OWNER TO a364_o2
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE text_excl OWNER TO a364_o2, ALTER v TYPE text
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE ACCESS METHOD a364_heap TYPE TABLE HANDLER heap_tableam_handler
+-- CREATE ACCESS METHOD
+
+> CREATE TABLE no_key (k int)
+-- CREATE TABLE
+
+> INSERT INTO no_key VALUES (1), (2)
+-- INSERT 0 2
+
+> ALTER TABLE no_key OWNER TO a364_o1
+-- ALTER TABLE
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE no_key OWNER TO a364_o2, SET ACCESS METHOD a364_heap, ADD EXCLUDE USING btree (f2(k) WITH =)
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER TABLE no_key OWNER TO a364_o2, SET ACCESS METHOD a364_heap, ADD EXCLUDE USING btree (f1(k) WITH =)
+ERROR P0001: f1 as a364_o2
+CONTEXT: PL/pgSQL function f1(integer) line 1 at RAISE
+
+> DROP ACCESS METHOD a364_heap
+-- DROP ACCESS METHOD
+
+> ALTER TABLE new_owner ALTER c TYPE bigint, ADD CHECK (nothing > 0)
+ERROR 42703: column "nothing" does not exist
+
+> ALTER TABLE old_owner OWNER TO a364_o2, ALTER c TYPE bigint, ADD CHECK (nothing > 0)
+ERROR 42703: column "nothing" does not exist
+
+> CREATE FUNCTION cmp(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN btint4cmp($1, $2); END'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS made FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE by_class (k int, c int)
+-- CREATE TABLE
+
+> INSERT INTO by_class VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> CREATE UNIQUE INDEX c_i ON by_class (k made)
+-- CREATE INDEX
+
+> ALTER TABLE by_class OWNER TO a364_o1
+-- ALTER TABLE
+
+> CREATE OR REPLACE FUNCTION cmp(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN IF current_user <> ''a364_o2'' THEN RAISE ''cmp as %'', current_user; END IF; RETURN btint4cmp($1, $2); END'
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE by_class ALTER c TYPE bigint, OWNER TO a364_o2
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER TABLE by_class ALTER c TYPE bigint
+ERROR P0001: cmp as a364_o1
+CONTEXT: PL/pgSQL function cmp(integer,integer) line 1 at RAISE
+
+> ALTER TABLE by_class ALTER c TYPE bigint, ADD CHECK (nothing > 0)
+ERROR 42703: column "nothing" does not exist
+
+> SET ROLE a364_s
+-- SET
+
+> ALTER TABLE new_owner OWNER TO a364_o2, ALTER c TYPE bigint
+ERROR 42501: must be able to SET ROLE "a364_o2"
+
+> ALTER TABLE old_owner ALTER c TYPE bigint, OWNER TO a364_o2
+ERROR 42501: must be able to SET ROLE "a364_o2"
+
+> RESET ROLE
+-- RESET
+
+> DROP SCHEMA a364_own CASCADE
+NOTICE 00000: drop cascades to 11 other objects
+DETAIL: drop cascades to function f1(integer)
+DETAIL: drop cascades to function f2(integer)
+DETAIL: drop cascades to table new_owner
+DETAIL: drop cascades to table old_owner
+DETAIL: drop cascades to table text_key
+DETAIL: drop cascades to table text_excl
+DETAIL: drop cascades to function f3(integer)
+DETAIL: drop cascades to table no_key
+DETAIL: drop cascades to function cmp(integer,integer)
+DETAIL: drop cascades to operator family made for access method btree
+DETAIL: drop cascades to table by_class
+-- DROP SCHEMA
+
+> DROP ROLE a364_s, a364_o1, a364_o2
+-- DROP ROLE
+

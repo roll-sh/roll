@@ -1,0 +1,968 @@
+> create function boom() returns int language plpgsql immutable as 'begin return 0; end'
+-- CREATE FUNCTION
+
+> create function boomv() returns int language plpgsql volatile as 'begin return 0; end'
+-- CREATE FUNCTION
+
+> create function div0() returns int language sql immutable as 'select 1/1'
+-- CREATE FUNCTION
+
+> create function vol(int) returns int language plpgsql volatile as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function s1(i int) returns bool language sql immutable strict as 'select i > boom()'
+-- CREATE FUNCTION
+
+> create function s2(i int) returns bool language sql strict as 'select i > boomv()'
+-- CREATE FUNCTION
+
+> create function s3(i int) returns bool language sql immutable strict as 'select i > div0()'
+-- CREATE FUNCTION
+
+> create function s4(i int, j int default 1) returns bool language sql immutable strict as 'select i > j + boom()'
+-- CREATE FUNCTION
+
+> create function s5(i int) returns bool language sql immutable strict as 'select case when i > 0 then true else boom() > 0 end'
+-- CREATE FUNCTION
+
+> create function s6(i int) returns bool language sql stable as 'select i > boom() + vol(i)'
+-- CREATE FUNCTION
+
+> create function s7(i int) returns bool language sql immutable strict begin atomic select i > boom(); end
+-- CREATE FUNCTION
+
+> create function s8(i int) returns bool language sql immutable as 'select s1(i)'
+-- CREATE FUNCTION
+
+> create function plain(i int) returns bool language sql immutable as 'select i > boom()'
+-- CREATE FUNCTION
+
+> create function s9(i int) returns bool language sql immutable strict as 'select plain(i)'
+-- CREATE FUNCTION
+
+> create function fine(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create domain d1 as int check (s1(value))
+-- CREATE DOMAIN
+
+> create table t1(a d1, b int)
+-- CREATE TABLE
+
+> create table c1(a int check (s1(a)))
+-- CREATE TABLE
+
+> create table e1(a int check (s1(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d2 as int check (s2(value))
+-- CREATE DOMAIN
+
+> create table t2(a d2, b int)
+-- CREATE TABLE
+
+> create table c2(a int check (s2(a)))
+-- CREATE TABLE
+
+> create table e2(a int check (s2(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d3 as int check (s3(value))
+-- CREATE DOMAIN
+
+> create table t3(a d3, b int)
+-- CREATE TABLE
+
+> create table c3(a int check (s3(a)))
+-- CREATE TABLE
+
+> create table e3(a int check (s3(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d4 as int check (s4(value))
+-- CREATE DOMAIN
+
+> create table t4(a d4, b int)
+-- CREATE TABLE
+
+> create table c4(a int check (s4(a)))
+-- CREATE TABLE
+
+> create table e4(a int check (s4(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d5 as int check (s5(value))
+-- CREATE DOMAIN
+
+> create table t5(a d5, b int)
+-- CREATE TABLE
+
+> create table c5(a int check (s5(a)))
+-- CREATE TABLE
+
+> create table e5(a int check (s5(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d6 as int check (value is null or s1(value))
+-- CREATE DOMAIN
+
+> create table t6(a d6, b int)
+-- CREATE TABLE
+
+> create table c6(a int check (a is null or s1(a)))
+-- CREATE TABLE
+
+> create table e6(a int check (a is null or s1(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d7 as int check (value > 0 or s1(value))
+-- CREATE DOMAIN
+
+> create table t7(a d7, b int)
+-- CREATE TABLE
+
+> create table c7(a int check (a > 0 or s1(a)))
+-- CREATE TABLE
+
+> create table e7(a int check (a > 0 or s1(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d8 as int check (coalesce(s1(value), true))
+-- CREATE DOMAIN
+
+> create table t8(a d8, b int)
+-- CREATE TABLE
+
+> create table c8(a int check (coalesce(s1(a), true)))
+-- CREATE TABLE
+
+> create table e8(a int check (coalesce(s1(a), true)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d9 as int check (value > 0 or s6(value))
+-- CREATE DOMAIN
+
+> create table t9(a d9, b int)
+-- CREATE TABLE
+
+> create table c9(a int check (a > 0 or s6(a)))
+-- CREATE TABLE
+
+> create table e9(a int check (a > 0 or s6(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d10 as int check (s7(value))
+-- CREATE DOMAIN
+
+> create table t10(a d10, b int)
+-- CREATE TABLE
+
+> create table c10(a int check (s7(a)))
+-- CREATE TABLE
+
+> create table e10(a int check (s7(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d11 as int check (value > 0 or s8(value))
+-- CREATE DOMAIN
+
+> create table t11(a d11, b int)
+-- CREATE TABLE
+
+> create table c11(a int check (a > 0 or s8(a)))
+-- CREATE TABLE
+
+> create table e11(a int check (a > 0 or s8(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d12 as int check (s9(value))
+-- CREATE DOMAIN
+
+> create table t12(a d12, b int)
+-- CREATE TABLE
+
+> create table c12(a int check (s9(a)))
+-- CREATE TABLE
+
+> create table e12(a int check (s9(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create domain d13 as int check (value > 0 or plain(value))
+-- CREATE DOMAIN
+
+> create table t13(a d13, b int)
+-- CREATE TABLE
+
+> create table e13(a int check (a > 0 or plain(a)), check (a is null or a >= fine(-9)))
+-- CREATE TABLE
+
+> create table src(n int, p int)
+-- CREATE TABLE
+
+> insert into src values (null, 5)
+-- INSERT 0 1
+
+> create function in_v(i int) returns bool language sql as 'select i > boom()'
+-- CREATE FUNCTION
+
+> create function in_s(i int) returns bool language sql stable as 'select i > boom()'
+-- CREATE FUNCTION
+
+> create function in_vs(i int) returns bool language sql strict as 'select i > boom()'
+-- CREATE FUNCTION
+
+> create function w1(i int) returns bool language sql immutable as 'select in_v(i)'
+-- CREATE FUNCTION
+
+> create function w2(i int) returns bool language sql immutable as 'select in_s(i) and i < 99'
+-- CREATE FUNCTION
+
+> create function w3(i int) returns bool language sql stable as 'select not in_v(i)'
+-- CREATE FUNCTION
+
+> create function w4(i int) returns bool language sql immutable strict as 'select in_vs(i)'
+-- CREATE FUNCTION
+
+> create domain dw1 as int check (value > 0 or w1(value))
+-- CREATE DOMAIN
+
+> create domain dw2 as int check (value > 0 or w2(value))
+-- CREATE DOMAIN
+
+> create domain dw3 as int check (value > 0 or w3(value))
+-- CREATE DOMAIN
+
+> create domain dw4 as int check (value > 0 or w4(value))
+-- CREATE DOMAIN
+
+> create table tw(a dw1, b dw2, c dw3, d dw4)
+-- CREATE TABLE
+
+> create table cw(a int check (a > 0 or w1(a)), b int check (b > 0 or w2(b)), c int check (c > 0 or w3(c)), d int check (d > 0 or w4(d)))
+-- CREATE TABLE
+
+> create or replace function boom() returns int language plpgsql immutable as 'begin raise ''boom''; end'
+-- CREATE FUNCTION
+
+> create or replace function boomv() returns int language plpgsql volatile as 'begin raise ''boom''; end'
+-- CREATE FUNCTION
+
+> create or replace function div0() returns int language sql immutable as 'select 1/(length('''')::int)'
+-- CREATE FUNCTION
+
+> insert into t1(a) values (null)
+-- INSERT 0 1
+
+> insert into t1(a) select n from src
+-- INSERT 0 1
+
+> insert into t1(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into t1(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into t2(a) values (null)
+-- INSERT 0 1
+
+> insert into t2(a) select n from src
+-- INSERT 0 1
+
+> insert into t2(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boomv() line 1 at RAISE
+CONTEXT: SQL function "s2" statement 1
+
+> insert into t2(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boomv() line 1 at RAISE
+CONTEXT: SQL function "s2" statement 1
+
+> insert into t3(a) values (null)
+-- INSERT 0 1
+
+> insert into t3(a) select n from src
+-- INSERT 0 1
+
+> insert into t3(a) values (5)
+ERROR 22012: division by zero
+CONTEXT: SQL function "div0" statement 1
+CONTEXT: SQL function "s3" statement 1
+
+> insert into t3(a) select p from src
+ERROR 22012: division by zero
+CONTEXT: SQL function "div0" statement 1
+CONTEXT: SQL function "s3" statement 1
+
+> insert into t4(a) values (null)
+-- INSERT 0 1
+
+> insert into t4(a) select n from src
+-- INSERT 0 1
+
+> insert into t4(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s4" statement 1
+
+> insert into t4(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s4" statement 1
+
+> insert into t5(a) values (null)
+-- INSERT 0 1
+
+> insert into t5(a) select n from src
+-- INSERT 0 1
+
+> insert into t5(a) values (5)
+-- INSERT 0 1
+
+> insert into t5(a) select p from src
+-- INSERT 0 1
+
+> insert into t6(a) values (null)
+-- INSERT 0 1
+
+> insert into t6(a) select n from src
+-- INSERT 0 1
+
+> insert into t6(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into t6(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into t7(a) values (null)
+-- INSERT 0 1
+
+> insert into t7(a) select n from src
+-- INSERT 0 1
+
+> insert into t7(a) values (5)
+-- INSERT 0 1
+
+> insert into t7(a) select p from src
+-- INSERT 0 1
+
+> insert into t8(a) values (null)
+-- INSERT 0 1
+
+> insert into t8(a) select n from src
+-- INSERT 0 1
+
+> insert into t8(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into t8(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into t9(a) values (null)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s6" statement 1
+
+> insert into t9(a) select n from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s6" statement 1
+
+> insert into t9(a) values (5)
+-- INSERT 0 1
+
+> insert into t9(a) select p from src
+-- INSERT 0 1
+
+> insert into t10(a) values (null)
+-- INSERT 0 1
+
+> insert into t10(a) select n from src
+-- INSERT 0 1
+
+> insert into t10(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s7" statement 1
+
+> insert into t10(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s7" statement 1
+
+> insert into t11(a) values (null)
+-- INSERT 0 1
+
+> insert into t11(a) select n from src
+-- INSERT 0 1
+
+> insert into t11(a) values (5)
+-- INSERT 0 1
+
+> insert into t11(a) select p from src
+-- INSERT 0 1
+
+> insert into t12(a) values (null)
+-- INSERT 0 1
+
+> insert into t12(a) select n from src
+-- INSERT 0 1
+
+> insert into t12(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" statement 1
+CONTEXT: SQL function "s9" statement 1
+
+> insert into t12(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" statement 1
+CONTEXT: SQL function "s9" statement 1
+
+> insert into t13(a) values (null)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into t13(a) select n from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into t13(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into t13(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into c1(a) values (null)
+-- INSERT 0 1
+
+> insert into c1(a) select n from src
+-- INSERT 0 1
+
+> insert into c1(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into c1(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into c2(a) values (null)
+-- INSERT 0 1
+
+> insert into c2(a) select n from src
+-- INSERT 0 1
+
+> insert into c2(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boomv() line 1 at RAISE
+CONTEXT: SQL function "s2" statement 1
+
+> insert into c2(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boomv() line 1 at RAISE
+CONTEXT: SQL function "s2" statement 1
+
+> insert into c3(a) values (null)
+-- INSERT 0 1
+
+> insert into c3(a) select n from src
+-- INSERT 0 1
+
+> insert into c3(a) values (5)
+ERROR 22012: division by zero
+CONTEXT: SQL function "div0" statement 1
+CONTEXT: SQL function "s3" statement 1
+
+> insert into c3(a) select p from src
+ERROR 22012: division by zero
+CONTEXT: SQL function "div0" statement 1
+CONTEXT: SQL function "s3" statement 1
+
+> insert into c4(a) values (null)
+-- INSERT 0 1
+
+> insert into c4(a) select n from src
+-- INSERT 0 1
+
+> insert into c4(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s4" statement 1
+
+> insert into c4(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s4" statement 1
+
+> insert into c5(a) values (null)
+-- INSERT 0 1
+
+> insert into c5(a) select n from src
+-- INSERT 0 1
+
+> insert into c5(a) values (5)
+-- INSERT 0 1
+
+> insert into c5(a) select p from src
+-- INSERT 0 1
+
+> insert into c6(a) values (null)
+-- INSERT 0 1
+
+> insert into c6(a) select n from src
+-- INSERT 0 1
+
+> insert into c6(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into c6(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into c7(a) values (null)
+-- INSERT 0 1
+
+> insert into c7(a) select n from src
+-- INSERT 0 1
+
+> insert into c7(a) values (5)
+-- INSERT 0 1
+
+> insert into c7(a) select p from src
+-- INSERT 0 1
+
+> insert into c8(a) values (null)
+-- INSERT 0 1
+
+> insert into c8(a) select n from src
+-- INSERT 0 1
+
+> insert into c8(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into c8(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into c9(a) values (null)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s6" statement 1
+
+> insert into c9(a) select n from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s6" statement 1
+
+> insert into c9(a) values (5)
+-- INSERT 0 1
+
+> insert into c9(a) select p from src
+-- INSERT 0 1
+
+> insert into c10(a) values (null)
+-- INSERT 0 1
+
+> insert into c10(a) select n from src
+-- INSERT 0 1
+
+> insert into c10(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s7" statement 1
+
+> insert into c10(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s7" statement 1
+
+> insert into c11(a) values (null)
+-- INSERT 0 1
+
+> insert into c11(a) select n from src
+-- INSERT 0 1
+
+> insert into c11(a) values (5)
+-- INSERT 0 1
+
+> insert into c11(a) select p from src
+-- INSERT 0 1
+
+> insert into c12(a) values (null)
+-- INSERT 0 1
+
+> insert into c12(a) select n from src
+-- INSERT 0 1
+
+> insert into c12(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" statement 1
+CONTEXT: SQL function "s9" statement 1
+
+> insert into c12(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" statement 1
+CONTEXT: SQL function "s9" statement 1
+
+> insert into e1(a) values (null)
+-- INSERT 0 1
+
+> insert into e1(a) select n from src
+-- INSERT 0 1
+
+> insert into e1(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into e1(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into e2(a) values (null)
+-- INSERT 0 1
+
+> insert into e2(a) select n from src
+-- INSERT 0 1
+
+> insert into e2(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boomv() line 1 at RAISE
+CONTEXT: SQL function "s2" statement 1
+
+> insert into e2(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boomv() line 1 at RAISE
+CONTEXT: SQL function "s2" statement 1
+
+> insert into e3(a) values (null)
+-- INSERT 0 1
+
+> insert into e3(a) select n from src
+-- INSERT 0 1
+
+> insert into e3(a) values (5)
+ERROR 22012: division by zero
+CONTEXT: SQL function "div0" statement 1
+CONTEXT: SQL function "s3" statement 1
+
+> insert into e3(a) select p from src
+ERROR 22012: division by zero
+CONTEXT: SQL function "div0" statement 1
+CONTEXT: SQL function "s3" statement 1
+
+> insert into e4(a) values (null)
+-- INSERT 0 1
+
+> insert into e4(a) select n from src
+-- INSERT 0 1
+
+> insert into e4(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s4" statement 1
+
+> insert into e4(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s4" statement 1
+
+> insert into e5(a) values (null)
+-- INSERT 0 1
+
+> insert into e5(a) select n from src
+-- INSERT 0 1
+
+> insert into e5(a) values (5)
+-- INSERT 0 1
+
+> insert into e6(a) values (null)
+-- INSERT 0 1
+
+> insert into e6(a) select n from src
+-- INSERT 0 1
+
+> insert into e6(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into e6(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into e7(a) values (null)
+-- INSERT 0 1
+
+> insert into e7(a) select n from src
+-- INSERT 0 1
+
+> insert into e7(a) values (5)
+-- INSERT 0 1
+
+> insert into e7(a) select p from src
+-- INSERT 0 1
+
+> insert into e8(a) values (null)
+-- INSERT 0 1
+
+> insert into e8(a) select n from src
+-- INSERT 0 1
+
+> insert into e8(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into e8(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s1" statement 1
+
+> insert into e9(a) values (null)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s6" statement 1
+
+> insert into e9(a) select n from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s6" statement 1
+
+> insert into e9(a) values (5)
+-- INSERT 0 1
+
+> insert into e9(a) select p from src
+-- INSERT 0 1
+
+> insert into e10(a) values (null)
+-- INSERT 0 1
+
+> insert into e10(a) select n from src
+-- INSERT 0 1
+
+> insert into e10(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s7" statement 1
+
+> insert into e10(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "s7" statement 1
+
+> insert into e11(a) values (null)
+-- INSERT 0 1
+
+> insert into e11(a) select n from src
+-- INSERT 0 1
+
+> insert into e11(a) values (5)
+-- INSERT 0 1
+
+> insert into e11(a) select p from src
+-- INSERT 0 1
+
+> insert into e12(a) values (null)
+-- INSERT 0 1
+
+> insert into e12(a) select n from src
+-- INSERT 0 1
+
+> insert into e12(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" statement 1
+CONTEXT: SQL function "s9" statement 1
+
+> insert into e12(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" statement 1
+CONTEXT: SQL function "s9" statement 1
+
+> insert into e13(a) values (null)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into e13(a) select n from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into e13(a) values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into e13(a) select p from src
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "plain" during inlining
+
+> insert into tw values (1, 2, 3, 4)
+-- INSERT 0 1
+
+> insert into tw values (0, 2, 3, 4)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "in_v" during inlining
+CONTEXT: SQL function "w1" statement 1
+
+> insert into tw values (1, 0, 3, 4)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "in_s" during inlining
+CONTEXT: SQL function "w2" statement 1
+
+> insert into tw values (1, 2, 0, 4)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "in_v" during inlining
+CONTEXT: SQL function "w3" statement 1
+
+> insert into tw values (1, 2, 3, null)
+-- INSERT 0 1
+
+> insert into cw values (1, 2, 3, 4)
+-- INSERT 0 1
+
+> insert into cw values (0, 2, 3, 4)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "in_v" during inlining
+CONTEXT: SQL function "w1" statement 1
+
+> insert into cw values (1, 0, 3, 4)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "in_s" during inlining
+CONTEXT: SQL function "w2" statement 1
+
+> insert into cw values (1, 2, 0, 4)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom() line 1 at RAISE
+CONTEXT: SQL function "in_v" during inlining
+CONTEXT: SQL function "w3" statement 1
+
+> insert into cw values (1, 2, 3, null)
+-- INSERT 0 1
+
+> copy t1(a) from stdin
+>> \N
+-- COPY 1
+
+> copy e1(a) from stdin
+>> \N
+-- COPY 1
+
+> copy t3(a) from stdin
+>> \N
+-- COPY 1
+
+> copy e3(a) from stdin
+>> \N
+-- COPY 1
+
+> copy t6(a) from stdin
+>> \N
+-- COPY 1
+
+> copy e6(a) from stdin
+>> \N
+-- COPY 1
+
+> copy t7(a) from stdin
+>> 5
+-- COPY 1
+
+> copy e7(a) from stdin
+>> 5
+-- COPY 1
+
+> copy t9(a) from stdin
+>> 5
+-- COPY 1
+
+> copy e9(a) from stdin
+>> 5
+-- COPY 1
+
+> copy t10(a) from stdin
+>> \N
+-- COPY 1
+
+> copy e10(a) from stdin
+>> \N
+-- COPY 1
+
+> update t1 set b = 1
+-- UPDATE 3
+
+> update t1 set a = null
+-- UPDATE 3
+
+> update t7 set b = 1
+-- UPDATE 5
+
+> update e7 set a = 6
+-- UPDATE 5
+
+> select null::d1 is null
+?column?:bool
+t
+-- SELECT 1
+
+> select n::d1 is null from src
+?column?:bool
+t
+-- SELECT 1
+
+> select n::d3 is null from src
+?column?:bool
+t
+-- SELECT 1
+
+> select p::d7 from src
+p:int4
+5
+-- SELECT 1
+
+> select (select count(*) from t1) t1, (select count(*) from t2) t2, (select count(*) from t3) t3, (select count(*) from t4) t4, (select count(*) from t5) t5, (select count(*) from t6) t6, (select count(*) from t7) t7, (select count(*) from t8) t8, (select count(*) from t9) t9, (select count(*) from t10) t10, (select count(*) from t11) t11, (select count(*) from t12) t12, (select count(*) from t13) t13, (select count(*) from c1) c1, (select count(*) from c2) c2, (select count(*) from c3) c3, (select count(*) from c4) c4, (select count(*) from c5) c5, (select count(*) from c6) c6, (select count(*) from c7) c7, (select count(*) from c8) c8, (select count(*) from c9) c9, (select count(*) from c10) c10, (select count(*) from c11) c11, (select count(*) from c12) c12, (select count(*) from e1) e1, (select count(*) from e2) e2, (select count(*) from e3) e3, (select count(*) from e4) e4, (select count(*) from e5) e5, (select count(*) from e6) e6, (select count(*) from e7) e7, (select count(*) from e8) e8, (select count(*) from e9) e9, (select count(*) from e10) e10, (select count(*) from e11) e11, (select count(*) from e12) e12, (select count(*) from e13) e13
+t1:int8 | t2:int8 | t3:int8 | t4:int8 | t5:int8 | t6:int8 | t7:int8 | t8:int8 | t9:int8 | t10:int8 | t11:int8 | t12:int8 | t13:int8 | c1:int8 | c2:int8 | c3:int8 | c4:int8 | c5:int8 | c6:int8 | c7:int8 | c8:int8 | c9:int8 | c10:int8 | c11:int8 | c12:int8 | e1:int8 | e2:int8 | e3:int8 | e4:int8 | e5:int8 | e6:int8 | e7:int8 | e8:int8 | e9:int8 | e10:int8 | e11:int8 | e12:int8 | e13:int8
+3 | 2 | 3 | 2 | 4 | 3 | 5 | 2 | 3 | 3 | 4 | 2 | 0 | 2 | 2 | 2 | 2 | 4 | 2 | 4 | 2 | 2 | 2 | 4 | 2 | 3 | 2 | 3 | 2 | 3 | 3 | 5 | 2 | 3 | 3 | 4 | 2 | 0
+-- SELECT 1
+

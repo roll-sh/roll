@@ -1,0 +1,136 @@
+> CREATE DATABASE locale_tko TEMPLATE template0 LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_tko
+
+> CREATE COLLATION ci (provider=icu, locale='und-u-ks-level2', deterministic=false)
+-- CREATE COLLATION
+
+> CREATE DOMAIN dc AS text COLLATE "C" CHECK (value <> 'no')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dt AS text
+-- CREATE DOMAIN
+
+> CREATE TYPE q AS (y dc)
+-- CREATE TYPE
+
+> CREATE TYPE qt AS (y text)
+-- CREATE TYPE
+
+> CREATE TYPE qe AS (y text COLLATE "en-US-x-icu")
+-- CREATE TYPE
+
+> CREATE TYPE p AS (k int, y dt)
+-- CREATE TYPE
+
+> CREATE TABLE t(k int, c text COLLATE "C", u text COLLATE "en-US-x-icu", n text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, x, x, x FROM unnest(ARRAY['b', 'A', 'a', 'B', '_']) WITH ORDINALITY z(x, g)
+-- INSERT 0 5
+
+> CREATE FUNCTION rf(text) RETURNS q LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::q'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rt(text) RETURNS qt LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::qt'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION re(text) RETURNS qe LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::qe'
+-- CREATE FUNCTION
+
+> SELECT string_agg(k::text, '' ORDER BY (rf(c COLLATE "en-US-x-icu")).y) a, string_agg(k::text, '' ORDER BY (rt(c COLLATE "en-US-x-icu")).y) b, string_agg(k::text, '' ORDER BY (re(c)).y) c FROM t
+a:text | b:text | c:text
+24531 | 24531 | 53214
+-- SELECT 1
+
+> SELECT string_agg(k::text, '' ORDER BY (ROW(c)::qe).y) a, string_agg(k::text, '' ORDER BY (ROW(u)::qt).y) b, string_agg(k::text, '' ORDER BY (ROW(u COLLATE "en-US-x-icu")::q).y) c, string_agg(k::text, '' ORDER BY (ROW(c COLLATE "en-US-x-icu")).f1) d FROM t
+a:text | b:text | c:text | d:text
+53214 | 24531 | 24531 | 53214
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT (ROW(n COLLATE ci)::qt).y, count(*) FROM t GROUP BY 1) z
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT (ROW(1, n COLLATE ci)::p).y, count(*) FROM t GROUP BY 1) z
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT (rf(n COLLATE ci)).y FROM t) z
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT (ROW(n COLLATE ci)).f1 FROM t) z
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FILTER (WHERE (rf(n COLLATE ci)).y = 'a') a, count(*) FILTER (WHERE (n COLLATE ci)::dc = 'a') b, count(*) FILTER (WHERE (ROW(n COLLATE ci)).f1 = 'a') c, count(*) FILTER (WHERE (ROW(n COLLATE ci)::qt).y = 'a') d FROM t
+a:int8 | b:int8 | c:int8 | d:int8
+1 | 2 | 2 | 1
+-- SELECT 1
+
+> SELECT pg_collation_for((rf(n COLLATE ci)).y), pg_collation_for((ROW(n COLLATE ci)::qt).y), pg_collation_for((ROW(n)::qe).y), pg_collation_for((ROW('a')::qe).y), pg_collation_for((ROW(u)).f1), pg_collation_for((ROW(u COLLATE ci)).f1) FROM t LIMIT 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"C" | "default" | "en-US-x-icu" | "en-US-x-icu" | "en-US-x-icu" | ci
+-- SELECT 1
+
+> SELECT (ROW(c COLLATE "C")).f1 < (u COLLATE "en-US-x-icu") FROM t ORDER BY k
+?column?:bool
+f
+f
+f
+f
+f
+-- SELECT 5
+
+> SELECT k FROM t ORDER BY (t).u
+k:int4
+5
+3
+2
+1
+4
+-- SELECT 5
+
+> CREATE TABLE z1 AS SELECT (rf(u)).y a, (rt(u COLLATE "en-US-x-icu")).y b, (re(c)).y c, (ROW(u)::q).y d, (ROW('x')::qe).y e, (ROW(u COLLATE "en-US-x-icu")).f1 f FROM t
+-- SELECT 5
+
+> SELECT attname, attcollation::regcollation, atttypid::regtype FROM pg_attribute WHERE attrelid = 'z1'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191 | atttypid:regtype
+a | "C" | dc
+b | "default" | text
+c | "en-US-x-icu" | text
+d | "C" | dc
+e | "en-US-x-icu" | text
+f | "en-US-x-icu" | text
+-- SELECT 6
+
+> CREATE INDEX i ON t (((rf(u)).y))
+ERROR 42704: type "q" does not exist
+QUERY: SELECT ROW($1)::q (at 17)
+CONTEXT: SQL function "rf" during inlining
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT k FROM t ORDER BY (rf(u)).y
+k:int4
+2
+4
+5
+3
+1
+-- SELECT 5
+
+> SELECT k FROM t WHERE (rf(u)).y < 'a' ORDER BY k
+k:int4
+2
+4
+5
+-- SELECT 3
+

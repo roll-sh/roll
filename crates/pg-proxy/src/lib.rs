@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 #[derive(Debug)]
@@ -137,6 +138,11 @@ pub struct ProxyConfig {
 
 type CancelKey = (i32, Vec<u8>);
 
+/// So many cancel requests of clients of other nodes are passed on to those at once; the next wait their turn.
+const PASSED_ON: usize = 16;
+/// So long one has to reach them. (They're all connected to first.)
+const PASSES_ON: Duration = Duration::from_secs(10);
+
 /// How long an endpoint's compute takes to answer a startup when it's up, until one is measured.
 const WARM_DEFAULT: Duration = Duration::from_millis(2);
 /// A first answer slower than this came from a compute that was started for it: not a sample.
@@ -155,11 +161,13 @@ pub struct Proxy<R: Router> {
     cancel_map: Arc<Mutex<HashMap<CancelKey, SocketAddr>>>,
     /// By endpoint, for endpoints that woke (so only real ones).
     seen: Mutex<HashMap<String, Seen>>,
+    /// [`PASSED_ON`].
+    passes_on: Semaphore,
 }
 
 impl<R: Router> Proxy<R> {
     pub fn new(router: Arc<R>, config: ProxyConfig) -> Self {
-        Self { router, config, cancel_map: Arc::default(), seen: Mutex::default() }
+        Self { router, config, cancel_map: Arc::default(), seen: Mutex::default(), passes_on: Semaphore::new(PASSED_ON) }
     }
 
     pub async fn serve(self) -> anyhow::Result<()> {
@@ -446,10 +454,14 @@ impl<R: Router> Proxy<R> {
             let mut s = TcpStream::connect(addr).await?;
             write_all(&mut s, &protocol::encode_cancel(pid, &key)).await?;
         } else if !spliced {
-            for mut node in self.router.others().await {
-                let _ = write_all(&mut node, &protocol::encode_cancel(pid, &key)).await;
-                let _ = node.shutdown().await;
-            }
+            let _turn = self.passes_on.acquire().await?;
+            let pass_on = async {
+                for mut node in self.router.others().await {
+                    let _ = write_all(&mut node, &protocol::encode_cancel(pid, &key)).await;
+                    let _ = node.shutdown().await;
+                }
+            };
+            tokio::time::timeout(PASSES_ON, pass_on).await?;
         }
         Ok(())
     }
@@ -502,6 +514,44 @@ mod tests {
     struct Fake {
         pooling: bool,
         woken: Mutex<Vec<(String, Path)>>,
+    }
+
+    /// Counts the cancel requests passed on: now, the most at once, and in all.
+    #[derive(Default)]
+    struct Passes(Mutex<[usize; 3]>);
+
+    impl Router for Passes {
+        async fn others(&self) -> Vec<Box<dyn Io>> {
+            {
+                let mut n = self.0.lock().unwrap();
+                *n = [n[0] + 1, n[1].max(n[0] + 1), n[2] + 1];
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.0.lock().unwrap()[0] -= 1;
+            Vec::new()
+        }
+        async fn wake(&self, _: &str, _: Path) -> Result<SocketAddr, RouteError> {
+            unreachable!()
+        }
+        fn connection_opened(&self, _: &str) {}
+        fn connection_closed(&self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn a_few_cancel_requests_are_passed_on_at_once() {
+        let router = Arc::new(Passes::default());
+        let proxy = Arc::new(Proxy::new(router.clone(), ProxyConfig { listen: "127.0.0.1:0".parse().unwrap(), default_endpoint: None }));
+        let mut asked = tokio::task::JoinSet::new();
+        for pid in 0..50 {
+            let proxy = proxy.clone();
+            asked.spawn(async move {
+                let (mut client, server) = tokio::io::duplex(64);
+                write_all(&mut client, &protocol::encode_cancel(pid, &[1, 2, 3, 4])).await.unwrap();
+                proxy.serve_connection(server, None, None).await.unwrap();
+            });
+        }
+        asked.join_all().await;
+        assert_eq!(*router.0.lock().unwrap(), [0, PASSED_ON, 50]);
     }
 
     impl Router for Fake {

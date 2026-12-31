@@ -85,6 +85,8 @@ describe("agents client", () => {
       entities: [
         mirrored("project", internal, 1),
         mirrored("project", real, 2),
+        // Where agents run as their own user, the folder is in that user's home, not beside the config.
+        mirrored("project", project({ id: "prj_agent_home", name: internal.name, path: "/home/roll/agent/.local/share/roll/agent/leads" }), 2),
         mirrored("run", run({ prompt: "internal instructions" }), 3),
         mirrored("thread", chat, 4),
         mirrored("request", approval(), 5),

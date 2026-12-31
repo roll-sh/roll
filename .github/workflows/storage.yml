@@ -43,6 +43,7 @@ jobs:
         with:
           key: ${{ matrix.part }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/test-storage.sh --force --only ${{ matrix.part }}
 
   tools:
@@ -54,6 +55,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: |
           docker pull -q "$AWS_CLI_IMAGE"
           docker pull -q "$RCLONE_IMAGE"
@@ -70,6 +72,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: docker pull -q "$LOCALSTACK_IMAGE"
       - name: SSE-KMS, notifications, replication and Object Lambda against LocalStack
         run: scripts/test-storage-aws.sh --force
@@ -83,6 +86,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
@@ -102,6 +106,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ceph/s3-tests against roll storage (compared with tests/s3-conformance/expected.txt)
         run: scripts/test-s3-conformance.sh --force
       - name: Results
@@ -121,6 +126,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: docker pull -q "$LOCALSTACK_IMAGE"
       - name: ceph/s3-tests against roll storage on LocalStack S3 and KMS (SSE-KMS, SSE-S3 at rest)
         run: scripts/test-s3-conformance.sh --force --backend localstack
@@ -147,6 +153,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: S3 object store (SeaweedFS)
         run: |
           # Current SeaweedFS images refuse signed requests without configured identities.
