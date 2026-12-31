@@ -8,11 +8,11 @@ import { BOTS } from "../bots";
 import { useInView, useSeen } from "../in-view";
 import { H2, WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
-import { AtScale } from "./at-scale";
-import { OTHER_SANDBOXES } from "../other-sandboxes";
+import { OTHER_SANDBOXES, timesOurs } from "../other-sandboxes";
 
 const PRESETS = [["Asleep", 0], ["40 h a week", WORK_HOURS_A_MONTH], ["24/7", HOURS_A_MONTH]] as const;
 const SANDBOX_HOUR = SANDBOX_RATE.running.price_usd;
+const [E2B, , MODAL] = OTHER_SANDBOXES;
 const usd = (n: number) => `$${n.toFixed(2)}`;
 /** A GB of disk for a month: what sleep costs past the plan's free disk. */
 const diskGb = formatMonthly(SANDBOX_RATE.stopped.price_usd / 8);
@@ -75,7 +75,10 @@ export function Price() {
               </button>
             ))}
           </div>
-          <p className="mt-8 max-w-lg text-[14px] text-pretty text-muted">
+          <p className="mt-10 max-w-lg text-[16px] text-pretty sm:text-[18px]">
+            E2B and Daytona charge {timesOurs(E2B.hourly)} times as much for the same size. Modal charges {timesOurs(MODAL.hourly)} times as much.
+          </p>
+          <p className="mt-3 max-w-lg text-[14px] text-pretty text-muted">
             Databases and AI models aren’t in this.{hours === HOURS_A_MONTH && " Awake all month needs Pro, $20 a month with $20 of usage included."}
           </p>
         </div>
@@ -102,7 +105,6 @@ export function Price() {
           </div>
         </div>
       </div>
-      <AtScale />
       <Counted />
     </section>
   );
@@ -115,14 +117,14 @@ function Counted() {
       <summary className={FOCUS}>How we counted <ChevronDown aria-hidden className="size-4" strokeWidth={1.5} /></summary>
       <div className="max-w-3xl space-y-2 pt-4 text-[13px] leading-relaxed text-pretty text-muted">
         <p>
-          2 vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. Shared means the processor is shared with other sandboxes, a VM is a machine of its own. The large month is 10,000 new sandboxes a day for 30 days, each awake for half an hour, on the plan that’s cheapest for it: Scale on roll, which starts up to 20,000 a day, no plan on Agent 37, $2,000 on boat, and Team on InstaBox, where every start past 6,000 a day is $0.05. The others are the list prices of{" "}
+          2 shared vCPUs, 4 GB of memory and 8 GB of disk on roll, billed by the millisecond. Compared with the list prices of{" "}
           {OTHER_SANDBOXES.map(({ name, url }, i) => (
             <span key={name}>
               {i > 0 && (i === OTHER_SANDBOXES.length - 1 ? " and " : ", ")}
               <a href={url} target="_blank" rel="noreferrer" className={`rounded-sm underline underline-offset-2 hover:text-fg ${FOCUS}`}>{name}</a>
             </span>
           ))}{" "}
-          before credits or plan fees, and before disk. All read on Dec 31, 2026. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.
+          on Dec 31, 2026, before credits or plan fees, and theirs before disk. Daytona and Modal sell a physical core, which is 2 vCPUs. CPU sharing and isolation vary.
         </p>
         <p>
           Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.

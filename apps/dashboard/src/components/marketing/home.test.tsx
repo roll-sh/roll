@@ -52,11 +52,13 @@ test("a month of CI is priced here and elsewhere for the changes picked, and eve
   render(<CiPrice />);
   const section = within(document.getElementById("ci")!);
   const github = () => section.getByRole("link", { name: "GitHub" }).closest("li");
-  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 1,000 changes costs $21 on roll.");
-  expect(github()).toHaveTextContent("GitHub: $578");
+  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 3,000 changes costs $57 on roll.");
+  expect(github()).toHaveTextContent("GitHub: $1,721");
   fireEvent.click(section.getByRole("button", { name: "10,000" }));
-  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 10,000 changes costs $205 on roll.");
-  expect(github()).toHaveTextContent("GitHub: $5,778");
+  expect(section.getByRole("heading", { level: 2 })).toHaveTextContent("Checking 10,000 changes costs $181 on roll.");
+  expect(github()).toHaveTextContent("GitHub: $5,766");
+  expect(section.getByRole("link", { name: "boat" }).closest("li")).toHaveTextContent("boat: $946");
+  expect(section.getByRole("link", { name: "InstaBox" }).closest("li")).toHaveTextContent("InstaBox: $34,000, $33,500 of it for starts");
 });
 
 test("a change picked runs only the jobs it could break, until somebody runs them all", () => {

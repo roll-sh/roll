@@ -60,7 +60,7 @@ test("the night plays to the morning, and the fix goes live on a person's yes", 
   expect(screen.getByText("08:11")).toBeVisible();
 });
 
-test("the shop's month adds up, and a large one is priced here and elsewhere, with what's only for starting", () => {
+test("the shop's month adds up, and the others are said in times, never in dollars", () => {
   render(<Price />);
   const total = screen.getByLabelText("Estimated monthly cost");
   expect(total).toHaveTextContent("$1.15");
@@ -68,12 +68,7 @@ test("the shop's month adds up, and a large one is priced here and elsewhere, wi
   expect(total).toHaveTextContent("$0.00");
   fireEvent.click(screen.getByRole("button", { name: "24/7" }));
   expect(total).toHaveTextContent("$4.82");
-  expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("10,000 sandboxes a day? $990 a month.");
-  const elsewhere = within(screen.getByRole("list", { name: "The same month elsewhere" })).getAllByRole("listitem").map((li) => li.textContent);
-  expect(elsewhere[0]).toContain("Agent 37shared: $1,038");
-  expect(elsewhere[1]).toContain("rolla VM each: $2,430");
-  expect(elsewhere[2]).toContain("boata VM each: $2,450");
-  expect(elsewhere[3]).toContain("InstaBoxa VM each: $8,550, $6,000 of it for starting them");
+  expect(screen.getByText(/times as much/)).toHaveTextContent("E2B and Daytona charge 25 times as much for the same size. Modal charges 36 times as much.");
 });
 
 test("what somebody wants built is in the line their agent gets", async () => {
