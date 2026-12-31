@@ -120,7 +120,7 @@ impl Store {
                 params![now, now, now, client_id, now, now],
                 |r| Ok(MachineClient { grant_id: r.get(0)?, generation: r.get(1)?, secret_hash: r.get(2)?, jwk: r.get(3)?, old_secret_hash: r.get(4)?, old_jwk: r.get(5)?, oidc: r.get(6)?, old_oidc: r.get(7)? }),
             )
-            .optional()
+            .known()
         })?)
     }
 

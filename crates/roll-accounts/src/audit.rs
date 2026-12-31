@@ -117,6 +117,7 @@ pub(crate) fn status_of(e: &Error) -> u16 {
         Error::NotFound(_) => 404,
         Error::Conflict(_) | Error::ConflictCode(..) => 409,
         Error::Unavailable(..) => 503,
+        Error::Db(code_sql::Error::Unfit(_)) => 400,
         Error::Db(_) | Error::Internal(_) => 500,
     }
 }

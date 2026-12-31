@@ -489,14 +489,9 @@ fn db_error(e: &code_sql::Error) -> Option<Error> {
             "lost the database connection while saving; it may or may not have been saved, so check before retrying".into(),
         )),
         code_sql::Error::PoolTimeout(_) | code_sql::Error::Unavailable(_) => Some(Error::Unavailable("the database is busy; try again shortly".into())),
-        // Postgres text can't hold NUL characters (SQLite's can): that's the caller's input.
-        e if e.to_string().contains(NUL_TEXT) => Some(Error::Invalid("text can't contain NUL (\\u0000) characters".into())),
-        _ => None,
+        e => e.callers_mistake().map(|why| Error::Invalid(why.into())),
     }
 }
-
-/// What code-sql says when a text parameter holds a NUL character (Postgres).
-const NUL_TEXT: &str = "text can't contain NUL characters";
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
