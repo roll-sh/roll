@@ -90,10 +90,9 @@ impl Apps {
         let minute = code_sql::now_ms() / 60_000;
         {
             let mut seen = self.events_seen.lock();
-            if seen.len() > 10_000 {
-                seen.clear();
-            }
-            let n = seen.entry(crate::env_key(service, env)).or_insert((minute, 0));
+            let key = crate::env_key(service, env);
+            crate::room_for(&mut seen, &key, minute);
+            let n = seen.entry(key).or_insert((minute, 0));
             if n.0 != minute {
                 *n = (minute, 0);
             }

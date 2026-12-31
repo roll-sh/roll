@@ -845,25 +845,35 @@ pub fn check_identity(issuer: &str, subject: &str, claims: &BTreeMap<String, Str
 /// Attempts per key in a sliding minute (in memory, per node: a cap on work, not an audit).
 #[derive(Default)]
 pub struct Window {
-    hits: Mutex<HashMap<String, (Instant, u32)>>,
+    /// By the hash of their keys, whatever the length of those.
+    hits: Mutex<HashMap<u64, Hits>>,
+    hasher: std::hash::RandomState,
 }
+
+struct Hits {
+    since: Instant,
+    n: u32,
+    /// How many there may be.
+    max: u32,
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+/// Keys counted at once ([`budget::counts::room`]).
+const KEYS: usize = 10_000;
 
 impl Window {
     /// Count an attempt for `key`; false past `max` in the current minute.
     pub fn allow(&self, key: &str, max: u32) -> bool {
-        let mut hits = self.hits.lock().unwrap();
-        if hits.len() >= 10_000 {
-            hits.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
-            if hits.len() >= 10_000 {
-                hits.clear();
-            }
+        let mut hits = self.hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = std::hash::BuildHasher::hash_one(&self.hasher, key);
+        budget::counts::room(&mut hits, &key, KEYS, |h| (h.since.elapsed() < MINUTE).then(|| u64::from(h.n) * 1_000 / u64::from(h.max.max(1))));
+        let e = hits.entry(key).or_insert_with(|| Hits { since: Instant::now(), n: 0, max });
+        if e.since.elapsed() >= MINUTE {
+            (e.since, e.n) = (Instant::now(), 0);
         }
-        let e = hits.entry(key.to_string()).or_insert((Instant::now(), 0));
-        if e.0.elapsed() >= Duration::from_secs(60) {
-            *e = (Instant::now(), 0);
-        }
-        e.1 += 1;
-        e.1 <= max
+        e.max = max;
+        e.n = e.n.saturating_add(1);
+        e.n <= max
     }
 }
 
@@ -965,7 +975,7 @@ pub fn wildcard(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Jwt, MAX_CLAIM_ELEMENTS, Window, check_identity, open_to_others, wildcard};
+    use super::{Jwt, KEYS, MAX_CLAIM_ELEMENTS, Window, check_identity, open_to_others, wildcard};
     use serde_json::{Value as Json, json};
     use std::collections::BTreeMap;
 
@@ -1040,6 +1050,10 @@ mod tests {
         let w = Window::default();
         assert!(w.allow("identity:a", 2) && w.allow("identity:a", 2) && !w.allow("identity:a", 2));
         assert!(w.allow("identity:b", 2), "another key has its own count");
+        // Also when many others come, each of whom is counted too.
+        assert!((0..3 * KEYS).all(|i| w.allow(&format!("ip:{i}"), 240)));
+        assert!(!w.allow("identity:a", 2) && w.hits.lock().unwrap().len() <= KEYS);
+        assert!(w.allow("identity:c", 1) && !w.allow("identity:c", 1));
     }
 
     #[test]
