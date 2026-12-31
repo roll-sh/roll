@@ -589,10 +589,13 @@ impl Control {
             for why in &c.held {
                 tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
             }
+            for why in &c.newer {
+                tracing::info!(why, "garbage that a newer release wrote stays until a node of that release has the turn");
+            }
             // (If it can't be written, the collection isn't over, and is done again in an hour.)
             let found = Found { kept: c.kept, shorter: c.shorter, began_ms: began };
             self.catalog.found(&found)?;
-            self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
+            self.catalog.collected(began, c.next_ms, c.held.is_empty() && !c.blind)?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
             return Ok(found);
         }

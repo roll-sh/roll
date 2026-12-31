@@ -1,6 +1,7 @@
 //! CREATE INDEX / VIEW / SEQUENCE / SCHEMA / TYPE / DOMAIN / FUNCTION / EXTENSION / ROLE,
 //! COMMENT, and DROP with dependency checks.
 
+use super::stored::Written;
 use super::table::{rowid_sequence, type_max};
 use super::rights::{Checked, Done, Droppable};
 use super::{Ddl, def_elems, dotted, object_type_word};
@@ -10,8 +11,9 @@ use crate::catalog::{
     Relation, Schema, Sequence, Table, ViewDef,
 };
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::{self, const_str, def_arg_int, def_arg_str, inner, names, with_pos};
-use crate::sql::binder::{Clause, check_unique_names, resolve_type_name};
+use crate::sql::binder::{Clause, KeyCollation, check_unique_names, resolve_type_name};
 use crate::sql::plan::OutCol;
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
@@ -157,7 +159,7 @@ fn system_column_index() -> Error {
 pub(super) struct IndexParts {
     pub columns: Vec<IndexColumn>,
     pub include: Vec<usize>,
-    pub predicate: Option<String>,
+    pub predicate: Option<crate::catalog::Def>,
     pub name_parts: Vec<String>,
     pub key_types: Vec<DataType>,
 }
@@ -292,6 +294,27 @@ fn deletion_locks(cat: &Catalog, (class, oid, sub): crate::catalog::depend::Addr
     }
 }
 
+/// An enum's label renamed.
+struct Relabel<'l> {
+    oid: u32,
+    old: &'l str,
+    new: &'l str,
+}
+
+impl Relabel<'_> {
+    /// Whether values of type `t` can hold the label.
+    fn within(&self, t: &DataType) -> bool {
+        t.contains_enum(self.oid)
+    }
+
+    /// Rename it in `v`, of type `t`: whether it was there.
+    fn value(&self, v: &mut Value, t: &DataType) -> bool {
+        let Some(n) = crate::types::collation::labels::relabel(v, t, self.oid, self.old, self.new) else { return false };
+        *v = n;
+        true
+    }
+}
+
 impl Ddl<'_, '_> {
     // ── CREATE INDEX ──
 
@@ -364,10 +387,12 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_owner(t.owner, word, &t.name)?;
+        self.not_others(t.schema, "create indexes on")?;
         if rv.inh && t.partkey.is_some() {
             self.lock_inheritors(t.oid, mode)?;
         }
         let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
+        // (Its partitions are asked as each gets an index, `clone_index`: not one that has it.)
         self.not_in_use(t.oid, "CREATE INDEX", &t.name)?;
         // ProcessUtilitySlow checks the whole partition tree first.
         if rv.inh && t.partkey.is_some() && (s.unique || s.primary) {
@@ -586,7 +611,6 @@ impl Ddl<'_, '_> {
         // (An SQL function whose body doesn't bind where the build runs it: DefineIndex, which looks for mutable functions
         // with that search_path, fails before there is an index.)
         if !safe {
-            self.qualify_index(oid)?;
             self.as_owner(t.owner, |d| {
                 let mut b = d.binder();
                 b.cat = Arc::new(d.cat.clone());
@@ -653,7 +677,6 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         // (As the table's owner, in a security-restricted operation: index_build's.)
-        self.qualify_index(ix.oid)?;
         self.as_owner(t.owner, |d| d.fold_predicate(t, ix))
     }
 
@@ -764,6 +787,10 @@ impl Ddl<'_, '_> {
             };
             let mut top_coll = None;
             let mut top_coll_at = -1;
+            // (An expression whose columns' collations conflict.)
+            let mut no_collation = false;
+            // The key's own, where the index has to name it: a call's, which one that names none isn't under.
+            let mut own_collation = None;
             let (key, key_ty) = if !e.name.is_empty() {
                 if t.column_index(&e.name).is_none() && is_system_column(&e.name) {
                     return Err(system_column_index());
@@ -782,7 +809,8 @@ impl Ddl<'_, '_> {
                 // A top-level COLLATE is the index column's collation (unless one is given).
                 while let Some(NodeEnum::CollateClause(c)) = inner(x) {
                     if top_coll.is_none() {
-                        top_coll = names(&c.collname).last().cloned();
+                        let cn = names(&c.collname);
+                        top_coll = crate::types::collation::named(&self.cat, self.search_path(), &cn)?.or_else(|| cn.last().cloned());
                         top_coll_at = c.location;
                     }
                     x = c.arg.as_deref().unwrap();
@@ -799,7 +827,12 @@ impl Ddl<'_, '_> {
                     if mentions_system_column(x, t) {
                         return Err(system_column_index());
                     }
-                    let bx = b.bind_over_table(&ta, x, Clause::IndexExpr)?;
+                    let (bx, derived) = b.bind_key(&ta, x, Clause::IndexExpr)?;
+                    no_collation = derived == KeyCollation::Conflict;
+                    own_collation = match derived {
+                        KeyCollation::Of(c) if crate::sql::paths::has_call_collation(&bx) => Some(c),
+                        _ => None,
+                    };
                     if bx.columns().into_iter().any(virtual_col) {
                         return Err(virtual_err(false));
                     }
@@ -815,10 +848,20 @@ impl Ddl<'_, '_> {
                     // (index_create's CheckAttributeType, under that name.)
                     check_column_type(&colname, &bx.ty())?;
                     name_parts.push(colname);
-                    (IndexKey::Expr(ast::deparse_expr(x)?), bx.ty())
+                    match self.key_column(&ta, x)? {
+                        Some(i) => (IndexKey::Column(i), t.columns[i].ty.clone()),
+                        None => (IndexKey::Expr(self.store_at(Place::Key(&ta), x)?), bx.ty()),
+                    }
                 }
             };
-            let collation = names(&e.collation).last().cloned().or(top_coll);
+            let written = names(&e.collation);
+            let collation = crate::types::collation::named(&self.cat, self.search_path(), &written)?
+                .or_else(|| written.last().cloned())
+                .or(top_coll);
+            if no_collation && collation.is_none() {
+                return Err(Error::new(code::INDETERMINATE_COLLATION, "could not determine which collation to use for index expression")
+                    .hint("Use the COLLATE clause to set the collation explicitly."));
+            }
             // (As an error names it: format_type_be of the column's, a domain by its name. Only
             // the operator class is looked up in the session's search path.)
             let shown_ty = |d: &Self, path: &[String]| {
@@ -855,6 +898,7 @@ impl Ddl<'_, '_> {
                     });
                 }
             }
+            let collation = collation.or(own_collation);
             let am = self
                 .cat
                 .access_method_by_name(method)
@@ -872,9 +916,7 @@ impl Ddl<'_, '_> {
                             ),
                         ));
                     };
-                    if !system::opclass_accepts(c.intype, &key_ty)
-                        && system::type_oid(&self.cat, &key_ty) != c.intype
-                    {
+                    if !self.cat.class_accepts(c.intype, &key_ty) {
                         return Err(Error::new(
                             code::DATATYPE_MISMATCH,
                             format!(
@@ -977,21 +1019,11 @@ impl Ddl<'_, '_> {
                         "functions in index predicate must be marked IMMUTABLE",
                     ));
                 }
-                Some(ast::deparse_expr(w)?)
+                Some(self.store_at(Place::Predicate(&ta), w)?)
             }
             None => None,
         };
-        // ChooseIndexColumnNames: a repeated name gets a number.
-        let mut names: Vec<String> = Vec::new();
-        for n in name_parts {
-            let mut cur = n.clone();
-            let mut i = 1;
-            while names.contains(&cur) {
-                cur = format!("{n}{i}");
-                i += 1;
-            }
-            names.push(cur);
-        }
+        let names = unlike(name_parts);
         Ok(IndexParts {
             columns,
             include,
@@ -1019,6 +1051,9 @@ impl Ddl<'_, '_> {
         match found {
             Some(Relation::Index(ix)) => {
                 use pb::AlterTableType as A;
+                if let Some(t) = self.cat.index_table(ix.table) {
+                    self.not_others(t.schema, "alter")?;
+                }
                 for c in &s.cmds {
                     let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
                         continue;
@@ -1195,6 +1230,7 @@ impl Ddl<'_, '_> {
         crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
         while self.moved_on() {
             drop(b);
+            self.ctx.check()?;
             self.refresh_catalog()?;
             b = self.binder();
             b.unplanned = true;
@@ -1334,7 +1370,9 @@ impl Ddl<'_, '_> {
                             return Err(Error::new(
                                 code::INVALID_TABLE_DEFINITION,
                                 format!(
-                                    "cannot change collation of view column \"{on}\" from \"{old}\" to \"{new}\""
+                                    "cannot change collation of view column \"{on}\" from \"{}\" to \"{}\"",
+                                    crate::types::collation::label(&old),
+                                    crate::types::collation::label(&new)
                                 ),
                             ));
                         }
@@ -1365,11 +1403,13 @@ impl Ddl<'_, '_> {
         }
         let oid = match oid {
             Some(o) => o,
-            None => self.cat.alloc_oid(),
+            None => {
+                self.no_type_named(schema, &name)?;
+                self.cat.alloc_oid()
+            }
         };
-        let deps = self.view_deps(q);
         let names: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
-        let query = self.normalized_view_query(q, &bq.cols, &names)?;
+        let query = self.store_view_query(q, &bq.cols, &names)?;
         let view = ViewDef {
             oid,
             schema,
@@ -1393,7 +1433,7 @@ impl Ddl<'_, '_> {
             materialized: false,
             check_option,
             storage: None,
-            deps,
+            old_deps: Vec::new(),
             // CREATE OR REPLACE keeps the row type and the rule.
             rowtype: self.cat.views.get(&oid).map_or(0, |v| v.rowtype),
             rowarray: self.cat.views.get(&oid).map_or(0, |v| v.rowarray),
@@ -1427,8 +1467,8 @@ impl Ddl<'_, '_> {
     /// automatically updatable (`view_query_is_auto_updatable`).
     fn check_option_allowed(&self, v: &ViewDef) -> Result<()> {
         let tmp = Arc::new(v.clone());
-        let mut b = crate::sql::binder::Binder::new(self.ctx, Vec::new());
-        if let Ok(Err((_, why))) = b.view_update_layer(&tmp, true, false, true) {
+        let layer = crate::sql::binder::only_looking(|| crate::sql::binder::Binder::new(self.ctx, Vec::new()).view_update_layer(&tmp, true, false, true));
+        if let Ok(Err((_, why))) = layer {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
                 "WITH CHECK OPTION is supported only on automatically updatable views",
@@ -1457,6 +1497,7 @@ impl Ddl<'_, '_> {
         )?;
         match found {
             Some(Relation::View(v)) => {
+                self.not_others(v.schema, "alter")?;
                 let word = word(&v);
                 let mut nv = (*v).clone();
                 for c in &s.cmds {
@@ -1575,11 +1616,16 @@ impl Ddl<'_, '_> {
                                     // Checked as the column's type takes it.
                                     let ty = nv.columns[i].1.clone();
                                     let mut b = self.binder();
+                                    b.unplanned = true;
                                     // (Cooked without the statement's text: errors carry no position.)
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default);
                                     let e = e.map_err(|e| super::table::default_error(e).without_position())?;
                                     b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name).map_err(Error::without_position)?;
-                                    Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?)
+                                    // (A NULL is no default: AddRelationNewConstraints.)
+                                    match inner(d) {
+                                        Some(NodeEnum::AConst(c)) if c.isnull => None,
+                                        _ => Some(self.store_at(Place::Default(&ty, &cmd.name), d)?),
+                                    }
                                 }
                                 None => None,
                             };
@@ -1758,18 +1804,15 @@ impl Ddl<'_, '_> {
         let rows: Vec<crate::exec::Row> = if s.skip_data {
             Vec::new()
         } else {
-            let mut node = ast::parse_stmt(&v.query)?;
-            let mut bq = self.binder().as_bound(|b| b.bind_statement(&node))?;
+            let mut bq = self.binder().bind_def(&v.query)?;
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
-            let v = v.oid;
+            let (v, query) = (v.oid, v.query.clone());
             bq = self.locked_query(bq, |me| {
                 // (Its text too: a column or table it reads may have another name by now.)
-                if let Some(v) = me.cat.views.get(&v) {
-                    node = ast::parse_stmt(&v.query)?;
-                }
-                me.binder().as_bound(|b| b.bind_statement(&node))
+                let now = me.cat.views.get(&v).map_or_else(|| query.clone(), |v| v.query.clone());
+                me.binder().bind_def(&now)
             })?;
             // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
             let index_mode = match s.concurrent {
@@ -1973,7 +2016,7 @@ impl Ddl<'_, '_> {
             .cat
             .views
             .values()
-            .filter(|v| v.deps.contains(&oid) && v.oid != oid)
+            .filter(|v| v.reads(oid) && v.oid != oid)
             .map(|v| v.oid)
             .collect();
         for u in users {
@@ -2033,6 +2076,7 @@ impl Ddl<'_, '_> {
                 format!("relation \"{name}\" already exists"),
             ));
         }
+        self.no_type_named(schema, &name)?;
         let mut sq = Sequence {
             oid: self.cat.alloc_oid(),
             schema,
@@ -2089,6 +2133,7 @@ impl Ddl<'_, '_> {
                 ));
             }
         };
+        self.not_others(q.schema, "alter")?;
         let q = self.lock_sequence(q.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         let mut nq = (*q).clone();
         for c in &s.cmds {
@@ -2162,6 +2207,7 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_owner(sq.owner, "sequence", &sq.name)?;
+        self.not_others(sq.schema, "access")?;
         // AlterSequence: SHARE ROW EXCLUSIVE (nextval's ROW EXCLUSIVE waits for it).
         let sq = self.lock_sequence(sq.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
         // An identity column's sequence (owned internally) can't be given another owner.
@@ -2726,6 +2772,16 @@ impl Ddl<'_, '_> {
         Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists{at}")))
     }
 
+    /// heap_create_with_catalog's look for a type called as relation `name`, which is to be made: a table and a view have a
+    /// type of the name. (An array type gives way, and a shell type isn't one yet.)
+    pub(super) fn no_type_named(&self, schema: u32, name: &str) -> Result<()> {
+        match self.cat.type_by_name(Some(schema), name, &[]) {
+            Some(t) if !self.cat.base_types.get(&t).is_some_and(|b| b.is_shell()) => Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists"))
+                .hint("A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.")),
+            _ => Ok(()),
+        }
+    }
+
     /// Schema and name for a new type; errors if a type of that name exists (a table's or a
     /// view's row type too: an index or a sequence has none).
     fn type_target(&mut self, list: &[pb::Node]) -> Result<(u32, String)> {
@@ -2913,9 +2969,8 @@ impl Ddl<'_, '_> {
                 "subtype_diff" => subdiff = Some(qualified()),
                 "canonical" => canonical = true,
                 "collation" => {
-                    let parts = qualified();
-                    self.search_path().may_name(&self.cat, &parts)?;
-                    collation = parts.last().cloned();
+                    let written = qualified();
+                    collation = crate::types::collation::named(&self.cat, self.search_path(), &written)?.or_else(|| written.last().cloned());
                 }
                 "multirange_type_name" => multi = Some(qualified()),
                 "subtype_opclass" => {
@@ -3025,10 +3080,14 @@ impl Ddl<'_, '_> {
             subdiff_fn,
             canonical: None,
             collation,
-            coll_def: crate::types::collation::static_by_oid(collation)
-                .is_none()
-                .then(|| crate::types::collation::def_by_oid(&self.cat, collation))
-                .flatten(),
+            // (A class in the order of the bytes: the bounds compare as under "C", whatever the collation is.)
+            coll_def: match self.cat.class_is_bytewise(subtype_opc) {
+                true => crate::types::collation::def_by_name(&self.cat, "C"),
+                false => crate::types::collation::static_by_oid(collation)
+                    .is_none()
+                    .then(|| crate::types::collation::def_by_oid(&self.cat, collation))
+                    .flatten(),
+            },
             ctors,
             fn_oids,
             subtype_domain,
@@ -3172,60 +3231,75 @@ impl Ddl<'_, '_> {
         Ok("ALTER TYPE".into())
     }
 
-    /// Stored enum values are labels: follow a RENAME VALUE.
+    /// Values of an enum are kept by their label: those in rows, partition bounds and statistics
+    /// follow a RENAME VALUE, wherever in a column's type the enum is.
     fn relabel_enum(&mut self, oid: u32, old: &str, new: &str) -> Result<()> {
-        let tables: Vec<Arc<Table>> = self.cat.tables.values().cloned().collect();
-        for t in tables {
-            let renamed = |v: &Value, ty: &DataType| crate::types::collation::labels::relabel(v, ty, oid, old, new);
-            // (A partition's bounds and a value an added column's older rows have are kept with
-            // the table.)
-            let mut t2 = (*t).clone();
-            let mut changed = false;
-            for c in t2.columns.iter_mut() {
-                if let Some(v) = c.missing.as_ref().and_then(|v| renamed(v, &c.ty)) {
-                    c.missing = Some(v);
-                    changed = true;
-                }
+        let to = Relabel { oid, old, new };
+        for t in self.cat.tables.values().cloned().collect::<Vec<_>>() {
+            if let Some(nt) = self.relabel_table(&t, &to)? {
+                self.cat.put_table(nt);
             }
-            let key: Vec<DataType> = (t.partbound.as_ref())
-                .and_then(|_| t.inherits.first())
-                .and_then(|p| self.cat.table(*p))
-                .and_then(|p| p.partkey.as_ref().map(|k| k.types()))
-                .unwrap_or_default();
-            if let Some(b) = &mut t2.partbound {
-                changed |= b.each_value(&mut |i, v| match key.get(i).and_then(|ty| renamed(v, ty)) {
-                    Some(n) => {
-                        *v = n;
-                        true
-                    }
-                    None => false,
-                });
+            self.relabel_stats(t.oid, &to)?;
+        }
+        for v in self.cat.views.values().filter(|v| v.storage.is_some()).cloned().collect::<Vec<_>>() {
+            if let Some(st) = &v.storage
+                && let Some(nt) = self.relabel_table(st, &to)?
+            {
+                self.cat.put_view(ViewDef { storage: Some(Arc::new(nt)), ..(*v).clone() });
             }
-            let t = if changed {
-                self.cat.put_table(t2);
-                match self.cat.table(t.oid) {
-                    Some(t) => t.clone(),
-                    None => continue,
-                }
-            } else {
-                t
-            };
-            let cols: Vec<usize> = (t.columns.iter().enumerate())
-                .filter(|(_, c)| c.ty.contains_enum(oid))
-                .map(|(i, _)| i)
-                .collect();
-            if cols.is_empty() || !self.has_rows(&t)? {
-                continue;
+            self.relabel_stats(v.oid, &to)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `t`, and `t` itself when its definition holds the label (its bound, a column's value
+    /// for the rows from before it).
+    fn relabel_table(&mut self, t: &Table, to: &Relabel) -> Result<Option<Table>> {
+        let mut nt = t.clone();
+        let mut changed = false;
+        // (Bounds go by the parent's key.)
+        let keys: Vec<DataType> = (t.inherits.first().and_then(|p| self.cat.tables.get(p)))
+            .and_then(|p| Some(p.partkey.as_ref()?.types()))
+            .unwrap_or_default();
+        if let Some(b) = &mut nt.partbound {
+            changed = b.each_value(&mut |i, v| keys.get(i).is_some_and(|ty| to.value(v, ty)));
+        }
+        for c in &mut nt.columns {
+            if let Some(v) = &mut c.missing {
+                changed |= to.value(v, &c.ty);
             }
-            self.rewrite(&t, &t, |mut r| {
+        }
+        let cols: Vec<usize> = (0..t.columns.len()).filter(|&i| !t.columns[i].dropped && to.within(&t.columns[i].ty)).collect();
+        if !cols.is_empty() && self.has_rows(t)? {
+            self.rewrite(t, &nt, |mut r| {
                 for &i in &cols {
-                    if let Some(v) = renamed(&r[i], &t.columns[i].ty) {
-                        r[i] = v;
-                    }
+                    to.value(&mut r[i], &t.columns[i].ty);
                 }
                 Ok(r)
             })?;
         }
+        Ok(changed.then_some(nt))
+    }
+
+    fn relabel_stats(&mut self, rel: u32, to: &Relabel) -> Result<()> {
+        let holds = |c: &crate::catalog::ColStats| c.slots.iter().any(|s| s.values.as_ref().is_some_and(|(ty, _)| to.within(ty)));
+        let Some(stats) = self.cat.colstats.get(&rel).filter(|s| s.iter().any(holds)) else { return Ok(()) };
+        let mut stats = (**stats).clone();
+        for slot in stats.iter_mut().flat_map(|c| &mut c.slots) {
+            let Some((ty, vals)) = &mut slot.values else { continue };
+            if !to.within(ty) {
+                continue;
+            }
+            for s in vals {
+                // (Read with the labels before: the statement's catalog.)
+                let mut v = crate::types::text::parse_value(s, ty, self.ctx.fmt())?;
+                if to.value(&mut v, ty) {
+                    *s = crate::types::text::format_value(&v, ty, self.ctx.fmt());
+                }
+            }
+            slot.parsed = Default::default();
+        }
+        self.cat.colstats.insert(rel, Arc::new(stats));
         Ok(())
     }
 
@@ -3263,6 +3337,7 @@ impl Ddl<'_, '_> {
             base: base.clone(),
             not_null: false,
             default: None,
+            default_text: None,
             checks: Vec::new(),
             owner: self.ctx.current_user(),
             not_null_name: None,
@@ -3277,19 +3352,23 @@ impl Ddl<'_, '_> {
         if let Some(bd) = base_domain.and_then(|o| self.cat.domains.get(&o).cloned()) {
             // A domain over a domain: its constraints apply too; its default is the start.
             d.parent = Some(bd.oid);
-            d.default = bd.default.clone();
+            // (A NULL there is no default to take.)
+            let null = |s: &crate::catalog::Def| matches!(ast::parse_expr(&s.sql).ok().as_ref().and_then(inner), Some(NodeEnum::AConst(c)) if c.isnull);
+            d.default = bd.default.clone().filter(|s| bd.over().is_some() || !null(s));
+            d.default_text = bd.default_text.clone().filter(|_| d.default.is_some());
             d.collation = bd.collation.clone();
         } else if let Some(ad) = base_domain.filter(|&o| {
             self.cat.domain_type(o).is_some_and(|(_, array)| array)
         }) {
             // Over an array of a domain: the elements are checked against it.
             d.base_domain = Some(ad);
+            d.collation = self.cat.typcollation(ad);
         }
         if let Some(cc) = &s.coll_clause {
             let cn = names(&cc.collname);
-            if crate::types::collation::resolve(&self.cat, self.search_path(), &cn)?.is_none() {
+            let Some(named) = crate::types::collation::named(&self.cat, self.search_path(), &cn)? else {
                 return Err(crate::types::collation::no_such_collation(&cn));
-            }
+            };
             if !base.collatable() {
                 return Err(with_pos(
                     Error::new(
@@ -3299,7 +3378,7 @@ impl Ddl<'_, '_> {
                     tn.location,
                 ));
             }
-            d.collation = cn.last().cloned();
+            d.collation = Some(named);
         }
         let mut b = self.binder();
         let (mut saw_null, mut saw_not_null, mut saw_default) = (false, false, false);
@@ -3327,7 +3406,7 @@ impl Ddl<'_, '_> {
                     saw_not_null = true;
                     d.not_null = true;
                     d.not_null_name = Some(if c.conname.is_empty() {
-                        format!("{name}_not_null")
+                        self.domain_constraint_name(&d, "not_null", |n| order.iter().any(|x| x == n))
                     } else {
                         c.conname.clone()
                     });
@@ -3345,9 +3424,14 @@ impl Ddl<'_, '_> {
                     }
                     saw_default = true;
                     let e = c.raw_expr.as_deref().unwrap();
+                    // (cookDefault doesn't simplify it: a value that doesn't fit fails when it is used.)
+                    b.unplanned = true;
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &base, base_domain, &name)?;
-                    d.default = Some(ast::deparse_expr(e)?);
+                    b.unplanned = false;
+                    let def = self.store_at(Place::Default(&base, &name), e)?;
+                    d.default_text = Some(crate::sql::ruleutils::def_text(self.ctx, Place::Default(&base, &name), &def, false)?);
+                    d.default = Some(def);
                 }
                 C::ConstrCheck => {
                     if c.is_no_inherit {
@@ -3358,14 +3442,7 @@ impl Ddl<'_, '_> {
                     }
                     let e = c.raw_expr.as_deref().unwrap();
                     let cname = if c.conname.is_empty() {
-                        let base_name = format!("{name}_check");
-                        let mut n = base_name.clone();
-                        let mut i = 1;
-                        while pending_checks.iter().any(|(x, _)| *x == n) {
-                            n = format!("{base_name}{i}");
-                            i += 1;
-                        }
-                        n
+                        self.domain_constraint_name(&d, "check", |n| order.iter().any(|x| x == n))
                     } else {
                         c.conname.clone()
                     };
@@ -3408,8 +3485,9 @@ impl Ddl<'_, '_> {
         }
         for (cname, e) in pending_checks {
             // (Parsed without the statement's text: errors carry no position.)
-            b.bind_domain_check(&e, &base).map_err(|e| e.without_position())?;
-            d.checks.push((cname, ast::deparse_expr(&e)?));
+            b.unplanned = true;
+            b.bind_domain_check(&e, &base, d.over()).map_err(|e| e.without_position())?;
+            d.checks.push((cname, self.store_at(Place::Domain(&base, d.over()), &e)?));
         }
         // Postgres makes the array type first, then the domain, then its constraints.
         d.array_oid = self.cat.alloc_oid();
@@ -3489,6 +3567,15 @@ impl Ddl<'_, '_> {
     /// The type a command on types names: any there is, a shell, a built-in, a row or an array type too. (`type_oid` alone
     /// takes `t[]` for `t`: DROP TYPE t[] dropped t.)
     pub(super) fn type_named(&self, tn: &pb::TypeName) -> Result<u32> {
+        // (`"boolean"`, `"character varying"`, quoted: words of the grammar, which makes pg_catalog.bool of them unquoted, and no type's name.
+        // `"char"` is one, another than char.)
+        if let [name] = &names(&tn.names)[..]
+            && name != "char"
+            && crate::types::DataType::from_name(name).is_some_and(|t| t.typname() != *name)
+            && self.cat.type_by_name(None, name, self.search_path()).is_none_or(|o| o < crate::catalog::FIRST_USER_OID)
+        {
+            return Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn))));
+        }
         if let [name] = &names(&tn.names)[..]
             && let Some(first) = self.shadowing(name)
         {
@@ -3548,7 +3635,7 @@ impl Ddl<'_, '_> {
             n
         };
         let mut args = Vec::new();
-        let mut defaults: Vec<Option<String>> = Vec::new();
+        let mut defaults: Vec<Option<crate::catalog::Def>> = Vec::new();
         let mut outs: Vec<(String, DataType)> = Vec::new();
         let mut table_cols = false;
         let mut modes = Vec::new();
@@ -3707,7 +3794,9 @@ impl Ddl<'_, '_> {
                     }
                     match fp.defexpr.as_deref() {
                         Some(d) => {
+                            // (A default isn't simplified until a call uses it.)
                             let mut b = self.binder();
+                            b.unplanned = true;
                             let e = b.bind_scalar(d, Clause::Default)?;
                             b.coerce_assign(e, &ty, &fp.name)?;
                             // Kept as Postgres prints the stored expression (coerced to the
@@ -3719,10 +3808,8 @@ impl Ddl<'_, '_> {
                                 .and_then(|e| b.coerce_assign(e, &ty, &fp.name))
                                 .ok()
                                 .and_then(|e| crate::sql::ruleutils::deparse(&e, &[], self.ctx, false));
-                            defaults.push(Some(match shown {
-                                Some(t) => t,
-                                None => ast::deparse_expr(d)?,
-                            }));
+                            let shown = shown.map_or(Written::Tree(d), Written::Printed);
+                            defaults.push(Some(self.store_at(Place::Default(&ty, &fp.name), shown)?));
                         }
                         None if defaults.iter().any(Option::is_some) => {
                             return Err(with_pos(
@@ -4192,6 +4279,7 @@ impl Ddl<'_, '_> {
                 .as_deref()
                 .map(atomic_returns)
                 .unwrap_or_default(),
+            uses: Default::default(),
             probin,
             support,
             window: def_elems(&s.options).any(|d| {
@@ -4199,6 +4287,7 @@ impl Ddl<'_, '_> {
                     && d.arg.as_deref().and_then(crate::sql::binder::ast::ival) != Some(0)
             }),
             trftypes: Vec::new(),
+            body_at: 0,
         };
         let f = match transform {
             Some(d) => Function {
@@ -4210,28 +4299,26 @@ impl Ddl<'_, '_> {
         // A BEGIN ATOMIC body is analyzed as it is parsed; a string body by the language's
         // validator, once the function is in place (ProcedureCreate), so it may call itself.
         let atomic = s.sql_body.is_some();
-        if atomic {
-            self.validate_function(&f, true, shape)?;
-        }
-        // A SQL-standard body names its objects for good (prosqlbody holds their oids).
-        let f = self.qualified_body(f)?;
+        // (It names its objects for good: prosqlbody holds their oids.)
+        let f = if atomic {
+            self.check_sql_function(&f)?;
+            self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_body(f)))?
+        } else {
+            f
+        };
         self.store_function(s, f, tag, (!atomic).then_some(shape))
     }
 
     /// The language validator's checks of a new function's body (with check_function_bodies),
     /// run with the function's SET clauses in effect as Postgres has them (ProcedureCreate):
     /// its search_path resolves names in the body, and `SET check_function_bodies = off`
-    /// skips the checks. A BEGIN ATOMIC body is analyzed with the settings as they are,
-    /// always.
+    /// skips the checks. (A BEGIN ATOMIC body is analyzed with the settings as they are,
+    /// always: `check_sql_function`.)
     fn validate_function(
         &self,
         f: &Function,
-        atomic: bool,
         shape: Option<crate::plpgsql::parse::Shape>,
     ) -> Result<()> {
-        if atomic {
-            return self.check_sql_function(f);
-        }
         let off = |d: &Ddl| {
             matches!(
                 d.ctx
@@ -4268,13 +4355,14 @@ impl Ddl<'_, '_> {
 
     /// `fmgr_sql_validator`: a new SQL function's statements parsed and analyzed (with
     /// polymorphic arguments, only parsed), and its final statement checked against what it
-    /// returns (`check_sql_fn_retval`).
+    /// returns (`check_sql_fn_retval`). A SQL-standard body is as written here, not yet stored.
     fn check_sql_function(&self, f: &Function) -> Result<()> {
         use crate::sql::binder::ast::returning;
         let frame = crate::sql::binder::sql_fn_frame(f, crate::error::SqlFnAt::Checked);
         let at = |e: Error, off: usize| self.transpose_body(e, &f.body, off);
         self.ctx.sess.framed(frame, |_| {
-            let stmts = crate::sql::parse::parse_body(f);
+            let written = f.sql_body.is_some();
+            let stmts = if written { crate::sql::parse::parse(&f.body) } else { crate::sql::parse::parse_body(f) };
             for w in crate::sql::scs::take_warnings() {
                 self.ctx.notice(at(w, 0));
             }
@@ -4331,6 +4419,7 @@ impl Ddl<'_, '_> {
                     let text = crate::sql::parse::stmt_text(&f.body, raw)
                         .trim_end_matches(';')
                         .to_string();
+                    let own = if written { Some(ast::parse_written_stmt(&text)?) } else { None };
                     let one = Function {
                         body: text,
                         config: Vec::new(),
@@ -4344,9 +4433,12 @@ impl Ddl<'_, '_> {
                         .collect();
                     // As parse analysis sees it: nothing folded, no function inlined.
                     let mut b = crate::sql::binder::Binder::new(self.ctx, Vec::new());
-                    b.deparse = true;
-                    b.creating = true;
-                    let (_, c) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &args))
+                    // (Its own names, which have no table yet: found by the path.)
+                    (b.deparse, b.body_here, b.creating) = (true, true, true);
+                    let (_, c) = crate::sql::scs::quietly(|| match &own {
+                        Some(n) => b.bind_written_body(&one, n, &args),
+                        None => b.bind_user_body(&one, &args),
+                    })
                         .map_err(|e| at(e, crate::sql::parse::stmt_offset(&f.body, raw)))?;
                     cols = Some(c);
                 }
@@ -4513,7 +4605,7 @@ impl Ddl<'_, '_> {
         self.cat.functions.insert(func.oid, func.clone());
         self.save()?;
         if let Some(shape) = validate {
-            self.validate_function(&func, false, shape)?;
+            self.validate_function(&func, shape)?;
         }
         Ok(tag.into())
     }
@@ -6085,6 +6177,8 @@ impl Ddl<'_, '_> {
 
     /// Drop an index and the partitions' indexes attached to it.
     pub(super) fn drop_index_tree(&mut self, ix: &crate::catalog::Index) -> Result<()> {
+        // (Who changes the table has its indexes open.)
+        self.ctx.sess.check_no_use(crate::session::state::Use::has_indexes, ix.table, "DROP INDEX", &ix.name)?;
         let children: Vec<Arc<crate::catalog::Index>> = self
             .cat
             .indexes
@@ -6153,7 +6247,7 @@ impl Ddl<'_, '_> {
             for v in cat
                 .views
                 .values()
-                .filter(|v| v.deps.contains(&oid) && v.oid != oid)
+                .filter(|v| v.reads(oid) && v.oid != oid)
             {
                 out.push((v.oid, Dep::View(v.oid)));
             }
@@ -6499,76 +6593,82 @@ impl Ddl<'_, '_> {
         use crate::catalog::depend::{self, Report};
         let internal = matches!(how, Deletion::Internal { .. });
         let keep_extensions = matches!(how, Deletion::Internal { keep_extensions: true });
-        // (A copy nothing changes: its lookups may hash.)
-        let cat = {
-            let mut c = self.cat.clone();
-            c.freeze();
-            Arc::new(c)
-        };
-        let sp = self.search_path().to_vec();
-        let required = |r: depend::Required| {
-            let other = depend::describe(&cat, &sp, r.owner).unwrap_or_default();
+        let required = |cat: &Arc<crate::catalog::Catalog>, sp: &[String], r: depend::Required| {
+            let other = depend::describe(cat, sp, r.owner).unwrap_or_default();
             Error::new(
                 code::DEPENDENT_OBJECTS_STILL_EXIST,
                 format!(
                     "cannot drop {} because {other} requires it",
-                    depend::describe(&cat, &sp, r.obj).unwrap_or_default()
+                    depend::describe(cat, sp, r.obj).unwrap_or_default()
                 ),
             )
             .hint(format!("You can drop {other} instead."))
             .routine_at(r.at.0, r.at.1)
         };
-        let targets = {
-            // Only the dependencies of what may depend on the objects the walk reaches are
-            // derived (`depend::scoped_dependents`), when it can tell; otherwise the whole
-            // catalog's.
-            let scoped = depend::scoped_dependents(self.ctx, &cat, roots, keep_extensions).map(Ok);
-            let full = || {
-                let deps = depend::depends(self.ctx, &cat);
-                depend::find_dependents(&cat, &deps, roots, keep_extensions)
+        let (cat, sp, targets) = loop {
+            // (A copy nothing changes: its lookups may hash.)
+            let cat = {
+                let mut c = self.cat.clone();
+                c.freeze();
+                Arc::new(c)
             };
-            #[cfg(debug_assertions)]
-            if let Some(Ok(t)) = &scoped {
-                let key = |t: &[depend::Target]| -> Vec<(depend::Addr, u16, Option<depend::Addr>)> {
-                    t.iter().map(|x| (x.obj, x.flags, x.dependee)).collect()
+            let sp = self.search_path().to_vec();
+            let targets = {
+                // Only the dependencies of what may depend on the objects the walk reaches are
+                // derived (`depend::scoped_dependents`), when it can tell; otherwise the whole
+                // catalog's.
+                let scoped = depend::scoped_dependents(self.ctx, &cat, roots, keep_extensions).map(Ok);
+                let full = || {
+                    let deps = depend::depends(self.ctx, &cat);
+                    depend::find_dependents(&cat, &deps, roots, keep_extensions)
                 };
-                let f = full().ok().unwrap_or_default();
-                debug_assert_eq!(key(t), key(&f), "a scoped DROP's dependents");
+                #[cfg(debug_assertions)]
+                if let Some(Ok(t)) = &scoped {
+                    let key = |t: &[depend::Target]| -> Vec<(depend::Addr, u16, Option<depend::Addr>)> {
+                        t.iter().map(|x| (x.obj, x.flags, x.dependee)).collect()
+                    };
+                    let f = full().ok().unwrap_or_default();
+                    debug_assert_eq!(key(t), key(&f), "a scoped DROP's dependents");
+                }
+                match scoped {
+                    Some(t) => t,
+                    None => full(),
+                }
+                .map_err(|r| required(&cat, &sp, r))?
+            };
+            // AcquireDeletionLock of each relation the walk found (the roots are locked already), in the
+            // order it came upon them, before what deleting the others locks; then the walk again if
+            // others committed DDL while one was waited for.
+            let mut rels: Vec<&depend::Target> =
+                targets.iter().filter(|t| t.obj.0 == depend::REL && !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
+            rels.sort_by_key(|t| t.met);
+            for t in rels {
+                self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
             }
-            match scoped {
-                Some(t) => t,
-                None => full(),
-            }
-            .map_err(required)?
-        };
-        // AcquireDeletionLock of each relation the walk found (the roots are locked already), in the
-        // order it came upon them, before what deleting the others locks; then the walk again if
-        // others committed DDL while one was waited for.
-        let mut rels: Vec<&depend::Target> =
-            targets.iter().filter(|t| t.obj.0 == depend::REL && !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
-        rels.sort_by_key(|t| t.met);
-        for t in rels {
-            self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
-        }
-        for t in &targets {
-            let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
-            for (rel, mode) in deletion_locks(&cat, t.obj) {
-                if !(root && rel == t.obj.1) {
-                    self.note_lock_ok(rel, mode)?;
+            for t in &targets {
+                let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
+                for (rel, mode) in deletion_locks(&cat, t.obj) {
+                    if !(root && rel == t.obj.1) {
+                        self.note_lock_ok(rel, mode)?;
+                    }
                 }
             }
-        }
-        if self.moved_on() {
+            if !self.moved_on() {
+                break (cat, sp, targets);
+            }
+            // (What the server deletes by itself goes on: a session that ends has no one to tell.)
+            if !internal {
+                self.ctx.check()?;
+            }
             self.refresh_catalog()?;
-            return self.drop_objects_as(roots, cascade, how);
-        }
+        };
         let more = |n: usize| match n {
             0 => String::new(),
             1 => "\nand 1 other object (see server log for list)".to_string(),
             n => format!("\nand {n} other objects (see server log for list)"),
         };
         match depend::report(&cat, &sp, &targets, cascade) {
-            Report::Required(r) => return Err(required(r)),
+            Report::Required(r) => return Err(required(&cat, &sp, r)),
             Report::Restricted(lines, n) => {
                 let what = match roots {
                     [one] => format!(
@@ -6602,6 +6702,12 @@ impl Ddl<'_, '_> {
                 }
             },
         }
+        // (heap_drop_with_catalog's CheckTableNotInUse of each table that goes, a partition with its parent.)
+        for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
+            if let Some(table) = cat.tables.get(&t.obj.1) {
+                self.not_in_use(table.oid, "DROP TABLE", &table.name)?;
+            }
+        }
         let whole = Deleted {
             whole: targets
                 .iter()
@@ -6613,14 +6719,14 @@ impl Ddl<'_, '_> {
             before: cat.clone(),
             concurrently: matches!(how, Deletion::Concurrently),
         };
-        if internal {
-            // heap_drop_with_catalog's CheckTableNotInUse (an open cursor reads the table, say).
-            for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
-                if let Some(t) = cat.tables.get(&t.obj.1) {
-                    self.ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
-                }
+        // heap_drop_with_catalog's CheckTableNotInUse, of each table that goes (an open cursor reads it, say),
+        // of what goes with the roots too: a parent's partitions, a schema's tables.
+        for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
+            if let Some(t) = cat.tables.get(&t.obj.1) {
+                self.not_in_use(t.oid, "DROP TABLE", &t.name)?;
             }
-        } else {
+        }
+        if !internal {
             // What sql_drop event triggers will see.
             super::event_trigger::note_dropped(
                 &cat,
@@ -6662,6 +6768,14 @@ impl Ddl<'_, '_> {
                 }
                 None => self.delete_object(t.obj, &whole)?,
             }
+        }
+        // (Columns that went, of whatever's sake, a child's among them: the lists of column names in what is left lose them.)
+        let gone: Vec<super::stored::Change> = (targets.iter())
+            .filter(|t| t.obj.0 == depend::REL && t.obj.2 > 0 && self.cat.tables.contains_key(&t.obj.1))
+            .map(|t| super::stored::Change::DropColumn(t.obj.1, t.obj.2 as i16))
+            .collect();
+        if !gone.is_empty() {
+            self.follow_renames(&cat, &gone)?;
         }
         Ok(())
     }
@@ -6782,6 +6896,14 @@ impl Ddl<'_, '_> {
                 }
             }
             ATTRDEF => {
+                let on_view = self.cat.views.values().find(|v| v.default_oids.contains(&oid)).cloned();
+                if let Some(v) = on_view {
+                    let mut v = (*v).clone();
+                    for (i, _) in v.default_oids.clone().iter().enumerate().filter(|(_, o)| **o == oid) {
+                        (v.defaults[i], v.default_oids[i]) = (None, 0);
+                    }
+                    self.cat.put_view(v);
+                }
                 let owners = whole.def_owners(oid);
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(
@@ -7553,4 +7675,19 @@ impl Deleted {
             (cons, defs)
         })
     }
+}
+
+/// ChooseIndexColumnNames: a repeated name gets a number.
+pub(super) fn unlike(parts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for n in parts {
+        let mut cur = n.clone();
+        let mut i = 1;
+        while names.contains(&cur) {
+            cur = format!("{n}{i}");
+            i += 1;
+        }
+        names.push(cur);
+    }
+    names
 }

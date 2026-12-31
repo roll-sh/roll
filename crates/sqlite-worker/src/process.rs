@@ -463,6 +463,11 @@ impl Worker {
         self.worked.lock().had
     }
 
+    /// Whether it's known which process it is, or never will be. Until then [`Self::stand`] can't stop it.
+    pub fn known(&self) -> bool {
+        self.worked.lock().clock.is_some() || self.nursery.hear().ended
+    }
+
     /// Whether it stands still from now on: nothing of it computes then, and what it's sent waits.
     pub fn stand(&self, still: bool) {
         let mut w = self.worked.lock();
@@ -647,6 +652,45 @@ mod tests {
             let database = (node / 4).max(128);
             (node, Room::of(Share { node: node * MB, owner: (node / 2).max(database) * MB, database: database * MB }))
         })
+    }
+
+    /// On a busy machine a worker can have answered its first statement before its nursery, which the test is here, says which process
+    /// it is. It stands still all the same as soon as that is known, and goes on with the next statement.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_worker_whose_process_is_known_late_stands_still_too() {
+        use crate::turns::Working;
+        use std::io::Write;
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let still = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") T ");
+        let becomes = async |then: bool| {
+            let began = Instant::now();
+            while still() != then {
+                assert!(began.elapsed() < Duration::from_secs(10), "standing still: {}", still());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let ((orders, mut says), (to_worker, mut worker_says)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+        let nursery = Arc::new(Nursery { orders, pid, child: None, running: Arc::default(), processes: Mutex::default() });
+        let worker = Arc::new(Worker {
+            id: 1, orders: to_worker, nursery, dead: AtomicBool::new(false), slot: None, worked: Mutex::default(), at_work: Mutex::default(),
+            awaken: Arc::default(), seats: Seats::new(Cores::new(1)), tell: None,
+        });
+        let statement = |request| Working::new(&worker, 1, request, Instant::now() + Duration::from_secs(60), Duration::ZERO, || Box::new(|| None));
+        worker_says.write_all(&control::began(0)).unwrap();
+        drop(statement(1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!still());
+        says.write_all(&control::forked(1, pid)).unwrap();
+        becomes(true).await;
+        let next = statement(2);
+        becomes(false).await;
+        drop(next);
+        becomes(true).await;
+        worker.kill();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

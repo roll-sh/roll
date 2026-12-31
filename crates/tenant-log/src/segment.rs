@@ -11,7 +11,8 @@
 //! taken over from the log's writer. An entry without frames says that the tenant's manifest is about
 //! to name this log. Notes tell garbage collection what changed.
 
-use crate::{Frame, Lsn};
+use crate::manifest::{Versioned, known};
+use crate::{Frame, Lsn, Newer};
 use anyhow::{Context, bail, ensure};
 use bytes::{Buf, BufMut, Bytes};
 use pg_storage::Objects;
@@ -21,6 +22,8 @@ use std::sync::Arc;
 
 /// Read of a segment at first: its header, and all of a small one.
 const HEAD: u64 = 64 << 10;
+/// Its last character is the version. Fences keep this one for ever, whatever else gets another: a fence has to stop owners of every
+/// release there was (docs/databases/README.md, "What a release may write"). Their two fields stay as they are too, also in an index.
 const MAGIC: &[u8; 4] = b"TLS1";
 /// Small tenants share a chunk until it holds this much.
 const CHUNK: usize = 64 << 10;
@@ -131,6 +134,9 @@ pub struct Header {
 /// it was written are left out: nothing of theirs is in the log any more.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Index {
+    /// [`crate::manifest::KNOWS`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
     pub entries: Vec<(u64, Entry)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<(u64, Fence)>,
@@ -185,6 +191,17 @@ pub fn pack_json(v: &impl Serialize) -> anyhow::Result<Bytes> {
     Ok(pack(&serde_json::to_vec(v)?)?.into())
 }
 
+impl Versioned for Index {
+    fn version(&self) -> Option<u32> {
+        self.v
+    }
+}
+
+/// An index, whose bytes these are.
+pub fn unpack_index(packed: &[u8]) -> anyhow::Result<Index> {
+    known(|| "an index of the log".into(), &unpack(packed, MAX_JSON)?)
+}
+
 pub fn unpack_json<T: for<'a> Deserialize<'a>>(packed: &[u8]) -> anyhow::Result<T> {
     Ok(serde_json::from_slice(&unpack(packed, MAX_JSON)?)?)
 }
@@ -225,10 +242,16 @@ pub fn encode(batches: &[Batch], notes: &[Note]) -> anyhow::Result<(Bytes, Vec<E
         Ok(())
     };
     for b in batches {
+        // A large one is a chunk by itself, whatever came before it: whoever reads a small one back gets all of its chunk.
+        let alone = b.raw.len() >= CHUNK;
+        if alone && !open.is_empty() {
+            finish(&open, &mut entries[of_open..])?;
+            open.clear();
+            of_open = entries.len();
+        }
         let at = Span { offset: 0, packed: 0, raw: 0, start: open.len() as u64, len: b.raw.len() as u64 };
         entries.push(Entry { tenant: b.id.to_string(), epoch: b.epoch, first: b.first, last: b.last, ms: b.ms, at });
-        // One that is a chunk by itself isn't copied.
-        let alone = open.is_empty() && b.raw.len() >= CHUNK;
+        // (It isn't copied.)
         if !alone {
             open.extend_from_slice(&b.raw);
         }
@@ -253,6 +276,9 @@ pub fn encode(batches: &[Batch], notes: &[Note]) -> anyhow::Result<(Bytes, Vec<E
 /// The header at the start of a segment, its offsets made absolute, or how many of the segment's
 /// bytes are needed to read it.
 pub fn decode_header(data: &[u8]) -> anyhow::Result<Result<Header, u64>> {
+    if let [b'T', b'L', b'S', v @ b'2'..=b'9', ..] = data {
+        Newer::check("a segment of the log", Some(u32::from(v - b'0')), 1)?;
+    }
     if data.len() < 8 || &data[..4] != MAGIC {
         bail!("not a segment of the log");
     }
@@ -286,4 +312,36 @@ pub async fn read_header(objects: &Objects, key: &str) -> anyhow::Result<(Header
         }
     };
     Ok((header, (data.len() as u64 == size).then_some(data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small batches lie in chunks of their own, also between large ones, and each entry leads to its own frames.
+    #[test]
+    fn a_small_batch_is_read_without_a_large_one() {
+        let batch = |n: u64, bytes: usize| {
+            // (Nothing that packs.)
+            let mut x = n + 1;
+            let noise = std::iter::repeat_with(|| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                (x >> 56) as u8
+            });
+            Batch { id: format!("kv/{n}").into(), handle: 1, epoch: 1, first: 1, last: (bytes > 0) as u64, ms: 0, raw: noise.take(bytes).collect::<Vec<_>>().into() }
+        };
+        let large = 1 << 20;
+        // One without frames says where a tenant is: it needs none of the segment's.
+        for sizes in [vec![400, large, 500], vec![400, 500, large, large, 600], vec![0, large, 400], vec![400, 0, large], vec![large, 0], vec![CHUNK - 1, CHUNK, 1]] {
+            let batches: Vec<_> = sizes.iter().enumerate().map(|(n, b)| batch(n as u64, *b)).collect();
+            let (data, entries) = encode(&batches, &[]).unwrap();
+            assert_eq!(decode_header(&data).unwrap().unwrap().entries.len(), sizes.len());
+            for (b, e) in batches.iter().zip(&entries) {
+                let packed = &data[e.at.offset as usize..(e.at.offset + e.at.packed) as usize];
+                assert_eq!(e.at.cut(packed).unwrap(), b.raw, "{sizes:?}");
+                let most = if b.raw.len() < CHUNK { 2 * CHUNK } else { b.raw.len() };
+                assert!(b.raw.is_empty() || e.at.raw <= most as u64, "{sizes:?}: {} bytes to read {}", e.at.raw, b.raw.len());
+            }
+        }
+    }
 }

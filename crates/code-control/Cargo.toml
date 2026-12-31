@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+budget = { path = "../budget" }
 ci-watch.workspace = true
 # GitHub Actions jobs on roll's machines: their cache, and GitHub's runner scale sets.
 ci-cache.workspace = true
@@ -87,5 +88,6 @@ object_store.workspace = true
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tracing-subscriber.workspace = true

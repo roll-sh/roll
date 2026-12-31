@@ -128,7 +128,8 @@ pub struct CutOff {
     pub skipped: Vec<Skipped>,
     /// Identities disabled now.
     pub identities: Vec<Cut>,
-    /// Live logins of the identities that reach it, revoked.
+    /// Logins of the identities that reach it, revoked: the live ones, and those that ran out in
+    /// the last hour ([`crate::identities::logins_to_end`]).
     pub logins: usize,
     /// How many calls to roll-access the tokens and logins took (at most 500 grants a call).
     pub batches: usize,
@@ -246,7 +247,7 @@ impl Secrets {
                     disabled.push(id.to_string());
                 }
                 // Already disabled or not: a login a first call couldn't revoke goes now.
-                logins.extend(c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get::<_, String>(0))?);
+                logins.extend(crate::identities::logins_to_end(c, crate::identities::Of::Identity(id), now)?.0);
             }
             let mut expired = vec![];
             for id in &share_ids {

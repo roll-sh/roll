@@ -1,0 +1,31 @@
+> set search_path = re
+
+> set enable_seqscan = off
+
+> select a from i where f(a) = 200
+2
+> select count(*) from i where f(a) > 5
+20
+> select a from u where f(a) = 200
+2
+> insert into u values (3)
+ERROR: duplicate key value violates unique constraint "u1"
+> select a from o where a @+ 0 = 200
+2
+> select a from p where f(a) = 200
+2
+> select count(*) from p
+5
+> select relname, (select def from pg_get_indexdef(c.oid) def) from pg_class c where relname in ('i1', 'o1', 'rn1') order by 1
+i1|CREATE INDEX i1 ON re.i USING btree (f(a))
+o1|CREATE INDEX o1 ON re.o USING btree (((a @+ 0)))
+rn1|CREATE INDEX rn1 ON re.rn USING btree (n9(a))
+> select a from rn where n9(a) = 200
+2
+> reset enable_seqscan
+
+> update g set a = a returning w
+300
+> select conname, convalidated from pg_constraint where conname in ('breaks', 'holds') order by 1
+breaks|f
+holds|t

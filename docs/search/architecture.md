@@ -1202,7 +1202,9 @@ isn't behind the NLB there. A deployment that puts the REST port itself behind a
 sets `--search-proxy-protocol` for an NLB or HAProxy. Behind an HTTP proxy that writes the
 client's address, it names that header with the proxy's addresses as trusted: for Cloudflare,
 `--search-client-ip-header CF-Connecting-IP --search-trusted-proxies <cloudflare.com/ips>`, with
-the PROXY header first when an NLB sits between them.
+the PROXY header first when an NLB sits between them. Without it, all clients behind such a proxy
+share its few addresses, and with them what counts by address: a few wrong passwords of one client
+keep the others' first sign-ins waiting too.
 
 **What an owner must allow.** Anything that uses the cluster over its endpoint is a client like
 any other, and roll apps' instances and roll previews' services are no exception. They connect

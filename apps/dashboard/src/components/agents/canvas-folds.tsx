@@ -1,6 +1,6 @@
 /**
- * What the canvas folded and how to get at it (`foldQuiet` in lib/agents-graph.ts): the fold cards
- * (`folded-threads.tsx`) and the project cards (`nodes.tsx`) read it.
+ * What the canvas folded and how to get at it (`foldQuiet` and `foldMachines` in
+ * lib/agents-graph.ts): the fold cards (`folded-threads.tsx`, `folded-machines.tsx`) and the project cards (`nodes.tsx`) read it.
  */
 
 import { createContext, useContext, type ReactNode } from "react";
@@ -9,6 +9,8 @@ import type { Fold } from "@/lib/agents-graph";
 export interface CanvasFolds {
   /** Per container key (`p:…` in the overview, `g:…` inside a project), what it folded. */
   folded: ReadonlyMap<string, Fold>;
+  /** The sandboxes with nothing on them, in one card (`foldMachines`). */
+  machines?: readonly string[];
   /** Show a container's folded threads on the canvas, or fold them again. */
   toggle: (container: string) => void;
   /** Go into a project's space (absent: a read-only canvas). */

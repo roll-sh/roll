@@ -137,7 +137,7 @@ impl PgMeta {
                    INSERT INTO mq.mq_meta_log (version, kind, key, value)
                    SELECT $4::bigint - 1 + row_number() OVER (ORDER BY kind, key), kind, key, NULL FROM gone RETURNING version)
                  SELECT max(version) FROM log",
-                &[&row, &vhost, &name, &v],
+                &[&row, &mq_core::meta::key_part(vhost), &mq_core::meta::key_part(name), &v],
             )
             .await?
             .get(0);
@@ -306,7 +306,7 @@ impl MetaStore for PgMeta {
     async fn list_vhost(&self, kind: &str, vhost: &str) -> anyhow::Result<Vec<(String, Value)>> {
         // Matches the `mq_meta_vhost` index; unlike a key range it doesn't depend on collation.
         let c = self.client().await?;
-        let rows = self.answer(WORKS_WITHIN, c.query("SELECT key, value FROM mq.mq_meta WHERE kind = $1 AND split_part(key, E'\\x1f', 1) = $2 ORDER BY key", &[&kind, &vhost])).await?;
+        let rows = self.answer(WORKS_WITHIN, c.query("SELECT key, value FROM mq.mq_meta WHERE kind = $1 AND split_part(key, E'\\x1f', 1) = $2 ORDER BY key", &[&kind, &mq_core::meta::key_part(vhost)])).await?;
         Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 

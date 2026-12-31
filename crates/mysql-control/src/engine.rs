@@ -2,7 +2,7 @@
 //! mysql-engine. A database is opened by its first use and let go a few seconds after its last.
 
 use crate::users::{self, Login, Users};
-use crate::{PRODUCT, SCHEMA, console};
+use crate::{PRODUCT, SCHEMA, console, held};
 use crate::sql::{Answer, Query};
 use budget::Who;
 use budget::cores::Tells;
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use roll_cluster::Cluster;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tenant_control::{Catalog, Closed, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count, lease_key};
@@ -39,6 +39,8 @@ pub struct Engine {
     users: Users,
     pays: Pays,
     rooms: Rooms,
+    /// [`MAX_QUERIES`], but in tests.
+    queries: Arc<AtomicUsize>,
     opened: Opened,
     cluster: Leases,
 }
@@ -50,7 +52,8 @@ pub struct Signals {
     pub told: mysql_server::Told,
     /// Databases that are loaded.
     pub open: usize,
-    /// Of what their clients may hold of the node's memory, in percent.
+    /// Of what their clients may hold of the node's memory, in percent, without what is kept only to spare: that goes before anybody
+    /// is refused.
     pub memory: usize,
     /// Of what commits may take until they are in tables, in percent.
     pub unflushed: usize,
@@ -86,8 +89,9 @@ impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
         let (pays, rooms, opened, cluster) = (Pays::default(), Rooms::default(), Opened::default(), Leases::default());
-        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), rooms: rooms.clone(), opened: opened.clone(), cluster: cluster.clone() };
-        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, rooms, opened, cluster })
+        let queries = Arc::new(AtomicUsize::new(MAX_QUERIES));
+        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), rooms: rooms.clone(), queries: queries.clone(), opened: opened.clone(), cluster: cluster.clone() };
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, rooms, queries, opened, cluster })
     }
 
     /// Whose part of the node's memory a database's connections and statements take. Set once.
@@ -100,9 +104,22 @@ impl Engine {
         let _ = self.rooms.set(Box::new(f));
     }
 
+    /// So many queries over HTTP at a time for each database that is opened from now on, instead of the usual 500: a test fills them all.
+    pub fn queries_at_a_time(&self, most: usize) {
+        self.queries.store(most, Ordering::Relaxed);
+    }
+
+    /// Whose part of the node a database takes.
+    fn who(&self, id: &str) -> Who {
+        self.pays.get().map(|f| f(id)).map_or_else(|| Who::new(id, id), |p| Who::new(&p.account, id).with_percent(p.percent))
+    }
+
     /// What whoever runs roll hears of (docs/databases/README.md, "What to watch").
     pub fn signals(&self) -> Signals {
-        let part = |b: &budget::Budget| b.held() * 100 / b.share().node.max(1);
+        let part = |b: &Arc<budget::Budget>| {
+            let idle = b.spare().saturating_sub(b.nothing(&budget::Who::new("", "")).spare_in_use().node);
+            b.held().saturating_sub(idle) * 100 / b.share().node.max(1)
+        };
         Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed) }
     }
 
@@ -133,7 +150,7 @@ struct Logins {
 impl mysql_server::Catalog for Logins {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
         Box::pin(async move {
-            let Some((_, logins)) = self.users.records(db, user)? else { return Ok(Known::default()) };
+            let Some(logins) = self.users.records(db, user)? else { return Ok(Known::default()) };
             Ok(Known { logins, max_connections: MAX_CONNECTIONS })
         })
     }
@@ -152,6 +169,7 @@ pub struct Stored {
     users: Users,
     pays: Pays,
     rooms: Rooms,
+    queries: Arc<AtomicUsize>,
     opened: Opened,
     cluster: Leases,
 }
@@ -187,7 +205,7 @@ impl mysql_server::Engine for Stored {
             let (usage, id) = (self.usage.clone(), id.to_string());
             Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
         };
-        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(MAX_QUERIES)), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
+        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
@@ -200,6 +218,10 @@ impl mysql_server::Engine for Stored {
                 true
             }
         }
+    }
+
+    fn fits(&self, state: &[u8]) -> std::result::Result<(), String> {
+        mysql_server::fits(state)
     }
 }
 
@@ -424,15 +446,18 @@ impl tenant_control::Engine for Engine {
 }
 
 impl crate::Engine for Engine {
-    fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>> {
+    fn room_for(&self, id: &str) -> held::Room {
+        held::Room::new(self.node.cfg.memory.nothing(&self.who(id)))
+    }
+
+    fn run_in<'a>(&'a self, d: &'a Database, q: Query, room: held::Room) -> Fut<'a, Result<(Answer, held::Room)>> {
         Box::pin(async move {
             let opening = tokio::time::timeout(console::TIME, self.node.open(&d.id));
             let db = opening.await.map_err(|_| Error::Busy("opening the database takes longer than usual; try again".into()))?.map_err(unopened)?;
             let places = if q.own { &db.own_queries } else { &db.queries };
             let place = places.clone().try_acquire_owned().map_err(|_| Error::Busy("as many queries of this database are at work as it may have at a time; try again".into()))?;
             db.usage.add(&d.id, Used { queries: q.statements.len() as i64, ..Default::default() });
-            let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
-            let runs = self.node.cfg.cores.runs(&who);
+            let runs = self.node.cfg.cores.runs(&self.who(&d.id));
             runs.tell(&db.works);
             // Should its database move, it has as long as clients' statements do.
             let db = Arc::new(db);
@@ -440,7 +465,7 @@ impl crate::Engine for Engine {
                 let db = db.clone();
                 async move { db.over().await }
             };
-            console::run(db.served.0.clone(), runs, q, (db, place), over).await
+            console::run(db.served.0.clone(), runs, q, room, (db, place), over).await
         })
     }
 

@@ -48,11 +48,27 @@ pub(crate) enum On<'a> {
     All(&'a str),
     /// Some of what starts so: an `Allow` needs to be about one, a `Deny` about all.
     Part(&'a str),
+    /// An access point, whose settings an action is about, and the bucket it's on, as ARNs. A statement that names the action itself is
+    /// about the access point, as on AWS. One that reaches it through a wildcard is about the bucket, and a `Deny` whose `Resource` is
+    /// the access point holds too.
+    Point { point: &'a str, bucket: &'a str },
 }
 
 impl<'a> On<'a> {
     fn of(resource: &'a str) -> Self {
         resource.strip_suffix(ANY).map_or(On::One(resource), On::All)
+    }
+}
+
+impl<'a> From<&'a str> for On<'a> {
+    fn from(resource: &'a str) -> Self {
+        On::of(resource)
+    }
+}
+
+impl<'a> From<&'a String> for On<'a> {
+    fn from(resource: &'a String) -> Self {
+        On::of(resource)
     }
 }
 
@@ -609,7 +625,9 @@ fn valid_aws_principal(a: &str) -> bool {
         || (!a.is_empty() && a.len() <= 128 && a.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-fn validate_action(a: &str) -> Result<(), S3Error> {
+/// `identity`: in an identity policy, which may name what is done to access points too. A bucket's or an access point's own policy can't,
+/// as on AWS.
+fn validate_action(a: &str, identity: bool) -> Result<(), S3Error> {
     if a == "*" {
         return Ok(());
     }
@@ -623,7 +641,7 @@ fn validate_action(a: &str) -> Result<(), S3Error> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'*' || b == b'?') {
         return Err(invalid());
     }
-    if !name.contains(['*', '?']) && !known.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+    if !name.contains(['*', '?']) && !known.iter().any(|k| k.eq_ignore_ascii_case(name)) && !(identity && is_point_action(a)) {
         return Err(invalid());
     }
     Ok(())
@@ -840,7 +858,7 @@ impl Policy {
                             return Err(malformed("Policy has invalid action"));
                         }
                     }
-                    _ => validate_action(a)?,
+                    _ => validate_action(a, identity)?,
                 }
             }
             let mut resource = m.get("Resource").map(|v| strings(v, "Resource")).transpose()?;
@@ -915,6 +933,16 @@ impl Policy {
         self.decidable_for(Statement::asked)
     }
 
+    /// Whether an identity policy may be saved, or sent with a call for a session: with a name of [`POINT_ACTIONS`] not yet. This version
+    /// reads them and decides by them; the next one takes them.
+    pub(crate) fn storable(&self) -> Result<(), S3Error> {
+        let names = self.statements.iter().flat_map(|s| s.action.iter().chain(&s.not_action)).flatten();
+        match names.into_iter().find(|a| is_point_action(a)) {
+            Some(a) => Err(malformed(format!("{a} can't be named in a policy yet, but will be soon. Until then a wildcard like s3:* covers it."))),
+            None => Ok(()),
+        }
+    }
+
     /// [`Policy::decidable`] for a role's trust policy, which only STS reads.
     pub(crate) fn decidable_trust(&self) -> Result<(), S3Error> {
         self.decidable_for(|_| vec![Asked::Sts])
@@ -971,28 +999,30 @@ impl Policy {
     }
 
     /// An identity policy's say (no principals): Deny, Allow or nothing.
-    pub(crate) fn decide(&self, action: &str, resource: &str, ctx: &dyn Context) -> Decision {
-        self.evaluate(&Principal::Anonymous, action, resource, ctx).decision()
+    pub(crate) fn decide<'a>(&self, action: &str, on: impl Into<On<'a>>, ctx: &dyn Context) -> Decision {
+        self.evaluate_on(&Principal::Anonymous, action, on.into(), ctx).decision()
     }
 
     /// [`Policy::decide`] for a session policy. Apps send those themselves, so one that asks
     /// something roll can't answer isn't refused: its `Allow` doesn't match then, and its `Deny`
     /// does, as if the answer were the strictest one.
-    pub(crate) fn decide_session(&self, action: &str, resource: &str, ctx: &dyn Context) -> Decision {
-        self.evaluate_as(&Principal::Anonymous, action, On::of(resource), ctx, Some(Asked::by(action))).decision()
+    pub(crate) fn decide_session<'a>(&self, action: &str, on: impl Into<On<'a>>, ctx: &dyn Context) -> Decision {
+        self.evaluate_as(&Principal::Anonymous, action, on.into(), ctx, Some(Asked::by(action))).decision()
     }
 
     /// The statements (by index, in document order) that apply to `who` doing `action` on
     /// `resource`, and whether each is a `Deny`: what [`Policy::evaluate`] decided from (the
     /// policy simulator's `MatchedStatements`).
-    pub(crate) fn matching(&self, who: &Principal, action: &str, resource: &str, ctx: &dyn Context) -> Vec<(usize, bool)> {
-        self.statements.iter().enumerate().filter(|(_, s)| s.applies(who, action, On::of(resource), ctx, None).is_some()).map(|(i, s)| (i, s.effect == Effect::Deny)).collect()
+    pub(crate) fn matching<'a>(&self, who: &Principal, action: &str, on: impl Into<On<'a>>, ctx: &dyn Context) -> Vec<(usize, bool)> {
+        let on = on.into();
+        self.statements.iter().enumerate().filter(|(_, s)| s.applies(who, action, on, ctx, None).is_some()).map(|(i, s)| (i, s.effect == Effect::Deny)).collect()
     }
 
     /// The condition keys (as spelled) of the statements about `action` on `resource`, and the
     /// keys their policy variables use: what a request must supply for them to be decided (the
     /// policy simulator's `MissingContextValues`). Without an action, every statement's.
-    pub(crate) fn condition_keys(&self, action: Option<&str>, resource: &str, ctx: &dyn Context) -> Vec<String> {
+    pub(crate) fn condition_keys<'a>(&self, action: Option<&str>, on: impl Into<On<'a>>, ctx: &dyn Context) -> Vec<String> {
+        let on = on.into();
         let mut out: Vec<String> = Vec::new();
         for s in &self.statements {
             if let Some(a) = action {
@@ -1001,11 +1031,11 @@ impl Policy {
                     (None, Some(nx)) => !nx.iter().any(|p| wildcard(p, a, true)),
                     _ => false,
                 };
-                let resource_ok = match (&s.resource, &s.not_resource) {
+                let resource_ok = s.about(a, on, |resource| match (&s.resource, &s.not_resource) {
                     (Some(r), _) => r.iter().any(|p| p.contains("${") || s.resource_matches(p, resource, None, ctx)),
                     (None, Some(nr)) => !nr.iter().any(|p| !p.contains("${") && s.resource_matches(p, resource, None, ctx)),
                     _ => false,
-                };
+                });
                 if !action_ok || !resource_ok {
                     continue;
                 }
@@ -1282,10 +1312,10 @@ impl Statement {
     /// `strict`: what roll can't answer counts against the requester ([`Policy::decide_session`]).
     fn applies(&self, who: &Principal, action: &str, on: On<'_>, ctx: &dyn Context, strict: Option<Asked>) -> Option<Via> {
         // Of many keys: whether it's enough that it's about one of them.
-        let (resource, one) = match on {
-            On::One(r) => (r, None),
-            On::All(r) => (r, Some(self.effect == Effect::Deny)),
-            On::Part(r) => (r, Some(self.effect == Effect::Allow)),
+        let one = match on {
+            On::One(_) | On::Point { .. } => None,
+            On::All(_) => Some(self.effect == Effect::Deny),
+            On::Part(_) => Some(self.effect == Effect::Allow),
         };
         let via = match (&self.principal, &self.not_principal) {
             (Some(p), _) => p.matches(who),
@@ -1302,13 +1332,13 @@ impl Statement {
         }
         let deny = self.effect == Effect::Deny;
         let unknown = |p: &str| self.vars && strict.is_some_and(|by| asks_unknown(p, by));
-        let resource_ok = match (&self.resource, &self.not_resource) {
+        let resource_ok = self.about(action, on, |resource| match (&self.resource, &self.not_resource) {
             (Some(r), _) => r.iter().any(|p| if unknown(p) { deny } else { self.resource_matches(p, resource, one, ctx) }),
             // It's about what these leave: about one key unless they take all, about all unless
             // they take one.
             (None, Some(nr)) => !nr.iter().any(|p| if unknown(p) { !deny } else { self.resource_matches(p, resource, one.map(|o| !o), ctx) }),
             _ => false,
-        };
+        });
         let holds = |c: &Condition| {
             if strict.is_some_and(|by| c.unanswered(by)) { deny } else { one.filter(|_| ctx.varies(&c.key)).unwrap_or_else(|| c.holds(ctx)) }
         };
@@ -1317,6 +1347,28 @@ impl Statement {
 }
 
 impl Statement {
+    /// Whether the statement is about `action` by its name, and whether through a wildcard, as what `NotAction` leaves is.
+    fn reaches(&self, action: &str) -> (bool, bool) {
+        match (&self.action, &self.not_action) {
+            (Some(a), _) => a.iter().filter(|p| wildcard(p, action, true)).fold((false, false), |(n, w), p| if p.contains(['*', '?']) { (n, true) } else { (true, w) }),
+            (None, Some(na)) => (false, !na.iter().any(|p| wildcard(p, action, true))),
+            _ => (false, false),
+        }
+    }
+
+    /// Whether the statement, which is about `action`, is about it `on` that: `matches` says whether its resources are about one.
+    fn about(&self, action: &str, on: On<'_>, matches: impl Fn(&str) -> bool) -> bool {
+        match on {
+            On::One(r) | On::All(r) | On::Part(r) => matches(r),
+            On::Point { point, bucket } => {
+                let (named, reached) = self.reaches(action);
+                // (Not `NotResource`: "everything but this bucket" leaves what is done to the bucket's access points in it.)
+                let either = self.effect == Effect::Deny && self.resource.is_some();
+                (named || either) && matches(point) || reached && matches(bucket)
+            }
+        }
+    }
+
     /// A resource pattern, its policy variables substituted. `one`: as [`resource_matches`].
     fn resource_matches(&self, pattern: &str, resource: &str, one: Option<bool>, ctx: &dyn Context) -> bool {
         if self.vars && pattern.contains("${") {
@@ -1458,7 +1510,34 @@ fn matches(p: &[Place], value: &str) -> bool {
     p[i..].iter().all(|w| *w == Place::Run)
 }
 
-/// The S3 actions policies may name (IAM's list for the `s3` service).
+/// What is done to access points and to Object Lambda ones, as roll asks for it: AWS's names, without those roll has no call for.
+const POINT_ACTIONS: &[&str] = &[
+    "CreateAccessPoint",
+    "CreateAccessPointForObjectLambda",
+    "DeleteAccessPoint",
+    "DeleteAccessPointForObjectLambda",
+    "DeleteAccessPointPolicy",
+    "DeleteAccessPointPolicyForObjectLambda",
+    "GetAccessPoint",
+    "GetAccessPointConfigurationForObjectLambda",
+    "GetAccessPointForObjectLambda",
+    "GetAccessPointPolicy",
+    "GetAccessPointPolicyForObjectLambda",
+    "GetAccessPointPolicyStatus",
+    "GetAccessPointPolicyStatusForObjectLambda",
+    "ListAccessPoints",
+    "ListAccessPointsForObjectLambda",
+    "PutAccessPointConfigurationForObjectLambda",
+    "PutAccessPointPolicy",
+    "PutAccessPointPolicyForObjectLambda",
+];
+
+/// Whether `action` (`s3:…`) is one of [`POINT_ACTIONS`].
+pub(crate) fn is_point_action(action: &str) -> bool {
+    action.split_once(':').is_some_and(|(service, name)| service.eq_ignore_ascii_case("s3") && POINT_ACTIONS.iter().any(|k| k.eq_ignore_ascii_case(name)))
+}
+
+/// The S3 actions policies may name (IAM's list for the `s3` service), but for [`POINT_ACTIONS`].
 const ACTIONS: &[&str] = &[
     "AbortMultipartUpload",
     "BypassGovernanceRetention",
@@ -1793,6 +1872,97 @@ mod tests {
     }
 
     const OBJ: &str = "arn:aws:s3:::bkt/a/b.txt";
+
+    /// What is done to access points: by its name a statement is about the access point, through a wildcard about its bucket, and a `Deny`
+    /// whose `Resource` it is holds too. `NotResource` goes by the bucket there, as it always did.
+    #[test]
+    fn access_points_and_their_bucket() {
+        use Decision::{Allow, Deny, None as Nothing};
+        const DELETE: &str = "s3:DeleteAccessPoint";
+        let (point, other, bucket) = ("arn:aws:s3:us-east-1:123456789012:accesspoint/reader", "arn:aws:s3:us-east-1:123456789012:accesspoint/other", "arn:aws:s3:::b");
+        let on = On::Point { point, bucket };
+        let decide = |effect: &str, action: serde_json::Value, resource: serde_json::Value| {
+            let mut s = serde_json::json!({ "Effect": effect });
+            for part in [action, resource] {
+                s.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+            }
+            let doc = serde_json::json!({ "Version": "2012-10-17", "Statement": s }).to_string();
+            let p = Policy::parse_identity(doc.as_bytes(), 2048).unwrap();
+            let v = p.decide(DELETE, on, &req(&[]));
+            assert_eq!(p.decide_session(DELETE, on, &req(&[])), v, "a session's: {doc}");
+            assert_eq!(!p.matching(&Principal::Anonymous, DELETE, on, &req(&[])).is_empty(), v != Nothing, "the simulator's statements: {doc}");
+            v
+        };
+        let act = |a: &str| serde_json::json!({ "Action": a });
+        let not_act = |a: &str| serde_json::json!({ "NotAction": a });
+        let res = |r: &str| serde_json::json!({ "Resource": r });
+        let not_res = |r: &str| serde_json::json!({ "NotResource": r });
+        for (action, resource, allow, deny) in [
+            // By its name, as on AWS.
+            (act(DELETE), res(point), Allow, Deny),
+            (act("s3:deleteaccesspoint"), res(point), Allow, Deny),
+            (act(DELETE), res(other), Nothing, Nothing),
+            (act(DELETE), res(bucket), Nothing, Nothing),
+            (act(DELETE), res("*"), Allow, Deny),
+            (act(DELETE), not_res(bucket), Allow, Deny),
+            (act(DELETE), not_res(point), Nothing, Nothing),
+            // Through a wildcard: an `Allow` as it always was, a `Deny` on the access point too.
+            (act("s3:*"), res(bucket), Allow, Deny),
+            (act("s3:*"), res(point), Nothing, Deny),
+            (act("s3:Delete*"), res(point), Nothing, Deny),
+            (act("s3:*AccessPoint"), res(point), Nothing, Deny),
+            (act("*"), res(other), Nothing, Nothing),
+            (act("s3:*"), not_res(bucket), Nothing, Nothing),
+            (act("s3:*"), not_res(point), Allow, Deny),
+            (act("s3:*"), not_res("*"), Nothing, Nothing),
+            // What `NotAction` leaves is reached as through a wildcard.
+            (not_act("s3:GetObject"), res(bucket), Allow, Deny),
+            (not_act("s3:GetObject"), res(point), Nothing, Deny),
+            (not_act("s3:GetObject"), not_res(bucket), Nothing, Nothing),
+            (not_act(DELETE), res("*"), Nothing, Nothing),
+            // Another action's name isn't about it.
+            (act("s3:GetAccessPoint"), res("*"), Nothing, Nothing),
+        ] {
+            assert_eq!(decide("Allow", action.clone(), resource.clone()), allow, "Allow {action} {resource}");
+            assert_eq!(decide("Deny", action.clone(), resource.clone()), deny, "Deny {action} {resource}");
+        }
+        // Both ways in one statement: either is enough.
+        let both = serde_json::json!({ "Action": [DELETE, "s3:Get*"] });
+        assert_eq!(decide("Allow", both, res(point)), Allow);
+    }
+
+    /// Only identity policies name what is done to access points; everything roll asks for has its name.
+    #[test]
+    fn who_may_name_access_point_actions() {
+        for name in POINT_ACTIONS {
+            let identity = serde_json::json!({ "Statement": { "Effect": "Allow", "Action": format!("s3:{name}"), "Resource": "*" } }).to_string();
+            assert!(Policy::parse_identity(identity.as_bytes(), 2048).and_then(|p| p.decidable_identity()).is_ok(), "{name}");
+            let bucket = serde_json::json!({ "Statement": { "Effect": "Allow", "Principal": "*", "Action": format!("s3:{name}"), "Resource": "arn:aws:s3:::bkt" } }).to_string();
+            assert!(Policy::parse(bucket.as_bytes(), "bkt").is_err(), "{name} in a bucket policy");
+            let point = serde_json::json!({ "Statement": { "Effect": "Allow", "Principal": "*", "Action": format!("s3:{name}"), "Resource": "arn:aws:s3:us-east-1:123456789012:accesspoint/reader" } }).to_string();
+            assert!(crate::accesspoint::load_policy(Some(&point)).is_err(), "{name} in an access point's own");
+            // Read, and not saved yet.
+            for refused in [crate::check_new_identity_policy(&identity, 2048).unwrap_err(), crate::validate_identity_policy(&identity, 2048).unwrap_err()] {
+                assert!(refused.contains(name) && refused.contains("soon"), "{name}: {refused}");
+            }
+        }
+        let control = include_str!("accesspoint/control.rs");
+        let mut asked = 0;
+        for (at, _) in control.match_indices("AccessPoint") {
+            let (Some(from), Some(len)) = (control[..at].rfind('"'), control[at..].find('"')) else { continue };
+            let text = &control[from + 1..at + len];
+            let line = &control[control[..at].rfind('\n').unwrap_or(0)..at];
+            if !(line.contains("permit(") || line.contains("require_identity(")) {
+                continue;
+            }
+            let base = text.strip_prefix("s3:").unwrap_or(text);
+            for name in if text.starts_with("s3:") { vec![base.to_string()] } else { vec![base.to_string(), format!("{base}ForObjectLambda")] } {
+                assert!(is_point_action(&format!("s3:{name}")), "{name} is asked for and can't be named");
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, POINT_ACTIONS.len());
+    }
 
     #[test]
     fn wildcards() {

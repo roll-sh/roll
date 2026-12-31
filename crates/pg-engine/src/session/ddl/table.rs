@@ -2,6 +2,7 @@
 //! table-rewrite machinery they share.
 
 use super::rights::{Done, Mine};
+use super::stored::{Reprint, Written};
 use crate::session::maintain::{AsOwner, Operation};
 use super::{Ddl, def_elems};
 use crate::catalog::system;
@@ -12,6 +13,7 @@ use crate::catalog::{
 use crate::error::{Error, Result, code};
 use crate::exec::scan::{data_key, index_entry_key, index_value_prefix};
 use crate::exec::{Row, collect};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::{self, inner, names, with_pos};
 use crate::sql::binder::{Clause, Transitions, resolve_type_name, serial_type};
 use crate::sql::expr::{Expr, eval};
@@ -88,6 +90,21 @@ fn merge_not_nulls(not_nulls: Vec<Pending>, t: &Table) -> Result<Vec<Pending>> {
 /// table exists.
 const LIKE_DEF: u32 = u32::MAX;
 
+/// A pending CHECK's expression.
+#[derive(Clone)]
+pub(super) enum CheckExpr {
+    /// As the statement wrote it.
+    Written(Box<pb::Node>),
+    /// Another table's (LIKE), as stored.
+    Stored(crate::catalog::Def),
+}
+
+impl CheckExpr {
+    pub(super) fn written(c: &pb::Constraint) -> CheckExpr {
+        CheckExpr::Written(c.raw_expr.clone().unwrap())
+    }
+}
+
 /// A constraint waiting for its table's columns to exist.
 pub(super) enum Pending {
     NotNull {
@@ -101,10 +118,7 @@ pub(super) enum Pending {
     },
     Check {
         name: Option<String>,
-        expr: String,
-        /// The expression as written in the statement (errors in CREATE TABLE point into
-        /// it).
-        raw: Option<Box<pb::Node>>,
+        expr: CheckExpr,
         col: Option<usize>,
         not_valid: bool,
         no_inherit: bool,
@@ -142,9 +156,9 @@ pub(super) enum Pending {
 pub(super) struct PendingExclusion {
     name: Option<String>,
     method: String,
-    /// IndexElem nodes, with their operators.
+    /// IndexElem nodes, with their operators' names.
     elems: Vec<pb::Node>,
-    ops: Vec<String>,
+    ops: Vec<Vec<String>>,
     including: Vec<pb::Node>,
     predicate: Option<pb::Node>,
     options: Vec<pb::Node>,
@@ -600,12 +614,16 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                if self.ctx.sess.others_temp(&self.cat, parent.schema) {
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot create as partition of temporary relation of another session"));
+                }
                 self.require_owner(parent.owner, "table", &parent.name)?;
                 self.not_in_use(parent.oid, "CREATE TABLE .. PARTITION OF", &parent.name)?;
                 // (Its rows' partition constraint changes with every new partition.)
                 if let Some(d) = self.cat.default_partition(parent.oid) {
                     self.note_lock(d, lockmode::ACCESS_EXCLUSIVE)?;
                 }
+                self.default_not_being_written(parent.oid, "CREATE TABLE .. PARTITION OF")?;
                 // (The partition's indexes are attached to the parent's.)
                 for i in parent.indexes.iter().chain(&parent.pkey_index) {
                     self.note_lock(*i, lockmode::SHARE_UPDATE_EXCLUSIVE)?;
@@ -735,6 +753,10 @@ impl Ddl<'_, '_> {
         if (!deferred.is_empty() || !defaults.is_empty()) && !self.cat.tables.contains_key(&t.oid)
         {
             self.cat.put_table(t.clone());
+            // (Their pg_attrdef rows' oids, taken here, are theirs once stored too.)
+            for (c, put) in t.columns.iter_mut().zip(&self.cat.tables[&t.oid].columns) {
+                c.def_oid = put.def_oid;
+            }
         }
         // (So are the serial columns' sequences, which transformColumnDefinition creates
         // before the table: a default may name one, nextval('t_id_seq').)
@@ -745,30 +767,37 @@ impl Ddl<'_, '_> {
                 }
             }
         }
-        let mut cook: Vec<(usize, Option<(pb::Node, DataType)>, Option<pb::Node>, String)> =
-            Vec::new();
-        for (name, raw) in deferred {
+        // (Column, expression, a default's type.)
+        let mut cook: Vec<(usize, pb::Node, Option<DataType>, String)> = Vec::new();
+        for (name, e) in deferred {
             // (Merged into an inherited column, it may have moved.)
             if let Some(idx) = t.column_index(&name) {
-                cook.push((idx, None, raw, name));
+                cook.push((idx, e, None, name));
             }
         }
         for (name, e, ty) in defaults {
             if let Some(idx) = t.column_index(&name) {
-                cook.push((idx, Some((e, ty)), None, name));
+                cook.push((idx, e, Some(ty), name));
             }
         }
         cook.sort_by_key(|c| c.0);
-        for (idx, default, raw, name) in cook {
+        for (idx, e, default, name) in cook {
             match default {
-                Some((e, ty)) => self.check_default(&e, &ty, t.columns[idx].domain, &name)?,
-                None => {
-                    if let Some(g) = t.columns[idx].generated.clone() {
-                        self.check_generated(&t, idx, &g, raw.as_ref())?;
+                Some(ty) => {
+                    self.check_default(&e, &ty, t.columns[idx].domain, &name)?;
+                    // (A NULL one isn't kept.)
+                    if t.columns[idx].default.as_ref().is_some_and(crate::catalog::Def::is_unstored) {
+                        t.columns[idx].default = Some(self.store_column_default(&e, &ty, t.columns[idx].domain, &name)?);
                     }
                 }
+                None if t.columns[idx].generated.is_some() => {
+                    self.check_generated(&t, idx, &e, true)?;
+                    t.columns[idx].generated = Some(self.store_generated(&t, idx, &e)?);
+                }
+                None => {}
             }
         }
+        debug_assert!(!t.columns.iter().any(|c| c.default.iter().chain(&c.generated).any(crate::catalog::Def::is_unstored)));
         for c in &late_not_nulls {
             if let Some(p) = self.table_constraint(&t, c, None)? {
                 pending.push(p);
@@ -1072,10 +1101,7 @@ impl Ddl<'_, '_> {
         }
         if serial.is_some() {
             let seq = self.owned_sequence(t, &colname, idx, &ty, &[])?;
-            col.default = Some(format!(
-                "nextval('{}'::regclass)",
-                self.qualified(seq.schema, &seq.name).replace('\'', "''")
-            ));
+            col.default = Some(self.serial_default(&seq, &ty, &colname)?);
             col.seq = Some(seq.oid);
             col.not_null = true;
             pending.push(Pending::NotNull {
@@ -1101,7 +1127,7 @@ impl Ddl<'_, '_> {
             };
             match C::try_from(c.contype).unwrap_or(C::Undefined) {
                 C::ConstrNull => {
-                    if col.not_null && serial.is_none() {
+                    if col.not_null {
                         return Err(with_pos(conflicting_null(&colname, &t.name), c.location));
                     }
                     saw_null = true;
@@ -1129,20 +1155,27 @@ impl Ddl<'_, '_> {
                         return Err(with_pos(Error::new(code::SYNTAX_ERROR, msg), if saw_default { c.location } else { -1 }));
                     }
                     let e = c.raw_expr.as_deref().unwrap();
-                    match &mut self.defer_defaults {
-                        Some(v) => v.push((colname.clone(), e.clone(), ty.clone())),
-                        // (ADD COLUMN: cooked without the statement's text.)
-                        None => self.check_default(e, &ty, col.domain, &colname).map_err(Error::without_position)?,
-                    }
+                    let deferred = match &mut self.defer_defaults {
+                        Some(v) => {
+                            v.push((colname.clone(), e.clone(), ty.clone()));
+                            true
+                        }
+                        // (ADD COLUMN: without the statement's text, so without a position.)
+                        None => {
+                            self.check_default(e, &ty, col.domain, &colname).map_err(|e| e.without_position())?;
+                            false
+                        }
+                    };
                     // (AddRelationNewConstraints: a NULL constant isn't stored, as the
                     // column's default is NULL anyway; over a domain it is a CoerceToDomain.)
                     if col.domain.is_none() && self.is_null_default(e, &ty) {
                         saw_default = true;
                         continue;
                     }
-                    col.default = Some(match col.domain {
-                        None => null_default_text(e, &ty).map_or_else(|| ast::deparse_expr(e), Ok)?,
-                        Some(_) => ast::deparse_expr(e)?,
+                    col.default = Some(if deferred {
+                        crate::catalog::Def::default()
+                    } else {
+                        self.store_column_default(e, &ty, col.domain, &colname)?
                     });
                     saw_default = true;
                 }
@@ -1213,14 +1246,13 @@ impl Ddl<'_, '_> {
                         ));
                     }
                     let e = c.raw_expr.as_deref().unwrap();
-                    col.generated = Some(ast::deparse_expr(e)?);
+                    col.generated = Some(crate::catalog::Def::default());
                     col.virtual_gen = c.generated_kind != "s";
                     gen_raw = Some(e);
                 }
                 C::ConstrCheck => pending.push(Pending::Check {
                     name: conname,
-                    expr: ast::deparse_expr(c.raw_expr.as_deref().unwrap())?,
-                    raw: c.raw_expr.clone(),
+                    expr: CheckExpr::written(c),
                     col: Some(idx),
                     not_valid: c.skip_validation || !c.is_enforced,
                     no_inherit: c.is_no_inherit,
@@ -1327,13 +1359,14 @@ impl Ddl<'_, '_> {
         t.columns.push(col);
         // Generated expressions may reference any column (but not other generated ones):
         // CREATE TABLE checks them once all are there.
-        if let Some(g) = t.columns[idx].generated.clone() {
+        if let Some(e) = gen_raw {
             match &mut self.defer_generated {
-                Some(v) => v.push((t.columns[idx].name.clone(), gen_raw.cloned())),
+                Some(v) => v.push((t.columns[idx].name.clone(), e.clone())),
                 // (ALTER TABLE ADD COLUMN cooks it without the statement's text.)
-                None => self
-                    .check_generated(t, idx, &g, gen_raw)
-                    .map_err(|e| e.without_position())?,
+                None => {
+                    self.check_generated(t, idx, e, false)?;
+                    t.columns[idx].generated = Some(self.store_generated(t, idx, e)?);
+                }
             }
         }
         Ok(())
@@ -1367,9 +1400,9 @@ impl Ddl<'_, '_> {
         // Over the catalog as the statement has it so far: names (regclass input) of a
         // relation being created resolve.
         let cat = Arc::new(self.cat.clone());
-        let nctx = self.ctx.child_over(cat.clone());
+        let nctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
-        b.cat = cat;
+        (b.cat, b.no_params) = (cat, self.no_params());
         // cookDefault doesn't simplify the expression: what fails folding fails when used.
         b.unplanned = true;
         let ex = b.bind_scalar(e, Clause::Default).map_err(default_error)?;
@@ -1377,24 +1410,18 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// Check a generation expression: `raw` is the expression as written in the statement
-    /// (errors point into it); without it errors carry no position, as for ALTER COLUMN SET
-    /// EXPRESSION in Postgres.
-    fn check_generated(
-        &self,
-        t: &Table,
-        idx: usize,
-        sql: &str,
-        raw: Option<&pb::Node>,
-    ) -> Result<()> {
-        let parsed;
-        let n = match raw {
-            Some(n) => n,
-            None => {
-                parsed = ast::parse_expr(sql)?;
-                &parsed
-            }
-        };
+    /// `Ddl::store_at` of a column's default (of a domain type: `domain`).
+    fn store_column_default(&self, e: &pb::Node, ty: &DataType, domain: Option<u32>, colname: &str) -> Result<crate::catalog::Def> {
+        let place = Place::Default(ty, colname);
+        match null_default_text(e, ty).filter(|_| domain.is_none()) {
+            Some(null) => self.store_at(place, Written::Printed(null)),
+            None => self.store_at(place, e),
+        }
+    }
+
+    /// Check a generation expression the statement wrote. Its errors point into the statement
+    /// (`at_stmt`) or carry no position, as for ALTER COLUMN SET EXPRESSION in Postgres.
+    fn check_generated(&self, t: &Table, idx: usize, n: &pb::Node, at_stmt: bool) -> Result<()> {
         // System columns (but tableoid) and whole-row references can't be used
         // (cookDefault's checks on the transformed expression).
         if let Some(ne) = n.node.as_ref() {
@@ -1408,7 +1435,7 @@ impl Ddl<'_, '_> {
                     _ => None,
                 };
                 let star = matches!(last, Some(NodeEnum::AStar(_)));
-                let at = if raw.is_some() { c.location } else { -1 };
+                let at = if at_stmt { c.location } else { -1 };
                 let whole = star || (c.fields.len() == 1 && name.is_some_and(|n| n == t.name && t.column_index(n).is_none()));
                 if whole {
                     return Err(with_pos(
@@ -1436,17 +1463,12 @@ impl Ddl<'_, '_> {
         }
         // Cooked once the relation exists: names (regclass input) resolve through it.
         let cat = Arc::new(self.cat.clone());
-        let nctx = self.ctx.child_over(cat.clone());
+        let nctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
-        b.cat = cat;
+        (b.cat, b.no_params) = (cat, self.no_params());
         let ta = Arc::new(t.clone());
-        let bind = |b: &mut crate::sql::binder::Binder<'_, '_>| b.bind_over_table(&ta, n, Clause::Generated);
-        let e = if raw.is_none() { b.as_bound(bind) } else { bind(&mut b) }.map_err(|e| {
-            if raw.is_none() {
-                e.without_position()
-            } else {
-                e
-            }
+        let e = b.bind_over_table(&ta, n, Clause::Generated).map_err(|e| {
+            if at_stmt { e } else { e.without_position() }
         })?;
         for c in e.columns() {
             if t.columns[c].generated.is_some() {
@@ -1472,7 +1494,7 @@ impl Ddl<'_, '_> {
         {
             let err = Error::new(code::FEATURE_NOT_SUPPORTED, "generation expression uses user-defined function")
                 .detail("Virtual generated columns that make use of user-defined functions are not yet supported.");
-            return Err(if raw.is_some() {
+            return Err(if at_stmt {
                 ast::with_pos(err, loc)
             } else {
                 err
@@ -1483,7 +1505,7 @@ impl Ddl<'_, '_> {
         if col.virtual_gen && (uses_user_type(&e) || domain_col) {
             let err = Error::new(code::FEATURE_NOT_SUPPORTED, "generation expression uses user-defined type")
                 .detail("Virtual generated columns that make use of user-defined types are not yet supported.");
-            return Err(if raw.is_some() {
+            return Err(if at_stmt {
                 ast::with_pos(err, ast::location(n))
             } else {
                 err
@@ -1497,26 +1519,7 @@ impl Ddl<'_, '_> {
     /// the schema has (the table's own constraints included).
     fn choose_constraint_index_name(&self, t: &Table, base: &crate::catalog::ObjectName) -> String {
         // (`choose_rel_name`: those other transactions gave meanwhile too.)
-        let used = |n: &str| {
-            self.cat.name_taken(t.schema, n)
-                || t.constraints.iter().any(|c| c.name == n)
-                // (The tables map's index of the schema's constraint names: `relindex`.)
-                || self.cat.tables.ix().con_names.contains_key(&(t.schema, n.to_string()))
-        };
-        debug_assert_eq!(
-            base.choose(used),
-            base.choose(|n: &str| {
-                self.cat.name_taken(t.schema, n)
-                    || t.constraints.iter().any(|c| c.name == n)
-                    || self
-                        .cat
-                        .tables
-                        .values()
-                        .any(|x| x.schema == t.schema && x.constraints.iter().any(|c| c.name == n))
-            }),
-            "constraint name index"
-        );
-        base.choose(|n| used(n) || self.name_elsewhere(t.schema, n))
+        base.choose(|n| self.cat.name_taken(t.schema, n) || self.constraint_named(t.schema, Some(t), n) || self.name_elsewhere(t.schema, n))
     }
 
     /// The sequence behind a serial or identity column.
@@ -1715,8 +1718,10 @@ impl Ddl<'_, '_> {
                 }))),
             })
             .collect();
-        let mut ops = vec!["=".to_string(); keys.len() - 1];
-        ops.push("&&".into());
+        // (The operator classes': the built-in ones.)
+        let builtin = |op: &str| vec!["pg_catalog".to_string(), op.to_string()];
+        let mut ops = vec![builtin("="); keys.len() - 1];
+        ops.push(builtin("&&"));
         Ok(PendingExclusion {
             name,
             method: "gist".into(),
@@ -1747,8 +1752,7 @@ impl Ddl<'_, '_> {
         Ok(Some(match C::try_from(c.contype).unwrap_or(C::Undefined) {
             C::ConstrCheck => Pending::Check {
                 name: conname,
-                expr: ast::deparse_expr(c.raw_expr.as_deref().unwrap())?,
-                raw: c.raw_expr.clone(),
+                expr: CheckExpr::written(c),
                 col: None,
                 not_valid: c.skip_validation || !c.is_enforced,
                 no_inherit: c.is_no_inherit,
@@ -1796,7 +1800,7 @@ impl Ddl<'_, '_> {
                     elems.push(elem.clone());
                     let op = names(&op.items);
                     self.search_path().may_name(&self.cat, &op)?;
-                    ops.push(op.last().cloned().unwrap_or_default());
+                    ops.push(op);
                 }
                 Pending::Exclusion(Box::new(PendingExclusion {
                     name: conname,
@@ -1829,7 +1833,7 @@ impl Ddl<'_, '_> {
                 let col = n.first().and_then(|n| t.column_index(n)).ok_or_else(|| {
                     Error::new(
                         code::UNDEFINED_COLUMN,
-                        "column of NOT NULL constraint does not exist",
+                        format!("column \"{}\" of relation \"{}\" does not exist", n.first().map_or("", String::as_str), t.name),
                     )
                 })?;
                 Pending::NotNull {
@@ -1982,7 +1986,7 @@ impl Ddl<'_, '_> {
             nc.not_null = c.not_null;
             nc.domain = c.domain;
             nc.collation = c.collation.clone();
-            if o & DEFAULTS != 0 && c.seq.is_none() {
+            if o & DEFAULTS != 0 {
                 nc.default = c.default.clone();
             }
             if o & GENERATED != 0 {
@@ -2050,12 +2054,12 @@ impl Ddl<'_, '_> {
             src_checks.sort_by(|a, b| a.name.cmp(&b.name));
             for c in src_checks {
                 if let ConstraintKind::Check { expr, no_inherit } = &c.kind {
+                    self.copyable_check(&src, &c.name, expr)?;
                     // (expandTableLikeClause makes them valid ones.)
                     let (not_valid, no_inherit, enforced) = (false, *no_inherit, c.enforced);
                     checks.push(Pending::Check {
                         name: Some(c.name.clone()),
-                        expr: expr.clone(),
-                        raw: None,
+                        expr: CheckExpr::Stored(expr.clone()),
                         col: None,
                         not_valid,
                         no_inherit,
@@ -2170,6 +2174,9 @@ impl Ddl<'_, '_> {
                         c.islocal = true;
                         if c.name.is_empty() {
                             let n = match name {
+                                Some(n) if t.constraints.iter().any(|c| c.name == n && !unnamed(c)) => {
+                                    return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for relation \"{tname}\" already exists")));
+                                }
                                 Some(n) => n,
                                 None => {
                                     let colname = t.columns[col].name.clone();
@@ -2184,7 +2191,13 @@ impl Ddl<'_, '_> {
                         }
                     } else {
                         if let Some(n) = &name
-                            && t.constraints.iter().any(|c| &c.name == n)
+                            && !existing
+                            && t.constraints.iter().any(|c| &c.name == n && matches!(c.kind, ConstraintKind::Check { .. }))
+                        {
+                            return Err(two_kinds_named(&t, n));
+                        }
+                        if let Some(n) = &name
+                            && t.constraints.iter().any(|c| &c.name == n && !unnamed(c))
                         {
                             return Err(Error::new(
                                 code::DUPLICATE_OBJECT,
@@ -2220,8 +2233,7 @@ impl Ddl<'_, '_> {
                 }
                 Pending::Check {
                     name,
-                    expr,
-                    raw,
+                    expr: def,
                     col: _,
                     not_valid,
                     no_inherit,
@@ -2241,10 +2253,17 @@ impl Ddl<'_, '_> {
                     let initially_valid = enforced && (!not_valid || !existing);
                     let partition = t.partbound.is_some();
                     let tname = t.name.clone();
-                    let tc = Arc::new(t.clone());
-                    let pos = t.constraints.iter().position(|c| {
-                        !c.islocal && name.as_deref() == Some(c.name.as_str()) && matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, &expr))
-                    });
+                    // (What doesn't bind fails below, after the name's own errors.)
+                    let expr = match &def {
+                        CheckExpr::Written(n) => {
+                            let ta = Arc::new(t.clone());
+                            self.store_at(Place::Check(&ta), &**n)
+                        }
+                        CheckExpr::Stored(s) => Ok(s.clone()),
+                    };
+                    let pos = expr.as_ref().ok().and_then(|expr| t.constraints.iter().position(|c| {
+                        !c.islocal && name.as_deref() == Some(c.name.as_str()) && matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e.same_as(expr))
+                    }));
                     if let Some(c) = pos.map(|i| &mut t.constraints[i]) {
                         let conflict = |what: &str| {
                             Error::new(
@@ -2281,9 +2300,23 @@ impl Ddl<'_, '_> {
                         }
                         continue;
                     }
+                    // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
+                    // carry no position).
+                    if let CheckExpr::Written(n) = &def {
+                        let r = self.bind_check_written(&t, n);
+                        if existing { r.map_err(Error::without_position)? } else { r? };
+                    }
+                    let expr = expr?;
                     let name = match name {
                         Some(n) => {
-                            if t.constraints.iter().any(|c| c.name == n) {
+                            // (AddRelationNewConstraints: two of the statement's own.)
+                            if !existing && t.constraints.iter().any(|c| c.name == n && c.islocal && matches!(c.kind, ConstraintKind::Check { .. })) {
+                                return Err(Error::new(code::DUPLICATE_OBJECT, format!("check constraint \"{n}\" already exists")));
+                            }
+                            if !existing && t.constraints.iter().any(|c| c.name == n && !unnamed(c) && matches!(c.kind, ConstraintKind::NotNull { .. })) {
+                                return Err(two_kinds_named(&t, &n));
+                            }
+                            if t.constraints.iter().any(|c| c.name == n && !unnamed(c)) {
                                 return Err(Error::new(
                                     code::DUPLICATE_OBJECT,
                                     format!(
@@ -2295,21 +2328,14 @@ impl Ddl<'_, '_> {
                             n
                         }
                         None => {
-                            let cols: Vec<String> = sole_column_ref(&t, &expr)
-                                .into_iter()
-                                .map(str::to_string)
-                                .collect();
-                            let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
+                            let col = self.sole_column(&t, &expr);
+                            let refs: Vec<&str> = col.iter().map(String::as_str).collect();
                             self.constraint_name(&t, &refs, "check")
                         }
                     };
-                    // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
-                    // carry no position).
-                    let written = raw.is_some();
-                    let raw = raw.filter(|_| !existing);
-                    let bound = self.bind_check_raw(&t, &expr, raw.as_deref(), written)?;
+                    // (Planned to look at the rows, no sooner: a function it calls may not be ready to run here.)
                     if existing && !not_valid && enforced {
-                        self.validate_check(&t, &name, &bound)?;
+                        self.validate_check(&t, &name, &expr)?;
                     }
                     let oid = self.cat.alloc_oid();
                     let mut c = Constraint::new(
@@ -2319,7 +2345,6 @@ impl Ddl<'_, '_> {
                         initially_valid,
                     );
                     c.enforced = enforced;
-                    c.row_types = crate::sql::expr::named_row_types(&bound);
                     t.constraints.push(c);
                 }
                 Pending::Exclusion(x) => {
@@ -2382,40 +2407,18 @@ impl Ddl<'_, '_> {
                         &compared,
                         if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     )?;
-                    // ALTER TABLE ONLY: the partitions' columns must be NOT NULL already
-                    // (nothing is added to them).
-                    if primary && existing && self.only && t.partkey.is_some() {
-                        for p in self.cat.inheritors(t.oid).into_iter().skip(1) {
-                            let Some(part) = self.cat.tables.get(&p).cloned() else {
-                                continue;
-                            };
-                            for &c in &cols {
-                                let name = &t.columns[c].name;
-                                if part
-                                    .column_index(name)
-                                    .is_some_and(|rc| !part.columns[rc].not_null)
-                                {
-                                    return Err(Error::new(
-                                        code::INTERNAL_ERROR,
-                                        format!(
-                                            "column \"{name}\" of table \"{}\" is not marked NOT NULL",
-                                            part.name
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
+                    if primary && existing {
+                        self.children_not_null(&t, &cols)?;
                     }
                     // A primary key's columns need inheritable, valid not-null constraints.
                     if primary && existing {
                         // (A partitioned table's partitions too: they get the not-nulls.)
                         let mut rels: Vec<Arc<Table>> = vec![Arc::new(t.clone())];
-                        if t.partkey.is_some() {
+                        if t.partkey.is_some() || self.only {
+                            let under = if self.only { self.cat.children(t.oid).to_vec() } else { self.cat.inheritors(t.oid).split_off(1) };
                             rels.extend(
-                                self.cat
-                                    .inheritors(t.oid)
+                                under
                                     .into_iter()
-                                    .skip(1)
                                     .filter_map(|o| self.cat.tables.get(&o).cloned()),
                             );
                         }
@@ -2450,17 +2453,21 @@ impl Ddl<'_, '_> {
                         }
                     }
                     // (ChooseIndexColumnNames names INCLUDE columns too.)
-                    let colnames: Vec<&str> = cols
-                        .iter()
-                        .chain(&include)
-                        .map(|c| t.columns[*c].name.as_str())
-                        .collect();
+                    let colnames = super::objects::unlike(cols.iter().chain(&include).map(|c| t.columns[*c].name.clone()));
+                    let colnames: Vec<&str> = colnames.iter().map(String::as_str).collect();
                     let name = match name {
                         Some(n) => {
                             if self.cat.name_taken(t.schema, &n) {
                                 return Err(Error::new(
                                     code::DUPLICATE_TABLE,
                                     format!("relation \"{n}\" already exists"),
+                                ));
+                            }
+                            // (index_create: ConstraintNameIsUsed.)
+                            if t.constraints.iter().any(|c| c.name == n) {
+                                return Err(Error::new(
+                                    code::DUPLICATE_OBJECT,
+                                    format!("constraint \"{n}\" for relation \"{}\" already exists", t.name),
                                 ));
                             }
                             n
@@ -2714,6 +2721,51 @@ impl Ddl<'_, '_> {
         Ok(t)
     }
 
+    /// Whether operator `def` can be an exclusion constraint's over a key of type `ty` (ComputeIndexAttrs). `named`: an error names it
+    /// as the caller's search_path finds it, not under the restricted one an index is made with.
+    pub(super) fn check_exclusion_operator(&self, method: &str, opclass: u32, ty: &DataType, def: &crate::catalog::Def, named: bool) -> Result<()> {
+        let Some(Expr::Call(f, ..)) = crate::sql::ruleutils::def_tree(self.ctx, Place::Exclude(ty), def) else { return Ok(()) };
+        let op = def.operator();
+        let users = def.uses.operator().flatten().and_then(|oid| self.cat.operators.get(&oid)).cloned();
+        // (format_operator.)
+        let oid = users.as_ref().map_or_else(|| crate::sql::func::oper_row(&op, &f).oid, |o| o.oid);
+        let pathless = self.pathless();
+        let shown = format_value(&Value::Oid(oid), &DataType::Regoperator, if named { self.ctx.fmt() } else { pathless.fmt() });
+        if !users.as_ref().map_or_else(|| exclusion_commutative(&op), |o| o.commutator == o.oid) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not commutative"))
+                .detail("Only commutative operators can be used in exclusion constraints."));
+        }
+        // (An extension's class may be the type's default: btree_gist's.)
+        let opclass = if opclass != 0 { opclass } else { self.cat.default_opclass(system::access_method_oid(method), ty) };
+        let builtin = system::OPCLASSES.iter().find(|c| c.0 == opclass);
+        let Some(family) = builtin.map(|c| c.3).or_else(|| self.cat.opclass_info(opclass).map(|c| c.family)) else { return Ok(()) };
+        // (citext falls to btree_gist's class for text, which has text's operators. `<->` orders, it isn't searched by.)
+        if self.cat.opfamily_searches(family, oid) {
+            return Ok(());
+        }
+        let fname = (system::OPFAMILIES.iter().find(|f| f.0 == family).map(|f| f.2.to_string()))
+            .or_else(|| self.cat.opfamilies.get(&family).map(|f| f.name.clone()))
+            .unwrap_or_default();
+        Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not a member of operator family \"{fname}\""))
+            .detail("The exclusion operator must be related to the index operator class for the constraint."))
+    }
+
+    /// ALTER TABLE ONLY adding a primary key over `cols` of `t`: the children's columns must be NOT NULL already, as nothing is
+    /// added to them (ATPrepAddPrimaryKey).
+    fn children_not_null(&self, t: &Table, cols: &[usize]) -> Result<()> {
+        if !self.only {
+            return Ok(());
+        }
+        for part in self.cat.children(t.oid).iter().filter_map(|p| self.cat.tables.get(p)) {
+            for name in cols.iter().map(|&c| &t.columns[c].name) {
+                if part.column_index(name).is_some_and(|rc| !part.columns[rc].not_null) {
+                    return Err(Error::new(code::INTERNAL_ERROR, format!("column \"{name}\" of table \"{}\" is not marked NOT NULL", part.name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// EXCLUDE [USING method] (key WITH op, ...): an index plus the constraint.
     fn exclusion_constraint(
         &mut self,
@@ -2745,7 +2797,6 @@ impl Ddl<'_, '_> {
             x.predicate.as_ref(),
             true,
         )?;
-        let am = system::access_method_oid(method);
         let primary = x.period == Some('p');
         if primary
             && (t.pkey.is_some() || t.constraints.iter().any(|c| c.period == Some('p')))
@@ -2760,43 +2811,16 @@ impl Ddl<'_, '_> {
             return Err(pk_clustered_unusable(t, "would have a primary key WITHOUT OVERLAPS"));
         }
         // WITHOUT OVERLAPS: the operators come from the opclasses (always `=` and `&&`).
-        let checked_ops = if x.period.is_some() { &[][..] } else { &x.ops[..] };
-        for ((op, ty), col) in checked_ops.iter().zip(&parts.key_types).zip(&parts.columns) {
-            let res = crate::sql::func::resolve_binop(op, ty, ty)?;
-            let shown = format!(
-                "{op}({},{})",
-                res.arg_types[0].display(),
-                res.arg_types[1].display()
-            );
-            if !exclusion_commutative(op) {
-                return Err(Error::new(
-                    code::WRONG_OBJECT_TYPE,
-                    format!("operator {shown} is not commutative"),
-                )
-                .detail("Only commutative operators can be used in exclusion constraints."));
+        let mut ops = Vec::with_capacity(x.ops.len());
+        for ((names, ty), col) in x.ops.iter().zip(&parts.key_types).zip(&parts.columns) {
+            let place = Place::Exclude(ty);
+            let def = self.store_at(place, super::stored::Written::Printed(crate::sql::binder::place::exclusion_text(names)))?;
+            if x.period.is_none() {
+                self.check_exclusion_operator(method, col.opclass, ty, &def, false)?;
             }
-            let opclass = if col.opclass != 0 {
-                col.opclass
-            } else {
-                system::default_opclass(am, ty)
-            };
-            let Some(&(_, _, opcname, family, ..)) =
-                system::OPCLASSES.iter().find(|c| c.0 == opclass)
-            else {
-                continue;
-            };
-            if !exclusion_op_in_family(method, opcname, op) {
-                let fname = system::OPFAMILIES
-                    .iter()
-                    .find(|f| f.0 == family)
-                    .map_or(opcname, |f| f.2);
-                return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not a member of operator family \"{fname}\""))
-                    .detail("The exclusion operator must be related to the index operator class for the constraint."));
-            }
+            ops.push(def);
         }
-        if x.period.is_none() {
-            self.check_exclusion_partkey(t, &parts.columns, &x.ops)?;
-        }
+        self.check_exclusion_partkey(t, &parts.columns, &ops, super::partition::exclusion_kind(x.period))?;
         let name = match x.name {
             Some(n) => {
                 if t.constraints.iter().any(|c| c.name == n) {
@@ -2838,6 +2862,9 @@ impl Ddl<'_, '_> {
                     _ => None,
                 })
                 .collect();
+            if existing {
+                self.children_not_null(t, &cols)?;
+            }
             for c in cols {
                 if existing && !self.not_null_holds(t, c) {
                     self.check_not_null(t, c)?;
@@ -2858,6 +2885,12 @@ impl Ddl<'_, '_> {
             }
         }
         let options = super::objects::index_options(&self.cat, method, &x.options)?;
+        // (Under ONLY with partitions there, invalid until each has one attached.)
+        let mut partitions = if t.partkey.is_some() { self.cat.partitions(t.oid) } else { Vec::new() };
+        let lacking = self.only && !partitions.is_empty();
+        if self.only {
+            partitions.clear();
+        }
         let ix_oid = self.cat.alloc_oid();
         let index = Index {
             oid: ix_oid,
@@ -2871,7 +2904,7 @@ impl Ddl<'_, '_> {
             nulls_not_distinct: false,
             predicate: parts.predicate,
             method: method.into(),
-            valid: true,
+            valid: !lacking,
             options,
             parent: 0,
             clustered: false,
@@ -2887,7 +2920,7 @@ impl Ddl<'_, '_> {
             name.clone(),
             ConstraintKind::Exclusion {
                 index: ix_oid,
-                ops: x.ops,
+                ops,
             },
             true,
         );
@@ -2899,15 +2932,34 @@ impl Ddl<'_, '_> {
         if existing {
             self.build_index(t, &index)?;
             self.check_xmin_after_build(t, index.oid, None)?;
-            self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name))?;
         } else {
             crate::exec::sizing::index_created(t.oid, ix_oid, crate::exec::sizing::models_build(&index.method), self.ctx);
+        }
+        // Partitions get theirs, down the tree (not under ONLY).
+        for p in partitions {
+            if let Some(part) = self.cat.tables.get(&p).cloned() {
+                let part = self.clone_index(t, &index, (*part).clone(), true)?;
+                self.cat.put_table(part);
+            }
         }
         Ok(())
     }
 
-    /// Existing rows must not conflict with each other under a new exclusion constraint. (As the table's owner:
-    /// IndexCheckExclusion is in index_build.)
+    /// IndexCheckExclusion, for a table whose rows or whose index's values are new: where index
+    /// `ix_oid` is an exclusion constraint's (or a WITHOUT OVERLAPS key's), they must not conflict
+    /// with each other. (As the table's owner: it is in index_build.)
+    fn check_exclusion(&mut self, t: &Table, ix_oid: u32) -> Result<()> {
+        // (The upgrade's, over rows that conflict: `building_unchecked`. New rows are checked all the same.)
+        if super::BUILD_UNCHECKED.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        let con = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == ix_oid));
+        match con.filter(|_| t.partkey.is_none()).map(|k| k.name.clone()) {
+            Some(name) => self.at_its_time(t, |d, owner| d.as_owner(owner, |d| d.validate_exclusion(t, ix_oid, &name))).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
     fn validate_exclusion(&self, t: &Table, ix_oid: u32, name: &str) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
@@ -2915,82 +2967,144 @@ impl Ddl<'_, '_> {
         let Some(bix) = b.bound_index(&ta, ix_oid)? else {
             return Ok(());
         };
-        for (dkey, row) in self.table_rows(t)? {
+        // (The newest rows: the table is locked, and an older snapshot may miss some.)
+        let mut rows = Vec::new();
+        for (_, row) in self.table_rows_at(t, true)? {
+            self.ctx.check()?;
             let Some(vals) = crate::exec::dml::index_values(&bix, &row, self.ctx)? else {
                 continue;
             };
             crate::exec::dml::check_without_overlaps(t, &bix, &vals)?;
-            if let Some((_, other)) =
-                crate::exec::dml::exclusion_conflict(t, &bix, &vals, Some(&dkey), None, crate::exec::dml::ExclWait::Wait, self.ctx)?
-            {
-                let detail = if crate::exec::dml::key_visible(t, &bix, self.ctx) {
-                    let other = crate::exec::dml::key_detail(t, &bix, &other, self.ctx, "");
-                    let other = other.trim_end().trim_start_matches("Key ");
-                    crate::exec::dml::key_detail(t, &bix, &vals, self.ctx, &format!("conflicts with key {other}."))
-                } else {
-                    "Key conflicts exist.".into()
-                };
-                return Err(Error::new(
-                    code::EXCLUSION_VIOLATION,
-                    format!("could not create exclusion constraint \"{name}\""),
-                )
-                .detail(detail)
-                .table(self.cat.schema_name(t.schema), &t.name)
-                .constraint(name));
+            if !vals.iter().any(Value::is_null) {
+                rows.push(vals);
             }
+        }
+        let keyed = crate::sql::binder::equality_keys(&self.cat, t, &bix.index, &bix.keys);
+        if let Some((i, j)) = crate::exec::dml::first_conflict(&bix, &keyed, &rows, self.ctx)? {
+            let detail = if crate::exec::dml::key_visible(t, &bix, self.ctx) {
+                let other = crate::exec::dml::key_detail(t, &bix, &rows[j], self.ctx, "");
+                let other = other.trim_end().trim_start_matches("Key ");
+                crate::exec::dml::key_detail(t, &bix, &rows[i], self.ctx, &format!("conflicts with key {other}."))
+            } else {
+                "Key conflicts exist.".into()
+            };
+            return Err(Error::new(
+                code::EXCLUSION_VIOLATION,
+                format!("could not create exclusion constraint \"{name}\""),
+            )
+            .detail(detail)
+            .table(self.cat.schema_name(t.schema), &t.name)
+            .constraint(name));
         }
         Ok(())
     }
 
-    /// `{table}_{cols}_{suffix}`, unique among the table's constraints (and relation names,
-    /// for index-backed ones).
+    /// ChooseConstraintName: `{table}_{cols}_{suffix}`, unique among the schema's constraints.
     pub(super) fn constraint_name(&self, t: &Table, cols: &[&str], suffix: &str) -> String {
-        Catalog::object_name(&t.name, cols, suffix)
-            .choose(|n| t.constraints.iter().any(|c| c.name == n))
+        Catalog::object_name(&t.name, cols, suffix).choose(|n| self.constraint_named(t.schema, Some(t), n))
     }
 
-    pub(super) fn bind_check(&self, t: &Table, sql: &str) -> Result<Expr> {
-        self.bind_check_raw(t, sql, None, false)
+    /// ConstraintNameExists: whether a table or a domain of schema `schema` has a constraint `name`; `t`: a table being made or
+    /// changed, as it is now.
+    pub(super) fn constraint_named(&self, schema: u32, t: Option<&Table>, name: &str) -> bool {
+        let has = |t: &Table| t.constraints.iter().filter(|c| c.name == name).count();
+        if t.is_some_and(|t| has(t) > 0) || self.cat.domains.values().any(|d| d.schema == schema && d.constraint_names().any(|n| n == name)) {
+            return true;
+        }
+        // (The tables map's index of the schema's constraint names: `relindex`.)
+        let all = self.cat.tables.ix().con_names.get(&(schema, name.to_string())).map_or(0, |n| *n as usize);
+        let before = t.and_then(|t| self.cat.tables.get(&t.oid)).filter(|t| t.schema == schema).map_or(0, |t| has(t));
+        debug_assert_eq!(
+            all,
+            self.cat.tables.values().filter(|x| x.schema == schema).map(|x| has(x)).sum::<usize>(),
+            "constraint name index"
+        );
+        all > before
     }
 
-    /// `bind_check`, binding `raw` (the expression as written) when there is one; errors in
-    /// the stored text carry no position. `written`: by the statement being run, raw or not, whose role has to have
-    /// the right to look its names up.
-    pub(super) fn bind_check_raw(&self, t: &Table, sql: &str, raw: Option<&pb::Node>, written: bool) -> Result<Expr> {
-        let parsed;
-        let n = match raw {
-            Some(n) => n,
-            None => {
-                parsed = ast::parse_expr(sql)?;
-                &parsed
-            }
-        };
+    pub(super) fn bind_check(&self, t: &Table, d: &crate::catalog::Def) -> Result<Expr> {
+        // (Errors in the stored text carry no position.)
+        let e = self.looking(|b| b.bind_def_at(Place::Check(&Arc::new(t.clone())), d)).map_err(|e| e.without_position())?;
+        no_subquery(e)
+    }
+
+    /// The one column a CHECK reads, which its made name has (AddRelationNewConstraints: a whole row or a
+    /// system column is a column of its own).
+    fn sole_column(&self, t: &Table, d: &crate::catalog::Def) -> Option<String> {
+        // (With the table, one being created too: a whole row's type is its.)
+        let mut cat = self.cat.clone();
+        cat.put_table(t.clone());
+        let ctx = self.ctx.reading_catalog(Arc::new(cat));
+        match crate::catalog::depend::check_columns(&ctx, &Arc::new(t.clone()), d)?[..] {
+            [n] => crate::catalog::depend::attribute_name(t, n),
+            _ => None,
+        }
+    }
+
+    /// The expression of generated column `idx` of `t`, as the statement leaves the table, to be computed by the statement. (That
+    /// alone: another definition of the table that can't be read any more is no reason not to mend this one.)
+    fn generation_of(&self, t: &Arc<Table>, idx: usize) -> Result<Expr> {
+        let c = &t.columns[idx];
+        let d = c.generated.as_ref().ok_or_else(|| crate::error::internal("a generated column without its expression"))?;
+        self.over_table(t, |b| b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d))
+    }
+
+    /// The default of column `idx` of `t`, its type's or its identity too, to be computed by the statement. (That alone, too.)
+    fn default_of(&self, t: &Arc<Table>, idx: usize) -> Result<Option<Expr>> {
+        let mut only = Table { oid: 0, partbound: None, partkey: None, pkey_index: None, indexes: Vec::new(), constraints: Vec::new(), ..(**t).clone() };
+        for (_, c) in only.columns.iter_mut().enumerate().filter(|(i, _)| *i != idx) {
+            c.dropped = true;
+        }
+        let mut rules = self.over_table(t, |b| b.table_rules(&Arc::new(only)))?;
+        // (Without a row as well: it is planned.)
+        rules.needs(idx)?;
+        Ok(rules.defaults[idx].take())
+    }
+
+    /// The checks that the values of column `idx` of `t` owe their domain, to be computed by the statement.
+    fn domain_checks_of(&self, t: &Arc<Table>, idx: usize) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>> {
+        let c = &t.columns[idx];
+        self.over_table(t, |b| match c.domain {
+            Some(d) => b.domain_coerce(d),
+            None => b.composite_coerce(&c.ty),
+        })
+    }
+
+    /// `f` with a binder whose catalog has `t` as the statement leaves it: for what the statement computes, as whoever gives it
+    /// (ExecPrepareExpr, which evaluates constant calls once and for all rows). Nothing else of the table is bound with it.
+    fn over_table<R>(&self, t: &Arc<Table>, f: impl FnOnce(&mut crate::sql::binder::Binder) -> R) -> R {
+        let mut cat = self.cat.clone();
+        cat.put_table((**t).clone());
+        let cat = Arc::new(cat);
+        let ctx = self.names_over(self.ctx, &cat);
+        let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
+        b.cat = cat;
+        f(&mut b)
+    }
+
+    /// What writes to `t` check and compute, as the statement leaves the table: to look at. What of it the statement computes is
+    /// bound by itself (`default_of`, `run_check` ..).
+    fn rules_of(&self, t: &Arc<Table>) -> Result<crate::sql::plan::TableRules> {
+        crate::sql::binder::only_looking(|| self.over_table(t, |b| b.table_rules(t)))
+    }
+
+    /// `bind_check` of a CHECK as the statement wrote it, whose errors point into it.
+    pub(super) fn bind_check_written(&self, t: &Table, n: &pb::Node) -> Result<Expr> {
         let mut b = self.binder();
         // (CREATE / ALTER analyzes the constraint as written without planning it: its
         // PL/pgSQL calls run only when a statement checks it.)
-        b.skip_procs = raw.is_some();
-        let ta = Arc::new(t.clone());
-        let bind = |b: &mut crate::sql::binder::Binder<'_, '_>| b.bind_over_table(&ta, n, Clause::Check);
-        // (A stored one was the role's to write when it was made.)
-        let e = if written { bind(&mut b) } else { b.as_bound(bind) }
-            .map_err(|e| if raw.is_none() { e.without_position() } else { e })?;
-        let mut sub = false;
-        e.walk(&mut |x| {
-            // A user function's body isn't a subquery of the constraint.
-            if matches!(x, Expr::Subquery(q) if q.func.is_none()) {
-                sub = true
-            }
-        });
-        if sub {
-            return Err(Error::new(
-                code::FEATURE_NOT_SUPPORTED,
-                "cannot use subquery in check constraint",
-            ));
-        }
-        b.coerce_bool(e, "CHECK")
+        (b.skip_procs, b.unplanned) = (true, true);
+        let e = no_subquery(b.bind_over_table(&Arc::new(t.clone()), n, Clause::Check)?)?;
+        b.coerce_bool_at(e, "CHECK", n)
     }
 
-    pub(super) fn validate_check(&self, t: &Table, name: &str, e: &Expr) -> Result<()> {
+    /// CHECK `d` of `t`, to be computed by the statement.
+    fn run_check(&self, t: &Arc<Table>, d: &crate::catalog::Def) -> Result<Expr> {
+        no_subquery(self.over_table(t, |b| b.bind_def_at(Place::Check(t), d)).map_err(|e| e.without_position())?)
+    }
+
+    pub(super) fn validate_check(&self, t: &Table, name: &str, d: &crate::catalog::Def) -> Result<()> {
+        let e = &self.run_check(&Arc::new(t.clone()), d)?;
         for r in self.scan_rows(t) {
             self.ctx.check()?;
             let (_, row) = r?;
@@ -3068,7 +3182,9 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
-        let refused = if t.temporary {
+        let refused = if t.temporary && parent.temporary && self.ctx.sess.others_temp(&self.cat, parent.schema) {
+            Some("constraints on temporary tables must involve temporary tables of this session")
+        } else if t.temporary {
             (!parent.temporary).then_some("constraints on temporary tables may reference only temporary tables")
         } else if t.unlogged {
             parent.temporary.then_some("constraints on unlogged tables may reference only permanent or unlogged tables")
@@ -3141,7 +3257,7 @@ impl Ddl<'_, '_> {
             } else {
                 parent.pkey.clone().filter(|_| valid(parent.pkey_index)).ok_or_else(|| {
                     Error::new(
-                        code::INVALID_FOREIGN_KEY,
+                        code::UNDEFINED_OBJECT,
                         format!(
                             "there is no primary key for referenced table \"{}\"",
                             parent.name
@@ -3271,25 +3387,7 @@ impl Ddl<'_, '_> {
                 "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS",
             ));
         }
-        if parent.oid != t.oid && !self.is_superuser() {
-            // checkFkeyPermissions: REFERENCES on the table or on every referenced column.
-            let (me, dbo) = (self.me(), self.db_owner());
-            let ok = self
-                .cat
-                .rel_mask(parent.oid, me, dbo)
-                .is_none_or(|(p, _)| p & crate::catalog::acl::REFERENCES != 0)
-                || ref_cols.iter().all(|c| {
-                    self.cat.col_mask(parent.oid, *c as i32 + 1, me, dbo).0
-                        & crate::catalog::acl::REFERENCES
-                        != 0
-                });
-            if !ok {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for table {}", parent.name),
-                ));
-            }
-        }
+        self.may_refer(t, &parent, &ref_cols)?;
         if f.cols.iter().any(|&c| t.columns[c].virtual_gen) {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -3312,40 +3410,7 @@ impl Ddl<'_, '_> {
             Some(n) => n,
             None => self.constraint_name(t, &colnames, "fkey"),
         };
-        for (c, r) in f.cols.iter().zip(&ref_cols) {
-            let (a, b) = (&t.columns[*c].ty, &parent.columns[*r].ty);
-            let compatible = fk_types_compatible(a, b);
-            if !compatible {
-                return Err(Error::new(code::DATATYPE_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
-                    "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
-                    t.columns[*c].name,
-                    parent.columns[*r].name,
-                    // (format_type_be: no typmod.)
-                    a.without_typmod().display(),
-                    b.without_typmod().display()
-                )));
-            }
-            // Different collations only when both are deterministic: the keys need one
-            // notion of equality.
-            if a.collatable() && b.collatable() {
-                let coll = |col: &crate::catalog::Column| {
-                    col.collation.clone().unwrap_or_else(|| {
-                        col.ty.default_collation().unwrap_or("default").to_string()
-                    })
-                };
-                let (fc, pc) = (coll(&t.columns[*c]), coll(&parent.columns[*r]));
-                let det = |n: &str| {
-                    crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic)
-                };
-                if fc != pc && (!det(&fc) || !det(&pc)) {
-                    return Err(Error::new(code::COLLATION_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
-                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{fc}\" and \"{pc}\".  If either collation is nondeterministic, then both collations have to be the same.",
-                        t.columns[*c].name,
-                        parent.columns[*r].name,
-                    )));
-                }
-            }
-        }
+        self.fk_keys_fit(&name, t, &f.cols, &parent, &ref_cols)?;
         if matches!(f.on_delete, FkAction::SetNull) || matches!(f.on_update, FkAction::SetNull) {
             for c in &f.cols {
                 if t.columns[*c].generated.is_some() {
@@ -3386,7 +3451,6 @@ impl Ddl<'_, '_> {
             ri_check: 0,
             period: f.period.then_some('f'),
             del_set_cols,
-            row_types: Vec::new(),
             from_parent: false,
         })
     }
@@ -3490,7 +3554,7 @@ impl Ddl<'_, '_> {
                     ));
                 }
             }
-            if t.pkey.is_some() {
+            if t.pkey.is_some() || t.constraints.iter().any(super::partition::is_primary) {
                 return Err(Error::new(
                     code::INVALID_TABLE_DEFINITION,
                     format!("multiple primary keys for table \"{}\" are not allowed", t.name),
@@ -3599,6 +3663,71 @@ impl Ddl<'_, '_> {
         self.validate_fk_locking(t, parent, cols, ref_cols, name, match_full, period, lockmode::SHARE_ROW_EXCLUSIVE)
     }
 
+    /// checkFkeyPermissions: the right to refer to `ref_cols` of `parent` from `t`.
+    fn may_refer(&self, t: &Table, parent: &Table, ref_cols: &[usize]) -> Result<()> {
+        if parent.oid != t.oid && !self.is_superuser() {
+            // checkFkeyPermissions: REFERENCES on the table or on every referenced column.
+            let (me, dbo) = (self.me(), self.db_owner());
+            let ok = self
+                .cat
+                .rel_mask(parent.oid, me, dbo)
+                .is_none_or(|(p, _)| p & crate::catalog::acl::REFERENCES != 0)
+                || ref_cols.iter().all(|c| {
+                    self.cat.col_mask(parent.oid, *c as i32 + 1, me, dbo).0
+                        & crate::catalog::acl::REFERENCES
+                        != 0
+                });
+            if !ok {
+                return Err(Error::new(
+                    code::INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied for table {}", parent.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether foreign key `name` of `cols` of `t` can refer to `ref_cols` of `parent`: their types and collations.
+    fn fk_keys_fit(&self, name: &str, t: &Table, cols: &[usize], parent: &Table, ref_cols: &[usize]) -> Result<()> {
+        for (c, r) in cols.iter().zip(ref_cols) {
+            let (a, b) = (&t.columns[*c].ty, &parent.columns[*r].ty);
+            let compatible = fk_types_compatible(a, b);
+            if !compatible {
+                return Err(Error::new(code::DATATYPE_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
+                    "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
+                    t.columns[*c].name,
+                    parent.columns[*r].name,
+                    // (format_type_be: no typmod.)
+                    a.without_typmod().display(),
+                    b.without_typmod().display()
+                )));
+            }
+            // Different collations only when both are deterministic: the keys need one
+            // notion of equality.
+            if a.collatable() && b.collatable() {
+                let coll = |col: &crate::catalog::Column| {
+                    col.collation.clone().unwrap_or_else(|| {
+                        col.ty.default_collation().unwrap_or("default").to_string()
+                    })
+                };
+                let (fc, pc) = (coll(&t.columns[*c]), coll(&parent.columns[*r]));
+                let det = |n: &str| {
+                    crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic)
+                };
+                if fc != pc && (!det(&fc) || !det(&pc)) {
+                    return Err(Error::new(code::COLLATION_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
+                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                        t.columns[*c].name,
+                        parent.columns[*r].name,
+                        crate::types::collation::plain_name(&self.cat, &fc),
+                        crate::types::collation::plain_name(&self.cat, &pc),
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `validate_fk`, locking the referenced table in `ref_mode` (VALIDATE CONSTRAINT:
     /// ROW SHARE).
     #[allow(clippy::too_many_arguments)]
@@ -3616,10 +3745,10 @@ impl Ddl<'_, '_> {
         if t.partkey.is_some() {
             // Each partition checks its own rows.
             for leaf in self.cat.leaves(t.oid) {
-                let lcols: Vec<usize> = cols
-                    .iter()
-                    .filter_map(|c| leaf.column_index(&t.columns[*c].name))
-                    .collect();
+                // (A column being added isn't there yet: its rows are checked with the copy of the key, `inh_recurse`.)
+                let Some(lcols) = cols.iter().map(|c| leaf.column_index(&t.columns[*c].name)).collect::<Option<Vec<usize>>>() else {
+                    continue;
+                };
                 // (Each partition's copy of the key is checked under its own name.)
                 let lname = leaf
                     .constraints
@@ -3818,7 +3947,6 @@ impl Ddl<'_, '_> {
     /// One step of `validate_built`; the build read the rows at `read`. As the table's owner, as the build is.
     /// How many of its rows it saw to, and those among them whose keys others held.
     fn validate_index(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<(usize, Vec<Vec<u8>>)> {
-        self.qualify_index(ix.oid)?;
         self.as_owner(t.owner, |d| d.validate_entries(t, ix, w, read))
     }
 
@@ -3906,9 +4034,10 @@ impl Ddl<'_, '_> {
         Ok(BuiltAt { read, since: if moved { 0 } else { committed } })
     }
 
-    /// Fill a new index from the table's rows, checking uniqueness.
+    /// Fill a new index from the table's rows, checking uniqueness and its exclusion constraint.
     pub(super) fn build_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
-        self.build_index_from(t, ix, None).map(|_| ())
+        self.build_index_from(t, ix, None)?;
+        self.check_exclusion(t, ix.oid)
     }
 
     /// The same build from a CLUSTER's rows when the parallel btree build can take
@@ -3920,8 +4049,8 @@ impl Ddl<'_, '_> {
         ix: &Index,
         given: Option<&super::parbuild::ClusterRows>,
     ) -> Result<Option<super::vacuum::RowMeasure>> {
-        self.qualify_index(ix.oid)?;
-        self.as_owner(t.owner, |d| d.build_index_rows(t, ix, given))
+        // (Of a table that the ALTER rewrites, 18.6 builds it after that: ATExecAddIndex's skip_build.)
+        self.at_its_time(t, |d, owner| d.as_owner(owner, |d| d.build_index_rows(t, ix, given))).map(Option::flatten)
     }
 
     fn build_index_rows(
@@ -4115,7 +4244,10 @@ impl Ddl<'_, '_> {
         if let Some(e) = duplicate {
             return Err(e);
         }
-        if let Some(key) = crate::exec::dml::class_duplicate(&bix, by_class, self.ctx)? {
+        // (The upgrade's over rows that conflict, `building_unchecked`: new rows are checked all the same.)
+        if !super::BUILD_UNCHECKED.with(std::cell::Cell::get)
+            && let Some(key) = crate::exec::dml::class_duplicate(&bix, by_class, self.ctx)?
+        {
             return Err(self.duplicate_key(t, &bix, &key, &ix.name));
         }
         sizes.finish(t, &bix, self.ctx)?;
@@ -4278,16 +4410,13 @@ impl Ddl<'_, '_> {
         } else {
             crate::exec::dml::truncate_rows(old, self.ctx)?;
         }
-        for i in new.indexes.iter().chain(&new.pkey_index) {
-            self.qualify_index(*i)?;
-        }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
         cat2.put_table(new.clone());
         let nt = Arc::new(new.clone());
         // (Its rows are made as the caller, its indexes' values as its owner: reindex_relation's.)
-        let owner = Operation::new(self.ctx, new.owner);
+        let owner = self.index_operation(new);
         let bixs = owner.bound_indexes(&nt, Arc::new(cat2))?;
         let mut written = rekey.then(|| Vec::with_capacity(rows.len()));
         // A NOT VALID not-null isn't checked by a rewrite.
@@ -4332,6 +4461,12 @@ impl Ddl<'_, '_> {
         }
         // With new row ids the heap and all its index entries are fresh.
         let entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, &owner, written.as_mut())?;
+        let failed = owner.failed();
+        if let Some(p) = &mut self.passes {
+            // (All of its indexes are computed anew: what an earlier pass's rows failed with doesn't count.)
+            p.late.retain(|l| l.table != new.oid || !l.rows);
+            p.late.extend(failed.map(|error| Late { table: new.oid, rows: true, error }));
+        }
         // ATRewriteTables has drained the pending rewrites by the time it
         // materializes missing values or adopts a newer snapshot. It already
         // marked the new storage, but the old estimate is still here.
@@ -4496,7 +4631,7 @@ impl Ddl<'_, '_> {
             entries.counts.push(entries.ends.len() - before);
         }
         for (bix, keys) in bixs.iter().zip(by_class) {
-            if let Some(key) = crate::exec::dml::class_duplicate(bix, keys, self.ctx)? {
+            if let Some(key) = owner.class_duplicate(bix, keys)? {
                 return Err(self.duplicate_key(new, bix, &key, &bix.index.name));
             }
         }
@@ -4540,9 +4675,6 @@ impl Ddl<'_, '_> {
             .collect::<Result<_>>()?;
         for k in keys {
             self.ctx.txn.borrow_mut().delete(k)?;
-        }
-        for i in new.indexes.iter().chain(&new.pkey_index) {
-            self.qualify_index(*i)?;
         }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
@@ -4722,10 +4854,12 @@ impl Ddl<'_, '_> {
     /// `perms::locked` for a query that a command runs, whose catalog has the command's own changes:
     /// `bind` binds it over that, brought up to date first.
     pub(super) fn locked_query(&mut self, mut bq: crate::sql::binder::BoundQuery, mut bind: impl FnMut(&mut Self) -> Result<crate::sql::binder::BoundQuery>) -> Result<crate::sql::binder::BoundQuery> {
+        let mut rounds = crate::sql::binder::perms::Rounds::default();
         while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+            rounds.again(self.ctx)?;
             self.refresh_catalog()?;
             bq = bind(self)?;
-            bq.perms.bound_over(self.ctx.catalog_version());
+            bq.perms.bound_over(self.ctx.bound(self.ctx.catalog_version()));
         }
         Ok(bq)
     }
@@ -4734,30 +4868,15 @@ impl Ddl<'_, '_> {
         let into = s.into.as_ref().unwrap();
         let rv = into.rel.as_ref().unwrap();
         let matview = pb::ObjectType::try_from(s.objtype) == Ok(pb::ObjectType::ObjectMatview);
-        self.check_on_commit(into.on_commit, rv)?;
-        let (schema, name) = self.create_target(rv)?;
-        if self.cat.name_taken(schema, &name) {
-            if s.if_not_exists {
-                self.notice_code(
-                    code::DUPLICATE_TABLE,
-                    format!("relation \"{name}\" already exists, skipping"),
-                );
-                return Ok(if matview {
-                    "CREATE MATERIALIZED VIEW".into()
-                } else {
-                    "CREATE TABLE AS".into()
-                });
-            }
-            return Err(Error::new(
-                code::DUPLICATE_TABLE,
-                format!("relation \"{name}\" already exists"),
-            ));
-        }
         let q = s.query.as_deref().unwrap();
-        let mut b = self.binder();
+        let mut b = self.query_binder();
         // WITH NO DATA isn't planned. A materialized view is created WITH NO DATA and then
         // refreshed, which plans its query: what fails then has taken the view's oids.
-        b.unplanned = into.skip_data || matview;
+        // (The query is analyzed, then the target looked for, then the query planned: where the target can't be made, only the
+        // first is done here.)
+        let refused = !matches!(self.ctx.unheard(|| self.target_exists(rv, true)), Ok(false));
+        let unplanned = into.skip_data || matview || refused;
+        b.unplanned = unplanned;
         (b.persistent, b.transitions) = (matview, Transitions::Seen);
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut bq = b.bind_statement(q)?;
@@ -4765,15 +4884,31 @@ impl Ddl<'_, '_> {
         crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
         while self.moved_on() {
             drop(b);
+            self.ctx.check()?;
             self.refresh_catalog()?;
-            b = self.binder();
-            b.unplanned = into.skip_data || matview;
+            b = self.query_binder();
+            b.unplanned = unplanned;
             (b.persistent, b.transitions) = (matview, Transitions::Seen);
             let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
             if was.perms.locks != bq.perms.locks {
                 self.ctx.txn.borrow_mut().release_locks_since(mark);
                 crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
             }
+        }
+        // (A stored query can't have them.)
+        if matview && b.caller_vars_used {
+            return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "materialized views may not be defined using bound parameters"));
+        }
+        // (By the path as it is after the wait.)
+        if self.target_exists(rv, s.if_not_exists)? {
+            return Ok(if matview { "CREATE MATERIALIZED VIEW".into() } else { "CREATE TABLE AS".into() });
+        }
+        if refused && !into.skip_data && !matview {
+            // (Another took the target away meanwhile.)
+            drop(b);
+            b = self.query_binder();
+            b.transitions = Transitions::Seen;
+            bq = b.bind_statement(q)?;
         }
         // What the query names is locked: READ COMMITTED reads what the transactions waited for
         // committed (CREATE TABLE AS is analyzed, and those relations locked, before PostgreSQL takes
@@ -4782,14 +4917,16 @@ impl Ddl<'_, '_> {
         let mut kept = self.ctx.txn.borrow().keep_snapshot();
         if !into.skip_data {
             // (`locked_query`, keeping the binder.)
+            let mut rounds = crate::sql::binder::perms::Rounds::default();
             while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+                rounds.again(self.ctx)?;
                 drop(b);
                 self.refresh_catalog()?;
-                b = self.binder();
+                b = self.query_binder();
                 b.unplanned = matview;
                 (b.persistent, b.transitions) = (matview, Transitions::Seen);
                 bq = b.bind_statement(q)?;
-                bq.perms.bound_over(self.ctx.catalog_version());
+                bq.perms.bound_over(self.ctx.bound(self.ctx.catalog_version()));
             }
             bq.check_perms(self.ctx)?;
         }
@@ -4805,14 +4942,25 @@ impl Ddl<'_, '_> {
             c.name = n.clone();
         }
         let mut collations = Vec::with_capacity(cols.len());
-        for c in &cols {
+        for (i, c) in cols.iter().enumerate() {
             let ty = if matches!(c.ty, DataType::Unknown) {
                 DataType::Text
             } else {
                 c.ty.clone()
             };
-            collations.push(b.stored_collation(c, &ty, true)?);
+            // (The type's own said, where the column's domain has another: a column of a domain without a COLLATE has the domain's.)
+            let other = || c.domain.filter(|_| ty.collatable()).and_then(|d| b.cat.typcollation(d));
+            let own = || other().map(|_| ty.default_collation().unwrap_or("default").to_string());
+            let coll = b.stored_collation(c, &ty, true).or_else(|e| {
+                // (Where the call of a merged function has none its body does: it is taken from what is planned.)
+                let planned = crate::sql::paths::colls::plan_col_collation(&bq.plan, i).ok_or(e)?;
+                Ok::<_, Error>(Some(planned).filter(|n| ty.default_collation() != Some(n.as_str())))
+            })?;
+            collations.push(coll.or_else(own));
         }
+        // (DefineRelation: who may make it there.)
+        self.check_on_commit(into.on_commit, rv)?;
+        let (schema, name) = self.create_target(rv)?;
         super::super::super::sql::binder::check_unique_names(
             cols.iter().map(|c| c.name.as_str()),
             |n| {
@@ -4904,7 +5052,7 @@ impl Ddl<'_, '_> {
         let stored = match matview {
             true => {
                 let names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
-                Some(self.normalized_view_query(q, &bq.cols, &names)?)
+                Some(self.store_view_query(q, &bq.cols, &names)?)
             }
             false => None,
         };
@@ -4912,14 +5060,15 @@ impl Ddl<'_, '_> {
         // The relation exists (with its row type, TOAST table and, for a materialized view,
         // its rule) before the query runs (intorel_startup), so a query failing then has
         // taken their oids.
+        self.no_type_named(schema, &name)?;
         let (rowtype, rowarray) = self.cat.alloc_rowtype();
         self.cat.add_toast(&mut t);
         let rule = if matview { self.cat.alloc_oid() } else { 0 };
         // A large rule action goes to pg_rewrite's TOAST table (an oid for the value).
-        if matview {
+        if let Some(query) = &stored {
             let names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
             let cat = Arc::new(self.cat.clone());
-            if crate::sql::nodetree::view_rule_tree(self.ctx, &cat, &ast::deparse_stmt(q)?, &names)
+            if crate::sql::nodetree::view_rule_tree(self.ctx, &cat, query, &names)
                 .is_some_and(|t| crate::sql::nodetree::rule_action_toasted(&t))
             {
                 self.cat.alloc_oid();
@@ -4956,11 +5105,10 @@ impl Ddl<'_, '_> {
             Vec::new()
         } else if matview {
             match &as_stored {
-                Some(text) => {
-                    let node = ast::parse_stmt(text)?;
+                Some(query) => {
                     self.as_owner(self.me(), |d| {
-                        let bq = d.binder().bind_statement(&node)?;
-                        let bq = d.locked_query(bq, |d| d.binder().bind_statement(&node))?;
+                        let bq = d.binder().bind_def(query)?;
+                        let bq = d.locked_query(bq, |d| d.binder().bind_def(query))?;
                         d.ctx.txn.borrow_mut().restore_snapshot(kept.take());
                         d.run_query(&bq)
                     })?
@@ -5002,7 +5150,7 @@ impl Ddl<'_, '_> {
                 materialized: true,
                 check_option: None,
                 storage: Some(Arc::new(t.clone())),
-                deps: self.view_deps(q),
+                old_deps: Vec::new(),
                 rowtype,
                 rowarray,
                 rule,
@@ -5041,9 +5189,6 @@ impl Ddl<'_, '_> {
         // (From the rows its rewrite wrote and laid out, where the end of the ALTER kept that
         // layout: `laid_out_rows`.)
         let rows = self.laid_out_rows.iter().position(|(o, _)| *o == t.oid).map(|i| self.laid_out_rows.swap_remove(i).1);
-        for i in &ixs {
-            self.qualify_index(i.oid)?;
-        }
         self.as_owner(t.owner, |d| d.indexes_built(t, &ixs, rows))
     }
 
@@ -5410,7 +5555,7 @@ impl Ddl<'_, '_> {
         if self.cat.relation_entry(schema, name).is_some() {
             return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
         }
-        Ok(())
+        self.no_type_named(schema, name)
     }
 
     // ── ALTER TABLE ──
@@ -5582,6 +5727,7 @@ impl Ddl<'_, '_> {
                 format!("\"{}\" is not a foreign table", rv.relname),
             ));
         }
+        self.not_others(t.schema, "alter")?;
         self.not_in_use(t.oid, "ALTER TABLE", &t.name)?;
         self.note_alter_locks(&t, &s.cmds, rv.inh)?;
         // The table as others left it once its locks are held (`lock_and_reread`).
@@ -5613,10 +5759,16 @@ impl Ddl<'_, '_> {
                 self.combined_types = Some((Arc::new(Table::clone(&t)), Vec::new()));
             }
         }
-        for c in &s.cmds {
-            let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
-                continue;
-            };
+        // (ATRewriteCatalogs: pass by pass, as written in each. A constraint may name a column the statement adds after it.)
+        let mut cmds: Vec<&pb::AlterTableCmd> = (s.cmds.iter())
+            .filter_map(|c| match inner(c) {
+                Some(NodeEnum::AlterTableCmd(cmd)) => Some(&**cmd),
+                _ => None,
+            })
+            .collect();
+        cmds.sort_by_key(|c| alter_pass(c));
+        let around = self.passes.replace(self.passes_of(&t, &cmds));
+        for cmd in cmds {
             // ATPrepCmd: a partition pending detach takes nothing but FINALIZE.
             if t.detach_pending
                 && t.partbound.is_some()
@@ -5629,9 +5781,18 @@ impl Ddl<'_, '_> {
             }
             self.foreign_alter_check(&t, cmd)?;
             self.inh_precheck(&t, cmd, rv.inh)?;
+            if !before_old_index_pass(cmd) {
+                self.failed_in_pass()?;
+            }
             // What ALTER COLUMN TYPE re-creates comes back before the later passes' work.
             if !self.type_rebuilds.is_empty() && !before_old_index_pass(cmd) {
                 self.flush_type_rebuilds(Some(&mut t))?;
+            }
+            // (Those of other tables that read a field of its row type: before it gets another one.)
+            if !self.row_readers.is_empty() && pb::AlterTableType::try_from(cmd.subtype).ok() == Some(pb::AlterTableType::AtAddColumn) {
+                self.cat.put_table(Table::clone(&t));
+                self.retype_relation_rows(&orig)?;
+                self.store_row_readers(true)?;
             }
             let before = t.clone();
             self.only = !rv.inh;
@@ -5643,13 +5804,20 @@ impl Ddl<'_, '_> {
         if let Some((from, convs)) = self.combined_types.take()
             && !convs.is_empty()
         {
+            self.store_reprints(&mut t)?;
             self.combined_rewrite(&from, &t, &convs)?;
         }
         self.flush_type_rebuilds(Some(&mut t))?;
-        self.flush_stat_rebuilds();
+        self.flush_stat_rebuilds(Some(&t))?;
         for n in std::mem::take(&mut self.merge_notices) {
             self.notice(n);
         }
+        // (What the rewrites failed with: 18.6 comes to them only here.)
+        let rewritten = self.rewritten_at_end(t.oid);
+        if let Some(Late { error, .. }) = std::mem::replace(&mut self.passes, around).and_then(|p| p.late.into_iter().next()) {
+            return Err(error);
+        }
+        self.owner_before = (!rewritten && t.owner != orig.owner).then_some((t.oid, orig.owner));
         // The end of ATRewriteCatalogs: a TOAST table if the table now needs one; then the
         // rewrites (ATRewriteTables), the table's and those of inheritors the commands reached.
         self.cat.add_toast(&mut t);
@@ -5658,8 +5826,11 @@ impl Ddl<'_, '_> {
         {
             self.cat.put_table(Table::clone(&t));
         }
-        let rewritten = std::mem::take(&mut self.rewrites);
-        for &oid in &rewritten {
+        let rewritten: Vec<(u32, bool)> = std::mem::take(&mut self.rewrites)
+            .into_iter()
+            .map(|oid| (oid, self.rewrite_why.iter().any(|w| w.0 == oid && w.1 & 4 != 0)))
+            .collect();
+        for &(oid, _) in &rewritten {
             self.fire_table_rewrite(oid)?;
             // (finish_heap_swap builds its indexes again: reindex_relation.)
             if let Some(r) = self.cat.tables.get(&oid).cloned() {
@@ -5696,24 +5867,58 @@ impl Ddl<'_, '_> {
             }
         }
         self.cat.put_table(t.into_table());
-        for oid in rewritten {
+        // (Each index over a column of a new type or with other values, AT_REWRITE_COLUMN_REWRITE: its
+        // exclusion constraint's rows as they are now. PostgreSQL looks after every rewrite, a new
+        // column's or SET LOGGED's too, which leave the values as they are.)
+        for (oid, changed) in rewritten {
             if let Some(t) = self.cat.tables.get(&oid).cloned() {
                 self.rebuild_invalid_indexes(&t, true)?;
-            }
-        }
-        for (oid, i) in std::mem::take(&mut self.type_built) {
-            if let Some(t) = self.cat.tables.get(&oid).cloned() {
-                self.rebuild_if_invalid(&t, i)?;
+                for &i in t.indexes.iter().filter(|_| changed) {
+                    self.check_exclusion(&t, i)?;
+                }
             }
         }
         // Values of its row type stored elsewhere take its new columns.
         self.retype_relation_rows(&orig)?;
+        self.store_row_readers(false)?;
+        self.flush_stat_rebuilds(None)?;
+        self.build_retyped()?;
+        self.owner_before = None;
         self.save()?;
         Ok(if kind == pb::ObjectType::ObjectForeignTable {
             "ALTER FOREIGN TABLE".into()
         } else {
             "ALTER TABLE".into()
         })
+    }
+
+    /// The indexes a column's or an attribute's new type left to be built.
+    pub(super) fn build_retyped(&mut self) -> Result<()> {
+        if self.type_built.is_empty() && self.checks_again.is_empty() && self.retyped.is_empty() {
+            return Ok(());
+        }
+        // (Functions are run for it, and a PL/pgSQL one sees the types of the transaction's catalog.)
+        self.save()?;
+        let built = std::mem::take(&mut self.type_built);
+        for &(oid, i) in &built {
+            if let Some(t) = self.cat.index_table(oid) {
+                self.rebuild_if_invalid(&t, i)?;
+                self.check_exclusion(&t, i)?;
+            }
+        }
+        // (An exclusion constraint's: two rows that its new entries find equal.)
+        for (oid, i) in built {
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            if let Some(c) = t.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Exclusion { index, .. } if index == i)) {
+                self.as_owner(self.owner_in_pass(&t), |d| d.validate_exclusion(&t, i, &c.name))?;
+            }
+        }
+        self.check_retyped_keys()?;
+        // (ATRewriteTables: after every pass.)
+        for (table, con) in std::mem::take(&mut self.checks_again) {
+            self.check_again(table, con)?;
+        }
+        Ok(())
     }
 
     pub(super) fn alter_cmd(&mut self, t: Mine, cmd: &pb::AlterTableCmd) -> Result<Mine> {
@@ -5843,7 +6048,7 @@ impl Ddl<'_, '_> {
                 let c = &t.columns[idx];
                 let valued = c.identity.is_some()
                     || c.generated.as_ref().is_some_and(|_| !c.virtual_gen)
-                    || c.default.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case("null"));
+                    || c.default.as_ref().is_some_and(|d| !d.sql.eq_ignore_ascii_case("null"));
                 if valued
                     && t.partbound.is_none()
                     && let Some((tn, cn)) = self.column_using(t.rowtype)
@@ -5868,6 +6073,15 @@ impl Ddl<'_, '_> {
                     t.columns[idx].identity = pc.identity.clone();
                     t.columns[idx].seq = pc.seq;
                 }
+                // A serial column that comes from a parent draws from the parent's sequence, and its NOT NULL comes after it
+                // (`new_constraints_to_children`).
+                let from_parent = cd.type_name.as_ref().and_then(serial_type).and_then(|_| self.serial_above(&t, &t.columns[idx].name));
+                if let Some((default, seq)) = &from_parent {
+                    let c = &mut t.columns[idx];
+                    seqs.retain(|s| Some(s.oid) != c.seq);
+                    pending.retain(|p| !matches!(p, Pending::NotNull { .. }));
+                    (c.default, c.seq, c.not_null) = (Some(default.clone()), Some(*seq), false);
+                }
                 for sq in seqs {
                     self.cat.put_sequence(sq);
                 }
@@ -5879,11 +6093,15 @@ impl Ddl<'_, '_> {
                 let added = super::stored::Change::AddColumn(t.oid, t.columns[idx].name.clone());
                 self.follow_renames(&before, &[added])?;
                 self.fill_new_column(&old, &mut t, idx)?;
+                if from_parent.is_some() {
+                    // (Which the parent's column owns.)
+                    t.columns[idx].seq = None;
+                }
                 // The rows' new values are of the column's domain: checked
                 // (ATRewriteTable's domain constraint checks).
                 if t.columns[idx].domain.is_some() {
-                    let rules = self.row_checks(&t)?;
-                    if let Some(Some(d)) = rules.domain_checks.get(idx) {
+                    let nt = Arc::new(t.clone());
+                    if let Some(d) = self.domain_checks_of(&nt, idx)? {
                         for (_, row) in self.table_rows(&t)? {
                             d.check(row.get(idx).unwrap_or(&Value::Null), self.ctx)?;
                         }
@@ -5916,10 +6134,7 @@ impl Ddl<'_, '_> {
                     .routine_at("ATExecDropColumn", 9326));
                 };
                 let cascade = cmd.behavior == pb::DropBehavior::DropCascade as i32;
-                let before = Arc::new(self.cat.clone());
-                let dropped = super::stored::Change::DropColumn(t.oid, idx as i16 + 1);
                 t = self.drop_column(t, idx, cascade)?;
-                self.follow_renames(&before, &[dropped])?;
             }
             A::AtColumnDefault => {
                 let idx = col_idx(&t, &cmd.name)?;
@@ -5965,10 +6180,7 @@ impl Ddl<'_, '_> {
                         {
                             None
                         } else {
-                            Some(match t.columns[idx].domain {
-                                None => null_default_text(e, &ty).map_or_else(|| ast::deparse_expr(e), Ok)?,
-                                Some(_) => ast::deparse_expr(e)?,
-                            })
+                            Some(self.store_column_default(e, &ty, t.columns[idx].domain, &cmd.name)?)
                         };
                         // A new pg_attrdef row replaces the old.
                         t.columns[idx].def_oid = self.cat.alloc_oid();
@@ -6002,17 +6214,24 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                // A NOT VALID one gets validated.
-                let invalid = t.constraints.iter().any(|c| {
-                    !c.validated && matches!(c.kind, ConstraintKind::NotNull { column } if column == idx)
-                });
+                // An inherited one is the table's own too then, no more; a NOT VALID one of its own gets validated.
+                let mut invalid = false;
+                if let Some(c) = t.constraints.iter_mut().find(|c| matches!(c.kind, ConstraintKind::NotNull { column } if column == idx)) {
+                    invalid = c.islocal && !c.validated;
+                    c.islocal = true;
+                    if !invalid {
+                        return Ok(t);
+                    }
+                }
+                // (ONLY of a table with children: they needn't have it.)
+                let no_inherit = self.only && t.partkey.is_none() && !invalid && !self.cat.children(t.oid).is_empty();
                 if !t.columns[idx].not_null || invalid {
                     t = self.apply_pending(
                         t,
                         vec![Pending::NotNull {
                             col: idx,
                             name: None,
-                            no_inherit: false,
+                            no_inherit,
                             not_valid: false,
                             table_level: false,
                         }],
@@ -6086,8 +6305,9 @@ impl Ddl<'_, '_> {
                         cd.location,
                     ));
                 }
+                let was = t.clone();
                 t = self.alter_column_type(t, idx, cd)?;
-                self.rebuild_column_statistics(&t, idx);
+                self.rebuild_column_statistics(&was, idx)?;
                 // The column's statistics, and those of indexes rebuilt over it, go.
                 let name = t.columns[idx].name.clone();
                 let mut rels = vec![t.oid];
@@ -6095,12 +6315,12 @@ impl Ddl<'_, '_> {
                     if self.cat.indexes.get(i).is_some_and(|ix| {
                         ix.columns.iter().any(|c| match &c.key {
                             IndexKey::Column(k) => *k == idx,
-                            IndexKey::Expr(e) => view_mentions(e, &name),
+                            IndexKey::Expr(e) => view_mentions(&e.sql, &name),
                         }) || ix.include.contains(&idx)
                             || ix
                                 .predicate
-                                .as_deref()
-                                .is_some_and(|p| view_mentions(p, &name))
+                                .as_ref()
+                                .is_some_and(|p| view_mentions(&p.sql, &name))
                     }) {
                         rels.push(*i);
                     }
@@ -6122,17 +6342,6 @@ impl Ddl<'_, '_> {
                 if !c.indexname.is_empty() {
                     return self.add_index_constraint(t, c);
                 }
-                // A check constraint may merge into an inherited one of the same name.
-                // ... and a not-null one into the column's own (AdjustNotNullInheritance).
-                let nn_col = (c.contype == pb::ConstrType::ConstrNotnull as i32)
-                    .then(|| names(&c.keys).first().and_then(|n| t.column_index(n)))
-                    .flatten();
-                let merges = |x: &Constraint| {
-                    (c.contype == pb::ConstrType::ConstrCheck as i32
-                        && !x.islocal
-                        && matches!(x.kind, ConstraintKind::Check { .. }))
-                        || matches!(x.kind, ConstraintKind::NotNull { column } if Some(column) == nn_col)
-                };
                 // An index-backed one's name is its index's: a relation of the name is the
                 // clash reported.
                 if !c.conname.is_empty()
@@ -6147,8 +6356,10 @@ impl Ddl<'_, '_> {
                         format!("relation \"{}\" already exists", c.conname),
                     ));
                 }
-                if !c.conname.is_empty()
-                    && t.constraints.iter().any(|x| x.name == c.conname && !merges(x))
+                // (A CHECK's expression is read first, and it may merge into an inherited one; a NOT NULL's column is, and what it
+                // has: `apply_pending`.)
+                let read_first = [pb::ConstrType::ConstrCheck as i32, pb::ConstrType::ConstrNotnull as i32].contains(&c.contype);
+                if !c.conname.is_empty() && !read_first && t.constraints.iter().any(|x| x.name == c.conname)
                 {
                     return Err(Error::new(
                         code::DUPLICATE_OBJECT,
@@ -6211,8 +6422,7 @@ impl Ddl<'_, '_> {
                 if !t.constraints[i].validated {
                     match t.constraints[i].kind.clone() {
                         ConstraintKind::Check { expr, .. } => {
-                            let e = self.bind_check(&t, &expr)?;
-                            self.validate_check(&t, &cmd.name, &e)?;
+                            self.validate_check(&t, &cmd.name, &expr)?;
                         }
                         ConstraintKind::ForeignKey {
                             columns,
@@ -6262,6 +6472,21 @@ impl Ddl<'_, '_> {
                             for k in more {
                                 t.constraints[k].validated = true;
                                 done.push(t.constraints[k].oid);
+                            }
+                        }
+                        // (Its partitions' too, whose rows were read with it: the partitioned ones come before theirs.)
+                        for p in self.cat.inheritors(t.oid).into_iter().skip(1).filter(|_| t.partkey.is_some()) {
+                            let Some(mut part) = self.cat.tables.get(&p).map(|p| (**p).clone()) else { continue };
+                            let mut changed = false;
+                            for c in &mut part.constraints {
+                                if done.contains(&c.parent) {
+                                    changed |= !c.validated;
+                                    c.validated = true;
+                                    done.push(c.oid);
+                                }
+                            }
+                            if changed {
+                                self.cat.put_table(part);
                             }
                         }
                     }
@@ -6321,7 +6546,7 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                if t.columns[idx].default.is_some() {
+                if t.columns[idx].default.is_some() || t.columns[idx].generated.is_some() {
                     return Err(Error::new(
                         code::OBJECT_NOT_IN_PREREQUISITE_STATE,
                         format!(
@@ -6330,6 +6555,17 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                // (ATExecAddIdentity recurses to the partitions with these same checks; only a default can be their own.)
+                for p in self.cat.inheritors(t.oid).into_iter().skip(1).filter(|_| t.partkey.is_some()) {
+                    if let Some(part) = self.cat.tables.get(&p)
+                        && part.column_index(&cmd.name).is_some_and(|i| part.columns[i].default.is_some())
+                    {
+                        return Err(Error::new(
+                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("column \"{}\" of relation \"{}\" already has a default value", cmd.name, part.name),
+                        ));
+                    }
+                }
                 t.columns[idx].identity = Some(if c.generated_when == "a" {
                     Identity::Always
                 } else {
@@ -6337,17 +6573,6 @@ impl Ddl<'_, '_> {
                 });
                 t.columns[idx].seq = Some(seq.oid);
                 self.cat.put_sequence(seq);
-                t = self.apply_pending(
-                    t,
-                    vec![Pending::NotNull {
-                        col: idx,
-                        name: None,
-                        no_inherit: false,
-                        not_valid: false,
-                        table_level: false,
-                    }],
-                    true,
-                )?;
                 self.identity_to_partitions(&t);
             }
             A::AtDropIdentity => {
@@ -6470,8 +6695,8 @@ impl Ddl<'_, '_> {
                     }
                     let e = cmd.def.as_deref().unwrap();
                     let old = t.clone();
-                    t.columns[idx].generated = Some(ast::deparse_expr(e)?);
-                    self.check_generated(&t, idx, &ast::deparse_expr(e)?, Some(e)).map_err(|e| e.without_position())?;
+                    self.check_generated(&t, idx, e, false)?;
+                    t.columns[idx].generated = Some(self.store_generated(&t, idx, e)?);
                     t.columns[idx].def_oid = self.cat.alloc_oid();
                     if !t.columns[idx].virtual_gen {
                         // A rewrite can't convert rows stored in other tables' columns.
@@ -6486,9 +6711,8 @@ impl Ddl<'_, '_> {
                         }
                         self.rewrite_later(t.oid, 4);
                     }
-                    let nt = Arc::new(t.clone());
-                    let rules = crate::sql::binder::table_rules(&nt, self.ctx)?;
-                    let g = rules.generated[idx].clone().unwrap();
+                    self.lock_retyped_keys(&old, idx)?;
+                    let g = self.generation_of(&Arc::new(t.clone()), idx)?;
                     // (A virtual one is computed when read: an error computing it now isn't
                     // the statement's, `exec::dml::generated_value`.)
                     let virt = t.columns[idx].virtual_gen;
@@ -6503,38 +6727,17 @@ impl Ddl<'_, '_> {
                         self.check_not_null(&t, idx)?;
                     }
                     // The constraints on the column are rebuilt, so checked again
-                    // (RememberAllDependentForRebuilding).
+                    // (RememberAllDependentForRebuilding). (The keys on it at the statement's end: `check_retyped_keys`.)
+                    self.retyped(&old, &[idx]);
                     for c in t.constraints.clone() {
-                        if !c.validated || !c.enforced {
-                            continue;
-                        }
-                        match &c.kind {
-                            ConstraintKind::Check { expr, .. } => {
-                                let e = self.bind_check(&t, expr)?;
-                                if e.columns().contains(&idx) {
-                                    self.validate_check(&t, &c.name, &e)?;
-                                }
+                        if let ConstraintKind::Check { expr, .. } = &c.kind
+                            && c.validated
+                            && c.enforced
+                        {
+                            let e = self.bind_check(&t, expr)?;
+                            if e.columns().contains(&idx) {
+                                self.validate_check(&t, &c.name, expr)?;
                             }
-                            ConstraintKind::ForeignKey {
-                                columns,
-                                ref_table,
-                                ref_columns,
-                                match_full,
-                                ..
-                            } if columns.contains(&idx) => {
-                                if let Some(parent) = self.cat.tables.get(ref_table).cloned() {
-                                    self.validate_fk(
-                                        &t,
-                                        &parent,
-                                        columns,
-                                        ref_columns,
-                                        &c.name,
-                                        *match_full,
-                                        c.is_period(),
-                                    )?;
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -6868,7 +7071,8 @@ impl Ddl<'_, '_> {
                         "cannot change inheritance of a partition",
                     ));
                 }
-                if t.partkey.is_some() {
+                // (ATPrepAddInherit's: NO INHERIT looks for the parent.)
+                if t.partkey.is_some() && A::try_from(cmd.subtype) == Ok(A::AtAddInherit) {
                     return Err(Error::new(
                         code::WRONG_OBJECT_TYPE,
                         "cannot change inheritance of partitioned table",
@@ -6923,6 +7127,20 @@ impl Ddl<'_, '_> {
         Ok(t)
     }
 
+    /// The default and the sequence of a serial column `name` of one of `t`'s ancestors.
+    fn serial_above(&self, t: &Table, name: &str) -> Option<(crate::catalog::Def, u32)> {
+        let mut up = t.inherits.clone();
+        while let Some(p) = up.pop().and_then(|p| self.cat.tables.get(&p)) {
+            if let Some(c) = p.column_index(name).map(|i| &p.columns[i])
+                && let (Some(d), Some(s)) = (&c.default, c.seq)
+            {
+                return Some((d.clone(), s));
+            }
+            up.extend(&p.inherits);
+        }
+        None
+    }
+
     /// After ADD COLUMN: existing rows get the default (stored as the column's "missing"
     /// value when it's a constant, otherwise computed per row).
     fn fill_new_column(&mut self, old: &Table, t: &mut Table, idx: usize) -> Result<()> {
@@ -6964,7 +7182,8 @@ impl Ddl<'_, '_> {
             }
         }
         let nt = Arc::new(bindable);
-        let rules = crate::sql::binder::table_rules(&nt, self.ctx)?;
+        let generated = nt.columns[idx].generated.is_some().then(|| self.generation_of(&nt, idx)).transpose()?;
+        let default = if generated.is_none() { self.default_of(&nt, idx)? } else { None };
         let has_rows = self.has_rows(old)?;
         // Postgres rewrites the table (rows or not) unless the value can be kept as the
         // column's missing value: for a stored generated column, a volatile default, or a
@@ -6981,14 +7200,14 @@ impl Ddl<'_, '_> {
             && (col.generated.is_some() && !col.virtual_gen
                 || col.identity.is_some()
                 || col.seq.is_some()
-                || rules.defaults[idx]
+                || default
                     .as_ref()
                     .is_some_and(|d| d.is_volatile())
                 || domain_checked)
         {
             self.rewrite_later(t.oid, 2);
         }
-        if let Some(g) = rules.generated[idx].clone() {
+        if let Some(g) = generated {
             // (A virtual one is computed when read: an expression failing for some row fails
             // only the queries reading it, `exec::dml::generated_value`.)
             let virt = t.columns[idx].virtual_gen;
@@ -7004,7 +7223,7 @@ impl Ddl<'_, '_> {
             }
             return Ok(());
         }
-        let Some(d) = rules.defaults[idx].clone() else {
+        let Some(d) = default else {
             if t.columns[idx].not_null && has_rows {
                 return Err(Error::new(
                     code::NOT_NULL_VIOLATION,
@@ -7070,7 +7289,12 @@ impl Ddl<'_, '_> {
         recurse: bool,
         roots: &mut Vec<crate::catalog::depend::Addr>,
     ) -> Result<()> {
-        for mut child in self.child_tables(parent) {
+        let kids: Vec<u32> = self.child_tables(parent).iter().map(|c| c.oid).collect();
+        for oid in kids {
+            // Fresh: an earlier child's recursion may have reached it (multiple inheritance).
+            let Some(mut child) = self.cat.table(oid).map(|c| (**c).clone()) else {
+                continue;
+            };
             let Some(i) = child.column_index(name) else {
                 continue;
             };
@@ -7107,9 +7331,9 @@ impl Ddl<'_, '_> {
         {
             let hit = ix.columns.iter().any(|c| match &c.key {
                 IndexKey::Column(i) => *i == idx,
-                IndexKey::Expr(e) => uses(e),
+                IndexKey::Expr(e) => uses(&e.sql),
             }) || ix.include.contains(&idx)
-                || ix.predicate.as_deref().is_some_and(uses);
+                || ix.predicate.as_ref().is_some_and(|p| uses(&p.sql));
             if hit {
                 drop_indexes.push(ix.oid);
             }
@@ -7135,7 +7359,7 @@ impl Ddl<'_, '_> {
             ConstraintKind::PrimaryKey { index }
             | ConstraintKind::Unique { index }
             | ConstraintKind::Exclusion { index, .. } => !drop_indexes.contains(index),
-            ConstraintKind::Check { expr, .. } => !uses(expr),
+            ConstraintKind::Check { expr, .. } => !uses(&expr.sql),
             ConstraintKind::ForeignKey { columns, .. } => !columns.contains(&idx),
             ConstraintKind::NotNull { column } => *column != idx,
         });
@@ -7153,6 +7377,8 @@ impl Ddl<'_, '_> {
         c.generated = None;
         c.identity = None;
         c.seq = None;
+        // (One added later may have its name.)
+        self.own_columns_now(t.oid, Some(&mut t), &|c| (c != name).then(|| c.to_string()));
         if pk_dropped {
             // Re-key by rowid.
             self.pk_clustered_dropped(&mut t);
@@ -7278,13 +7504,9 @@ impl Ddl<'_, '_> {
                 "cannot alter type of a column used by a generated column",
             ));
         }
-        if let Some(g) = t.columns.iter().enumerate().find(|(j, c)| {
-            *j != idx
-                && !c.dropped
-                && c.generated
-                    .as_deref()
-                    .is_some_and(|g| view_mentions(g, &colname))
-        }) {
+        // (The one whose dependency was made first: pg_depend's order.)
+        let uses = |(j, c): &(usize, &crate::catalog::Column)| *j != idx && !c.dropped && c.generated.as_ref().is_some_and(|g| view_mentions(&g.sql, &colname));
+        if let Some(g) = t.columns.iter().enumerate().filter(uses).min_by_key(|(_, c)| c.def_oid) {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
                 "cannot alter type of a column used by a generated column",
@@ -7295,6 +7517,10 @@ impl Ddl<'_, '_> {
             )));
         }
         self.column_type_dependents(t.oid, idx, &colname)?;
+        if t.columns[idx].ty != ty || t.columns[idx].collation != collation {
+            let k = t.live_columns().position(|(i, _)| i == idx).unwrap_or(idx);
+            self.print_row_readers(t.rowtype, k, t.oid)?;
+        }
         // find_composite_type_dependencies (for a table, when ATRewriteTables would convert
         // its rows).
         if let Some((tn, c)) = self.column_using(t.rowtype) {
@@ -7308,23 +7534,31 @@ impl Ddl<'_, '_> {
             ));
         }
         // What the column's constraints and indexes say is made anew from their definitions
-        // as printed under the old type (ATPostAlterTypeParse): the casts it needed stay.
-        let reprint = |d: &Self, sql: &str, kind: crate::sql::ruleutils::Stored| -> Option<String> {
-            let node = ast::parse_expr(sql).ok()?;
-            let mut b = d.binder();
-            b.deparse = true;
-            let e = b.as_bound(|b| b.bind_over_table(&ot, &node, Clause::Check)).ok()?;
-            if !e.columns().contains(&idx) {
-                return None;
-            }
-            crate::sql::ruleutils::stored_expr(d.ctx, &ot, sql, kind, false)
+        // as printed under the old type, by the statement's search path (ATPostAlterTypeParse): the
+        // casts it needed stay.
+        // (Of several columns the statement converts, one that uses two is printed once, with
+        // the types of both as they were; `store_reprints` puts them back.)
+        let reprint = |d: &mut Self, at: Reprint, def: &crate::catalog::Def, place: Place| -> bool {
+            let print = || {
+                let look = |b: &mut crate::sql::binder::Binder| {
+                    b.deparse = true;
+                    b.bind_def_at(place, def)
+                };
+                let e = d.looking(look).ok()?;
+                if !e.columns().contains(&idx) || d.reprints.iter().any(|r| r.0 == at) {
+                    return None;
+                }
+                crate::sql::ruleutils::def_text(d.ctx, place, def, false).ok()
+            };
+            let new = print();
+            let found = new.is_some();
+            d.reprints.extend(new.map(|s| (at, s)));
+            found
         };
         for i in 0..t.constraints.len() {
             if let ConstraintKind::Check { expr, .. } = &t.constraints[i].kind
-                && let Some(new) = reprint(self, expr, crate::sql::ruleutils::Stored::Condition)
-                && let ConstraintKind::Check { expr, .. } = &mut t.constraints[i].kind
+                && reprint(self, Reprint::Check(t.constraints[i].oid), expr, Place::Check(&row_of))
             {
-                *expr = new;
                 // Made anew, it merges again with a child's own same-named constraint
                 // (which outlived the drop).
                 let c = &t.constraints[i];
@@ -7351,24 +7585,29 @@ impl Ddl<'_, '_> {
             let Some(ix) = self.cat.indexes.get(&ixo).cloned() else {
                 continue;
             };
-            let mut nix = (*ix).clone();
-            let mut changed = false;
-            for c in &mut nix.columns {
-                if let IndexKey::Expr(e) = &mut c.key
-                    && let Some(new) = reprint(self, e, crate::sql::ruleutils::Stored::Plain)
-                {
-                    *e = new;
-                    changed = true;
+            for (k, c) in ix.columns.iter().enumerate() {
+                if let IndexKey::Expr(e) = &c.key {
+                    reprint(self, Reprint::Key(ixo, k), e, Place::Key(&row_of));
                 }
             }
-            if let Some(p) = nix.predicate.clone()
-                && let Some(new) = reprint(self, &p, crate::sql::ruleutils::Stored::Condition)
-            {
-                nix.predicate = Some(new);
-                changed = true;
+            if let Some(p) = &ix.predicate {
+                reprint(self, Reprint::Predicate(ixo), p, Place::Predicate(&row_of));
             }
-            if changed {
-                self.cat.put_index(nix);
+        }
+        for con in t.constraints.clone() {
+            let ConstraintKind::Exclusion { index, ops } = &con.kind else { continue };
+            let types = self.exclusion_types(&row_of, *index);
+            let retyped = self.reprints.iter().filter_map(|r| if let Reprint::Key(i, k) = r.0 { (i == *index).then_some(k) } else { None }).collect::<Vec<_>>();
+            let columns = self.cat.indexes.get(index).map(|x| x.columns.clone()).unwrap_or_default();
+            for (k, op) in ops.iter().enumerate() {
+                let here = matches!(columns.get(k).map(|c| &c.key), Some(IndexKey::Column(i)) if *i == idx) || retyped.contains(&k);
+                let at = Reprint::Operator(con.oid, k);
+                if here && !self.reprints.iter().any(|r| r.0 == at)
+                    && let Some(Some(ty)) = types.get(k)
+                    && let Some((_, shown)) = crate::sql::ruleutils::exclusion_operator(self.ctx, ty, op)
+                {
+                    self.reprints.push((at, format!("a {shown} b")));
+                }
             }
         }
         t.columns[idx].ty = ty.clone();
@@ -7380,25 +7619,39 @@ impl Ddl<'_, '_> {
         // expression and coerces it to the new type, implicitly (deparsed without the cast):
         // it is the default as it showed under the old type (`''::character varying` of a
         // varchar column made text; Supabase Auth's phone_change), and converts from that type.
-        if let Some(d) = t.columns[idx].default.clone() {
-            let d = crate::catalog::system::shown_default(self.ctx, &Arc::new(old.clone()), &d, &from);
-            t.columns[idx].default = Some(d.clone());
-            let n = ast::parse_expr(&d)?;
-            let e = b.as_bound(|b| b.bind_scalar(&n, Clause::Default))?;
-            b.coerce_assign(e, &ty, &colname).map_err(|_| {
-                Error::new(
-                    code::DATATYPE_MISMATCH,
-                    format!(
-                        "default for column \"{colname}\" cannot be cast automatically to type {}",
-                        ty.display()
+        // (A generation expression is as it was too.)
+        if let Some(d) = t.columns[idx].default.clone().or_else(|| t.columns[idx].generated.clone()) {
+            // (`StoreAttrDefault` of the tree it had: what its names mean stays.)
+            let generated = t.columns[idx].generated.is_some();
+            let was = if generated { Place::Generated(&row_of, &from, &colname) } else { Place::Default(&from, &colname) };
+            // (The coercion to the old type on top of it isn't shown, nor in the way of the new one: strip_implicit_coercions. A
+            // default 5 of a text column goes back to integer, a default 5::text doesn't.)
+            let shown = crate::sql::ruleutils::def_text(&self.pathless(), was, &d, false)?;
+            let ta = Arc::new(t.clone());
+            let converts = |r: Result<crate::catalog::Def>| {
+                r.map_err(|e| match e.code {
+                    code::DATATYPE_MISMATCH => Error::new(
+                        code::DATATYPE_MISMATCH,
+                        format!(
+                            "{} for column \"{colname}\" cannot be cast automatically to type {}",
+                            if generated { "generation expression" } else { "default" },
+                            ty.display()
+                        ),
                     ),
-                )
-            })?;
+                    _ => e,
+                })
+            };
+            if generated {
+                t.columns[idx].generated = Some(converts(self.store_anew(Place::Generated(&ta, &ty, &colname), shown, &d.uses))?);
+            } else {
+                t.columns[idx].default = Some(converts(self.store_anew(Place::Default(&ty, &colname), shown, &d.uses))?);
+            }
             t.columns[idx].def_oid = self.cat.alloc_oid();
         }
         // ATPostAlterTypeCleanup makes anew what depends on the column, taking new oids (in
         // the later passes: flush_type_rebuilds); the table is rewritten unless the new type
         // is binary compatible.
+        self.lock_retyped_keys(&old, idx)?;
         self.remember_type_rebuilds(&old, idx);
         let domain_checked = domain
             .and_then(|d| self.cat.domains.get(&d))
@@ -7446,29 +7699,13 @@ impl Ddl<'_, '_> {
         // The column's indexes are made anew over the new type before any row converts
         // (ATPostAlterTypeCleanup in ATRewriteCatalogs, ahead of ATRewriteTables): one whose
         // access method has no default operator class for it fails first.
+        let (was, now) = (Arc::new(old.clone()), Arc::new(t.clone()));
         for ixo in t.indexes.iter().chain(t.pkey_index.iter()) {
-            let Some(ix) = self.cat.index(*ixo).cloned() else {
-                continue;
-            };
-            for c in &ix.columns {
-                if c.opclass != 0 || !matches!(c.key, IndexKey::Column(k) if k == idx) {
-                    continue;
-                }
-                let am = self
-                    .cat
-                    .access_method_by_name(&ix.method)
-                    .map_or_else(|| system::access_method_oid(&ix.method), |a| a.oid);
-                if self.cat.default_opclass(am, &ty) == 0 {
-                    return Err(Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!(
-                            "data type {} has no default operator class for access method \"{}\"",
-                            ty.without_typmod().display(),
-                            ix.method
-                        ),
-                    )
-                    .hint("You must specify an operator class for the index or define a default operator class for the data type."));
-                }
+            let Some(ix) = self.cat.index(*ixo).cloned() else { continue };
+            if let Some(classes) = self.classes_of_new_type(&ix, idx, &was, &now)? {
+                let mut nix = (*ix).clone();
+                nix.columns.iter_mut().zip(classes).for_each(|(c, new)| (c.opclass, c.collation) = new);
+                self.cat.put_index(nix);
             }
         }
         // Converted with the statement's others, in one rewrite at its end.
@@ -7476,63 +7713,17 @@ impl Ddl<'_, '_> {
             convs.push((idx, conv));
             return Ok(t);
         }
-        // Foreign keys must stay type-compatible: re-check by rebuilding them.
+        self.store_reprints(&mut t)?;
         if !self.stored_alike(&old, &t, &[idx]) {
             self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
                 r[idx] = eval(&conv, &r, self.ctx)?;
                 Ok(r)
             })?;
         }
-        // Foreign keys over the column are made anew (ATPostAlterTypeCleanup): their
-        // types must still go together.
-        let fk_mismatch = |name: &str, ca: &str, cb: &str, a: &DataType, b: &DataType| {
-            Error::new(
-                code::DATATYPE_MISMATCH,
-                format!("foreign key constraint \"{name}\" cannot be implemented"),
-            )
-            .detail(format!(
-                "Key columns \"{ca}\" of the referencing table and \"{cb}\" of the referenced table are of incompatible types: {} and {}.",
-                a.without_typmod().display(),
-                b.without_typmod().display()
-            ))
-        };
-        for c in &t.constraints {
-            if let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &c.kind
-                && (columns.contains(&idx) || *ref_table == t.oid && ref_columns.contains(&idx))
-            {
-                let parent = if *ref_table == t.oid {
-                    Some(Arc::new(t.clone()))
-                } else {
-                    self.cat.tables.get(ref_table).cloned()
-                };
-                if let Some(p) = parent {
-                    for (a, r) in columns.iter().zip(ref_columns) {
-                        let (ta, tb) = (&t.columns[*a].ty, &p.columns[*r].ty);
-                        if !fk_types_compatible(ta, tb) {
-                            return Err(fk_mismatch(&c.name, &t.columns[*a].name, &p.columns[*r].name, ta, tb));
-                        }
-                    }
-                }
-            }
-        }
-        for (child, con) in self.cat.referencing_fks(t.oid) {
-            if child.oid == t.oid {
-                continue;
-            }
-            if let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind
-                && ref_columns.contains(&idx)
-            {
-                for (a, r) in columns.iter().zip(ref_columns) {
-                    let (ta, tb) = (&child.columns[*a].ty, &t.columns[*r].ty);
-                    if !fk_types_compatible(ta, tb) {
-                        return Err(fk_mismatch(&con.name, &child.columns[*a].name, &t.columns[*r].name, ta, tb));
-                    }
-                }
-            }
-        }
         // Re-validate constraints with the new type (made anew from their text: errors
         // carry no position).
-        self.check_rewritten_rows(&t)?;
+        self.retyped(&old, &[idx]);
+        self.check_rewritten_rows(&t, &[idx])?;
         Ok(t)
     }
 
@@ -7555,7 +7746,8 @@ impl Ddl<'_, '_> {
                 Ok(out)
             })?;
         }
-        self.check_rewritten_rows(t)
+        self.retyped(from, &columns);
+        self.check_rewritten_rows(t, &columns)
     }
 
     /// Whether `old`'s stored rows and index entries are `new`'s as they are, byte for byte,
@@ -7578,45 +7770,194 @@ impl Ddl<'_, '_> {
             // or one replaced since.)
             && old.indexes.iter().chain(&old.pkey_index).all(|i| {
                 self.cat.index(*i).is_some_and(|ix| {
-                    let uses = |e: &str| columns.iter().any(|&c| view_mentions(e, &old.columns[c].name));
+                    let uses = |e: &crate::catalog::Def| columns.iter().any(|&c| view_mentions(&e.sql, &old.columns[c].name));
                     ix.valid && !ix.not_ready && ix.check_xmin == 0
-                        && !ix.predicate.as_deref().is_some_and(uses)
+                        && !ix.predicate.as_ref().is_some_and(uses)
                         && !ix.columns.iter().any(|c| matches!(&c.key, IndexKey::Expr(e) if uses(e)))
                 })
             })
     }
 
-    /// What `t`'s rows are checked against. Its defaults aren't bound: one may read a sequence this statement made,
-    /// which name resolution doesn't see yet.
-    fn row_checks(&self, t: &Table) -> Result<crate::sql::plan::TableRules> {
-        let mut t = t.clone();
-        t.columns.iter_mut().for_each(|c| c.default = None);
-        crate::sql::binder::table_rules(&Arc::new(t), self.ctx)
-    }
-
-    /// Check the constraints bound over the new types after the rewrite.
-    fn check_rewritten_rows(&self, t: &Table) -> Result<()> {
-        let mut rules = self.row_checks(t).map_err(|e| e.without_position())?;
-        // rewrite_rows checked each valid NOT NULL already. Keep the scan when
-        // there is anything else to recheck, including an unvalidated NOT NULL.
-        if rules.rls_checks.is_empty() && rules.checks.is_empty() && rules.view_checks.is_empty()
-            && rules.domain_checks.iter().all(Option::is_none)
-            && !t.constraints.iter().any(|c| !c.validated && matches!(c.kind, ConstraintKind::NotNull { .. }))
-        {
+    /// `columns` of `t` have new types: their domains, and the valid CHECK constraints on them, made anew over those types,
+    /// are checked (ATPostAlterTypeCleanup). (The rewrite has checked the valid NOT NULLs. The others aren't looked at: a
+    /// NOT VALID one's rows may be bad, and a function may say something else by now.)
+    fn check_rewritten_rows(&self, t: &Table, columns: &[usize]) -> Result<()> {
+        let rules = self.rules_of(&Arc::new(t.clone())).map_err(|e| e.without_position())?;
+        if t.is_foreign() {
             return Ok(());
         }
-        // Keep domain, RLS and NOT NULL errors as they are. Table CHECKs
-        // run last, with the same diagnostics as VALIDATE CONSTRAINT.
-        let checks = std::mem::take(&mut rules.checks);
+        // (By what they depend on: a whole row is none of its columns, and one whose text calls a function may show it only there.)
+        // (One that can't be told says nothing of its columns: it may be over these, and is refused.)
+        let ta = Arc::new(t.clone());
+        let ctx = self.ctx.reading_catalog(Arc::new({
+            let mut cat = self.cat.clone();
+            cat.put_table(t.clone());
+            cat
+        }));
+        let on_them = |name: &str| {
+            t.constraints.iter().any(|c| {
+                c.validated
+                    && c.name == name
+                    && matches!(&c.kind, ConstraintKind::Check { expr, .. } if crate::catalog::depend::check_columns(&ctx, &ta, expr).is_none_or(|of| of.iter().any(|a| columns.iter().any(|&i| *a as usize == i + 1))))
+            })
+        };
+        // (To be computed now, each once more for that.)
+        let mut checks = Vec::new();
+        for (name, _) in rules.checks.iter().filter(|(name, _)| on_them(name)) {
+            let def = t.constraints.iter().find_map(|c| match &c.kind {
+                ConstraintKind::Check { expr, .. } if c.name == *name => Some(expr),
+                _ => None,
+            });
+            if let Some(d) = def {
+                checks.push((name.clone(), self.run_check(&ta, d)?));
+            }
+        }
+        let mut domains = Vec::new();
+        for &i in columns.iter().filter(|&&i| rules.domain_checks[i].is_some()) {
+            domains.extend(self.domain_checks_of(&ta, i)?.map(|d| (i, d)));
+        }
+        if checks.is_empty() && domains.is_empty() {
+            return Ok(());
+        }
         for (_, row) in self.table_rows(t)? {
-            crate::exec::dml::check_row(&rules, &row, self.ctx)?;
-            if t.foreign.is_none() {
-                for (name, expr) in &checks {
-                    self.check_existing_row(t, &row, name, expr)?;
-                }
+            for (i, d) in &domains {
+                d.check(&row[*i], self.ctx)?;
+            }
+            // (With the diagnostics of VALIDATE CONSTRAINT.)
+            for (name, expr) in &checks {
+                self.check_existing_row(t, &row, name, expr)?;
             }
         }
         Ok(())
+    }
+
+    /// Column `idx` of `t` gets another type: the tables at the other end of the foreign keys on it are locked, before any row is
+    /// written, whether the key is checked again or not (ATPostAlterTypeCleanup drops the key and makes it anew).
+    fn lock_retyped_keys(&mut self, t: &Table, idx: usize) -> Result<()> {
+        let mut others: Vec<u32> = Vec::new();
+        for c in &t.constraints {
+            if let ConstraintKind::ForeignKey { columns, ref_table, .. } = &c.kind
+                && columns.contains(&idx)
+            {
+                others.push(*ref_table);
+            }
+        }
+        let on = |c: &Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if ref_columns.contains(&idx));
+        others.extend(self.cat.referencing_fks(t.oid).into_iter().filter(|(_, c)| on(c)).map(|(t, _)| t.oid));
+        let mut seen = HashSet::from([t.oid]);
+        for &o in &others {
+            let parted = self.cat.tables.get(&o).is_some_and(|t| t.partkey.is_some());
+            for o in if parted { self.cat.inheritors(o) } else { vec![o] } {
+                if seen.insert(o) {
+                    self.note_lock_ok(o, lockmode::ACCESS_EXCLUSIVE)?;
+                }
+            }
+        }
+        // (What others did to one that was waited for.)
+        self.refresh_catalog()?;
+        // (dropconstraint_internal, of the partitions whose copies of the key go with it.)
+        others.into_iter().filter(|o| *o != t.oid).try_for_each(|o| self.inheritors_not_in_use(o, "ALTER TABLE"))
+    }
+
+    fn retyped(&mut self, old: &Table, columns: &[usize]) {
+        let rewritten = self.rewrites.contains(&old.oid);
+        if let Some(r) = self.retyped.iter_mut().find(|r| r.table == old.oid) {
+            r.columns.extend(columns);
+            r.rewritten |= rewritten;
+            return;
+        }
+        let old_cols = old.columns.iter().map(|c| (c.ty.clone(), c.collation.clone())).collect();
+        let was = self.retyped.first().map_or_else(|| self.synced.clone(), |r| r.was.clone());
+        self.retyped.push(Retyped { table: old.oid, columns: columns.to_vec(), rewritten, old_cols, was });
+    }
+
+    /// The end of an ALTER TABLE that gave columns other types, once every table of the statement has its new rows and indexes:
+    /// a foreign key on them, from either side, is still possible; and the valid ones and the exclusion constraints hold, where
+    /// a value may be another (the table was written anew) or equal to others than before (ATPostAlterTypeCleanup makes them
+    /// anew, and TryReuseIndex and TryReuseForeignKey say which needn't be checked).
+    pub(super) fn check_retyped_keys(&mut self) -> Result<()> {
+        // (Table, constraint, whether its table or the referenced one was written anew.)
+        let mut keys: Vec<(u32, u32, bool)> = Vec::new();
+        let Some(before) = self.retyped.first().map(|r| r.was.clone()) else { return Ok(()) };
+        for r in std::mem::take(&mut self.retyped) {
+            let Some(t) = self.cat.tables.get(&r.table).cloned() else { continue };
+            let on = |cols: &[usize]| cols.iter().any(|c| r.columns.contains(c));
+            for c in &t.constraints {
+                match &c.kind {
+                    ConstraintKind::ForeignKey { columns, .. } if on(columns) => keys.push((t.oid, c.oid, r.rewritten)),
+                    ConstraintKind::Exclusion { index, ops } if t.partkey.is_none() => {
+                        let anew = |ix: &Index| index_reads(ix, &t, &r.columns) && (r.rewritten || !index_compatible(ix, &r.old_cols, &t, Some(ops)));
+                        if self.cat.index(*index).is_some_and(|ix| anew(ix)) {
+                            self.as_owner(self.owner_in_pass(&t), |d| d.validate_exclusion(&t, *index, &c.name))?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let refs = self.cat.referencing_fks(t.oid).into_iter();
+            keys.extend(refs.filter(|(_, c)| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if on(ref_columns))).map(|(t, c)| (t.oid, c.oid, r.rewritten)));
+        }
+        let mut checks: Vec<(u32, u32, bool)> = Vec::new();
+        for (oid, con, rewritten) in keys {
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            // An entry for one partition of the referenced table: the key itself is on the whole of it.
+            let mut key = t.constraints.iter().find(|c| c.oid == con);
+            while let Some(up) = key.and_then(|k| t.constraints.iter().find(|c| c.oid == k.parent)) {
+                key = Some(up);
+            }
+            let Some(key) = key else { continue };
+            match checks.iter_mut().find(|c| (c.0, c.1) == (oid, key.oid)) {
+                Some(c) => c.2 |= rewritten,
+                None => checks.push((oid, key.oid, rewritten)),
+            }
+        }
+        for (oid, con, rewritten) in checks {
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            let Some(key) = t.constraints.iter().find(|c| c.oid == con) else { continue };
+            let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, match_full, .. } = &key.kind else { continue };
+            let Some(parent) = self.cat.tables.get(ref_table).cloned() else { continue };
+            // (A partition's copy: its table's key has been looked at.)
+            if key.parent == 0 {
+                self.may_refer(&t, &parent, ref_columns)?;
+                self.fk_keys_fit(&key.name, &t, columns, &parent, ref_columns)?;
+            }
+            // (A partitioned table's rows are its partitions', whose copies of the key are here too.)
+            if !key.validated || !key.enforced || t.partkey.is_some() || self.pending_detach(oid) {
+                continue;
+            }
+            if rewritten || self.key_compares_otherwise(&before, &t, key, columns, &parent, ref_columns) {
+                self.validate_fk(&t, &parent, columns, ref_columns, &key.name, *match_full, key.is_period())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether foreign key `key` of `t` may find another row of `parent` equal, or none, than in catalog `was`, the stored
+    /// values the same (ATAddForeignKeyConstraint's old_check_ok): by another operator, another cast to its operand, or a
+    /// nondeterministic collation.
+    fn key_compares_otherwise(&self, was: &Catalog, t: &Table, key: &Constraint, columns: &[usize], parent: &Table, ref_columns: &[usize]) -> bool {
+        let (Some(t0), Some(p0)) = (was.tables.get(&t.oid), was.tables.get(&parent.oid)) else { return true };
+        let ops = |cat: &Catalog, t: &Table| {
+            let index = crate::catalog::depend::fk_index(cat, parent.oid, ref_columns)?;
+            system::fk_eq_ops(cat, t, columns, parent.oid, ref_columns, index, key.is_period()).map(|o| o.0)
+        };
+        let (Some(old), Some(new)) = (ops(was, t0), ops(&self.cat, t)) else { return true };
+        let operand = |op: u32| match crate::sql::func::operator_by_oid(op) {
+            Some(o) => Some(system::type_oid(&self.cat, &o.right)),
+            None => self.cat.operators.get(&op).map(|o| system::type_oid(&self.cat, &o.right)),
+        };
+        // (A polymorphic operand is of the column's type.)
+        let relabeled = |ty: u32, op: u32| {
+            operand(op).is_some_and(|o| !matches!(o, 2249 | 2277 | 2283 | 2776 | 3500 | 3831 | 4537 | 4538 | 5077..=5080) && self.binary_coercible(ty, o).is_some())
+        };
+        let nondeterministic = |cat: &Catalog, c: &crate::catalog::Column| crate::types::collation::equality(cat, c).is_some();
+        columns.iter().zip(ref_columns).zip(old.iter().zip(&new)).any(|((c, r), (o, n))| {
+            let (from, to) = (system::type_oid(was, &t0.columns[*c].ty), system::type_oid(&self.cat, &t.columns[*c].ty));
+            let sides = [(&t0.columns[*c], &t.columns[*c]), (&p0.columns[*r], &parent.columns[*r])];
+            o != n
+                || from != to && !(relabeled(from, *n) && relabeled(to, *n))
+                || sides.into_iter().any(|(a, b)| a.collation != b.collation && (nondeterministic(was, a) || nondeterministic(&self.cat, b)))
+        })
     }
 
     /// ALTER TABLE DROP CONSTRAINT: the constraint and whatever depends on it.
@@ -7645,6 +7986,12 @@ impl Ddl<'_, '_> {
         };
         if let ConstraintKind::NotNull { column } = con.kind {
             not_null_droppable(&self.cat, &t, column)?;
+            if t.columns[column].identity.is_some() {
+                return Err(Error::new(
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{}\" of relation \"{}\" is an identity column", t.columns[column].name, t.name),
+                ));
+            }
         }
         // (dropconstraint_internal: the referenced table must be safe to alter too, and
         // the partitions whose copies go with it.)
@@ -7717,23 +8064,24 @@ impl Ddl<'_, '_> {
 
     // ── RENAME / SET SCHEMA ──
 
-    /// RENAME COLUMN on one table: the column and every stored definition naming it.
-    fn rename_table_column(&mut self, t: Mine, idx: usize, newname: &str) -> Result<()> {
-        if t.column_index(newname).is_some() {
-            return Err(Error::new(
-                code::DUPLICATE_COLUMN,
-                format!(
-                    "column \"{newname}\" of relation \"{}\" already exists",
-                    t.name
-                ),
-            ));
-        }
+    /// RENAME COLUMN of these tables' columns (a tree's, the descendants first): the columns, then every
+    /// stored definition naming one, which reads the whole tree.
+    fn rename_table_columns(&mut self, columns: Vec<(Mine, usize)>, newname: &str) -> Result<()> {
         let before = Arc::new(self.cat.clone());
-        let mut t = t.into_table();
-        t.columns[idx].name = newname.to_string();
-        let oid = t.oid;
-        self.cat.put_table(t);
-        self.follow_renames(&before, &[super::stored::Change::Column(oid, idx as i16 + 1)])
+        let mut changes = Vec::with_capacity(columns.len());
+        for (t, idx) in columns {
+            let mut t = t.into_table();
+            if t.column_index(newname).is_some() {
+                return Err(Error::new(
+                    code::DUPLICATE_COLUMN,
+                    format!("column \"{newname}\" of relation \"{}\" already exists", t.name),
+                ));
+            }
+            t.columns[idx].name = newname.to_string();
+            changes.push(super::stored::Change::Column(t.oid, idx as i16 + 1));
+            self.cat.put_table(t);
+        }
+        self.follow_renames(&before, &changes)
     }
 
     /// ALTER TABLE / INDEX ... RENAME of a TOAST table or its index (`index`) of table `t`:
@@ -7892,7 +8240,6 @@ impl Ddl<'_, '_> {
                         self.cat.remove_name(q.schema, &q.name);
                         q.name = newname.clone();
                         self.cat.put_sequence(q.clone());
-                        self.rewrite_seq_defaults(q.oid)?;
                     }
                     Relation::Index(i) => {
                         let mut i = (*i).clone();
@@ -8041,18 +8388,18 @@ impl Ddl<'_, '_> {
                             }
                         }
                         // (renameatt_internal renames the descendants first, then the table.)
-                        let me = t.oid;
+                        let mut columns = Vec::with_capacity(all.len());
                         for oid in all.into_iter().skip(1) {
                             let Some(c) = self.cat.table(oid).cloned() else {
                                 continue;
                             };
                             let c = self.mine(&c)?;
                             if let Some(i) = c.column_index(&s.subname) {
-                                self.rename_table_column(c, i, &newname)?;
+                                columns.push((c, i));
                             }
                         }
-                        let t = self.mine(self.cat.table(me).unwrap_or(&t))?;
-                        self.rename_table_column(t, idx, &newname)?;
+                        columns.push((self.mine(&t)?, idx));
+                        self.rename_table_columns(columns, &newname)?;
                     }
                     Relation::View(v) => {
                         let mut v = (*v).clone();
@@ -8073,7 +8420,6 @@ impl Ddl<'_, '_> {
                         }
                         let before = Arc::new(self.cat.clone());
                         v.columns[i].0 = newname.clone();
-                        self.rename_statistics_column(v.oid, &s.subname, &newname)?;
                         if let Some(st) = &v.storage {
                             let mut st = (**st).clone();
                             if let Some(j) = st.column_index(&s.subname) {
@@ -8150,11 +8496,16 @@ impl Ddl<'_, '_> {
                             continue;
                         };
                         let mut c = self.mine(&c)?;
+                        let taken = c.constraints.iter().any(|k| k.name == newname);
+                        let cname = c.name.clone();
                         if let Some(k) = c
                             .constraints
                             .iter_mut()
                             .find(|k| k.name == s.subname && k.inhcount > 0)
                         {
+                            if taken {
+                                return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{newname}\" for relation \"{cname}\" already exists")));
+                            }
                             k.name = newname.clone();
                             self.cat.put_table(c.into_table());
                         }
@@ -8397,28 +8748,6 @@ impl Ddl<'_, '_> {
         }
     }
 
-    /// Serial defaults spell out their sequence's name: follow a rename.
-    fn rewrite_seq_defaults(&mut self, seq: u32) -> Result<()> {
-        let Some(sq) = self.cat.sequences.get(&seq).cloned() else {
-            return Ok(());
-        };
-        let Some((toid, col)) = sq.owned_by else {
-            return Ok(());
-        };
-        let Some(t) = self.cat.tables.get(&toid).cloned() else {
-            return Ok(());
-        };
-        let mut t = (*t).clone();
-        if t.columns[col].identity.is_none() {
-            t.columns[col].default = Some(format!(
-                "nextval('{}'::regclass)",
-                self.qualified(sq.schema, &sq.name).replace('\'', "''")
-            ));
-        }
-        self.cat.put_table(t);
-        Ok(())
-    }
-
     pub(super) fn set_schema(&mut self, s: &pb::AlterObjectSchemaStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let kind = O::try_from(s.object_type).unwrap_or(O::ObjectTable);
@@ -8488,6 +8817,9 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                if matches!(rel, Relation::Table(_) | Relation::View(_)) {
+                    self.type_name_free(new_schema, &name, true)?;
+                }
                 let before = Arc::new(self.cat.clone());
                 let mut moved = vec![super::stored::Change::Rel(rel.oid())];
                 match rel {
@@ -8524,7 +8856,6 @@ impl Ddl<'_, '_> {
                             q.schema = new_schema;
                             moved.push(super::stored::Change::Rel(q.oid));
                             self.cat.put_sequence(q.clone());
-                            self.rewrite_seq_defaults(q.oid)?;
                         }
                     }
                     Relation::View(v) => {
@@ -8551,7 +8882,6 @@ impl Ddl<'_, '_> {
                         self.cat.remove_name(q.schema, &q.name);
                         q.schema = new_schema;
                         self.cat.put_sequence(q.clone());
-                        self.rewrite_seq_defaults(q.oid)?;
                     }
                     Relation::Index(_) => {
                         return Err(Error::new(
@@ -8695,6 +9025,10 @@ impl Ddl<'_, '_> {
                 self.check_set_namespace(from, new_schema)?;
                 self.type_name_free(new_schema, &tname, true)?;
                 let before = Arc::new(self.cat.clone());
+                // (A multirange type alone. It was left where it was, and went with that schema.)
+                if self.cat.ranges.values().any(|r| r.multi_oid == oid) {
+                    self.cat.multirange_schemas.insert(oid, new_schema);
+                }
                 if let Some(e) = self.cat.enums.get(&oid).cloned() {
                     let mut e = (*e).clone();
                     e.schema = new_schema;
@@ -8709,6 +9043,8 @@ impl Ddl<'_, '_> {
                     self.cat.composites.insert(oid, Arc::new(c));
                 } else if let Some(r) = self.cat.ranges.get(&oid).cloned() {
                     let mut r = (*r).clone();
+                    // (Its multirange type stays where it is.)
+                    self.cat.multirange_schemas.entry(r.multi_oid).or_insert(r.schema);
                     r.schema = new_schema;
                     self.cat.ranges.insert(oid, Arc::new(r));
                 }
@@ -8750,6 +9086,7 @@ impl Ddl<'_, '_> {
                 return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
                     .hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
             }
+            self.not_others(t.schema, "truncate")?;
             // Without ONLY, the inheritance children too.
             let all = if rv.inh {
                 self.lock_inheritors(t.oid, lockmode::ACCESS_EXCLUSIVE)?;
@@ -8847,7 +9184,7 @@ impl Ddl<'_, '_> {
         use crate::catalog::trigger_type as tt;
         let mut trigs = Vec::with_capacity(tables.len());
         for t in &tables {
-            trigs.push(self.binder().bound_triggers(t)?);
+            trigs.push(self.looking(|b| b.bound_triggers(t))?);
         }
         for (t, b) in tables.iter().zip(&trigs) {
             crate::exec::trigger::statement(b, t, true, tt::TRUNCATE, &[], self.ctx)?;
@@ -9060,6 +9397,7 @@ impl Ddl<'_, '_> {
         let cur = self.ctx.txn.borrow().catalog();
         if cur.version != self.synced.version {
             let cat = catmerge::merge(&self.synced, &self.cat, &cur)?;
+            self.path = self.path.over(&cur);
             (self.cat, self.synced) = (cat, cur);
         }
         Ok(())
@@ -9194,10 +9532,8 @@ impl Ddl<'_, '_> {
         ancestors: &mut Vec<u32>,
     ) -> Result<()> {
         let user = if v.option("security_invoker") { self.me() } else { v.owner };
-        let Ok(q) = ast::parse_stmt(&v.query) else {
-            return Ok(());
-        };
-        let Some(ne) = q.node.as_ref() else {
+        let q = v.query.look()?;
+        let Some(ne) = q.kind() else {
             return Ok(());
         };
         let mut ctes = HashSet::new();
@@ -9215,7 +9551,11 @@ impl Ddl<'_, '_> {
             }
             let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
             // (By the names the view was stored with, which nobody is asked USAGE for again.)
-            let Some(rel) = self.cat.lookup(schema, &rv.relname, &self.search_path().as_bound())? else {
+            let found = match v.query.has_table() {
+                true => v.query.uses.relation(schema, &rv.relname).and_then(|oid| self.cat.relation_by_oid(oid)),
+                false => self.cat.lookup(schema, &rv.relname, &self.search_path().as_bound())?,
+            };
+            let Some(rel) = found else {
                 continue;
             };
             let oid = rel.oid();
@@ -9255,91 +9595,6 @@ impl Ddl<'_, '_> {
             }
         }
         Ok(())
-    }
-
-    /// The user functions a call may be of (by name, schema and number of arguments).
-    pub(super) fn call_targets(&self, fc: &pb::FuncCall) -> Vec<u32> {
-        let parts = names(&fc.funcname);
-        let fname = parts.last().cloned().unwrap_or_default();
-        let schemas: Vec<u32> = match parts.as_slice() {
-            // (Whether the name may be looked up is known by now: the call was bound.)
-            [.., sc, _] => self.cat.schema_unchecked(sc).map(|s| vec![s.oid]).unwrap_or_default(),
-            _ => self.cat.effective_path(self.search_path()),
-        };
-        let n = if fc.agg_star { 0 } else { fc.args.len() };
-        self.cat
-            .functions
-            .values()
-            .filter(|f| {
-                f.name == fname
-                    && schemas.contains(&f.schema)
-                    && (f.args.len() == n
-                        || f.is_variadic()
-                        || f.defaults.iter().any(Option::is_some))
-            })
-            .map(|f| f.oid)
-            .collect()
-    }
-
-    /// Relations a view's query reads (for dependency checks).
-    pub(super) fn view_deps(&self, q: &pb::Node) -> Vec<u32> {
-        let mut out = Vec::new();
-        self.view_deps_in(q, &HashSet::new(), &mut out);
-        out
-    }
-
-    fn view_deps_in(&self, q: &pb::Node, outer_ctes: &HashSet<String>, out: &mut Vec<u32>) {
-        let Some(ne) = q.node.as_ref() else {
-            return;
-        };
-        let mut ctes = outer_ctes.clone();
-        for (node, _, _, _) in ne.nodes() {
-            if let pg_query::NodeRef::CommonTableExpr(c) = node {
-                ctes.insert(c.ctename.clone());
-            }
-        }
-        for (node, _, _, _) in ne.nodes() {
-            // (The node walk doesn't enter an indirection's argument: `(f(x)).col`.)
-            if let pg_query::NodeRef::AIndirection(ind) = node
-                && let Some(arg) = ind.arg.as_deref()
-            {
-                self.view_deps_in(arg, &ctes, out);
-            }
-            // User functions it calls.
-            if let pg_query::NodeRef::FuncCall(fc) = node {
-                for f in self.call_targets(fc) {
-                    if !out.contains(&f) {
-                        out.push(f);
-                    }
-                }
-            }
-            // (The node walk doesn't enter TABLESAMPLE's relation.)
-            let rv = match node {
-                pg_query::NodeRef::RangeVar(rv) => Some(rv),
-                pg_query::NodeRef::RangeTableSample(ts) => {
-                    match ts.relation.as_deref().and_then(|n| n.node.as_ref()) {
-                        Some(NodeEnum::RangeVar(rv)) => Some(rv),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(rv) = rv {
-                if rv.schemaname.is_empty() && ctes.contains(&rv.relname) {
-                    continue;
-                }
-                let schema = if rv.schemaname.is_empty() {
-                    None
-                } else {
-                    Some(rv.schemaname.as_str())
-                };
-                if let Ok(Some(r)) = self.cat.lookup(schema, &rv.relname, self.search_path())
-                    && !out.contains(&r.oid())
-                {
-                    out.push(r.oid());
-                }
-            }
-        }
     }
 }
 
@@ -9451,15 +9706,117 @@ pub(super) fn alter_cmd_lock(cmd: &pb::AlterTableCmd) -> i32 {
 }
 
 impl Ddl<'_, '_> {
+    /// The tables below `t` that a form of ALTER TABLE on it asks CheckAlterTableIsSafe of: all of them, only as far down as
+    /// the change goes on (a child that keeps its column or constraint stops it), or none (a key, a NO INHERIT constraint,
+    /// identity, triggers).
+    fn descendants_checked(&self, t: &Table, c: &pb::AlterTableCmd) -> Vec<u32> {
+        use pb::AlterTableType as A;
+        let column = |t: &Table, name: &str| t.columns.iter().position(|k| k.name == name && !k.dropped);
+        let not_null = |t: &Table, name: &str| {
+            let at = column(t, name)?;
+            t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::NotNull { column } if column == at)).cloned()
+        };
+        // Level by level, below the tables `goes_on` says the change reaches further from.
+        let walk = |goes_on: &dyn Fn(&Table) -> bool| {
+            let (mut out, mut from) = (Vec::new(), vec![t.oid]);
+            while let Some(p) = from.pop() {
+                for &k in self.cat.children(p) {
+                    if !out.contains(&k) {
+                        out.push(k);
+                        if self.cat.tables.get(&k).is_some_and(|k| goes_on(k)) {
+                            from.push(k);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let all = || self.cat.inheritors(t.oid).split_off(1);
+        let gains_not_null = |col: &str| match not_null(t, col) {
+            None if column(t, col).is_some() => walk(&|k| not_null(k, col).is_none()),
+            _ => Vec::new(),
+        };
+        let inherited_only = |k: &Constraint| k.inhcount == 1 && !k.islocal;
+        let loses_not_null = |col: &str| match not_null(t, col) {
+            Some(k) if !k.no_inherit => walk(&|k| not_null(k, col).is_some_and(|k| inherited_only(&k))),
+            _ => Vec::new(),
+        };
+        match A::try_from(c.subtype).unwrap_or(A::Undefined) {
+            A::AtAddColumn => match c.def.as_deref().and_then(inner) {
+                Some(NodeEnum::ColumnDef(d)) if column(t, &d.colname).is_none() => walk(&|k| column(k, &d.colname).is_none()),
+                _ => Vec::new(),
+            },
+            // (A column of the partition key can't go: that is said first.)
+            A::AtDropColumn => match column(t, &c.name) {
+                Some(i) if !self.partkey_uses(t, i) => walk(&|k| column(k, &c.name).is_some_and(|i| k.columns[i].inhcount == 1 && !k.columns[i].islocal)),
+                _ => Vec::new(),
+            },
+            // (ATExecSetNotNull looks for the constraint first, set_attnotnull asks: a child that has one isn't asked.)
+            A::AtSetNotNull => {
+                let mut out = gains_not_null(&c.name);
+                out.retain(|k| self.cat.tables.get(k).is_some_and(|k| not_null(k, &c.name).is_none()));
+                out
+            }
+            A::AtDropNotNull => loses_not_null(&c.name),
+            A::AtAlterColumnType if column(t, &c.name).is_none() => Vec::new(),
+            A::AtColumnDefault | A::AtSetExpression | A::AtDropExpression | A::AtSetStatistics | A::AtSetStorage | A::AtAlterColumnType => all(),
+            A::AtAddConstraint => {
+                let Some(NodeEnum::Constraint(k)) = c.def.as_deref().and_then(inner) else { return Vec::new() };
+                match pb::ConstrType::try_from(k.contype) {
+                    Ok(pb::ConstrType::ConstrCheck) if !k.is_no_inherit => {
+                        walk(&|t: &Table| k.conname.is_empty() || !t.constraints.iter().any(|x| x.name == k.conname))
+                    }
+                    Ok(pb::ConstrType::ConstrNotnull) if !k.is_no_inherit => names(&k.keys).first().map_or(Vec::new(), |c| gains_not_null(c)),
+                    // (A primary key makes its columns NOT NULL first.)
+                    Ok(pb::ConstrType::ConstrPrimary) => names(&k.keys).iter().flat_map(|c| gains_not_null(c)).collect(),
+                    Ok(pb::ConstrType::ConstrForeign) if t.partkey.is_some() => all(),
+                    _ => Vec::new(),
+                }
+            }
+            // (ATCheckPartitionsNotInUse looks at every partition before it looks for the constraint.)
+            A::AtDropConstraint if t.partkey.is_some() => all(),
+            A::AtDropConstraint => match t.constraints.iter().find(|k| k.name == c.name) {
+                Some(Constraint { kind: ConstraintKind::Check { no_inherit: false, .. }, .. }) => {
+                    walk(&|t| t.constraints.iter().any(|k| k.name == c.name && inherited_only(k)))
+                }
+                Some(Constraint { kind: ConstraintKind::NotNull { column }, .. }) => loses_not_null(&t.columns[*column].name),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Schema `schema` isn't another session's for temporary objects, whose tables nobody else may `act` on.
+    pub(super) fn not_others(&self, schema: u32, act: &str) -> Result<()> {
+        if self.ctx.sess.others_temp(&self.cat, schema) {
+            return Err(crate::sql::binder::perms::others_temporary(act));
+        }
+        Ok(())
+    }
+
     /// CheckTableNotInUse: not while this session's queries use the table, nor with
-    /// trigger events on it still pending (deferred).
+    /// trigger events on it still pending (deferred). A deferred unique or exclusion
+    /// constraint's recheck of a row is one (unique_key_recheck): what the statement does to
+    /// the rows would leave it nothing to look at.
     pub(super) fn not_in_use(&self, oid: u32, stmt: &str, name: &str) -> Result<()> {
         self.ctx.sess.check_not_in_use(oid, stmt, name)?;
-        if self.ctx.txn.borrow().deferred_triggers.iter().any(|d| d.table == oid) {
+        let txn = self.ctx.txn.borrow();
+        if txn.deferred_triggers.iter().any(|d| d.table == oid) || txn.deferred.iter().any(|d| d.table == oid && d.recheck.is_some()) {
             return Err(Error::new(
                 code::OBJECT_IN_USE,
                 format!("cannot {stmt} \"{name}\" because it has pending trigger events"),
             ));
+        }
+        Ok(())
+    }
+
+    /// `not_in_use` of all under table `oid`, which a command goes on to. A check of a row there that waits for COMMIT has the
+    /// row as it was: a rewrite would lose it.
+    pub(super) fn inheritors_not_in_use(&self, oid: u32, stmt: &str) -> Result<()> {
+        for o in self.cat.inheritors(oid).into_iter().skip(1) {
+            if let Some(x) = self.cat.table(o) {
+                self.not_in_use(o, stmt, &x.name)?;
+            }
         }
         Ok(())
     }
@@ -9529,7 +9886,16 @@ impl Ddl<'_, '_> {
             };
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
-                // (CheckAlterTableIsSafe of each.)
+                if new_index(c) {
+                    // (18.6 doesn't ask. Its executor finds an index made meanwhile; here a statement that is writing the
+                    // partition doesn't, and the index had only the rows from before. Who only reads it, and a check that waits for
+                    // COMMIT, are in nobody's way.)
+                    for o in self.cat.inheritors(t.oid).into_iter().skip(1) {
+                        if let Some(x) = self.cat.table(o) {
+                            self.ctx.sess.check_no_use(crate::session::state::Use::goes_on, o, "ALTER TABLE", &x.name)?;
+                        }
+                    }
+                }
                 let mine = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
                 let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
                 if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
@@ -9537,6 +9903,11 @@ impl Ddl<'_, '_> {
                         code::FEATURE_NOT_SUPPORTED,
                         "cannot alter temporary tables of other sessions",
                     ));
+                }
+                for oid in self.descendants_checked(t, c) {
+                    if let Some(child) = self.cat.tables.get(&oid) {
+                        self.not_in_use(oid, "ALTER TABLE", &child.name)?;
+                    }
                 }
             }
             match A::try_from(c.subtype).unwrap_or(A::Undefined) {
@@ -9668,9 +10039,9 @@ impl Ddl<'_, '_> {
             ix.include.contains(&idx)
                 || ix.columns.iter().any(|c| match &c.key {
                     IndexKey::Column(c) => *c == idx,
-                    IndexKey::Expr(e) => view_mentions(e, name),
+                    IndexKey::Expr(e) => view_mentions(&e.sql, name),
                 })
-                || ix.predicate.as_deref().is_some_and(|p| view_mentions(p, name))
+                || ix.predicate.as_ref().is_some_and(|p| view_mentions(&p.sql, name))
         };
         // (owner table, constraint oid), and plain index oids.
         let mut cons: Vec<(u32, u32, bool)> = Vec::new();
@@ -9683,7 +10054,7 @@ impl Ddl<'_, '_> {
                 continue;
             }
             let uses = match &c.kind {
-                ConstraintKind::Check { expr, .. } => view_mentions(expr, name),
+                ConstraintKind::Check { expr, .. } => view_mentions(&expr.sql, name),
                 ConstraintKind::NotNull { column } => *column == idx,
                 ConstraintKind::ForeignKey { columns, .. } => columns.contains(&idx),
                 k => k
@@ -9767,6 +10138,115 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// The types of index column `c`'s key before and after column `idx` of `old` got the type it has in `new`, where they differ. An
+    /// expression's too: `(i + 0)` is a bigint once `i` is.
+    fn key_types(&self, c: &crate::catalog::IndexColumn, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Option<(DataType, DataType)> {
+        let (from, to) = match &c.key {
+            IndexKey::Column(k) if *k == idx => (old.columns[idx].ty.clone(), new.columns[idx].ty.clone()),
+            IndexKey::Expr(e) if view_mentions(e.text(), &old.columns[idx].name) => {
+                // (Over the new type it may not mean what it did, before `store_reprints` has it say so: then as it is printed, a
+                // literal with its type, which is what 18.6 reads again.)
+                let written = |t: &Arc<Table>| {
+                    let node = {
+                        let shown = crate::sql::ruleutils::def_text(self.ctx, Place::Key(old), e, false);
+                        ast::parse_written_expr(shown.as_deref().unwrap_or(e.text())).ok()?
+                    };
+                    self.looking(|b| b.as_bound(|b| b.bind_over_table(t, &node, Clause::IndexExpr))).ok()
+                };
+                let ty = |t: &Arc<Table>| self.bound_def(Place::Key(t), e).ok().or_else(|| written(t)).map(|e| e.ty());
+                (ty(old)?, ty(new)?)
+            }
+            _ => return None,
+        };
+        (from != to || matches!(c.key, IndexKey::Column(_))).then_some((from, to))
+    }
+
+    /// The operator classes and collations of index `ix`'s columns as column `idx` turns from its type in `old` into the one in `new`
+    /// (None: as they are). The index is made again from its definition, which names no class that is its type's default one
+    /// (get_opclass_name) and no collation that is its key's own: they become the new type's and the key's new ones. A class or a
+    /// collation it names must go with the new type (ComputeIndexAttrs).
+    fn classes_of_new_type(&self, ix: &crate::catalog::Index, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Result<Option<Vec<(u32, Option<String>)>>> {
+        let am = self.cat.access_method_by_name(&ix.method).map_or_else(|| system::access_method_oid(&ix.method), |a| a.oid);
+        let mut out: Vec<(u32, Option<String>)> = ix.columns.iter().map(|c| (c.opclass, c.collation.clone())).collect();
+        for (c, (o, coll)) in ix.columns.iter().zip(&mut out) {
+            if match &c.key {
+                IndexKey::Column(k) => *k == idx,
+                IndexKey::Expr(e) => view_mentions(e.text(), &old.columns[idx].name),
+            } {
+                *coll = crate::sql::func::system::named_collation(self.ctx, old, c).map(str::to_string);
+            }
+            let Some((from, to)) = &self.key_types(c, idx, old, new) else { continue };
+            let shown = self.cat.format_type(&to.without_typmod(), None, self.search_path());
+            // (Its definition names a collation that isn't the key's own: nothing a type without one takes, before the class.)
+            if system::type_collation(to) == 0 && coll.is_some() {
+                return Err(Error::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {shown}")));
+            }
+            let was = self.cat.default_opclass(am, from);
+            let class = if c.opclass != 0 { c.opclass } else { was };
+            // (With options it is named all the same.)
+            if class != was || !c.opclass_options.is_empty() {
+                if let Some(oc) = self.cat.opclass_info(class)
+                    && !self.cat.class_accepts(oc.intype, to)
+                {
+                    let name = match self.cat.opclass_visible(&oc, self.search_path()) {
+                        true => oc.name.clone(),
+                        false => format!("{}.{}", self.cat.schema_name(oc.schema), oc.name),
+                    };
+                    return Err(Error::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {shown}")));
+                }
+                *o = class;
+                continue;
+            }
+            let now = self.cat.default_opclass(am, to);
+            if now == 0 {
+                return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {shown} has no default operator class for access method \"{}\"", ix.method))
+                    .hint("You must specify an operator class for the index or define a default operator class for the data type."));
+            }
+            // (A made default class is recorded; Postgres's are implied.)
+            *o = if self.cat.opclasses.contains_key(&now) { now } else { 0 };
+        }
+        Ok((!out.iter().zip(&ix.columns).all(|((o, coll), c)| *o == c.opclass && *coll == c.collation)).then_some(out))
+    }
+
+    /// Stored definition `d` bound over the catalog as this statement has made it, for its type and what it may call: nothing runs.
+    fn bound_def(&self, place: Place, d: &crate::catalog::Def) -> Result<Expr> {
+        crate::sql::binder::only_looking(|| self.planned_def(place, d))
+    }
+
+    /// `bound_def`, the calls that planning computes being computed: for the table's owner, in `as_owner`.
+    fn planned_def(&self, place: Place, d: &crate::catalog::Def) -> Result<Expr> {
+        let cat = Arc::new(self.cat.clone());
+        let over = self.over(self.ctx, &cat);
+        let mut b = crate::sql::binder::Binder::new(&over, Vec::new());
+        b.cat = cat.clone();
+        b.bind_own_def_at(place, d)
+    }
+
+    /// ComputeIndexAttrs and CheckPredicate, of index `ix` of `t` made anew once every column of the statement has its new type:
+    /// `ts + interval` depends on the session's time zone where `ts` is a timestamptz now.
+    fn index_stays_immutable(&mut self, t: &Table, ix: u32) -> Result<()> {
+        let Some(ix) = self.cat.index(ix).cloned() else { return Ok(()) };
+        let exprs = ix.columns.iter().filter_map(|c| match &c.key {
+            IndexKey::Expr(e) => Some((e, "expression")),
+            _ => None,
+        });
+        let parts: Vec<_> = exprs.chain(ix.predicate.iter().map(|p| (p, "predicate"))).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let ta = Arc::new(t.clone());
+        for (d, what) in parts {
+            let place = if what == "predicate" { Place::Predicate(&ta) } else { Place::Key(&ta) };
+            // (A call that is a constant once it is computed may call anything itself: computed as the index's build does, by its owner.)
+            if !self.bound_def(place, d)?.is_immutable_after_planning()
+                && !self.as_owner(t.owner, |own| own.planned_def(place, d))?.is_immutable_after_planning()
+            {
+                return Err(Error::new(code::INVALID_OBJECT_DEFINITION, format!("functions in index {what} must be marked IMMUTABLE")));
+            }
+        }
+        Ok(())
+    }
+
     /// Re-create what ALTER COLUMN TYPE remembered (ATPostAlterTypeCleanup's re-added
     /// definitions), each object taking new oids: the AT_PASS_OLD_INDEX pass (per table,
     /// index-backed constraints, the index's oid before the constraint's, then plain indexes),
@@ -9795,6 +10275,7 @@ impl Ddl<'_, '_> {
                 index_cons.map(|(c, i)| (Some(c), i)).collect();
             items.extend(r.indexes.iter().map(|i| (None, *i)));
             for (con, ix) in items {
+                self.index_stays_immutable(&tables[ti], ix)?;
                 // Without a rewrite, an index that still fits keeps its file.
                 let excl = con.and_then(|c| {
                     tables[ti].constraints.iter().find(|x| x.oid == c).and_then(|x| match &x.kind {
@@ -9813,7 +10294,7 @@ impl Ddl<'_, '_> {
                 if reuse {
                     let node = self.cat.filenodes.get(&ix).copied().unwrap_or(ix);
                     self.cat.filenodes.insert(new, node);
-                } else if tb.partkey.is_none() && self.cat.index(new).is_some_and(|i| !i.valid) {
+                } else if tb.partkey.is_none() {
                     self.type_built.push((tb.oid, new));
                 }
                 let mut new_con = 0;
@@ -9848,16 +10329,18 @@ impl Ddl<'_, '_> {
                     let Some(cnew) = self.renumber_index(ct, old.oid) else {
                         continue;
                     };
+                    if ct.partkey.is_none() {
+                        self.type_built.push((ct.oid, cnew));
+                    }
                     // (Made anew by DefineIndex's recursion: no comment comes along.)
                     self.cat.drop_comments(cnew);
                     self.cat.drop_comments(old.oid);
-                    let con_kind = (ct.constraints.iter())
-                        .find(|c| c.kind.index() == Some(cnew))
-                        .map(|c| c.kind.clone());
+                    let con = ct.constraints.iter().find(|c| c.kind.index() == Some(cnew));
+                    let (con_kind, primary) = (con.map(|c| c.kind.clone()), con.is_some_and(|c| c.period == Some('p')));
                     let refs = super::partition::index_name_parts(ct, &old);
                     let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
                     let base = match &con_kind {
-                        Some(ConstraintKind::PrimaryKey { .. }) => {
+                        Some(k) if primary || matches!(k, ConstraintKind::PrimaryKey { .. }) => {
                             Catalog::object_name(&ct.name, &[], "pkey")
                         }
                         Some(ConstraintKind::Exclusion { .. }) => {
@@ -10018,7 +10501,8 @@ impl Ddl<'_, '_> {
         let Some(k) = tables[ti].constraints.iter().position(|x| x.oid == con) else {
             return;
         };
-        let enforced = tables[ti].constraints[k].enforced;
+        // (One that isn't enforced has no triggers, but the oids for them: it can be enforced again, and what is made meanwhile
+        // would have them.)
         let ri_check = tables[ti].constraints[k].ri_check;
         // Derived constraints, in creation (oid) order, of this one transitively.
         let mut derived: Vec<u32> = Vec::new();
@@ -10031,9 +10515,7 @@ impl Ddl<'_, '_> {
         }
         derived.sort_unstable();
         let mut map: Vec<(u32, u32)> = Vec::new();
-        let new = if !enforced {
-            self.cat.alloc_oid()
-        } else if ri_check != 0 || !derived.is_empty() {
+        let new = if ri_check != 0 || !derived.is_empty() {
             self.cat.alloc_oids(3)
         } else {
             self.cat.alloc_oids(5)
@@ -10042,28 +10524,19 @@ impl Ddl<'_, '_> {
         for d in &derived {
             map.push((*d, self.cat.alloc_oids(3)));
         }
-        let new_check = if enforced && (ri_check != 0 || !derived.is_empty()) {
+        let new_check = if ri_check != 0 || !derived.is_empty() {
             self.cat.alloc_oids(2) - 1
         } else {
             0
         };
-        let old_check = if ri_check != 0 { ri_check } else { con + 2 };
         let look = |m: &[(u32, u32)], o: u32| m.iter().find(|x| x.0 == o).map(|x| x.1);
         for c in tables[ti].constraints.iter_mut() {
             let Some(n) = look(&map, c.oid) else {
                 continue;
             };
             let o = c.oid;
-            for e in &mut c.ri_enabled {
-                if e.0 > o && e.0 - o < 3 {
-                    e.0 = n + (e.0 - o);
-                } else if o == con && e.0 > old_check && e.0 - old_check < 3 {
-                    e.0 = match new_check {
-                        0 => n + 2 + (e.0 - old_check),
-                        b => b + (e.0 - old_check),
-                    };
-                }
-            }
+            // (Its triggers are made anew: enabled ones.)
+            c.ri_enabled.clear();
             c.oid = n;
             if o == con {
                 c.ri_check = new_check;
@@ -10087,12 +10560,9 @@ impl Ddl<'_, '_> {
                 continue;
             };
             let o = c.oid;
-            let n = self.cat.alloc_oids(if enforced { 3 } else { 1 });
-            for e in &mut c.ri_enabled {
-                if e.0 > o && e.0 - o < 3 {
-                    e.0 = n + (e.0 - o);
-                }
-            }
+            let n = self.cat.alloc_oids(3);
+            c.ri_enabled.clear();
+            c.ri_check = 0;
             c.oid = n;
             c.parent = pnew;
             remap.push((o, n));
@@ -10407,6 +10877,7 @@ impl Ddl<'_, '_> {
                 let Some(t) = self.cat.index_table(ix.table) else {
                     return Ok("REINDEX".into());
                 };
+                self.not_others(t.schema, "reindex")?;
                 // (index_concurrently_create_copy: no exclusion constraints.)
                 if concurrently
                     && !t.temporary
@@ -10519,6 +10990,7 @@ impl Ddl<'_, '_> {
                         }
                     }
                 };
+                self.not_others(t.schema, "reindex")?;
                 self.require_rel_priv(t.oid, crate::catalog::acl::MAINTAIN, false)?;
                 if t.partkey.is_some() && !concurrently {
                     super::prevent_in_block("REINDEX TABLE").map_err(|e| {
@@ -10747,6 +11219,7 @@ impl Ddl<'_, '_> {
                             continue;
                         };
                         let ix = (*ix).clone();
+                        d.ctx.sess.check_no_use(crate::session::state::Use::has_indexes, t.oid, "REINDEX INDEX", &ix.name)?;
                         let was_valid = ix.valid;
                         // (One the index key format 4 upgrade left on the bpchar keys before is built
                         // on the new ones: it fails as the upgrade's rebuild did while the rows
@@ -10773,13 +11246,7 @@ impl Ddl<'_, '_> {
                             d.build_index(&t, &ix)?;
                         }
                         let oid = ix.oid;
-                        // (index_build: IndexCheckExclusion. Its constraint's rows may conflict where
-                        // the index was left invalid, or a function of the constraint has changed.)
-                        let excl = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == oid)).map(|k| k.name.clone());
                         d.cat.put_index(Index { valid: true, not_ready: false, dead: false, ..ix });
-                        if let Some(name) = excl.filter(|_| !concurrently) {
-                            d.validate_exclusion(&t, oid, &name)?;
-                        }
                         if !was_valid {
                             d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                         }
@@ -10961,6 +11428,18 @@ pub(crate) struct TypeRebuild {
     local_not_nulls: Vec<(usize, String)>,
 }
 
+/// A table with columns that an ALTER COLUMN TYPE gave other types: `Ddl::check_retyped_keys`.
+pub struct Retyped {
+    table: u32,
+    columns: Vec<usize>,
+    /// Its rows were written anew: the values may be others.
+    rewritten: bool,
+    /// Its columns' types and collations before the statement.
+    old_cols: Vec<(DataType, Option<String>)>,
+    /// The catalog before the statement, which saves its own before the keys are looked at.
+    was: Arc<Catalog>,
+}
+
 /// The position of table `oid`'s working copy in `tables`, taken from the table in hand or the
 /// catalog first if needed.
 fn get_table(
@@ -10987,7 +11466,7 @@ fn index_compatible(
     ix: &Index,
     old: &[(DataType, Option<String>)],
     t: &Table,
-    excl: Option<&[String]>,
+    excl: Option<&[crate::catalog::Def]>,
 ) -> bool {
     // A predicate isn't assessed, nor is an invalid index reused.
     if ix.predicate.is_some() || !ix.valid {
@@ -11015,8 +11494,8 @@ fn index_compatible(
                 continue;
             }
             let (a, b) = (
-                crate::sql::nodetree::operator_oid(op, oty),
-                crate::sql::nodetree::operator_oid(op, &col.ty),
+                crate::sql::nodetree::operator_oid(&op.operator(), oty),
+                crate::sql::nodetree::operator_oid(&op.operator(), &col.ty),
             );
             if a.is_none() || a != b || a.is_some_and(|(_, poly)| poly) {
                 return false;
@@ -11046,6 +11525,134 @@ fn index_compatible(
         );
         (c.opclass != 0 || (a == b && a != 0)) && !polymorphic && same_coll
     })
+}
+
+/// An ALTER TABLE while its passes run. 18.6 rewrites its tables after them, and builds the indexes of these then: as the owner the table has by
+/// then, and what fails there comes after what fails in any pass. Here the rows are written in the pass that changes them.
+pub(super) struct Passes {
+    table: u32,
+    /// Whom its (last) OWNER TO names.
+    owner: Option<pb::RoleSpec>,
+    /// It is rewritten whatever the passes do (ATPrepChangePersistence, ATPrepSetAccessMethod).
+    rewrites: bool,
+    late: Vec<Late>,
+}
+
+/// What an index of table `table` failed with: its values as the rows were written (`rows`), or the build of a new one.
+struct Late {
+    table: u32,
+    rows: bool,
+    error: Error,
+}
+
+impl<'c> Ddl<'c, '_> {
+    fn passes_of(&self, t: &Table, cmds: &[&pb::AlterTableCmd]) -> Passes {
+        use pb::AlterTableType as A;
+        let of = |a: A| cmds.iter().filter(move |c| c.subtype == a as i32);
+        // (A name that is none fails in its pass.)
+        let another_am = |c: &&pb::AlterTableCmd| {
+            let am = if c.name.is_empty() { self.default_table_am() } else { self.table_am(&c.name) };
+            am.is_ok_and(|am| am != self.cat.rel_am.get(&t.oid).copied().unwrap_or(2))
+        };
+        let rewrites = of(if t.unlogged { A::AtSetLogged } else { A::AtSetUnLogged }).next().is_some() || of(A::AtSetAccessMethod).any(|c| another_am(c));
+        Passes {
+            table: t.oid,
+            owner: of(A::AtChangeOwner).next_back().and_then(|c| c.newowner.clone()),
+            rewrites: t.partkey.is_none() && rewrites,
+            late: Vec::new(),
+        }
+    }
+
+    /// As whom the indexes of `t` are built where it isn't rewritten: 18.6 does that in a pass before OWNER TO's (`owner_before`).
+    fn owner_in_pass(&self, t: &Table) -> u32 {
+        self.owner_before.filter(|o| o.0 == t.oid).map_or(t.owner, |o| o.1)
+    }
+
+    /// Whether the ALTER TABLE running rewrites table `oid` after its passes, as far as they have come.
+    fn rewritten_at_end(&self, oid: u32) -> bool {
+        self.passes.as_ref().is_some_and(|p| self.rewrites.contains(&oid) || p.rewrites && p.table == oid)
+    }
+
+    /// As whom an index of `t` is computed. The owner the ALTER gives it is asked for first whether they may have it, as OWNER TO does.
+    fn index_owner(&self, t: &Table) -> Result<u32> {
+        let to = self.passes.as_ref().filter(|p| p.table == t.oid && self.rewritten_at_end(t.oid)).and_then(|p| p.owner.as_ref());
+        let Some(to) = to else { return Ok(t.owner) };
+        let new = self.role_oid(to)?;
+        if new != t.owner {
+            self.require_owner(t.owner, "table", &t.name)?;
+            self.check_new_owner(new, Some(t.schema))?;
+        }
+        Ok(new)
+    }
+
+    fn index_operation(&self, t: &Table) -> Operation<'c> {
+        if self.passes.is_none() {
+            return Operation::new(self.ctx, t.owner);
+        }
+        match self.index_owner(t) {
+            Ok(o) => Operation::or_later(self.ctx, o, None),
+            Err(e) => Operation::or_later(self.ctx, t.owner, Some(e)),
+        }
+    }
+
+    /// `f`, work on an index of `t` that is given whom it runs as. Of a table that is rewritten at the end it fails there (None).
+    fn at_its_time<R>(&mut self, t: &Table, f: impl FnOnce(&mut Self, u32) -> Result<R>) -> Result<Option<R>> {
+        if !self.rewritten_at_end(t.oid) {
+            return f(self, self.owner_in_pass(t)).map(Some);
+        }
+        match (self.index_owner(t).and_then(|o| f(self, o)), &mut self.passes) {
+            (Err(error), Some(p)) => {
+                p.late.push(Late { table: t.oid, rows: false, error });
+                Ok(None)
+            }
+            (r, _) => r.map(Some),
+        }
+    }
+
+    /// AT_PASS_OLD_INDEX is over: an index of a table that isn't rewritten has been built in it.
+    fn failed_in_pass(&mut self) -> Result<()> {
+        let at = self.passes.as_ref().and_then(|p| p.late.iter().position(|l| !self.rewritten_at_end(l.table)));
+        match (at, &mut self.passes) {
+            (Some(i), Some(p)) => Err(p.late.remove(i).error),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The pass an ALTER TABLE subcommand runs in (AlterTablePass; an added constraint's by its kind: ATParseTransformCmd).
+fn alter_pass(cmd: &pb::AlterTableCmd) -> u8 {
+    use pb::AlterTableType as A;
+    use pb::ConstrType as C;
+    match A::try_from(cmd.subtype).unwrap_or(A::Undefined) {
+        A::AtDropColumn | A::AtDropConstraint | A::AtDropNotNull | A::AtDropIdentity | A::AtDropExpression => 0,
+        A::AtColumnDefault if cmd.def.is_none() => 0,
+        A::AtAlterColumnType => 1,
+        A::AtAddColumn => 2,
+        A::AtSetExpression => 3,
+        A::AtSetNotNull => 7,
+        A::AtAddIndexConstraint => 8,
+        A::AtAddIndex => 9,
+        A::AtColumnDefault | A::AtCookedColumnDefault | A::AtAddIdentity => 10,
+        A::AtAddConstraint => match cmd.def.as_deref().and_then(inner) {
+            Some(NodeEnum::Constraint(c)) => match C::try_from(c.contype) {
+                Ok(C::ConstrNotnull) => 7,
+                Ok(C::ConstrPrimary | C::ConstrUnique | C::ConstrExclusion) => 9 - u8::from(!c.indexname.is_empty()),
+                _ => 10,
+            },
+            _ => 10,
+        },
+        _ => 11,
+    }
+}
+
+/// Whether index `ix` of `t` has one of `columns`: as a key, or in an expression or its predicate.
+fn index_reads(ix: &Index, t: &Table, columns: &[usize]) -> bool {
+    let uses = |e: &str| columns.iter().any(|&c| view_mentions(e, &t.columns[c].name));
+    ix.predicate.as_ref().is_some_and(|d| uses(&d.sql))
+        || ix.columns.iter().any(|c| match &c.key {
+            IndexKey::Column(i) => columns.contains(i),
+            IndexKey::Expr(e) => uses(&e.sql),
+        })
 }
 
 /// Whether an ALTER TABLE subcommand runs in a pass before AT_PASS_OLD_INDEX (dropping,
@@ -11104,42 +11711,6 @@ fn type_change_rewrites(from: &DataType, to: &DataType) -> bool {
         };
     }
     !(tm < 0 && system::builtin_cast_method(from.oid(), to.oid()).is_some_and(|(m, _)| m == 'b'))
-}
-
-fn sole_column_ref<'t>(t: &'t Table, expr: &str) -> Option<&'t str> {
-    // (A system column counts too: `tableoid` makes a second column.)
-    const SYSTEM: [&str; 6] = ["tableoid", "ctid", "xmin", "cmin", "xmax", "cmax"];
-    // The column references, inside field selections `(c).f` too (which the node walk
-    // doesn't enter).
-    fn refs(n: &NodeEnum, t: &Table, cols: &mut Vec<usize>) {
-        for (node, _, _, _) in n.nodes() {
-            match node {
-                pg_query::NodeRef::ColumnRef(c) => {
-                    if let Some(i) = c.fields.last().and_then(|f| ast::sval(f)).and_then(|name| {
-                        t.column_index(name).or_else(|| {
-                            SYSTEM.iter().position(|s| *s == name).map(|k| usize::MAX - k)
-                        })
-                    }) && !cols.contains(&i)
-                    {
-                        cols.push(i);
-                    }
-                }
-                pg_query::NodeRef::AIndirection(ai) => {
-                    if let Some(arg) = ai.arg.as_ref().and_then(|a| a.node.as_ref()) {
-                        refs(arg, t, cols);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let n = ast::parse_expr(expr).ok()?;
-    let mut cols = Vec::new();
-    refs(n.node.as_ref()?, t, &mut cols);
-    match cols[..] {
-        [i] => Some(t.columns.get(i).map_or_else(|| SYSTEM[usize::MAX - i], |c| c.name.as_str())),
-        _ => None,
-    }
 }
 
 fn conflicting_null(col: &str, table: &str) -> Error {
@@ -11331,65 +11902,16 @@ pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Op
     Ok(Some(out))
 }
 
-/// Whether SQL text mentions an identifier (a cheap dependency test).
+/// Whether SQL text mentions an identifier (a cheap dependency test), in any kind of node. (`NodeEnum::nodes` passes over several:
+/// a subscript's or a field selection's argument, COLLATE's, an array's elements, a simple CASE's argument, XML and JSON.)
 pub(super) fn view_mentions(sql: &str, ident: &str) -> bool {
     let Ok(stmts) = crate::sql::parse::parse(&format!("SELECT {sql}"))
         .or_else(|_| crate::sql::parse::parse(sql))
     else {
         return sql.contains(ident);
     };
-    for s in stmts {
-        let Some(ne) = s.stmt.as_ref().and_then(|n| n.node.as_ref()) else {
-            continue;
-        };
-        for (node, _, _, _) in ne.nodes() {
-            if let pg_query::NodeRef::ColumnRef(c) = node
-                && c.fields.iter().any(|f| ast::sval(f) == Some(ident))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Rename column references in a stored expression.
-pub(super) fn rename_column_in(sql: &str, old: &str, new: &str) -> Result<String> {
-    let q = rename_column_in_query(&format!("SELECT {sql}"), old, new)?;
-    Ok(q.strip_prefix("SELECT ").unwrap_or(&q).to_string())
-}
-
-/// Rename column references in a stored query. (Parsed as statements are,
-/// `parse::parse_uncached`: a bare `pg_query::parse` ran with whatever depth limit the
-/// thread's last parse left, and a deep view's text failed to parse.)
-fn rename_column_in_query(sql: &str, old: &str, new: &str) -> Result<String> {
-    let stmts = crate::sql::parse::parse_uncached(sql, 0).map_err(|e| {
-        if e.code == code::STATEMENT_TOO_COMPLEX {
-            e
-        } else {
-            crate::error::internal(format!("stored query: {}", e.message))
-        }
-    })?;
-    let mut tree = pb::ParseResult { version: crate::sql::binder::ast::parse_version(), stmts };
-    // (Walking, deparsing and dropping the tree recurse as deep as it goes.)
-    crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), move || {
-        rename_column_refs(&mut tree, old, new)?;
-        pg_query::deparse(&tree, Default::default()).map_err(|e| crate::error::internal(format!("deparse: {e}")))
-    })
-}
-
-/// Rename the column references `…old` in `tree`.
-fn rename_column_refs(tree: &mut pb::ParseResult, old: &str, new: &str) -> Result<()> {
-    for n in tree.stmts.iter_mut().filter_map(|s| s.stmt.as_deref_mut()) {
-        crate::sql::binder::ast::each_column_ref(n, &mut |c| {
-            if let Some(NodeEnum::String(s)) = c.fields.last_mut().and_then(|l| l.node.as_mut())
-                && s.sval == old
-            {
-                s.sval = new.to_string();
-            }
-        })?;
-    }
-    Ok(())
+    let mut names_it = |n: &pb::Node| matches!(&n.node, Some(NodeEnum::ColumnRef(c)) if c.fields.iter().any(|f| ast::sval(f) == Some(ident)));
+    stmts.iter().filter_map(|s| s.stmt.as_deref()).any(|n| crate::sql::nodewalk::any(n, &mut names_it))
 }
 
 /// User columns can't take a system column's name.
@@ -11429,6 +11951,18 @@ pub(super) fn replident_columns(cat: &Catalog, t: &Table) -> Vec<usize> {
         .collect()
 }
 
+/// CREATE TABLE's inherited not-null constraints until they are made, after the table's own: a name one of those took isn't theirs
+/// (AddRelationNotNullConstraints).
+fn unnamed(c: &Constraint) -> bool {
+    c.oid == 0 && !c.islocal && matches!(c.kind, ConstraintKind::NotNull { .. })
+}
+
+/// A CHECK and a NOT NULL constraint of one name in a CREATE TABLE: only pg_constraint's index tells.
+fn two_kinds_named(t: &Table, name: &str) -> Error {
+    Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_constraint_conrelid_contypid_conname_index\"")
+        .detail(format!("Key (conrelid, contypid, conname)=({}, 0, {name}) already exists.", t.oid))
+}
+
 /// dropconstraint_internal: a not-null constraint can't go from a primary key's column,
 /// or one in the replica identity index.
 fn not_null_droppable(cat: &Catalog, t: &Table, column: usize) -> Result<()> {
@@ -11462,48 +11996,6 @@ pub(super) fn pk_columns(cat: &Catalog, t: &Table) -> Option<Vec<usize>> {
             })
             .collect(),
     )
-}
-
-fn exclusion_op_in_family(method: &str, opclass: &str, op: &str) -> bool {
-    match (method, opclass) {
-        ("btree" | "hash", _) => op == "=",
-        (_, "range_ops" | "multirange_ops") => matches!(
-            op,
-            "&&" | "=" | "@>" | "<@" | "<<" | ">>" | "&<" | "&>" | "-|-"
-        ),
-        (_, "box_ops" | "poly_ops" | "circle_ops") => {
-            matches!(
-                op,
-                "<<" | "&<"
-                    | "&&"
-                    | "&>"
-                    | ">>"
-                    | "~="
-                    | "@>"
-                    | "<@"
-                    | "&<|"
-                    | "<<|"
-                    | "|>>"
-                    | "|&>"
-                    | "~"
-                    | "@"
-            )
-        }
-        (_, "point_ops" | "quad_point_ops" | "kd_point_ops") => {
-            matches!(op, "<<" | ">>" | "~=" | "<<|" | "|>>" | "<^" | ">^" | "<@")
-        }
-        (_, "inet_ops") => matches!(
-            op,
-            "&&" | ">>" | ">>=" | "<<" | "<<=" | "=" | "<>" | "<" | "<=" | ">" | ">="
-        ),
-        (_, "tsvector_ops") => op == "@@",
-        (_, "tsquery_ops") => matches!(op, "@>" | "<@"),
-        (_, "text_ops") => matches!(
-            op,
-            "=" | "<" | "<=" | ">" | ">=" | "~<~" | "~<=~" | "~>=~" | "~>~" | "^@"
-        ),
-        _ => false,
-    }
 }
 
 /// A partition's columns take their partitioned table's identity (and its sequence).
@@ -12132,6 +12624,10 @@ impl Ddl<'_, '_> {
                 (*d, *i) = (ac.deferrable, ac.initdeferred);
             }
             if ac.alter_enforceability {
+                // (Its triggers go, or are made: enabled ones.)
+                if c.enforced != ac.is_enforced {
+                    c.ri_enabled.clear();
+                }
                 c.enforced = ac.is_enforced;
                 c.validated = ac.is_enforced;
             }
@@ -12181,8 +12677,49 @@ impl Ddl<'_, '_> {
         {
             set(c);
         }
+        if ac.alter_enforceability && ac.is_enforced && !c.enforced && self.fk_trigger_oids_taken(t, &family) {
+            let mut tables = vec![t.clone()];
+            let mut remap = Vec::new();
+            self.rebuild_fk(&mut tables, &None, 0, root, &mut remap);
+            for (old, new) in remap {
+                self.cat.move_comments(old, new);
+            }
+            for tb in tables {
+                match tb.oid == t.oid {
+                    true => *t = tb,
+                    false => self.cat.put_table(tb),
+                }
+            }
+        }
         Ok(())
     }
+
+    /// Whether the oids that `trigger::ri_triggers` makes up for the triggers of foreign key `family` (`t`'s own first, then
+    /// what comes from it), which is enforced again, are another trigger's too, or two of its own have the same. ALTER TYPE
+    /// made it anew meanwhile, with no more oids than the constraints' own.
+    fn fk_trigger_oids_taken(&self, t: &Table, family: &[u32]) -> bool {
+        let others = self.cat.tables.values().filter(|x| x.oid != t.oid).flat_map(|x| &x.constraints);
+        let mut oids: Vec<u32> = Vec::new();
+        for c in t.constraints.iter().chain(others).filter(|c| family.contains(&c.oid)) {
+            oids.extend(c.oid + 1..=c.oid + if c.oid == family[0] && c.ri_check == 0 { 4 } else { 2 });
+            if c.ri_check != 0 {
+                oids.extend(c.ri_check + 1..=c.ri_check + 2);
+            }
+        }
+        oids.sort_unstable();
+        let anothers = |o: &u32| {
+            self.cat.triggers.contains_key(o)
+                || crate::exec::trigger::ri_trigger(&self.cat, *o).is_some_and(|r| !family.contains(&r.constraint))
+        };
+        oids.windows(2).any(|w| w[0] == w[1]) || oids.last().is_some_and(|o| *o >= self.cat.next_oid) || oids.iter().any(anothers)
+    }
+}
+
+/// Whether an ALTER TABLE subcommand adds a constraint with an index: UNIQUE, PRIMARY KEY or EXCLUDE.
+fn new_index(c: &pb::AlterTableCmd) -> bool {
+    use pb::ConstrType as K;
+    let Some(NodeEnum::Constraint(k)) = c.def.as_deref().and_then(inner) else { return false };
+    matches!(K::try_from(k.contype), Ok(K::ConstrUnique | K::ConstrPrimary | K::ConstrExclusion))
 }
 
 /// Whether an expression computes or produces a value of a user-defined type.
@@ -12261,4 +12798,14 @@ fn null_default_text(e: &pb::Node, ty: &DataType) -> Option<String> {
     };
     (bare && ty.catalog_typmod() >= 0 && !matches!(base, DataType::Base(_)))
         .then(|| format!("NULL::pg_catalog.{}", ty.without_typmod().typname()))
+}
+
+/// A CHECK has no subquery (a user function's body isn't one of the constraint's).
+fn no_subquery(e: Expr) -> Result<Expr> {
+    let mut sub = false;
+    e.walk(&mut |x| sub |= matches!(x, Expr::Subquery(q) if q.func.is_none()));
+    if sub {
+        return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in check constraint"));
+    }
+    Ok(e)
 }

@@ -44,6 +44,8 @@ struct Env {
     handoff: Option<Duration>,
     /// How long the leases of these nodes last, if not as long as in the tests otherwise.
     lease: Option<(Duration, &'static [&'static str])>,
+    /// After how many ms a node lets go of a vhost that nobody uses, as in production: it loads those only when somebody comes.
+    idle: u64,
 }
 
 /// What a lease store does for all its nodes, one request after the other.
@@ -137,7 +139,7 @@ impl Backend for FarStore {
 impl Env {
     fn memory() -> Env {
         logs_on();
-        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None }
+        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None, idle: 0 }
     }
 
     /// On DynamoDB Local, or `None` (with a message) when it isn't available.
@@ -145,7 +147,7 @@ impl Env {
         logs_on();
         let endpoint = dynamodb_endpoint()?;
         let table = format!("q-{name}-{:x}", mq_core::rand_u64());
-        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None })
+        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None, lease: None, idle: 0 })
     }
 
     fn backend(&self, id: &str) -> Box<dyn Backend> {
@@ -189,6 +191,14 @@ impl Env {
     }
 }
 
+/// The lease store of an environment, for a node that has other things of its own.
+fn memory_of(env: &Env) -> MemoryStore {
+    match &env.leases {
+        Leases::Memory(m) => m.clone(),
+        _ => panic!("another store"),
+    }
+}
+
 fn logs_on() {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=info,mq_core=warn,mq_storage=info".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
@@ -225,10 +235,10 @@ impl Node {
         let nodes = roll_cluster::Cluster::join(env.backend(id), env.timings(roll_cluster::ClusterConfig::for_tests(id, advertise, SECRET))).unwrap();
         let (meta, logs) = (env.meta.clone(), env.logs());
         let config = ClusterConfig { listeners: [("stream".to_string(), stream_addr)].into(), follow: Duration::from_millis(30) };
-        let n = nodes.clone();
+        let (n, idle) = (nodes.clone(), env.idle);
         let (url, cluster, broker, stream) = rt.block_on(async move {
             let cluster = Cluster::join(n, config, meta.clone(), logs.clone()).await.unwrap();
-            let bc = BrokerConfig { node_name: format!("rabbit@{id}"), ..Default::default() };
+            let bc = BrokerConfig { node_name: format!("rabbit@{id}"), vhost_idle_suspend_ms: idle, ..Default::default() };
             let broker = Broker::start_with_placement(bc, meta, logs, Some(cluster.placement())).await.unwrap();
             cluster.attach(&broker);
             tokio::spawn(axum::serve(api, cluster.routes()).into_future());
@@ -742,7 +752,7 @@ fn stored_unheard(cases: &[(&str, By, bool)]) {
             let vh = a.broker.vhost("/").unwrap();
             if by == By::Delayed {
                 let fanout = mq_core::FieldValue::LongStr("fanout".into());
-                // (Not durable: a durable one is on every node.)
+                // (Not durable: so it's on this node.)
                 vh.declare_exchange("later", "x-delayed-message", false, false, false, [("x-delayed-type", fanout)].into_iter().collect(), false).await.unwrap();
                 vh.bind("later", mq_core::exchange::Dest::queue(&q), "", Default::default(), None).await.unwrap();
             }
@@ -2510,7 +2520,7 @@ fn a_queue_opens_after_the_lease_store_was_made_anew() {
     old.kill();
     old = next;
     client.block_on(wait_until("the next one has it", Duration::from_secs(20), async || old.owns("jobs")));
-    let anew = Env { leases: Leases::Memory(MemoryStore::new()), meta: env.meta.clone(), objects: env.objects.clone(), logs: None, handoff: None, lease: None };
+    let anew = Env { meta: env.meta.clone(), objects: env.objects.clone(), ..Env::memory() };
     let new = Node::start(&anew, "new");
     client.block_on(async {
         wait_until("it's open on the new one", Duration::from_secs(5), async || new.owns("jobs")).await;
@@ -2549,7 +2559,7 @@ fn a_queue_whose_last_owner_was_ahead_of_the_time_opens_once_that_has_come() {
         assert_eq!(old.nodes.epoch(&mq_cluster::queue_key("/", "jobs", 0)), Some(ahead + 1));
     });
     old.kill();
-    let anew = Env { leases: Leases::Memory(MemoryStore::new()), meta: env.meta.clone(), objects: env.objects.clone(), logs: None, handoff: None, lease: None };
+    let anew = Env { meta: env.meta.clone(), objects: env.objects.clone(), ..Env::memory() };
     let mut early = Node::start(&anew, "early");
     client.block_on(async {
         tokio::time::sleep(Duration::from_millis(ahead.saturating_sub(now()).max(0) as u64 + 1_500)).await;
@@ -2560,4 +2570,701 @@ fn a_queue_whose_last_owner_was_ahead_of_the_time_opens_once_that_has_come() {
     client.block_on(wait_until("it's open", Duration::from_secs(10), async || late.owns("jobs")));
     let seen = client.block_on(consume_ids(&late.url, "jobs", 10, Duration::from_secs(20)));
     assert_eq!(seen, (0..10).collect(), "all that was confirmed");
+}
+
+/// A vhost is deleted and made again, with some of its queues, before another node has heard of either. That node lets go of the first
+/// one and all that it ran of it, and takes part in the second.
+#[test]
+fn a_vhost_made_again_between_two_looks_is_another_one() {
+    [0, 300_000].into_iter().for_each(made_again);
+}
+
+fn made_again(idle: u64) {
+    let env = Env::memory();
+    let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
+    let a = Node::start(&env, "a");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None, idle }, "b");
+    let url = |n: &Node| n.url.replace("/%2f", "/shop");
+    let id = |n: &Node| n.broker.vhost_info("shop").and_then(|vh| vh.id);
+    let key = |q: &str| mq_cluster::queue_key("shop", q, 0);
+    let names: Vec<String> = (0..12).map(|i| format!("q{i}")).collect();
+    let make = async |queues: &[String]| {
+        a.broker.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
+        a.broker.set_permission("shop", "guest", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+        let (_c, ch) = channel(&url(&a)).await;
+        for q in queues {
+            declare(&ch, q).await;
+        }
+    };
+    let settled = async |queues: &[String]| {
+        wait_until("both know it, and each queue is on its node", Duration::from_secs(10), async || {
+            // (Somebody comes, if that's what it waits for.)
+            b.broker.open_vhost("shop").await;
+            let on = |n: &Node, q: &str| n.cluster.owned_keys().contains(&key(q));
+            id(&a) == id(&b) && b.broker.permission("shop", "guest").is_some() && queues.iter().all(|q| {
+                let at = a.nodes.preferred(&key(q)).unwrap().id;
+                b.broker.vhost("shop").is_some_and(|vh| vh.queue(q).is_some()) && on(&a, q) == (at == "a") && on(&b, q) == (at == "b")
+            })
+        })
+        .await
+    };
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        make(&names).await;
+        settled(&names).await;
+        let first = id(&a);
+        let (_a, ch) = channel(&url(&a)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in &names {
+            assert_eq!(publish_confirmed(&ch, q, 0..3).await.len(), 3);
+        }
+        let (stays, _ch) = channel(&url(&b)).await;
+        feed.behind.store(true, Ordering::SeqCst);
+        a.broker.delete_vhost("shop").await.unwrap();
+        let (again, gone) = names.split_at(8);
+        make(again).await;
+        assert!(id(&b) == first && id(&a) != first, "b hasn't heard of it");
+        feed.behind.store(false, Ordering::SeqCst);
+        settled(again).await;
+        wait_until("whoever was connected to the first one isn't any more", Duration::from_secs(5), async || !stays.status().connected()).await;
+        let (_a, ch) = channel(&url(&a)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in again {
+            assert_eq!(publish_confirmed(&ch, q, 100..103).await.len(), 3, "{q}");
+            assert_eq!(consume_ids(&url(&b), q, 3, Duration::from_secs(5)).await, (100..103).collect(), "{q} has the second one's messages, and only those");
+        }
+        let vh = b.broker.vhost("shop").unwrap();
+        let looked_for = |q: &str| b.cluster.placement().locate("shop", q).is_some();
+        assert!(again.iter().all(|q| looked_for(q)));
+        assert!(gone.iter().all(|q| vh.queue(q).is_none() && !looked_for(q)), "b asks nobody for those that are gone");
+    });
+}
+
+// ── delayed exchanges ──
+
+/// The metadata as a node sees it that hears of no change while it's `behind`.
+struct Behind {
+    all: Arc<dyn MetaStore>,
+    behind: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for Behind {
+    async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        self.all.get(kind, key).await
+    }
+    async fn put(&self, kind: &str, key: &str, value: &serde_json::Value) -> anyhow::Result<i64> {
+        self.all.put(kind, key, value).await
+    }
+    async fn delete(&self, kind: &str, key: &str) -> anyhow::Result<()> {
+        self.all.delete(kind, key).await
+    }
+    async fn list(&self, kind: &str) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
+        self.all.list(kind).await
+    }
+    async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &serde_json::Value) -> anyhow::Result<Option<i64>> {
+        self.all.cas(kind, key, expected, value).await
+    }
+    async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(serde_json::Value, i64)>> {
+        self.all.get_versioned(kind, key).await
+    }
+    async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<mq_core::meta::Change>, i64)> {
+        if self.behind.load(Ordering::SeqCst) && version != i64::MAX {
+            return Ok((Vec::new(), version));
+        }
+        self.all.changes_since(version).await
+    }
+    async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+        self.all.history(kind, key).await
+    }
+    fn describe(&self) -> String {
+        "behind".into()
+    }
+}
+
+/// A node's own logs, which open and write nothing while they're stuck.
+struct Stalls(Arc<dyn LogStore>, tokio::sync::watch::Sender<bool>);
+struct StalledLog(Arc<dyn Log>, tokio::sync::watch::Receiver<bool>);
+
+#[async_trait::async_trait]
+impl LogStore for Stalls {
+    async fn open(&self, key: &str, epoch: u64) -> anyhow::Result<Arc<dyn Log>> {
+        let _ = self.1.subscribe().wait_for(|stuck| !stuck).await;
+        Ok(Arc::new(StalledLog(self.0.open(key, epoch).await?, self.1.subscribe())))
+    }
+    async fn released(&self, key: &str) {
+        self.0.released(key).await
+    }
+    fn describe(&self) -> String {
+        "stalls".into()
+    }
+}
+
+impl StalledLog {
+    async fn moves(&self) {
+        let _ = self.1.clone().wait_for(|stuck| !stuck).await;
+    }
+}
+
+#[async_trait::async_trait]
+impl Log for StalledLog {
+    async fn append(&self, entries: Vec<bytes::Bytes>) -> anyhow::Result<u64> {
+        self.moves().await;
+        self.0.append(entries).await
+    }
+    async fn read(&self, from: u64, max: usize, max_bytes: usize) -> anyhow::Result<Vec<(u64, bytes::Bytes)>> {
+        self.0.read(from, max, max_bytes).await
+    }
+    fn bounds(&self) -> (u64, u64) {
+        self.0.bounds()
+    }
+    async fn truncate_prefix(&self, before: u64) -> anyhow::Result<u64> {
+        self.moves().await;
+        self.0.truncate_prefix(before).await
+    }
+    fn bytes(&self) -> u64 {
+        self.0.bytes()
+    }
+    async fn destroy(&self) -> anyhow::Result<()> {
+        self.moves().await;
+        self.0.destroy().await
+    }
+}
+
+type VHostRef = Arc<mq_core::VHost>;
+
+fn slash(n: &Node) -> VHostRef {
+    n.broker.vhost("/").unwrap()
+}
+
+/// The name of an exchange that belongs on the first of these nodes, and on the second without it.
+fn placed_on(first: &str, then: &str, all: &[&str]) -> String {
+    let on = |key: &str, of: &[&str]| roll_cluster::placement::rendezvous(key, of.iter().copied()).map(String::from);
+    let others: Vec<&str> = all.iter().copied().filter(|n| *n != first).collect();
+    (0..).map(|i| format!("later{i}")).find(|x| {
+        let key = mq_cluster::exchange_key("/", x);
+        on(&key, all).as_deref() == Some(first) && on(&key, &others).as_deref() == Some(then)
+    }).unwrap()
+}
+
+async fn declare_later(vh: &VHostRef, name: &str) {
+    let fanout = mq_core::FieldValue::LongStr("fanout".into());
+    vh.declare_exchange(name, "x-delayed-message", true, false, false, [("x-delayed-type", fanout)].into_iter().collect(), false).await.unwrap();
+}
+
+async fn bind_new_queue(vh: &VHostRef, exchange: &str, queue: &str) {
+    let d = mq_core::vhost::DeclareQueue { name: queue.into(), durable: true, exclusive_owner: None, auto_delete: false, args: Default::default(), passive: false };
+    vh.declare_queue(d).await.unwrap();
+    vh.bind(exchange, mq_core::exchange::Dest::queue(queue), "", Default::default(), None).await.unwrap();
+}
+
+fn delayed(exchange: &str, body: &str, ms: i64) -> mq_core::Message {
+    let headers = [("x-delay", mq_core::FieldValue::I64(ms))].into_iter().collect();
+    mq_core::Message::new(exchange, "", mq_core::Properties { delivery_mode: Some(2), headers: Some(headers), ..Default::default() }, body.as_bytes().to_vec().into())
+}
+
+/// Publish it, and hear whether it's stored.
+async fn later(vh: &VHostRef, exchange: &str, body: &str, ms: i64) -> bool {
+    let (told, hears) = tokio::sync::oneshot::channel();
+    let confirm = mq_core::queue::ConfirmTicket::new(move |ok| {
+        let _ = told.send(ok);
+    });
+    vh.publish(exchange, delayed(exchange, body, ms), Some(confirm)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), hears).await.expect("an answer").unwrap_or(false)
+}
+
+async fn held_on(node: &Node, exchange: &str) {
+    wait_until(&format!("{exchange} is held there"), Duration::from_secs(15), async || node.cluster.owned_keys().contains(&mq_cluster::exchange_key("/", exchange))).await;
+}
+
+async fn all_see_each_other(nodes: &[&Node]) {
+    wait_until("all see each other", Duration::from_secs(5), async || nodes.iter().all(|n| n.nodes.nodes().len() == nodes.len())).await;
+}
+
+/// Everything in the queue once nothing more comes for a while.
+async fn come_to_rest(vh: &VHostRef, queue: &str, quiet: Duration) -> Vec<String> {
+    let q = vh.queue(queue).unwrap();
+    let (mut all, mut since) = (Vec::new(), Instant::now());
+    while since.elapsed() < quiet {
+        let mut now: Vec<String> = q.peek(0, 10_000).await.unwrap().iter().map(|p| String::from_utf8(p.msg.body.to_vec()).unwrap()).collect();
+        now.sort();
+        if now != all {
+            (all, since) = (now, Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    all
+}
+
+/// Whichever node a delayed message comes through, one node holds it, and it's there once.
+#[test]
+fn a_delayed_message_is_there_once() {
+    let env = Env::memory();
+    let (a, b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b, &c]).await;
+        let x = placed_on("b", "c", &["a", "b", "c"]);
+        let all = [slash(&a), slash(&b), slash(&c)];
+        declare_later(&all[0], &x).await;
+        bind_new_queue(&all[0], &x, "jobs").await;
+        for n in [&b, &c] {
+            wait_until("the others know the exchange", Duration::from_secs(5), async || slash(n).exchange(&x).is_some()).await;
+        }
+        let mut want = Vec::new();
+        for i in 0..30 {
+            want.push(format!("{i:02}"));
+            assert!(later(&all[i % 3], &x, &want[i], 300).await);
+        }
+        assert_eq!(come_to_rest(&all[0], "jobs", Duration::from_secs(2)).await, want);
+        let key = mq_cluster::exchange_key("/", &x);
+        assert_eq!([&a, &b, &c].map(|n| n.cluster.owned_keys().contains(&key)), [false, true, false]);
+    });
+}
+
+/// A client binds a new queue and publishes at once. The node that holds the message hears of the queue only
+/// after it's due.
+#[test]
+fn a_delayed_message_finds_what_its_sender_had_bound() {
+    let env = Env::memory();
+    let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
+    let a = Node::start(&env, "a");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None, idle: 0 }, "b");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        let x = placed_on("b", "a", &["a", "b"]);
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, "first").await;
+        held_on(&b, &x).await;
+        wait_until("b knows the first queue", Duration::from_secs(5), async || slash(&b).queue("first").is_some()).await;
+        assert!(later(&vh, &x, "before", 10).await);
+        assert_eq!(come_to_rest(&vh, "first", Duration::from_millis(500)).await, ["before"]);
+        feed.behind.store(true, Ordering::SeqCst);
+        bind_new_queue(&vh, &x, "second").await;
+        assert!(later(&vh, &x, "job", 10).await);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        feed.behind.store(false, Ordering::SeqCst);
+        assert_eq!(come_to_rest(&vh, "second", Duration::from_secs(1)).await, ["job"]);
+        assert_eq!(come_to_rest(&vh, "first", Duration::from_millis(200)).await, ["before", "job"]);
+    });
+}
+
+/// An exchange is deleted and declared again on one node, and published to, before the node that holds its
+/// messages has heard of any of it.
+#[test]
+fn a_delayed_exchange_declared_again_keeps_its_own_messages_only() {
+    let env = Env::memory();
+    let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
+    let a = Node::start(&env, "a");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None, idle: 0 }, "b");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        let x = placed_on("b", "a", &["a", "b"]);
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, "jobs").await;
+        held_on(&b, &x).await;
+        assert!(later(&vh, &x, "old", 1500).await);
+        feed.behind.store(true, Ordering::SeqCst);
+        vh.delete_exchange(&x, false).await.unwrap();
+        declare_later(&vh, &x).await;
+        vh.bind(&x, mq_core::exchange::Dest::queue("jobs"), "", Default::default(), None).await.unwrap();
+        assert!(later(&vh, &x, "new", 1500).await);
+        feed.behind.store(false, Ordering::SeqCst);
+        assert!(later(&vh, &x, "newer", 1500).await);
+        assert_eq!(come_to_rest(&vh, "jobs", Duration::from_secs(4)).await, ["new", "newer"]);
+    });
+}
+
+/// The node that holds a deleted exchange's messages stands still while it drops them, until another one has the
+/// next exchange of that name.
+#[test]
+fn a_deleted_delayed_exchange_takes_nothing_from_the_next() {
+    let env = Env::memory();
+    let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(false).0));
+    let mut a = Node::start(&env, "a");
+    let b = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 }, "b");
+    let client = Runtime::new().unwrap();
+    let x = client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        let x = placed_on("b", "a", &["a", "b"]);
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        held_on(&b, &x).await;
+        assert!(later(&vh, &x, "old", 60_000).await);
+        slow.1.send_replace(true);
+        vh.delete_exchange(&x, false).await.unwrap();
+        wait_until("b drops them", Duration::from_secs(5), async || slash(&b).exchange(&x).is_none()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // It's out of the others' reach, but still there.
+        b.nodes.fault_kill();
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, "jobs").await;
+        held_on(&a, &x).await;
+        assert!(later(&vh, &x, "new", 8000).await);
+        slow.1.send_replace(false);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(later(&vh, &x, "newer", 8000).await, "it's still a's");
+        x
+    });
+    drop(b);
+    // The next node has nothing but what's in the log.
+    let c = Node::start(&env, "c");
+    a.kill();
+    client.block_on(async {
+        held_on(&c, &x).await;
+        let q = slash(&c);
+        wait_until("both arrive", Duration::from_secs(15), async || q.queue("jobs").unwrap().shared.messages() >= 2).await;
+        assert_eq!(come_to_rest(&q, "jobs", Duration::from_secs(1)).await, ["new", "newer"]);
+    });
+}
+
+/// A process of an older version takes the log, and leaves a message there without saying which exchange it's for.
+/// Then the exchange is deleted, and its owner can't empty the log. The next one of that name keeps this message, and
+/// nothing else, whoever opens the log after that. (The older version is a stand-in: it writes what that does.)
+#[test]
+fn what_an_older_version_stored_for_a_delayed_exchange_is_kept() {
+    let env = Env::memory();
+    // It tidies its logs up at once, not after minutes.
+    let group = mq_storage::GroupConfig { flush_after: Duration::from_millis(50), ..Default::default() };
+    let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig { group: Some(group), ..mq_storage::ExpressConfig::new(env.objects.clone(), "logs") });
+    let mut a = Node::start(&Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 }, "a");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let vh = slash(&a);
+        let tidied = || tokio::time::sleep(Duration::from_millis(500));
+        let stored = async |body: &str| {
+            // (One that finds the log taken is refused, and has it taken back.)
+            for _ in 0..5 {
+                if later(&vh, "later", body, 12_000).await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            panic!("{body} isn't taken");
+        };
+        declare_later(&vh, "later").await;
+        tidied().await;
+        // One that comes through no other node has no number, and is known as this version's all the same.
+        stored("left").await;
+        stored("left too").await;
+        tidied().await;
+        let other = env.logs();
+        let log = other.open("d///later", 0).await.unwrap();
+        let mut add = vec![1u8];
+        add.extend(2u64.to_be_bytes());
+        add.extend((mq_core::now_ms() + 12_000).to_be_bytes());
+        let mut msg = bytes::BytesMut::new();
+        delayed("later", "theirs", 12_000).encode(&mut msg);
+        add.extend(msg);
+        log.append(vec![add.into()]).await.unwrap();
+        stored("left behind theirs").await;
+        tidied().await;
+        drop(log);
+        let log = env.logs().open("d///later", 0).await.unwrap();
+        vh.delete_exchange("later", false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        log.append(vec![vec![9u8].into()]).await.expect("the owner hasn't taken the log back");
+        declare_later(&vh, "later").await;
+        bind_new_queue(&vh, "later", "jobs").await;
+        stored("new").await;
+        tidied().await;
+        assert_eq!(vh.queue("jobs").unwrap().shared.messages(), 0, "nothing is due yet");
+    });
+    a.kill();
+    let b = Node::start(&env, "b");
+    client.block_on(async {
+        held_on(&b, "later").await;
+        let vh = slash(&b);
+        wait_until("both arrive", Duration::from_secs(20), async || vh.queue("jobs").unwrap().shared.messages() >= 2).await;
+        assert_eq!(come_to_rest(&vh, "jobs", Duration::from_secs(4)).await, ["new", "theirs"]);
+    });
+}
+
+/// A node stands still while it opens the log, until another one has the next exchange of that name.
+#[test]
+fn a_node_that_opens_too_late_takes_nothing_from_the_next_exchange() {
+    let env = Env::memory();
+    let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(true).0));
+    let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
+    let mut a = Node::start(&env, "a");
+    let b = Node::start(&Env { logs: Some(slow.clone()), meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 }, "b");
+    let client = Runtime::new().unwrap();
+    let x = client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        let x = placed_on("b", "a", &["a", "b"]);
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        let key = mq_cluster::exchange_key("/", &x);
+        wait_until("b is about to open it", Duration::from_secs(10), async || slash(&b).exchange(&x).is_some() && b.nodes.owns(&key)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        feed.behind.store(true, Ordering::SeqCst);
+        b.nodes.fault_kill();
+        vh.delete_exchange(&x, false).await.unwrap();
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, "jobs").await;
+        held_on(&a, &x).await;
+        assert!(later(&vh, &x, "new", 8000).await);
+        slow.1.send_replace(false);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // That one has taken the log from a, whose next write fails: its sender hears no, and a takes the log back.
+        let mut refused = 0;
+        while !later(&vh, &x, "newer", 8000).await {
+            refused += 1;
+            assert!(refused < 5, "it's a's again");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        x
+    });
+    drop(b);
+    // The next node has nothing but what's in the log.
+    let c = Node::start(&env, "c");
+    a.kill();
+    client.block_on(async {
+        held_on(&c, &x).await;
+        let q = slash(&c);
+        wait_until("both arrive", Duration::from_secs(15), async || q.queue("jobs").unwrap().shared.messages() >= 2).await;
+        assert_eq!(come_to_rest(&q, "jobs", Duration::from_secs(1)).await, ["new", "newer"]);
+    });
+}
+
+/// An exchange that an older version declared, whose row and log have no name, is deleted while it's handed on. The
+/// next one of its name sends nothing on that it held.
+#[test]
+fn a_delayed_exchange_deleted_while_handed_on_leaves_nothing() {
+    let env = Env { handoff: Some(Duration::from_secs(5)), ..Env::memory() };
+    let slow = Arc::new(Stalls(env.logs(), tokio::sync::watch::channel(false).0));
+    let a = Node::start(&Env { logs: Some(slow.clone()), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: env.handoff, lease: env.lease, idle: 0 }, "a");
+    let b = Node::start(&env, "b");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        let x = placed_on("b", "a", &["a", "b"]);
+        let q = (0..).map(|i| format!("jobs{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "a")).unwrap();
+        let vh = slash(&a);
+        let row = serde_json::json!({ "name": x, "vhost": "/", "type": "x-delayed-message", "durable": true, "auto_delete": false, "internal": false, "arguments": { "x-delayed-type": "fanout" } });
+        env.meta.put(mq_core::meta::kind::EXCHANGE, &mq_core::meta::key(&["/", &x]), &row).await.unwrap();
+        wait_until("a knows it", Duration::from_secs(5), async || vh.exchange(&x).is_some()).await;
+        held_on(&b, &x).await;
+        bind_new_queue(&vh, &x, &q).await;
+        assert!(later(&vh, &x, "left", 6000).await);
+        // One is on its way for as long as the queue can't store it: that holds the handover up.
+        slow.1.send_replace(true);
+        assert!(later(&vh, &x, "first", 10).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let nodes = b.nodes.clone();
+        let drained = b.spawn(async move { nodes.drain(Duration::from_secs(15)).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        vh.delete_exchange(&x, false).await.unwrap();
+        drained.await.unwrap();
+        slow.1.send_replace(false);
+        declare_later(&vh, &x).await;
+        vh.bind(&x, mq_core::exchange::Dest::queue(&q), "", Default::default(), None).await.unwrap();
+        assert!(later(&vh, &x, "new", 500).await);
+        assert_eq!(come_to_rest(&vh, &q, Duration::from_secs(7)).await, ["first", "new"]);
+    });
+}
+
+/// Another process opens the log, as a node of an older version does that wakes the vhost, and leaves a message
+/// there. The owner takes the log back: what it has sent on already isn't sent again, nor by whoever comes next.
+#[test]
+fn a_delayed_exchange_takes_its_log_back() {
+    let env = Env::memory();
+    let mut a = Node::start(&env, "a");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let vh = slash(&a);
+        declare_later(&vh, "later").await;
+        bind_new_queue(&vh, "later", "jobs").await;
+        assert!(later(&vh, "later", "1", 600).await);
+        assert!(later(&vh, "later", "2", 2500).await);
+        let other = env.logs();
+        let log = other.open("d///later", 0).await.unwrap();
+        let mut add = vec![1u8];
+        add.extend(2u64.to_be_bytes());
+        add.extend((mq_core::now_ms() + 1500).to_be_bytes());
+        let mut msg = bytes::BytesMut::new();
+        delayed("later", "theirs", 1500).encode(&mut msg);
+        add.extend(msg);
+        log.append(vec![add.into()]).await.unwrap();
+        // "1" is sent on now, and that can't be written down before the log is open again.
+        wait_until("the first arrives", Duration::from_secs(5), async || slash(&a).queue("jobs").unwrap().shared.messages() >= 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(later(&vh, "later", "3", 1000).await);
+        assert!(log.append(vec![vec![9u8].into()]).await.is_err(), "it's the owner's again");
+        assert_eq!(come_to_rest(&vh, "jobs", Duration::from_secs(3)).await, ["1", "2", "3", "theirs"]);
+    });
+    drop(client);
+    a.kill();
+    let client = Runtime::new().unwrap();
+    let b = Node::start(&env, "b");
+    client.block_on(async {
+        held_on(&b, "later").await;
+        assert_eq!(come_to_rest(&slash(&b), "jobs", Duration::from_secs(2)).await, ["1", "2", "3", "theirs"]);
+    });
+}
+
+/// Messages that fall due before, while and after the node that holds them goes. Those that were confirmed, and how
+/// often each came.
+fn delayed_while_it_moves(dies: bool) -> (Vec<String>, HashMap<String, usize>) {
+    let env = Env::memory();
+    let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b, &c]).await;
+        let x = placed_on("b", "c", &["a", "b", "c"]);
+        let q = (0..).map(|i| format!("jobs{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "a")).unwrap();
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, &q).await;
+        held_on(&b, &x).await;
+        let mut sent = tokio::task::JoinSet::new();
+        for i in 0..400 {
+            let (vh, x, body) = (vh.clone(), x.clone(), format!("{i:03}"));
+            sent.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(5 * i)).await;
+                later(&vh, &x, &body, 100 + (i as i64 * 37) % 3000).await.then_some(body)
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        if dies {
+            b.kill();
+        } else {
+            let nodes = b.nodes.clone();
+            b.spawn(async move { nodes.drain(Duration::from_secs(15)).await }).await.unwrap();
+        }
+        let mut confirmed = Vec::new();
+        while let Some(body) = sent.join_next().await {
+            confirmed.extend(body.unwrap());
+        }
+        held_on(&c, &x).await;
+        let mut times = HashMap::new();
+        for body in come_to_rest(&vh, &q, Duration::from_secs(5)).await {
+            *times.entry(body).or_insert(0) += 1;
+        }
+        (confirmed, times)
+    })
+}
+
+#[test]
+fn a_planned_move_loses_and_doubles_no_delayed_message() {
+    let (confirmed, times) = delayed_while_it_moves(false);
+    assert_eq!(confirmed.len(), 400);
+    let odd: Vec<_> = confirmed.iter().filter(|b| times.get(*b) != Some(&1)).collect();
+    assert!(odd.is_empty(), "not there once: {odd:?}");
+}
+
+/// (What was sent on and not written down yet comes again.)
+#[test]
+fn a_node_that_dies_loses_no_delayed_message() {
+    let (confirmed, times) = delayed_while_it_moves(true);
+    let lost: Vec<_> = confirmed.iter().filter(|b| !times.contains_key(*b)).collect();
+    println!("{} confirmed, {} of them came more than once", confirmed.len(), confirmed.iter().filter(|b| times.get(*b).is_some_and(|n| *n > 1)).count());
+    assert!(confirmed.len() > 200 && lost.is_empty(), "{} confirmed, lost: {lost:?}", confirmed.len());
+}
+
+/// Messages have come and gone when the node that held them dies. The exchange is deleted while nobody has it, and
+/// declared again: what was left of the first isn't sent on by the second.
+#[test]
+fn what_a_dead_node_held_is_not_the_next_exchanges() {
+    let env = Env::memory();
+    // It tidies its logs up at once, not after minutes.
+    let group = mq_storage::GroupConfig { flush_after: Duration::from_millis(50), ..Default::default() };
+    let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig { group: Some(group), ..mq_storage::ExpressConfig::new(env.objects.clone(), "logs") });
+    let tidy = Env { logs: Some(logs), meta: env.meta.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), handoff: None, lease: None, idle: 0 };
+    let (a, mut b, c) = (Node::start(&env, "a"), Node::start(&tidy, "b"), Node::start(&env, "c"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b, &c]).await;
+        let x = placed_on("b", "c", &["a", "b", "c"]);
+        let q = (0..).map(|i| format!("jobs{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "a")).unwrap();
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, &q).await;
+        held_on(&b, &x).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(later(&vh, &x, "left", 6000).await);
+        for i in 0..5 {
+            assert!(later(&vh, &x, &format!("{i}"), 50).await);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(come_to_rest(&vh, &q, Duration::from_millis(500)).await.len(), 5);
+        b.kill();
+        vh.delete_exchange(&x, false).await.unwrap();
+        declare_later(&vh, &x).await;
+        vh.bind(&x, mq_core::exchange::Dest::queue(&q), "", Default::default(), None).await.unwrap();
+        assert!(later(&vh, &x, "new", 1000).await);
+        assert_eq!(come_to_rest(&vh, &q, Duration::from_secs(7)).await, ["0", "1", "2", "3", "4", "new"]);
+    });
+}
+
+/// A row that this version can't do anything with holds the vhost's delayed messages up for a few tries only, and none that was sent
+/// before the row was written.
+#[test]
+fn a_row_that_can_not_be_applied_holds_no_delayed_message_up_for_long() {
+    let env = Env::memory();
+    let a = Node::start(&env, "a");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let vh = slash(&a);
+        declare_later(&vh, "later").await;
+        bind_new_queue(&vh, "later", "jobs").await;
+        assert!(later(&vh, "later", "early", 1500).await);
+        let row = serde_json::json!({ "name": "odd", "vhost": "/", "type": "x-from-the-future", "durable": true, "arguments": {} });
+        env.meta.put(mq_core::meta::kind::EXCHANGE, &mq_core::meta::key(&["/", "odd"]), &row).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(later(&vh, "later", "job", 10).await);
+        // (The other one waits for three tries, which take three seconds.)
+        wait_until("the early one arrives", Duration::from_secs(2), async || vh.queue("jobs").unwrap().shared.messages() == 1).await;
+        wait_until("the other one does", Duration::from_secs(20), async || vh.queue("jobs").unwrap().shared.messages() == 2).await;
+        assert_eq!(come_to_rest(&vh, "jobs", Duration::from_millis(200)).await, ["early", "job"]);
+    });
+}
+
+/// A delayed exchange belongs on a node of an older version, which knows of queues only: it takes the lease and gives
+/// it up again. (It's a stand-in for one: it answers as that does, and gives up any lease of roll queues.)
+#[test]
+fn a_delayed_exchange_that_belongs_on_an_older_node_is_held_by_another() {
+    let env = Env::memory();
+    let a = Node::start(&env, "a");
+    let rt = Runtime::new().unwrap();
+    let old = rt.block_on(async {
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", api.local_addr().unwrap());
+        let nodes = roll_cluster::Cluster::join(env.backend("old"), env.timings(roll_cluster::ClusterConfig::for_tests("old", at, SECRET))).unwrap();
+        let config = ClusterConfig { listeners: Default::default(), follow: Duration::from_millis(30) };
+        let cluster = Cluster::join(nodes.clone(), config, env.meta.clone(), env.logs()).await.unwrap();
+        tokio::spawn(axum::serve(api, cluster.routes()).into_future());
+        let mut events = nodes.subscribe_ownership();
+        let n = nodes.clone();
+        tokio::spawn(async move {
+            while let Some(e) = events.recv().await {
+                if let roll_cluster::Ownership::Acquired { key, .. } = e {
+                    n.retire(&key);
+                }
+            }
+        });
+        (nodes, cluster)
+    });
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2).await;
+        let x = placed_on("old", "a", &["a", "old"]);
+        let q = (0..).map(|i| format!("jobs{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "a")).unwrap();
+        let vh = slash(&a);
+        declare_later(&vh, &x).await;
+        bind_new_queue(&vh, &x, &q).await;
+        let mut want = Vec::new();
+        for i in 0..40 {
+            want.push(format!("{i:02}"));
+            assert!(later(&vh, &x, &want[i], 200).await, "{i}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(come_to_rest(&vh, &q, Duration::from_secs(5)).await, want);
+    });
+    drop(old);
 }

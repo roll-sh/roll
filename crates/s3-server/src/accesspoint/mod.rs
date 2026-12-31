@@ -59,6 +59,11 @@ pub(crate) fn olap_arn(region: &str, account: &str, name: &str) -> String {
     format!("arn:aws:s3-object-lambda:{region}:{account}:accesspoint/{name}")
 }
 
+/// Whether [`load_policy`] can read it.
+pub(crate) fn reads_policy(doc: &str) -> bool {
+    Policy::load(doc.replace("\"s3-object-lambda:", "\"s3:").as_bytes()).is_ok()
+}
+
 /// Parse a stored access point policy (validated when it was put). Object Lambda policies
 /// name `s3-object-lambda:` actions, evaluated as their `s3:` counterparts.
 pub(crate) fn load_policy(doc: Option<&str>) -> Result<Option<Policy>, S3Error> {

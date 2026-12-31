@@ -1,0 +1,101 @@
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create extension citext
+-- CREATE EXTENSION
+
+> create table ag(c text collate ci, d text collate "en-x-icu", k text, u citext collate "en-x-icu", g int)
+-- CREATE TABLE
+
+> insert into ag select v, v, v, v, i % 2 from unnest(array['_a', 'a', 'A', 'b', 'B', 'é', 'Z', 'ab']) with ordinality q(v, i)
+-- INSERT 0 8
+
+> create function gs(text, text) returns text language sql immutable as 'select greatest($1, $2)'
+-- CREATE FUNCTION
+
+> create aggregate mxs(text) (sfunc = gs, stype = text)
+-- CREATE AGGREGATE
+
+> create function gp(text, text) returns text language plpgsql immutable as 'begin if $1 is null or $2 > $1 then return $2; end if; return $1; end'
+-- CREATE FUNCTION
+
+> create aggregate mxp(text) (sfunc = gp, stype = text)
+-- CREATE AGGREGATE
+
+> select mxs(k), mxs(d), mxs(k collate "en-x-icu"), mxs(d collate "C") from ag
+mxs:text | mxs:text | mxs:text | mxs:text
+é | Z | Z | é
+-- SELECT 1
+
+> select mxp(k), mxp(d), mxp(k collate "en-x-icu"), mxp(d collate "C") from ag
+mxp:text | mxp:text | mxp:text | mxp:text
+é | Z | Z | é
+-- SELECT 1
+
+> select g, mxs(d), mxp(d) from ag group by g order by g
+g:int4 | mxs:text | mxp:text
+0 | é | é
+1 | Z | Z
+-- SELECT 2
+
+> select mxs(k), mxp(k) from (select k, c from ag) q
+mxs:text | mxp:text
+é | é
+-- SELECT 1
+
+> select mxs(k collate "en-x-icu") over (order by g) m, g from ag order by g limit 5
+m:text | g:int4
+é | 0
+é | 0
+é | 0
+é | 0
+Z | 1
+-- SELECT 5
+
+> create function ne(int, text) returns int language plpgsql immutable as $$begin return $1 + (case when $2 = 'A' then 1 else 0 end); end$$
+-- CREATE FUNCTION
+
+> create aggregate cnt_a(text) (sfunc = ne, stype = int, initcond = '0')
+-- CREATE AGGREGATE
+
+> select cnt_a(k), cnt_a(c), cnt_a(k collate ci) from ag
+cnt_a:int4 | cnt_a:int4 | cnt_a:int4
+1 | 2 | 2
+-- SELECT 1
+
+> create function fin(text) returns text language sql immutable as $$select case when $1 < 'Z' then 'below Z' else 'not below' end$$
+-- CREATE FUNCTION
+
+> create aggregate mxf(text) (sfunc = gs, stype = text, finalfunc = fin)
+-- CREATE AGGREGATE
+
+> select mxf(k) filter (where k = 'é'), mxf(d) filter (where k = 'é') from ag
+mxf:text | mxf:text
+not below | below Z
+-- SELECT 1
+
+> select min(u), max(u), min(u collate "C"), max(u collate "C") from ag
+min:user | max:user | min:user | max:user
+_a | Z | _a | é
+-- SELECT 1
+
+> select citext_smaller('Z' collate "en-x-icu", 'é'), citext_smaller('Z', 'é'), citext_lt('é' collate "en-x-icu", 'Z'), citext_lt('é', 'Z'), citext_cmp('é' collate "en-x-icu", 'Z')
+citext_smaller:user | citext_smaller:user | citext_lt:bool | citext_lt:bool | citext_cmp:int4
+é | Z | t | f | -1
+-- SELECT 1
+
+> drop aggregate mxs(text), mxp(text), cnt_a(text), mxf(text)
+-- DROP AGGREGATE
+
+> drop function gs, gp, ne, fin
+-- DROP FUNCTION
+
+> drop table ag
+-- DROP TABLE
+
+> drop extension citext
+-- DROP EXTENSION
+
+> drop collation ci
+-- DROP COLLATION
+

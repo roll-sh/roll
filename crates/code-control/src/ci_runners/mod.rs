@@ -225,10 +225,11 @@ impl Runners {
         let (brate, bburst) = (cfg.output_per_sec.max(1) as f64, cfg.output_per_sec.max(1) as f64 * 4.0);
         let (rrate, rburst) = (f64::from(cfg.renews_per_sec.max(1)), f64::from(cfg.renews_per_sec.max(1)) * 4.0);
         let mut all = self.budgets.lock();
-        if all.len() > 100_000 {
-            all.clear();
-        }
         let now = std::time::Instant::now();
+        if all.len() > 100_000 {
+            // (Of who asked for nothing in a minute, the budget is full again: that's as good as none.)
+            all.retain(|_, b| now.saturating_duration_since(b.at) < Duration::from_secs(60));
+        }
         let b = all.entry(runner.to_string()).or_insert(Budget { calls: burst, bytes: bburst, renews: rburst, at: now });
         let dt = now.saturating_duration_since(b.at).as_secs_f64();
         b.at = now;
@@ -271,10 +272,10 @@ impl Runners {
     /// Whether a link of `runner` may open here now ([`RECONNECT_EVERY`]).
     pub(crate) fn may_connect(&self, runner: &str) -> bool {
         let mut c = self.connects.lock();
-        if c.len() > 100_000 {
-            c.clear();
-        }
         let now = std::time::Instant::now();
+        if c.len() > 100_000 {
+            c.retain(|_, at| now.saturating_duration_since(*at) < RECONNECT_EVERY);
+        }
         match c.get(runner) {
             Some(at) if now.saturating_duration_since(*at) < RECONNECT_EVERY => false,
             _ => {

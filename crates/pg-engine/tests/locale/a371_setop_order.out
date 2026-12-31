@@ -1,0 +1,362 @@
+> CREATE DATABASE locale_so LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_so
+
+> create table i(p text, n int)
+-- CREATE TABLE
+
+> insert into i values ('a', 1), ('A', 2), ('b', 3), ('B', 4)
+-- INSERT 0 4
+
+> create index on i(p)
+-- CREATE INDEX
+
+> create table w as select * from i
+-- SELECT 4
+
+> create index on w(p)
+-- CREATE INDEX
+
+> vacuum analyze i
+-- VACUUM
+
+> vacuum analyze w
+-- VACUUM
+
+> set enable_hashagg = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, row_number() over (order by p) from (select i.p from i join w on i.p = w.p) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, row_number() over (order by i.p desc) from i join w on i.p = w.p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a union select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a except select p from i where n < 3) x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from i except select p from (select i.p from i join w on i.p = w.p for share) a where p < 'b') x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for update of i) a intersect all select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select distinct p from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, count(*) from (select i.p from i join w on i.p = w.p for share) z group by p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (with m as materialized (select i.p from i join w on i.p = w.p) select p from m) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, rank() over (partition by p) from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select a.p from (select i.p from i join w on i.p = w.p for share) a join i on a.p = i.p) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p from (select i.p from i join w on i.p = w.p for share) z limit 9) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, lag(n) over (order by n) from i) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, row_number() over (order by p) from (select i.p from i join w on i.p = w.p) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, row_number() over (order by i.p desc) from i join w on i.p = w.p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a union select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a except select p from i where n < 3) x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from i except select p from (select i.p from i join w on i.p = w.p for share) a where p < 'b') x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for update of i) a intersect all select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select distinct p from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, count(*) from (select i.p from i join w on i.p = w.p for share) z group by p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (with m as materialized (select i.p from i join w on i.p = w.p) select p from m) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, rank() over (partition by p) from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select a.p from (select i.p from i join w on i.p = w.p for share) a join i on a.p = i.p) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p from (select i.p from i join w on i.p = w.p for share) z limit 9) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, lag(n) over (order by n) from i) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> set enable_sort = off
+-- SET
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, row_number() over (order by p) from (select i.p from i join w on i.p = w.p) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, row_number() over (order by i.p desc) from i join w on i.p = w.p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a union select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a except select p from i where n < 3) x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from i except select p from (select i.p from i join w on i.p = w.p for share) a where p < 'b') x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for update of i) a intersect all select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select distinct p from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, count(*) from (select i.p from i join w on i.p = w.p for share) z group by p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (with m as materialized (select i.p from i join w on i.p = w.p) select p from m) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, rank() over (partition by p) from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select a.p from (select i.p from i join w on i.p = w.p for share) a join i on a.p = i.p) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p from (select i.p from i join w on i.p = w.p for share) z limit 9) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, lag(n) over (order by n) from i) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, row_number() over (order by p) from (select i.p from i join w on i.p = w.p) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, row_number() over (order by i.p desc) from i join w on i.p = w.p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a union select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for share) a except select p from i where n < 3) x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from i except select p from (select i.p from i join w on i.p = w.p for share) a where p < 'b') x order by p)
+array:text[]
+{b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p from i join w on i.p = w.p for update of i) a intersect all select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select distinct p from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, count(*) from (select i.p from i join w on i.p = w.p for share) z group by p) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (with m as materialized (select i.p from i join w on i.p = w.p) select p from m) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p, rank() over (partition by p) from (select i.p from i join w on i.p = w.p for share) z) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select a.p from (select i.p from i join w on i.p = w.p for share) a join i on a.p = i.p) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select p from (select i.p from i join w on i.p = w.p for share) z limit 9) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> select array(select p from (select p from (select i.p, lag(n) over (order by n) from i) a intersect select p from i) x order by p)
+array:text[]
+{a,A,b,B}
+-- SELECT 1
+
+> set enable_hashagg = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select p from (select i.p from i join w on i.p = w.p for share) a order by p
+p:text
+a
+A
+b
+B
+-- SELECT 4
+
+> select p, row_number() over (order by p) from (select i.p from i join w on i.p = w.p for share) a
+p:text | row_number:int8
+A | 2
+B | 4
+a | 1
+b | 3
+-- SELECT 4
+
+> select p from (select p, row_number() over (order by p desc) from (select i.p from i join w on i.p = w.p) z) a order by p
+p:text
+a
+A
+b
+B
+-- SELECT 4
+
+> \c postgres
+
+> DROP DATABASE locale_so
+-- DROP DATABASE
+

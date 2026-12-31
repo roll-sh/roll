@@ -2691,6 +2691,63 @@ async fn an_uploaded_image_runs_and_names_nothing_on_the_host() {
     delete_for_good(&w.api, &id).await;
 }
 
+/// A closed environment on a network that isn't fully closed (made before the server's Docker had
+/// isolated gateways): it runs, and its notices say so. After what they and the docs say to do, a
+/// deployment makes the network anew, and nothing is said any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_environments_old_network_is_said_and_made_anew() {
+    let Some(w) = docker_world().await else { return };
+    use apps_control::runtime::docker::docker;
+    let network = apps_control::closed_network_name(&w.project, "production");
+    docker(&["network", "create", "--internal", "--subnet", "10.252.250.0/26", &network]).await.unwrap();
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "old", "source": {"kind": "image", "image": "busybox:1.37"}, "run": {"port": 8080, "start": "mkdir -p /www && echo up > /www/index.html && exec httpd -f -p 8080 -h /www"} })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
+    let get = async |path: &str| call(&w.api, "GET", path, None, "application/json", None).await.1;
+    let settles = async |dep: &Value| {
+        for _ in 0..1200 {
+            let x = get(&format!("{env}/deploys/{}", dep["id"].as_str().unwrap_or_else(|| panic!("{dep}")))).await;
+            if !["queued", "building", "deploying"].contains(&x["status"].as_str().unwrap_or("")) {
+                assert_eq!(x["status"], "active", "{x}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("it never settled");
+    };
+    let deploy = async || settles(&call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({})), "application/json", None).await.1).await;
+    let said = async || get(&env).await["notices"].as_array().is_some_and(|n| n.iter().any(|n| n.as_str().unwrap().contains(&format!("isn't fully closed. Once the server has Docker 28 or later, remove the network {network}"))));
+    settles(&svc["environments"][0]["latest"]).await;
+    let (st, e) = call(&w.api, "PUT", &env, Some(json!({"egress": {"mode": "roll", "hosts": ["api.example.com"]}})), "application/json", None).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    deploy().await;
+    // Asked of Docker beside the first look at it.
+    let mut heard = false;
+    for _ in 0..100 {
+        heard = said().await;
+        if heard {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(heard, "{}", get(&env).await);
+    // Another deployment alone leaves it as it is.
+    deploy().await;
+    assert!(said().await);
+
+    let on = docker(&["ps", "-aq", "--filter", &format!("network={network}")]).await.unwrap();
+    docker(&[&["rm", "-fv"][..], &on.split_whitespace().collect::<Vec<_>>()].concat()).await.unwrap();
+    docker(&["network", "rm", &network]).await.unwrap();
+    deploy().await;
+    assert!(!said().await, "{}", get(&env).await);
+    let made = docker(&roll_net::isolated::inspect(&network)).await.unwrap();
+    assert_eq!(roll_net::isolated::judge(&docker(&roll_net::isolated::VERSION).await.unwrap(), &made), Ok(()));
+    let host = svc["environments"][0]["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string();
+    let resp = w.public.clone().oneshot(Request::get("/").header("host", &host).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).trim(), "up");
+    delete_for_good(&w.api, svc["id"].as_str().unwrap()).await;
+}
+
 /// Egress `roll` on real Docker: the instance runs on a network with no route out and no address
 /// of the host's (an isolated gateway), and is still served (through its sandbox's socket); a
 /// direct connection out fails, so does one to a service the host serves on every interface,
@@ -2902,8 +2959,9 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let theirs = runtime.open_build_egress(&other).await.unwrap().expect("egress proxies with this Docker");
     assert_eq!((egress.network.as_str(), theirs.network.as_str()), (egress.builder.as_str(), theirs.builder.as_str()), "each builder on a network of its own");
     for e in [&egress, &theirs] {
-        let net = docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}", &e.network]).await.unwrap();
-        assert!(net.starts_with("true ") && net.contains("/28") && !net.trim_end().ends_with(|c: char| c.is_ascii_digit()), "internal, a /28, no host address on it: {net}");
+        let net = docker(&roll_net::isolated::inspect(&e.network)).await.unwrap();
+        assert_eq!(roll_net::isolated::judge(&docker(&roll_net::isolated::VERSION).await.unwrap(), &net), Ok(()), "internal, no host address on it");
+        assert!(net.contains("/28\""), "a /28: {net}");
     }
     // The node's one proxy on both, at an address of each.
     let proxy_on = |n: &str| format!("{{{{with index .NetworkSettings.Networks \"{n}\"}}}}{{{{.IPAddress}}}}{{{{end}}}}");

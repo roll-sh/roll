@@ -69,7 +69,17 @@ Open items, each written up by its owner in this file (search the heading):
 
 ## Goal
 
-`pg-engine` is roll's in-process PostgreSQL engine. The goal is **1:1 behaviour with
+**The goal now is version 1** (since 2026-12-31). It is done when these four hold, and then the work stops:
+1. No known fault loses data, gives wrong results in normal queries, opens a security hole or crashes the engine.
+2. The usual applications, drivers and ORMs work, and so do backup and restore.
+3. One full day of random tests finds no new fault of those kinds.
+4. The engine is better than PostgreSQL 18.6 on every measurement of a fixed list (BENCH.md's scoreboard, each TPC-H query, COPY and
+   INSERT .. SELECT): time, CPU per operation, peak memory, bytes written, idle CPU, idle memory and disk size.
+
+Updates are small: at most a day of work, and a commit that breaks something is taken out so that the rest can go. A rare difference
+from PostgreSQL that was there before goes on a list for later. What follows is what to aim at within that.
+
+`pg-engine` is roll's in-process PostgreSQL engine. The target is **1:1 behaviour with
 PostgreSQL 18.6**: the same rows, row order, errors (SQLSTATE, message, DETAIL, HINT,
 CONTEXT, position), notices, catalog contents and `EXPLAIN` text, byte for byte.
 
@@ -4532,7 +4542,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
   inner side's keys (`Node::restrict_keys`). pg_type's generation, pg_get_constraintdef and
   obj_description were O(catalog) per row or call. Comments are records of their own
   (catalog format 2: older databases are rewritten when first opened; `roll-engine
-  --downgrade-catalog` stores format 1 again after a clean shutdown). Racing DDL commits:
+  --downgrade-catalog` stores format 1 again after a clean shutdown, until a login has upgraded a database: format 7). Racing DDL commits:
   no shared-catalog lock for commits that don't change shared catalogs, group commit for
   catalog commits (`Store::commit_grouped`, the next commit merging onto the appended
   catalog), merges copying entries by pointer, `filenodes` / `rel_am` / `rel_tablespace` as
@@ -8377,7 +8387,6 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
 
 - Areas beside random-joins.py's and gen.py's: `ctes`, `kept` (kept plans with other values), `types` (every common type through 18.6's
   own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
-  `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
 - `everyday` (random-queries/everyday.py, a371-3): queries as people and ORMs write them, on a small shop's tables, under the default
   settings, very many; two of random-queries.py's default shards. A column a query has already comes up again half of the time, and four of
   ten are one LEFT JOIN with its ON and WHERE over the same three columns: `r LEFT JOIN t ON x = id AND id > a WHERE x = a` had lost
@@ -8538,8 +8547,8 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
   leaves fields at their defaults out, `catalog::compact`; format 4, round 24 agent 146, stores
   the relation maps' indexes as records and reads large maps on demand, `catalog::stored_ix`;
   format 5, round 26 agent 173, stores each relation's directory record, `catalog::reldir`;
-  `roll-engine --downgrade-catalog`
-  stores format 1 again for an older build). A field given `skip_serializing_if` must have
+  `roll-engine --downgrade-catalog` stores format 1 again for an older build, but not of a database a
+  login has upgraded: format 7, a367-57). A field given `skip_serializing_if` must have
   `#[serde(default)]` and use a `compact::` predicate (a downgrade writes it again). A field added to
   `Catalog` must be listed in `persist.rs`'s `stored_fields!` (as a map, a set or in the header;
   the macro's exhaustive destructuring doesn't compile otherwise), with a record tag never used
@@ -14043,6 +14052,123 @@ FETCH and MOVE of a bound portal (cand/a367-47b, the review's finding): a statem
 that failed is 55000 "cannot be run" (it read as no rows). `wire.rs` `fetch_from_a_bound_portal`, answers from 18.6.
 Also open: PREPARE TRANSACTION outside a block through Execute leaves the portals bound; TRUNCATE, DROP or ALTER of
 a table a suspended portal reads isn't refused (18.6: 55006).
+
+## Stored definitions keep what their names meant (cand/a367-57, 2026-12-25)
+SECURITY. Views, policies, CHECKs, defaults, generated columns, index and partition keys, rules, trigger conditions,
+statistics, domains, row filters and SQL-standard bodies are kept as text (`catalog::Def`: `sql`). Bound under the path of
+whoever used the object, a role with a schema of its own could put a better matching function, operator, cast or type in
+and read past someone's policy; with CREATE on the author's schema, also an overload. PostgreSQL keeps oids. So does
+`Def::uses` (`binder/decisions.rs`): every question binding the text asked when it was made, and the answer.
+
+THE RULE: **while a stored definition is bound nothing is looked up by name and nothing is chosen by matching types**: it is
+read from its table. A question without an answer is an internal error, in every build, and so is any search of the
+catalog by name (`catalog/seal.rs`: `by_name`, called by the searches themselves). Never add a search that doesn't say
+so, and never answer a miss by searching. Showing a name (is it visible now?) and the planner's own operators open the seal.
+- `binder::decisions::Mode`: `Free` (a statement, a body written as a string: caller's path or its SET), `Record` (being
+  made), `Stored`. It ends with the definition: `Binder::with_mode`. `Binder::bind_def_at(Place, &Def)` is how to bind one.
+- Definitions are made by `session/ddl/stored.rs` only (`store_at`, `store_view_query`, `store_rule`, `store_body`), which
+  bind the text in every way it is bound later (planned, analyzed, dependencies, printed, node tree). A new way of binding
+  a definition goes in `ruleutils::{bind_every_way, bind_expr_every_way, rule_every_way, body_every_way}`.
+- What is stored is compared with what was written as it is stored (`decisions::as_written`, builds with debug assertions;
+  `ROLL_WRITTEN_CHECK=<file>` in any): both bound, nothing inlined or folded, the same expression or plan. A key is a column by
+  what is written (`Ddl::key_column`): `f(a)` that inlines to `a` was stored as a column, in partition keys since they exist (a
+  directory from before keeps those: the key's text is gone, nothing can find them). Such a table works by `a`, consistently, but
+  replacing `f` doesn't change where rows go, and `\d` and a dump say `a`. Whoever wrote PARTITION BY .. (f(a)) and sees
+  `(a)` in `pg_get_partkeydef` makes the table again: a new one like it with the key as meant, INSERT .. SELECT, rename). `ROLL_DECISIONS_SEARCH=<file>`: what the old search would find.
+- Followed through a rename (`Reading::Follow`) a definition asks only what its own text asks, in the same order: every other stored
+  one it meets is a stand-in (`Binder::stand_in`), however deep (`Binder::following`). A tree's columns are renamed together, then followed.
+- By number or oid, whatever they are called now: a table's own columns by name (`Ask::Own`, so a copy works), those of a
+  row type (`Ask::Fields`: `(x).f`, ROW()::t, a composite literal, a FROM function's columns), enum labels (`Ask::Label`).
+  A column added later is out of reach (`LATER`, a NUL before its name). RENAME of anything a text names edits the text.
+- Dependencies (pg_depend, `ViewDef::reads`) come from the table and the bound tree, never from a walk over the text.
+- What can't be printed is an error (`ruleutils::unprintable`), never the text.
+- ALTER COLUMN TYPE makes the definitions 18.6 rebuilds again from their printed text, under the session's path as 18.6
+  does (not an empty one); a default or generated column keeps its answers (`store_anew`).
+- An attribute of a composite type, or of a table's row type, that gets another type (`attribute_type_dependents`, `print_row_readers`):
+  what reads it is refused or, a CHECK, an index, statistics, printed before and stored again after, the index built anew. What
+  makes a value of the type but reads another attribute goes on (`Binder::stale_rows`: planning takes a ROW()'s item, 18.6's
+  rowtype_field_matches); the whole row is 18.6's 42804 as it is computed. Under a definition a type never changes in silence.
+- `Mode::Record` gives no definition when an error on the way kept a question from being asked (`run_ways`, `lost`). What is
+  printed and stored again (`store_printed`) is bound as a statement of whoever runs the command first, rights and all.
+- Storing runs no function (`Binder::nothing_runs`) and says nothing twice (`ExecCtx::unheard`), as CREATE VIEW in 18.6 plans nothing.
+- A write rewritten through views (`rules::through_view`) has a view's own texts in it, its WHERE and its defaults, as references
+  (`rules::ViewText`) that are bound as that view's definition says, over the columns they stand for by then.
+- `with_mode` also puts the statement's WITH items, function levels and transition tables aside (cand/a367-61's guard).
+- Beside other sessions' DDL: `catmerge` takes a definition as one value, never one side's text with the other's table; what
+  a new one refers to is locked and checked like PostgreSQL's dependencies (`catalog/defs.rs`, `lock_references`), in one
+  order: ascending (class, oid). 18.6 waits in all these places too (`ddl_scenarios/stored.txt`). A definition that knows a
+  composite type's columns locks the type's relation, as ALTER TYPE does (without it, DROP ATTRIBUTE beside it left a broken
+  view); the type changed meanwhile: 40001, where 18.6 reads it again. On purpose otherwise: a view with a column of the type
+  that names none of its attributes goes through beside such an ALTER TYPE; 18.6 can deadlock there.
+- What is written is made plain before it is stored: stars and NATURAL joins, in sub-selects of bodies and policies too
+  (`Normalize`); a rename keeps every query's output names (`keep_names`).
+- ON CONFLICT's arbiter index is looked for only when a statement is planned (`infer_arbiters`).
+- Bind over the catalog a command is making with `Ddl::over`, always: another context's names follow others' commits.
+- The engine's own definitions (`Def::engine`: system views) are read with `binder/pin.rs`: bare names are built in.
+- Never put a stored text into SQL that is run (the walsender did, with row filters: `Binder::bind_row_filter`).
+- Implied operators (IN, BETWEEN, NULLIF, CASE x WHEN, USING ...): `OpScope::Implied`, the operand type's schema.
+
+A database of an older build (names format 0 or 1) is upgraded once, before its first session, in one commit
+(`catalog/old_defs.rs`): each text is bound as it was read. Of the objects of a name that FIT (bind, coercions included) its
+owner's or a superuser's come first, older ones before later ones; if none fits, another role's that the old build called;
+if two other roles' fit, nobody's (`contested`); nor if its owner's was made after the definition and another role's was there
+before (by the oids: CREATE OR REPLACE keeps the definition's). Each choice is a warning in the log. A SECURITY DEFINER body is bound as one
+that runs, or nobody looks into it. What can't be told is kept and fails as 55000, with its object's name, wherever it is needed (a policy, CHECK or WHEN is never taken
+for "nothing to check"); it can be dropped and made again. Printed, it is its text with a comment that names it (pg_dump shows no
+warnings) and an operator with no operand: **what can't be told or printed must only be able to FAIL where a dump is restored**
+(psql sends what comes before a `;`, and a body ends for it where it has counted enough `end`s, names or not: raw, the rest of
+one ran as the restoring superuser. So the text is shown as a string, always: `ruleutils::failing`;
+`~/.cache/a367/trio/e57/restore.py` restores the attacks). But a RESTRICTIVE policy prints `false`: left out, it would open its table. `tools/damaged-tables.sql`
+lists them. A database with a prepared transaction that made or changed objects isn't upgraded: the login is refused, naming
+it (`Engine::prepared_in_the_way`), and the older build has to finish it. Catalog format 7 (`persist::CATALOG_FORMAT`): an older build refuses the
+database, and `--downgrade-catalog` refuses it too (dropping the tables would open the hole again). It comes before the index
+key upgrade, which reads definitions; `Catalog::index_keys_begun` says what format 6 alone said before. An expression index, stored generated column or materialized view
+written while a wrong function was found still holds what it returned: REINDEX, REFRESH. Nothing does it by itself.
+The same step names, in the log only, the partitions that lack a foreign key of their table's (`old_defs::keys_partitions_lack`): builds before gave
+that of ALTER TABLE .. ADD COLUMN .. REFERENCES to the partitioned table alone. It adds none, for their rows may break it: `tools/partition-foreign-keys.sql`.
+Older builds also kept a CREATE COLLATION collation by its bare name, in columns, keys, domains and attributes, and took it for the oldest of that
+name each time. `catalog/old_collations.rs` keeps that one by oid (`types::collation::identity`), warns when there were several or none, and marks
+every index and partitioned table that may be in another collation's order (`Catalog::recollated`): built again, or their rows looked at, once.
+Literals older builds read again at each use: 'now', 'today', 'tomorrow 08:00' go on as now(), CURRENT_DATE, a cast of the text
+(`lived`: which literal is one the binder says, by a probe put in its place, not its spelling: `concat('now')` is a word; what
+can't be placed is undecided), but where it must be immutable; those, and dates a session's TimeZone or DateStyle decides, are fixed by the owner's
+settings, and what was computed with them is looked at again once: indexes built, partitions' and CHECKs' rows compared. A policy with a
+date that is another by the order of day and month ('03/04/2020'), or an interval that is by the IntervalStyle, is refused until it is
+made again (`by_order`; `by_order_below`: also in a view, body, default or domain's CHECK it reads): whom it shows what isn't guessed.
+A literal that only one order can read is that, in every definition (`readings`). The same
+for whatever is computed with a function that isn't built in, by an operator, a cast or an operator class too (`computed`): what the
+functions under it read otherwise isn't asked.
+Whatever the upgrade evaluates of a role's (keys, CHECKs) runs as the table's owner in the restricted operation (`as_owner`), with the
+owner's search_path, never with the rights of the engine's own session: there `SessionState::nobodys` refuses every function, and a
+literal's domain isn't asked again. Only an answer counts there (a duplicate, a broken CHECK, a misplaced row), for what is in doubt
+for a function's sake (`Doubt::Called`): what fails stays as it was.
+The first statement that touches a table whose index was built again makes that index's size model (`exec::sizing::ensure`, from its stored
+entries; no function of a user's runs): once, 0.5 s for 120,000 rows, 1.4 s for 300,000, nothing above `MAX_VERSIONS` (400,000), where none is made.
+An index over a function with a SQL-standard body is built again in the login itself: 0.7 s for 120,000 rows, 1.7 s for 300,000, 1.5 s for 600,000.
+CLOSED BY cand/a367-57, open in every build before: **built-in functions, operators, aggregates and casts of a stored definition were looked
+up by the search_path of whoever used it.** In a BEGIN ATOMIC or RETURN body, a policy, a view, a CHECK, a default and all the other kinds, a
+name of the caller's could stand in for the built-in one; in a SECURITY DEFINER body it then ran with the owner's rights. A check of USAGE on
+the schema (`Binder::asking`) isn't enough: the owner may have it. Nor is qualifying users' objects when the text is stored: the built-in names
+stay bare. Now each name's object is read from the definition's own table (`Decisions`), and a lookup by name while one is bound is an internal
+error (`catalog/seal.rs`), so a new way to run a body (SETOF in FROM, several rows, inlined or not) can't open it again.
+`~/.cache/a367/trio/shadow/run.sh` asks every kind, fresh and upgraded, beside 18.6; the text of a string body is the caller's, as there.
+The builds before found built-ins by the path of whoever wrote a row, so one with an `abs` or a `=` of their own put rows into the wrong
+partition and entries into indexes by theirs. Where a user's fits a built-in's name in a key or a CHECK (`shadowed`), it is built again or
+looked at (`trio/shadow/old.sh`). That is asked of what is there at the upgrade: one dropped, renamed, moved or changed before it leaves no
+trace, so nothing is built again for its sake. REINDEX cures such an index; a row in the wrong partition only a new table does. A value that such an `abs` gave a stored generated column or a DEFAULT before the upgrade stays in its row until that is rewritten.
+`tools/damaged-tables.sql` names the generated columns (`generated`), and any UPDATE of the rows, or INSERT .. SELECT into a new table,
+computes them again. A DEFAULT's looks like any other value: nothing finds it, and only an UPDATE that says the right one mends it.
+An owner's older object is taken before another role's that fits better, logged (55000 only if the owner's is younger than the
+definition). 18.6 would have kept the other's; but which was there first the oids don't say (RENAME and SET SCHEMA keep them), and with
+55000 whoever may create in a schema could switch off the policies of others by an upgrade.
+What stands beside something nobody can tell the meaning of is asked, followed and depended on by its own names (`Binder::following`:
+the upgrade, `stored::follower`, `depend::dep_binder`): or a rename left it behind and a DROP didn't see it.
+ANYTHING ELSE this build keeps in another form than an older one needs its step there: `~/.cache/a367/trio/kind/kind.py` (every sort of object that
+names another, in an older build's directory; before, after, restarted, killed) finds what lacks one, `renall.py` and `rengen.py` what a rename breaks.
+
+Open: `rel.f` finds users' functions only (18.6: `acc.to_jsonb` too); a row compared by a user's operator other than
+`=` and `<>` with a subquery is refused; an array literal of regclass values with other bounds than 1 is refused.
+Tests: goldens a367_56_*, a367_57_* and a367_64_*, `old_defs.rs` (data directories of older builds; no catalog shows the internal form).
 
 ## What a non-volatile function may run (cand/a367-49, 2026-12-24)
 
@@ -26779,7 +26905,7 @@ with them. The exploratory probes (raw protocol, Python: 774 cases, 461 differin
   variable), DDL (dependent objects, duplicate column / function, DROP of a missing table or
   index and its NOTICE, CREATE ... IF NOT EXISTS's NOTICE, ALTER TYPE's cast), COPY (missing /
   extra data, unterminated CSV, binary signature, bad format, ON_ERROR's NOTICEs and
-  REJECT_LIMIT), statement timeout, syntax error at end of input. 
+  REJECT_LIMIT), statement timeout, syntax error at end of input.
 - **Messages and fields a probe found differing**: `chr(-1)` is 22023 "character number must be
   positive" in every encoding (it was "requested character too large"); a jsonb number cast to
   a type is "cannot cast jsonb numeric" (cannotCastJsonbValue's word); an enum's bad input
@@ -42344,7 +42470,19 @@ Golden a365_with_fails.
 - **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
 - Open: in a select list these run to their end, in 18.6 row by row: the last of several statements, a function with a SET clause, one that calls itself in a UNION ALL; of a function that gives no set 18.6 reads the last statement's first row. `FROM f() WITH ORDINALITY LIMIT 0` runs a STABLE body.
   DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
+- **Its body gives every column it returns, read or not** (cand/a365-62): one that isn't inlined is a statement of its own (`child_needs` of a `Plan::Context`). The columns nothing read were made NULL, so an error in one was lost and an INSERT wrote its rows. What looks for constants that fail to fold (`fold.rs`) stops at it: it is planned when the function is called, so one never called fails nothing. The failures of its binding stay with it (`Plan::Context::folds`), and the call raises the first that is still in its plan (`binder::planning_error`), when its first row is asked for (`FailedNode`): one a join never reads fails nothing. A call planning evaluates (IMMUTABLE, over constants) is looked into, as it is part of the statement (`fold::looked_into`).
+- **They are the first call's** (`plan::Folds`): a custom plan made later evaluates its constants itself, and a generic plan once made stays. One whose making failed isn't kept: a prepared statement or a PL/pgSQL statement it is in is bound again for its next run (`Perms::bind_again`), so an error goes when its cause does.
+- Open: a constant call folded while a PL/pgSQL statement is planned reads the tables as they were before the function's own writes (18.6: after them); it matters to a function marked IMMUTABLE that reads a table.
 Golden a365_set_functions.
+
+## Which partitions a partitionwise join joins (agent 365, cand/a365-73, 2026-12-28)
+
+With `enable_partitionwise_join` on, two ways to rows 18.6 doesn't give, both silent:
+
+- **A view or sub-select among the items.** The child joins are the join tree with each item's partition in its place (`with_items`). For a group of inner joins the tree was walked otherwise than `gather` had walked it: a sub-select's projection with computed columns (or its WHERE over joins) was one item there and several here, so its first table's partition stood for the whole sub-select, and its other tables and conditions were gone. `substitute` looks through what `gather` looks through, and items left over or missing are no partitionwise join.
+- **Items with different partitions.** Which side's unmatched partitions stay was told from the last outer join that names the item. `t RIGHT JOIN (x LEFT JOIN y)` took y for the side that is kept, and x's partitions y doesn't have (a DEFAULT one) were left out. They are matched along the join tree now (`pw_match`): each outer, semi or anti join matches its two sides, each matched before; the rest are inner joins.
+- Open, older: with the setting on, many plans of joins over sub-selects still have other join orders than 18.6's, or partitionwise joins at other places; the rows are the same.
+Golden a365_partitionwise_views.
 
 ## Where a PlaceHolderVar over another one is computed (agent 365, cand/a365-71, 2026-12-29)
 
@@ -49385,6 +49523,13 @@ whichever statement comes first, so they switch as well. Tests: golden
 Compared too, and as 18.6: ALTER TABLE's rewrite (defaults and USING are the caller's, the indexes the owner's), a trigger's
 WHEN, policies, views, logical apply's switch (read, not run). Open: foreign keys' queries (a369-0d); CREATE MATERIALIZED VIEW's restriction.
 
+**A definition that is only looked at is bound in `binder::only_looking`** (agent 369, 2026-12-29): for its types or columns, to store, compare
+or print it, to find who uses a type. No binder made in it evaluates a call, the planner's own too, and what it bound can be computed
+afterwards; a user's function that would run in it all the same is an internal error (`may_compute_now`). A binder that is `unplanned` or
+`nothing_runs` holds it while it binds a statement (`Binder::looking`), and so does one that prints or collects dependencies: such a query's
+partitions are pruned too, and their key may be compared by a user's function. In DDL that is `Ddl::looking`; use it, not `Ddl::binder`, for any stored definition the command doesn't need the value of. As 18.6:
+ALTER TABLE and CREATE VIEW compute what they need and no more. Golden `a369_definitions_computed`.
+
 **The tools' perf runs on the host, on one process, for a fixed time** (a364-65, 2026-12-25; tools only). perf.sh,
 lsm-states.sh, l0probe.sh, xml.sh and repl/{apply,pubn}.sh gave a container the host's processes and full privileges; that
 took the server down (Testing, "Never `--pid=host`"). A read's window is now set before it starts and has to outlast it,
@@ -49483,8 +49628,8 @@ pg_roles`, got past policies (reads and WITH CHECK), views, definer functions, C
 - `NoTransitions`: called functions, DO blocks, procedures and event triggers start with none.
 CREATE VIEW in a trigger function reads the catalog's relation, a materialized view is refused, and an executed DECLARE CURSOR
 over a transition table fails as in 18.6. Golden `a367_61_reach`.
-Open until -57: a definition's built-in relations and functions are looked up on the caller's search_path, so
-`search_path = mine, pg_catalog` with a table `mine.pg_roles` still gets past a policy.
+(A definition's built-in names on the caller's search_path, `search_path = mine, pg_catalog` with a table `mine.pg_roles`, were
+the third way past a policy: shut by cand/a367-57, golden `a367_57_path`.)
 reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).
 
 **A transaction that ran DDL goes on with what others commit** (a364-51h, 2026-12-25). It kept the
@@ -49595,8 +49740,8 @@ as written, and meant what its names mean on the search path of whoever uses it.
 - Always: a view of `SELECT * FROM f()`, `f` a SQL function that is inlined. Its body's star was recorded as the view's
   (`RefLog::bodies` tells them apart). Such a view shows its star: `pg_get_viewdef(oid) ~ '\*'`; make it again.
 Now whatever goes wrong on the way fails the command. Not so where nothing is stored (`same_check`), and following a rename:
-a definition over a tree of tables can't be bound between two of its tables' renames (cand/a367-57 does them together).
-Open until -57: defaults of functions' arguments, of domains and of views' columns aren't given schemas.
+a definition over a tree of tables can't be bound between two of its tables' renames. (Since -57 definitions hold what
+their names mean: "Stored definitions keep what their names meant".)
 Test: `session/ddl/stored_tests.rs`, where another session commits between a command's catalog and the look-up.
 
 ## A join USING columns under written column aliases can be stored (cand/a367-64, 2026-12-26)
@@ -49744,6 +49889,23 @@ refused every UPDATE).
 OPEN: EXPLAIN ANALYZE's LockRows line counts rows a recheck dropped; a row its own transaction wrote before isn't checked by a foreign key again (RI_FKey_fk_upd_check_required); FOR UPDATE beside `IN (SELECT f())`,
 which stays a SubPlan here.
 
+**`tableoid` is the row's own table's** (a364-71, 2026-12-27). An expression over a parent that reads a member's row has the system columns behind
+the parent's columns; the member's are behind its own, of which there may be more or fewer. `inherit::to_child` moves them too now: before, a policy's WITH
+CHECK read 0, or one of the member's columns, where a partition had another number of columns (dropped ones), and let rows pass. Views: the conditions
+and columns of an updatable view are bound with the base table's system columns behind its own (`view_update_layer`), `ViewBase::at` puts them where
+the statement's row has them, `check_view_options` reads those of the row as stored. They had been the parent's constant: a write through a view with
+`WHERE tableoid <> 'part'::regclass` changed rows it doesn't show, and its check option let them in. A virtual generated column of `tableoid` likewise
+(`virtual_reads_tableoid`). **Whoever reads a member's row by the parent's expression maps it with `to_child`; whoever binds an expression over a table
+with members gives the scope a `sys_col`, or `tableoid` is a constant.** `Binder::want_sys` is of the text being bound alone: `leave_statement` puts it
+aside, and **who binds a stored text calls `names_sys` with it**, or its sub-selects' scans have none; what a relation needs for itself (a policy, a virtual
+column, the views it is written through) is its scan's own `sys`. Every place that binds a stored text calls `names_sys` once it is `apart`. A virtual
+column read from rows that have them is bound at `Place::Virtual`, not `Place::Generated`. What prints a definition sets the flag once, for all of it. Tests: sql/a364_member_tableoid.sql, a364_sys_in_texts.sql. OPEN: WHEN (OLD.ctid ..) of a trigger and OLD.tableoid in a
+rule are refused (18.6 takes them); xmin and xmax of a row routed to a partition are answered in a policy or check option (18.6: 0A000); FOR UPDATE beside
+VALUES costs 16% more in a prepared `t LEFT JOIN (VALUES ..) .. WHERE t.id = $1` (a custom plan is a new object each time, `KeptCopies` never finds it). WHERE CURRENT OF on a
+partitioned table (24000), ALTER TYPE .. USING ctid. A system catalog's tableoid, ctid .. in a view are shown as the values they are ('1259'::oid). A stored MERGE
+whose tables swap names (t to q9, u to t, q9 to u) looks for its source under a name in between (42P01). Foreign tables: a virtual column is asked of the server (42703), a direct UPDATE of a child whose parent
+has dropped columns returns NULLs, xmin in a check option is answered for an INSERT (0A000).
+
 **A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
 each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
 with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks
@@ -49833,7 +49995,7 @@ Partitioned tables: rows could be in another partition than the type's order say
 `check_partition_order` evaluates each leaf's partition constraint; a table with misplaced rows or crossed bounds stays on the order
 before (`Catalog::partition_old_order`, a warning names it), unpruned and never read as ordered; the others follow the new one.
 Open: composites with a made default btree operator class compare by record_cmp, bare and nested (generator's `sub`); enum hash
-partitions and stored expression texts (views, defaults, predicates) don't follow a RENAME VALUE; hash_record and friends hash under no
+partitions don't follow a RENAME VALUE (stored expressions do since a367-57); hash_record and friends hash under no
 collation; CHECKs and stored generated columns over nested values keep what they computed; REINDEX doesn't check an
 exclusion constraint's rows again (18.6 does); generator: ~/.cache/a370/gen.py, shards.sh.
 
@@ -50036,8 +50198,6 @@ Not a fault of ours: a point with a NaN inserted into a GiST index makes a page 
 Test stored_filters::gist_model_entries_have_their_rows_keys counts the keys compared and those that differ (`GIST_KEYS`).
 A GiST index that has no model (a box, a tsvector, two columns, some range types) says so by what it indexes, before anything is read (`gist_can_be_modelled`): every plan asks, and read the whole table for a "none".
 Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
-a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
-at 20,000 rows, 18.6 0.1).
 Three refused transactions on one row with a VACUUM between hung every later statement on the table (`prev_of` went round in circles); cured with it: spec roll-aborted-chain.
 Since cand/a371-15 a failed transaction's snapshot goes at the error too (VACUUM isn't held back, what it exported can't be imported: 55000), and what it did under SERIALIZABLE counts no more (a READ ONLY DEFERRABLE one
 goes on); its versions in the store stay pinned until the ROLLBACK. BEGIN inside a block applies its options after the warning, with SET TRANSACTION's checks (25001 inside a savepoint or after a query). Spec
@@ -50437,6 +50597,7 @@ its length statistics are made without one, as for a type that has none. Golden 
 **A volatile SQL function in FROM of a sub-select runs once** (a373-15a, 2026-12-27; wrong rows): `DELETE FROM b WHERE EXISTS (SELECT 1 FROM f() v WHERE v = b.x)`, f reading b, deleted 10 rows for 18.6's 20: f was run again for each row, without the rows already gone. A FunctionScan reads its tuplestore again (`exec/kept.rs` keeps a node whose run can be seen, `plan_observable`); a call of an SQL function is a join with `from_call`, whose volatility nothing asked. Golden `a373_function_once`.
 
 **Nothing a session does once it is terminated is committed** (agent 375, cand/a375-10, 2026-12-28; found by rv-a375-9 and by asking 18.6 95 cases: rows kept that 18.6 rolls back). `exec::client_end()` says whether this thread's session is over: terminated, or a notice of it couldn't be sent.
+PREPARE TRANSACTION asks the same question (`Session::all_was_sent`; rv-a375-4c10b): the prepared transaction of a client that has gone stayed, with its locks, and nobody knew of it.
 - A simple query sent the rows of INSERT .. RETURNING, of a SELECT with a data-modifying WITH and of EXECUTE after its commit. They go before (`simple_batch`), so a termination while they do rolls it back, and so does the client's end unless it is the last row that fails: 18.6 looks before the next one.
 - A notice that can't be sent sets the session's cancel flag (`Wire::say`): the next look for it ends the statement, and a commit looks once more (`finish_txn`), as a deferred trigger's notice may be the last thing before it. Those are sent as they are raised now, at the last commit of a query string and at Sync too (`server::end_batch`).
 - No PL/pgSQL handler catches it, whatever the error says: a wait for a lock says 57014 when the session is terminated, and WHEN query_canceled went on and committed. (That without anything sent: it was so for every statement.)
@@ -50448,7 +50609,9 @@ Tests: `what_the_client_was_not_sent_is_not_committed`, `a_notifier_does_not_wai
 
 **A session whose client doesn't read ends when it is terminated** (agent 375, cand/a375-9, 2026-12-28). It waited in the kernel for the socket, and pg_terminate_backend, DROP DATABASE .. (FORCE) and the server's fast stop waited for it, for good. All that goes to a client goes through `server::Wire` now: the socket has a
 send timeout (`SEND_LOOK`, 100 ms, set once), after which a send looks whether its session was terminated, and goes on waiting if not. As in 18.6 (ProcessClientWriteInterrupt) a cancel or a statement_timeout doesn't end the wait, and after a send was given up nothing more goes out, the FATAL neither: the client has
-part of a message. Test: `a_client_that_does_not_read_holds_its_session_until_a_termination` (tests/backend_lifecycle.rs).
+part of a message. Test: `a_client_that_does_not_read_holds_its_session_until_a_termination` (tests/backend_lifecycle.rs). pg_stat_activity shows the wait of an active session, Client / ClientWrite (a375-25, 2026-12-29), and only while the socket takes nothing: tests wait for that (`wait_until_it_waits`), not for a time.
+Not as 18.6 (rv-a375-25): an idle session that is stuck sending (notifications, say) shows ClientRead (`sql/func/monitor.rs` has it fixed for every idle one); a leader that takes no part (parallel_leader_participation = off) shows ExecuteGather, and a blocked leader's workers its own ClientWrite, there IPC / MessageQueueSend (`Engine::activity` gives them
+the leader's wait); COPY FROM STDIN and a session that waits for Sync show nothing. **Open:** the termination of a session whose client reads slowly but steadily waits until the rest is sent (30 MB: 6 to 8 s, over 20 s before, 0.02 s in 18.6): `Wire::write` looks for it only when a send times out.
 
 **lock_timeout and transaction_timeout set inside a statement count at once** (agent 375, cand/a375-13, 2026-12-28). A transaction copied both, and deadlock_timeout, when a statement started: a DO block's or function's `SET LOCAL lock_timeout`,
 `set_config` and a function's `SET lock_timeout` clause were for the next statement, so a migration written that way waited for its locks without a limit, and one that lifted the limit for a step still ran into it. The session's settings and its open
@@ -50469,6 +50632,80 @@ Open, older: `_t`, the array type of table t by its name, isn't found (42704), h
 **DROP TYPE dropped a type further on in the search path** (agent 375, cand/a375-18, 2026-12-28; DATA LOSS, found by rv-a375-15b). `type_by_name` knows user types only and passes over a schema where the name is a relation's row type, an array type or a built-in one: with a table app.status before an enum public.status, DROP TYPE status CASCADE took
 the enum and the columns that used it, and ALTER TYPE .. DROP ATTRIBUTE another type's data (any relation of the name hides that one). This stops the damage only: `Ddl::type_named` (DROP TYPE and DOMAIN, ALTER EXTENSION) finds the type that is meant, which refuses; `type_oid` (ALTER TYPE .. VALUE, COMMENT) refuses; `Ddl::composite` ends its walk there. Golden a375_shadowed_drops.
 Still the type further on, until cand/a375-17 mends the lookup itself after the keystone: ALTER TYPE and DOMAIN RENAME, OWNER, SET SCHEMA, ALTER DOMAIN's constraints, GRANT, and the type of a new column, argument or cast. `shadowing` and `shadowing_named` go then.
+
+**A table has one primary key, of either kind** (agent 375, cand/a375-27c, 2026-12-29; found by rv-a375-27 and a371). One WITHOUT OVERLAPS is kept as an exclusion constraint, and whoever asked for `ConstraintKind::PrimaryKey` alone didn't see it: a partition got a second one, by ADD PRIMARY KEY on its parent and by ATTACH, either kind over the other, and so did a table by LIKE ...
+INCLUDING INDEXES and by ADD PRIMARY KEY USING INDEX. Such a database doesn't restore from its own dump. **Ask `partition::is_primary`.** Detection: `SELECT conrelid::regclass FROM pg_constraint WHERE contype = 'p' GROUP BY 1 HAVING count(*) > 1`; drop the one that isn't meant. ALTER INDEX ... ATTACH PARTITION took a plain EXCLUDE's index for one WITHOUT OVERLAPS, which refuses
+empty ranges too. Golden `a375_partitioned_exclude`. Unlike 18.6: a row that breaks a partition's own EXCLUDE and its parent's plain PRIMARY KEY or UNIQUE at once is refused by the latter's name (23505), 18.6 names the EXCLUDE (23P01).
+**A table with checks that wait for COMMIT isn't changed by a command on another one either** (agent 375, cand/a375-12, 2026-12-28; found by rv-a375-7: a row without a parent, the key valid). `not_in_use` was asked of the table a command names. A deferred check has the row as it was, so a rewrite of the
+partition lost it: `ALTER TABLE fk ADD COLUMN q int DEFAULT random()` after an insert. It is asked of all that a command goes on to now, as in 18.6 (CheckTableNotInUse, 55006): what ALTER TABLE recurses to (`inheritors_not_in_use`), CREATE INDEX of a partitioned table, the typed tables of ALTER TYPE, each table that a DROP takes along.
+What doesn't change those isn't asked about there (`descendants_checked`: ALTER and VALIDATE CONSTRAINT, triggers, a unique constraint, NOT NULL that is there already): the check comes at COMMIT. 1,044 pairs of a pending row and a command were compared with 18.6. Golden `a375_pending_checks`.
+
+**Rows that ALTER TYPE left without a parent stay** (agent 375, 2026-12-29). The check itself is agent 364's (`check_retyped_keys`). To check one key of an older database, in a transaction that is rolled back: `ALTER TABLE c ALTER CONSTRAINT k NOT ENFORCED; ALTER TABLE c ALTER CONSTRAINT k ENFORCED;` fails with 23503 and names the first such row. (VALIDATE CONSTRAINT does nothing: the key says that it is valid.)
+
+**A foreign key's triggers as a partition is detached and attached** (agent 375, cand/a375-7b, 2026-12-28; rows deleted that were referred to, rows without a parent let in, valid rows refused; rv-a375-6 found the shared oids, rv-a375-7 what the first version did). A foreign key's internal
+triggers aren't stored: their oids are made up from the constraint's (`ri_triggers`: its action triggers at +1 and +2, its check triggers at +3 and +4 or after `ri_check`; a partition's copy has check triggers alone, at +1 and +2). So **an oid of theirs says nothing once DDL has changed what the key acts for**:
+- DETACH makes the copy a key of its own: its check triggers get two oids reserved for them (`ri_check`), and what is said of them (`ri_enabled`, who is disabled) moves along. Of nobody else's: copies had taken the parent key's entries too (they don't now, but they are stored), and moved, one of those turned off the
+  check that keeps a referred row (`keep_checks_enabled`). An attached key's check triggers stay where they were (`ri_check` of a clone too).
+- A check that waits for COMMIT is queued by the key and the function (`QueuedTrigger::Key`). It was by the oid, which wasn't found after DETACH, and COMMIT let the row in. (Not a new oid put in the queue: ROLLBACK TO would undo the DETACH, not that.)
+- What makes the triggers anew makes them enabled: ALTER TYPE (`rebuild_fk`), and NOT ENFORCED then ENFORCED. They stayed disabled.
+- A key that isn't enforced has no triggers, but the oids for them. One that an older build left without is made anew as it is enforced again (`fk_trigger_oids_taken`): the constraint's oid changes, which it doesn't in 18.6.
+- DETACH took all of the partition's keys for copies, also what a key of its own has for the partitions of the table it refers to: each became a key of its own. A row then had to be in every partition, so none could be inserted, and the key couldn't be dropped.
+Golden `a375_detached_keys`. For databases older builds made (stale `ri_enabled`): what the golden can't have was run by hand, as 18.6.
+Databases where it happened are mended (next). What was disabled stays: `tgenabled <> 'O'` of `tgisinternal` ones.
+**A key whose triggers' oids aren't its own gets others at the database's next opening** (`ddl/ri_oids.rs`, `Engine::part_trigger_oids`). `SELECT oid FROM pg_trigger GROUP BY oid HAVING count(*) > 1` shows those that are shared already. Three ways led there, all of them in builds before; the first is DETACH's, above, the second is what it did to a
+partition's own key to a partitioned table, and the third is ALTER TYPE of a column of a key that is NOT ENFORCED: the key was made anew with one oid, without any for its triggers, and enforced again (rv-a375-repair; cand/a375-7b still did so where the next object was made after that).
+- The keys were checked all the same, and disabling one of two triggers with one oid left the other alone. But **a DROP that goes by the whole dependency graph (of a function, a schema or a type, CASCADE) took the other one's foreign key along, without a word**: DROP FUNCTION of somebody's trigger function dropped the key of a table that has nothing to do with it.
+  Or it was refused (2BP01, "constraint k on table m requires it"). Other DROPs (a trigger, a constraint, a table) failed the assertion on a scoped DROP's dependents, on checked builds. A comment on one showed on both. **A key that went isn't brought back**: nothing says that it was there.
+- Oids are given out in blocks, an object's and its triggers' in one. So of all that say an oid is theirs, it belongs to what starts the least before it, and an oid that isn't given out yet belongs to nobody (`ri_oids::wrong`). **`ri_oids::bases` and `trigger::ri_triggers` have to agree on where a key's triggers start. A new way to make a key takes the oids for its
+  triggers with it, enforced or not** (`rebuild_fk` does now, 18.6 doesn't: its triggers have oids of their own when they are made).
+- The two after the constraint's are a key's also while it has no use for them: a partition's copy that was a key of its own has its check triggers elsewhere, and needs the two again when it is detached.
+- A key's check triggers alone get two others (`ri_check`). If the first two aren't its own, the constraint gets another oid with them, as by ALTER TYPE: what comes from it and its comment follow. Triggers that were disabled stay so. Whoever has the old oids keeps them, and what was said of a trigger.
+- Once per database, before its first session; not while a transaction is prepared there (it can have changed the same table, and its commit would fail for good). A reserved key says that it was done, only once nothing is shared any more and if there was no other session, which can have an oid nobody sees; else the next login looks again. Older builds ignore that key: **after going back to one that
+  still did this, its new damage is not looked for.**
+- **What DETACH cut off from a partition's own key to a partitioned table is the key's again** (`gather`): it has one for each partition of that table, whose action triggers keep the rows referred to, and its rows had to be in every partition while these were keys by themselves. One counts as cut off if it has just the definition and the name it was given
+  (`own_1`, `own_2`..; `own_2_1` for a partition of a partition made later). Where it is gone, a new one is made.
+- **A key that was cut off is NOT VALID from then on, with its copies in partitions, and the log names it** (`Mended::unsure`; rv-a375-repair: 57 of 135 random histories left dangling rows under a key that said it was valid). Meanwhile a partition whose rows it refers to could be detached, and once somebody had dropped what was cut off, the rows could be deleted. ALTER TABLE ... VALIDATE
+  CONSTRAINT names the first row whose other one is gone. Taking back what was cut off removes the sign that it was: **whatever mends more has to say what it isn't sure of.** One that was cut off for a table that is no partition any more is a sign too (`left_over`), and stays a key by itself.
+- What nothing shows any more: a key all of whose partitions were detached and dropped, and a partition that was detached with its copy of the key while that was cut off. To check a key that says it is valid: `ALTER TABLE t ALTER CONSTRAINT k NOT ENFORCED`, then `ENFORCED`, in a transaction that is rolled back.
+- What can't be told from what somebody wanted stays, and refuses valid rows until it is dropped: what was cut off from a key that was renamed or altered since (new ones are made beside it), or attached again below another, or for a partition that was detached since. **It can also be the other way**: a key that was renamed, altered or attached again after that DETACH may stay VALID though rows of it refer to nothing, since what was cut off isn't known for its own any more (rv-a375-repair, 6 of 160 random histories; all were so before the repair). Look at such a key as above.
+- A false alarm: a healthy key `k` is NOT VALID after the upgrade if a key with exactly its columns and actions, made after it and named `k_<number>`, refers to a table outside the partitioned one. VALIDATE CONSTRAINT clears it. **Don't narrow `left_over` to ones that are valid**: cut off from a NOT VALID key that was validated after that, they are not, and the key says VALID over rows that refer to nothing (~/.cache/a375/lov.py on an engine from before, `lo3`; the test's `asked`).
+- A detached key's action triggers that are disabled because the partition's check triggers were
+  (ALTER TABLE ... ENABLE TRIGGER ALL on both tables).
+Tests: `ri_oids::tests` (what older builds left), golden `a375_keys_own_oids` (that it isn't made any more); ~/.cache/a375/unowned.py, shd.py, shoid.py, and rv-a375-repair's fz.py (random histories made by an older build).
+Unlike 18.6, older: a detached copy's check triggers get new oids, and names with them. ALTER TYPE of a key's column doesn't check the rows again (18.6 fails for one without a parent, let in while the triggers were disabled), and a partition's key keeps its name (18.6: the parent key's). ATTACH and ADD FOREIGN KEY
+don't see that a key further down isn't enforced (42P17). Of two keys on one column the older one's action is first (after ATTACH and DETACH, 18.6's is last). ON DELETE SET NULL (b) of a partition with its columns in another order sets b; 18.6 sets the wrong one.
+
+**DETACH of a partition that rows refer to compares as the key does** (agent 375, cand/a375-29, 2026-12-29; rows were left without the row they refer to). `fk_ref_detach_one` (RI_PartitionRemove_Check) took a row for a referring one only when its key was the very same value: not a PERIOD inside or across the referenced ones, nor a text equal by a nondeterministic collation, nor char(n) of two lengths, and DETACH went through where 18.6 gives 23503. It also read by the transaction's snapshot: at REPEATABLE READ it missed a row that came after it. Now a referring row looks for its row in the partition as a new row's check does (`refers_into`), a PERIOD key's by the overlap (`refers_to_period`), over the newest committed rows; the DETAIL names the referring row's key, as 18.6's does. Golden `a375_detach_referenced`. The DETAIL shows the referring row's key only to who may read it (`ri_row_visible`; rv-a375-27): not without SELECT on the table or on each column of the key, nor under row security if the policies hide that row, or it isn't plain to say here: a policy that fails, has a sub-select, calls PL/pgSQL or a function they may not run, or reads a system column (`tableoid`, `ctid`, `xmin`..; and any policy on a table with a virtual column that reads `tableoid`: the row here has none, and one of a partitioned table has its partition's). Then it isn't shown though they may see the row. The table is looked at again once DETACH has its lock. (`ri_key_visible` hides it under any policy, as the other foreign key errors do in 18.6 too; here 18.6 shows it to who sees the row, golden a370_hidden_values.) **On purpose not as 18.6**, whose query runs with the rights of who detaches: without SELECT it is 42501 there, also if no row refers to the partition; here such a DETACH is done, and one that a row stands against is 23503 without the key, which still tells that there is a row. A row that row security hides keeps the partition, too. Golden `a375_detach_rights` (who may read it), test `the_key_of_a_row_that_keeps_a_partition_is_shown_to_who_may_read_it` (who may not). Open: DETACH CONCURRENTLY may wait for a row lock (FOR UPDATE) before it refuses, 18.6 refuses at once. Rows that are there without their parent from before: `SELECT` the key's anti-join (NOT EXISTS; for PERIOD: dropping the key and adding it again says 23503).
+
+Unlike 18.6 with keys WITHOUT OVERLAPS (rv-a375-27; no data at stake): a partition's own UNIQUE that a PRIMARY KEY of the parent took over (or the other way round) stays what it is when ALTER COLUMN TYPE makes it anew; 18.6 makes it as the parent's, `t1_pkey` for `own`. CLUSTER by a GiST index, theirs too, is 0A000; 18.6 does it. (~/.cache/a375/nits.py)
+
+**A key WITHOUT OVERLAPS and foreign partitions** (agent 375, cand/a375-29, 2026-12-29). Its index is unique for the catalogs, and a partitioned table with a foreign partition can't have one (42809): ADD CONSTRAINT, CREATE FOREIGN TABLE .. PARTITION OF and ATTACH let it through, since the index is kept as an exclusion constraint's (`unique` false). `is_unique` asks the constraint. EXCLUDE stays allowed, as in 18.6. Golden `a375_foreign_period`.
+
+**Keep: 18.6 is wrong here.** After DETACH of a partition with its columns in another order (and while it is one), 18.6 turns ON DELETE SET NULL (b) and SET DEFAULT (b) into another column; ours keeps b. Don't match 18.6. (`set_null_of_a_column_is_that_column_in_a_partition_too`, tests/fk_actions.rs: a golden would record the bug.)
+
+**DDL on a table that a running query uses** (agent 375, cand/a375-24, 2026-12-29) was refused in triggers only. A function called by an UPDATE, an INSERT or a SELECT could alter, truncate or drop the statement's own table, and the statement went on with the table as it was: rows of the old column type stayed (text in an int column), updated rows were there twice.
+Now 55006, as CheckTableNotInUse, CLUSTER too (it wrote the rows of the UPDATE that called it twice), and what a command goes down to: the members of a parent that is altered, the partitions that get a new index (one that a statement was writing got an index of only the rows from before) or that a DROP takes along. `SessionState::uses` notes what a statement has **open** where its rights are checked (`perms::check`): what it changes, and what its plan reads (`Perms::open`), not all it has locked. A routine it calls (`ExecCtx::in_function`, `run_do`) and
+the body of a FOR loop over a query run under `still_uses`, which puts those out of reach of the next `uses`. A COMMIT or ROLLBACK in a routine closes them all (`uses_nothing`: a loop has its rows by then); an event trigger, the text of an EXECUTE and each query of a rule begin with nothing open but their caller's. **A new way to run a routine or
+somebody's statement inside another needs `still_uses`; a new kind of statement that has no Perms, or a query that is over before what comes next in the same statement, needs `uses([])`**, else valid programs are refused (rv-a375-24 found 102 such cases in the first version). Detection where it happened: a column whose values don't fit its type
+(`select a from t where a::text !~ '^-?[0-9]+$'` for an int), duplicates of a key, `reindex table`. Goldens a375_ddl_in_use (what is refused), a375_ddl_not_in_use (what isn't); ~/.cache/a375/iu2.py, iu3.py, rv24/ (3,030 cases of rv-a375-24, against 18.6).
+**What a statement does with a table is noted too** (`Use`; cand/a375-31, 2026-12-29), and a partition from the first row that is routed to it (`uses_too` in `lock_leaf`, `lock_router`; an index made meanwhile had 3 of 7 rows, a TRUNCATE took the first ones). An AFTER trigger comes when all rows are written, a BEFORE one of the statement when none is (`in_trigger`). REINDEX and DROP INDEX are refused while the statement has the indexes open (`has_indexes`), as in 18.6.
+**ON PURPOSE NOT AS 18.6: ATTACH PARTITION of a table, and ALTER TABLE parent ADD UNIQUE or EXCLUDE over a partition, that a statement is still writing are 55006** (a function the statement calls, a BEFORE trigger). 18.6 takes both and loses index entries: of `INSERT INTO s SELECT f(g, 3, 'ALTER TABLE p ATTACH PARTITION s ..')` over five rows, s with an index before and p with one on k, the new index of s has rows 1 and 2, and a search by k misses 3 to 5 for good, a unique one lets duplicates in. The same from a BEFORE ROW trigger, INSERT, UPDATE and MERGE, and for ADD UNIQUE. Don't copy that.
+**The same for the default partition** (rv-a375-31; wrong rows): a statement that writes it directly, or a table below it, while its function attaches or makes another partition (`default_not_being_written`; 55006). It went on to put rows there that belong in the new one, and a search by the key found 0 where 1 is. **ON PURPOSE NOT AS 18.6, for the release notes**: 18.6 has the new constraint at the next row (23514) only where the default partition had no sibling before; with one it does what ours did, 3 of 5 rows in the wrong partition and not found by the key (260 of rv-a375-24's cases; ~/.cache/a375/dsib.py). Ours refuses all of it, and 644 cases more that 18.6 gets right: every statement that goes on to write the default partition, whether its rows are of the new one or not (266 are of a new partition that none of the rows belongs in: those could be let through by comparing the bounds with the rows still to come, which nobody knows before; or by asking each row again). Older databases: `SELECT * FROM dflt WHERE <the constraint of a sibling, pg_get_partition_constraintdef(sibling)>` must be empty; else delete those rows and insert them into the parent. Test `a_partition_isnt_made_under_a_writer_of_the_default_one`.
+The refusal is wider than 18.6's fault: where s had no index at all, 18.6 finds the new one at the next row and is right, and so it is for a statement that only deletes, and from a BEFORE STATEMENT trigger. Counted by rv-a375-24 over 1,950 pairs: 18.6 damages 275, all refused here; 673 more are refused that it gets right: the three kinds just named, and s has the index already that the parent's takes (95), the parent has none (66), the function runs for the first or the only row (43), others (71). Ours can't tell them apart: a statement goes on by the indexes and constraints it was bound with (`InsertPlan::rules`). To allow those cases, bind them again when the table's have changed. Not refused: the same from an AFTER trigger, while the table is only read, and by another session or a later statement. Measured with ~/.cache/a375/iu4.py and aft.py (275 cases of triggers); golden a375_ddl_routed, tests `a_table_isnt_attached_under_a_writer`, `a_constraint_with_an_index_isnt_added_under_a_writer`.
+A FOR loop or a cursor over a query that changes something (`DELETE .. RETURNING`, `WITH w AS (DELETE ..) SELECT`, by EXECUTE too) has nothing open in its body: the query has run to its end (`portal_ran`); one that only reads has. What the caller of the function writes stays in use.
+(Open, older: OPEN of a plpgsql cursor over INSERT, UPDATE, DELETE or MERGE .. RETURNING is 42P11; 18.6 opens it.)
+Stricter than 18.6 too, without a reason of data: DROP INDEX and REINDEX by a function or a trigger of a DELETE, which has no index open there, and by a function that an INSERT or an UPDATE calls for its first row.
+Open, 18.6 refuses these too: REINDEX and DROP INDEX of an index that a query only reads by, REFRESH and DROP of a materialized view in use, a SQL function in a select list whose query isn't read to its end, a table read only in `ORDER BY (select ..)`.
+DROP NOT NULL and VALIDATE CONSTRAINT on a parent, and ADD FOREIGN KEY on an inheritance parent, need another look too (rv-a375-24).
+
+**`vector` is a trusted extension here, on purpose, and upstream's isn't** (a375, 2026-12-31; `trusted = true` in src/ext/files/vector.control). Whoever has CREATE on the database makes it, a hosted database's owner role: apps with embeddings run CREATE EXTENSION IF NOT EXISTS vector in their migrations, and other hosts let them. Upstream leaves it to a superuser because it loads C into the server; ours is built in. The script still runs as the bootstrap superuser and what it makes is his, as with pgcrypto. An upstream vector.control taken over later has to get the line again. Test `a_databases_owner_makes_vector`.
+
+**A row's fields that are parameters** (a375, 2026-12-31). `(id, name) = ($1, $2)` with parameters of no declared type was 42P08 since 07ecbff27c (a367, 2026-12-23, checks as check_variable_parameters that every use of a parameter got one type): a field of a ROW() counted as untyped for good. That broke Prisma's `cursor` on a composite key and any paging by two columns, in every comparison of rows, IN lists of rows, and `ROW($1, $2)::t`. Such a field is noted by its place in the text (`UnknownParam::in_rows`) and struck out where its row is compared or made a composite type's (`fields_typed`); one whose row stays a row (`SELECT ROW($1, 2)`, `ROW($1) IS NULL`) is refused, as in 18.6. **Whatever newly takes a row's fields apart and types them has to call `fields_typed`.** Golden a375_row_params, wire test `described_types_startup_options_and_copy_not_null`. Found by tests/clients' prisma suite, which nobody had run since November.
+The same check refused, and takes again: `$1 BETWEEN id AND $2` (18.6 transforms the operand anew for each comparison: `Binder::typed_since`), a row of parameters compared with a correlated sub-select's (`sublink_comparisons`), and what a driver declares `void` in a CALL, as JDBC does for every OUT parameter: `CallableStatement` on a procedure failed with "inconsistent types deduced for parameter $2, void versus refcursor" (pgjdbc's testCall5Times found it).
+
+**Another session's temporary tables** (agent 375, cand/a375-21, 2026-12-29) are refused in more places, as in 18.6: to read, write, alter, truncate, cluster, reindex or index one, or to take it as a parent, a partition or a foreign key's target. 18.6 says 0A000 (their rows are in that session's local buffers): a superuser's
+own temporary table could so depend on one that goes with another session. `Perms::temporary` is set as a statement is bound and asked as it runs, so a kept plan is asked for the session that runs it: first the rights on views (42501), then what planning reads (`planned_temporary`: a scanned table's btree index, 0A000 whatever the caller's rights are; a partition that is left to be scanned, XX000), then the other rights (42501), then the rows as the statement comes to them (`exec/others.rs`), so one that never does goes through, as there. **No node gets to see a scan of such a table**: `nodes::open` opens a copy of the plan in which it is a foreign one, whose scan fails at its first read, and a row that is to go into one fails as it is stored (`dml::insert_prepared`; its triggers have run, it was routed). DDL asks `Ddl::not_others`, sequence functions `own_sequence`. **A new command that opens a table's rows needs one of them.** Dropping, locking, renaming, commenting and looking at
+the definition stay allowed, as there. VACUUM, ANALYZE and REINDEX SCHEMA don't skip them. Test `another_sessions_temporary_tables_are_not_read_or_changed`; ~/.cache/a375/otm.py asks 194 statements beside 18.6.
 
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
@@ -50520,6 +50757,17 @@ Tests: tests/temp_objects.rs (a374's five and two more), `session::temp::tests`,
 Open, older: DROP EXTENSION .. CASCADE (any DROP that reaches it) beside the removal of a function or a type that is its member is 40001 "concurrent schema change", 18.6 waits for the object's lock (AcquireDeletionLock of each object found; ours locks relations only).
 Nothing is lost, and the removal at a session's end tries again. DISCARD in a function is 0A000.
 
+**A multirange type may be alone in a schema** (agent 375, cand/a375-36, 2026-12-30; found by rv-a375-4b). `CREATE TYPE public.x AS RANGE (.., multirange_type_name = pg_temp.xm)`: the end of the session looked for ranges by their own schema and left the multirange there; the slot's next session, another role's too, got it for a name: `CREATE TABLE t (s status)` took the leftover for public.status. `types_and_others` asks for both schemas now. **The range goes with its multirange, and permanent columns of either type go with them**, as in 18.6; in a database that has such a leftover from before, this happens when a session next takes the slot or the database's last session ends (not as the server starts), maybe long after that session and at somebody's unrelated login: it isn't data loss of its own, the types were temporary. The columns that will go, to be asked in the first session after the upgrade (~/.cache/a375/q36.py compares it with what goes, 18.6 too):
+```sql
+WITH RECURSIVE ty (oid) AS (
+  SELECT oid FROM pg_type WHERE typnamespace::regnamespace::text LIKE 'pg_temp%'
+  UNION SELECT x.oid FROM ty, LATERAL (SELECT rngtypid FROM pg_range WHERE rngmultitypid = ty.oid UNION ALL SELECT rngmultitypid FROM pg_range WHERE rngtypid = ty.oid
+    UNION ALL SELECT oid FROM pg_type WHERE typbasetype = ty.oid UNION ALL SELECT typarray FROM pg_type WHERE pg_type.oid = ty.oid AND typarray <> 0) x (oid))
+SELECT attrelid::regclass, attname FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid JOIN ty ON ty.oid = atttypid
+WHERE attnum > 0 AND NOT attisdropped AND relkind IN ('r', 'p', 'm', 'v', 'f', 'c') AND relpersistence <> 't' ORDER BY 1, 2
+```
+ALTER TYPE xm SET SCHEMA of a multirange said yes and did nothing: DROP SCHEMA .. CASCADE of the one it had been in took it, its range and the columns of both (DATA LOSS; golden `a375_multirange_schema`). Look before dropping a schema: `\dT` shows where it really is. **For the release notes**: a multirange that was "moved" by an older build is still in its old schema after the upgrade; move it again (`ALTER TYPE old.xm SET SCHEMA new`) before the old schema is dropped (rv-a375-24 did it on such a database: the data stays). Open: a range's constructor functions aren't objects here (18.6 has them in the schema the range was made in, and refuses to drop that one).
+
 ### Triggers on a table that lost a column (agent 374, cand/a374-7t, 2026-12-28)
 
 `table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored the values after the lost column one place off. That was so before the conversion through text for some ways through a variable, and with it for more of them, which had raised 42846 or 42804.
@@ -50536,3 +50784,876 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+### Expressions over a table that lost a column (agent 367, cand/a367-70, 2026-12-29)
+
+The node tree of a CHECK, key, predicate, generated column, policy or trigger condition gave each column after a dropped one its neighbour's place (`nodetree::tree_here`; `Tree::table_item`'s `colnames` are an alias's, which has none for a dropped column): a wrong varattno in conbin and the like, or none. The upgrade to catalog format 7 asks what the tree printer asks, found no function for the neighbour's type and closed the definition (55000 on every write).
+A database such a build upgraded keeps them closed; none was released. Upgrade data `old_dropped`, golden `a367_70_dropped_names`.
+
+### The word index of views at an upgrade (agent 367, cand/a367-71, 2026-12-29)
+
+A catalog stored before format 7 counts no words of view columns' defaults (`relindex::ViewIx::words`): the upgrade took out what was never in (a debug assertion, nothing else). `ViewIx::recount_words` sets them right before anything is put. Tables need none of it: an old EXCLUDE operator is its symbol alone. Upgrade data `old_dropped` has columns lost between and after the ones in use too.
+
+### What a definition was calling before the upgrade (agent 367, cand/a367-73, 2026-12-29)
+
+Builds before format 7 called, at each use, what fitted a definition's names best by then: also a function, an operator or a cast made after it. The upgrade gives it back what it was made with, and `old_defs::Upgrade::called_since` counts it as in doubt: its index is built again, its CHECK's rows and its partitions are looked at (`Catalog::recollated`), a stored column's values stay and a warning says so. Without it an index was valid with the other's values: no rows found, a duplicate let in.
+An index such a build opened before is mended by REINDEX. A definition that means something younger than itself was made with something else, dropped or renamed since (18.6 refuses that DROP): `younger`, in doubt too.
+Not to be seen: a cast that was called and dropped again before the upgrade (that build refused to drop a function or an operator in use). For the release note: REINDEX an index over a conversion that ever had a cast of its own. Upgrade data `old_later`, `old_replaced`.
+
+### Collations of one name at an upgrade (agent 367, cand/a367-74, 2026-12-29)
+
+Builds before format 7 took the oldest collation of a name for every one that has it, also where a definition wrote the schema. Indexes and partitions were looked at already (`old_collations::in_doubt`); a CHECK stayed valid though a row may break it, and a stored column kept its value without a word. `old_defs::Upgrade::namesakes` counts such a definition as in doubt. Upgrade data `old_namesakes`.
+Open, older: the planner proves nothing from a CHECK under a user's collation (constraint_exclusion), 18.6 does.
+
+### ROWS FROM with columns' definitions and WITH ORDINALITY (agent 367, cand/a367-75, 2026-12-29)
+
+A view, rule or BEGIN ATOMIC body over `ROWS FROM (f() AS (a int)) WITH ORDINALITY`, or over a function named with its database, couldn't be printed: what stands in its place fails when it is read, so a dump lost it (older builds showed the stored text). Printed as 18.6 does (get_from_clause_item), and `CURRENT_DATE`, `COALESCE(..)` in such a place. Without ORDINALITY an alias' column names were left out for the definitions' own: `ROWS FROM (f() AS (a int, b int)) x(b, a)` made again read the other column, in a policy too. After every CREATE and ALTER of 18.6's regression files nothing else is left unprinted.
+A catalog's row (pg_rewrite, pg_views, pg_policy ..) doesn't warn of what can't be printed any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
+Open, older: COLLATE in such a column list is ignored, and not printed.
+
+### SQL functions under stored definitions, and functions in FROM (agent 367, cand/a367-76, 2026-12-29)
+
+**A SQL function's body is read when it runs, not when a view, a rule or a body over it is made** (`or_when_called`): one that doesn't bind there, as with the empty search_path of a dump's restore, is left to its call. CREATE RULE doesn't plan its actions (`unplanned`).
+**A function in FROM without an alias keeps its old name as its alias when it is renamed** (`stored::call_names`), and so does a cast to a type that is renamed; several in ROWS FROM keep their columns' names too (`RefLog::calls`).
+NULLIF and the JSON functions in FROM have a text to be stored as (`deparse::func_expr_windowless`; libpg_query's printer leaves them out, so BEGIN ATOMIC failed over them). TREAT, XML functions and SQL's own syntax there print as 18.6's.
+Goldens `a367_76_unread_bodies`, `a367_76_call_names`, `a367_76_in_from`.
+Nor is it read when a CHECK (of a table or a domain), an argument's or a view's default, a trigger's WHEN or statistics over it are made (cand/a367-80): a CHECK stands in its CREATE TABLE, and a dump's restore went without the table. Looking at the rows does read it (ADD CONSTRAINT, VALIDATE). `(f()).q` of a function with several OUT parameters is taken there too. Golden `a367_80_made_unread`.
+Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored definitions say so, the name can't change without them. `FROM CAST(f(1) AS int)` over a set-returning f is refused. A rule's `FROM f(new.a)` prints without LATERAL.
+
+### Literals of composite types (agent 367, cand/a367-85, 2026-12-30)
+
+A literal of a composite type is checked against its fields' domains as it is read (`with_field_domains`), as record_in does, also where nothing is planned: since cand/a367-80 a CHECK or an argument's default took `'(-1,q)'::pr` and failed whoever used it, and a view, a rule and a column's default did before. So it is for domains whose CHECKs are plain comparisons and the like (`plain_domains`); others are checked where they are evaluated, as before. Golden `a367_85_composite_literals`.
+
+### Conversions of constants in what must be immutable (agent 367, cand/a367-84, 2026-12-30)
+
+A stable cast of a constant (`('2024-01-06'::date)::text`, by DateStyle) was computed as it was bound, so the check for IMMUTABLE never saw it: an index, its predicate, a stored generated column and a partition key took it, and an index made under one setting found nothing under another. It stays a cast there now (`Clause::IndexExpr` and its kin) and is refused, as in 18.6. An index that a build before made with one no longer matches a query's folded constant: it isn't used for it. Golden `a367_84_constant_conversions`. No restore makes a table of a build before with such a generated column or partition key: `COPY table TO` refuses it (`old_defs::by_a_setting`), and the upgrade's report names it, and such indexes.
+
+### A default is looked at by who uses it (agent 367, cand/a367-79, 2026-12-29)
+
+COPY, INSERT and UPDATE bound every column's default first, and one that can't be bound failed them all: `COPY d (c, e)` of a dump's restore, whose empty search_path the function in c's default can't do with, left the table without its rows. It is kept as an expression that raises (`TableRules::late`), and fails the statement that uses it as it is planned (`TableRules::needs`), as in 18.6. Golden `a367_79_used_defaults`.
+A CHECK, a column's or a domain's, that can't be bound fails the first row it checks (`bind_late`, `TableRules::late_domains`; cand/a367-81): ExecRelCheck prepares them there, all before it runs one. An empty table's COPY failed, and a restore in one transaction with it. An INSERT's plan coerces to the domain, so that one fails at once, rows or none. Golden `a367_81_late_checks`. COPY's ON_ERROR ignore skips only what a domain itself refuses; it left out rows whose CHECK raised an error, too.
+A definition bound outside a statement (COPY's, the upgrade's look at rows) fails only for constants its own planning folds (`bind_own_def_at`, `fold::error_in`), not for one in a called function's body: COPY refused rows that `CHECK (k > 0 OR f(k) > 0)` never asks f about.
+An UPDATE checks only the domains of columns it sets (`TableRules::untouched`): one whose CHECK is NOT VALID made every row that breaks it read-only. (A row that ON CONFLICT updates in a partition, or that moves to another, is still checked whole.) Golden `a367_81_untouched_domains`.
+CHECKs belong to the execution, not to the plan: one that raises, or calls what planning runs (an immutable function over constants), is bound by each execution when it checks its first row (`TableRules::checks_anew`, `binder::checks_now`, kept in the `ExecCtx`; a domain that can't be bound likewise, `domain_now`). A plan that is kept went on with the error, or with the function's old answer. An UPDATE checks a stored generated column's domain where a column it reads is set. `DomainCoerce::refusal` tells what a domain refuses from what its CHECK raises (18.6's soft errors). A domain over a composite type checks the domains of the fields: COPY stored what they refuse. Golden `a367_81_checks_by_execution`.
+Open: the body of a SQL function that isn't inlined is read here where a call of it is planned, in 18.6 where it runs: ADD CHECK, VALIDATE and ALTER COLUMN TYPE of an empty table fail over one that can't be bound.
+Open: SET NOT NULL looks at a table's other CHECKs in 18.6 to see if they imply it, and fails over one that can't be bound; here it goes on. The planner reads partitions' and children's CHECKs (`exclusion_constraints`) in every statement over the parent; 18.6 only where there is a condition to compare them with, so an UPDATE of the parent without WHERE fails here over one that can't be bound.
+
+### Definitions made by one build and used by the next (agent 367, cand/a367-77, 2026-12-29)
+
+A stored definition keeps the answers to what its names asked. A build that asks something else of the same text (VALUE of a domain over a domain is of that domain's type: another question for every operator over it) finds no answer: XX000, or a text that can't be printed. No golden sees it. `tools/across-builds.py` does, in every full suite: the maker is the build of the last sync to main (`full/maker`, `maker.synced`), until there is one the last green head's.
+After that first sync a commit that changes a question raises DECISIONS_VERSION or carries the old answers over. Changing how a FROM item's column is called is such a change too.
+
+## The row a hash join reads before its build (agent 365, cand/a365-83, 2026-12-28)
+
+ExecHashJoin reads the outer side's first row before it hashes the inner one, where the outer side starts cheaper (`JoinMeta::outer_first`). An inner side without rows ended the join here without that read, and an error in it, or a function it calls, was lost.
+
+- `read_first` reads it now, for a Hash Join and a Hash Right Semi Join: the scan's row, without what a sub-select put in place of its name computes of it (18.6 computes that above the join), unless that is volatile.
+- Counted in 28,000 random joins with sides that fail or are empty: 449 errors of 18.6's were missed, 300 now, none newly; the rows are the same. The price: 43 queries more fail that 18.6 answers, mostly where our plan reads a side that 18.6's doesn't (a WITH computed whole for one row, an incremental sort read whole, a computed column costed at the scan, another plan).
+- Open: the errors still missed, on the same plan as 18.6's too (start costs that differ, so that another side is read first; a column a DELETE computes in 18.6 and not here), and a correlated sub-select whose inner side is empty, which reads the outer row again at every run where 18.6 keeps its empty hash table and reads it once.
+Golden a365_with_fails.
+
+**A kept plan stays when what others changed is none of what it reads** (a364-66, 2026-12-26). Every plan was kept
+by the catalog's version: another session's temporary table made each session plan each statement again (a prepared
+point select beside 400 ALTER TABLE a second: 207 us, now 119). A catalog now has a `plan_epoch` (catalog/planepoch.rs), which stays over a
+change only if all of it is on a list: a plain table, view, sequence or index made, changed or dropped, without
+parent, child, partition, foreign key or row security, whose name nothing else has; statistics; comments. **Anything
+else begins a new epoch and every plan is made again**: rights, roles, memberships, policies, owners, functions, types,
+triggers, rules, schemas. What isn't known to be harmless is not on the list. A binding notes the epoch and its relations with
+their indexes and statistics (`session::plandeps::Reads`, by pointer), and stays if all are as they were: a prepared
+statement's (`Prepared::bound`), a text's sent again (`ParamEntry`) and a simple query's template (`Kept`). Debug
+builds bind it again each time and compare. OPEN, planned again after any DDL as before:
+PL/pgSQL's plans, statements that write to a partitioned table (`PartRouting::over`) or have an SQL function's body in them, wherever the call stands
+(`planepoch::note_sql_body`: a default, a trigger's WHEN, an operator, a cast, an aggregate, a policy), and whose regclass constant names nothing yet.
+What a statement is bound over fits if it is no older than the last lock (`Perms::current`) and wasn't taken back since: a ROLLBACK or ROLLBACK TO notes the
+versions of the transaction's own that go (`perms::Undone`, the session's), looked up for what was bound with such changes (`Bound::own`). So **others' DDL
+never makes a statement stale**, nor does the transaction's own catalog when it follows theirs. Own ones are neither shared (`shared_env`) nor moved on
+(`env_stands`, `passed_over`). Loops around `perms::lock` count by `perms::Rounds`: a cancel ends them, and the second round over one catalog throws what is kept away. A sequence read as
+a table is read when the statement runs (a373-10, above).
+The two checks of a checked build, `re-planned ..` (litplan.rs) and `kept plan of ..` (session/mod.rs), don't see it when both guards are gone, the noted bodies and `Undone`: 78 wrong values in kept_plans'
+`plans_made_over_what_was_undone_are_gone_with_it` and neither fires (with one guard gone the values are right). The values that test compares are the guard. `re-planned ..` says nothing where another session's DDL came in between.
+Different from 18.6 on purpose: a prepared statement looks its names up again after any DDL. 18.6 keeps what they
+meant until something of the plan is invalidated, so a table, view, sequence, function or type made later in a schema earlier in
+the search_path is found by ours and not by 18.6 (12 of 19 cases, among them a session's second temporary table that takes a
+permanent one's name). That gives nobody a new way in: in 18.6 the same table made before the first call is found too, and after it once
+anything invalidates the plan, an ANALYZE of the table by autovacuum say (asked of both with a SECURITY DEFINER function and with
+a statement prepared before SET ROLE). `SET search_path = app, pg_temp` is safe in both.
+
+**ALTER COLUMN TYPE and SET EXPRESSION check the keys on the column again** (agent 364, cand/a364-83c, 2026-12-29). The foreign keys on it, from both sides,
+and the EXCLUDE constraints are checked at the statement's end (`Ddl::check_retyped_keys`), once every table of it has its new rows and indexes; the tables at
+the other end are locked before any row is written (`lock_retyped_keys`). Before, `ALTER a TYPE bigint USING 7` left rows without a parent under a key that
+counted as valid. Tests: goldens a364_retyped_keys, a364_exclude_forms, a364_exclude_row_types. Reviewed beside other sessions' commits (rv-a364): every pair
+of statements waits as in 18.6, under older snapshots, with savepoints and prepared transactions. **Where 18.6 stops with an error of its own lookup** (XX000
+or 42703, something the other session dropped or renamed while the ALTER waited) ours goes on, and ends where 18.6 does with the two one after the other.
+**Not tested:** a crash in the middle of such an ALTER, and more than two sessions that write at once.
+
+## Exclusion constraints that let duplicates in (agent 371, cand/a371-23, 2026-12-27)
+
+`exclusion_conflict` looked the rows of an equal first value up among the index's stored entries whatever the index was, and "no entry" meant "no conflict".
+- **SP-GiST over strings**: `EXCLUDE USING spgist (t WITH =)` keeps no entries, so nothing was ever found: `('a'), ('a')` went in.
+- **A nondeterministic collation**: the operators were bound without the index column's collation (index_recheck_constraint uses it), so `a` and `A` were two values to GiST, SP-GiST, btree, hash and
+  WITHOUT OVERLAPS alike; `<>` refused them for each other. And GiST's entries are keyed by the value's bytes (only btree and hash have key collations).
+- Now `IndexConstraint::by_values` says how many of the first operators are `=` on columns whose equal values have one key in the entries the index keeps (btree and hash under their key collation; GiST where equal means equal
+  bytes: not under a nondeterministic collation, nor an unconstrained bpchar): those rows are looked at (`dml::near_keys`). Where many share them, or there are none, the search structure is asked, and what that can't narrow reads
+  the table. A condition under a nondeterministic collation narrows nothing.
+- **Writing many rows was quadratic** (INSERT .. SELECT of 4,000 ranges 12.5 s, 18.6 0.23): a transaction's own rows were placed under a fixed mapping of a key's top 32 bits, by which whole numbers are all one. `Own` maps them
+  anew as they grow and goes on after its journal is spilled. A table's structure kept the mapping it was built with, over a young table a handful of rows' or none: `Quant::fit` leaves room for a hundred times the span on both
+  sides, and a small structure is made again sooner (`Grid::stale`). And each new entry in progress was compared with all the transaction's earlier ones under the lock manager's mutex (`ExclList::speculative` now): 7 s for
+  32,000 rows under a plain `EXCLUDE USING btree (t WITH =)`, every other session waiting for its locks meanwhile.
+  A row with a long value stored out of line, in any column, is placed with it (`Txn::whole_own`): without it every later row was compared with it.
+- A table's rows are checked against each other in one go (`dml::first_conflict`): grouped by every `=` column (`equality_keys`, as a btree keys them, under any collation), in big groups by what a structure places near.
+- **Only ADD CONSTRAINT and REINDEX looked at the rows that were there** (IndexCheckExclusion): ATTACH PARTITION, ADD on a partitioned table with partitions, ALTER COLUMN TYPE (a USING or another COLLATE) and SET EXPRESSION let
+  conflicting rows in, also under a PRIMARY KEY WITHOUT OVERLAPS, empty periods too. `build_index` checks now, and the end of an ALTER for each index over changed values (`Ddl::check_exclusion`); VACUUM FULL and CLUSTER don't, as in 18.6, nor ADD COLUMN and SET LOGGED, whose rewrites 18.6 checks too: they leave
+  the values as they are.
+- **The constraint added to a partitioned table never reached the partitions it had** (`exclusion_constraint` made the parent's index only), PRIMARY KEY and UNIQUE .. WITHOUT OVERLAPS too: nothing was checked there, ever. And a
+  partition attached with an exclusion constraint of other operators counted as having the parent's. Under ONLY the index is invalid until each partition has one, as in 18.6; a partition's index of a UNIQUE .. WITHOUT OVERLAPS
+  is named `.._excl`.
+- PERIOD foreign keys over a range type with a collation: the check that a period is covered, and whether an update shrank it, compared bounds by bytes.
+- An enum key beside a domain key in one constraint: every UPDATE failed with "operator does not exist: en = dt" (the pair's columns were taken for the table's columns of those numbers).
+- **An exclusion constraint compares by its index's operator class** (`Catalog::exclusion_operator`), pg_catalog's operator else. ADD CONSTRAINT over citext finds the duplicates that are there.
+- **Stored expressions keep the functions and operators they were made with** (a367-57): partition keys, CHECKs, domains, trigger WHEN, rules, policies and views.
+- OPEN: `EXCLUDE USING gist (t gist_trgm_ops WITH %)` and any operator an extension or a user made is refused (42883, before too): the constraint keeps the operator's name alone.
+- An operator class of one's own whose `=` finds 5 and -5 equal (`EXCLUDE USING btree (i mine.by_abs WITH OPERATOR(mine.=))`) let both in: the entry of the same value was looked for. Its rows are compared one by one now
+  (`Catalog::equal_has_key`), as a unique index by such a class is (a370). OPEN: the operator's schema isn't kept, so conexclop and
+  pg_get_constraintdef say pg_catalog's `=` (the query below doesn't find such a table's duplicates), and a `WITH =` that is no member of the class is taken for the member of
+  that name where 18.6 refuses it (42809).
+- ALTER COLUMN TYPE and an index's operator class: PostgreSQL makes the index again from its definition, which names no class that is its type's default. So that one, written or not, becomes the new type's default (`Ddl::classes_of_new_type`), and any
+  other must take the new type (42804; a unique index by a made class went on over another type). citext is taken by text's classes, name isn't. Golden a371_alter_class.
+- `EXCLUDE USING gist` over citext is refused as in 18.6 (btree_gist's class for text has no citext operator); it was accepted and compared by case or not as the search_path was. One that exists keeps citext's `=`.
+- Cost: an INSERT into `EXCLUDE USING gist (t WITH =)` with t under a nondeterministic collation, or into `USING spgist (t WITH =)`, still reads the table (18.6 searches the index); another column that narrows (a range) keeps it
+  fast. Entries keyed under the collation would need another entry format for GiST; SP-GiST's come with a371-11.
+- **Tables that hold duplicates already** (made since exclusion constraints came): nothing checks them at the start. This finds them, one row a pair (psql, `\gexec` runs the queries it makes):
+
+```sql
+SELECT format('SELECT %L AS con, a.c AS row, b.c AS other FROM (SELECT ctid c, %s FROM ONLY %s%s) a JOIN (SELECT ctid c, %s FROM ONLY %s%s) b ON a.c < b.c AND %s',
+              n.conrelid::regclass || '.' || n.conname, k.keys, n.conrelid::regclass, w, k.keys, n.conrelid::regclass, w, k.ops)
+FROM pg_constraint n JOIN pg_index i ON i.indexrelid = n.conindid,
+     LATERAL (SELECT coalesce(' WHERE ' || pg_get_expr(i.indpred, i.indrelid), '') w) p,
+     LATERAL (SELECT string_agg(format('(%s)%s k%s', pg_get_indexdef(i.indexrelid, s, false), ' COLLATE ' || nullif(i.indcollation[s - 1], 0)::regcollation, s), ', ') keys,
+                     string_agg(format('a.k%s OPERATOR(%I.%s) b.k%s', s, o.oprnamespace::regnamespace, o.oprname, s), ' AND ') ops
+              FROM generate_series(1, i.indnkeyatts) s JOIN pg_operator o ON o.oid = n.conexclop[s]) k
+WHERE n.conexclop IS NOT NULL AND (SELECT relkind FROM pg_class WHERE oid = n.conrelid) = 'r'
+\gexec
+```
+  Partitions that lack their parent's constraint (DROP CONSTRAINT and ADD on the parent gives it to them):
+
+```sql
+SELECT n.conrelid::regclass AS parent, n.conname, i.inhrelid::regclass AS partition, pg_get_constraintdef(n.oid)
+FROM pg_constraint n JOIN pg_class p ON p.oid = n.conrelid AND p.relkind = 'p' JOIN pg_index x ON x.indexrelid = n.conindid AND x.indisvalid JOIN pg_inherits i ON i.inhparent = n.conrelid
+WHERE n.conexclop IS NOT NULL AND NOT EXISTS (SELECT FROM pg_constraint c WHERE c.conparentid = n.oid AND c.conrelid = i.inhrelid AND c.conexclop = n.conexclop)
+ORDER BY 1, 2, 3;
+```
+
+## A GIN search that left a condition out was taken for exact (agent 371, cand/a371-24, 2026-12-27)
+
+`gin (a, t)` with btree_gin, `a @> '{1}' AND t = 'X'` under a nondeterministic collation: 80 rows for 40. A search structure can't take a condition under such a collation, and `search_conds` left it out without a word;
+`element_candidates` then found every condition it was given exact, and rows of `Found::Exact` aren't checked again. The conditions are a type now (`search::Conds`): what is left out (a nondeterministic collation, or no
+operator with an argument) makes it not whole, and only a whole one can be exact. Only GIN over arrays, jsonb and tsvector ever says exact: trigrams, Grid, Zones and points check each row.
+Golden a371_gin_part_decided. Random indexes and conditions, by index, by table and by 18.6: `tools/random-sessions/gin.py`.
+
+- An index column's written operator class must take the column's new type in ALTER COLUMN TYPE (42804, as in 18.6; a unique index by a made class went on over another type).
+  (`Catalog::equal_has_key`), as a unique index by such a class is (a370). The class's operator is what conexclop, pg_get_constraintdef
+  and pg_dump name (`WITH OPERATOR(mine.=)` where the path finds another `=` first), and an operator that is no member of the class is refused, `WITH =` too (42809).
+- `EXCLUDE USING gist` over citext is refused as in 18.6 (btree_gist's class for text has no citext operator; `WITH OPERATOR(pg_catalog.=)`, which 18.6 takes and compares as text, isn't supported, 0A000); it was accepted and compared by case or not as the search_path was. One that exists keeps citext's `=`.
+- numrange, multiranges, ranges of a type of one's own (ordered by its default class, without a collation) and inet have a place in the search structure too (`Kind::Range`, `Kind::Net`): each row written under such a constraint, and
+  each scan by such an index, read the whole table. A numeric bound is keyed by its nearest f64, an IPv6 address by its first 63 bits: a few candidates more, never one less.
+- A partition's index over an expression is named as 18.6 names it (`a::text` is `a`, before `expr`). OPEN: regoperator writes a built-in operator the path hides without its schema.
+- ADD PRIMARY KEY .. WITHOUT OVERLAPS over an empty range and an overlap names the empty one (23514), 18.6 the one it meets first.
+Goldens a371_excl_equal, a371_excl_partitions, a371_excl_types. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
+A condition written the other way round (`'{X}'::text[] COLLATE ci = ta`, a join's `k.x = t`) lost its collation as the planner turned it (`IndexInfo::commutator` looked the operator up anew), and was searched by bytes: rows were
+missing (cand/a371-27).
+
+## An index's page model has a limit (agent 371, cand/a371-26, 2026-12-27)
+
+One `CREATE INDEX .. USING gin (v)` over text[] could take all of the server's memory: 400 MB at 200 rows of 20 kB, 2.1 GB at 400, 68 GB (and going on) at 20,000, and neither a timeout nor a shutdown ended it.
+- The model took a long element at its full size, where index_form_tuple compresses it: no page held one, every insertion split every level, and the tree got as deep as it had keys. `GinKey::new` gives a key the size it has
+  in a tuple, never more than GinFormTuple lets in, and keeps 256 bytes of it at most (the first ones and a hash of all).
+- **A limit whatever the values are**: `ginsim::MODEL_BYTES`, 256 MB an index, its keys and TIDs as they are read included (counted by hand: a build past it peaked at 550 MB; one row's keys, millions in one array, come on top). Past it
+  the index has no model but an estimate (`GinMade::About`): the pages of the rows that fit, and the rest like them. The kept one (`amkeep`) follows the table's rows, and is made again by VACUUM and where the table has doubled; without it the
+  index kept the size it was built with (302 pages for 16,291). The first plan after a restart reads those rows again, as for any model: 5 to 15 s for 20 million TIDs.
+- A build's measure (`am_measure`, a table too big to model) stops at the limit too, `maintenance_work_mem` past it counts no more. A parallel one goes through the keys in order, so what it didn't get to is weighed, entries and posting trees apart
+  (`GinIndex::weight`): by TIDs alone keys in every row at one end of the order made it 10,326 or 86,150 pages of 25,830; 25,849 and 25,870 now.
+- relpages: VACUUM counts a GIN index's each time, ANALYZE every index's (a btree's alone before; the planner goes by the size, not by relpages).
+- The GIN, GiST and hash models read the rows a batch at a time (`next_batch`); they held every row of the table, and the hash model every value decompressed. `estimated_heap` too.
+- GiST's entries are of a fixed size and as many as the table has versions (`MAX_VERSIONS`), SP-GiST has no page model, BRIN keeps two values a column: its long values are compressed as brin_form_tuple does, and a summary never
+  counts for more than a page holds (the page count went below zero).
+- **One key in every row, `fastupdate = off`**: each row's TID had the key's whole posting tree counted again. A SELECT over 40,000 rows planned 8 s, nothing ended it. `GinIndex::settle` counts the trees once, when the pages are read.
+- The loops look for a cancel, a timeout and a shutdown.
+OPEN: a hash index stores whole values as its entries' keys, and their store takes about four times that in memory: 1.6 GB for 20,000 rows of 20 kB (18.6 stores a hash code). `StoredEntries` holds all entries of an expression index.
+Goldens a371_gin_long_keys, a371_index_relpages; memory_load::{index_models_keep_to_their_limit, an_index_builds_model_ends_at_a_cancel}, ginsim's unit test.
+
+Golden a371_gin_long_keys; memory_load::{index_models_keep_to_their_limit, an_index_builds_model_ends_at_a_cancel}, ginsim's unit test.
+
+## A search structure's memory (agent 371, cand/a371-25, 2026-12-27)
+
+`search::budget` (half the block cache, at least 128 MB) was compared with what a structure holds once in 65,536 rows as it was built, and never as commits added to it. GIN's keeps whole array elements and jsonb strings, pg_trgm's a list
+entry for each trigram of a string: on a server of 2 GB, where the limit is 192 MB, 25,000 arrays of one 20 kB string made one of 502 MB and as many jsonb objects one of 1,004 MB; the server ends at
+  471 MB now where it had 1,450.
+- Each structure counts its memory as rows are added (`Placing::heap_bytes` costs nothing now), and it is compared after every row, built or from the log. Past it the index has none, as before, and its scans read every row.
+- One deep jsonb value could take many times its size (each path token repeats the keys above it): past 32 MB of them (`gin::ROW_PATHS`) the row is one every search reads.
+- A search by an index without a structure reads the table's rows a batch at a time (`scan::Batches`: 1,024 rows or 4 MB), as it does the candidates a structure names and BRIN's key ranges. A bitmap scan collected all of them first: 240 MB for each
+  search of a table of 60,000 rows. Its time stays the table's (18.6 would search its index), and the planner picks the index all the same, as 18.6 does.
+- OPEN: the limit is for one index's structure; there is none for all of them together.
+Test session_state::a_search_structure_keeps_to_its_limit.
+
+## What compares by bytes in a database whose default collation is ICU's (agent 371, cand/a371-22, 2026-12-27)
+
+`types::json::varstr_cmp` compares by the database's default collation, for jsonb. `func/btcmp.rs` used it for what is by bytes whatever the default is: `~<~` and its kin, `bttext_pattern_cmp`, `byteacmp`,
+`gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
+never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
+Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
+
+  `writers`, `indexes`, `rebuilds`, `keptrights`, `parsed`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
+a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`). (SP-GiST on text has a search structure since a371-11: below.)
+- `EXCLUDE USING gist` over citext is refused as in 18.6 (btree_gist's class for text has no citext operator); it was accepted and compared by case or not as the search_path was. One that exists keeps citext's `=`.
+- Cost: an INSERT into `EXCLUDE USING gist (t WITH =)` or `USING spgist (t WITH =)` with t under a nondeterministic collation still reads the table (18.6 searches the index); another column that narrows (a range) keeps it fast.
+  Entries keyed under the collation would need another entry format for GiST.
+
+## SP-GiST and btree_gist on one text column: a sorted map of the strings (agent 371, cand/a371-11, 2026-12-27)
+
+Such an index had no search structure: every scan by it read the whole table. `Words` (`exec/search.rs`) keeps the rows of each string in a map ordered by the strings' bytes, made at the first search and followed like the other
+structures (`structure`, `Placing`). `^@` and `~<~ ~<=~ ~>=~ ~>~` are its ranges; `< <= >= >` only under a collation that orders by bytes, `=` only under a deterministic one; any other condition narrows nothing. A search gives candidates:
+the scan asks every condition of the rows again.
+- 200,000 strings of 33 bytes, one quiet sandbox (18.6 / before / now, ms, one run each): `=` 18.6 / 132 / 3.7, `^@` (740 rows) 12.4 / 131 / 11.4, `<` (753 rows) 20.8 / 131 / 12.0, `>=` 17.0 / 160 / 11.9; after an UPDATE of 49 rows
+  `^@` 3.4 / 240 / 9.7, `=` 1.6 / 143 / 5.5. The structure is made by the first search (0.1 to 0.25 s for 300,000 rows, less than one search took before) and lives in memory only: nothing on disk changes, a restart makes it again.
+  About 175 bytes a row (the process 174 MB instead of 139).
+- Writes: 50,000 rows by one INSERT 320 to 640 ms with it, 374 to 668 without, in three alternating rounds; one-row INSERTs and UPDATEs by four sessions 470 to 890 a second either way, more spread between rounds than between
+  builds (the client was the limit: a small cost wouldn't show).
+- **The planner took such an index for a condition under another collation than the index's** (`family_clause`; btree's `match_clause` asked, GiST, SP-GiST, GIN and BRIN didn't): `ci = 'a'` by an index on `ci COLLATE "C"`. Right while every
+  row was read; with a structure it lost rows. IndexCollMatchesExprColl now, for the operators of a family and the orderings by one. A condition turned round (`'a' = t`, a join's `v.x = t`) keeps its collation (`IndexInfo::commutator`).
+- A transaction's own strings are placed too (`own_rows`, for Grid and Words alike): INSERT .. SELECT into `EXCLUDE USING spgist (t WITH =)` read all of them for each row, 8,000 rows over 25 s, now 0.12. OPEN: a nondeterministic
+  collation still narrows nothing, so `EXCLUDE USING gist (t WITH =)` under one stays quadratic.
+- Goldens a371_spgist_text (every operator after each kind of write, a transaction's own rows, a collation where `w1` = `W1`), a371_partial_access (nearest first and DELETE over a partial index).
+- **Session areas** `indexes`, `rebuilds` (the engine alone), `keptrights`, `parsed` (beside 18.6) in random-sessions/run.py and the farm; `tools/random-sessions.py <binary>` runs the first two without 18.6, 90 seconds a head in the full suite.
+
+- With SP-GiST `a` and `A` both go in under a nondeterministic collation, as in 18.6: its class finds text's `=` (strategy 3) by bytes (`exclusion_collation`). Not followed: `WHERE t = 'A'` by such an index finds only `A` in 18.6, both by the table;
+  here both ways find both.
+
+## Constants and casts in what the planner proves (agent 371)
+
+- **Rows were lost** where the planner proved a scan empty or pruned a partition by the bytes of a constant, or through a cast as if it did nothing. `c = 'a'::bpchar AND c = 'a '::bpchar` found nothing, also in a join, UPDATE and DELETE; so did `CHECK (c = 'a')`
+  asked for `c = 'a '` with constraint_exclusion on, and a CHECK under a nondeterministic collation. A table partitioned by `x` was pruned for `x::varchar(1) = 'a'`, `ts::timestamp(0) = ..`, `f::float4 = ..` or `x::bpchar = ..` as if it said `x`.
+- `DataType::cast_keeps` says which casts leave a value and its comparison as they are; `partprune::strip` and `key_match` and `refute::same_operand` ask it. Two constants are compared by `refute::const_equal`: a bpchar's without its trailing spaces.
+- Not compared with 18.6: which of two failing conditions raises its error first (`f::int = 1.1 AND f::numeric(5,1) = 2`).
+
+### Casts that are the same, constants that aren't equal (a371-41)
+
+- **Wrong rows**: `k::varchar(1)[]` and `k::varchar[]` were one expression to indexes, partition keys, GROUP BY, ON CONFLICT and CHECKs. `same_cast` compares the element's modifier now (`catalog_typmod`).
+- `b = box1 AND b = box2` was a contradiction though box's `=` compares areas (circle, path and lseg are alike): `const_conflict` leaves out types without a btree family.
+- `n IN ('1.1'::float4, ..)` of a numeric or an integer compared float4s; 18.6 resolves `=` for the left side's own type, which compares float8s.
+- `cast_keeps` knows the casts 18.6 simplifies away for numeric (same scale), time, interval, varbit and cidr to inet: partitions are pruned through them.
+
+### Void SQL functions, array columns, casts of a column (a371-43)
+
+- **A `RETURNS void LANGUAGE sql` function whose query has several rows** (`SELECT pg_notify('c', x) FROM t`) failed with 21000, and in FROM ran for the first row only. fmgr_sql runs such a query to its end: the call isn't bound into the
+  calling query (`parse::void_query`) but runs as a function of several statements does. Any other SQL function still stops after its first row, as in 18.6.
+- **Rows were lost** through an index on an array column: `k::varchar(1)[] = '{a}'` over a `varchar[]` column was searched as `k = '{a}'`. `key_operand` and `costs::relabels` look at the element's modifier.
+- An index on `((k::varchar))` of a varchar column is an index on the column, as DefineIndex has it (`cast_column`: casts as written, not a function that comes down to a column).
+
+- A merge join's sort claimed more than it did where a class was equated with an expression over two tables (`z = coalesce(p.a, q.c)`): such an expression is no member of the class, no join below makes it equal to the others, so it has an order of
+  its own (`side_ec`) and is never the one a class is sorted by (`ec_expr_in`). Found by the farm's checked build (seedplan.py rebuilds a seed's tables).
+
+### WITH TIES and stored record calls (a371-45)
+
+- **Too many rows**: `INSERT INTO t SELECT 1 FROM (SELECT s FROM b ORDER BY s FETCH FIRST 3 ROWS WITH TIES) q` took every row where an index gave the order: nothing above read `s`, so it came as NULL and every row tied. `child_needs` counts the ties' keys.
+- `(f(x)).*` of a function with OUT parameters failed in CREATE VIEW and in SQL functions (42809): a stored call has its OUT parameters as its columns (`stored_result`).
+
+### Two equalities of the same columns under different collations (a371-40)
+
+- **Wrong rows**: `a.x = b.x AND a.x = b.x COLLATE ci` checked one of the two, as did three tables joined under two collations, and an expression equated under `ci` in a class that compares exactly. A class keeps one collation (`ec_coll`, for a
+  class of expressions `XMember::coll`; `class_coll` reads both): a clause of another one is in no class (`other_collation`), is checked as written and isn't merged by the class's order.
+- A merge join sorts each side under its clause's collation by name, the database's default too (`order_under`, `expr_order`), and compares by the same (`JoinMeta::merge_dirs`): before, rows were sorted by one and compared by the other in a
+  database with an ICU default, and `ORDER BY` over such a join came unsorted. An outer join's too. A column or expression merged under two collations is merged by the first; the other clause is a join filter (18.6 can plan both).
+- 18.6 itself gives wrong rows or "mergejoin input data is out of order" for a few of these; `~/.cache/a371/a371-40/colljoin.py` works the right rows out by itself.
+- An equality under a nondeterministic collation carries no other order over: `param_equalities` says under which one it holds. Tests: tests/locale/a371_merge, orderjoin.py beside colljoin.py (two seeds of three in ICU databases).
+- An equality's collation is its operator's (`FuncDef::coll`); where that has none it is derived as assign_collations_walker does (`result_collation`): from what an expression's value is made of, not from what a CASE compares or `length(z)` reads.
+  A clause that compares exactly is never merged by a collation that takes other strings for equal.
+
+- A simple CASE compares under the collation its operand derives (`Binder::case_test_coll`; before, `CASE z WHEN 'A'` ignored a nondeterministic one), and that says nothing of the result's (`collation_node`). `width_bucket` over an array takes its
+
+### Collations of aggregates, C functions, arrays and partition keys (a371-47 to -50)
+- A made aggregate's functions run under the collation the call's arguments derive (`user_agg`: its state and argument columns carry it), and so does an extension's C function called by its name (`native_call`). Goldens a371_aggregate_collation, tests/locale/a371_citext.
+- A folded `ARRAY[..]` keeps the collation its elements derive (`const_colls`); an array cast to names has name's C beside its own. Golden a371_name_arrays.
+- Two tables are joined partition by partition only when their keys' collations are the same (`same_colls`): the same bounds hold other rows under others. Golden a371_partitionwise_collation.
+- A void SQL function with a set-returning function in its select list, or with an empty body, runs by its call (`void_query`). Golden a371_void_select_list.
+
+- Keys (GROUP BY, DISTINCT, a partition's) take an explicit COLLATE inside them too (`nondeterministic_key`); a sorted set operation sorts by the collation it compares by, whatever gives the column (`output_collation` reads `nondet`: before, equal rows
+  stayed apart); a cast to a domain goes under a COLLATE (`collate_under_casts`); a SQL function's string parameters all have the collation its arguments derive together (`Level::input_coll`), their types' own when those conflict; `IN (SELECT ..)`
+  an index on an expression is keyed by the default collation when its columns have several (`dml::expr_collation`), a UNIQUE one too.
+
+  input collation too. Golden a371_case_collation: every form of comparison over such a column. Indexes and stored columns made before: index key format 6.
+- **Index key format 6** (`Engine::recollated`): these changes give expressions other values, so a database from before gets its indexes with an expression or a predicate rebuilt at its first login, where a collation that isn't the bytes' own is in use anywhere
+  in it. **Stored generated columns keep their values** (`warn_of_generated` names those whose expression has such a comparison): a value may be old on purpose, its function replaced or its setting changed since, and an earlier form of this that computed them
+  again wrote over such rows, over a child's own expression, and read a definition back under a search_path a stranger can write to. Not looked at: rows a CHECK would refuse now, and partition keys that are such expressions (a row may be in another partition).
+
+## A GIN index's page model over a clean close (agent 371, cand/a371-54, 2026-12-28)
+
+The first plan that asked for a GIN index's pages after a restart read the whole table for its model. What the planner needs of it once its entries are forgotten is ten numbers (`GinIndex::summary`): they are kept with the heap's models
+(`kept.rs`, key 0x2d, valid only with the marker, used once) and registered with the commit watch before any session writes (`amkeep::gin_restore`), so that later commits go into it as ever. At the close the models take the commits no plan
+had asked about (`catch_up`, indexes on columns only: no function runs for a close); one that can't isn't kept. What the build read (`RelFiles::gin_built`) isn't kept, so a VACUUM after the restart drops a model with a pending list
+(`gin_list_emptied`), and the next plan makes it from the rows, with no fewer pages than the file had (it is still smaller than 18.6's, whose tree grew by splits: 47 for 71 pages). GiST's models have entries, and aren't kept. Test: models_kept::a_gin_indexs_pages_outlive_a_clean_restart.
+
+- ALTER TABLE ONLY .. ADD PRIMARY KEY, WITHOUT OVERLAPS too, refuses a child whose key column may be NULL, an inheriting table as a partition (`children_not_null`). A GiST exclusion constraint's entries are keyed by the sort key under a nondeterministic
+  collation (index key format 6): before, each new row was compared with the whole table. Golden a371_only_primary_key.
+
+  without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`.
+- The collation of an index's expression is what its value derives (`dml::expr_collation`, by joinpath's `result_collation`): before, a COLLATE inside it (`(k COLLATE ci) || ''`) or a CASE over a column of another collation left it the default one, and a UNIQUE
+
+  without a collation fails as a join and in a hash set too (`no_collation`). (`UNION` or `GROUP BY` of a `name` under a nondeterministic collation: 18.6's hash goes by its bytes and its sort by the collation, so its rows depend on the plan; here always the collation's.) Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
+
+  index or an exclusion constraint took rows 18.6 refuses. A key without any (its columns' conflict) is refused, an index's and a partition's (`Binder::bind_key`). Golden a371_key_expression_collation. Such indexes made before: index key format 6.
+
+### A cast to a domain with a collation, as an index's key (a371-60)
+
+**A unique index let duplicates in**: `CREATE UNIQUE INDEX ON t ((k::d))`, `d` declared with a nondeterministic collation, was keyed under the default one; the planner didn't use such an index. A
+coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key. Open: pg_index.indcollation and pg_attribute show the default collation for every key that is an expression (`lower(z)` too). An index on a cast to a domain without constraints orders rows but isn't used for `=`: the query's cast has become the bare column. A partition key that is an expression (`(z || '')`, `(k::d)`) still compares under the default collation: `A` isn't placed where `a` is (no query was found to lose rows by it); it needs a derived collation stored in `PartKeyCol`, as tables that exist must keep their rows' places.
+
+**A unique index let duplicates in**: `CREATE UNIQUE INDEX ON t ((k::d))`, `d` declared with a nondeterministic collation, was keyed under the default one, as was a partition key; the planner didn't use such an index. A
+coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key. Open: pg_index.indcollation and pg_attribute show the default collation for every key that is an expression (`lower(z)` too).
+coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key.
+
+### Small forms beside 18.6 (a371-61)
+
+- `ROWS FROM (f(), ..)` and `WITH ORDINALITY` over a `RETURNS void LANGUAGE sql` function were refused by the check of its last statement; a void function in FROM that isn't SQL gives an empty value, not NULL (`void_rows`, `start_srf`).
+- A window's PARTITION BY and ORDER BY keys without one collation raise 42P21, as GROUP BY's do. `DISTINCT ON (max(n) OVER ())` matches an ORDER BY written alike (window calls are bound apart, as sub-selects are). Golden a371_small_forms.
+
+### What the upgrade to index key format 6 names (a371-62)
+
+- The advice about stored generated columns says what SET EXPRESSION does: every row again, those old on purpose too, and every inheriting table's column.
+- An EXCLUDE constraint or a key WITHOUT OVERLAPS added to a partitioned table before a371-23 is checked in none of the partitions it had then, and stays so after an upgrade: `warn_of_unchecked` names it. Dropping and adding it again checks the rows.
+
+## A column equated under two collations (agent 371, cand/a371-57, 2026-12-28)
+
+**Wrong rows**: `FROM a, b, c WHERE a.z = b.x AND c.x = b.x`, `a.z` under a nondeterministic collation, joined c by `a.z = c.x`. `ec_const_order` (binder/optimize.rs) put a join clause between each side's first member of its class, and built its classes by the
+members' types alone: `b.x` was one member of one class. Its members are now an expression and the collation its clause compares under. `oj_class_clauses` (a WHERE's equalities above a left join) leaves such clauses as written. Golden a371_collated_class_members;
+random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
+
+## The collation a SQL function's body runs under (agent 371, cand/a371-58, 2026-12-28)
+
+Every string parameter of a SQL function has the collation the call's arguments derive together (`Level::param_colls`), as sql_fn_make_param gives it: before, each had its own argument's, and one run statement by statement (`call_sql`) none. The parameters of a BEGIN ATOMIC or
+RETURN body have their types' own, a domain's: that body was parsed when the function was made (`param_collations`). Goldens a371_body_collation, a371_body_domains; the reviewer's ~/.cache/rv-a371-53/atom.py. Not covered: CALL passes no collation to the body.
+
+### A column equated with a constant under another collation (a371-63)
+
+**Rows were missing**: `SELECT DISTINCT p FROM t WHERE p = 'A' COLLATE ci` gave one of `A` and `a`, and `WHERE p::d = 'A' ORDER BY p` (d a domain declared with ci, or a SQL function's body that compares so) came unsorted: the column was taken for
+Golden a371_constant_collation.
+
+### An exclusion constraint whose rows conflict after the upgrade (a371-64)
+
+A build before could let rows into an EXCLUDE constraint that conflict under its keys now. It refused every new row then (55000), and the log spoke of a search_path. It is built over them like a unique index (`building_unchecked`, which
+`check_exclusion` minds): INVALID, no query reads it, new rows are taken and further conflicts refused. The log names the constraint and says to delete the rows and REINDEX. Test index_key_format::an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones.
+
+### EXECUTE after harmless DDL, LOCK TABLE after a REVOKE (a371-65)
+
+- SQL's `EXECUTE` of a statement that returns a whole row (`SELECT t FROM t`, `row(t)`, `array_agg(t)`) failed with "cached plan must not change result type" after any column was added or renamed: the types were compared field by field. By their
+  oids now, as equalRowTypes does (the wire protocol's path did). Golden a371_prepared_rows.
+- A command that waited for a table's lock found it by a schema it lost USAGE on meanwhile (`open_locked`). Both found by the farm's sessions (areas parsed, rights).
+
+a constant wherever no COLLATE stood in the clause, in DISTINCT always. `fixes_order` (`fixes_key` since a371-66) asks the comparison's own collation: one that takes other strings for equal leaves one value only to an order under the same one (`fixed_columns`, `expr_fixed`, `distinct_keys_fixed`, mergeappend.rs).
+
+### What an equality with a constant says of a key (a371-66)
+
+`p = 'A' COLLATE ci` holds for `a` and `A`, `t::bpchar = 'x'` for `x` and `x `: such a clause leaves a key with several values. Found by the review of a371-63 (~/.cache/rv-a371-63: const.py, zn.py, uniq.py, uniqify.py, big63.py). **`fixes_key` is the one place that says when it leaves one**: the
+comparison is the key's own type's, and tells different values apart or goes by the collation the key goes by, for an index's column the index's (`key_column_collation`). Whoever reads a `column = constant` asks it (or `blank_trims`, of an operand).
+- **Rows out of order**: an index scan with an equality on its first column under a nondeterministic collation took all rows as one run of equal keys and gave them by their place in the table (`one_run`, from before entries were keyed under the collation): `(z, n)` lost n's order,
+  min and max with it. It is gone. An index's first column under another collation than the clause's was taken for fixed too (`eq_const`): `ORDER BY n LIMIT` through an index on (p, n).
+- **Rows twice**: IN and EXISTS became plain joins where a unique index's column was "fixed" by such a clause (`reduce_unique`, `inner_unique`), or wasn't made unique (`unique_rel`'s constant), and where the join itself compared text columns as bpchars. **Rows missing**: a LEFT JOIN removed by `t::bpchar = ..`.
+- DISTINCT ON and ORDER BY of an expression or a cast to a domain with a collation (`const_exprs`, `col_of`).
+Golden a371_one_value.
+
+### A partition key that is an expression has the collation it derives (a371-67)
+
+`PARTITION BY LIST ((z || ''))` over a column under a collation compared and hashed under the database's: rows went to other partitions than in 18.6 (its queries still found them: a clause prunes only under the key's own
+collation), a RANGE key refused `A` between 'a' and 'b', and two partitions for equal values were accepted. `PartKeyCol::collation` holds what the expression derives now (`KeyCollation`, `Binder::bind_key`), written when the table is
+made, as partcollation is. A table made before has None there and stays under the default collation its rows were placed by; one restored from its dump gets the derived one, as in 18.6.
+pg_get_partkeydef and pg_get_indexdef show COLLATE only where it differs from what the expression derives (`def_key_collation`). Golden a371_partition_key_collation.
+
+### A name after a wait for a lock (a371-68)
+
+**DROP TABLE t dropped the wrong table**: a command that waits for `s1.t` with `search_path = s1, s2` while its caller loses USAGE on s1 went on with `s1.t`, where 18.6 goes on with `s2.t` or says there is none; one that gets
+USAGE on s1 while it waits for `s2.t` goes on with `s1.t` there. GRANT and CREATE VIEW had it too, ALTER, LOCK, TRUNCATE, CREATE INDEX and the others found nothing (a371-65 had closed the schema, not looked further). A command's
+search path (`Ddl::path`, a `LivePath`) is worked out again whenever it takes in what others committed (`refresh_catalog`), so everything it looks up then goes by it, what `Ddl::binder` binds and what a stored definition is
+The check of a checked build that a view, a rule or a SQL-standard body is stored as it was written (`as_written`) binds what was written by the same new path (`Ddl::over`): with the statement's old one it called every view stored after such a wait wrong.
+
+EXECUTE of a prepared statement whose result column's collation was changed since goes `cached plan must not change result type`, as equalRowTypes has it (`ResultRow`). Golden a371_result_collation. **Open**: `SELECT * FROM f()` and
+`(c).*` say so too after a column of the row type is added, where 18.6 answers with the columns there were: its query tree isn't analyzed again for a function's row type. That goes with a kept statement keeping what its names meant.
+
+### Small errors (a371-69)
+
+Found by the farm's area types: pg_lsn + and - NaN are 0A000, overlay of a bit string whose place and length pass an integer fails, a nested array or object among json_to_tsvector's flags is `unexpected end of flag array`. Golden a371_small_errors.
+
+### The engine's own sessions take no backend slot (a371-70)
+
+transaction ids and temporary schemas were two numbers further than PostgreSQL's: wire::virtual_transaction_ids failed. `proc_of(0)` gives such a session one of the slots outside the server's.
+
+### A command that only analyzes a query runs no function for an estimate (a371-74)
+
+`CREATE VIEW v AS SELECT .. WHERE tenant = tenant()` failed where tenant(), STABLE, raises until a setting is made, and so did CREATE TABLE AS and CREATE MATERIALIZED VIEW .. WITH NO DATA, a dump's restore among them: we plan a view's
+query to check it, and the plan's estimates ran the function. What is only analyzed (`Binder::unplanned`) holds them back now (`ExecCtx::hold_estimates`), as a PREPARE does. Golden a371_raising_estimate.
+
+bound over (`names_over`) too; COPY's lookup does the same. An owner's operation (`as_owner`) has its own. DROP TRIGGER / POLICY / RULE IF EXISTS on a relation that went meanwhile is skipped. GRANT's targets are fixed once their locks are held. Found by the review of a371-65; checked beside 18.6 with ~/.cache/a371/wr/lockpath.py (42 commands, three ways). Test role_locks::a_command_that_waited_looks_its_name_up_as_its_rights_are_then.
+
+### CREATE TABLE AS looks for its target after its query (a371-71)
+
+The query is analyzed (its tables locked), then the target's name is looked up and refused where it is taken, then the query is planned, and who may make a table there is asked last: the errors came in another order, and
+after a wait for one of the query's tables the new table or materialized view was made in the schema that was closed meanwhile (~/.cache/a371/wr/lockpath.py). CREATE TABLE AS EXECUTE looks for its target before the statement.
+`there is no primary key for referenced table` is 42704. Golden a371_create_table_as_order.
+
+### What an expression carried up reads is needed of its scan (a371-72)
+
+**Wrong rows, silently**: `t LEFT JOIN (SELECT coalesce(p.c, 5) .. FROM p WHERE EXISTS (..)) ON ..` with p partitioned gave 5 for every row. The expression is a PlaceHolderVar computed at p's scan; the ordered scans of a partitioned
+table's members (`merged_paths`, `order_members`) were told what is needed above the scan only, so an index without c was read alone, and c was NULL. `given_by` asks for both, for the foreign scans and a partition-wise sub-plan too.
+
+The check meant to refuse such a plan (`uncovered`) was no help, see a371-73. Found by the farm (area nested), whose checked build asserts it. Golden a371_carried_up_column.
+
+### A wrong plan is refused wherever it is planned (a371-73)
+
+The planner's checks on its own plans (`uncovered`: an index-only scan without a column it gives; `misplaced`: a join that reads a column its input hasn't) set `est_error`, which isn't looked at where a level is planned while the
+statement is analyzed (`Step::Planned`): most joins under a sub-select or an aggregate ran the wrong plan. They set `plan_fault` now, looked at there too. It has to be apart from what a function raised as it was run for an estimate:
+that one mustn't be raised there (the parts of a statement 18.6 never plans: an unread WITH, a dead CASE branch, a view's column nobody reads), and as the first error it hid the planner's.
+
+- **One makes a structure, the others wait for it.** Searches that waited while one was given up or piled up found another in its place, or none, and each built its own: twenty at once took the server down. The place is taken by who saw what is in it now
+  (`Watch::replace`), the others look again (`structure`). A builder that is cancelled leaves nothing registered, so that the next one makes it. The size models of GIN and GiST indexes go the same way (`amkeep`): after a VACUUM each waiting planner made one.
+- The log a table's structures follow (`txn/watch.rs`) has a limit in bytes too (128 MB), and a structure that was given up reads none of it: it kept up to 262,144 rows for one that never came.
+
+A database that closes when idle has a session of the engine's own since a371-54, which reads the last commits into the GIN models it keeps (`keep_models`). It took a client's slot (`procs`), so the next clients' virtual
+
+### A parameter where there are none (a371-75)
+
+`CREATE VIEW v AS SELECT $1` was accepted, `CREATE TABLE t AS SELECT $1` too: `there is no parameter $1` now, as for a SELECT (`Ddl::binder`). Golden a371_no_parameters. **Open, only shown**: pg_get_partition_constraintdef
+leaves out the COLLATE of a bound's value (`z = 'a'::text COLLATE ci`), and the key's cast beside it (~/.cache/a371/wr/partcon.sql).
+
+### An index's collation as its column gets another type (a371-77)
+
+`CREATE UNIQUE INDEX ON c (v COLLATE "C")` over a column that is COLLATE "C" kept "C" as the column became `text COLLATE ci`: **it took A beside a**, where 18.6, which makes the index again from its printed definition, refuses
+it (that prints no COLLATE that is the key's own, so the key takes the new one). Exclusion constraints, partitions' indexes and expression keys had it too. And an index that does name another collation was kept as its column became
+an int, which 18.6 refuses (42804): a dump of it didn't restore. `classes_of_new_type` goes by `named_collation`, what the definition names. Golden a371_index_collation_retyped. **Older databases** keep an index made so before: REINDEX
+doesn't help, it has to be made again.
+
+### An order that isn't known isn't the values' (a371-78)
+
+**Rows were lost**, in a database whose collation is ICU's: `SELECT p FROM (SELECT i.p FROM i JOIN w ON i.p = w.p FOR SHARE) a INTERSECT SELECT p FROM i` gave a and b of a, A, b, B where the join is a merge join. The set operation merged
+its sides by bytes and left out the sort of one that came in the collation's order. Since a371-40 a merge join may compare under the collation (`merge_dirs`); `same_orders` took an order it couldn't find for the values', as every merge join's
+was before. (`row_number() OVER (ORDER BY p)` that nobody reads had it before a371-40 too: a window sorts by the collation.) It is trusted only of a column that sorts by its values whoever sorts it. Test locale a371_setop_order.
+**Which collation, not only that it is one**: `same_orders` took two orders for the same when neither was the values', and one it didn't find (a DISTINCT, a grouping, a set operation) for whichever was asked for, so INTERSECT, EXCEPT and UNION over
+a column of another collation and a DISTINCT or GROUP BY read in its index's order lost rows and invented some, at the default settings too (700,000 rows: 254,550 of 700,000 found). It compares the orders themselves now (`By`: the values, a collation by its oid, an
+operator), found at the node that makes them (`order_of`) and not at the top, where a COLLATE above says another. The planner no longer counts such an arm as sorted either (`arm_in_order`): EXPLAIN has the Sort over it, as 18.6 has.
+**Open**, the plan only: such a UNION is a Merge Append of sorted arms where 18.6 sorts their Append, and an arm over a column of an ICU collation with an index is a Sort over a Seq Scan where 18.6 reads the index.
+Test locale a371_setop_two_orders.
+
+### A join's order is an ORDER BY's only under the key's collation (a371-79)
+
+In a database whose collation is ICU's, `SELECT x.c FROM r x FULL JOIN s y ON x.c = y.c LEFT JOIN s j ON j.c = x.c ORDER BY x.c` with `c text COLLATE "C"` gave a, B: **the wrong order, and the wrong rows under a LIMIT or DISTINCT ON**. The
+join search looked a column's collation up through a few kinds of plan only (`plan_col_collation`: no join, CTE, aggregate, window, UNION, function, VALUES), took one it didn't find for the default, merged under that, and left the
+ORDER BY's sort out. Now (1) an ORDER BY that comes to the search sorts by the values, so a class compared under a collation of another order never stands for it (`value_ec`), whatever is known of the column; (2) a collation that isn't
+known isn't the class's (`ec_under`); (3) the lookup goes through every kind of plan (paths/colls.rs), its `Some` exact, so that the merge sorts under the column's own collation as 18.6's does. A function's body says nothing of its
+columns' collation: the call does. Test locale a371_order_over_joins.
+(4) The `=` made again from a join's keys (`remember_equalities`) had the database's collation, bound without its columns: every merge join sorted under that, whatever its columns' was, and needed a Sort over it. **Open, only shown**: `Merge Cond: (((x.d)::text) = (y.d)::text)` over a written COLLATE has a pair of parentheses more than 18.6's.
+
+### The query of a command in a function (a371-76)
+
+`CREATE TABLE t AS SELECT x` with x a PL/pgSQL variable failed ("column x does not exist"), and where a column had the name too it was taken silently, where 18.6 says it is ambiguous or, under `#variable_conflict use_variable`, takes the
+variable. EXPLAIN in a FOR loop and a SQL function's CREATE TABLE AS over its parameters were the same: the command was bound as if nobody ran it. PostgreSQL analyzes such a query with the function's parser hooks; `ExecCtx::caller_vars` has
+what they know, the values as the constants of a custom plan, and `Binder::of_caller` is a binder with them (`Ddl::query_binder`, explain_spi). A materialized view refuses them. Golden a371_command_in_a_function. **Open**: PREPARE in PL/pgSQL.
+The planner's own fault (a371-73) is looked at in a simple expression's sub-selects too (`bind_simple`).
+
+### The order of a grouping whose key's collation isn't found is nobody's (a371-81)
+
+**Rows were lost and doubled**, in a database whose collation is ICU's (before a371-40 too): `SELECT k FROM (SELECT DISTINCT k, n FROM (SELECT e k, n FROM p OFFSET 0) a) l INTERSECT SELECT e FROM q`, e under a collation and p
+partitioned, gave A and B of a, A, b, B. The DISTINCT sorted by bytes, as it didn't find its column's collation through a partitioned table (nor through a set-returning select list), and the set operation took what it couldn't name for its own
+order. Now a grouping's sort, a merge's and `same_orders` ask one lookup (paths/colls.rs, `Around::Run` with the statement's CTEs), and a grouping's order nobody can name (`blind`) is sorted again. Test locale a371_order_over_joins.
+
+**Known, not cured**: 18.6 sorts by a set-returning SQL function's body's collation once it's inlined, we by the call's.
+
+### A function's column in FROM has its call's collation (a371-82)
+
+`SELECT x.c FROM f('x' COLLATE "C") x(c) ORDER BY x.c`, f in PL/pgSQL (or a SQL function that isn't inlined), sorted and compared under the database's collation, `=` under a nondeterministic one by bytes. `WITH ORDINALITY`, `ROWS FROM` and a built-in had
+the call's already; `bind_user_range_function` takes it now too. Golden a371_function_collation. **Left**: a set-returning SQL function that is inlined compares under its body's column's collation, 18.6 under the call's (and sorts by the body's).
+
+### A filter's conditions in 18.6's order, casts counted (a371-80)
+
+`k::numeric(5,1) = 1.1 AND k::int = 1.1` raised an overflow 18.6 doesn't reach: the filter's order (`optimize::qual_cost`) counted any cast as one function. `costs::cast_calls` is the rule for both now: a length coercion is one more, a
+conversion through text two, a cast to a length of a string's own type one. Golden a371_filter_order.
+
+### A foreign key's columns still go together after ALTER COLUMN TYPE (a371-83)
+
+`ALTER TABLE c ALTER a TYPE text COLLATE "C"`, a in a foreign key to a column under a collation that isn't deterministic, was accepted: a child row could be left without a parent, and a dump's `ADD CONSTRAINT` failed. 42P21 now, from the rule that
+ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a row is converted; an ALTER TABLE with several ALTER COLUMN TYPE looked at neither types nor collations (`fks_still_fit` in `combined_rewrite`). Golden a371_fk_collation.
+
+### A cast to name has its input's collation (a371-81c)
+
+`SELECT d::name k FROM t EXCEPT SELECT k FROM (SELECT k, rank() OVER (ORDER BY k) FROM (SELECT d::name k FROM t) q) m` left rows in an ICU database (rv-a371-5's nest79.py): paths/colls.rs gave the cast name's own "C", where the binder sorts it by its
+input's, the default. A type's own collation counts only where nothing collatable goes in (`common`, `unsaid_collation`). Test locale a371_order_over_joins. **Not copied**: 18.6 finds no row for `name = text` under a collation that isn't
+deterministic, joined by hash or nested loop (its FULL JOIN too), though 'a' equals 'a' there; we find them. **Open, only shown**: 18.6's EXPLAIN has COLLATE "default" on a sort of such a name.
+
+### A record column takes any anonymous row (a371-84)
+
+`FOR r IN SELECT 1 a, row(1, 2) b LOOP RETURN NEXT r` of a function read `AS t(a int, b record)` failed, "Returned type record does not match expected type record": `row_mismatch` compared the rows' shapes, where 18.6 has one type for all of them.
+Found by the farm (recursive queries with SEARCH in a function). Golden a371_record_columns.
+
+### Small ones from the farm (a371-85)
+
+`'NaN'::numeric::money` (and an infinity) is 0A000, "cannot convert NaN to bigint", as 18.6's numeric_int8 says it (`cast::finite`); it was 22003. Golden a371_money_not_finite. The checked build's `re-planned "UPDATE ..."` (litplan.rs)
+came up beside concurrent index builds: the two plannings are compared only where neither the catalog nor a size they read changed since the lookup began, and the message shows where they part. (513,052 writes beside concurrent index builds: none left, one in some thousands before. A release build runs no such plan: `perms::locked` asks
+for the catalog's version once it has the locks, and binds again.) `kept plan of ..` had the same with a relation's size: it compares another two plans before it fails.
+
+### A DISTINCT that runs hashed gives no order (a371-87)
+
+An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
+sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.
+
+**A pending DETACH CONCURRENTLY and the catalog's version** (agent 364, cand/a364-95, 2026-12-29; found by rv-a364 as a stack overflow that took the server down). While a detach
+waits, a statement whose snapshot sees its mark reads a copy of the catalog without the partition (`Database::detach_view`). The copy had a new version each time it was made, and only
+those of one catalog were kept: with DDL beside it sessions threw out each other's, and `catalog().version` was another at every call. Whatever looks again until the version stands
+still never ended: `Ddl::drop_objects_as` called itself until the stack was full, CREATE VIEW and CREATE TABLE AS went round. The same catalog without the same partitions has the same version
+now (`Lookups::views`), and those loops look for a cancel. Tests: ddl_merge `ddl_beside_a_pending_detach_ends`, `a_catalog_without_the_same_partitions_has_the_same_version`.
+
+### A function's result has the collation its type is declared with (a371-88)
+
+What a call gives has the collation of what went in, and where nothing collatable did, its type's: of a function declared to return a domain with a COLLATE that is the domain's (`Binder::type_coll`, `Catalog::typcollation`; an array of the domain too).
+We had the database's there, so ORDER BY, GROUP BY, comparisons and max() over such a call differed from 18.6 in every database whose default isn't "C". Also: a set-returning function in the select list derives from its arguments (it had the default always), the columns
+of a function in FROM have those their domains or their composite type's fields are declared with (`function_cols_collation`), and a column definition list takes COLLATE (`coldef`: it was ignored, printed back without it, and an unknown collation wasn't an error).
+The planner knows it by `FuncDef::ret_coll`, which counts only where no argument is collatable; for the lone column of a function's scan the binder sets it to what it derived.
+**Indexes made before** over such a call name no collation and are ordered by the one they were built under: `unnamed_key_collation` finds that one, never the new one (`IndexInfo::unnamed`), so they serve what compares under it and nothing else. A new index names the
+call's collation in its definition's place in the catalog. **Index key format 7** (catalog format 9, which a build before refuses): a partial index, or an expression that compares inside, gives other
+values since. Builds of 2026-12-29 with format 6 and without this made such indexes, and gave wrong rows from them for good once this read them (3,334 for 1,667). `Engine::results_recollated` says whether the database's default doesn't sort by bytes (a `name` brings "C" with it unwritten; rv-a371-5) or a collation that doesn't is written down,
+a view's and a parameter's DEFAULT included, `asks_functions` whether an index's expression or predicate calls a function in SQL or PL/pgSQL (its body may ask such a one) or one that returns such a domain; only an index with both is built again. Stored generated columns are named in the log as for
+format 6. Not looked at, as there: CHECKs and partition keys that compare so.
+Test locale a371_function_collation (63 sources, an index, partitions, views). An inlined SQL function in FROM is sorted by its body's collation where 18.6 pulls the body up (`pulled_up`), by the call's where it stays a query of its own (golden a371_body_domains, locale test a371_function_collation); **open**: 18.6 compares such a column (`v = 'a'`) under the call's, which it was parsed with. **Open** too: of a pulled-up function with several columns, the declared collation is taken where 18.6 sorts by the body's (seen only where the two differ; rv-a371-5). Only shown: EXPLAIN's `(f(x))::text` over a domain.
+
+### A parameter of type name has the call's collation, the default too (a371-100)
+
+`f(x::name)` with x a text derives the default collation, and the parameter has that in the body, not name's own "C". `call_collation` says None for the default, which a call that runs apart took for the type's own: PL/pgSQL functions compared by "C" in
+every row, SQL functions in the calls that get a custom plan (the first five), so one value had two answers and an index could disagree with its table (rv-a371-5, first5.py). `passed_collation` names the default to such a parameter. Only where the default isn't "C" does
+an answer change; index key format 7 builds those indexes again (`results_recollated`: always there). Test locale a371_name_parameter.
+
+### A parameter's DEFAULT has no say in the call's collation (a371-103)
+
+18.6 gives a call its collation when it is parsed, from the arguments written; the planner puts the defaults in later. We put them in first, so `f(text, text DEFAULT ('b' COLLATE "C"))` compared by "C" inside, and gave a text under "C" (rv-a371-5; inside since a371-88). An omitted argument
+is marked now (`OMITTED_COLLATE`: under its parameter's own collation) and counts nowhere, not in the call's collation nor in its result's; where no argument with a collation is written, each parameter has its own. It changes answers indexes hold: index key format 7 builds those again (`asks_functions` counts a function with a DEFAULT in any language now). In a custom plan of PL/pgSQL a domain's mark on a value no longer hides the collation the value has from the call.
+A function in language internal compares by bytes whatever the call's collation is, declared by a user (`AS 'text_lt'`) or called by its own name (`text_lt(a, b)`): older, **open**. Test locale a371_default_collate.
+
+### A merged function's result has its call's collation (a371-107)
+
+inline_function puts the call's collation over the body it merges (its result_collid). Ours kept what the body said: `f(d) = 'A'` for an SQL function that ends in `$1 COLLATE "C"`, or returns a domain with a COLLATE, compared by that and not by d's collation, at default settings, and indexes over such calls held other
+rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom.py). `Binder::under_call`. A function that isn't merged, and PL/pgSQL, had it right. Index key format 7 builds such indexes again. Test locale a371_under_call. **Open**, as before: a function in FROM, whose columns compare by the body's. A call whose arguments' collations conflict isn't merged, so that whoever needs one says it could not determine it.
+rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom.py). `Binder::under_call`. A function that isn't merged, and PL/pgSQL, had it right. Index key format 7 builds such indexes again. Test locale a371_under_call. **Open**, as before: a function in FROM, whose columns compare by the body's; and a merged call whose arguments' collations conflict, where 18.6 says it could not determine which to use and the body's answers here.
+rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom.py). `Binder::under_call`. A function that isn't merged, and PL/pgSQL, had it right. Index key format 7 builds such indexes again. Test locale a371_under_call. **Open**, as before: a function in FROM, whose columns compare by the body's.
+
+### A UNION inside a UNION keeps its own collation (a371-108)
+
+plan_union_children makes an inner UNION's arms the outer one's only where their column collations are the same (18.6's colCollations). We did it always, so `SELECT .. COLLATE "C" UNION (SELECT .. COLLATE ci UNION SELECT .. COLLATE ci)` compared all of them by "C" and gave rows the inner one makes one, at default settings, and an
+index over a function with such a query held other rows (rv-a371-5, rest102.py, ixunion.py). `plan::same_nondet`. Test locale a371_union_in_union.
+
+### A COLLATE inside a subquery isn't a written one outside it (a371-102)
+
+`SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s` compares by "C" in 18.6: a subquery's column has its collation implicitly, and the other arm's is written. The binder knew it, and the hashed form compared by it; the sorted one
+derives the collation from the arms' plans, where the subquery isn't seen any more, and compared by ci: 8 rows for 0 with hashed grouping off (rv-a371-5, dup95.py). `SetOp::nondet` names the collation there too now, and EXPLAIN's Sort Key follows it.
+Test locale a371_setop_inner_collate.
+
+### A partial index is read only where its predicate follows as the operators compare (a371-111)
+
+`implies` (paths.rs: predicate_implied_by's constant proofs) compared the two constants by their bytes and the operators by their names: `d = 'A7'` "implied" `d < 'a'` in an ICU database, so a partial index was read that lacks the rows (rv-a371-5, impl2.py). Enums (by label), char(n) (with
+the trailing spaces) and text ranges were wrong in a "C" database too, and a date beside a timestamp: `at >= DATE '..'` gave 6,153 rows for 11,289 (rv-a371-5, real111.py); `ON CONFLICT .. WHERE` took or refused the wrong index. Since the first commit. `proof_order` compares under the
+operators' collation, the same for both, and a date with a timestamp by the instant; it proves nothing of a made operator or type, between other values of two kinds (a timestamptz beside either: the time zone's), or of geometric ones, whose operators compare areas and lengths (`one_order`). Test
+a371_partial_proof.
+
+### An index of a made operator class gives its class's order (a371-98)
+
+`index_order` gave a btree index's keys in the type's order whatever its operator class, so everything above a scan in the order of a made one (`ORDER BY d USING <<<` in a subquery or a materialized CTE) took its rows as sorted by the type's: ORDER BY d came out in
+the class's order, a LIMIT over it took other rows, EXCEPT and INTERSECT over it lost rows and invented some, at default settings too. Its keys say `USING` the class's operator now, as the ORDER BY does. EXPLAIN shows NULLS FIRST / LAST after `USING`.
+Golden a371_class_order.
+
+### A join over a pattern class's index isn't in an ORDER BY's order (a371-106)
+
+An index by text_pattern_ops (or by a made class over the same comparison function) is in the order of bytes. A join read from it was taken for sorted by the column's collation: `ORDER BY a.d, a.id LIMIT 6` over it gave other rows in a database whose default isn't "C" (rv-a371-5, tpo.py), older than
+this branch. Two faults: the join search named the index's order by the column's collation alone (`PathKey::op`, `GKey::op` name the operator now, a merge join still goes by it), and `order_of` believed a merge join that compares under a collation to give its rows in that one's order, also where
+its outer side came from an index as it was. EXPLAIN names a descending `USING ~>~`. Test locale a371_pattern_order.
+
+### A built-in called by its function's name has the call's collation (a371-109)
+
+`text_lt(a, b)`, `texteq`, `texticlike` and the like, called by name, a user's `LANGUAGE internal` function over any built-in, and a user's operator over either ignored it: they compared by the database's default order (by bytes since 7cb7ee5f08, 27 December, also in an ICU
+database), and never failed for want of a collation (42P22). `Binder::input_collation_def` takes an operator's function for the operator (`opfuncs::operator_of`) and a user's operator for the built-in behind it (`behind_operator`); `internal_call` asks it, `call_internal` (a call in FROM,
+SECURITY DEFINER) hands the collation on. An index over such a call holds other values than before: the upgrade to index key format 7 builds it again (`Engine::asks_function`, for one expression; rows under a CHECK or a key are a367-86's to ask it for). Test locale a371_function_by_name.
+
+### A made operator class's function compares under its column's collation (a371-110)
+
+The stand-in `partition::comparator` makes for a made btree class's FUNCTION 1 took the place of the column's collation and didn't say which that was: the function ran under the database's. A partition key `COLLATE` another sent rows to another partition than 18.6, a unique index by such a class (its column under
+a nondeterministic collation) took duplicates, `ORDER BY .. USING` a made operator sorted by the database's order; in SQL, PL/pgSQL, C and internal functions. `Collation::under` names it now; two such orders are one only under one collation (`comparator_order`). A partition key by a built-in pattern class with a
+collation went by that too, not by the bytes (found by a371-104's test).
+A database from before index key format 7 has such partitioned tables looked at (`partition::reordered_by_class`): one whose rows aren't where they belong now stays on its order, with a warning (`partition_old_order`). A unique index that holds duplicates is INVALID after an upgrade from format 5, takes new rows and
+refuses further duplicates (`building_unchecked`); REINDEX says which rows. Tests locale a371_made_class_collation, a371_partition_class, index_key_format.
+
+### Partitions are pruned by the key's operator class (a371-104)
+
+`match_clause` took an operator's place in the key's order from its name: `>` was "after". In a class that has it as its first operator it is "before", and `WHERE a > 7` over partitions by such a class read the other end and lost its rows, at default settings (found by a369). An operator
+the class doesn't have prunes nothing now (`<` over text_pattern_ops either), as in 18.6. `Catalog::partition_class_operators`, `PartLevel::ops`. A made operator (`<<<`) isn't used to prune: more is read than in 18.6, nothing lost. Golden a371_partition_class.
+
+### A COLLATE over a domain is of the domain, a merged function of the type it returns (a371-112)
+
+`declared_domain_at` stopped at an explicit COLLATE: `CREATE TABLE n AS SELECT x::dom COLLATE ci` (also a view, a materialized view, SELECT INTO) made a text column and lost the domain's CHECK. An SQL function merged into the query showed its body's domain where it returns text (it is under a Relabel
+now), and with a371-107 its call's explicit COLLATE hid the one it returns (rv-a371-5, typ107.py). A column CREATE TABLE AS makes of a domain has the collation its value derived: "default" is stored where the domain's is another. Test locale a371_domain_type.
+
+### DISTINCT over a UNION ALL compares by the whole's collation (a371-113)
+
+The same as a371-102 for DISTINCT: with a nondeterministic COLLATE inside a subquery of one arm and another written in the other, the sort below the Unique went by the plan's column (the first arm's) while the rows compared by bytes: repeats with hashing off. `Plan::Distinct::nondet` names the collation there,
+also a deterministic one, and `DistinctNode` compares by it. A set operation over a UNION ALL of two columns under different collations is named so too (`colls::plan_col_any`; rv-a371-5, left102.py). Test locale a371_distinct_union_all.
+
+`order_of` no longer gives a hash join's or a nested loop's inner column the outer's order where the two are equal under a nondeterministic collation. No plan claimed that order; it is a guard for the ones to come. (a371-101; asked for by rv-a371-5)
+
+The same for a GROUP BY (a371-91, found by rv-a371-5): `runs_sorted` asks the grouping's own estimate (`agg_estimate`), as the node does; grouping sets give no order. Before, rows were lost with hashed grouping, sorts, hash joins and nested loops all
+disabled; with default settings neither 247 random queries nor the reviewer's showed it. Test locale a371_group_not_sorted.
+It looks through a LIMIT too, and the first estimate asked for is the one a grouping runs by: so the LIMIT's say comes first there as well (`note_below_limit`, which the LIMIT's own node calls). Without that a grouping of two keys under a LIMIT ran hashed
+over the whole table with default settings, 98 ms for 1.4, and the LIMIT took other groups than 18.6 (rv-a371-5; EXPLAIN ANALYZE didn't show it). Golden a371_limit_group_below_setop.
+
+### ICU strings are sorted by their sort keys (a371-86)
+
+A sort of strings under an ICU collation compared them anew each time; since a371-81 more sorts run under one. `fastsort` takes such a key now as the bytes an index has for it (`Collation::index_key`: ICU's sort key, then the string), so a sort
+of rows in memory, or of one run, compares bytes. From 8 rows on, up to 50 bytes a string on average (comparing stops where two strings differ, a key is made of all of one: at 1 kB it took four times as long, and the memory) and up to 64 MB of keys; past that, for enums and for made operator classes, as before. A cancel or a timeout is seen while the keys are made. Test locale a371_icu_sort. Merging spilled runs still compares strings.
+
+### A made operator class is known by its comparison function, not by its name (a371-118)
+
+Found by a371-110's reviewer. A partition key's class counted as a built-in pattern class when its name ended in `_pattern_ops`: a user's `my_pattern_ops` over `bttextcmp` put rows by their bytes (new with a371-110), and a class over `bttext_pattern_cmp` with another name by the collation (older).
+`Catalog::partition_class_is_bytewise` asks for the function; only a class nobody made is told by its name.
+An index by a made class that isn't its type's default was keyed by bytes. One over the types' own comparison functions (`Catalog::class_keys`: `bttextcmp`, `btarraycmp` .., named directly or by a user's LANGUAGE internal function) has the keys the type's own class has now, under the column's collation: a unique one lets no two
+strings in that are one, at the cost of any unique index, and it can give an ORDER BY its order. All its btree indexes, unique or not: a class has one kind of keys. One by a user's SQL or PL/pgSQL function keeps bytes and looks for equal keys by the function (`BoundIndex::by_class`: every entry is read for each new row).
+Index key format 8 (catalog format 10, so that a build before refuses the database): the upgrade builds them again (`Engine::by_made_class`, and `keeps_its_entries` never keeps one that couldn't be); a unique one that holds two that are one is INVALID, with a warning. A database at format 7, which only builds between had (main has 5), goes through
+all of format 7's upgrade again, as a371-109, -110 and this one added to it after: every `from < 7` is `from < 8`. A new rule for what an upgrade builds again needs a new number as soon as a database may have been opened with the last one.
+`text_larger` and `text_smaller` give the second of two equal strings (`cmp > 0 ? arg1 : arg2`; only bpchar's and tid's give the first). `bpchar_larger`, `bpchar_smaller`, `array_larger`, `array_smaller` and `btarraycmp` called by name didn't take the call's collation, nor an ICU database's default; an index over
+such a call is built again (`opfuncs::recollated_by_name`). Nor did any built-in function as a made aggregate's (`sfunc = text_larger`).
+`elem <@ range` with a constant range is rewritten to the operators its bounds really compare by (`RangeDef::coll_def`), whatever its class is: a range type made before a371-119 by a class in the order of the bytes goes on in its collation's order.
+What names a range type by a class that isn't its subtype's own may have answered by that class: `Engine::asks_function` counts it, for the indexes and for the rows of CHECKs, generated columns and partition keys (a367-86, a371-117).
+Stored generated columns over any of these functions are named in the upgrade's warning (`warn_of_generated`), their values stay.
+Open: a partitioned table's unique index stays valid above a partition's that the upgrade left INVALID. A partition key keeps its class's bare name, so of two made classes with one name in two schemas the older is meant. EXPLAIN shows an Append in the partitions' order where 18.6 merges, for a key by another class or collation than the ORDER BY's (`mergeappend::level_order` asks neither); the rows are sorted
+all the same. Tests locale a371_class_by_function, index_key_format.
+
+### A range type by a class in the order of the bytes has its bounds in that order (a371-119)
+
+A range type made with `subtype_opclass = text_pattern_ops` (or a made class over `bttext_pattern_cmp`) went by its collation: in an ICU database `r('B', 'b')` failed, and containment, `<`, sorts and indexes gave other rows than 18.6. Older than the collation work. `RangeDef::coll_def`, what the bounds are compared under, is "C"'s for a new
+type of such a class; `rngcollation` still says what was declared. A type from before keeps its order, which its indexes and stored multiranges are in: make it anew. A dump and restore does, but the new type refuses a stored range that only the old order allowed (`[a,A)`), as
+18.6 does: mend those rows first.
+Open: a range type by any other made class, one whose function is a user's (a reversed order, say), still goes by its collation; its index keys would need an order the function gives. Test locale a371_class_by_function.
+
+### An equality without a collation is in a class of its own (a371-120)
+
+`t.c = u.p AND t.d COLLATE "C" = u.p` with c and p of two collations: the first equality has none (42P22 when it compares), but `clause_ident` gave it its first operand's and `ec_const_order` took none for the bytes', so both were in one class, `c = d` was concluded, and either that raised the error where 18.6 has no row to compare or it took the
+rows away before the error came. process_equivalence keeps a class by its collation, InvalidOid like any other: `NO_COLLATION`. Found by the collated random queries (a372, seeds 381006/36 and 382015/51). Test locale a371_no_collation_class.
+Open: 18.6 fails such a query while planning when both columns have common values (seed 382001/3), the engine only when it compares.
+
+Open, display only: `pg_index.indcollation` (and the index's `attcollation`) of a key that is an expression is the type's default (`catalog/system.rs`, `index_attr_collation`), 18.6's is the one the expression derives (`binder::expr_collation` knows it). The index itself compares by the right one: 480 unique indexes over SQL functions, none wrong.
+Another, too: `pg_partitioned_table.partclass` (and pg_opclass joined to it) doesn't show a user's operator class of a partition key; `pg_get_partkeydef` names it.
+
+### Rows are looked at from index key format 6 too (agent 367, cand/a367-86, 2026-12-30)
+
+This matters from format 5 as much, which real databases have: there a CHECK with a simple CASE over a collation, or over a stored column with one, stayed VALID over rows that break it, for it calls no function. Test `no_constraint_stays_valid_over_a_row_that_breaks_it` has to go on holding when more comes to compare otherwise: whatever changes a comparison is named in `old_defs::Calls::theirs`.
+
+An upgrade tried the rows of CHECKs, stored generated columns, domains and partition keys only where it settled the definitions too (`old_defs::upgrade`). A database of index key format 6 has them settled, so nothing was looked at: a CHECK stayed VALID over rows that break it now, and a partition key lost rows by pruning. `old_defs::compared_before` marks them as the index key upgrade begins, by the rule its rebuilds go by: before format 7 what calls a function whose result may compare otherwise, before 6 every expression that may compare strings (a simple CASE). A domain's values are looked for inside arrays, composites and ranges too (`Catalog::within`): ALTER DOMAIN .. VALIDATE refuses those columns, so a sound constraint left NOT VALID would stay so for good. What later changes how a stored expression compares needs a new `INDEX_KEY_FORMAT`, and has to be named there.
+
+### One report of an upgrade (agent 367, cand/a367-78, 2026-12-29)
+
+What an upgrade has to tell goes through `Catalog::tell` (catalog/report.rs: class, object, what is wrong, what happens until it is mended, the statement that mends it) and is kept with the catalog, in the commit that does what is told. `Engine::tell_upgrade` writes all of it to the server's log when the upgrade has ended, the serious first, and empties the list after that: twice at worst, never not at all. Nothing goes to the client, for the first login may be anybody's, and no row's value into the log (`Engine::without_values`).
+A policy with a date of two meanings is told with both and an ALTER POLICY for each. A CHECK that can't be told what it means is NOT VALID, so is a domain's that a stored value breaks (it was checked by another function or collation, or under other dates; `Engine::validate_again` looks, as at a table's): pg_dump writes it after the data, by itself. Without that a restore loses those tables' rows. VALUE of a domain over a domain was of the base type before: it is told where the CHECK calls another overload now.
+The upgrade runs once in a database: this has to be in the first build that upgrades a real one.
+A column whose own collation was renamed has the default one since: the CHECKs that read it are looked at again, its stored generated columns and policies are told (`old_collations::compared_otherwise`).
+A DEFAULT or a virtual column of that kind restores, and fails who uses it. A STORED generated column and a partition key can't be saved by any text: `COPY table TO`, which pg_dump asks for, refuses the table and its partitions (`old_defs::not_restored`), for pg_dump shows no warnings and would end well.
+For the release note: after the upgrade of a database with such a column or key pg_dump stops with "a restored dump would have none of its rows", and its hint says how to mend it; `--exclude-table-data` leaves the rows out. The same for `pg_dump --inserts`, by the name of its cursor (`_pg_dump_cursor`): **another client that reads the rows for a dump, or a pg_dump that names its cursor otherwise, isn't stopped**, and its dump lacks the rows.
+
+A function or a view that can't be told is printed as one that every server takes and that fails when it is used (`ruleutils::failing_query`): a CHECK that calls it stands in a CREATE TABLE. What the upgrade doubts it tries as a restore would (`dml::restored`): each row with its generated columns computed anew, against the CHECKs and NOT NULLs, and the domains' values. What a row breaks, or what raises, is NOT VALID; only what doesn't find a name without a session's search_path holds as before (`Doubt::Called`). Where results of functions can have another collation than before (`Engine::results_compare_anew`, index key format 7), every function in SQL or PL/pgSQL is doubted (`old_defs::settled`): not only indexes, CHECKs, stored columns and partitions compared by the one before. The report names an UPDATE that moves misplaced rows to their partitions. A table with a stored column that can't be computed any more is remembered (`Catalog::unsaved`) and tried again when it is dumped. A function written as a string is doubted if it names a collation that was renamed since (`old_collations::named_in`): the version before took the default one, now it fails.
+A range type made before its subtype_diff's oid was kept depends on the function by its name (`RangeDef::subdiff_function`): a dump wrote the type in front of it, and lost the tables of that type.
+
+### A partition key ordered by a user's function is pruned under its own collation only (a371-123)
+
+Such a key's collation is a stand-in (`partition::comparator`) that looks bytewise to `order_oid`, so a condition in the order of the bytes (a "C" column, or a database whose default is "C") pruned by it whatever the key's collation: `PARTITION BY RANGE (d COLLATE
+"en-US-x-icu" cls)` and `WHERE d < 'b'` lost rows, also in UPDATE and DELETE. New in a "C" database with a371-110, which calls the function under the key's collation; in an ICU one older. `coll_matches` asks `Collation::under_order` too. It prunes no more than before: under a
+collation that isn't bytewise nothing is pruned by such a key, where 18.6 does. To prune there, the upgrade has to look at every table with such a class first (`partition::reordered_by_class` leaves out keys under the default collation, whose function may order otherwise since
+a371-109), and needs a new index key format for it. Test locale a371_class_key_collation.
+
+### ALTER TABLE computes the indexes of a table it rewrites as its last owner (a364-99)
+
+18.6 rewrites a table after all passes (ATRewriteTables) and builds its indexes then, as the owner the table has by then; where nothing is rewritten, an index is built in its
+pass, as the owner before an OWNER TO (that is in the last pass). We write the rows in the pass that changes them, and computed their index values as the owner by then, the old
+one: since the parts run in passes, `OWNER TO o2, ALTER c TYPE bigint` was refused where only o2 may call the index's function; written the other way round it always was. The
+ALTER knows its last owner now (`Passes`, `Ddl::index_owner`), and whether the caller may hand the table over is asked before anything is computed as that one. What an index of a
+rewritten table fails with is kept (`Operation::or_later`, `Passes::late`): 18.6 comes to it after what is wrong with any other part. **Whatever computes an index's
+values within the passes goes through `index_operation` or `at_its_time`.** SET LOGGED, SET UNLOGGED and another access method rewrite a table whatever its passes do (`passes_of`). What
+is left of a retyped column's indexes and constraints for the end, of a table that isn't rewritten, runs as the owner before (`owner_before`). Golden a364_alter_owner_rewrite.
+Open, older: a new identity or serial column beside OWNER TO is refused in 18.6 (55000, the sequence's owner), not here. SET UNLOGGED and SET LOGGED keep a unique index's entries, where 18.6 builds it again and calls its operator class's function, which may fail. And a cached plan of the index's function is used again in 18.6, which then names the table that may not be read, and we the schema (refused with 42501 in both).
+
+### PUBLIC is no role (a364-99)
+
+`role_oid` refuses PUBLIC (42704, get_rolespec_oid); what may be given to it asks `grantees`, policies and user mappings look for it themselves. Before, OWNER TO PUBLIC left an object to
+role 0. Such objects of an older database work as they did, and any superuser can give them to a role. Default privileges FOR ROLE PUBLIC go as a database is opened (`Catalog::open_upgrades`).
+**For a release note:** everybody has the owner's rights on the contents of a table that belongs to PUBLIC (role 0 in an ACL is PUBLIC): `SELECT oid::regclass FROM pg_class WHERE relowner = 0`, then
+ALTER .. OWNER TO a role; the same for functions, types, schemas, databases, publications and statistics. pg_dump fails on a database with one ("role with OID 0 does not exist"), as before.
+
+**A database closed by a failed sync opens again with its prepared transactions** (agent 375, cand/a375-5, 2026-12-28; nobody could log in). A failed sync closes the store (`fence`), and the next login opens the database again once nothing holds the closed
+instance. A prepared transaction held it: every login was 57P02 until the server was started again, and only a login can finish the transaction. Found by rv-a375-4b.
+- `Engine::close_idle` closes a fenced database that nothing holds but its prepared transactions (`TwoPhase::holding`) and sessions of other databases that wait there for a lock on a shared object (`Database::waited_from`: DROP ROLE waits for the prepared one).
+  Anything else that holds it still keeps it closed: a session that ends, a statement of another database that reads its catalog.
+- The registry's entry stays all the while: listed, its identifier taken, its ids running (`leave_ids`). `TwoPhase::recovered` puts the one read from the state record there and keeps the old one as `before` until the new instance is published (`settled`). So its
+  weak locks on roles are held in one of the two all the while: another database's DROP ROLE could drop the owner of a table it made. Its strong ones (`shared_holds`, held in the other databases) move in `recovered`, before anyone can log in; `SharedLocks::opened` leaves
+  out those of the database that opens (`Held::of`). They moved after the opening at first: who committed a prepared DROP ROLE in between had none, and another database gave a table to the role that went (rv-a375-5). The old transaction's spilled writes go there too: `spill/<n>` is
+  named by the transaction's number, the new instance numbers from the start again, and what went later were the files of somebody who then couldn't commit. **Whatever else a prepared transaction comes to own outside its instance has to go or move in `recovered`.**
+- A session's end that waits for a lock (`Session::empty_slots`) ends when the store is fenced: it waited for the prepared transaction, and the login for it.
+18.6 restarts every backend after such a PANIC, and its prepared transactions are there after recovery. Tests: `a_database_closed_by_a_failed_sync_opens_again_with_what_is_prepared` (txn/twophase.rs), `a_prepared_drop_role_keeps_its_lock_while_its_database_opens_again` and `what_spills_as_a_database_opens_again_is_its_own` (there too), `a_failed_sync_ends_the_wait_of_a_sessions_end` (session/temp.rs).
+
+**A transaction whose own PREPARE, COMMIT PREPARED or ROLLBACK PREPARED failed to sync** (agent 375, cand/a375-8, 2026-12-28; found by rv-a375-5 and a364, whose rules and tests these are). Whether it is prepared only the next opening of its database tells. 18.6's whole server stops there; ours goes on with its other
+databases, to which it was gone: they could prepare its identifier (one of the two then disappeared), and drop a role it refers to (its COMMIT PREPARED failed for good) or refer to one it drops.
+- It stays in the registry with what it held, in the instance that has stopped (`Gxact::unsure`, `TwoPhase::unsure`; its ids end, recovery has them run again). So whoever wants its identifier is refused, and whoever wants a role of it waits, also who did before. Keeping the identifier alone isn't enough.
+- An opening that finds its state record puts it in its place, as any prepared one's (`recovered`). Else it wasn't prepared or has ended: what it held goes once the database is published (`ended`, `settled`), when the others have the roles as it left them.
+- The engine opens such a database by itself (`Engine::reopen_prepared`, from the thread that ends its sessions): the transaction isn't in pg_prepared_xacts until then, so nobody could find what they wait for. So it does for every database with prepared transactions, as at the server's start. DROP DATABASE waits for that.
+- A database that stays shut (another one of it can't be read) is known by then too: an uncertain one without a record goes as that is found (`TwoPhase::shut`), and the rest with the database (`dropped`). They kept their identifiers and their roles' locks until the server was started again (rv-a375-5).
+- An opening that fails by a failed sync itself is tried again by who tried it (`Database::published`): each made one more thread that did.
+  It goes on while anything of the database is held (`TwoPhase::waits_for`), not only while one is listed: an opening that found a transaction not to be prepared and failed after that had taken it off the list, and what it held stayed until somebody logged in there (rv-a375-8b).
+- What goes back to the registry is `at_rest`: a transaction somebody tried to finish had his `commit_delay`, which holds every open database. The one that stopped never closed, so it never opened again, nor did another whose sync failed after a refused COMMIT PREPARED (rv-a375-8b). **Nothing a transaction in the registry has may hold a `Database` but its own.**
+- One that couldn't be read and that an opening doesn't find any more was rolled back (`opened`): its ROLLBACK PREPARED failed to sync, but was in the WAL.
+- Nothing opens a database once `shutdown` has begun (`claim_open`).
+- A session that sends to a client that doesn't read stayed after the failed sync, and nobody could log in again (any database, with or without prepared transactions): the sessions have a second to say why they go, then their connections are cut (`Store::on_fence`'s thread; SIGQUIT in 18.6).
+Open, older: pg_terminate_backend doesn't end a session that sends to a client that doesn't read (18.6 does at once). A plain COMMIT that drops a role and fails to sync lets its locks go at once; another database can refer to the role before recovery finds it dropped. So does a database that stays shut, for a DROP ROLE of it whose COMMIT PREPARED failed to sync (`shut`; two faults at once): if it was in the WAL, a table given to the role meanwhile has no owner once the database is open.
+Tests in txn/twophase.rs: `an_identifier_is_taken_until_recovery_knows`, `a_role_stays_while_what_refers_to_it_is_uncertain`, `a_role_perhaps_dropped_is_not_referred_to`, `waiting_for_a_transaction_that_becomes_uncertain`. A test with `hold_for_test` waits for a state, not for a number of threads held: one let go counts until it notices.
+
+**What was left of temporary schemas** (agent 375, cand/a375-6, 2026-12-28; rv-a375-4b's three).
+- Default privileges set for a temporary schema (`ALTER DEFAULT PRIVILEGES IN SCHEMA pg_temp_3`) go with what is in it: they were a later session's. A schema is empty without them only (`depend::temporary_empty`).
+- DISCARD TEMP of a composite type marks the transaction as one of a relation does (it has one): PREPARE TRANSACTION refuses it.
+- The database's last session removes what others left (`end_temp`) without waiting, a slot at a time: a prepared transaction's lock on a killed server's leftovers held it, and the database, until somebody finished that. What stays is nobody's (`own_schema_is_empty`), and the next last session tries again.
+Tests: `temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say` and `commit_and_prepare_beside_temporary_tables` (tests/ddl_merge.rs), `the_last_sessions_end_does_not_wait_for_what_others_left` (tests/temp_objects.rs).
+Open, older: a query that names a temporary composite type (`SELECT ROW(1)::pg_temp.c`) doesn't mark its transaction, 18.6 refuses to prepare it. `IN SCHEMA pg_temp` is taken for the session's schema, 18.6 has no schema of that name (3F000). pg_depend has no row for default privileges
+of a schema (DROP SCHEMA does remove them). Seen once in six regress runs, not explained: `DROP TRIGGER` in foreign_data beside foreign_key failed with "a scoped DROP's dependents" (checked builds), and DROP FUNCTION named a foreign key's constraint of the other file. It looks like a trigger that has the oid
+made up for a foreign key's internal one (`ri_triggers`: the constraint's and a few). Neither of the two files beside each other (15 rounds) nor triggers made beside foreign_key.sql showed it.
+A catalog's row (pg_rewrite, pg_views, pg_policy ..) warns of nothing any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
+Open: a function read in FROM without an alias, renamed: the stored definition fails with XX000 (the alias is its name then, `decisions::Ask::Column`).
+Open, older: COLLATE in such a column list is ignored, and not printed. CREATE VIEW and CREATE RULE look into a SQL function's body and fail where it names a table that search_path doesn't have, as in the restore of a dump; 18.6 doesn't look.
+
+### A simple SQL function is merged whatever its arguments' collations (a371-125)
+
+`under_call` left a call whose arguments' implicit collations conflict unmerged (a371-107): an argument the body leaves out was computed, and one that needs a collation raised a false 42P22 (`one(u, replace(c, u, 'x'))`). 18.6's inline_function merges it, without a CollateExpr. The body goes
+under a mark (`conflicting`, `conflict_of`) that says the conflict to whoever derives a collation from it at parse (`Coll::Conflict`); the planner and CREATE TABLE AS take the body's own. Test locale a371_unused_argument.
+
+### A polymorphic call's result keeps the domain of its arguments (a371-126)
+
+`f1(1::di)` of `f1(anyelement) RETURNS anyelement` is of type di (enforce_generic_type_consistency). Since ca10f76218 a merged call was relabelled to the base type unless the function itself declares a domain: CREATE TABLE AS, a view, SELECT INTO made a plain column, and its CHECK was gone without a word. Now
+`resolve_polymorphic`'s callers fill in `ret_domain` and `out_domains` (`with_poly_domains`, `poly_fn_domains`), so that a call that isn't merged, one in FROM and OUT parameters have it too; those had the base type before as well. A literal of unknown type says nothing of the element type, and is checked as the
+result; a call says the domain it gives by itself (`FuncDef::ret_domain`), since `f(d, 1)` of anycompatible is an integer and `f(d, '1')` is di. A STRICT function is merged only when its body is strict (`body_strict`): `$1 || $2` gave `{NULL}` for a NULL element. Test locale a371_polymorphic_domain. CREATE TABLE AS takes a merged body's collation wherever the call is below a sort, a limit or a cast (`body_of`: what the body derived, or its argument's own).
+
+### A cast to a domain over a merged call, or a CASE that folds, has the domain's collation (a371-126)
+
+coerce_type puts a cast under a COLLATE that is written there: `(c COLLATE "x")::dc` is of "x". `(s1(c COLLATE "x"))::dc` is of dc's own, the COLLATE being the argument's. A merged body stands under the call's explicit collation as a COLLATE, and was taken for a written one since 07ccb94422: ORDER BY,
+`<` and CREATE TABLE AS went by "x". So did `CASE WHEN true THEN c COLLATE "x" END::dc`. Such a COLLATE is marked in its location (`WITHIN_COLLATE`, `from_within`), and `collate_under_casts` passes it by; the two forms aren't the same expression (`under_collate`). Test locale a371_domain_over_call.
+
+### A field taken out of a row has its own collation (a371-128)
+
+`(ROW(x COLLATE "a")::q).y` folds into the row's item, and went by "a"; FieldSelect's collation is the one field y is declared with, implicit (`taken_field`). `(rf(x COLLATE "a")).y` over a merged rf the same.
+Test locale a371_taken_out.
+
+### A COALESCE without its NULLs, and a sub-select over a merged body (a371-129)
+
+`coalesce(NULL, d)` of a domain is of its base type (select_common_type counts the NULL), also
+once the NULL is gone. `ORDER BY (SELECT s2(c, u))`, s2 merged and its arguments' collations in conflict, raised a false 42P22: the sub-select has the body's (`plan_col_collation`), which a sort by it takes. Left: 18.6 refuses such a sub-select in a comparison, here it is answered, as before a371-125. A merged body that is a parameter left to its DEFAULT kept the mark of an argument without a say (`OMITTED_COLLATE`), and a comparison of two such calls had no collation at all: a false 42P22. Test locale a371_sub_select_body.
+
+### A set operation names the collation its queries' plans don't say (a371-131)
+
+`SELECT 'zz'::name::text UNION SELECT n .. ORDER BY 1` is sorted by "C", which the name brings (as an implicit one it wins over the default). The binder knows it by the constant's address (`const_colls`); what sorts the rows reads it off the plan (since 29 December) and took the default: rows in another order, and other rows
+after an OFFSET over a view (a372), silently, where the default isn't "C". Such a column is named in the SetOp's `nondet`, which `output_collation`, `setop_collation` and `colls::column` read first. Main has it right.
+
+A call over constants that is run as it is planned gives a constant of the call's collation (`folded_call`): `nf('x')::text` of `nf(text) RETURNS name` was of name's "C" when a statement was first bound, and of the default, as in 18.6, when its text came again with the literal as a typed value. A set operation named the one and
+sorted a query by the other: an extra row in EXCEPT ALL, now and then (a372).
+
+A Sort vouches for the columns its ORDER BY names, in that order (`order_of`, `runs_sorted`; EXPLAIN's tree tells columns by their names, and two constants `'B'` share one, so who leaves a sort out asks for the columns). Of another column its rows were taken to be in the order of the values whenever the named ones were, so `(SELECT c, n .. UNION .. ORDER BY 1) EXCEPT ALL ..` read the UNION's rows, `n` in the database's collation, as sorted by "C":
+rows too many or lost, with enable_hashagg off or in a plan that sorts for want of work_mem (rv-a371-5, a372). Nothing is known of such a column, with one collation throughout or an int as well: a Sort bounded by a LIMIT leaves ties as they fall. The rows are sorted again, as main did. Which of two strings equal under a nondeterministic collation comes out follows the
+plan: a UNION's arms aren't merged where one's collation is converted (`converts_collation`), and an INTERSECT of a query with ORDER BY or LIMIT over a set operation counts that one's groups by its first query (`first_query_groups`). Test locale a371_union_of_constants.
+
+A VALUES column whose rows bring two collations of their own has none (`bind_values`, select_common_collation with none_ok): a set operation over it goes by its other query's. The conflict was handed on, and the set operation raised 42P21, or an ORDER BY or GROUP BY over a UNION ALL 42P22, where 18.6 and main answer. Open, as on main: where
+neither query has a collation we compare by the default and 18.6 raises 42P22. Test locale a371_values_of_two_collations.
+
+A merged SQL function's body stands under the call's collation, or under the mark that its arguments' collations conflict (`under_call`). Where the body is a column or a NULL there is nothing to compare: `u = two(c, u)` is `u IS NOT NULL` (`unmarked_body`), a strict operator over the NULL is NULL (`null_const`), also in a FULL
+JOIN's condition. They raised 42P22 or 0A000 since the body has its call's collation; 18.6 and main answer. In an IN list a value that reads a column as it is WRITTEN is compared by itself (`cols_read`), whatever is left of it: `w IN (one(NULL, i), 'zz', 'q')` compared the whole list under `i`'s collation and gave rows too many. A sub-select's column whose own inputs conflict, `n IN (SELECT two(u, c) FROM ..)`, is
+compared by the left operand's (`sublink_comparisons`); 18.6 fails for a plain IN where its plan makes those rows distinct first and the call isn't merged, we and main answer. Open: a strict operator over a merged call that gives NULL has a NULL without the call's collation (a FULL JOIN's condition, BETWEEN, CASE): false 42P22 and 0A000 where 18.6 folds it away; a folded NULL has to keep its call's collation for that. Test locale a371_merged_gives_back.
+
+### A made hash operator class's function is called under the partition key's collation (a371-124)
+
+`FUNCTION 2` of a made class for a hash partition key was called under the database's default collation (FunctionCall2Coll takes `partcollation`), and `hashbpchar(extended)` ignored any collation: under a nondeterministic one equal values lay in different partitions, `=` pruned
+to one of them and lost rows, and a unique index let equal values in. `partition::hash_collation` names the collation, `Binder::hash_call` and satisfies_hash_partition call under it. A key by its type's own class was right. The upgrade to index key format 9 (catalog format 11) looks at
+every row of such a table, and of every one whose class has a user's function, whatever its key's collation: a body may name one (`partition::rehashed_by_class`): one with misplaced rows is named in the log, stays in `partition_old_order` (nothing is pruned, new rows go by the old call) until it is loaded from its dump; its unique indexes go on taking equal values in different
+partitions, and a partition detached from one whose function's body names a collation can't be attached again (23514: its rows aren't where the function says now). From format 8 only that is looked at, and the indexes over an expression that calls a user's function or a built-in by name (`Engine::asks_function`: hashbpchar gives other values). Tests: locale a371_hash_class_collation, index_key_format `hash_partitions_by_a_made_class_are_looked_at`.
+every row of such a table (`partition::rehashed_by_class`): one with misplaced rows is named in the log, stays in `partition_old_order` (nothing is pruned, new rows go by the old call) until it is loaded from its dump; its unique indexes go on taking equal values in different
+partitions. From format 8 only that is looked at, and the indexes over an expression that calls a user's function or a built-in by name (`Engine::asks_function`: hashbpchar gives other values). Tests: locale a371_hash_class_collation, index_key_format `hash_partitions_by_a_made_class_are_looked_at`.
+
+### What comes to compare two strings without a collation fails, and only then (a371-122)
+
+Where the collations of a comparison's inputs conflict 18.6 raises 42P22 as it compares (or hashes, or sets up a sort), and nothing before. These answered instead, by the bytes or the database's default: `array_position(s)`, `array_remove`, `array_replace`, `array_sort`,
+`string_to_array/_table`, `width_bucket` over an array, `arraycontains` and its kin by name, `hashtext`, `hashbpchar`, `hash_array`, `substring(s FROM re)` (`binder::expr::UNLESS`: a built-in, and whether it compares for these arguments), a user's `LANGUAGE internal` function in FROM or
+SECURITY DEFINER (`passed_collation`: `NO_COLLATION`), EXISTS and a scalar sub-select run hashed, `= ANY (ARRAY(SELECT ..))`, a recursive UNION. `replace` and `split_part` failed for an empty string, which 18.6 doesn't look at. A function's column in FROM has the collation its
+arguments derive also for `unnest(a, b)`, and none where they conflict (`lone_col_collation`): it had the default. An ARRAY(SELECT ..) has its column's: `x = ANY (ARRAY(SELECT d))` went by the default, and found other rows. Test locale a371_no_collation_fails.
+Open: a correlated EXISTS that 18.6 runs hashed says "string hashing" there, here "string comparison". Four queries (390018/27, 392004/55, 512017/75, 512030/46) 18.6 refuses while planning, by its statistics; two (392000/31, 511001/6) check two conditions in another order.
+
+**EXECUTE on what stored expressions call** (a369-0f, 2026-12-27). A CHECK, a default, a domain, an index, a partition key and a trigger's WHEN run their
+functions with the rights of whoever writes, and EXECUTE on them is asked for. (Generated columns, policies and casts did.)
+- `TableRules`, `BoundIndex`, `BoundTrigger`, `PartLevel` and `PartRouter` carry the functions they call (`plan::Calls`, None for none: a write without a
+  user's functions compares one pointer). `perms::may_compute` asks before an expression is first computed and remembers it for the session, the
+  catalog's version and the user.
+- When, as 18.6: with the first row a CHECK, an index's expression, a partition key, a WHEN; as the statement starts, rows or not, a default that is used
+  and a domain (`note_column_calls`, in the statement's own rights); COPY a domain with its first value.
+- As whom: the current role, through a view too; DDL and maintenance the table's owner (index builds, ANALYZE), or whoever rewrites the table. ADD CHECK,
+  ADD COLUMN, ATTACH, VALIDATE and a partial index ask before they look for a row, a domain's CHECK too. What only defines asks nothing.
+- Open: a CHECK, a domain's CHECK or a rule's condition over an SQL function whose body names a schema its maker can't use is refused as it is made;
+  a partition key's operator class outside pg_catalog and an identity's sequence are shown without
+  their schema; EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
+- A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`).
+- The body of a function the current user may not run (`Binder::refused`) isn't read (`bind_user_body`, which every way to a body goes through): its call is a
+  `PlCall` in any language, and that asks as it runs (`PlCall::refused`, `FnShow::refused`), so that a kept plan runs for who may. Binding the body and only
+  keeping it from running was not enough: an estimate, a literal in it, its record type ran what it calls. A C function, or a built-in under a name of the
+  user's, is `closed` (`Binder::close_refused`, before anything is made of it) and asks
+  wherever it runs, held by a call or as the operator of an ANY, IN, NULLIF, IS DISTINCT FROM. The code of a function is private to sql/func (`Code`): `FuncDef::run` asks, then runs it,
+  `FuncDef::kernel` gives none for a closed one, so that something faster never takes its place. Don't make a third way to it. Whoever binds an expression to run it by itself has to call
+  `check_perms` first: that is when 18.6 asks.
+- That holds in a statement that is only analyzed too (`unplanned`: a view's, PREPARE's, a table's without data, one of the extended protocol): `refused` answered no
+  there, because nothing runs in an analysis, and a constant FROM call did. A new place that evaluates while binding has to look at `unplanned`. `refused` still
+  answers no for text that is only shown, for dependencies, and for what the engine calls itself. Golden `a369_execute_analyzed`.
+- A domain's constraints carry what they call (`DomainCoerce::calls`) and ask before the first value, wherever one is made: PL/pgSQL's variables, JSON, input
+  functions, a foreign key's action. An UPDATE looks at the
+  domains of the columns it sets, of generated ones and of what a BEFORE trigger changed; an INSERT at a trigger's changes too (`a369_domain_stored`). ALTER COLUMN TYPE asks whoever alters, before a row is read.
+- An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`), those for a moving frame where one moves (`window::moves`). Built-in
+  aggregates and window functions are asked for as well.
+- An upgrade computes them again as the owner, who may have lost the right since: `perms::upgrade_runs` lets its session run a function that can do nothing its
+  caller couldn't (SQL or PL/pgSQL, not SECURITY DEFINER; an extension's own that isn't VOLATILE). Any other is asked for, at any depth, and what needs it is left
+  INVALID or NOT VALID and reported: an upgrade comes with every format, and someone could wait for one. Don't widen it.
+- A value that is of a domain by its declared type isn't checked again where it is stored, so whatever declares one has checked it (`declared_domain`, `OutCol::domain`): a
+  function's result where it gives it (`result_domain`, `sql_result`, plpgsql's `result_check`), a polymorphic aggregate's functions and initial value (`user_agg`), lead's and lag's default. A new thing
+  that declares a domain without checking stores bad values. Goldens `a369_domain_rows_returned`, `a369_domain_new_tables`. An SQL function that returns a domain over a composite gives one row, not columns, or fails, as in 18.6.
+- Logical apply asks for a default's and a generated column's functions as the table's owner (`apply_rows::may_fill`): its rules are bound before the switch.
+- What planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL) isn't asked for, if it is a PL/pgSQL or SQL
+  function called by its name: such a call runs as a `PlCall` or not at all, and that asks. They are looked for in the finished plan (`binder/reached.rs`; `Perms::refused`,
+  `Perms::needed`), or in the expressions that are run by themselves (`Perms::expressions`). **Never relax this for an operator's function, a C function or a renamed
+  built-in** (stricter than 18.6 where one is planned away, and in a merge join, where 18.6 asks for none): the engine compares the keys of a hash or merge join, reads
+  an index and sends a clause to a foreign server without calling it, and the plan may have the keys only, so that neither a node nor the walk asks. Golden `a369_execute_joins`.
+- Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
+  (`bind_call` binds without planning), and a prepared statement somebody else ran first
+  doesn't keep a function's value for who may not run it.
+- Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
+  row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
+  one column gives that column where 18.6 uses a made cast to the composite.
+- Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.36, a built-in CHECK 30.81 / 30.89, a user's functions in CHECK, DEFAULT and
+  index 80.40 / 84.10, a domain whose check calls one 69.61 / 72.99. The asking is about 1,200 instructions a function and row (`perms::may_not_run`).
+Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.
+
+## A NOT EXISTS over a join checks all its conditions (agent 365, cand/a365-84, 2026-12-28)
+
+A NOT EXISTS pulled up as an anti join has its written equalities put back where its level had replaced them by comparisons with the outer value (`anti_written`, binder/sublink.rs), unless its FROM list still has them. What it still has was read from every join of it, a semi or anti join's own clauses included. Such a join gives its left side's columns only, so over the FROM list's row its right side's numbers are those of the item next to it: `x.k = y.k` of a view's EXISTS stood for `x.k = t.k`, and the condition between the view and `t` was checked nowhere. Only what holds for every row counts now: inner joins' clauses, and those below an outer, semi or anti join's kept side.
+- Open, older: such a NOT EXISTS stays a SubPlan where 18.6 joins it when the outer value has reached the view's own EXISTS (`Filter: (o.k = y.k)` on its right side; `sub_join` gives up there). The rows are right, the time isn't.
+Golden a365_not_exists_joins.
+
+## Writes into parts of a column's parts compute each value once (agent 365, cand/a365-97, 2026-12-29)
+
+`INSERT INTO t (n.p.x, n.p.y) VALUES (f(), g())` called f twice, and stored its second value: the part `n.p` that `n.p.y` is written into was spelled out as an expression (a field of all that is written into `n` so far), beside that very expression as the base. Three parts deep the first call ran seven times. INSERT, UPDATE, ON CONFLICT and MERGE alike, and a function in a subscript of an element whose field is written.
+
+- `assign_path` gives a nested write `Expr::CaseTest` for what it changes, as transformAssignmentIndirection does, and `Expr::Assign` sets it to the part's old value (`reads_old`). The base is computed once. Nothing may build a nested write with a copy of its base.
+- An assignment's subscripts are computed before its value now, and a NULL one is refused before it (ExecInitSubscriptingRef's order).
+Golden a365_parts_once.
+
+## A partitioned table in EXISTS, joined to another item first (agent 365, cand/a365-85, 2026-12-28)
+
+`pw_rel_path` joins a relation's items as inner joins, partition by partition. It left out relations with items of both sides of a semi join, not those that join its right side to an item that isn't on its left one, which are only legal with that side made unique (`create_unique_path`): with `enable_partitionwise_join` on, an outer row came once for each match. Such a relation has no partitionwise path now; 18.6 has one, with each partition made unique, so its plan differs there and the rows don't.
+Golden a365_partitionwise_semi.
+
+A row compared with a sub-select that reads nothing of the query, `(1, n) < (SELECT 1, c FROM b ..)`, reads the sub-select's columns as fields of a record: each has its column's collation (`sub_field_colls`). They had the database's, on main too: other rows, and an answer where 18.6 finds no common collation (42P22). With a column of the query in it the
+sub-select went by `sublink_comparisons`, which had it right (rv-a371-5). Test locale a371_row_and_sub_select.

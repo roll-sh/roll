@@ -30,12 +30,13 @@
 //! `system.clients` / `system_views.clients`: driver, STARTUP options, role, keyspace, request
 //! count, TLS and shard.
 
+use roll_sign_in::Place;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -56,7 +57,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use crate::convert::{self, MetadataRule};
 use crate::directory::{Directory, Lease, Loaded, Metrics, Presented, ServerSettings};
 use crate::fleet::Placement;
-use crate::node::DbSpec;
+use crate::node::{DbSpec, LAST_STATEMENTS};
 
 /// The largest message until a connection has its database (a token is far shorter), and so many of them.
 const BEFORE_LOGIN: usize = 64 << 10;
@@ -94,6 +95,41 @@ pub struct Accepted {
 /// database; when the SASL user did, once its AUTH_RESPONSE arrives (this node answered OPTIONS
 /// and STARTUP, and the owner gets everything the client sent).
 pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>) {
+    serve_signing(io, accepted, dir, None).await
+}
+
+/// [`serve`], for a client that has a `place` among those that haven't signed in: its connection ends if that is lost.
+pub async fn serve_placed(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>, place: Place) {
+    let peer = accepted.peer;
+    tokio::select! {
+        biased;
+        () = serve_signing(io, accepted, dir, Some(place.clone())) => {}
+        () = place.lost() => tracing::debug!(%peer, "nosql: a client that hadn't signed in lost its place"),
+    }
+}
+
+/// The writer has a task of its own, which ends with a connection that lost its place, whoever ends that.
+struct WithItsPlace {
+    place: Option<Place>,
+    writer: tokio::task::AbortHandle,
+}
+
+impl Drop for WithItsPlace {
+    fn drop(&mut self) {
+        if self.place.as_ref().is_some_and(Place::is_lost) {
+            self.writer.abort();
+        }
+    }
+}
+
+async fn serve_signing(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>, place: Option<Place>) {
+    // It's signed in, or the database's owner signs it in and gives it a place there.
+    let signed_in = || {
+        if let Some(p) = &place {
+            p.signed_in();
+        }
+    };
+    let waits = place.as_ref().map(Place::waits_for_us);
     let settings = dir.settings().clone();
     // (The driver reconnects, as for one that moves.)
     let Ok(target) = dir.route_sni(accepted.sni.as_deref()).await else { return };
@@ -102,11 +138,15 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
     {
         match dir.placement(t).await {
             Placement::Here => {}
-            Placement::Owner(node) => return dir.hand_over(node, t.clone(), io, &accepted, Bytes::new(), 0).await,
+            Placement::Owner(node) => {
+                signed_in();
+                return dir.hand_over(node, t.clone(), io, &accepted, Bytes::new(), 0).await;
+            }
             // The driver reconnects (to whichever node; the move will have finished).
             Placement::Moving => return,
         }
     }
+    drop(waits);
     let presented = target.as_deref().map(Presented::of).unwrap_or_else(|| Presented::unrouted(settings.dialect));
     let counters = Arc::new(IoCounters::default());
     if target.is_none() && dir.hands_over() {
@@ -116,8 +156,10 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
     let limits = Limits { max_before_login: Some(BEFORE_LOGIN), ..Limits::of(presented.dialect) };
     let reader = FramedRead::new(r, ServerDecoder::with_limits(presented.dialect, limits));
     let writer = FramedWrite::new(w, ServerEncoder::with_limits(limits));
-    let (tx, rx) = mpsc::channel(settings.write_queue.max(1));
+    // (Never full while a client's time stands still: an answer is up to three of these.)
+    let (tx, rx) = mpsc::channel(settings.write_queue.max(4 * roll_sign_in::ANSWERS as usize));
     let mut writer = tokio::spawn(write_loop(writer, rx));
+    let _ends = WithItsPlace { place: place.clone(), writer: writer.abort_handle() };
     let mut c = Connection {
         shard: shard_for(&accepted, presented.shards),
         dir,
@@ -142,10 +184,12 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
         answered: 0,
         answered_at_startup: None,
         handover: None,
+        place: place.clone(),
         settings,
     };
     let kicked = c.run().await;
     if let Some((node, spec)) = c.handover.take() {
+        signed_in();
         let skip = c.answered;
         let Connection { reader, tx, dir, accepted, counters, .. } = c;
         // The writer sends what it has (STARTUP's answer) and gives the stream back.
@@ -156,20 +200,56 @@ pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>)
         let io = reader.into_inner().unsplit(w.into_inner());
         return dir.hand_over(node, spec, io.inner, &accepted, first, skip).await;
     }
-    drop(c);
     if kicked {
-        // Answers already running get a moment to go out (a database moving away waits for
-        // its requests); then the connection closes.
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await.is_err() {
-            writer.abort();
-        }
-        return;
+        let lease = c.shared.as_ref().map(|s| s.lease.another());
+        let (requests, all, counters) = (c.permits.clone(), c.settings.max_in_flight.max(1), c.counters.clone());
+        drop(c);
+        return last_answers(writer, &requests, all, lease, &counters).await;
     }
+    drop(c);
     // Let in-flight requests answer and the queue drain (bounded: a client that stopped
     // reading doesn't hold the task forever).
-    if tokio::time::timeout(std::time::Duration::from_secs(30), &mut writer).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(30), &mut writer).await.is_err() {
         writer.abort();
     }
+}
+
+/// So long the answers of a connection that its database ends keep that here until they are written, and so long its client may take
+/// none of them although some wait for it.
+const GOODBYE: Duration = Duration::from_secs(1);
+/// And so long it all may take, however slowly the client reads.
+const LAST_GOODBYE: Duration = Duration::from_secs(30);
+
+/// The database has ended the connection, which reads nothing any more. What runs of it (`all` of `requests` are free after that) is still
+/// answered, for as long as the database waits for that, and `lease` keeps it here until the answers are written: this node may be gone
+/// soon after it. A client that doesn't take them holds the database up for a moment only. If it has all that ran by then, it has the rest
+/// without it.
+async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, requests: &Semaphore, all: usize, lease: Option<Lease>, counters: &IoCounters) {
+    // Each request that runs has the database too, also while its answer finds no place in the queue: they end with the writer.
+    let done = async {
+        tokio::select! {
+            r = tokio::time::timeout(LAST_STATEMENTS, requests.acquire_many(all as u32)) => r.is_ok(),
+            () = counters.nothing_taken() => false,
+        }
+    };
+    let done = tokio::select! {
+        biased;
+        _ = &mut writer => return,
+        done = done => done,
+    };
+    if !done {
+        return writer.abort();
+    }
+    if tokio::time::timeout(GOODBYE, &mut writer).await.is_ok() {
+        return;
+    }
+    drop(lease);
+    tokio::select! {
+        _ = &mut writer => return,
+        () = counters.nothing_taken() => {}
+        () = tokio::time::sleep(LAST_GOODBYE) => {}
+    }
+    writer.abort();
 }
 
 static ROUND_ROBIN: AtomicU32 = AtomicU32::new(0);
@@ -324,6 +404,8 @@ struct Connection {
     /// The node serving the database the SASL user named, and the database: the connection is
     /// handed to it ([`crate::fleet`]).
     handover: Option<(String, Arc<DbSpec>)>,
+    /// Until the client has signed in ([`serve_placed`]).
+    place: Option<Place>,
 }
 
 /// The task pushing events to the connection; stopped with it.
@@ -388,7 +470,7 @@ impl Connection {
                 biased;
                 _ = wait_kicked(&mut self.kicked) => return true,
                 _ = wait_transport_off(&mut self.transport) => return true,
-                _ = tokio::time::sleep_until(deadline), if self.stage != Stage::Ready => return false,
+                _ = tokio::time::sleep_until(deadline), if self.stage != Stage::Ready && self.place.is_none() => return false,
                 _ = self.tx.closed() => return false,
                 item = self.reader.next() => item,
             };
@@ -407,6 +489,8 @@ impl Connection {
                     }
                 }
                 Inbound::Frame(f) => {
+                    // (Its answers are sent by the writer: a client that takes none doesn't wait for us.)
+                    let _waits = self.place.as_ref().map(Place::waits_for_us);
                     if !self.frame(f).await {
                         return self.kicked.as_ref().is_some_and(|k| *k.rx.borrow());
                     }
@@ -653,6 +737,9 @@ impl Connection {
         }));
         self.stage = Stage::Ready;
         self.reader.decoder_mut().logged_in();
+        if let Some(p) = self.place.take() {
+            p.signed_in();
+        }
     }
 
     /// The token of an AUTH_SUCCESS the server answers itself: ScyllaDB sends empty bytes,
@@ -1116,6 +1203,10 @@ struct IoCounters {
     metrics: OnceLock<Arc<Metrics>>,
     pending_in: AtomicU64,
     pending_out: AtomicU64,
+    /// All that was written to the client.
+    written: AtomicU64,
+    /// Something waits for the client to take it.
+    waits: AtomicBool,
     /// What the client sent while the connection is unrouted and may be handed to another
     /// node ([`crate::fleet`]); dropped once routed, or if it grows past [`MAX_RECORDED`].
     recording: Mutex<Option<Vec<u8>>>,
@@ -1125,6 +1216,18 @@ struct IoCounters {
 const MAX_RECORDED: usize = 64 << 10;
 
 impl IoCounters {
+    /// Resolves once something has waited for the client for [`GOODBYE`], and it took nothing at all meanwhile.
+    async fn nothing_taken(&self) {
+        let (mut had, mut since) = (self.written.load(Ordering::Relaxed), Instant::now());
+        while since.elapsed() < GOODBYE {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let has = self.written.load(Ordering::Relaxed);
+            if has != had || !self.waits.load(Ordering::Relaxed) {
+                (had, since) = (has, Instant::now());
+            }
+        }
+    }
+
     fn add(&self, n: usize, inbound: bool) {
         match self.metrics.get() {
             Some(m) => Metrics::add(if inbound { &m.bytes_in } else { &m.bytes_out }, n as u64),
@@ -1171,14 +1274,18 @@ impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
 impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.counters.waits.store(r.is_pending(), Ordering::Relaxed);
         if let Poll::Ready(Ok(n)) = &r {
             self.counters.add(*n, false);
+            self.counters.written.fetch_add(*n as u64, Ordering::Relaxed);
         }
         r
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let r = Pin::new(&mut self.inner).poll_flush(cx);
+        self.counters.waits.store(r.is_pending(), Ordering::Relaxed);
+        r
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

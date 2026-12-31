@@ -22,6 +22,7 @@ use axum::http::{HeaderMap, Uri, header};
 use pg_storage::StorageConfig;
 use roll_edge::certs::{CertManager, Singleton};
 use roll_edge::http::{HttpsConfig, Routes, Target, Upstream};
+use roll_edge::leaving::Ends;
 use roll_edge::listener::{self, ListenOptions};
 use roll_edge::{CertStore, Drain, Host, Hostnames};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -333,9 +334,9 @@ impl Edge {
         // Under the supervisor the sockets are shared with the process this one takes over
         // from: it takes nothing until it has a certificate to serve.
         let opts = ListenOptions { proxy_protocol: e.proxy_protocol, until_serving: crate::listen::supervised(), ..Default::default() };
-        // Redis asks and waits: the edge knows best when a client can go. (Not Kafka's and CQL's clients, which have several requests on
-        // a connection at once.)
-        let carried = ListenOptions { between_commands: true, ..opts };
+        // Redis asks and waits: the edge knows best when a client can go. Kafka's and CQL's clients have several requests on a connection at
+        // once: there the owner does, once it reads the end.
+        let (carried, several) = (ListenOptions { ends: Ends::Quiet, ..opts }, ListenOptions { ends: Ends::Several, ..opts });
         let plain = roll_edge::tls::server_config(store.clone(), &[]);
 
         let mut served: Vec<Served> = vec![];
@@ -390,6 +391,7 @@ impl Edge {
         if let Some(pg) = &p.pg {
             let l = bind(e.pg_listen).await?;
             let tls = roll_edge::tls::server_config(store.clone(), &[roll_edge::pg::ALPN]);
+            let opts = ListenOptions { signs_in: Some(Duration::from_secs(20)), places: roll_sign_in::MANY, ..opts };
             served.push(io(roll_edge::pg::serve(l, tls, opts, drain.clone(), hosts.clone(), pg.clone())));
         }
         // Redis: the server name picks the database (in a cluster, spliced to its owner right
@@ -397,9 +399,11 @@ impl Edge {
         if let Some(r) = p.redis {
             let l = bind(e.redis_listen).await?;
             let front = r.front.clone();
-            served.push(io(listener::serve_tls(l, plain.clone(), carried, drain.clone(), move |tls, a| {
+            let opts = ListenOptions { signs_in: Some(redis_control::cluster::SIGNS_IN), places: roll_sign_in::MANY, ..carried };
+            served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
+                let place = tls.place();
                 let fd = { use std::os::fd::AsRawFd; tls.get_ref().get_ref().0.as_raw_fd() as i64 };
-                front.clone().serve(redis_server::conn::Fixed(tls), a.peer, a.local, a.sni, fd)
+                front.clone().serve(redis_server::conn::Fixed(tls), a.peer, a.local, a.sni, fd, place)
             })));
         }
         // roll mysql: MySQL's protocol starts in the clear and turns to TLS, whose server name
@@ -418,7 +422,7 @@ impl Edge {
         if let Some(b) = &p.streams {
             let l = bind(e.kafka_listen).await?;
             let b = b.clone();
-            served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
+            served.push(io(listener::serve_tls(l, plain.clone(), several, drain.clone(), move |tls, a| {
                 let advertised = a.sni.clone().map(|s| (s, a.local.port()));
                 stream_broker::server::serve_connection(b.clone(), tls, a.peer, true, advertised)
             })));
@@ -427,10 +431,18 @@ impl Edge {
         if let Some(n) = p.nosql {
             let l = bind(e.nosql_listen).await?;
             let dir: Arc<dyn nosql_server::Directory> = n.control.node.clone();
+            let opts = ListenOptions { signs_in: Some(nosql_control::cluster::SIGNS_IN), ..several };
             served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
+                let place = tls.place();
                 let details = nosql_server::net::tls_details(tls.get_ref().get_ref().1);
                 let accepted = nosql_server::conn::Accepted { peer: a.peer, sni: a.sni, shard_aware: false, tls: details, certificate: None };
-                nosql_server::conn::serve(Box::new(tls), accepted, dir.clone())
+                let dir = dir.clone();
+                async move {
+                    match place {
+                        Some(place) => nosql_server::conn::serve_placed(Box::new(tls), accepted, dir, place).await,
+                        None => nosql_server::conn::serve(Box::new(tls), accepted, dir).await,
+                    }
+                }
             })));
         }
         if let Some(q) = p.queues {
@@ -646,13 +658,14 @@ fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, databases: bool, jobs: Opt
 
 async fn queue_listeners(e: &EdgeArgs, q: &crate::queues::Queues, plain: &Arc<tokio_rustls::rustls::ServerConfig>, opts: ListenOptions, drain: &Drain) -> anyhow::Result<Vec<Served>> {
     let mut out: Vec<Served> = vec![];
+    let opts = ListenOptions { signs_in: Some(Duration::from_secs(30)), ..opts };
     let l = bind(e.amqps_listen).await?;
     let b = q.broker.clone();
     let amqp10 = mq_amqp10::handoff(mq_amqp10::Config { listen: e.amqps_listen, ..Default::default() });
     out.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
-        let (b, amqp10) = (b.clone(), amqp10.clone());
+        let (b, amqp10, signed_in) = (b.clone(), amqp10.clone(), signs_in(tls.place()));
         async move {
-            if let Err(err) = mq_amqp::serve_connection(b, tls, a.peer, a.local, true, Some(amqp10)).await {
+            if let Err(err) = mq_amqp::serve_client(b, tls, a.peer, a.local, true, Some(amqp10), Box::new(signed_in)).await {
                 tracing::debug!(peer = %a.peer, error = %err, "edge: amqps connection ended");
             }
         }
@@ -660,9 +673,9 @@ async fn queue_listeners(e: &EdgeArgs, q: &crate::queues::Queues, plain: &Arc<to
     let l = bind(e.mqtts_listen).await?;
     let (b, cfg) = (q.broker.clone(), Arc::new(mq_mqtt::Config { listen: e.mqtts_listen, ..Default::default() }));
     out.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
-        let (b, cfg) = (b.clone(), cfg.clone());
+        let (b, cfg, signed_in) = (b.clone(), cfg.clone(), signs_in(tls.place()));
         async move {
-            if let Err(err) = mq_mqtt::serve_connection(b, tls, a.peer, a.local, true, cfg).await {
+            if let Err(err) = mq_mqtt::serve_client(b, tls, a.peer, a.local, true, cfg, signed_in).await {
                 tracing::debug!(peer = %a.peer, error = %err, "edge: mqtts connection ended");
             }
         }
@@ -670,9 +683,9 @@ async fn queue_listeners(e: &EdgeArgs, q: &crate::queues::Queues, plain: &Arc<to
     let l = bind(e.stomps_listen).await?;
     let (b, cfg) = (q.broker.clone(), Arc::new(mq_stomp::Config { listen: e.stomps_listen, ..Default::default() }));
     out.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
-        let (b, cfg) = (b.clone(), cfg.clone());
+        let (b, cfg, signed_in) = (b.clone(), cfg.clone(), signs_in(tls.place()));
         async move {
-            if let Err(err) = mq_stomp::serve_connection(b, tls, a.peer, a.local, true, cfg).await {
+            if let Err(err) = mq_stomp::serve_client(b, tls, a.peer, a.local, true, cfg, signed_in).await {
                 tracing::debug!(peer = %a.peer, error = %err, "edge: stomp TLS connection ended");
             }
         }
@@ -684,15 +697,24 @@ async fn queue_listeners(e: &EdgeArgs, q: &crate::queues::Queues, plain: &Arc<to
     let stream = q.stream.clone();
     let unnamed = format!("{}.{}", mq_control::host_label("/"), e.hostnames().product_domain("mq"));
     out.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
-        let stream = stream.clone();
+        let (stream, signed_in) = (stream.clone(), signs_in(tls.place()));
         let advertised = (a.sni.clone().unwrap_or_else(|| unnamed.clone()), a.local.port());
         async move {
-            if let Err(err) = stream.serve_connection(tls, a.peer, a.local, true, Some(advertised)).await {
+            if let Err(err) = stream.serve_client(tls, a.peer, a.local, true, Some(advertised), signed_in).await {
                 tracing::debug!(peer = %a.peer, error = %err, "edge: stream TLS connection ended");
             }
         }
     })));
     Ok(out)
+}
+
+/// What a protocol calls once it knows its client's user: the `place` is given back.
+fn signs_in(place: Option<roll_sign_in::Place>) -> impl FnOnce() + Send + 'static {
+    move || {
+        if let Some(p) = place {
+            p.signed_in();
+        }
+    }
 }
 
 /// The HTTPS listener's table: hostname → router or upstream.

@@ -11,6 +11,7 @@ use redis_engine::commands::replication::ServerAction;
 use redis_engine::commands::scripting::{LdbIo, LdbMode};
 use redis_engine::{Client, Outcome, Reply, Sink};
 use redis_proto::{Limits, parse_request};
+use roll_sign_in::Place;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -115,6 +116,8 @@ pub struct Conn {
     unmovable: bool,
     /// The database's connection limits as last seen (generation + 1, 0: none yet).
     limits: std::cell::Cell<(u64, redis_engine::hub::ConnLimits)>,
+    /// Until the client has signed in ([`serve_placed`]).
+    place: Option<Place>,
 }
 
 pub async fn serve<S>(stream: S, peer: SocketAddr, local: SocketAddr, dir: Arc<dyn Directory>, fd: i64)
@@ -126,7 +129,27 @@ where
 
 /// Serve a connection; `sni` is the TLS server name the client asked for (database routing) and
 /// `fd` the socket's descriptor (-1 if none), shown by CLIENT LIST.
-pub async fn serve_with<S>(mut stream: S, peer: SocketAddr, local: SocketAddr, dir: Arc<dyn Directory>, sni: Option<String>, fd: i64)
+pub async fn serve_with<S>(stream: S, peer: SocketAddr, local: SocketAddr, dir: Arc<dyn Directory>, sni: Option<String>, fd: i64)
+where
+    S: Portable,
+{
+    serve_placed(stream, peer, local, dir, sni, fd, None).await
+}
+
+/// [`serve_with`], for a client that has a `place` among those that haven't signed in: its connection ends if that is lost.
+pub async fn serve_placed<S>(stream: S, peer: SocketAddr, local: SocketAddr, dir: Arc<dyn Directory>, sni: Option<String>, fd: i64, place: Option<Place>)
+where
+    S: Portable,
+{
+    let Some(its) = place.clone() else { return serve_signing(stream, peer, local, dir, sni, fd, None).await };
+    tokio::select! {
+        biased;
+        () = serve_signing(stream, peer, local, dir, sni, fd, place) => {}
+        () = its.lost() => tracing::debug!(%peer, "redis: a client that hadn't signed in lost its place"),
+    }
+}
+
+async fn serve_signing<S>(mut stream: S, peer: SocketAddr, local: SocketAddr, dir: Arc<dyn Directory>, sni: Option<String>, fd: i64, place: Option<Place>)
 where
     S: Portable,
 {
@@ -151,6 +174,9 @@ where
     }
     client.authenticated = session.is_some();
     if let Some(s) = &session {
+        if let Some(p) = &place {
+            p.signed_in();
+        }
         client.user = s.user.clone();
         s.user.watch(client.id, client.sink.as_ref().unwrap());
         s.db.io.accepted.fetch_add(1, Ordering::Relaxed);
@@ -181,6 +207,7 @@ where
         qb_want: 0,
         unmovable: false,
         limits: Default::default(),
+        place,
     };
     run(Parked { conn, stream, inbuf: BytesMut::new(), rx }).await
 }
@@ -506,6 +533,7 @@ impl Conn {
             qb_want: 0,
             unmovable: false,
             limits: Default::default(),
+            place: None,
         }
     }
 }
@@ -1576,8 +1604,11 @@ impl Conn {
             1 => return Reply::Error(format!("ERR wrong number of arguments for '{}' command", redis_proto::escape(&args[0]).to_ascii_lowercase())),
             _ => return Reply::Error("ERR syntax error".into()),
         };
-        let req = AuthRequest { user: user.map(|u| &u[..]), password: pass, sni: self.sni.as_deref(), client: Some(&self.client), command: &args[0] };
-        match self.dir.authenticate(req).await {
+        let req = AuthRequest { user: user.map(|u| &u[..]), password: pass, sni: self.sni.as_deref(), client: Some(&self.client), command: &args[0], place: self.place.as_ref() };
+        let waits = self.place.as_ref().map(Place::waits_for_us);
+        let answer = self.dir.authenticate(req).await;
+        drop(waits);
+        match answer {
             Ok(s) => {
                 if self.session.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.db, &s.db)) {
                     if !admit(&s.db) {
@@ -1600,6 +1631,9 @@ impl Conn {
                 s.user.watch(self.client.id, self.client.sink.as_ref().unwrap());
                 self.client.user = s.user.clone();
                 self.client.authenticated = true;
+                if let Some(p) = self.place.take() {
+                    p.signed_in();
+                }
                 register(&s.db, &self.client);
                 self.session = Some(s);
                 Reply::Ok

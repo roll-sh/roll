@@ -1,0 +1,81 @@
+> create database locale_a371b template template0 locale_provider icu icu_locale 'en-US' locale 'C'
+-- CREATE DATABASE
+
+> \c locale_a371b
+
+> create extension citext
+-- CREATE EXTENSION
+
+> create table t(k citext, k2 text collate "C", u citext collate "C", g int)
+-- CREATE TABLE
+
+> insert into t select v, v, v, i % 2 from unnest(array['_a','a','A','b','B','é','Z','ab']) with ordinality q(v, i)
+-- INSERT 0 8
+
+> select citext_smaller('Z','é'), citext_larger('Z','é'), 'é'::citext < 'Z'::citext, citext_lt('é','Z'), citext_cmp('é','Z'), citext_lt('é' collate "C",'Z')
+citext_smaller:user | citext_larger:user | ?column?:bool | citext_lt:bool | citext_cmp:int4 | citext_lt:bool
+é | Z | t | t | -1 | f
+-- SELECT 1
+
+> select min(k), max(k), min(u), max(u) from t
+min:user | max:user | min:user | max:user
+_a | Z | _a | é
+-- SELECT 1
+
+> select g, min(k), max(k) from t group by g order by g
+g:int4 | min:user | max:user
+0 | a | é
+1 | _a | Z
+-- SELECT 2
+
+> select max(k) over (order by g), g from t order by g, 1 limit 3
+max:user | g:int4
+é | 0
+é | 0
+é | 0
+-- SELECT 3
+
+> select max(k collate "C"), max(k2::citext) from t
+max:user | max:user
+é | é
+-- SELECT 1
+
+> create function gr(text, text) returns text language sql immutable as 'select greatest($1, $2)'
+-- CREATE FUNCTION
+
+> create aggregate mx(text) (sfunc = gr, stype = text)
+-- CREATE AGGREGATE
+
+> select mx(k2), mx(k::text), mx(k2 collate "en-x-icu"), mx(k::text collate "C") from t
+mx:text | mx:text | mx:text | mx:text
+é | Z | Z | é
+-- SELECT 1
+
+> create function gp(text, text) returns text language plpgsql immutable as 'begin if $1 is null or $2 > $1 then return $2; end if; return $1; end'
+-- CREATE FUNCTION
+
+> create aggregate mp(text) (sfunc = gp, stype = text)
+-- CREATE AGGREGATE
+
+> select mp(k2), mp(k::text), mp(k2 collate "en-x-icu"), mp(k::text collate "C") from t
+mp:text | mp:text | mp:text | mp:text
+é | Z | Z | é
+-- SELECT 1
+
+> select mp(k::text) over (order by g rows between 1 preceding and current row) from t
+mp:text
+A
+B
+B
+Z
+a
+b
+é
+é
+-- SELECT 8
+
+> \c postgres
+
+> drop database locale_a371b
+-- DROP DATABASE
+

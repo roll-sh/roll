@@ -1,0 +1,815 @@
+/* The home page's sections (page.tsx), in the page's order. */
+
+/* ── the first screen: what each bot would build, on the front of its box ── */
+.hn-seats {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 0.375rem;
+  padding-inline: 0.5rem;
+  clip-path: inset(-30% -30% 0);
+}
+.hn-seat {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.hn-box {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0.55rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  background: var(--panel);
+  color: var(--fg);
+  text-align: left;
+  transition: background-color 200ms, border-color 200ms;
+}
+.hn-box:hover {
+  background: var(--panel-2);
+}
+/* The one that's being built. */
+.hn-box:hover,
+.hn-box[aria-pressed="true"] {
+  border-color: var(--subtle);
+}
+.hn-line {
+  display: block;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.hn-line > * {
+  display: block;
+}
+.hn-line b {
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 500;
+}
+.hn-invite {
+  margin-bottom: 1.25rem;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: center;
+}
+.hn-invite b {
+  color: var(--fg);
+  font-weight: 500;
+}
+@media (min-width: 40rem) {
+  .hn-seats {
+    gap: 1rem;
+  }
+  .hn-seat {
+    flex: none;
+    width: 12.25rem;
+  }
+  .hn-box {
+    padding: 0.5rem 0.875rem;
+    border-radius: 12px 12px 0 0;
+  }
+  .hn-line {
+    font-size: 12px;
+  }
+  .hn-line b {
+    font-size: 13px;
+  }
+}
+@media (min-width: 80rem) {
+  .hn-seats {
+    gap: 1.5rem;
+  }
+  .hn-seat {
+    width: 15.5rem;
+  }
+  .hn-line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+  /* Beside the first box, and as high. */
+  .hn-invite {
+    position: absolute;
+    right: calc(50% + 27rem);
+    top: 7.6rem;
+    margin: 0;
+    font-size: 15px;
+    text-align: right;
+  }
+  .hn-invite > * {
+    display: block;
+  }
+}
+
+/* What was built, over the canvas of the dashboard and beside the bot's answer. */
+.hn-built {
+  position: absolute;
+  inset: 0.5rem;
+  z-index: 30;
+  transform-origin: 0 0;
+}
+.hn-site {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--fg) 14%, transparent), 0 24px 60px -12px rgb(0 0 0 / 60%);
+  container-type: inline-size;
+}
+.hn-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex: none;
+  height: 2.25rem;
+  padding-inline: 0.5rem;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.hn-bar p {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  flex: 1;
+  min-width: 0;
+  max-width: 22rem;
+  height: 1.5rem;
+  margin-inline: auto;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+  font-size: 12px;
+}
+.hn-bar button {
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 6px;
+  position: relative;
+}
+.hn-bar button::after {
+  content: "";
+  position: absolute;
+  inset: -0.6rem;
+}
+.hn-bar button:hover {
+  background: color-mix(in oklab, var(--fg) 10%, transparent);
+  color: var(--fg);
+}
+@media (min-width: 40rem) {
+  .hn-built {
+    inset: 9% auto auto 9%;
+    width: 60%;
+    height: auto;
+  }
+}
+@media (min-width: 64rem) {
+  .hn-built {
+    inset: 9.5% auto auto 11%;
+    width: 54%;
+  }
+}
+
+/* The live canvas, over the picture it goes on from. */
+.hn-live {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  opacity: 0;
+  pointer-events: none;
+}
+.hn-live[data-on] {
+  opacity: 1;
+  pointer-events: auto;
+  transition: opacity 300ms ease-out;
+}
+/* The websites. They're somebody's own, so the colours are theirs, the same in dark and light. */
+.hn-page {
+  --theirs: #1f3bd6;
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  background: #fff;
+  color: #16161a;
+}
+.hn-page button {
+  cursor: pointer;
+}
+.hn-page :is(button, input):focus-visible {
+  outline: 2px solid var(--theirs);
+  outline-offset: 2px;
+}
+.hn-shop {
+  --theirs: #1f3bd6;
+  display: flex;
+  flex-direction: column;
+}
+.hn-shop[data-lamp="1"] {
+  --theirs: #1f6b46;
+}
+.hn-photo {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #a5a29f;
+}
+.hn-photo img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 42%;
+  opacity: 0;
+  transition: opacity 250ms;
+}
+.hn-photo img[data-on] {
+  opacity: 1;
+}
+.hn-counter {
+  display: flex;
+  flex-direction: column;
+  padding: 1rem 1.1rem 1.1rem;
+}
+.hn-shop-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 500;
+}
+.hn-shop .hn-shop-top b {
+  margin: 0;
+  color: var(--theirs);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.07em;
+  line-height: 1;
+  transition: color 250ms;
+}
+.hn-shop-top sup {
+  font-size: 0.4em;
+}
+.hn-shop .hn-big {
+  margin-top: 0.9rem;
+}
+.hn-colors {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block: 0.9rem;
+  font-size: 14px;
+  font-weight: 500;
+}
+.hn-colors button {
+  position: relative;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 3px solid #fff;
+  border-radius: 99px;
+  background: #1f3bd6;
+  box-shadow: 0 0 0 1.5px #d5d5da;
+}
+.hn-colors button::after {
+  content: "";
+  position: absolute;
+  inset: -0.5rem -0.3rem;
+}
+.hn-colors button + button {
+  background: #1f6b46;
+}
+.hn-colors button[aria-pressed="true"] {
+  box-shadow: 0 0 0 1.5px #16161a;
+}
+.hn-buy {
+  height: 2.9rem;
+  border-radius: 10px;
+  background: var(--theirs);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  transition: background-color 250ms, scale 150ms;
+}
+.hn-buy:hover {
+  background: color-mix(in oklab, var(--theirs) 85%, black);
+}
+.hn-buy:active {
+  scale: 0.985;
+}
+.hn-page > div {
+  min-width: 0;
+}
+.hn-big {
+  font-size: clamp(2rem, 9cqi, 4rem);
+  font-weight: 600;
+  letter-spacing: -0.05em;
+  line-height: 0.98;
+  text-wrap: balance;
+}
+.hn-bakery,
+.hn-quiz {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.25rem;
+}
+.hn-page b {
+  display: block;
+  margin-bottom: 1rem;
+  font-size: 15px;
+  letter-spacing: -0.02em;
+}
+.hn-bakery {
+  --theirs: #a3401c;
+  background: #fff;
+  color: #2a1a10;
+}
+.hn-loaf {
+  width: min(60%, 11rem);
+  margin-block: 0.25rem 1rem;
+}
+.hn-bakery form {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+.hn-bakery input {
+  flex: 1;
+  min-width: 0;
+  height: 2.75rem;
+  padding-inline: 0.9rem;
+  border: 1.5px solid #2a1a10;
+  border-radius: 99px;
+  background: #fff;
+  font-size: 16px;
+}
+.hn-bakery input::placeholder {
+  color: #7c6a5c;
+}
+.hn-bakery form button {
+  height: 2.75rem;
+  padding-inline: 1.1rem;
+  border-radius: 99px;
+  background: var(--theirs);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.hn-bakery form button:hover {
+  background: #873214;
+}
+.hn-thanks {
+  display: flex;
+  align-items: center;
+  height: 2.75rem;
+  margin-top: 1.25rem;
+  font-size: 17px;
+  font-weight: 500;
+}
+.hn-names li,
+.hn-scores li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.9rem;
+  padding-block: 0.45rem;
+  font-size: 15px;
+}
+.hn-names li {
+  border-top: 1px solid #2a1a1026;
+}
+.hn-names span {
+  color: #7c6a5c;
+  font-variant-numeric: tabular-nums;
+}
+.hn-names .hn-you,
+.hn-names .hn-you span {
+  color: var(--theirs);
+  font-weight: 600;
+}
+.hn-quiz {
+  --theirs: #fff;
+  background: #17171a;
+  color: #fff;
+}
+.hn-quiz b {
+  color: #a9a9b2;
+}
+.hn-answers {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+.hn-answers button {
+  height: 3.1rem;
+  border-radius: 12px;
+  background: #fff;
+  color: #17171a;
+  font-size: 16px;
+  font-weight: 600;
+  transition: opacity 200ms, background-color 200ms;
+}
+.hn-answers button:enabled:hover {
+  background: #dcdce2;
+}
+.hn-answers button[data-is="right"] {
+  background: #63d38a;
+}
+.hn-answers button[data-is="wrong"] {
+  background: #ff8f8f;
+}
+.hn-answers button[data-is="other"] {
+  opacity: 0.35;
+}
+.hn-why {
+  min-height: 2.6rem;
+  margin-top: 0.75rem;
+  color: #d0d0d8;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.hn-scores li {
+  justify-content: space-between;
+  border-top: 1px solid #ffffff24;
+  font-variant-numeric: tabular-nums;
+}
+.hn-scores .hn-you {
+  color: #ffd84d;
+  font-weight: 600;
+}
+@container (max-width: 29.99rem) {
+  .hn-loaf {
+    width: 34%;
+    margin-block: 0 0.6rem;
+  }
+  .hn-page b {
+    margin-bottom: 0.6rem;
+  }
+  .hn-names li,
+  .hn-scores li {
+    padding-block: 0.3rem;
+    font-size: 14px;
+  }
+  .hn-bakery form,
+  .hn-thanks,
+  .hn-answers {
+    margin-top: 0.8rem;
+  }
+  .hn-answers button {
+    height: 2.75rem;
+  }
+  .hn-why {
+    min-height: 2.45rem;
+    margin-top: 0.5rem;
+  }
+  .hn-quiz {
+    padding-block: 1rem;
+  }
+  .hn-scores li[data-last] {
+    display: none;
+  }
+}
+@container (min-width: 30rem) {
+  .hn-page {
+    aspect-ratio: 960 / 680;
+  }
+  .hn-shop {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 56%;
+  }
+  .hn-photo {
+    order: 1;
+  }
+  .hn-counter {
+    padding: 5cqi;
+  }
+  .hn-shop .hn-shop-top b {
+    font-size: 4.4cqi;
+  }
+  .hn-shop .hn-big {
+    margin-top: auto;
+  }
+  .hn-colors {
+    margin-block: 1.4rem;
+  }
+  .hn-bakery,
+  .hn-quiz {
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    align-items: end;
+    gap: 6cqi;
+    padding: 5cqi;
+  }
+  .hn-page b {
+    margin-bottom: 2rem;
+  }
+  .hn-bakery b {
+    position: absolute;
+    top: 4.5cqi;
+    left: 5cqi;
+  }
+  .hn-loaf {
+    width: 42cqi;
+    margin: 0 0 3.5cqi -1cqi;
+  }
+}
+
+/* ── the products: a card for each, its thing standing large on the card's floor ── */
+/* ── the preview: preview.css ── */
+
+/* ── the night: crew-sides.css, with a clock between the bots ── */
+.hn-middle {
+  max-width: 34rem;
+}
+.hn-clock {
+  margin-top: 1.75rem;
+  font-size: clamp(5.5rem, 15vw, 12rem);
+  font-weight: 600;
+  letter-spacing: -0.07em;
+  line-height: 0.95;
+}
+.hn-clock time {
+  transition: color 400ms;
+}
+.hn-clock[data-bad] time {
+  color: var(--danger);
+}
+.hn-says {
+  min-height: 3.6rem;
+  margin: 1.25rem auto 0;
+  font-size: 18px;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+.hn-yes {
+  display: grid;
+  place-items: center;
+  height: 2.75rem;
+  margin-block: 0.75rem 1.5rem;
+}
+/* Off the head's inner corner, clear of its face. */
+.hn-night .crew-z {
+  top: calc(4% - var(--z) * 1.05rem);
+  left: calc(72% + var(--z) * 0.7rem);
+}
+.hn-night .crew-member:nth-child(even) .crew-z {
+  right: calc(72% + var(--z) * 0.7rem);
+  left: auto;
+}
+@media (min-width: 64rem) {
+  .hn-night .crew-member[data-side="left"] .crew-z {
+    right: auto;
+    left: calc(72% + var(--z) * 0.7rem);
+  }
+  .hn-night .crew-member[data-side="right"] .crew-z {
+    right: calc(72% + var(--z) * 0.7rem);
+    left: auto;
+  }
+}
+@media (min-width: 64rem) {
+  .hn-middle {
+    max-width: min(36rem, 42vw);
+  }
+  .hn-says {
+    font-size: 21px;
+    min-height: 4rem;
+  }
+}
+
+/* ── the price: a till's receipt, the same white paper in dark and light ── */
+.hn-till {
+  position: relative;
+  width: 100%;
+  max-width: 25rem;
+  margin-inline: auto;
+  padding-top: 6.4rem;
+}
+.hn-sitter {
+  position: absolute;
+  top: 0;
+  right: 2rem;
+  width: 7.5rem;
+  height: 7.5rem;
+}
+.hn-sitter .crew-z {
+  top: calc(20% - var(--z) * 1.15rem);
+  left: calc(94% + var(--z) * 0.7rem);
+}
+.hn-receipt {
+  position: relative;
+  padding: 1.6rem 1.5rem 2.1rem;
+  background: #fff;
+  color: #16161a;
+  /* The torn edge. */
+  mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% 100% / 14px 7px repeat-x, linear-gradient(#000 0 0) 0 0 / 100% calc(100% - 7px) no-repeat;
+}
+@media (prefers-color-scheme: light) {
+  .hn-till {
+    filter: drop-shadow(0 0 0.75px #000a) drop-shadow(0 14px 24px #0000001f);
+  }
+}
+.hn-receipt-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding-bottom: 1rem;
+  border-bottom: 1px dashed #16161a59;
+  font-size: 15px;
+}
+.hn-receipt-top b {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.hn-receipt-top span,
+.hn-row small {
+  color: #63636b;
+}
+.hn-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 0.85rem;
+  font-size: 15px;
+}
+.hn-row small {
+  display: block;
+  margin-top: 0.1rem;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.hn-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-top: 1.1rem;
+  padding-top: 1rem;
+  border-top: 1px dashed #16161a59;
+  font-weight: 600;
+}
+.hn-total dd {
+  font-size: 3.4rem;
+  letter-spacing: -0.06em;
+  line-height: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hn-receipt {
+    transition: clip-path 1100ms var(--ease-out-soft);
+    clip-path: inset(0 0 0 0);
+  }
+  .hn-till:not([data-in]) .hn-receipt {
+    clip-path: inset(0 0 70% 0);
+  }
+}
+@media (min-width: 64rem) {
+  .hn-till {
+    max-width: none;
+  }
+  .hn-receipt {
+    padding: 2.25rem 2.25rem 2.9rem;
+  }
+  .hn-receipt-top b {
+    font-size: 26px;
+  }
+  .hn-receipt-top,
+  .hn-row {
+    font-size: 19px;
+  }
+  .hn-row {
+    padding-top: 1.1rem;
+  }
+  .hn-row small {
+    font-size: 15px;
+  }
+  .hn-total {
+    font-size: 19px;
+  }
+  .hn-total dd {
+    font-size: 6.5rem;
+  }
+}
+.hn-counted {
+  padding-bottom: 3.5rem;
+}
+.hn-counted summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.75rem;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+  list-style: none;
+}
+.hn-counted summary::-webkit-details-marker {
+  display: none;
+}
+.hn-counted summary:hover {
+  color: var(--fg);
+}
+.hn-counted summary svg {
+  transition: rotate 200ms;
+}
+.hn-counted[open] summary svg {
+  rotate: 180deg;
+}
+
+/* ── the end: the crew waits in front of Horizon ── */
+.hn-end {
+  padding-bottom: 25rem;
+}
+.hn-scape {
+  position: absolute;
+  inset: auto 0 0;
+  height: 27rem;
+  mask-image: linear-gradient(to bottom, transparent, black 45%);
+}
+.hn-wish {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: 42rem;
+  margin: 2.25rem auto 0;
+  padding: 0.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 18px;
+  background: var(--panel);
+}
+.hn-wish:focus-within {
+  border-color: var(--subtle);
+}
+.hn-wish-field {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 1;
+  min-width: 0;
+  height: 3rem;
+  padding-inline: 0.9rem 0.5rem;
+  font-size: 17px;
+  cursor: text;
+}
+.hn-wish-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  background: none;
+  font-size: 17px;
+  outline: none;
+}
+.hn-wish-field input::placeholder {
+  color: var(--fg);
+  opacity: 0.75;
+}
+.hn-crowd {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  justify-content: center;
+  gap: clamp(0.25rem, 1.6vw, 1.75rem);
+  pointer-events: none;
+}
+.hn-crowd > span {
+  flex: none;
+  width: clamp(5.6rem, 11vw, 9.5rem);
+  aspect-ratio: 1;
+  margin-bottom: -1.4rem;
+  translate: 0 calc(mod(var(--i), 2) * 0.9rem);
+}
+.hn-crowd > span[data-up] {
+  translate: 0 -0.75rem;
+}
+@media (max-width: 39.99rem) {
+  .hn-crowd > span:nth-child(n + 5) {
+    display: none;
+  }
+}
+@media (min-width: 40rem) {
+  .hn-wish {
+    flex-direction: row;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hn-crowd > span {
+    transition: translate 500ms var(--ease-out-soft) calc(var(--i) * 60ms);
+  }
+}
+/* A window too narrow for the whole dashboard leaves its sidebar out: 8 px short of the canvas (live-canvas/story.ts). */
+@media (width < 1024px) {
+  .deploy-camera.hn-camera { --camera-left: calc(var(--w) * -233 / 1512); }
+}

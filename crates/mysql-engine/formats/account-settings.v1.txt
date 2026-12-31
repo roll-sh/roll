@@ -1,0 +1,2 @@
+{"partial_revokes":false,"activate_all_roles_on_login":false,"mandatory_roles":""}
+{"partial_revokes":true,"activate_all_roles_on_login":true,"mandatory_roles":"r@%"}

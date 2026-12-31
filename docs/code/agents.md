@@ -2360,8 +2360,8 @@ A bot appears on its sandbox with its live face, status and a Chat link. The ros
 `home.id` identifies the machine within the owner, including after a rename or while asleep.
 Running and Waiting on me count each matching bot once and show its machine. The filter
 matches its name or handle and never searches its chat. The agents client keeps the full
-mirror for sync. Its workspace view leaves out the daemon's
-`leads` project, private chat roots (`private_to` without lineage) and their runs, requests and
+mirror for sync. Its workspace view, and the MCP's `list_agent_threads`, leave out the daemon's
+`leads` project (beside its config, or in the agents' user's home), private chat roots (`private_to` without lineage) and their runs, requests and
 terminals. A chat in a real checkout leaves the project and its other threads in place. The
 agents the bot starts still open from the chat.
 
@@ -2598,6 +2598,11 @@ The surface has three views:
     join). Pointing at a machine draws its lines; pointing at an access card dims the machines that don't
     go through it, as a line to each covered them. No other line is drawn: one that's joining or failed
     says so on its own card.
+    On Everything the sandboxes with nothing on them (no project, bot or gateway) are one card once there are
+    more than five (`foldMachines`, `folded-machines.tsx`): "45 more sandboxes" over how many are online, asleep
+    and stopped. That line lists them, each a click from its page; the card opens Machines, where each has
+    its card. One asked for by a link or ⌘K, or that failed to start, keeps its own, and a filter shows
+    them all. Sleeping and waking move nothing in or out of it.
     A fleet's pan and zoom are remembered apart. `?demo=fleet` shows one, `&agents` with agents on all of it, `&machines=100` as many,
     `&churn` with commands starting and ending and sandboxes sleeping, waking and being replaced.
   - **By project, the machines are a column of their own** (`CanvasShape.hosts`, `placeHosts`), left of

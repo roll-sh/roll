@@ -129,6 +129,8 @@ hex = "0.4"
 rustls-native-certs = "0.8"
 tokio-postgres-rustls = "0.13"
 lapin = "4"
+# lapin's way to its runtime and streams: the version it uses itself.
+async-rs = { version = "0.8", default-features = false, features = ["tokio"] }
 parking_lot = "0.12"
 regex = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
@@ -230,6 +232,7 @@ roll-secrets-ref = { path = "crates/roll-secrets-ref" }
 roll-secrets-wrap = { path = "crates/roll-secrets-wrap" }
 roll-seal = { path = "crates/roll-seal" }
 roll-tls = { path = "crates/roll-tls" }
+roll-sign-in = { path = "crates/roll-sign-in" }
 roll-crypto = { path = "crates/roll-crypto" }
 roll-debug-scan = { path = "crates/roll-debug-scan" }
 roll-keyshares = { path = "crates/roll-keyshares" }
@@ -385,6 +388,7 @@ search-lucene = { path = "crates/search-lucene" }
 search-aggs = { path = "crates/search-aggs" }
 search-painless = { path = "crates/search-painless" }
 thread-heap = { path = "crates/thread-heap" }
+kept-formats = { path = "crates/kept-formats" }
 search-store = { path = "crates/search-store" }
 search-es = { path = "crates/search-es" }
 search-server = { path = "crates/search-server" }

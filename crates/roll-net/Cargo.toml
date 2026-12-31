@@ -1,12 +1,19 @@
 [package]
 name = "roll-net"
-description = "The one private-address guard for fetching URLs others chose (PublicOnly, literal_private_host), and the subnets roll's per-resource Docker networks take (subnets)"
+description = "The one private-address guard for fetching URLs others chose (PublicOnly, literal_private_host), the same with a node's own addresses (egress), and the subnets roll's per-resource Docker networks take (subnets)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# What a node may connect to for a tenant, its own addresses included (`egress`).
+egress = ["dep:hickory-resolver", "dep:parking_lot"]
+
 [dependencies]
+hickory-resolver = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
 reqwest.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true

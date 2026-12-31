@@ -6,9 +6,9 @@ mod held;
 use redis_engine::Reply;
 use redis_server::client::RespClient;
 use redis_server::directory::AuthRequest;
-use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, StaticCatalog, route};
+use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, Owner, Refused, StaticCatalog, Tenure, route};
 use redis_server::persist::{Shipper, ShipperConfig};
-use redis_server::{Directory, serve_tcp};
+use redis_server::{Database, Directory, serve_tcp};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ fn spec(id: &str, secret: &str) -> DbSpec {
 
 async fn start(idle: Option<Duration>) -> (SocketAddr, Arc<Node>) {
     let o = redis_server::persist::test_objects("node");
-    let cfg = ShipperConfig { flush_interval: Duration::from_millis(20), ..Default::default() };
+    let cfg = ShipperConfig { flush_interval: Duration::from_millis(20), codec: Some(Arc::new(redis_server::RdbCodec)), ..Default::default() };
     let shipper = Shipper::start("n1", o, cfg).await.unwrap();
     let catalog = Arc::new(StaticCatalog::default());
     catalog.insert(spec("alpha", "pa"));
@@ -103,7 +103,7 @@ async fn debug_crashes_restart_the_database() {
 #[test]
 fn routing() {
     let r = |user: Option<&'static str>, pass: &'static str, sni: Option<&'static str>| {
-        route(&AuthRequest { user: user.map(str::as_bytes), password: pass.as_bytes(), sni, client: None, command: b"auth" }, Some("redis.test"))
+        route(&AuthRequest { user: user.map(str::as_bytes), password: pass.as_bytes(), sni, client: None, command: b"auth", place: None }, Some("redis.test"))
             .map(|(db, u, s)| (db, u, String::from_utf8(s.to_vec()).unwrap()))
     };
     assert_eq!(r(None, "alpha_secret", None), Some(("alpha".into(), None, "secret".into())));
@@ -213,6 +213,66 @@ async fn scales_to_zero_and_back() {
     assert_eq!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
     assert_eq!(c.cmd(["DBSIZE"]).await.unwrap(), Reply::Int(500));
     assert_eq!(c.cmd(["GET", "key:499"]).await.unwrap(), Reply::bulk(b"value 499"));
+}
+
+/// Whoever moves a server here doesn't have to stay connected: a database that follows one is in use. It
+/// sleeps again once it follows nobody, or when its primary has been gone for a day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_follows_an_outside_primary_stays_awake() {
+    use std::sync::atomic::Ordering;
+    let idle = Duration::from_millis(100);
+    let (addr, node) = start(Some(idle)).await;
+    let set = |db: &Database, k: &str| {
+        let args: Vec<bytes::Bytes> = ["SET", k, "v"].iter().map(|s| bytes::Bytes::copy_from_slice(s.as_bytes())).collect();
+        assert_eq!(db.engine(0).call(&mut redis_engine::Client::new(1), &args).unwrap_reply(), Reply::Ok);
+    };
+    let until = async |what: &str, f: &dyn Fn() -> bool| {
+        for _ in 0..1000 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never: {what}");
+    };
+    for left in [true, false] {
+        let out = Database::new("outside", Default::default(), 1);
+        set(&out, "before");
+        let primary = redis_server::start_single(out.clone(), None).await.unwrap();
+        let id = if left { "alpha" } else { "beta" };
+        let mut c = RespClient::connect(addr).await.unwrap();
+        assert_eq!(c.cmd(["AUTH", if left { "alpha_pa" } else { "beta_pb" }]).await.unwrap(), Reply::Ok);
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &primary.port().to_string()]).await.unwrap(), Reply::Ok);
+        drop(c);
+        let db = node.get_loaded(id).unwrap();
+        let link = db.upstream.lock().as_ref().unwrap().follower.upgrade().unwrap();
+        until("the link", &|| link.connected.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(idle * 10).await;
+        set(&out, "after");
+        until("the later write", &|| db.total_keys() == 2).await;
+        assert!(node.get_loaded(id).is_some_and(|now| Arc::ptr_eq(&now, &db)), "it slept");
+        if left {
+            redis_server::repl::psync::unset_master(&db);
+        } else {
+            // Out of reach, for as long as a day.
+            link.connected.store(false, Ordering::SeqCst);
+            link.link_changed.fetch_sub(86_400_000, Ordering::Relaxed);
+        }
+        until("asleep", &|| node.get_loaded(id).is_none()).await;
+    }
+    // One that never reached its primary (a firewall that isn't open yet) goes on trying as long.
+    let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let mut c = RespClient::connect(addr).await.unwrap();
+    assert_eq!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
+    assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &nobody.port().to_string()]).await.unwrap(), Reply::Ok);
+    drop(c);
+    let db = node.get_loaded("alpha").unwrap();
+    tokio::time::sleep(idle * 10).await;
+    assert!(node.get_loaded("alpha").is_some_and(|now| Arc::ptr_eq(&now, &db)), "it slept");
+    let link = db.upstream.lock().as_ref().unwrap().follower.upgrade().unwrap();
+    assert!(!link.connected.load(Ordering::SeqCst));
+    link.link_changed.fetch_sub(86_400_000, Ordering::Relaxed);
+    until("asleep", &|| node.get_loaded("alpha").is_none()).await;
 }
 
 #[tokio::test]
@@ -364,6 +424,112 @@ async fn who_takes_no_more_is_let_go() {
         }
         tokio::time::timeout(Duration::from_secs(5), served).await.unwrap_or_else(|_| panic!("still there after {says:?}")).unwrap();
     }
+}
+
+/// A client has its place until it has signed in: one that doesn't is let go when that is lost, whatever it sends.
+#[tokio::test]
+async fn who_does_not_sign_in_is_let_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_, node) = start(None).await;
+    let places = roll_sign_in::SignIns::new("test", 10);
+    let at = SocketAddr::from(([127, 0, 0, 1], 1));
+    let connect = || {
+        let (c, theirs) = tokio::io::duplex(1 << 16);
+        let place = places.enter(at.ip(), Duration::from_millis(500)).into();
+        (c, tokio::spawn(redis_server::conn::serve_placed(redis_server::conn::Fixed(theirs), at, at, node.clone(), None, -1, Some(place))))
+    };
+    let (mut signed, stays) = connect();
+    signed.write_all(b"AUTH alpha_pa\r\n").await.unwrap();
+    signed.read_exact(&mut [0; 5]).await.unwrap();
+    let ((_silent, silent), (mut asks, asking)) = (connect(), connect());
+    let asks = tokio::spawn(async move { while asks.write_all(b"PING\r\nAUTH alpha_wrong\r\n").await.is_ok() && asks.read(&mut [0; 4096]).await.is_ok_and(|n| n > 0) {} });
+    for gone in [silent, asking, asks] {
+        tokio::time::timeout(Duration::from_secs(5), gone).await.expect("let go").unwrap();
+    }
+    assert!(!stays.is_finished());
+    signed.write_all(b"PING\r\n").await.unwrap();
+    let mut pong = [0; 7];
+    signed.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"+PONG\r\n");
+}
+
+/// Lets a node have a database when it's told to.
+struct Slow {
+    asked: std::sync::atomic::AtomicUsize,
+    go: tokio::sync::Semaphore,
+}
+
+impl Slow {
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Owner for Slow {
+    fn claim<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> futures::future::BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            self.go.acquire().await.unwrap().forget();
+            Ok(Box::new(Stays) as Box<dyn Tenure>)
+        })
+    }
+}
+
+struct Stays;
+
+impl Tenure for Stays {
+    fn ending(&self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn is_ending(&self) -> bool {
+        false
+    }
+}
+
+/// A load goes on without those who asked for it: the next one finds it as far as it got. Who has shown the database's own
+/// credential keeps nobody from a place while it waits, and the time a load takes is nobody's.
+#[tokio::test]
+async fn a_load_outlives_who_asked_for_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_, node) = start(None).await;
+    let owner = Arc::new(Slow { asked: Default::default(), go: tokio::sync::Semaphore::new(0) });
+    node.set_owner(owner.clone());
+    let places = roll_sign_in::SignIns::new("test", 1);
+    // Each from an address of its own, so that it gets the place of the one before.
+    let asks = |from: u8, auth: &'static [u8]| {
+        let at = SocketAddr::from(([127, 0, 0, from], 1));
+        let (mut c, theirs) = tokio::io::duplex(1 << 16);
+        let place = places.enter(at.ip(), Duration::from_millis(300)).into();
+        tokio::spawn(redis_server::conn::serve_placed(redis_server::conn::Fixed(theirs), at, at, node.clone(), None, -1, Some(place)));
+        tokio::spawn(async move {
+            c.write_all(auth).await.unwrap();
+            let mut answer = [0; 5];
+            c.read_exact(&mut answer).await.map(|_| answer)
+        })
+    };
+    let asked = async |n| {
+        while owner.asked() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // (Only the loaded database can tell that this isn't one of its passwords.)
+    let first = asks(1, b"AUTH alpha_wrong\r\n");
+    asked(1).await;
+    let second = asks(2, b"AUTH alpha_wrong\r\n");
+    assert!(first.await.unwrap().is_err(), "let go");
+    let owns = asks(3, b"AUTH alpha_pa\r\n");
+    assert!(second.await.unwrap().is_err(), "let go");
+    while places.waiting() > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let other = asks(4, b"AUTH beta_wrong\r\n");
+    asked(2).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    owner.go.add_permits(2);
+    assert_eq!(&owns.await.unwrap().expect("it waits"), b"+OK\r\n");
+    assert_eq!(&other.await.unwrap().expect("that wasn't its time"), b"-WRON");
+    assert_eq!(owner.asked(), 2);
 }
 
 /// A replica from outside is let go when its database leaves, whether it takes what it's sent or not; and one that takes nothing

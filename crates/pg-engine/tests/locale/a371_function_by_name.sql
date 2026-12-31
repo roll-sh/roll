@@ -1,0 +1,85 @@
+-- A built-in called by its function's name, or as a user's own LANGUAGE internal function, compares by the call's collation (fcinfo's).
+CREATE DATABASE locale_byname_c TEMPLATE template0 LOCALE 'C';
+\c locale_byname_c
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE t(id int, d text, c text COLLATE "C", s text COLLATE "sv-x-icu", k text COLLATE ci);
+INSERT INTO t SELECT x, w, w, w, w FROM (SELECT x, (ARRAY['a','A','b','B','_x','e','ä','z'])[1+x%8] w FROM generate_series(1,16) x) q;
+CREATE FUNCTION f_lt(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'text_lt';
+CREATE FUNCTION f_eq(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'texteq';
+CREATE FUNCTION f_cmp(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp';
+CREATE FUNCTION f_vcmp(text, text) RETURNS int LANGUAGE internal VOLATILE AS 'bttextcmp';
+CREATE FUNCTION f_big(text, text) RETURNS text LANGUAGE internal IMMUTABLE STRICT AS 'text_larger';
+CREATE FUNCTION f_up(text) RETURNS text LANGUAGE internal IMMUTABLE STRICT AS 'upper';
+CREATE FUNCTION f_like(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'texticlike';
+CREATE FUNCTION f_nlt(name, name) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'namelt';
+CREATE FUNCTION f_def(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT SECURITY DEFINER AS 'bttextcmp';
+SELECT string_agg(left(text_lt(d, 'b')::text, 1), '' ORDER BY id), string_agg(left(text_lt(c, 'b')::text, 1), '' ORDER BY id), string_agg(left(text_lt(s, 'z')::text, 1), '' ORDER BY id) FROM t;
+SELECT string_agg(left(f_lt(d, 'b')::text, 1), '' ORDER BY id), string_agg(left(f_lt(c, 'b')::text, 1), '' ORDER BY id), string_agg(left(f_lt(s, 'z')::text, 1), '' ORDER BY id) FROM t;
+SELECT count(*) FILTER (WHERE texteq(k, 'A')), count(*) FILTER (WHERE f_eq(k, 'A')), count(*) FILTER (WHERE textne(k, 'A')), count(*) FILTER (WHERE f_eq(d, 'A')) FROM t;
+SELECT count(*) FILTER (WHERE sign(f_cmp(d, 'b')) < 0), count(*) FILTER (WHERE sign(f_cmp(c, 'b')) < 0), count(*) FILTER (WHERE f_vcmp(d, 'b') < 0), count(*) FILTER (WHERE f_vcmp(c, 'b') < 0), count(*) FILTER (WHERE f_def(d, 'b') < 0), count(*) FILTER (WHERE f_def(c, 'b') < 0) FROM t;
+SELECT sign(f_cmp('a', 'B' COLLATE "en-x-icu")), sign(f_cmp('a', 'B' COLLATE "C")), f_cmp('a', 'A' COLLATE ci), sign(f_def('a', 'B' COLLATE "en-x-icu")), sign(f_def('a', 'B' COLLATE "C"));
+SELECT sign(x), sign(y), sign(z) FROM f_cmp('a', 'B' COLLATE "en-x-icu") x, f_cmp('a', 'B' COLLATE "C") y, f_vcmp('a', 'B' COLLATE "en-x-icu") z;
+SELECT f_big('a', 'B' COLLATE "en-x-icu"), f_big('a', 'B' COLLATE "C"), text_larger('a', 'B' COLLATE "en-x-icu"), text_ge('a', 'B' COLLATE "en-x-icu"), text_le('a', 'B' COLLATE "C");
+SELECT f_up('i' COLLATE "tr-x-icu"), f_up('ä' COLLATE "C"), f_like('I', 'ı' COLLATE "tr-x-icu"), texticlike('I', 'ı' COLLATE "tr-x-icu");
+SELECT namelt('a', 'B' COLLATE "en-x-icu"), f_nlt('a', 'B' COLLATE "en-x-icu"), f_nlt('a', 'B');
+SELECT text_pattern_lt('a', 'B' COLLATE "en-x-icu"), array_lt(ARRAY['a'], ARRAY['B' COLLATE "en-x-icu"]), array_lt(ARRAY['a'], ARRAY['B' COLLATE "C"]);
+SELECT text_lt(c, s) FROM t LIMIT 1;
+SELECT f_lt(c, s) FROM t LIMIT 1;
+SELECT f_cmp(c, s) FROM t LIMIT 1;
+SELECT f_big(c, s) FROM t LIMIT 1;
+-- Behind a user's operator too, over a built-in function or one of LANGUAGE internal.
+CREATE OPERATOR ### (LEFTARG = text, RIGHTARG = text, FUNCTION = text_lt);
+CREATE OPERATOR ##= (LEFTARG = text, RIGHTARG = text, FUNCTION = texteq);
+CREATE OPERATOR #~* (LEFTARG = text, RIGHTARG = text, FUNCTION = texticlike);
+CREATE OPERATOR ##< (LEFTARG = text, RIGHTARG = text, FUNCTION = f_lt);
+CREATE OPERATOR #> (LEFTARG = text, RIGHTARG = text, FUNCTION = text_larger);
+SELECT 'Z' ### 'b', 'Z' ### 'b' COLLATE "C", 'Z' ### 'b' COLLATE "en-x-icu", 'Z' ##= 'z' COLLATE ci, 'I' #~* 'ı' COLLATE "tr-x-icu", 'a' #> 'B' COLLATE "en-x-icu", 'a' #> 'B' COLLATE "C";
+SELECT count(*) FILTER (WHERE d ### 'b'), count(*) FILTER (WHERE c ### 'b'), count(*) FILTER (WHERE s ### 'z'), count(*) FILTER (WHERE k ##= 'A'), count(*) FILTER (WHERE d ##< 'b'), count(*) FILTER (WHERE c ##< 'b') FROM t;
+SELECT count(*) FILTER (WHERE d ### ANY (ARRAY['b'])), count(*) FILTER (WHERE c ### ALL (ARRAY['b'])), count(*) FILTER (WHERE d ##< ANY (ARRAY['b' COLLATE "C"])), count(*) FILTER (WHERE c ##< ANY (ARRAY['b' COLLATE "en-x-icu"])), count(*) FILTER (WHERE k ##= ANY (ARRAY['A', 'x'])) FROM t;
+SELECT c ### s FROM t LIMIT 1;
+-- An index over such a call.
+CREATE INDEX t_lt ON t(f_lt(d, 'b' COLLATE "en-x-icu"));
+SET enable_seqscan = off;
+SELECT count(*) FROM t WHERE f_lt(d, 'b' COLLATE "en-x-icu");
+CREATE DATABASE locale_byname_icu TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C';
+\c locale_byname_icu
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE t(id int, d text, c text COLLATE "C", s text COLLATE "sv-x-icu", k text COLLATE ci);
+INSERT INTO t SELECT x, w, w, w, w FROM (SELECT x, (ARRAY['a','A','b','B','_x','e','ä','z'])[1+x%8] w FROM generate_series(1,16) x) q;
+CREATE FUNCTION f_lt(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'text_lt';
+CREATE FUNCTION f_eq(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'texteq';
+CREATE FUNCTION f_cmp(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp';
+CREATE FUNCTION f_vcmp(text, text) RETURNS int LANGUAGE internal VOLATILE AS 'bttextcmp';
+CREATE FUNCTION f_big(text, text) RETURNS text LANGUAGE internal IMMUTABLE STRICT AS 'text_larger';
+CREATE FUNCTION f_up(text) RETURNS text LANGUAGE internal IMMUTABLE STRICT AS 'upper';
+CREATE FUNCTION f_like(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'texticlike';
+CREATE FUNCTION f_nlt(name, name) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'namelt';
+CREATE FUNCTION f_def(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT SECURITY DEFINER AS 'bttextcmp';
+SELECT string_agg(left(text_lt(d, 'b')::text, 1), '' ORDER BY id), string_agg(left(text_lt(c, 'b')::text, 1), '' ORDER BY id), string_agg(left(text_lt(s, 'z')::text, 1), '' ORDER BY id) FROM t;
+SELECT string_agg(left(f_lt(d, 'b')::text, 1), '' ORDER BY id), string_agg(left(f_lt(c, 'b')::text, 1), '' ORDER BY id), string_agg(left(f_lt(s, 'z')::text, 1), '' ORDER BY id) FROM t;
+SELECT count(*) FILTER (WHERE texteq(k, 'A')), count(*) FILTER (WHERE f_eq(k, 'A')), count(*) FILTER (WHERE textne(k, 'A')), count(*) FILTER (WHERE f_eq(d, 'A')) FROM t;
+SELECT count(*) FILTER (WHERE sign(f_cmp(d, 'b')) < 0), count(*) FILTER (WHERE sign(f_cmp(c, 'b')) < 0), count(*) FILTER (WHERE f_vcmp(d, 'b') < 0), count(*) FILTER (WHERE f_vcmp(c, 'b') < 0), count(*) FILTER (WHERE f_def(d, 'b') < 0), count(*) FILTER (WHERE f_def(c, 'b') < 0) FROM t;
+SELECT sign(f_cmp('a', 'B' COLLATE "en-x-icu")), sign(f_cmp('a', 'B' COLLATE "C")), f_cmp('a', 'A' COLLATE ci), sign(f_def('a', 'B' COLLATE "en-x-icu")), sign(f_def('a', 'B' COLLATE "C"));
+SELECT sign(x), sign(y), sign(z) FROM f_cmp('a', 'B' COLLATE "en-x-icu") x, f_cmp('a', 'B' COLLATE "C") y, f_vcmp('a', 'B' COLLATE "en-x-icu") z;
+SELECT f_big('a', 'B' COLLATE "en-x-icu"), f_big('a', 'B' COLLATE "C"), text_larger('a', 'B' COLLATE "en-x-icu"), text_ge('a', 'B' COLLATE "en-x-icu"), text_le('a', 'B' COLLATE "C");
+SELECT f_up('i' COLLATE "tr-x-icu"), f_up('ä' COLLATE "C"), f_like('I', 'ı' COLLATE "tr-x-icu"), texticlike('I', 'ı' COLLATE "tr-x-icu");
+SELECT namelt('a', 'B' COLLATE "en-x-icu"), f_nlt('a', 'B' COLLATE "en-x-icu"), f_nlt('a', 'B');
+SELECT text_pattern_lt('a', 'B' COLLATE "en-x-icu"), array_lt(ARRAY['a'], ARRAY['B' COLLATE "en-x-icu"]), array_lt(ARRAY['a'], ARRAY['B' COLLATE "C"]);
+SELECT text_lt(c, s) FROM t LIMIT 1;
+SELECT f_lt(c, s) FROM t LIMIT 1;
+SELECT f_cmp(c, s) FROM t LIMIT 1;
+SELECT f_big(c, s) FROM t LIMIT 1;
+-- Behind a user's operator too, over a built-in function or one of LANGUAGE internal.
+CREATE OPERATOR ### (LEFTARG = text, RIGHTARG = text, FUNCTION = text_lt);
+CREATE OPERATOR ##= (LEFTARG = text, RIGHTARG = text, FUNCTION = texteq);
+CREATE OPERATOR #~* (LEFTARG = text, RIGHTARG = text, FUNCTION = texticlike);
+CREATE OPERATOR ##< (LEFTARG = text, RIGHTARG = text, FUNCTION = f_lt);
+CREATE OPERATOR #> (LEFTARG = text, RIGHTARG = text, FUNCTION = text_larger);
+SELECT 'Z' ### 'b', 'Z' ### 'b' COLLATE "C", 'Z' ### 'b' COLLATE "en-x-icu", 'Z' ##= 'z' COLLATE ci, 'I' #~* 'ı' COLLATE "tr-x-icu", 'a' #> 'B' COLLATE "en-x-icu", 'a' #> 'B' COLLATE "C";
+SELECT count(*) FILTER (WHERE d ### 'b'), count(*) FILTER (WHERE c ### 'b'), count(*) FILTER (WHERE s ### 'z'), count(*) FILTER (WHERE k ##= 'A'), count(*) FILTER (WHERE d ##< 'b'), count(*) FILTER (WHERE c ##< 'b') FROM t;
+SELECT count(*) FILTER (WHERE d ### ANY (ARRAY['b'])), count(*) FILTER (WHERE c ### ALL (ARRAY['b'])), count(*) FILTER (WHERE d ##< ANY (ARRAY['b' COLLATE "C"])), count(*) FILTER (WHERE c ##< ANY (ARRAY['b' COLLATE "en-x-icu"])), count(*) FILTER (WHERE k ##= ANY (ARRAY['A', 'x'])) FROM t;
+SELECT c ### s FROM t LIMIT 1;
+-- An index over such a call.
+CREATE INDEX t_lt ON t(f_lt(d, 'b' COLLATE "en-x-icu"));
+SET enable_seqscan = off;
+SELECT count(*) FROM t WHERE f_lt(d, 'b' COLLATE "en-x-icu");

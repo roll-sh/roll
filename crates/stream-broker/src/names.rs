@@ -3,8 +3,8 @@
 
 use crate::auth;
 use crate::broker::Broker;
-use crate::sign_in::who;
 use crate::store::Credential;
+use roll_sign_in::who;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -116,9 +116,9 @@ impl Names {
 impl Known {
     fn address(&mut self, from: IpAddr, now: Instant) -> &mut Address {
         let from = who(from);
-        if !self.by.contains_key(&from) {
-            room(&mut self.by, |a| now - a.since < WINDOW);
-        }
+        // (Those whose names are being looked up stay, as those do that asked for the most.)
+        let busy = |a: &Address| Arc::strong_count(&a.line) > 1 || Arc::strong_count(&a.waiting) > 1;
+        budget::counts::room(&mut self.by, &from, ENTRIES, |a| if busy(a) { Some(u64::MAX) } else { (now - a.since < WINDOW).then_some(a.strange as u64) });
         let new = || Address { since: now, strange: 0, line: Arc::new(Semaphore::new(AT_ONCE_EACH)), waiting: Arc::new(Semaphore::new(WAIT_EACH)) };
         let a = self.by.entry(from).or_insert_with(new);
         if now - a.since >= WINDOW {
@@ -128,7 +128,7 @@ impl Known {
     }
 }
 
-/// Room for one more: what is over goes first, and if that isn't enough all of it.
+/// Room for one more name: what is over goes first, and if that isn't enough all of it. (They are looked up again then.)
 fn room<K: std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>, lasts: impl Fn(&V) -> bool) {
     if m.len() >= ENTRIES {
         m.retain(|_, v| lasts(v));

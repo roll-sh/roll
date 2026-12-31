@@ -1,0 +1,602 @@
+> CREATE SCHEMA nn3
+-- CREATE SCHEMA
+
+> SET search_path = nn3
+-- SET
+
+> CREATE TABLE r (a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO r VALUES (1,NULL)
+-- INSERT 0 1
+
+> ALTER TABLE r ADD CONSTRAINT k NOT NULL b NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER a TYPE bigint
+-- ALTER TABLE
+
+> CREATE TABLE r1 (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE x1 () INHERITS (r1)
+-- CREATE TABLE
+
+> INSERT INTO x1 VALUES (1,NULL)
+-- INSERT 0 1
+
+> ALTER TABLE x1 ADD CONSTRAINT k NOT NULL b NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE r1 ALTER a TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE x1 ALTER b TYPE bigint
+ERROR 42P16: cannot alter inherited column "b" (at 22)
+
+> ALTER TABLE x1 ADD COLUMN z int DEFAULT 1
+-- ALTER TABLE
+
+> ALTER TABLE x1 ADD COLUMN zz int NOT NULL
+ERROR 23502: column "zz" of relation "x1" contains null values
+OBJECTS: schema=nn3 table=x1 column=zz
+
+> ALTER TABLE x1 ADD CHECK (a > 0)
+-- ALTER TABLE
+
+> SELECT conname, convalidated FROM pg_constraint WHERE conrelid='x1'::regclass ORDER BY 1
+conname:name | convalidated:bool
+k | f
+x1_a_check | t
+-- SELECT 2
+
+> CREATE TABLE p (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE c (UNIQUE (a)) INHERITS (p)
+-- CREATE TABLE
+
+> ALTER TABLE c RENAME CONSTRAINT c_a_key TO n
+-- ALTER TABLE
+
+> ALTER TABLE p ADD CONSTRAINT n NOT NULL b
+ERROR 42710: constraint "n" for relation "c" already exists
+
+> ALTER TABLE p ADD CONSTRAINT n NOT NULL b NOT VALID
+ERROR 42710: constraint "n" for relation "c" already exists
+
+> ALTER TABLE c DROP CONSTRAINT n
+-- ALTER TABLE
+
+> ALTER TABLE c ADD CONSTRAINT n CHECK (a > 0)
+-- ALTER TABLE
+
+> ALTER TABLE p ADD CONSTRAINT n NOT NULL b
+ERROR 42710: constraint "n" for relation "c" already exists
+
+> ALTER TABLE c DROP CONSTRAINT n
+-- ALTER TABLE
+
+> ALTER TABLE c ADD CONSTRAINT n NOT NULL a
+-- ALTER TABLE
+
+> ALTER TABLE p ADD CONSTRAINT n NOT NULL b
+ERROR 42710: constraint "n" for relation "c" already exists
+
+> ALTER TABLE c DROP CONSTRAINT n
+-- ALTER TABLE
+
+> ALTER TABLE c RENAME TO c_
+-- ALTER TABLE
+
+> CREATE UNIQUE INDEX p_b_not_null ON c_(a)
+-- CREATE INDEX
+
+> ALTER TABLE p ALTER b SET NOT NULL
+-- ALTER TABLE
+
+> SELECT conrelid::regclass, conname, contype, coninhcount FROM pg_constraint WHERE conrelid IN ('p'::regclass,'c_'::regclass) ORDER BY 1,2
+conrelid:regclass | conname:name | contype:char | coninhcount:int2
+p | p_b_not_null | n | 0
+c_ | p_b_not_null | n | 1
+-- SELECT 2
+
+> CREATE TABLE p2 (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE c2 () INHERITS (p2)
+-- CREATE TABLE
+
+> ALTER TABLE c2 ADD CONSTRAINT x UNIQUE (a)
+-- ALTER TABLE
+
+> ALTER TABLE ONLY c2 ADD CONSTRAINT x NOT NULL b NOT VALID
+ERROR 42710: constraint "x" for relation "c2" already exists
+
+> ALTER TABLE c2 ADD CONSTRAINT x NOT NULL b
+ERROR 42710: constraint "x" for relation "c2" already exists
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT x NOT NULL b NOT VALID
+ERROR 42P16: constraint must be added to child tables too
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT x NOT NULL b NOT VALID NO INHERIT
+-- ALTER TABLE
+
+> ALTER TABLE p2 ADD CONSTRAINT y CHECK (a > 0)
+-- ALTER TABLE
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT y NOT NULL b
+ERROR 55000: cannot change NO INHERIT status of NOT NULL constraint "x" on relation "p2"
+HINT: You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.
+
+> CREATE SCHEMA nn4
+-- CREATE SCHEMA
+
+> SET search_path = nn4
+-- SET
+
+> CREATE TABLE rp (a int, CONSTRAINT rk CHECK (a > 0))
+-- CREATE TABLE
+
+> CREATE TABLE rc (CONSTRAINT rt UNIQUE (a)) INHERITS (rp)
+-- CREATE TABLE
+
+> ALTER TABLE rp RENAME CONSTRAINT rk TO rt
+ERROR 42710: constraint "rt" for relation "rc" already exists
+
+> ALTER TABLE rp RENAME CONSTRAINT rk TO ru
+-- ALTER TABLE
+
+> CREATE TABLE p2 (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE c2 () INHERITS (p2)
+-- CREATE TABLE
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT x NOT NULL b NOT VALID
+ERROR 42P16: constraint must be added to child tables too
+
+> SELECT conrelid::regclass, conname, connoinherit, convalidated FROM pg_constraint WHERE contype='n' AND conrelid IN ('p2'::regclass,'c2'::regclass)
+conrelid:regclass | conname:name | connoinherit:bool | convalidated:bool
+-- SELECT 0
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT x NOT NULL b NOT VALID NO INHERIT
+-- ALTER TABLE
+
+> SELECT conrelid::regclass, conname, connoinherit, convalidated FROM pg_constraint WHERE contype='n' AND conrelid IN ('p2'::regclass,'c2'::regclass)
+conrelid:regclass | conname:name | connoinherit:bool | convalidated:bool
+p2 | x | t | f
+-- SELECT 1
+
+> ALTER TABLE p2 ADD CONSTRAINT y CHECK (a > 0)
+-- ALTER TABLE
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT y NOT NULL b
+ERROR 55000: cannot change NO INHERIT status of NOT NULL constraint "x" on relation "p2"
+HINT: You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT y NOT NULL b NO INHERIT
+ERROR 55000: incompatible NOT VALID constraint "x" on relation "p2"
+HINT: You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT y NOT NULL a NO INHERIT
+ERROR 42710: constraint "y" for relation "p2" already exists
+
+> ALTER TABLE ONLY p2 ADD CONSTRAINT y NOT NULL a
+ERROR 42710: constraint "y" for relation "p2" already exists
+
+> ALTER TABLE p2 ADD CONSTRAINT y NOT NULL a
+ERROR 42710: constraint "y" for relation "p2" already exists
+
+> CREATE TABLE lone (a int, b int, CONSTRAINT y CHECK (a > 0))
+-- CREATE TABLE
+
+> ALTER TABLE ONLY lone ADD CONSTRAINT y NOT NULL a
+ERROR 42710: constraint "y" for relation "lone" already exists
+
+> CREATE SCHEMA nn5
+-- CREATE SCHEMA
+
+> SET search_path = nn5
+-- SET
+
+> CREATE TABLE r (a int, b int, g int GENERATED ALWAYS AS (b) STORED)
+-- CREATE TABLE
+
+> INSERT INTO r (a,b) VALUES (1,NULL)
+-- INSERT 0 1
+
+> ALTER TABLE r ADD CONSTRAINT k NOT NULL b NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER a TYPE text
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER b TYPE bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "b" is used by generated column "g".
+
+> ALTER TABLE r ADD COLUMN v text DEFAULT 1
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER g SET EXPRESSION AS (b + 1)
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER a TYPE int USING a::int, ADD CONSTRAINT z NOT NULL a
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER b TYPE int, ALTER a TYPE bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "b" is used by generated column "g".
+
+> ALTER TABLE r ALTER a TYPE text, ADD CONSTRAINT zg NOT NULL g
+ERROR 23502: column "g" of relation "r" contains null values
+OBJECTS: schema=nn5 table=r column=g
+
+> ALTER TABLE r ALTER a TYPE text, VALIDATE CONSTRAINT k
+ERROR 23502: column "b" of relation "r" contains null values
+OBJECTS: schema=nn5 table=r column=b
+
+> CLUSTER r USING nope
+ERROR 42704: index "nope" for table "r" does not exist
+
+> VACUUM FULL r
+-- VACUUM
+
+> UPDATE r SET a = a
+ERROR 23502: null value in column "b" of relation "r" violates not-null constraint
+DETAIL: Failing row contains (1, null, null, 1).
+OBJECTS: schema=nn5 table=r column=b
+
+> SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'r'::regclass ORDER BY 1
+conname:name | convalidated:bool
+k | f
+z | t
+-- SELECT 2
+
+> CREATE TABLE p (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE c (CONSTRAINT p_b_not_null CHECK (a > 0)) INHERITS (p)
+-- CREATE TABLE
+
+> ALTER TABLE p ALTER b SET NOT NULL
+-- ALTER TABLE
+
+> ALTER TABLE p ADD NOT NULL b
+-- ALTER TABLE
+
+> ALTER TABLE p ADD PRIMARY KEY (b)
+-- ALTER TABLE
+
+> ALTER TABLE p ADD COLUMN d int CONSTRAINT p_b_not_null NOT NULL
+ERROR 42710: constraint "p_b_not_null" for relation "c" already exists
+
+> CREATE TABLE gc () INHERITS (c)
+-- CREATE TABLE
+
+> ALTER TABLE c DROP CONSTRAINT p_b_not_null
+-- ALTER TABLE
+
+> ALTER TABLE gc ADD CONSTRAINT w UNIQUE (a)
+-- ALTER TABLE
+
+> ALTER TABLE p ADD CONSTRAINT w NOT NULL b
+ERROR 55000: cannot create not-null constraint "w" on column "b" of table "p"
+DETAIL: A not-null constraint named "p_b_not_null1" already exists for this column.
+
+> SELECT conrelid::regclass, conname, contype, coninhcount FROM pg_constraint WHERE conrelid IN ('p'::regclass,'c'::regclass,'gc'::regclass) ORDER BY 1,2
+conrelid:regclass | conname:name | contype:char | coninhcount:int2
+p | p_b_not_null1 | n | 0
+p | p_pkey | p | 0
+c | p_b_not_null1 | n | 1
+gc | p_b_not_null1 | n | 1
+gc | w | u | 0
+-- SELECT 5
+
+> CREATE TABLE q (a int, b int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1)
+-- CREATE TABLE
+
+> ALTER TABLE q1 ADD CONSTRAINT q_b_not_null UNIQUE (b)
+-- ALTER TABLE
+
+> ALTER TABLE q ALTER b SET NOT NULL
+-- ALTER TABLE
+
+> ALTER TABLE q ADD CONSTRAINT q_b_not_null NOT NULL b
+ERROR 55000: cannot create not-null constraint "q_b_not_null" on column "b" of table "q"
+DETAIL: A not-null constraint named "q_b_not_null1" already exists for this column.
+
+> CREATE TABLE n (a int, b int, CONSTRAINT m NOT NULL a, CONSTRAINT o CHECK (b > 0))
+-- CREATE TABLE
+
+> ALTER TABLE n ADD CONSTRAINT o NOT NULL a
+ERROR 55000: cannot create not-null constraint "o" on column "a" of table "n"
+DETAIL: A not-null constraint named "m" already exists for this column.
+
+> ALTER TABLE n ADD CONSTRAINT m NOT NULL b
+ERROR 42710: constraint "m" for relation "n" already exists
+
+> ALTER TABLE n ADD CONSTRAINT m NOT NULL a
+-- ALTER TABLE
+
+> ALTER TABLE n ADD CONSTRAINT other NOT NULL a NOT VALID
+ERROR 55000: cannot create not-null constraint "other" on column "a" of table "n"
+DETAIL: A not-null constraint named "m" already exists for this column.
+
+> CREATE SCHEMA nn6
+-- CREATE SCHEMA
+
+> SET search_path = nn6
+-- SET
+
+> CREATE TABLE a (b_c int NOT NULL, d int CHECK (d > 0))
+-- CREATE TABLE
+
+> CREATE TABLE a_b (c int NOT NULL, d int CHECK (d > 0))
+-- CREATE TABLE
+
+> CREATE TABLE a_b_c (d int)
+-- CREATE TABLE
+
+> ALTER TABLE a_b_c ADD CONSTRAINT z_d_check CHECK (d > 1)
+-- ALTER TABLE
+
+> CREATE TABLE z (d int CHECK (d > 2), e int REFERENCES y (i))
+ERROR 42P01: relation "y" does not exist
+
+> CREATE TABLE y (i int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE TABLE z (d int CHECK (d > 2), e int REFERENCES y (i))
+-- CREATE TABLE
+
+> CREATE TABLE z_e (fkey int, CHECK (fkey > 0))
+-- CREATE TABLE
+
+> CREATE SCHEMA nn6s
+-- CREATE SCHEMA
+
+> CREATE TABLE nn6s.a (b_c int NOT NULL)
+-- CREATE TABLE
+
+> CREATE TABLE nn6s.z (d int CHECK (d > 2))
+-- CREATE TABLE
+
+> ALTER TABLE y ADD CONSTRAINT w_i_excl EXCLUDE (i WITH =)
+-- ALTER TABLE
+
+> CREATE TABLE w (i int, EXCLUDE (i WITH =), UNIQUE (i))
+-- CREATE TABLE
+
+> CREATE DOMAIN dm AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE dmt (x int CHECK (x > 0))
+-- CREATE TABLE
+
+> ALTER TABLE dmt ADD CONSTRAINT dn_check CHECK (x > 3)
+-- ALTER TABLE
+
+> CREATE DOMAIN dn AS int CHECK (VALUE > 0) NOT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dn2 AS int
+-- CREATE DOMAIN
+
+> ALTER TABLE dmt ADD CONSTRAINT dn2_check CHECK (x > 3)
+-- ALTER TABLE
+
+> ALTER DOMAIN dn2 ADD CHECK (VALUE > 3)
+-- ALTER DOMAIN
+
+> ALTER DOMAIN dn2 ADD NOT NULL
+-- ALTER DOMAIN
+
+> CREATE TABLE inh1 (q int NOT NULL)
+-- CREATE TABLE
+
+> CREATE TABLE inh2 () INHERITS (inh1)
+-- CREATE TABLE
+
+> CREATE TABLE inh3 (LIKE inh1)
+-- CREATE TABLE
+
+> CREATE TABLE inh4 (q int NOT NULL) INHERITS (inh1)
+NOTICE 00000: merging column "q" with inherited definition
+-- CREATE TABLE
+
+> CREATE TABLE inh5 (LIKE a INCLUDING ALL)
+-- CREATE TABLE
+
+> CREATE TABLE pk (a int PRIMARY KEY, a_not int)
+-- CREATE TABLE
+
+> ALTER TABLE pk ADD CONSTRAINT pl_a_not_null CHECK (a > 0)
+-- ALTER TABLE
+
+> CREATE TABLE pl (a int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE TABLE pm (a serial, b int GENERATED ALWAYS AS IDENTITY)
+-- CREATE TABLE
+
+> SELECT connamespace::regnamespace, conrelid::regclass, contypid::regtype, conname, contype FROM pg_constraint WHERE connamespace IN ('nn6'::regnamespace, 'nn6s'::regnamespace) ORDER BY 1,2,3,4
+connamespace:4089 | conrelid:regclass | contypid:regtype | conname:name | contype:char
+nn6 | - | dm | dm_check | c
+nn6 | - | dn | dn_check1 | c
+nn6 | - | dn | dn_not_null | n
+nn6 | - | dn2 | dn2_check1 | c
+nn6 | - | dn2 | dn2_not_null | n
+nn6 | a | - | a_b_c_not_null | n
+nn6 | a | - | a_d_check | c
+nn6 | a_b | - | a_b_c_not_null1 | n
+nn6 | a_b | - | a_b_d_check | c
+nn6 | a_b_c | - | z_d_check | c
+nn6 | y | - | w_i_excl | x
+nn6 | y | - | y_i_not_null | n
+nn6 | y | - | y_pkey | p
+nn6 | z | - | z_d_check1 | c
+nn6 | z | - | z_e_fkey | f
+nn6 | z_e | - | z_e_fkey_check | c
+nn6 | w | - | w_i_excl1 | x
+nn6 | w | - | w_i_key | u
+nn6 | dmt | - | dmt_x_check | c
+nn6 | dmt | - | dn2_check | c
+nn6 | dmt | - | dn_check | c
+nn6 | inh1 | - | inh1_q_not_null | n
+nn6 | inh2 | - | inh1_q_not_null | n
+nn6 | inh3 | - | inh1_q_not_null | n
+nn6 | inh4 | - | inh4_q_not_null | n
+nn6 | inh5 | - | a_b_c_not_null | n
+nn6 | inh5 | - | a_d_check | c
+nn6 | pk | - | pk_a_not_null | n
+nn6 | pk | - | pk_pkey | p
+nn6 | pk | - | pl_a_not_null | c
+nn6 | pl | - | pl_a_not_null1 | n
+nn6 | pl | - | pl_pkey | p
+nn6 | pm | - | pm_a_not_null | n
+nn6 | pm | - | pm_b_not_null | n
+nn6s | nn6s.a | - | a_b_c_not_null | n
+nn6s | nn6s.z | - | z_d_check | c
+-- SELECT 36
+
+> CREATE SCHEMA nn7
+-- CREATE SCHEMA
+
+> SET search_path = nn7
+-- SET
+
+> CREATE TABLE r (a int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO r VALUES (1,NULL,-1)
+-- INSERT 0 1
+
+> ALTER TABLE r ADD CONSTRAINT c0 CHECK (c > 0) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER a TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER c TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER c TYPE int, ADD CONSTRAINT c1 CHECK (a > 5)
+ERROR 23514: check constraint "c1" of relation "r" is violated by some row
+OBJECTS: schema=nn7 table=r constraint=c1
+
+> ALTER TABLE r ADD CONSTRAINT c2 CHECK (a > 5) NOT VALID, ALTER c TYPE int
+-- ALTER TABLE
+
+> ALTER TABLE r ALTER a TYPE text
+ERROR 42883: operator does not exist: text > integer
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'r'::regclass ORDER BY 1
+conname:name | convalidated:bool
+c0 | f
+c2 | f
+-- SELECT 2
+
+> CREATE FUNCTION f(int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT true'
+-- CREATE FUNCTION
+
+> CREATE TABLE v (a int CHECK (f(a)), b int)
+-- CREATE TABLE
+
+> INSERT INTO v VALUES (1, 1)
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION f(int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT false'
+-- CREATE FUNCTION
+
+> ALTER TABLE v ALTER b TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE v ALTER a TYPE bigint
+ERROR 42883: function f(bigint) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> ALTER TABLE v ALTER b TYPE text
+-- ALTER TABLE
+
+> VACUUM FULL v
+-- VACUUM
+
+> CREATE DOMAIN pos AS int
+-- CREATE DOMAIN
+
+> CREATE TABLE d (a pos, b int)
+-- CREATE TABLE
+
+> INSERT INTO d VALUES (-1, 1)
+-- INSERT 0 1
+
+> ALTER DOMAIN pos ADD CONSTRAINT dc CHECK (VALUE > 0) NOT VALID
+-- ALTER DOMAIN
+
+> ALTER TABLE d ALTER b TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE d ALTER a TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE d ALTER a TYPE pos
+ERROR 23514: value for domain pos violates check constraint "dc"
+OBJECTS: schema=nn7 datatype=pos constraint=dc
+
+> RESET search_path
+-- RESET
+
+> DROP SCHEMA nn3, nn4, nn5, nn6, nn6s, nn7 CASCADE
+NOTICE 00000: drop cascades to 44 other objects
+DETAIL: drop cascades to table nn7.r
+DETAIL: drop cascades to function nn7.f(integer)
+DETAIL: drop cascades to table nn7.v
+DETAIL: drop cascades to type nn7.pos
+DETAIL: drop cascades to table nn7.d
+DETAIL: drop cascades to table nn6s.a
+DETAIL: drop cascades to table nn6s.z
+DETAIL: drop cascades to table nn6.a
+DETAIL: drop cascades to table nn6.a_b
+DETAIL: drop cascades to table nn6.a_b_c
+DETAIL: drop cascades to table nn6.y
+DETAIL: drop cascades to table nn6.z
+DETAIL: drop cascades to table nn6.z_e
+DETAIL: drop cascades to table nn6.w
+DETAIL: drop cascades to type nn6.dm
+DETAIL: drop cascades to table nn6.dmt
+DETAIL: drop cascades to type nn6.dn
+DETAIL: drop cascades to type nn6.dn2
+DETAIL: drop cascades to table nn6.inh1
+DETAIL: drop cascades to table nn6.inh2
+DETAIL: drop cascades to table nn6.inh3
+DETAIL: drop cascades to table nn6.inh4
+DETAIL: drop cascades to table nn6.inh5
+DETAIL: drop cascades to table nn6.pk
+DETAIL: drop cascades to table nn6.pl
+DETAIL: drop cascades to table nn6.pm
+DETAIL: drop cascades to table nn5.r
+DETAIL: drop cascades to table nn5.p
+DETAIL: drop cascades to table nn5.c
+DETAIL: drop cascades to table nn5.gc
+DETAIL: drop cascades to table nn5.q
+DETAIL: drop cascades to table nn5.n
+DETAIL: drop cascades to table nn4.rp
+DETAIL: drop cascades to table nn4.rc
+DETAIL: drop cascades to table nn4.p2
+DETAIL: drop cascades to table nn4.c2
+DETAIL: drop cascades to table nn4.lone
+DETAIL: drop cascades to table nn3.r
+DETAIL: drop cascades to table nn3.r1
+DETAIL: drop cascades to table nn3.x1
+DETAIL: drop cascades to table nn3.p
+DETAIL: drop cascades to table nn3.c_
+DETAIL: drop cascades to table nn3.p2
+DETAIL: drop cascades to table nn3.c2
+-- DROP SCHEMA
+

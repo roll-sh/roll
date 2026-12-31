@@ -1,0 +1,214 @@
+/* Rows of what a month costs, here and elsewhere (cost-rows.tsx). The words are on the page's column, the
+   rows go out to the screen's edges. */
+.cr-say {
+  display: grid;
+  gap: 1.25rem;
+}
+.cr-say h3 {
+  font-size: 1.75rem;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+/* Roll's is the only one in the accent, and large. Everybody else's is grey, beside its name. */
+.cr-chart {
+  --high: 1.5rem;
+  --price: 0rem;
+  margin-top: 2.5rem;
+}
+.cr-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.35rem 1rem;
+  padding-block: 0.55rem;
+  container-type: inline-size;
+}
+.cr-row > a,
+.cr-row > p:first-child {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: max-content;
+  border-radius: 3px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.cr-row > a:hover {
+  color: var(--fg);
+}
+.cr-row > p:first-child {
+  color: var(--fg);
+  font-weight: 500;
+}
+.cr-row > p:first-child small {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.cr-row > p:first-child:has(small) {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  line-height: 1.3;
+}
+/* On a phone it's level with roll's blocks, which are short. */
+.cr-beside {
+  position: absolute;
+  bottom: 0.7rem;
+  left: 2.25rem;
+  color: var(--muted);
+  font-size: 14px;
+}
+.cr-beside b {
+  font-weight: 500;
+}
+/* Only for starting jobs. */
+.cr-blocks i[data-starts] {
+  border: 2px solid color-mix(in oklab, var(--fg) 42%, var(--bg));
+  background: none;
+}
+.cr-price small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.cr-blocks {
+  display: flex;
+  grid-area: 2 / 1 / auto / -1;
+  min-height: var(--high);
+}
+.cr-blocks i {
+  flex: none;
+  /* The longest row and its price are as wide as there's room for. */
+  width: max(3px, calc((100cqw - var(--price)) / var(--most) * var(--part, 1) - 2px));
+  height: var(--high);
+  margin-right: 2px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 42%, var(--bg));
+}
+.cr-ours .cr-blocks i {
+  background: var(--accent);
+}
+.cr-price {
+  color: var(--muted);
+  font-size: 17px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.cr-figure {
+  color: var(--accent);
+  white-space: nowrap;
+}
+.cr-figure b {
+  font-size: 3.5rem;
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 1;
+}
+.cr-figure span {
+  font-size: 16px;
+  font-weight: 500;
+}
+.cr-sitter {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 4rem;
+  height: 4rem;
+}
+.cr-first {
+  padding-right: 4.5rem;
+}
+@media (min-width: 48rem) {
+  .cr-say {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: end;
+    gap: 2rem;
+  }
+  .cr-chart {
+    --high: 3.25rem;
+    --name: 8.5rem;
+    --price: 15.5rem;
+    margin-top: 3.5rem;
+  }
+  .cr-row {
+    display: flex;
+    gap: 0;
+    padding-block: 0.3rem;
+  }
+  .cr-row > a,
+  .cr-row > p:first-child {
+    flex: none;
+    width: var(--name);
+    font-size: 18px;
+  }
+  .cr-blocks i {
+    border-radius: 5px;
+    margin-right: 3px;
+    width: max(3px, calc((100cqw - var(--price)) / var(--most) * var(--part, 1) - 3px));
+  }
+  .cr-price {
+    margin-left: 1rem;
+    font-size: 26px;
+    letter-spacing: -0.03em;
+  }
+  .cr-first {
+    --high: 6.5rem;
+    padding: 0 0 0.6rem;
+  }
+  .cr-figure {
+    margin-left: 1.25rem;
+  }
+  .cr-price small {
+    font-size: 14px;
+  }
+  .cr-beside {
+    position: static;
+    align-self: end;
+    margin: 0 0 0.45rem 2.5rem;
+    line-height: 1.3;
+  }
+  .cr-beside b {
+    display: block;
+    font-size: 26px;
+    letter-spacing: -0.03em;
+  }
+  .cr-say h3 {
+    font-size: 2.5rem;
+  }
+  .cr-figure b {
+    font-size: 7rem;
+  }
+  .cr-figure span {
+    margin-left: 0.5rem;
+    font-size: 20px;
+  }
+  .cr-sitter {
+    position: static;
+    width: 7rem;
+    height: 7rem;
+    margin-left: 2rem;
+  }
+}
+@media (min-width: 64rem) {
+  .cr-say {
+    gap: 4rem;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cr-blocks i {
+    animation: cr-lay 260ms cubic-bezier(0.3, 0, 0.7, 1);
+  }
+}
+@keyframes cr-lay {
+  from {
+    opacity: 0;
+    translate: 2rem 0;
+  }
+}

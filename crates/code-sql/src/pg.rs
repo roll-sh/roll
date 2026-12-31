@@ -9,7 +9,7 @@ use crate::{Error, Isolation, PgOptions, Result, ValueRef, translate};
 use bytes::{BufMut, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -218,6 +218,23 @@ struct PoolInner {
     /// Every session is `default_transaction_read_only` (a read region's replica: lib.rs,
     /// [`crate::Db::connect_read_only`]).
     read_only: bool,
+}
+
+/// The connections a pool has opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Opened {
+    pub connections: u64,
+    /// So many of them once an idle one had been closed for it, as the process had all it may have ([`limit_connections`]).
+    pub in_place: u64,
+    /// How long they took to log in, all together. (Not the wait for a place.)
+    pub took: Duration,
+}
+
+static OPENED: Mutex<BTreeMap<Arc<str>, Opened>> = Mutex::new(BTreeMap::new());
+
+/// Since this process began, by the pools' schemas. (Without the connections that LISTEN and those that ask whether a server is there.)
+pub fn opened_so_far() -> BTreeMap<Arc<str>, Opened> {
+    OPENED.lock().clone()
 }
 
 struct PoolState {
@@ -580,9 +597,12 @@ impl Pool {
                 Ok(v) if c.failed.borrow().is_some() => {
                     // A statement failed and `f` carried on: Postgres has aborted the transaction,
                     // and COMMIT would silently roll it back. Never report that as success.
-                    let first = c.failed.borrow_mut().take().unwrap_or_default();
+                    let first = c.failed.borrow_mut().take();
                     drop(v);
-                    Err(Error::Other(format!("a statement failed inside the transaction, so nothing was written: {first}")))
+                    match first {
+                        Some(e @ Error::Unfit(_)) => Err(e),
+                        first => Err(Error::Other(format!("a statement failed inside the transaction, so nothing was written: {}", first.map(|e| e.to_string()).unwrap_or_default()))),
+                    }
                 }
                 Ok(v) => match c.commit() {
                     Ok(()) => {
@@ -811,7 +831,7 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
             })
             .await
             {
-                Ok(Ok(slot)) => Some(slot),
+                Ok(Ok((slot, _))) => Some(slot),
                 Ok(Err(e)) => {
                     tracing::warn!(db = %url, error = %e, "no connection free to LISTEN on; retrying");
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -951,13 +971,14 @@ impl PoolInner {
     }
 
     fn open_conn(&self, pooled: bool, generation: u64) -> Result<PgConn> {
-        let slot = match &self.cap {
-            Some(cap) => Some(cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
+        let (slot, in_place) = match &self.cap {
+            Some(cap) => cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
                 Error::PoolTimeout(waited) => waited_out(&self.schema, waited),
                 e => e,
-            })?),
-            None => None,
+            }).map(|(slot, in_place)| (Some(slot), in_place))?,
+            None => (None, false),
         };
+        let began = Instant::now();
         let (config, tls) = (self.config.clone(), self.tls.clone());
         let timeout = self.opts.statement_timeout.as_millis();
         let setup = format!(
@@ -996,6 +1017,11 @@ impl PoolInner {
             Ok::<_, tokio_postgres::Error>(client)
         }));
         let client = self.server.wait(Some(OPENING), async { (&mut opening.0).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())) })?;
+        {
+            let mut all = OPENED.lock();
+            let o = all.entry(self.schema.clone()).or_default();
+            *o = Opened { connections: o.connections + 1, in_place: o.in_place + u64::from(in_place), took: o.took + began.elapsed() };
+        }
         Ok(PgConn::new(client, generation, &self.schema, self.server.clone(), self.opts.statement_timeout + self.opts.patience.beyond, was_cut))
     }
 
@@ -1167,8 +1193,8 @@ impl Cap {
         oldest.is_some_and(|(_, p)| p.close_idle())
     }
 
-    /// `server`: it isn't waited for while that is away.
-    fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>) -> Result<Slot> {
+    /// A place, and whether an idle connection was closed for it. `server`: it isn't waited for while that is away.
+    fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>) -> Result<(Slot, bool)> {
         let deadline = Instant::now() + timeout;
         let mut wonders: Option<Wonders> = server.map(|s| s.wonders());
         let mut closed: Option<Instant> = None;
@@ -1181,7 +1207,7 @@ impl Cap {
                 let mut state = self.state.lock();
                 if state.open < state.limit {
                     state.open += 1;
-                    return Ok(Slot(self.clone()));
+                    return Ok((Slot(self.clone()), closed.is_some()));
                 }
             }
             // Full: close another pool's idle connection. No lock held: closing one gives its
@@ -1339,7 +1365,7 @@ pub(crate) struct PgConn {
     in_tx: Cell<bool>,
     idle_since: Cell<Instant>,
     /// The first statement that failed in the current transaction.
-    failed: RefCell<Option<String>>,
+    failed: RefCell<Option<Error>>,
     /// What [`PgConn::claim`] hashes keys with: the schema's, so two schemas' claims (or a claim
     /// and a schema's migration lock) never meet.
     salt: u64,
@@ -1419,6 +1445,11 @@ impl PgConn {
 
     /// Classify an error: remember whether the transaction can be re-run.
     fn note(&self, e: Failed) -> Error {
+        self.note_of(e, None)
+    }
+
+    /// The same of a statement and how many bytes went with it.
+    fn note_of(&self, e: Failed, asked: Option<(&str, usize)>) -> Error {
         match e.code() {
             Some("40001" | "40P01") => self.conflict.set(true),
             // A cached plan went stale after a schema change (another node migrating), or a
@@ -1433,11 +1464,12 @@ impl PgConn {
         if self.client.is_closed() || match &e { Failed::Said(e) => e.is_closed() || ends_session(e), Failed::Away | Failed::Late(_) => true } {
             self.broken.set(true);
         }
-        let err = Error::from(e);
+        let why = asked.and_then(|(sql, sent)| unfit(&e, sql, sent));
+        let err = why.map_or_else(|| Error::from(e), Error::Unfit);
         if self.in_tx.get() {
             let mut failed = self.failed.borrow_mut();
             if failed.is_none() {
-                *failed = Some(err.to_string());
+                *failed = Some(err.again());
             }
         }
         err
@@ -1458,7 +1490,7 @@ impl PgConn {
     }
 
     /// Run `op` with the statement; once more after a stale cached plan.
-    fn with_statement<T>(&self, sql: &str, mut op: impl FnMut(&Statement) -> std::result::Result<T, Failed>) -> Result<T> {
+    fn with_statement<T>(&self, sql: &str, sent: usize, mut op: impl FnMut(&Statement) -> std::result::Result<T, Failed>) -> Result<T> {
         let mut retried = false;
         loop {
             let st = self.statement(sql)?;
@@ -1471,7 +1503,7 @@ impl PgConn {
                         retried = true;
                         continue;
                     }
-                    return Err(self.note(e));
+                    return Err(self.note_of(e, Some((sql, sent))));
                 }
             }
         }
@@ -1480,7 +1512,7 @@ impl PgConn {
     pub(crate) fn execute(&self, sql: &str, values: &[ValueRef<'_>]) -> Result<u64> {
         let params: Vec<Param<'_>> = values.iter().map(|v| Param(*v)).collect();
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        self.with_statement(sql, |st| self.wait(self.client.execute(st, &refs)))
+        self.with_statement(sql, sent(values), |st| self.wait(self.client.execute(st, &refs)))
     }
 
     pub(crate) fn execute_many(&self, sql: &str, rows: &[Vec<ValueRef<'_>>]) -> Result<u64> {
@@ -1488,7 +1520,8 @@ impl PgConn {
         for chunk in rows.chunks(PIPELINE) {
             let params: Vec<Vec<Param<'_>>> = chunk.iter().map(|r| r.iter().map(|v| Param(*v)).collect()).collect();
             let refs: Vec<Vec<&(dyn ToSql + Sync)>> = params.iter().map(|r| r.iter().map(|p| p as &(dyn ToSql + Sync)).collect()).collect();
-            total += self.with_statement(sql, |st| {
+            let most = chunk.iter().map(|r| sent(r)).max().unwrap_or(0);
+            total += self.with_statement(sql, most, |st| {
                 let futs = refs.iter().map(|r| self.client.execute(st, r));
                 self.wait_for_all(futures::future::try_join_all(futs)).map(|n| n.iter().sum::<u64>())
             })?;
@@ -1506,7 +1539,11 @@ impl PgConn {
         for chunk in calls.chunks(PIPELINE) {
             let refs: Vec<Vec<&(dyn ToSql + Sync)>> = chunk.iter().map(|(_, p)| p.iter().map(|p| p as &(dyn ToSql + Sync)).collect()).collect();
             let futs = chunk.iter().zip(&refs).map(|((i, _), r)| self.client.execute(stmts[*i].as_ref().expect("prepared"), r));
-            let n = self.wait_for_all(futures::future::try_join_all(futs)).map_err(|e| self.note(e))?;
+            let n = self.wait_for_all(futures::future::try_join_all(futs)).map_err(|e| {
+                // (Which of them it was isn't said: the one with the longest row, for a name.)
+                let longest = steps.iter().map(|(sql, rows)| (*sql, rows.iter().map(|r| sent(r)).max().unwrap_or(0))).max_by_key(|s| s.1);
+                self.note_of(e, longest)
+            })?;
             for ((i, _), n) in chunk.iter().zip(n) {
                 counts[*i] += n;
             }
@@ -1517,7 +1554,7 @@ impl PgConn {
     pub(crate) fn query(&self, sql: &str, values: &[ValueRef<'_>]) -> Result<Vec<tokio_postgres::Row>> {
         let params: Vec<Param<'_>> = values.iter().map(|v| Param(*v)).collect();
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        self.with_statement(sql, |st| self.wait(self.client.query(st, &refs)))
+        self.with_statement(sql, sent(values), |st| self.wait(self.client.query(st, &refs)))
     }
 
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {
@@ -1548,9 +1585,71 @@ fn is_text(t: &Type) -> bool {
 
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
 
+/// What [`Error::Unfit`] says of text with a NUL in it, and of text that is too long for an index: with what is beside it there it
+/// may take up to 2,704 bytes, after packing.
+const NUL: &str = "text can't contain NUL (\\u0000) characters";
+const TOO_LONG: &str = "a name or an id in this is too long: use at most 2,000 bytes (if nothing you sent is that long, it's a fault of roll's)";
+/// So much text at least was sent with a statement if what's too long for an index came with it.
+const FILLS_AN_INDEX: usize = 2_500;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{NUL}")]
+struct HasNul;
+
+/// The bytes that go with a statement's values.
+fn sent(values: &[ValueRef<'_>]) -> usize {
+    values.iter().map(|v| match v {
+        ValueRef::Text(s) => s.len(),
+        ValueRef::Blob(b) => b.len(),
+        _ => 0,
+    }).sum()
+}
+
+/// Why, if `sql` was refused for a value that the database can't hold, of the `sent` bytes that came with it. As a rule a caller sent
+/// it, and hears so. Not what the database made itself: a calculation's answer, what is stored already, an index's entry that is
+/// longer than all that was sent. Those stay errors.
+///
+/// What roll made before it sent it (a key joined of several, a list) looks the same as a caller's here, and nobody would see that any
+/// more: so each statement says it once, with the index and how much was sent, and never a value.
+fn unfit(e: &Failed, sql: &str, sent: usize) -> Option<&'static str> {
+    let Failed::Said(e) = e else { return None };
+    let (why, index) = if std::error::Error::source(e).is_some_and(|c| c.is::<HasNul>()) {
+        (NUL, None)
+    } else {
+        let db = e.as_db_error()?;
+        let long = *db.code() == SqlState::PROGRAM_LIMIT_EXCEEDED && db.message().starts_with("index row");
+        if !long || sent < FILLS_AN_INDEX {
+            return None;
+        }
+        (TOO_LONG, db.constraint())
+    };
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let name = named(sql);
+    let mut said = SAID.lock();
+    if said.len() < 1000 && said.insert(format!("{name} {}", index.unwrap_or_default())) {
+        tracing::warn!(statement = %name, index, sent, why, "the database can't hold a value: a caller's as a rule, and if not, roll's own mistake (said once for each statement)");
+    }
+    Some(why)
+}
+
+/// The beginning of a statement, up to where values may be: what it does, and to which table.
+fn named(sql: &str) -> String {
+    let words = sql.split_whitespace().take_while(|w| !["WHERE", "VALUES", "SET"].contains(&w.to_ascii_uppercase().as_str()));
+    let mut name = String::new();
+    for w in words {
+        if name.len() + w.len() > 200 {
+            name.push('…');
+            break;
+        }
+        name.push_str(if name.is_empty() { "" } else { " " });
+        name.push_str(w);
+    }
+    name
+}
+
 fn put_text(s: &str, out: &mut BytesMut) -> std::result::Result<IsNull, BoxError> {
     if s.contains('\0') {
-        return Err("text can't contain NUL characters".into());
+        return Err(HasNul.into());
     }
     out.put_slice(s.as_bytes());
     Ok(IsNull::No)

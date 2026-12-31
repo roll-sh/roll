@@ -1,0 +1,85 @@
+> create type inn as (a int, b text)
+-- CREATE TYPE
+
+> create domain di as inn check ((value).a > 0)
+-- CREATE DOMAIN
+
+> create type outr as (f di, g text)
+-- CREATE TYPE
+
+> create table t(id int)
+-- CREATE TABLE
+
+> create table c1(id int, check ('("(-1,x)",y)'::outr is not null))
+ERROR 23514: value for domain di violates check constraint "di_check" (at 32)
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> create table c2(id int, check (id > 0 or '("(-1,x)",y)'::outr is null))
+ERROR 23514: value for domain di violates check constraint "di_check" (at 42)
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> create table c3(id int, check ('("(1,x)",y)'::outr is not null))
+-- CREATE TABLE
+
+> insert into c3 values (1)
+-- INSERT 0 1
+
+> create view v1 as select '("(-1,x)",y)'::outr as r
+ERROR 23514: value for domain di violates check constraint "di_check" (at 26)
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> create view v2 as select '("(1,x)",y)'::outr as r
+-- CREATE VIEW
+
+> create table d1(id int, r outr default '("(-1,x)",y)')
+ERROR 23514: value for domain di violates check constraint "di_check" (at 40)
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> create policy p1 on t using ('("(-1,x)",y)'::outr is not null)
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> create table d2(id int, r outr default '("(1,x)",y)')
+-- CREATE TABLE
+
+> insert into d2(id) values (1) returning r
+r:user
+("(1,x)",y)
+-- INSERT 0 1
+
+> select '("(-1,x)",y)'::outr
+ERROR 23514: value for domain di violates check constraint "di_check" (at 8)
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> create type deep as (i inn, c int)
+-- CREATE TYPE
+
+> create domain dd as deep check (((value).i).a > 0)
+-- CREATE DOMAIN
+
+> create type outd as (f dd)
+-- CREATE TYPE
+
+> create table c4(id int, check ('("(""(-1,x)"",1)")'::outd is not null))
+ERROR 23514: value for domain dd violates check constraint "dd_check" (at 32)
+OBJECTS: schema=public datatype=dd constraint=dd_check
+
+> create table c5(id int, check ('("(""(1,x)"",1)")'::outd is not null))
+-- CREATE TABLE
+
+> create table src(a int, b text)
+-- CREATE TABLE
+
+> create domain dr as src check ((value).a > 0)
+-- CREATE DOMAIN
+
+> create type outt as (f dr)
+-- CREATE TYPE
+
+> create table c6(id int, check ('("(-1,x)")'::outt is not null))
+ERROR 23514: value for domain dr violates check constraint "dr_check" (at 32)
+OBJECTS: schema=public datatype=dr constraint=dr_check
+
+> create table c7(id int, check ('("(1,x)")'::outt is not null))
+-- CREATE TABLE
+

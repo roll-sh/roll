@@ -14,6 +14,7 @@ pub mod docker;
 pub mod engine;
 pub mod fargate;
 pub mod isolation;
+pub mod leaving;
 pub mod pool;
 pub mod preview;
 pub mod runner;

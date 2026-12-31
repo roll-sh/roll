@@ -2583,6 +2583,16 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("no preview {id}")))
     }
 
+    /// Which of `ids` are previews (200 a read).
+    pub fn exist(&self, ids: &[String]) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.db.read(|c| c.query(&format!("SELECT id FROM previews WHERE id IN ({marks})"), chunk, |r| r.get::<_, String>(0)))?);
+        }
+        Ok(out)
+    }
+
     pub fn row_by_change(&self, change: &str) -> Result<Option<Row>> {
         Ok(self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM previews WHERE change_id = ?"), [change], row).optional())?)
     }

@@ -26,6 +26,8 @@ pub(super) struct Elements {
     pub(super) rows: RowKeys,
     /// Token (index column, kind, bytes) to the rows having it, ascending.
     post: BTreeMap<Box<[u8]>, Posting>,
+    /// The memory of `post`: its keys and lists, and a share of its nodes for each.
+    post_bytes: usize,
     /// Rows always read (a value it can't key).
     pub(super) always: Vec<u32>,
     built: usize,
@@ -124,7 +126,13 @@ struct Paths<'a> {
     arrs: Vec<u32>,
     out: &'a mut Vec<Vec<u8>>,
     exact: bool,
+    /// How many bytes more its tokens may take (each repeats the keys above it: a deep value's
+    /// are many times its size). 0: they took more, and not all are in `out`.
+    room: usize,
 }
+
+/// The most a row's path tokens may take: a row with more is read by every search.
+const ROW_PATHS: usize = 32 << 20;
 
 /// Key `k` as a step of a path token.
 fn path_key(buf: &mut Vec<u8>, k: &str) {
@@ -161,10 +169,11 @@ fn path_prefix<'a>(col: usize, keys: impl Iterator<Item = &'a str>, kind: u8, b:
 }
 
 impl Paths<'_> {
-    fn of(col: usize, j: &Jsonb, out: &mut Vec<Vec<u8>>) -> bool {
-        let mut p = Paths { col, keys: Vec::new(), arrs: vec![0], out, exact: true };
+    /// (Whether the tokens decide `@>` of `j` by themselves, whether they fit in `room`.)
+    fn of(col: usize, j: &Jsonb, out: &mut Vec<Vec<u8>>, room: usize) -> (bool, bool) {
+        let mut p = Paths { col, keys: Vec::new(), arrs: vec![0], out, exact: true, room };
         p.walk(j);
-        p.exact
+        (p.exact, p.room > 0)
     }
 
     fn token(&self, kind: u8, b: &[u8], arrs: &[u32]) -> Vec<u8> {
@@ -214,8 +223,11 @@ impl Paths<'_> {
             }
             j => {
                 let (kind, b) = json_leaf(j).expect("a scalar");
-                let t = self.token(kind, &b, &self.arrs);
-                self.out.push(t);
+                self.room = self.room.saturating_sub(self.keys.len() + b.len() + self.arrs.len() + std::mem::size_of::<Vec<u8>>());
+                if self.room > 0 {
+                    let t = self.token(kind, &b, &self.arrs);
+                    self.out.push(t);
+                }
                 1
             }
         }
@@ -228,10 +240,10 @@ fn contained(col: usize, q: &Jsonb) -> (Vec<Vec<u8>>, bool, bool) {
     let mut toks = Vec::new();
     if let Some((kind, b)) = json_leaf(q) {
         // (A raw scalar contains it, and a top-level array with it as an element.)
-        let p = Paths { col, keys: Vec::new(), arrs: Vec::new(), out: &mut Vec::new(), exact: true };
+        let p = Paths { col, keys: Vec::new(), arrs: Vec::new(), out: &mut Vec::new(), exact: true, room: usize::MAX };
         return (vec![p.token(kind, &b, &[0]), p.token(kind, &b, &[1])], false, true);
     }
-    let exact = Paths::of(col, q, &mut toks);
+    let (exact, _) = Paths::of(col, q, &mut toks, usize::MAX);
     toks.sort_unstable();
     toks.dedup();
     let exact = exact && !toks.is_empty();
@@ -258,7 +270,9 @@ fn row_tokens(col: usize, v: &Value, path_ops: bool, out: &mut Vec<Vec<u8>>) -> 
             }
         }
         Value::Jsonb(j) => {
-            Paths::of(col, j, out);
+            if !Paths::of(col, j, out, ROW_PATHS).1 {
+                return false;
+            }
             if path_ops {
                 return true;
             }
@@ -281,10 +295,13 @@ fn row_tokens(col: usize, v: &Value, path_ops: bool, out: &mut Vec<Vec<u8>>) -> 
     true
 }
 
+/// A posting list's entry in the B-tree, besides its key's bytes and its own: a share of a node.
+pub(super) const ENTRY: usize = std::mem::size_of::<(Box<[u8]>, Posting)>() * 3 / 2;
+
 impl Placing for Elements {
     const ROW_CAP: bool = true;
     fn make(shape: Shape, fingerprint: String, ts: u64) -> Elements {
-        Elements { cols: shape.parts, path_ops: shape.path_ops, fingerprint, ts, rows: RowKeys::default(), post: BTreeMap::new(), always: Vec::new(), built: 0, written: false }
+        Elements { cols: shape.parts, path_ops: shape.path_ops, fingerprint, ts, rows: RowKeys::default(), post: BTreeMap::new(), post_bytes: 0, always: Vec::new(), built: 0, written: false }
     }
     fn add(&mut self, suffix: &[u8], vals: Option<&[Value]>) {
         let row = self.rows.push(suffix);
@@ -298,10 +315,10 @@ impl Placing for Elements {
         toks.dedup();
         for t in toks {
             match self.post.get_mut(&t[..]) {
-                Some(l) => l.push(row),
+                Some(l) => self.post_bytes += l.push(row),
                 None => {
                     let mut l = Posting::default();
-                    l.push(row);
+                    self.post_bytes += t.len() + l.push(row) + ENTRY;
                     self.post.insert(t.into_boxed_slice(), l);
                 }
             }
@@ -311,6 +328,7 @@ impl Placing for Elements {
         self.built = self.rows.len();
         self.rows.shrink();
         self.post.values_mut().for_each(|l| l.bytes.shrink_to_fit());
+        self.post_bytes = self.post.iter().map(|(k, l)| k.len() + l.heap_bytes() + ENTRY).sum();
     }
     fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -319,10 +337,7 @@ impl Placing for Elements {
         self.rows.len() > 2 * self.built + 4096
     }
     fn heap_bytes(&self) -> usize {
-        // (A B-tree entry: its key and list, a share of its node.)
-        self.rows.heap_bytes()
-            + self.post.iter().map(|(k, l)| k.len() + l.heap_bytes() + std::mem::size_of::<(Box<[u8]>, Posting)>() * 3 / 2).sum::<usize>()
-            + self.always.capacity() * 4
+        self.rows.heap_bytes() + self.post_bytes + self.always.capacity() * 4
     }
     fn full(&self) -> bool {
         self.rows.full()

@@ -95,6 +95,12 @@ pub fn cidr(s: &str) -> Option<(u32, u8)> {
     Some((u32::from(ip.parse::<Ipv4Addr>().ok()?), len))
 }
 
+/// The first address of `subnet`, for `--gateway`: some versions of Docker 28 don't say which one
+/// they chose, so it's named where roll has to know it.
+pub fn gateway(subnet: &str) -> Option<String> {
+    cidr(subnet).filter(|(_, len)| *len <= 30).map(|(first, _)| Ipv4Addr::from(first + 1).to_string())
+}
+
 fn mask(len: u8) -> u32 {
     if len == 0 { 0 } else { u32::MAX << (32 - len) }
 }
@@ -109,6 +115,7 @@ mod tests {
         assert_eq!(pool, Pool::of([10, 251, 0, 0], 16));
         assert_eq!(pool.to_string(), "10.251.0.0/16");
         assert_eq!(pool.slots(), 1024);
+        assert_eq!((gateway("10.251.3.64/26").as_deref(), gateway("fd00::/64")), (Some("10.251.3.65"), None));
         let first = pool.free_for("prj_a", &[]).unwrap();
         assert!(first.starts_with("10.251.") && first.ends_with("/26"), "{first}");
         assert_eq!(pool.free_for("prj_a", &[]).unwrap(), first, "the same start every time");

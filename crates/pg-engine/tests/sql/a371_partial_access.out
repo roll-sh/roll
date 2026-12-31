@@ -156,3 +156,88 @@ count:int8 | max:int4
 > DROP TABLE a371_p
 -- DROP TABLE
 
+> CREATE TABLE a371_near (p point, a int)
+-- CREATE TABLE
+
+> INSERT INTO a371_near SELECT point(g, 0), g FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a371_near_s ON a371_near USING spgist (p) WHERE a > 60
+-- CREATE INDEX
+
+> ANALYZE a371_near
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT a FROM a371_near WHERE a > 60 ORDER BY p <-> point '(45,0)' LIMIT 2
+QUERY PLAN:text
+Limit
+  ->  Index Scan using a371_near_s on a371_near
+        Order By: (p <-> '(45,0)'::point)
+-- EXPLAIN
+
+> SELECT a FROM a371_near WHERE a > 60 ORDER BY p <-> point '(45,0)' LIMIT 2
+a:int4
+61
+62
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO a371_near VALUES ('(45,0)', 3), ('(44,0)', 61)
+-- INSERT 0 2
+
+> SELECT a FROM a371_near WHERE a > 60 ORDER BY p <-> point '(45,0)' LIMIT 2
+a:int4
+61
+61
+-- SELECT 2
+
+> DELETE FROM a371_near WHERE a IN (SELECT a FROM a371_near WHERE a > 60 ORDER BY p <-> point '(45,0)' LIMIT 1) RETURNING a, p
+a:int4 | p:600
+61 | (61,0)
+61 | (44,0)
+-- DELETE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP INDEX a371_near_s
+-- DROP INDEX
+
+> CREATE INDEX a371_near_g ON a371_near USING gist (p) WHERE a > 50
+-- CREATE INDEX
+
+> BEGIN ISOLATION LEVEL SERIALIZABLE
+-- BEGIN
+
+> SELECT a FROM a371_near WHERE a > 50 ORDER BY p <-> point '(45,0)' LIMIT 2
+a:int4
+51
+52
+-- SELECT 2
+
+> DELETE FROM a371_near WHERE a IN (SELECT a FROM a371_near WHERE a > 50 AND p <@ box '((40,1),(52,-1))') RETURNING a
+a:int4
+51
+52
+-- DELETE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> DROP TABLE a371_near
+-- DROP TABLE
+

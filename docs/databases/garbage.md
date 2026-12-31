@@ -22,6 +22,12 @@ lose commits, acknowledged ones too (the crate's documentation, "One case rests 
   leaves nothing alone. A pass that fails because storage does counts too, so let an alarm on this one
   wait for a day.
 
+**Not an error:** `garbage collection leaves something alone that a newer release wrote`, or `no garbage is collected here`. During a
+deploy, or after one was taken back, a node may meet a version that it doesn't know (README.md, "What a release may write"). It
+deletes nothing that this may concern, and the metric doesn't count it. A node that knows the version collects it. Look into it
+only if it's still there days after the last deploy: then a release wrote what the one before couldn't read. With `no garbage is
+collected here` that is all garbage of both products, and so far nothing but this line in the log says so.
+
 ## What it means meanwhile
 
 Databases go on as usual: nothing that serves them reads what a pass writes. But of what is left alone
@@ -53,7 +59,7 @@ later. A log that some manifest names is part of that database.
 | --- | --- |
 | `the index of its segment … is gone`, `… index … is gone` | [Bring back](#bringing-an-object-back) `dblog/idx/<log>/<number>.zst`. If it has none, that log stays as it is for good: it costs its storage and nothing else. |
 | `it needs segment …, which is gone`, `it needs …, which is gone` (or `unreadable`) | That database misses data. [Bring the object back](#bringing-an-object-back). If there are none, restore the database to a moment before (it may work, history has its own objects), and purge the damaged one. |
-| `its manifest is unreadable` | The one case for an older version of `dblog/t/<database>/manifest.json`: the last that is readable. Commits after it are lost, so compare its time with the database's last use, and tell its owner. |
+| `it is unreadable: its manifest` | The one case for an older version of `dblog/t/<database>/manifest.json`: the last that is readable. Commits after it are lost, so compare its time with the database's last use, and tell its owner. |
 | `it was branched from …, which doesn't know that` | Put an empty object at `dblog/t/<parent>/b/<branch>`. If the parent's manifest is gone too, the branch may have lost what they shared: open it and read it whole. |
 | `it has frames in segments, but names no log`, `… which nothing else says`, `… which its owner doesn't know` | A bug. Keep the manifest (`dblog/t/<database>/manifest.json`) and the book, and tell whoever works on `tenant-log`. |
 

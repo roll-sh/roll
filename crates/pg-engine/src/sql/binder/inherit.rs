@@ -26,10 +26,11 @@ fn expand(
     let parent = scan.table.clone();
     let mut inputs = Vec::new();
     let my_temp = cat.schema_unchecked("pg_temp").map(|s| s.oid);
-    for oid in cat.expansion(parent.oid) {
+    for oid in cat.expansion_in_order(parent.oid) {
         let Some(t) = cat.table(oid) else { continue };
-        // Another session's temporary child isn't scanned (RELATION_IS_OTHER_TEMP).
-        if oid != parent.oid && t.temporary && Some(t.schema) != my_temp {
+        // Another session's temporary child isn't scanned (RELATION_IS_OTHER_TEMP), but its partitions, of a table of its own, are looked at:
+        // `perms::planned_temporary` refuses what is left of them.
+        if oid != parent.oid && t.temporary && Some(t.schema) != my_temp && !(parent.temporary && parent.partkey.is_some()) {
             continue;
         }
         // Partitioned tables hold no rows of their own.
@@ -115,17 +116,16 @@ pub fn child_columns(parent: &Table, child: &Table, with_key: bool, sys: bool) -
     out
 }
 
-/// An expression over the parent's row as one over the child's.
+/// An expression over the parent's row as one over the child's. What is behind the columns, the system columns, is
+/// behind the child's, of which there may be more or fewer.
 pub fn to_child(e: Expr, parent: &Table, child: &Table) -> Expr {
     if parent.oid == child.oid {
         return e;
     }
-    e.remap_cols(&|i| {
-        parent
-            .columns
-            .get(i)
-            .and_then(|c| child.column_index(&c.name))
-            .unwrap_or(i)
+    let n = parent.columns.len();
+    e.remap_cols(&|i| match parent.columns.get(i) {
+        Some(c) => child.column_index(&c.name).unwrap_or(i),
+        None => child.columns.len() + i - n,
     })
 }
 
@@ -158,8 +158,11 @@ impl super::Binder<'_, '_> {
             if let crate::catalog::ConstraintKind::Check { expr, .. } = &c.kind
                 && c.validated
             {
-                let n = super::ast::parse_expr(expr)?;
-                match self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Check)) {
+                // (One nobody can tell the meaning of proves nothing.)
+                if expr.uses.is_broken() {
+                    continue;
+                }
+                match self.bind_def_at(super::place::Place::Check(t), expr) {
                     Ok(e) => out.push(e),
                     Err(e) => {
                         self.perms = saved;
@@ -177,10 +180,8 @@ impl super::Binder<'_, '_> {
         // Virtual generated columns read as their expressions (as the query's do).
         let mut virt: Vec<(usize, Expr)> = Vec::new();
         for (i, c) in t.columns.iter().enumerate() {
-            if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated)
-                && let Ok(n) = super::ast::parse_expr(sql)
-                && let Ok(e) = self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Generated))
-                && let Ok(e) = self.coerce_assign(e, &c.ty, &c.name)
+            if let (true, false, Some(d)) = (c.virtual_gen, c.dropped, &c.generated)
+                && let Some(e) = self.bind_generated_of(t, c, d)?
             {
                 virt.push((i, e));
             }

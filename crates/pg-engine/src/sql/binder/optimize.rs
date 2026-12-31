@@ -726,7 +726,7 @@ fn strip_free_domains(e: Expr) -> Expr {
 
 /// A coercion to a domain (or an array of one) that checks nothing: a relabel to 18.6's
 /// planner.
-fn free_any(d: &crate::sql::expr::DomainCoerce) -> bool {
+pub(super) fn free_any(d: &crate::sql::expr::DomainCoerce) -> bool {
     !d.tag && !d.not_null && d.checks.is_empty() && d.base.is_none() && d.fields.is_empty()
 }
 
@@ -1836,6 +1836,7 @@ fn setop_collation(left: &Plan, right: &Plan, c: usize) -> Option<(String, bool)
                 },
                 _ => None,
             },
+            Plan::SetOp { nondet, .. } if let Some(Some(n)) = nondet.get(c) => Some((n.clone(), false)),
             Plan::SetOp { left, right, .. } => setop_collation(left, right, c),
             Plan::Sort { input, .. }
             | Plan::Filter { input, .. }
@@ -1900,11 +1901,13 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
         },
         Plan::Sort { input, .. }
         | Plan::Filter { input, .. }
-        | Plan::Distinct { input, .. }
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
         | Plan::Barrier { input, .. }
         | Plan::Context { input, .. } => output_collation(input, c),
+        // (The nondeterministic collation it compares the column by, whatever expression gives it: its rows are sorted by that.)
+        Plan::Distinct { nondet, .. } | Plan::SetOp { nondet, .. } if let Some(Some(n)) = nondet.get(c) => Some(n.clone()),
+        Plan::Distinct { input, .. } => output_collation(input, c),
         Plan::With { body, .. } => output_collation(body, c),
         Plan::Agg { input, groups, .. } => match groups.get(c)? {
             Expr::Col(j, _) => output_collation(input, *j),
@@ -1912,7 +1915,13 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
             _ => None,
         },
         Plan::SetOp { left, right, .. } => setop_collation(left, right, c).map(|x| x.0),
-        Plan::Append { inh: None, inputs, .. } => output_collation(inputs.first()?, c),
+        // (A partitioned table's too: its partitions' columns have its columns' collations.)
+        Plan::Append { inputs, .. } => output_collation(inputs.first()?, c),
+        Plan::ProjectSet { input, exprs, .. } => match exprs.get(c)? {
+            Expr::Col(j, _) => output_collation(input, *j),
+            Expr::Collate(_, name, _) => Some(name.clone()),
+            _ => None,
+        },
         Plan::Join { left, right, nleft, .. } => {
             if c < *nleft {
                 output_collation(left, c)
@@ -2275,7 +2284,8 @@ fn output_copy(e: &Expr) -> Expr {
 fn same_collation_dropped(e: Expr, cols: &[crate::catalog::Column]) -> Expr {
     let mut any = false;
     e.walk(&mut |x| any |= matches!(x, Expr::Collate(..)));
-    if !any {
+    // (Beside an outer query's value it says whose collation wins: `t.y COLLATE c = $1` may become a join's clause.)
+    if !any || e.has_outer_refs() {
         return e;
     }
     e.transform(&mut |x| {
@@ -2497,7 +2507,7 @@ fn ec_constants(
             return Some((derive(clause, from, to), None));
         }
         let name = |t: DataType| t.without_typmod() == DataType::Name;
-        let r = crate::sql::func::resolve_binop("=", &to.ty(), &k.ty()).ok()?;
+        let r = crate::sql::func::planner_op("=", &to.ty(), &k.ty()).ok()?;
         if name(from.ty()) {
             return Some((Expr::Call(r.def, vec![relabel(to), k.clone()], DataType::Bool), None));
         }
@@ -2916,8 +2926,9 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> (Vec<Expr>,
         t => t.without_typmod(),
     };
     let pair = |e: &Expr| -> Option<(Expr, Expr)> {
-        let Expr::Call(_, args, _) = e else { return None };
-        if !ec_clause(e) || fam(&args[0].ty()) != fam(&args[1].ty()) {
+        let Expr::Call(def, args, _) = e else { return None };
+        // (One that takes other strings for equal says nothing of the others' equalities: checked as written.)
+        if !ec_clause(e) || fam(&args[0].ty()) != fam(&args[1].ty()) || def.coll.as_ref().is_some_and(|c| !c.deterministic) {
             return None;
         }
         (member(&args[0]) && member(&args[1]) && !args[0].same_as(&args[1])).then(|| (args[0].clone(), args[1].clone()))
@@ -2982,7 +2993,7 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> (Vec<Expr>,
                     continue;
                 }
                 Some(e) => e,
-                None => match crate::sql::func::resolve_binop("=", &a.ty(), &b.ty()) {
+                None => match crate::sql::func::planner_op("=", &a.ty(), &b.ty()) {
                     // (An operator taking the members as they are: no coercion.)
                     Ok(r)
                         if r.arg_types.len() == 2
@@ -3866,13 +3877,7 @@ fn qual_cost(e: &Expr) -> f64 {
         // (One item: an `=`, as the parser makes it.)
         Expr::InList(_, items, _) if items.len() == 1 => cost += 1.0,
         Expr::InList(_, items, _) => cost += 0.5 * items.len() as f64,
-        // (Between text types it is a relabeling.)
-        Expr::Cast(_, from, to, _)
-            if from.without_typmod() != to.without_typmod()
-                && !(from.is_string() && to.is_string()) =>
-        {
-            cost += 1.0
-        }
+        Expr::Cast(x, from, to, _) => cost += crate::sql::costs::cast_calls(x, from, to),
         // (An uncorrelated `= ANY` over hashable values is a hashed SubPlan: per row, its
         // comparisons (cost_subplan with useHashTable; the table is built once).)
         Expr::Subquery(s)
@@ -4076,23 +4081,33 @@ fn leaf_ranges(p: &Plan, off: usize) -> Vec<(usize, usize)> {
 /// first member of its class (generate_join_implied_equalities_normal), a same-side
 /// equality before it making the class's first member another column.
 fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
-    // Members: columns and non-null constants of `=` clauses of one type family.
-    let operands = |e: &Expr| -> Option<(Expr, Expr)> {
+    // Members: columns and non-null constants of `=` clauses of one type family, each under its clause's collation: one
+    // column is a member of two classes by `a = b` and `a = c COLLATE ci` (process_equivalence keeps them apart).
+    type Member = (Expr, Option<String>);
+    let same = |a: &Member, b: &Member| a.0.same_as(&b.0) && a.1 == b.1;
+    let operands = |e: &Expr| -> Option<(Member, Member)> {
         let Expr::Call(def, args, _) = e else { return None };
         if def.name != "=" || args.len() != 2 || !ec_clause(e) || !def.strict {
             return None;
         }
         let ok = |x: &Expr| matches!(x, Expr::Col(..)) || matches!(x, Expr::Const(v, _) if !v.is_null());
         (ok(&args[0]) && ok(&args[1]) && args[0].ty().without_typmod() == args[1].ty().without_typmod())
-            .then(|| (args[0].clone(), args[1].clone()))
+            .then(|| {
+                // (One without a collation, whose operands' conflict, is in a class of such ones.)
+                let coll = match super::no_collation(def) {
+                    true => Some(super::NO_COLLATION.to_string()),
+                    false => def.coll.as_ref().filter(|c| c.oid != crate::types::collation::DEFAULT_OID).map(|c| c.name.clone()),
+                };
+                ((args[0].clone(), coll.clone()), (args[1].clone(), coll))
+            })
     };
-    let mut members: Vec<Expr> = Vec::new();
+    let mut members: Vec<Member> = Vec::new();
     let mut class: Vec<usize> = Vec::new();
     // Per class: its place (creation order) and how many source clauses it has.
     let mut place: Vec<usize> = Vec::new();
     let mut sources: Vec<usize> = Vec::new();
-    let member = |e: &Expr, members: &mut Vec<Expr>, class: &mut Vec<usize>| -> usize {
-        members.iter().position(|m| m.same_as(e)).unwrap_or_else(|| {
+    let member = |e: &Member, members: &mut Vec<Member>, class: &mut Vec<usize>| -> usize {
+        members.iter().position(|m| same(m, e)).unwrap_or_else(|| {
             members.push(e.clone());
             class.push(usize::MAX);
             members.len() - 1
@@ -4102,7 +4117,7 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
     let mut next_place = 0;
     for (i, p) in parts.iter().enumerate() {
         let Some((a, b)) = operands(p) else { continue };
-        if matches!(a, Expr::Const(..)) && matches!(b, Expr::Const(..)) {
+        if matches!(a.0, Expr::Const(..)) && matches!(b.0, Expr::Const(..)) {
             continue;
         }
         let ia = member(&a, &mut members, &mut class);
@@ -4151,10 +4166,10 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
             continue;
         }
         // (Its class now: after any merge.)
-        let Some(c) = members.iter().position(|m| m.same_as(&a)).map(|k| class[k]) else { continue };
-        let (col, k, flipped) = match (&a, &b) {
-            (Expr::Col(..), Expr::Const(..)) => (a.clone(), b.clone(), false),
-            (Expr::Const(..), Expr::Col(..)) => (b.clone(), a.clone(), true),
+        let Some(c) = members.iter().position(|m| same(m, &a)).map(|k| class[k]) else { continue };
+        let (col, k, flipped) = match (&a.0, &b.0) {
+            (Expr::Col(..), Expr::Const(..)) => (a.0.clone(), b.0.clone(), false),
+            (Expr::Const(..), Expr::Col(..)) => (b.0.clone(), a.0.clone(), true),
             _ => continue,
         };
         let generated = size(c) > 2 || sources[c] > 1;
@@ -4186,35 +4201,36 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
         if !classed[i] {
             continue;
         }
-        let Expr::Call(_, args, _) = p else { continue };
-        let (Expr::Col(x, _), Expr::Col(y, _)) = (&args[0], &args[1]) else { continue };
+        let Some((l, r)) = operands(p) else { continue };
+        let (Expr::Col(x, _), Expr::Col(y, _)) = (&l.0, &r.0) else { continue };
         if (*x < nleft) != (*y < nleft) {
             continue;
         }
         let (Some(a), Some(b)) = (
-            members.iter().position(|m| m.same_as(&args[0])),
-            members.iter().position(|m| m.same_as(&args[1])),
+            members.iter().position(|m| same(m, &l)),
+            members.iter().position(|m| same(m, &r)),
         ) else {
             continue;
         };
         let (ra, rb) = (root(&mut side, a), root(&mut side, b));
         side[rb] = ra;
     }
-    let mut first_of = |e: &Expr| {
-        let k = members.iter().position(|m| m.same_as(e))?;
+    let mut first_of = |e: &Member| {
+        let k = members.iter().position(|m| same(m, e))?;
         let r = root(&mut side, k);
-        (0..members.len()).find(|&j| root(&mut side, j) == r).map(|j| members[j].clone())
+        (0..members.len()).find(|&j| root(&mut side, j) == r).map(|j| members[j].0.clone())
     };
     for (i, p) in parts.iter_mut().enumerate() {
         if !classed[i] {
             continue;
         }
+        let Some((l, r)) = operands(p) else { continue };
         let Expr::Call(def, args, ty) = &*p else { continue };
         let (Expr::Col(x, _), Expr::Col(y, _)) = (&args[0], &args[1]) else { continue };
         if (*x < nleft) == (*y < nleft) {
             continue;
         }
-        let (Some(a), Some(b)) = (first_of(&args[0]), first_of(&args[1])) else { continue };
+        let (Some(a), Some(b)) = (first_of(&l), first_of(&r)) else { continue };
         if a.same_as(&args[0]) && b.same_as(&args[1]) {
             continue;
         }
@@ -4223,7 +4239,7 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
     members
         .iter()
         .zip(&class)
-        .filter_map(|(m, &c)| match m {
+        .filter_map(|(m, &c)| match &m.0 {
             Expr::Col(i, _) if c != usize::MAX => Some((*i, place[c])),
             _ => None,
         })
@@ -4797,7 +4813,7 @@ fn equi_key(e: &Expr, nleft: usize) -> Option<(Expr, Expr)> {
 /// Whether `def` is the built-in `=` for these operand types (the equality their hash and
 /// btree operator classes have), not a CREATE OPERATOR `=` shown under that name.
 fn builtin_eq(def: &crate::sql::func::FuncDef, l: &DataType, r: &DataType) -> bool {
-    crate::sql::func::resolve_binop("=", l, r).is_ok_and(|res| res.def.oid == def.oid)
+    crate::sql::func::planner_op("=", l, r).is_ok_and(|res| res.def.oid == def.oid)
 }
 
 /// Both operands of built-in types: an `=` over them that isn't the built-in one is a user's.
@@ -5185,12 +5201,47 @@ pub fn pseudo_constant(e: &Expr) -> bool {
     !vars
 }
 
+/// Whether equality `d` of `operand` with a constant leaves one value to `key`, the operand but for relabelings, which is ordered,
+/// grouped or kept unique under the collation `own` names: not where it takes other values for equal than the key does, under its
+/// collation or as the comparison of another type (`t::bpchar = 'x'` holds for `x` and `x ` of a text column).
+pub(crate) fn fixes_key(d: &crate::sql::func::FuncDef, operand: &Expr, key: &Expr, own: impl FnOnce() -> Option<String>) -> bool {
+    let bpchar = |e: &Expr| matches!(e.ty(), DataType::Bpchar(_));
+    (!bpchar(operand) || bpchar(key)) && d.coll.as_ref().is_none_or(|c| c.deterministic || own().as_deref() == Some(c.name.as_str()))
+}
+
+/// Whether operand `e` is a value of another string type compared as a bpchar, without its trailing spaces.
+pub(crate) fn blank_trims(e: &Expr) -> bool {
+    let mut of = e;
+    loop {
+        of = match of {
+            Expr::Relabel(x, _) | Expr::Collate(x, ..) | Expr::CoerceToDomain(x, _) => x,
+            Expr::Cast(x, from, ..) if from.is_string() => x,
+            _ => break,
+        };
+    }
+    matches!(e.ty(), DataType::Bpchar(_)) && !matches!(of.ty(), DataType::Bpchar(_))
+}
+
+/// The collation, by name, the key column `c` of an index of `t` compares under. None: the default.
+pub(crate) fn key_column_collation(t: &Table, c: &crate::catalog::IndexColumn) -> Option<String> {
+    c.collation.clone().or_else(|| match c.key {
+        crate::catalog::IndexKey::Column(i) => t.columns.get(i).and_then(|c| c.collation.clone()),
+        crate::catalog::IndexKey::Expr(_) => None,
+    })
+}
+
+/// The collation, by name, `e` over `plan`'s output derives. None: the default, or not known.
+fn derived_over(plan: &Plan, e: &Expr) -> Option<String> {
+    let colls: Vec<Option<String>> = (0..super::plan_width(plan)).map(|i| output_collation(plan, i)).collect();
+    crate::sql::paths::result_collation(&colls, e).map(|c| c.0)
+}
+
 /// The output columns of `plan` a WHERE clause equates to a constant: an equivalence class
 /// with a constant, so they order nothing (Postgres drops such sort keys).
 pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
-    fn from_pred(e: &Expr, out: &mut Vec<usize>) {
+    fn from_pred(e: &Expr, own: &dyn Fn(usize) -> Option<String>, out: &mut Vec<usize>) {
         match e {
-            Expr::And(list) => list.iter().for_each(|x| from_pred(x, out)),
+            Expr::And(list) => list.iter().for_each(|x| from_pred(x, own, out)),
             // (An equality under an explicit COLLATE is another equivalence class than the
             // column's ordering: it fixes nothing the sort sees.)
             Expr::Call(d, args, _)
@@ -5204,10 +5255,13 @@ pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
                     },
                     _ => None,
                 };
-                if let Some(i) = col(&args[0]).filter(|_| pseudo_constant(&args[1])) {
-                    out.push(i);
-                } else if let Some(i) = col(&args[1]).filter(|_| pseudo_constant(&args[0])) {
-                    out.push(i);
+                for (x, k) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+                    if let Some(i) = col(x).filter(|_| pseudo_constant(k))
+                        && !blank_trims(x)
+                        && fixes_key(d, x, x, || own(i))
+                    {
+                        out.push(i);
+                    }
                 }
             }
             _ => {}
@@ -5218,13 +5272,13 @@ pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
         Plan::Filter { input, pred } => {
             // (A HAVING fixes nothing: no equivalence classes of its own.)
             if !matches!(&**input, Plan::Agg { .. }) {
-                from_pred(pred, &mut out);
+                from_pred(pred, &|i| output_collation(input, i), &mut out);
             }
             out.extend(fixed_columns(input));
         }
         Plan::Scan(s) => {
             if let Some(f) = &s.filter {
-                from_pred(f, &mut out);
+                from_pred(f, &|i| output_collation(plan, i), &mut out);
             }
         }
         Plan::Project { input, exprs } => {
@@ -5270,6 +5324,7 @@ fn expr_fixed(plan: &Plan, e: &Expr) -> bool {
                         && !args.iter().any(|a| matches!(a, Expr::Collate(..)))
                         && ((pseudo_constant(&args[1]) && args[0].same_as(e))
                             || (pseudo_constant(&args[0]) && args[1].same_as(e)))
+                        && fixes_key(d, e, e, || derived_over(input, e))
                     {
                         return true;
                     }

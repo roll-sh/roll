@@ -42,6 +42,8 @@ mod cache;
 mod db;
 mod disk;
 mod fetch;
+#[cfg(test)]
+mod formats;
 mod frame;
 mod layer;
 mod merge;

@@ -1461,7 +1461,7 @@ impl Packed {
     fn order(&self, keys: &[SortKey], ctx: &ExecCtx) -> Result<Vec<usize>> {
         let (n, nk) = (self.ends.len(), keys.len());
         let key = |i: usize, k: usize| &self.keys[i * nk + k];
-        if let Some(o) = super::fastsort::order_with(n, keys, key, |a, b| self.row(a) == self.row(b), None) {
+        if let Some(o) = super::fastsort::order_with(&|| ctx.check_now(), n, keys, key, |a, b| self.row(a) == self.row(b), None)? {
             return Ok(o);
         }
         let mut f = |a: &usize, b: &usize| -> Result<Ordering> {

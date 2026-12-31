@@ -1,0 +1,133 @@
+>>> 67681222 s1 CREATE TABLE r (id INT PRIMARY KEY, v VARCHAR(600), s TINYTEXT, t TEXT, m MEDIUMTEXT, l LONGTEXT, b 
+  ok 0
+>>> 1b7381b6 s1 INSERT INTO r VALUES (1, 'v', 's', 't', 'm', 'l', 'b', 'c')
+  ok 1
+>>> e67cd321 s1 CREATE TABLE u SELECT CONCAT(v, v) vv, CONCAT(s, 'x') s, CONCAT(t, 'x') t, CONCAT(m, 'x') m, CONCAT(
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 440bc230 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `vv` text,\n  `s` varchar(256) DEFAULT NULL,\n  `t` longtext,\n  `m` longtext,\n  `l` longtext,\n  `b` longblob,\n  `c` longtext CHARACTER SET latin1,\n  `um` longtext,\n  `ll` varchar(5) DEFAULT NULL,\n  `tm` longtext,\n  `rv` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> aa599ba1 s1 SELECT * FROM u WHERE vv = ''
+# vv blob(262140) charset 255 blob from test.u
+# s var_string(1024) charset 255 from test.u
+# t blob(4294967295) charset 255 blob from test.u
+# m blob(4294967295) charset 255 blob from test.u
+# l blob(4294967295) charset 255 blob from test.u
+# b blob(4294967295) charset 63 blob binary from test.u
+# c blob(4294967295) charset 255 blob from test.u
+# um blob(4294967295) charset 255 blob from test.u
+# ll var_string(20) charset 255 from test.u
+# tm blob(4294967295) charset 255 blob from test.u
+# rv blob(262140) charset 255 blob from test.u
+  = vv | s | t | m | l | b | c | um | ll | tm | rv
+  rows 0
+>>> 58a451cd s1 INSERT INTO u (vv) VALUES (REPEAT('a', 60000))
+  ok 1
+>>> 35c213c2 s1 INSERT INTO u (s) VALUES (REPEAT('a', 60000))
+  error 1406 22001 Data too long for column 's' at row 1
+>>> 5cd25d91 s1 INSERT INTO u (t) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> 1f048c12 s1 INSERT INTO u (m) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> 297e1a09 s1 INSERT INTO u (l) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> 98c49c6b s1 INSERT INTO u (b) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> af6cc15c s1 INSERT INTO u (c) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> d631da43 s1 INSERT INTO u (um) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> 66945de1 s1 INSERT INTO u (ll) VALUES (REPEAT('a', 400000))
+  error 1406 22001 Data too long for column 'll' at row 1
+>>> 52125792 s1 INSERT INTO u (tm) VALUES (REPEAT('a', 400000))
+  ok 1
+>>> 65ccb021 s1 INSERT INTO u (rv) VALUES (REPEAT('a', 60000))
+  ok 1
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 5edb2f7b s1 INSERT INTO u (l) VALUES (REPEAT('b', 500000))
+  ok 1
+>>> bf5f462f s1 UPDATE u SET c = REPEAT('c', 300000) WHERE l IS NOT NULL
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b6f57350 s1 SELECT LENGTH(vv), LENGTH(s), LENGTH(t), LENGTH(m), LENGTH(l), LENGTH(b), LENGTH(c), LENGTH(um), LEN
+# LENGTH(vv) longlong(10) charset 63 binary
+# LENGTH(s) longlong(10) charset 63 binary
+# LENGTH(t) longlong(10) charset 63 binary
+# LENGTH(m) longlong(10) charset 63 binary
+# LENGTH(l) longlong(10) charset 63 binary
+# LENGTH(b) longlong(10) charset 63 binary
+# LENGTH(c) longlong(10) charset 63 binary
+# LENGTH(um) longlong(10) charset 63 binary
+# LENGTH(ll) longlong(10) charset 63 binary
+# LENGTH(tm) longlong(10) charset 63 binary
+# LENGTH(rv) longlong(10) charset 63 binary
+  = LENGTH(vv) | LENGTH(s) | LENGTH(t) | LENGTH(m) | LENGTH(l) | LENGTH(b) | LENGTH(c) | LENGTH(um) | LENGTH(ll) | LENGTH(tm) | LENGTH(rv)
+  2 | 2 | 2 | 2 | 2 | 2 | 300000 | 1 | 1 | 1 | 4
+  60000 | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  \N | \N | 400000 | \N | \N | \N | \N | \N | \N | \N | \N
+  \N | \N | \N | 400000 | \N | \N | \N | \N | \N | \N | \N
+  \N | \N | \N | \N | 400000 | \N | 300000 | \N | \N | \N | \N
+  \N | \N | \N | \N | 500000 | \N | 300000 | \N | \N | \N | \N
+  \N | \N | \N | \N | \N | 400000 | \N | \N | \N | \N | \N
+  \N | \N | \N | \N | \N | \N | 400000 | \N | \N | \N | \N
+  \N | \N | \N | \N | \N | \N | \N | 400000 | \N | \N | \N
+  \N | \N | \N | \N | \N | \N | \N | \N | \N | 400000 | \N
+  \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | 60000
+  rows 11
+>>> 33c75ba9 s1 CREATE TABLE g SELECT id, MAX(CONCAT(v, v)) mv, GROUP_CONCAT(v) gc FROM r GROUP BY id
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f044c236 s1 SHOW CREATE TABLE g
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  g | CREATE TABLE `g` (\n  `id` int NOT NULL,\n  `mv` text,\n  `gc` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 67cfefe2 s1 INSERT INTO g VALUES (2, REPEAT('a', 60000), REPEAT('b', 60000))
+  ok 1
+>>> 53e20c4b s1 SELECT id, LENGTH(mv), LENGTH(gc) FROM g
+# id long(11) charset 63 not_null no_default_value from test.g
+# LENGTH(mv) longlong(10) charset 63 binary
+# LENGTH(gc) longlong(10) charset 63 binary
+  = id | LENGTH(mv) | LENGTH(gc)
+  1 | 2 | 1
+  2 | 60000 | 60000
+  rows 2
+>>> 3eb67d0b s1 CREATE TABLE w SELECT l x FROM u UNION SELECT 'x'
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 213a5c26 s1 SHOW CREATE TABLE w
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  w | CREATE TABLE `w` (\n  `x` longtext\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7a64f448 s1 INSERT INTO w VALUES (REPEAT('d', 700000))
+  ok 1
+>>> a6ec3816 s1 SELECT LENGTH(x) FROM w ORDER BY 1
+# LENGTH(x) longlong(10) charset 63 binary
+  = LENGTH(x)
+  \N
+  1
+  2
+  400000
+  500000
+  700000
+  rows 6
+>>> de4341c2 s1 CREATE TABLE z SELECT CONCAT(v, ?) x FROM r
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3390a855 s1 SHOW CREATE TABLE z
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z | CREATE TABLE `z` (\n  `x` longtext\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a411539b s1 INSERT INTO z VALUES (REPEAT('e', 800000))
+  ok 1
+>>> 62854f03 s1 SELECT LENGTH(x) FROM z ORDER BY 1
+# LENGTH(x) longlong(10) charset 63 binary
+  = LENGTH(x)
+  4
+  800000
+  rows 2

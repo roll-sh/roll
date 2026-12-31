@@ -1,0 +1,1094 @@
+/* The Redis page (page.tsx): a wall in the site's own black, or its white in light mode, and the dark
+   when the plug's out. The bots and one small red mark are its only colours; the plug's materials and
+   the lamp are in gl.ts. Every class starts with `rd-`. */
+.rd-page {
+  --rd-slab: #242424;
+  --rd-ghost: #0d0d0d;
+  --rd-tick: #5b5b5b;
+  --rd-shade: rgb(0 0 0 / 0.7);
+  /* What's quieter on something in the text's own colour. */
+  --rd-onfg: color-mix(in oklab, var(--bg) 62%, var(--fg));
+  --rd-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --rd-gutter: 1.25rem;
+  --rd-power: 1;
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+@media (prefers-color-scheme: light) {
+  .rd-page {
+    --rd-slab: #dedede;
+    --rd-ghost: #f1f1f1;
+    --rd-tick: #a3a3a3;
+    --rd-shade: rgb(0 0 0 / 0.13);
+  }
+}
+@media (min-width: 640px) {
+  .rd-page {
+    --rd-gutter: 2rem;
+  }
+}
+@media (min-width: 1024px) {
+  .rd-page {
+    --rd-gutter: 3rem;
+  }
+}
+.rd-lit {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+.rd-lit > header {
+  opacity: var(--rd-power);
+}
+/* The closed menu's own hairline would show its ground over the wall. */
+.rd-lit > header > div:nth-child(2) {
+  background-clip: padding-box;
+}
+/* On the white wall the cable goes behind what's in the bar, not through its words. */
+@media (prefers-color-scheme: light) {
+  .rd-lit > header.bg-transparent > div:first-child > div:last-child :is(a:not([href="/dashboard"]), button) {
+    border-radius: 8px;
+    background: var(--bg);
+  }
+  .rd-lit > header.bg-transparent a[href="/dashboard"] {
+    box-shadow: 0 0 0 3px var(--bg);
+  }
+}
+.rd-page section[class^="rd-"] {
+  color: var(--fg);
+}
+.rd-page section[class^="rd-"] :is(h1, h2) {
+  font-weight: 600;
+  letter-spacing: -0.055em;
+  line-height: 0.9;
+}
+.rd-page :is(section[class^="rd-"], .rd-stage, .rd-again) :focus-visible {
+  outline: 3px solid var(--fg);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+/* The power's off, and it's dark in both themes. */
+.rd-page:has(> .rd-again) :is(.rd-stage, .rd-again) :focus-visible {
+  outline-color: #ffffff;
+}
+.rd-page section[class^="rd-"] button,
+.rd-again button,
+.rd-plug {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.rd-cmd {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  line-height: 1.6;
+}
+.rd-body {
+  margin-top: 18px;
+  max-width: 33em;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1.45;
+  letter-spacing: -0.015em;
+  text-wrap: pretty;
+}
+.rd-big {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 56px;
+  padding: 0 26px;
+  border-radius: 12px;
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  white-space: nowrap;
+  transition: scale 0.15s;
+}
+.rd-big:active {
+  scale: 0.97;
+}
+
+/* The wall */
+.rd-wall,
+.rd-stage {
+  height: 100svh;
+  min-height: 680px;
+  max-height: 1200px;
+}
+.rd-wall {
+  position: relative;
+  /* Up under the site's header, which is clear at the top of the page. */
+  margin-top: -65px;
+  overflow: clip;
+  background: var(--bg);
+}
+.rd-stage {
+  position: absolute;
+  inset: 0 0 auto;
+  /* Over the dark, under the header and its menus. */
+  z-index: 35;
+  overflow: hidden;
+  pointer-events: none;
+}
+.rd-stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.rd-plug {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 40px;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+.rd-plug[data-held] {
+  cursor: grabbing;
+}
+.rd-dark {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: #000000;
+  opacity: calc(1 - var(--rd-power));
+  pointer-events: none;
+}
+.rd-wallin {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-block: 96px 28px;
+}
+.rd-wall h1 {
+  width: fit-content;
+  margin-left: -0.05em;
+  font-size: min(8.5vw, 14.2svh, 140px);
+}
+.rd-wall h1[data-say="back"] {
+  font-size: min(7.75vw, 13.6svh, 128px);
+}
+.rd-wall h1 span {
+  display: block;
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rd-wall h1[data-turn] span {
+    animation: rd-turn 0.5s var(--rd-ease) both;
+  }
+  .rd-wall h1 span:nth-child(2) {
+    animation-delay: 0.05s;
+  }
+  .rd-wall h1 span:nth-child(3) {
+    animation-delay: 0.1s;
+  }
+  .rd-wall h1 span:nth-child(4) {
+    animation-delay: 0.15s;
+  }
+}
+@keyframes rd-turn {
+  from {
+    transform: translateY(0.24em);
+    opacity: 0;
+  }
+}
+.rd-news {
+  margin-top: 22px;
+  max-width: min(33em, 46vw);
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1.42;
+  letter-spacing: -0.015em;
+  text-wrap: pretty;
+}
+.rd-desk {
+  display: flex;
+  align-items: center;
+  gap: 36px;
+  margin-top: auto;
+}
+.rd-bell {
+  flex: none;
+  width: 148px;
+  height: 148px;
+  border-radius: 24px;
+  touch-action: manipulation;
+}
+.rd-note {
+  margin-top: 22px;
+  font-size: 13px;
+}
+.rd-note button {
+  padding: 6px 2px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+/* No drawing here: the two things on the wall are shapes of the page's own. */
+.rd-page[data-flat] :is(.rd-bell, .rd-plug)::before {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 1.6em solid #f3f1ec;
+  border-radius: inherit;
+  background: radial-gradient(closest-side, #0b0b0c 97%, #f3f1ec);
+}
+
+/* A key is a strip stuck on the wall. */
+.rd-strips {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+}
+.rd-strip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 440px;
+  height: 44px;
+  padding: 0 16px;
+  border-radius: 2px;
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line-2), -3px 5px 7px -2px var(--rd-shade);
+  color: var(--fg);
+  font: 600 17px/1 var(--font-mono);
+  letter-spacing: 0.02em;
+  transform-origin: 0 0;
+}
+.rd-strip:nth-child(1),
+.rd-strips > label .rd-strip {
+  rotate: -0.55deg;
+}
+.rd-strip:nth-child(2) {
+  margin-left: 7px;
+  rotate: 0.35deg;
+}
+.rd-strip:nth-child(3) {
+  margin-left: 2px;
+  rotate: -0.25deg;
+}
+.rd-key {
+  flex: none;
+  width: 5em;
+  color: var(--muted);
+}
+.rd-value,
+.rd-strip input {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rd-strip input {
+  height: 100%;
+  background: none;
+  caret-color: var(--danger);
+  letter-spacing: inherit;
+}
+.rd-page .rd-strip input:focus-visible {
+  outline: none;
+}
+.rd-strip input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+/* The strip to start with, and the one that's written on. */
+.rd-strip:focus-within,
+.rd-strip:has(input[data-next]) {
+  box-shadow: inset 0 0 0 2px var(--fg), -3px 5px 7px -2px var(--rd-shade);
+}
+/* The small red mark is on the key that's being written. */
+.rd-strip:focus-within {
+  box-shadow: inset 5px 0 0 var(--danger), inset 0 0 0 2px var(--fg), -3px 5px 7px -2px var(--rd-shade);
+}
+.rd-ttl {
+  color: var(--muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.rd-left {
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  background: var(--fg);
+  transform-origin: 0 0;
+}
+.rd-strip[data-empty] {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--muted);
+}
+
+.rd-again {
+  position: fixed;
+  left: max(var(--rd-gutter), calc(50% - 45rem + var(--rd-gutter)));
+  bottom: 44px;
+  z-index: 36;
+  display: flex;
+  align-items: baseline;
+  gap: 18px;
+  color: #8b8b8b;
+  font-size: 17px;
+}
+.rd-again button {
+  padding: 10px 0;
+  color: #b0b0b0;
+  font-weight: 500;
+}
+.rd-again button:hover {
+  color: #ffffff;
+}
+.rd-offfor {
+  font: 500 14px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rd-again {
+    animation: rd-come 1.2s 0.7s both;
+  }
+}
+@keyframes rd-come {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Catch it */
+.rd-catch {
+  position: relative;
+  isolation: isolate;
+  height: min(100svh, 900px);
+  min-height: 600px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.rd-arena {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  width: 100%;
+  height: 100%;
+  touch-action: manipulation;
+}
+.rd-page .rd-arena:focus-visible,
+.rd-page .rd-band:focus-visible {
+  outline-offset: -7px;
+}
+.rd-slab {
+  position: absolute;
+  inset: 0 0 56px;
+  z-index: 0;
+  background: var(--rd-slab);
+  transform: scaleX(0);
+  transform-origin: 0 0;
+}
+/* Where the key's time has got to. */
+.rd-until {
+  position: absolute;
+  inset: 0 0 56px;
+  z-index: 0;
+  border-left: 4px solid var(--danger);
+  transform: translateX(-101%);
+}
+.rd-ghost {
+  z-index: -1;
+  background: var(--rd-ghost);
+}
+.rd-cut {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--at) * 100%);
+  z-index: 2;
+  width: 4px;
+  background: var(--fg);
+}
+.rd-cut b {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  height: 56px;
+  padding: 0 18px;
+  background: var(--fg);
+  color: var(--bg);
+  font: 600 22px/56px var(--font-mono);
+  letter-spacing: -0.04em;
+  white-space: nowrap;
+}
+.rd-cut[data-flip] b {
+  left: auto;
+  right: 0;
+}
+.rd-over {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-block: clamp(84px, 11svh, 120px) 92px;
+  pointer-events: none;
+}
+.rd-catch h2 {
+  margin-left: -0.05em;
+  font-size: min(12.4vw, 21svh, 190px);
+}
+.rd-ms {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+.rd-feet {
+  margin-top: auto;
+}
+.rd-feet .rd-cmd {
+  min-height: 3.2em;
+  white-space: pre-line;
+}
+.rd-tell {
+  margin-top: 8px;
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+.rd-rule {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 1;
+  height: 56px;
+  border-top: 1px solid var(--line-2);
+  color: var(--muted);
+  font: 500 12px var(--font-mono);
+}
+.rd-rule span {
+  position: absolute;
+  top: 0;
+  height: 18px;
+  padding: 18px 0 0 8px;
+  border-left: 1px solid var(--rd-tick);
+  white-space: nowrap;
+}
+.rd-aside {
+  padding-block: 72px 56px;
+  background: var(--bg);
+  color: var(--fg);
+}
+.rd-aside > div {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 48px;
+}
+.rd-aside p {
+  max-width: 25em;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.24;
+  letter-spacing: -0.035em;
+  text-wrap: pretty;
+}
+.rd-aside .rd-small {
+  color: var(--muted);
+  font: 500 14px var(--font-mono);
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+/* The board */
+.rd-board {
+  padding-block: 128px 120px;
+  overflow: clip;
+  background: var(--bg);
+}
+.rd-boardin {
+  position: relative;
+}
+.rd-board h2 {
+  position: absolute;
+  top: -14px;
+  margin-left: -0.05em;
+  font-size: min(8.2vw, 124px);
+}
+.rd-rack {
+  --pitch: 122px;
+  --first: 40px;
+  position: relative;
+  height: calc(6 * var(--pitch) - 6px);
+  container-type: inline-size;
+}
+/* Each place is a step down and to the left of the one above it. */
+.rd-row {
+  --w: min(660px, 50cqw);
+  position: absolute;
+  left: calc((5 - var(--i)) * (100cqw - var(--w)) / 5);
+  top: calc(var(--i) * var(--pitch) + var(--first));
+  z-index: calc(2 + var(--i));
+  width: var(--w);
+  height: 88px;
+  will-change: transform;
+}
+.rd-plate {
+  --lift: inherit;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  width: 100%;
+  padding: 0 44px;
+  border-radius: 7px;
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line-2), calc(-4px - var(--lift, 0) * 20px) calc(7px + var(--lift, 0) * 30px) calc(10px + var(--lift, 0) * 26px) -3px var(--rd-shade);
+  color: var(--fg);
+  text-align: left;
+}
+/* Its two screws. */
+.rd-plate::before,
+.rd-plate::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 15px;
+  width: 13px;
+  height: 13px;
+  margin-top: -6.5px;
+  border-radius: 50%;
+  background: linear-gradient(38deg, transparent 44%, #38383a 44% 56%, transparent 56%), #9b9a97;
+}
+.rd-plate::after {
+  left: auto;
+  right: 15px;
+  rotate: 50deg;
+}
+button.rd-plate {
+  background: var(--fg);
+  box-shadow: calc(-4px - var(--lift, 0) * 20px) calc(7px + var(--lift, 0) * 30px) calc(10px + var(--lift, 0) * 26px) -3px var(--rd-shade);
+  color: var(--bg);
+  touch-action: manipulation;
+  user-select: none;
+}
+.rd-rank {
+  width: 1.4em;
+  color: var(--muted);
+  font: 500 15px var(--font-mono);
+}
+button.rd-plate :is(.rd-rank, .rd-hint) {
+  color: var(--rd-onfg);
+}
+.rd-who {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 38px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.045em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rd-hint {
+  font-size: 15px;
+  font-weight: 500;
+}
+.rd-score {
+  font: 600 30px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.05em;
+}
+.rd-peek {
+  --size: 96px;
+  position: absolute;
+  top: calc(var(--peek) * var(--size) * -1);
+  right: 92px;
+  width: var(--size);
+  transform: translateY(var(--hop, 0));
+}
+.rd-bot {
+  position: relative;
+  display: block;
+  aspect-ratio: 1;
+}
+.rd-bot canvas {
+  position: absolute;
+  top: -20%;
+  left: -20%;
+  width: 140%;
+  max-width: none;
+  height: 140%;
+  pointer-events: none;
+}
+.rd-plus {
+  position: absolute;
+  top: -6px;
+  right: 56px;
+  font: 600 26px var(--font-mono);
+  pointer-events: none;
+}
+.rd-why {
+  position: absolute;
+  right: var(--rd-gutter);
+  bottom: 0;
+  width: 22.5em;
+  font-size: 18px;
+  font-weight: 500;
+  line-height: 1.42;
+  letter-spacing: -0.015em;
+  text-wrap: pretty;
+}
+
+/* Any second */
+.rd-second {
+  padding-block: 150px 140px;
+  overflow: clip;
+  background: var(--bg);
+}
+.rd-second h2,
+.rd-page .rd-end {
+  font-size: min(6.4vw, 92px);
+  font-weight: 600;
+  line-height: 0.9;
+  letter-spacing: -0.055em;
+}
+.rd-page .rd-end {
+  margin-top: 34px;
+  text-align: right;
+}
+.rd-clock {
+  position: relative;
+  width: fit-content;
+  margin: 0.12em 0 0.1em -0.03em;
+  /* Back what the last digit's own tightness takes. */
+  padding-right: 0.075em;
+  cursor: ew-resize;
+  font: 600 min(22vw, 322px) / 0.86 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.075em;
+  white-space: nowrap;
+  touch-action: pan-y;
+  transition: color 0.2s;
+  user-select: none;
+}
+.rd-clock[data-past] {
+  color: var(--muted);
+}
+.rd-clock:has(input:focus-visible) {
+  outline: 3px solid var(--fg);
+  outline-offset: 0;
+  border-radius: 6px;
+}
+.rd-tape {
+  display: block;
+  width: 100%;
+  height: 64px;
+  cursor: ew-resize;
+  touch-action: pan-y;
+}
+.rd-two {
+  display: grid;
+  grid-template-columns: 440px minmax(0, 1fr);
+  align-items: start;
+  gap: 56px 88px;
+  margin-top: 70px;
+}
+.rd-cap {
+  margin-bottom: 16px;
+  color: var(--muted);
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+.rd-second .rd-strip {
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.rd-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 56px;
+  min-height: 192px;
+}
+.rd-copy > .rd-big {
+  margin-top: 36px;
+}
+.rd-copied .rd-strip {
+  background: var(--panel-2);
+}
+.rd-copied button {
+  order: 1;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 14px;
+}
+.rd-bcmd {
+  margin-top: 52px;
+  overflow-wrap: anywhere;
+}
+
+/* One line */
+.rd-line {
+  padding-block: 140px 130px;
+  overflow: clip;
+  background: var(--bg);
+}
+.rd-line h2 {
+  margin-left: -0.05em;
+  font-size: min(10.6vw, 166px);
+}
+.rd-langs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 26px;
+  margin-top: 44px;
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+.rd-langs button {
+  padding: 8px 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+}
+.rd-langs button[aria-pressed="true"] {
+  border-color: var(--fg);
+  color: var(--fg);
+}
+.rd-prog {
+  margin-top: 40px;
+  font-family: var(--font-mono);
+  font-size: min(1.95vw, 28px);
+  line-height: 1.65;
+}
+.rd-prog pre {
+  color: var(--muted);
+  font: inherit;
+  white-space: pre-wrap;
+}
+.rd-band {
+  display: block;
+  width: 100%;
+  margin-block: 16px;
+  overflow: hidden;
+  border-block: 1px solid var(--line-2);
+  background: var(--panel-2);
+  text-align: left;
+  touch-action: pan-y;
+  user-select: none;
+}
+.rd-tape2 {
+  display: flex;
+  width: 200%;
+  will-change: transform;
+}
+.rd-band code {
+  flex: none;
+  width: 50%;
+  padding: 1.05em var(--rd-gutter) 1.05em max(var(--rd-gutter), calc(25% - 45rem + var(--rd-gutter)));
+  font: 600 1em/1.4 var(--font-mono);
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.rd-band .rd-old {
+  background: var(--bg);
+  color: var(--muted);
+}
+.rd-facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 36px 88px;
+  margin-top: 80px;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1.45;
+  letter-spacing: -0.015em;
+}
+.rd-facts p {
+  max-width: 33em;
+  text-wrap: pretty;
+}
+.rd-facts p:first-child {
+  color: var(--fg);
+}
+
+/* The last word */
+.rd-last {
+  padding-block: 150px 130px;
+  background: var(--bg);
+}
+.rd-page .rd-last h2 {
+  max-width: 10.5em;
+  font-size: min(8vw, 120px);
+  line-height: 0.93;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.rd-last .rd-big {
+  margin-top: 52px;
+}
+.rd-last p {
+  margin-top: 18px;
+  font-size: 18px;
+}
+
+@media (max-width: 1240px) {
+  .rd-strip {
+    width: 380px;
+  }
+  .rd-two {
+    grid-template-columns: 380px minmax(0, 1fr);
+    gap: 40px 48px;
+  }
+  .rd-copy {
+    flex-direction: column;
+    gap: 20px;
+  }
+  .rd-who {
+    font-size: 30px;
+  }
+  .rd-why {
+    width: 17em;
+  }
+}
+@media (max-width: 859px) {
+  .rd-wall,
+  .rd-stage {
+    min-height: 640px;
+  }
+  .rd-wallin {
+    padding-block: 78px 12px;
+  }
+  .rd-wall h1 {
+    font-size: min(15.6vw, 8.1svh);
+  }
+  .rd-wall h1[data-say="back"] {
+    font-size: min(12.6vw, 6.8svh);
+  }
+  .rd-news {
+    max-width: 23em;
+    margin-top: 12px;
+    font-size: 15px;
+    line-height: 1.36;
+  }
+  .rd-desk {
+    gap: 0;
+  }
+  .rd-strips {
+    gap: 7px;
+    width: 100%;
+  }
+  .rd-strip {
+    gap: 10px;
+    width: 100%;
+    max-width: 440px;
+    height: 40px;
+    padding: 0 12px;
+    font-size: 16px;
+  }
+  .rd-strip:nth-child(n) {
+    margin-left: 0;
+  }
+  .rd-bell {
+    position: absolute;
+    left: var(--rd-gutter);
+    bottom: 236px;
+    width: 92px;
+    height: 92px;
+  }
+  .rd-note {
+    margin-top: 10px;
+    font-size: 11.5px;
+    letter-spacing: -0.01em;
+  }
+  .rd-note button {
+    padding: 4px 0;
+  }
+  .rd-again {
+    bottom: 28px;
+    font-size: 16px;
+  }
+  .rd-catch {
+    height: min(88svh, 760px);
+  }
+  .rd-catch h2 {
+    font-size: min(17.6vw, 11.5svh, 116px);
+    line-height: 0.94;
+  }
+  .rd-over {
+    padding-bottom: 84px;
+  }
+  .rd-tell {
+    font-size: 19px;
+    line-height: 1.25;
+  }
+  .rd-cmd {
+    font-size: 13px;
+  }
+  .rd-rule span {
+    padding-left: 6px;
+    font-size: 11px;
+  }
+  .rd-rule span:nth-child(even) {
+    display: none;
+  }
+  .rd-aside {
+    padding-block: 48px 40px;
+  }
+  .rd-aside > div {
+    display: block;
+  }
+  .rd-aside p {
+    font-size: 21px;
+  }
+  .rd-aside .rd-small {
+    margin-top: 20px;
+    white-space: normal;
+  }
+  .rd-board {
+    padding-block: 76px;
+  }
+  .rd-board h2 {
+    position: static;
+    margin-bottom: 62px;
+    font-size: min(17vw, 104px);
+  }
+  .rd-rack {
+    --pitch: 94px;
+    --first: 34px;
+  }
+  .rd-row {
+    --w: 90cqw;
+    height: 64px;
+  }
+  .rd-plate {
+    gap: 12px;
+    padding: 0 32px;
+  }
+  .rd-plate::before {
+    left: 10px;
+  }
+  .rd-plate::after {
+    right: 10px;
+  }
+  .rd-who {
+    font-size: 25px;
+  }
+  .rd-score {
+    font-size: 22px;
+  }
+  .rd-rank {
+    font-size: 13px;
+  }
+  .rd-peek {
+    --size: 76px;
+    right: 78px;
+  }
+  .rd-why {
+    position: static;
+    width: auto;
+    max-width: 28em;
+    margin-top: 34px;
+    font-size: 17px;
+  }
+  .rd-second {
+    padding-block: 88px;
+  }
+  .rd-second h2,
+  .rd-page .rd-end {
+    font-size: min(12.4vw, 76px);
+  }
+  .rd-clock {
+    margin-block: 0.28em 0.2em;
+    font-size: 21.2vw;
+  }
+  .rd-two {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+    margin-top: 48px;
+  }
+  .rd-copy {
+    min-height: 0;
+  }
+  .rd-copy > .rd-big {
+    margin-top: 0;
+  }
+  .rd-copied {
+    width: 100%;
+  }
+  .rd-line {
+    padding-block: 88px;
+  }
+  .rd-line h2 {
+    font-size: min(17vw, 104px);
+  }
+  .rd-langs {
+    gap: 0 18px;
+    margin-top: 30px;
+    font-size: 16px;
+  }
+  .rd-prog {
+    margin-top: 26px;
+    font-size: clamp(13.5px, 2.2vw, 17px);
+  }
+  .rd-band code {
+    min-height: 5.2em;
+    font-size: 16px;
+  }
+  .rd-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+    margin-top: 48px;
+    font-size: 17px;
+  }
+  .rd-last {
+    padding-block: 88px;
+  }
+  .rd-page .rd-last h2 {
+    font-size: min(14.6vw, 92px);
+  }
+}
+@media (min-width: 600px) and (max-width: 859px) {
+  .rd-band code {
+    min-height: 0;
+    font-size: 1.95vw;
+  }
+}
+/* A low phone: smaller words, and what happened in the dark without how, so they fit over the socket. */
+@media (max-width: 859px) and (max-height: 739px) {
+  .rd-wall h1 {
+    font-size: min(15.6vw, 7svh);
+  }
+  .rd-news {
+    max-width: none;
+    margin-top: 8px;
+    font-size: 13px;
+  }
+  .rd-news span {
+    display: none;
+  }
+}
+@media (max-width: 359px) {
+  .rd-strip {
+    font-size: 14px;
+  }
+  .rd-bell {
+    width: 74px;
+    height: 74px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rd-page :is(section[class^="rd-"], .rd-stage, .rd-again) * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -1,7 +1,7 @@
 //! The same behaviour on both backends. Postgres runs when `ROLL_CODE_TEST_DATABASE` names a
 //! server (`scripts/test-code.sh` starts one in Docker); SQLite always runs.
 
-use code_sql::{Backend, Db, Error, Isolation, OptionalExtension, Target, Value, params};
+use code_sql::{Backend, Db, Error, Isolation, OptionalExtension, Target, Value, ValueRef, params};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -445,7 +445,7 @@ fn a_serializable_write_that_loses_to_claimers_runs_next_holding_the_claim() {
     assert!(attempts.load(Ordering::SeqCst) <= 2, "{} attempts", attempts.load(Ordering::SeqCst));
 }
 
-/// Connections killed every 100 ms under concurrent writes: every write that returned Ok
+/// Connections killed over and over under concurrent writes: every write that returned Ok
 /// happened exactly once, and with the server up none fails or ends up unknown.
 #[test]
 fn killed_connections_never_lose_or_repeat_acknowledged_writes() {
@@ -456,26 +456,40 @@ fn killed_connections_never_lose_or_repeat_acknowledged_writes() {
     db.execute("INSERT INTO kv (k, v) VALUES ('n', 0)", ()).unwrap();
     let admin = Db::connect(&url, "public", Default::default()).unwrap();
     let app = format!("roll-code {}", db.pg_schema().unwrap());
+    let kill = || admin.query_row("SELECT COUNT(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = ?", [&app], |r| r.get::<_, i64>(0)).unwrap();
+    let one_more = || {
+        db.write(|c| {
+            let v: i64 = c.query_row("SELECT v FROM kv WHERE k = 'n'", (), |r| r.get(0))?;
+            c.execute("UPDATE kv SET v = ? WHERE k = 'n'", [v + 1])
+        })
+    };
+    // Far enough apart that a write that has to log in first gets through between two of them: on a slow machine that takes about
+    // as long as 100 ms, and then one in a hundred had none of its tries spared.
+    let mut takes: Vec<_> = (0..5)
+        .map(|_| {
+            kill();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let t = std::time::Instant::now();
+            one_more().unwrap();
+            t.elapsed()
+        })
+        .collect();
+    takes.sort();
+    let apart = (takes[2] * 5).max(std::time::Duration::from_millis(100));
     let stop = std::sync::atomic::AtomicBool::new(false);
     let (ok, unknown, failed, killed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
-                let n: i64 = admin
-                    .query_row("SELECT COUNT(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = ?", [&app], |r| r.get(0))
-                    .unwrap();
-                killed.fetch_add(n as usize, Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                killed.fetch_add(kill() as usize, Ordering::Relaxed);
+                std::thread::sleep(apart);
             }
         });
         let writers: Vec<_> = (0..8)
             .map(|_| {
                 s.spawn(|| {
                     for _ in 0..40 {
-                        match db.write(|c| {
-                            let v: i64 = c.query_row("SELECT v FROM kv WHERE k = 'n'", (), |r| r.get(0))?;
-                            c.execute("UPDATE kv SET v = ? WHERE k = 'n'", [v + 1])
-                        }) {
+                        match one_more() {
                             Ok(_) => ok.fetch_add(1, Ordering::Relaxed),
                             Err(Error::CommitUnknown(_)) => unknown.fetch_add(1, Ordering::Relaxed),
                             Err(e) => {
@@ -494,9 +508,9 @@ fn killed_connections_never_lose_or_repeat_acknowledged_writes() {
         }
         stop.store(true, Ordering::Relaxed);
     });
-    let v = db.query_row("SELECT v FROM kv WHERE k = 'n'", (), |r| r.get::<_, i64>(0)).unwrap() as usize;
+    let v = db.query_row("SELECT v FROM kv WHERE k = 'n'", (), |r| r.get::<_, i64>(0)).unwrap() as usize - takes.len();
     let (ok, unknown, failed, killed) = (ok.into_inner(), unknown.into_inner(), failed.into_inner(), killed.into_inner());
-    eprintln!("killed {killed} connections: {ok} ok, {unknown} unknown, {failed} failed; counter {v}");
+    eprintln!("killed {killed} connections, {apart:?} apart: {ok} ok, {unknown} unknown, {failed} failed; counter {v}");
     assert!(killed > 0);
     assert!(v >= ok && v <= ok + unknown, "counter {v} with {ok} acknowledged and {unknown} unknown");
     assert!(ok + unknown + failed == 320);
@@ -631,4 +645,53 @@ fn those_who_take_turns_leave_a_connection_for_others() {
     });
     assert!(began.elapsed() >= std::time::Duration::from_millis(3600), "{:?}", began.elapsed());
     db.write(|c| c.execute_batch(&format!("DROP SCHEMA {schema} CASCADE"))).unwrap();
+}
+
+/// Postgres refuses text with a NUL in it, and SQLite's holds one. It's told apart from what fails by itself, ends its write, and
+/// isn't tried again; for a lookup it's an id that isn't there.
+#[test]
+fn text_with_a_nul_is_the_callers_mistake() {
+    for f in each("nul") {
+        let db = &f.db;
+        db.ensure_schema(SCHEMA).unwrap();
+        let find = |k: &str| db.query_row("SELECT v FROM kv WHERE k = ?", [k], |r| r.get::<_, i64>(0));
+        assert_eq!(find("a\0b").known().unwrap(), None);
+        if db.backend() == Backend::Sqlite {
+            db.execute("INSERT INTO kv (k, v) VALUES (?, 1)", ["a\0b"]).unwrap();
+            assert_eq!(find("a\0b").unwrap(), 1);
+            continue;
+        }
+        let refused = |e: &Error| e.callers_mistake().is_some_and(|why| why.contains("NUL")) && !e.is_unavailable();
+        assert!(refused(&find("a\0b").unwrap_err()));
+        // Whatever the write did before is undone, also where it goes on as if nothing had been.
+        let runs = AtomicUsize::new(0);
+        for goes_on in [false, true] {
+            let e = db
+                .write(|c| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    c.execute("INSERT INTO kv (k, v) VALUES ('before', 1)", ())?;
+                    let r = c.execute("INSERT INTO kv (k, v) VALUES (?, 1)", ["a\0b"]);
+                    if goes_on { Ok(()) } else { r.map(drop) }
+                })
+                .unwrap_err();
+            assert!(refused(&e), "{e}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let e = db.write(|c| c.execute_many("INSERT INTO kv (k, v) VALUES (?, 1)", [["fine"], ["a\0b"]])).unwrap_err();
+        assert!(refused(&e), "{e}");
+        let e = db.write(|c| c.execute_pipeline(&[("INSERT INTO log (what) VALUES (?)", vec![vec![ValueRef::Text("a\0b")]])])).unwrap_err();
+        assert!(refused(&e), "{e}");
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM kv", (), |r| r.get::<_, i64>(0)).unwrap(), 0);
+        // Wrapped on its way, as most products have it.
+        let wrapped = anyhow::Error::from(find("a\0b").unwrap_err()).context("looking it up");
+        assert!(code_sql::callers_mistake(&wrapped).is_some() && !code_sql::unavailable(&wrapped));
+        // One of several writes that go together: the others are written.
+        let group = code_sql::group::Group::new(8, |c, items: &[String]| items.iter().map(|k| c.execute("INSERT INTO kv (k, v) VALUES (?, 1)", [k])).collect());
+        std::thread::scope(|s| {
+            for k in ["one", "a\0b", "two", "three"] {
+                let group = &group;
+                s.spawn(move || assert_eq!(group.write(db, k.to_string()).is_ok(), k != "a\0b", "{k}"));
+            }
+        });
+    }
 }

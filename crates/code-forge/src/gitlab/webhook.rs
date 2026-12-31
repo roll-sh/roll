@@ -16,15 +16,18 @@ use base64::engine::general_purpose::STANDARD;
 use roll_crypto::hmac::{Hmac, Mac};
 use roll_crypto::sha2::{Digest, Sha256};
 
-/// Check a delivery against the connection's secret, in constant time.
-pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
+/// Check a delivery's `X-Gitlab-Token` against the connection's secret, in constant time.
+pub fn verify_token(headers: &Headers, secret: &str) -> Result<()> {
     if secret.is_empty() {
         return Err(invalid("no webhook secret to check against"));
     }
     let token = headers.get("X-Gitlab-Token").ok_or_else(|| invalid("no X-Gitlab-Token"))?;
-    if !same(token.as_bytes(), secret.as_bytes()) {
-        return Err(invalid("X-Gitlab-Token doesn't match"));
-    }
+    if same(token.as_bytes(), secret.as_bytes()) { Ok(()) } else { Err(invalid("X-Gitlab-Token doesn't match")) }
+}
+
+/// Check a delivery against the connection's secret, in constant time.
+pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
+    verify_token(headers, secret)?;
     let Some(signatures) = headers.get("webhook-signature") else {
         return Ok(());
     };

@@ -1,0 +1,99 @@
+> create table iu(k int, x int) partition by list (k)
+-- CREATE TABLE
+
+> create table iu1 partition of iu default
+-- CREATE TABLE
+
+> alter table iu1 add constraint iuk unique (x) deferrable initially deferred
+-- ALTER TABLE
+
+> create index on iu1(k)
+-- CREATE INDEX
+
+> insert into iu values (1, 1)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into iu values (2, 1)
+-- INSERT 0 1
+
+> create index on iu(k)
+-- CREATE INDEX
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into iu values (2, 1)
+-- INSERT 0 1
+
+> create index on iu(k, x)
+ERROR 55006: cannot CREATE INDEX "iu1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into iu values (2, 1)
+-- INSERT 0 1
+
+> create unique index on iu(k, x)
+ERROR 55006: cannot CREATE INDEX "iu1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into iu values (2, 1)
+-- INSERT 0 1
+
+> alter table iu add unique (k, x)
+-- ALTER TABLE
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into iu values (2, 2)
+-- INSERT 0 1
+
+> create index on iu(k, x)
+-- CREATE INDEX
+
+> commit
+-- COMMIT
+
+> create table ip(k int)
+-- CREATE TABLE
+
+> alter table iu no inherit iu
+ERROR 42P01: relation "iu" is not a partition of relation "iu"
+
+> alter table iu no inherit ip
+ERROR 42P01: relation "ip" is not a parent of relation "iu"
+
+> alter table ip no inherit iu
+ERROR 42P01: relation "ip" is not a partition of relation "iu"
+
+> alter table ip no inherit ip
+ERROR 42P01: relation "ip" is not a parent of relation "ip"
+
+> alter table iu1 no inherit iu
+ERROR 42809: cannot change inheritance of a partition
+
+> alter table iu inherit ip
+ERROR 42809: cannot change inheritance of partitioned table
+
+> drop table iu, ip
+-- DROP TABLE
+

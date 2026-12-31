@@ -42,6 +42,7 @@ pub mod privileges;
 pub mod query;
 pub mod realms;
 pub mod tokens;
+pub mod turns;
 pub mod users;
 
 use crate::cluster::Cluster;

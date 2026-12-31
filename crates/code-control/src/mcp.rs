@@ -68,6 +68,8 @@ const READ_LINES: usize = 2_000;
 /// Most comments one `list_comments` page holds.
 const COMMENTS_PAGE: u64 = 100;
 const MAX_RESPONSE: usize = 64 << 20;
+/// The most messages of one batch, as roll's `/v1/mcp` takes them.
+const MAX_BATCH: usize = 100;
 /// Keep-alive comments on an event stream while a tool call runs.
 const SSE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -172,6 +174,24 @@ fn http_error(status: StatusCode, message: &str) -> Response {
     (status, Json(rpc_error(Value::Null, -32600, message))).into_response()
 }
 
+/// What's said to whoever sent a request that wasn't read.
+fn unread(why: crate::mcp_room::Unread) -> Response {
+    use crate::mcp_room::Unread::*;
+    let status = match &why {
+        TooLong | TooManyValues => StatusCode::PAYLOAD_TOO_LARGE,
+        Unauthorized => StatusCode::UNAUTHORIZED,
+        Busy | Slow => StatusCode::SERVICE_UNAVAILABLE,
+        Late => StatusCode::REQUEST_TIMEOUT,
+        NotJson(_) => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32700, why.to_string()))).into_response(),
+        Broken(_) => StatusCode::BAD_REQUEST,
+    };
+    let mut r = http_error(status, &why.to_string());
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    r
+}
+
 fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty())
 }
@@ -236,23 +256,23 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
-    let body = match crate::api::body_of(&m.code, req).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    let msg = match crate::api::decoded(&body).await {
-        Ok(Ok(v)) => v,
-        Err(e) => return e.into_response(),
-        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32700, format!("parse error: {e}")))).into_response(),
+    let (msg, kept) = match m.code.messages.read(crate::mcp_room::account(&conn.caller), req).await {
+        Ok(read) => read,
+        // (Whose token it is couldn't be read: it may be a right one.)
+        Err(crate::mcp_room::Unread::Unauthorized) if conn.caller.is_err() && !conn.revoked() => {
+            return http_error(StatusCode::SERVICE_UNAVAILABLE, "roll couldn't check the token just now; try again");
+        }
+        Err(why) => return unread(why),
     };
     let batch = msg.is_array();
     let messages: Vec<Value> = match msg {
         Value::Array(a) if a.is_empty() => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32600, "empty batch"))).into_response(),
+        Value::Array(a) if a.len() > MAX_BATCH => return http_error(StatusCode::BAD_REQUEST, &format!("a batch has at most {MAX_BATCH} messages")),
         Value::Array(a) => a,
         v => vec![v],
     };
     if roll_auth::mcp::is_modern(&headers, &messages) {
-        return modern(m, ext, headers, conn, batch, messages).await;
+        return modern(m, ext, headers, conn, batch, messages, kept).await;
     }
     let initializing = messages.iter().any(|v| v.get("method").and_then(Value::as_str) == Some("initialize"));
     // A version roll doesn't speak gets the ones it does, before a session is looked for, so a
@@ -302,9 +322,13 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
             return StatusCode::ACCEPTED.into_response();
         }
         let (mm, h, c) = (m.clone(), headers.clone(), conn.clone());
-        return as_events(&m, &ext, &headers, &conn, async move { process(&mm, &h, &c, messages).await.0 });
+        return as_events(&m, &ext, &headers, &conn, async move {
+            let _kept = kept;
+            process(&mm, &h, &c, messages).await.0
+        });
     }
     let (mut responses, new_session) = process(&m, &headers, &conn, messages).await;
+    drop(kept);
     let mut resp = if responses.is_empty() {
         StatusCode::ACCEPTED.into_response()
     } else if batch {
@@ -344,13 +368,13 @@ fn as_events(m: &Mcp, ext: &axum::http::Extensions, headers: &HeaderMap, conn: &
 /// A 2026-07-28 request: one message, checked by the revision's rules (`roll_auth::mcp::check`),
 /// with no session (the caller is its token, looked up on every request as on every other), and
 /// its errors carrying its id. Tools are listed and called exactly as for a handshake client.
-async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: crate::mcp_policy::Conn, batch: bool, messages: Vec<Value>) -> Response {
+async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: crate::mcp_policy::Conn, batch: bool, mut messages: Vec<Value>, kept: crate::mcp_room::Kept) -> Response {
     if batch {
         return http_error(StatusCode::BAD_REQUEST, "a 2026-07-28 request is one JSON-RPC message, not a batch");
     }
-    let msg = &messages[0];
+    let msg = messages.remove(0);
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    if let Err((status, body)) = roll_auth::mcp::check(&headers, msg, &PROTOCOL_VERSIONS) {
+    if let Err((status, body)) = roll_auth::mcp::check(&headers, &msg, &PROTOCOL_VERSIONS) {
         return (status, Json(body)).into_response();
     }
     if bearer(&headers).is_some() && conn.revoked() {
@@ -361,7 +385,10 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
     }
     if wants_sse(&headers) {
         let (mm, h, c) = (m.clone(), headers.clone(), conn.clone());
-        return as_events(&m, &ext, &headers, &conn, async move { vec![modern_answer(&mm, &h, &c, &messages[0]).await] });
+        return as_events(&m, &ext, &headers, &conn, async move {
+            let _kept = kept;
+            vec![modern_answer(&mm, &h, &c, msg).await]
+        });
     }
     let r = modern_answer(&m, &headers, &conn, msg).await;
     // A method the revision doesn't have is a 404 (with its JSON-RPC error), so a client tells it
@@ -374,10 +401,10 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
     (status, Json(r)).into_response()
 }
 
-async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, msg: &Value) -> Value {
-    let method = msg["method"].as_str().unwrap_or_default();
+async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, msg: Value) -> Value {
+    let method = msg["method"].as_str().unwrap_or_default().to_string();
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let resp = match method {
+    let resp = match method.as_str() {
         // The revision has no handshake: every request carries its version and capabilities.
         "initialize" | "ping" => rpc_error(id, -32601, format!("{method} isn't a 2026-07-28 method: that revision has no handshake, and every request carries its version and capabilities in _meta")),
         "server/discover" => rpc_result(id, roll_auth::mcp::discover(&PROTOCOL_VERSIONS, capabilities(), Value::String(instructions(conn.lockdown)))),
@@ -386,9 +413,9 @@ async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::C
         "tools/call" if msg["params"].get("inputResponses").is_some_and(|r| r.as_object().is_none_or(|o| o.values().any(|a| !a.is_object()))) => {
             rpc_error(id, -32602, "inputResponses is an object of the answers (each an object), keyed by each input request's name")
         }
-        _ => process(m, headers, conn, vec![msg.clone()]).await.0.pop().unwrap_or_else(|| rpc_error(id, -32600, "nothing to answer")),
+        _ => process(m, headers, conn, vec![msg]).await.0.pop().unwrap_or_else(|| rpc_error(id, -32600, "nothing to answer")),
     };
-    roll_auth::mcp::finish(method, resp, server_info())
+    roll_auth::mcp::finish(&method, resp, server_info())
 }
 
 /// What the server offers: tools, and the (empty) resource and prompt lists it answers.
@@ -411,11 +438,13 @@ fn wants_sse(h: &HeaderMap) -> bool {
 async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, messages: Vec<Value>) -> (Vec<Value>, Option<String>) {
     let mut new_session = None;
     let mut responses = Vec::new();
-    for msg in messages {
+    for mut msg in messages {
         if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             responses.push(rpc_error(msg.get("id").cloned().unwrap_or(Value::Null), -32600, "jsonrpc must be \"2.0\""));
             continue;
         }
+        // (Moved, not copied: files are long.)
+        let mut params = msg.get_mut("params").map(Value::take).unwrap_or(Value::Null);
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             // A response to something we never asked: nothing to do.
             continue;
@@ -424,7 +453,6 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
             // A notification (`notifications/initialized`, `notifications/cancelled`, …).
             continue;
         };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let resp = match method {
             "initialize" => match initialize(m, headers, &params, conn.lockdown) {
                 Ok((result, sid)) => {
@@ -440,8 +468,8 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
                 rpc_result(id, json!({ "tools": listed }))
             }
             "tools/call" => {
+                let args = params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 // A tool it doesn't have is a tool error the model reads, as the official SDKs answer
                 // it (SEP-2145); arguments that aren't an object stay a protocol error.
                 let definition = definition(name);
@@ -3401,9 +3429,37 @@ fn command_outcome(id: &str, r: Api) -> Outcome {
     out
 }
 
-/// Threads (with their machine and project name) and pending requests from an agents snapshot.
+/// Whether a mirrored project is the folder a daemon keeps for its bots' chats, not one of the
+/// owner's (`leads_project` in agent-host; the dashboard's `botWorkspace` decides the same way):
+/// beside the machine's config, or in the home of the user agents run as.
+fn bots_folder(project: &Value, config: Option<&str>) -> bool {
+    let path = project["path"].as_str().unwrap_or_default().replace('\\', "/");
+    project["name"] == "Bots' leads"
+        && project["repo"].is_null()
+        && project["git"].is_null()
+        && (path.ends_with("/.local/share/roll/agent/leads") || config.is_some_and(|c| c.replace('\\', "/").strip_suffix("/config.toml").is_some_and(|dir| path == format!("{dir}/leads"))))
+}
+
+/// Threads (with their machine and project name) and pending requests from an agents snapshot. A
+/// bot's own chat isn't among them, nor the folder it runs in: it's in the bot's panel, and nothing
+/// else starts there. The agents it started are.
 fn agent_threads(state: &Value, machine: Option<&str>) -> Value {
-    let entities = state["entities"].as_array().cloned().unwrap_or_default();
+    let mut entities = state["entities"].as_array().cloned().unwrap_or_default();
+    let configs: std::collections::HashMap<&str, &str> =
+        state["machines"].as_array().into_iter().flatten().filter_map(|m| Some((m["id"].as_str()?, m["info"]["settings"]["config_path"].as_str()?))).collect();
+    let ids = |hidden: &dyn Fn(&Value) -> bool| -> std::collections::HashSet<String> {
+        entities.iter().filter(|m| hidden(m)).filter_map(|m| m["entity"]["id"].as_str().map(String::from)).collect()
+    };
+    let folders = ids(&|m| m["entity"]["kind"] == "project" && bots_folder(&m["entity"], m["machine"].as_str().and_then(|id| configs.get(id).copied())));
+    let is = |set: &std::collections::HashSet<String>, v: &Value| v.as_str().is_some_and(|id| set.contains(id));
+    let chats = ids(&|m| {
+        let t = &m["entity"];
+        t["kind"] == "thread" && ((!t["private_to"].is_null() && t["lineage"].is_null()) || is(&folders, &t["project"]))
+    });
+    entities.retain(|m| {
+        let e = &m["entity"];
+        !(is(&folders, &e["id"]) || is(&chats, &e["id"]) || (e["kind"] == "request" && is(&chats, &e["thread"])))
+    });
     let of = |kind: &str| -> Vec<Value> {
         entities.iter().filter(|m| m["entity"]["kind"] == kind && machine.is_none_or(|x| m["machine"] == x)).cloned().collect()
     };

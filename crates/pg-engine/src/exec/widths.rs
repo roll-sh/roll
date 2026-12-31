@@ -244,7 +244,7 @@ pub(super) fn still_sorted(input: &Arc<Plan>, ctx: &ExecCtx) {
                 return expect(p, LIMIT, keys, &[], ctx);
             }
             Plan::Scan(s) => {
-                assert!(matches!(s.access, Access::Index { ordered: true, .. }) || s.index.is_some() || s.fdw.is_some(), "a LIMIT's ORDER BY is lost over a scan: {p:?}");
+                assert!(matches!(s.access, Access::Index { ordered: true, .. }) || s.index.is_some() || s.fdw.is_some() || super::others::barred(&s.table, ctx), "a LIMIT's ORDER BY is lost over a scan: {p:?}");
                 return;
             }
             // (A Sort, or what comes in an order of its own: a Merge Append, a grouping, a window.)
@@ -417,7 +417,7 @@ impl Width {
                 let ty = types.get(c)?.clone();
                 use crate::types::DataType as T;
                 let bytes = match &ty {
-                    T::Text | T::Varchar(_) => crate::sql::binder::optimize::output_collation(&self.plan, c).is_none_or(|k| k == "C"),
+                    T::Text | T::Varchar(_) => super::nodes::column_collation(&self.plan, c, ctx).is_some_and(|k| super::agg::string_order(&ctx.catalog(), Some(&k), &ty).is_none()),
                     t => matches!(t, T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Float4 | T::Float8 | T::Numeric(_) | T::Bool | T::Date | T::Timestamp(_) | T::Timestamptz(_)),
                 };
                 (read && bytes).then_some(SortKey { expr: Expr::Col(c, ty), desc, nulls_first, using: None })

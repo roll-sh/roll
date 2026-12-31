@@ -82,7 +82,7 @@ roll code had an MCP server of its own at `/v1/code/mcp`, and it stays for roll 
 request checks and answer fields are `roll_auth::mcp`, shared by both servers). `/v1/mcp` fronts all of its tools under product names (`search_code` is
 `code_search`, `land` is `code_land`, `list_agent_machines` is `agents_list_machines`), through the
 gate. Scoped tokens can't call `/v1/code/mcp`: that server calls roll code's routes without the
-gate. Two keep their names: `search` and `fetch`, which ChatGPT's deep research and company
+gate. A request to it has at most 16 MiB (docs/code/mcp.md, "Messages"). Two keep their names: `search` and `fetch`, which ChatGPT's deep research and company
 knowledge ask an MCP server for. `search` finds the changes and work items of the caller's own repos
 that mention a query (`GET /v1/code/search`: never someone else's public repo, a scoped token's
 results kept to its repos by the gate), each with an id and its roll URL; `fetch` reads one in full
@@ -4210,7 +4210,7 @@ previews and packages are listed once those products are on.
 | `storage_list_buckets` | S3-compatible buckets. | `GET /v1/storage/buckets` |
 | `storage_get_bucket` | A bucket's settings. | `GET /v1/storage/buckets/{bucket}` |
 | `storage_create_bucket` | A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock). | `POST /v1/storage/buckets` |
-| `storage_delete_bucket` | Delete an empty bucket (force deletes every object too, irreversibly). Access points on it keep it unless they are named to go with it. | `DELETE /v1/storage/buckets/{bucket}` |
+| `storage_delete_bucket` | Delete an empty bucket (force deletes every object too, irreversibly). Access points on it keep it unless they are named to go with it. The answer says which keys and roles are limited to its name. | `DELETE /v1/storage/buckets/{bucket}` |
 | `storage_list_objects` | Objects in a bucket, by prefix; with delimiter "/" it lists one level like a folder. | `GET /v1/storage/buckets/{bucket}/objects` |
 | `storage_head_object` | An object's size, type, ETag and metadata. | `GET /v1/storage/buckets/{bucket}/object` |
 | `storage_read_object` | An object's content: text as is, anything else as base64. | `GET /v1/storage/buckets/{bucket}/download` |

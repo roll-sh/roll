@@ -19,13 +19,17 @@ use tokio::sync::{Notify, OnceCell, watch};
 use tracing::warn;
 
 /// Metadata kind of retained messages; key `vhost \x1f topic`.
-pub const RETAINED_KIND: &str = "mqtt_retained";
+pub const RETAINED_KIND: &str = meta::kind::MQTT_RETAINED;
 
 pub(crate) struct BrokerState {
     broker: Weak<Broker>,
-    retained: Mutex<HashMap<String, Arc<VhostRetained>>>,
+    /// By vhost.
+    retained: Mutex<HashMap<String, Of>>,
     sessions: Mutex<HashMap<(String, String), Arc<SessionCtl>>>,
 }
+
+/// A vhost's retained messages, with its id.
+type Of = (Option<String>, Arc<VhostRetained>);
 
 static STATES: Mutex<Vec<Arc<BrokerState>>> = Mutex::new(Vec::new());
 
@@ -106,15 +110,22 @@ impl BrokerState {
     }
 
     async fn retained_for(&self, vhost: &str) -> anyhow::Result<Arc<VhostRetained>> {
-        let vr = self.retained.lock().entry(vhost.to_string()).or_default().clone();
         let broker = self.broker().ok_or_else(|| anyhow::anyhow!("broker stopped"))?;
+        let id = broker.vhost_info(vhost).and_then(|vh| vh.id);
+        let vr = {
+            let mut all = self.retained.lock();
+            let (of, vr) = all.entry(vhost.to_string()).or_default();
+            if of.is_some() && id.is_some() && *of != id {
+                // That vhost was deleted, and another one made.
+                *vr = Default::default();
+            }
+            *of = id.or(of.take());
+            vr.clone()
+        };
         vr.loaded
             .get_or_try_init(|| async {
-                let prefix = format!("{vhost}\u{1f}");
-                for (k, v) in broker.meta.list(RETAINED_KIND).await? {
-                    if k.starts_with(&prefix)
-                        && let Some(r) = Retained::from_json(&v)
-                    {
+                for (_, v) in broker.meta.list_vhost(RETAINED_KIND, vhost).await? {
+                    if let Some(r) = Retained::from_json(&v) {
                         vr.msgs.write().insert(r.topic.clone(), r);
                     }
                 }
@@ -229,5 +240,28 @@ mod tests {
             expires_at_ms: Some(123),
         };
         assert_eq!(Retained::from_json(&r.to_json("/")), Some(r));
+    }
+
+    /// A vhost that's deleted and made again has none of the first one's, also on a node that had them in memory.
+    #[tokio::test]
+    async fn retained_messages_go_with_their_vhost() {
+        use mq_core::{BrokerConfig, log::MemStore, meta::MemMeta, vhost::VHostInfo};
+        let meta = MemMeta::new();
+        let start = || Broker::start(BrokerConfig::default(), meta.clone(), MemStore::new());
+        let (a, b) = (start().await.unwrap(), start().await.unwrap());
+        let hears = async || b.apply_changes(b.meta.changes_since(0).await.unwrap().0).await;
+        let shop = || VHostInfo { name: "shop".into(), ..Default::default() };
+        let says = |payload: &'static [u8]| Retained { topic: "t".into(), qos: 0, payload: Bytes::from_static(payload), props: Props::default(), expires_at_ms: None };
+        a.create_vhost(shop()).await.unwrap();
+        hears().await;
+        let there = async |on: &Arc<Broker>| of(on).retained_matching("shop", "#", 0).await;
+        of(&a).retain("shop", says(b"first")).await.unwrap();
+        assert_eq!((there(&a).await.len(), there(&b).await.len()), (1, 1));
+        a.delete_vhost("shop").await.unwrap();
+        a.create_vhost(shop()).await.unwrap();
+        hears().await;
+        assert_eq!((there(&a).await, there(&b).await), (vec![], vec![]));
+        of(&b).retain("shop", says(b"second")).await.unwrap();
+        assert_eq!(there(&b).await, [says(b"second")]);
     }
 }

@@ -1,0 +1,429 @@
+> set client_min_messages = error
+-- SET
+
+> create table pk(a int primary key, z int)
+-- CREATE TABLE
+
+> insert into pk values (1),(2)
+-- INSERT 0 2
+
+> create table fk(a int constraint k references pk deferrable initially deferred, b int) partition by list(b)
+-- CREATE TABLE
+
+> create table f1 partition of fk for values in (1)
+-- CREATE TABLE
+
+> create table f2 partition of fk for values in (2)
+-- CREATE TABLE
+
+> alter table fk add constraint nv check (b < 9) not valid
+-- ALTER TABLE
+
+> create table i0(a int primary key)
+-- CREATE TABLE
+
+> create table i1(b int) inherits (i0)
+-- CREATE TABLE
+
+> alter table i1 add constraint ik foreign key (a) references pk deferrable initially deferred
+-- ALTER TABLE
+
+> create type ct as (a int)
+-- CREATE TYPE
+
+> create table tt of ct
+-- CREATE TABLE
+
+> alter table tt add constraint tk foreign key (a) references pk deferrable initially deferred
+-- ALTER TABLE
+
+> create table c(a int constraint ck references pk deferrable initially deferred)
+-- CREATE TABLE
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk alter a type bigint
+ERROR 55006: cannot ALTER TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk add column q int default random()
+ERROR 55006: cannot ALTER TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk add column q int
+ERROR 55006: cannot ALTER TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk alter a set not null
+ERROR 55006: cannot ALTER TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk alter a set default 5
+ERROR 55006: cannot ALTER TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> create index on fk(a)
+ERROR 55006: cannot CREATE INDEX "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> drop table f1
+ERROR 55006: cannot DROP TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> drop table fk
+ERROR 55006: cannot DROP TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table pk alter a type bigint
+ERROR 55006: cannot ALTER TABLE "f1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table f2 alter b set not null
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> create index on f2(a)
+-- CREATE INDEX
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk alter constraint k deferrable
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk disable trigger all
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk alter b drop not null
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk drop column b
+ERROR 42P16: cannot drop column "b" because it is part of the partition key of relation "fk"
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk add constraint u unique (b, a)
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into f1 values (77, 1)
+-- INSERT 0 1
+
+> alter table fk validate constraint nv
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=f1 constraint=k
+
+> begin
+-- BEGIN
+
+> insert into i1 values (77)
+-- INSERT 0 1
+
+> alter table i0 alter a type bigint
+ERROR 55006: cannot ALTER TABLE "i1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into i1 values (77)
+-- INSERT 0 1
+
+> alter table i0 add column q int default 5
+ERROR 55006: cannot ALTER TABLE "i1" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into i1 values (77)
+-- INSERT 0 1
+
+> alter table only i0 alter a set default 5
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "i1" violates foreign key constraint "ik"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=i1 constraint=ik
+
+> begin
+-- BEGIN
+
+> insert into i1 values (77)
+-- INSERT 0 1
+
+> alter table i0 add check (a <> 5) no inherit
+-- ALTER TABLE
+
+> commit
+ERROR 23503: insert or update on table "i1" violates foreign key constraint "ik"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=i1 constraint=ik
+
+> begin
+-- BEGIN
+
+> insert into tt values (77)
+-- INSERT 0 1
+
+> alter type ct alter attribute a type bigint cascade
+ERROR 55006: cannot ALTER TABLE "tt" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into tt values (77)
+-- INSERT 0 1
+
+> alter type ct add attribute q int cascade
+ERROR 55006: cannot ALTER TABLE "tt" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into c values (77)
+-- INSERT 0 1
+
+> drop table c
+ERROR 55006: cannot DROP TABLE "c" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into c values (77)
+-- INSERT 0 1
+
+> drop table pk cascade
+-- DROP TABLE
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into c values (77)
+-- INSERT 0 1
+
+> alter table pk alter a type bigint
+ERROR 23503: insert or update on table "c" violates foreign key constraint "ck"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=c constraint=ck
+
+> commit
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> delete from pk where a = 1
+-- DELETE 1
+
+> drop table pk cascade
+ERROR 55006: cannot DROP TABLE "pk" because it has pending trigger events
+
+> commit
+-- ROLLBACK
+
+> select (select count(*) from fk) + (select count(*) from i1) + (select count(*) from tt) + (select count(*) from c) as rows, (select count(*) from pk) as pk
+rows:int8 | pk:int8
+0 | 2
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> insert into f1 values (1, 1)
+-- INSERT 0 1
+
+> set constraints all immediate
+-- SET CONSTRAINTS
+
+> alter table fk add column q int default random()
+-- ALTER TABLE
+
+> create index on fk(a)
+-- CREATE INDEX
+
+> commit
+-- COMMIT
+
+> select a, b from fk
+a:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> insert into f1 values (2, 1)
+-- INSERT 0 1
+
+> commit
+-- COMMIT
+
+> drop table fk
+-- DROP TABLE
+
+> drop table pk cascade
+-- DROP TABLE
+

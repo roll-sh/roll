@@ -531,3 +531,87 @@ async fn a_drain_hands_databases_over_with_nothing_lost() {
     assert_ne!(new_owner.id(), leaving);
     assert!(direct.query("SELECT v FROM ks.t", Default::default()).await.is_err(), "the old owner's connections are closed");
 }
+
+/// A client whose side ends while it has statements open, on the owner and through another node (a node that leaves ends it so,
+/// `roll_edge::leaving`), at whatever byte: each statement that was done is answered, and then the connection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_open_when_the_clients_side_ends_is_answered() {
+    use nosql_proto::{Version, compress::Compression};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fleet::new("half", 2, "cassandra").await;
+    let db = f.create(&f.nodes[0], "app", "sync").await;
+    let id = db["id"].as_str().unwrap().to_string();
+    let c = f.cql(&f.nodes[0], &db).await;
+    exec(&c, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").await;
+    let owner = f.owner(&id).await;
+    let other = f.others(owner.id()).next().unwrap();
+    let (user, password) = (format!("cassandra@{id}"), db["credentials"]["password"].as_str().unwrap());
+    // (v5 packs its frames into segments.)
+    for (at, table, version, packed) in [(owner, "here", Version::V5, None), (other, "there", Version::V5, Some(Compression::Lz4)), (other, "frames", Version::V4, None)] {
+        exec(&c, &format!("CREATE TABLE ks.{table} (k int PRIMARY KEY)")).await;
+        // Between client and node: stops reading some bytes after it's told to, ends its side, and carries what still comes back.
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, to) = (door.local_addr().unwrap(), at.cql);
+        let (told, mut tell) = tokio::sync::oneshot::channel::<usize>();
+        let relay = tokio::spawn(async move {
+            let (client, _) = door.accept().await.unwrap();
+            let node = tokio::net::TcpStream::connect(to).await.unwrap();
+            let ((mut from, mut back), (mut answers, mut on)) = (client.into_split(), node.into_split());
+            let back = tokio::spawn(async move { tokio::io::copy(&mut answers, &mut back).await });
+            let mut b = vec![0; 4096];
+            let more = loop {
+                tokio::select! {
+                    more = &mut tell => break more.unwrap(),
+                    n = from.read(&mut b) => on.write_all(&b[..n.unwrap()]).await.unwrap(),
+                }
+            };
+            let mut last = vec![0; more];
+            from.read_exact(&mut last).await.unwrap();
+            on.write_all(&last).await.unwrap();
+            on.shutdown().await.unwrap();
+            // The owner ends it once all is answered.
+            tokio::time::timeout(Duration::from_secs(20), back).await.expect("the node never ended it").unwrap().unwrap();
+            drop(from);
+        });
+        let many = Arc::new(Client::connect(ClientConfig::new(addr.to_string()).credentials(user.clone(), password).version(version).compression(packed)).await.unwrap());
+        let so_far = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writers: Vec<_> = (0..32)
+            .map(|w| {
+                let (many, table, so_far) = (many.clone(), table.to_string(), so_far.clone());
+                tokio::spawn(async move {
+                    let mut answered = vec![];
+                    for k in (w..).step_by(32) {
+                        match many.query(&format!("INSERT INTO ks.{table} (k) VALUES ({k})"), Default::default()).await {
+                            Ok(_) => {
+                                answered.push(k);
+                                so_far.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(_) => return answered,
+                        }
+                    }
+                    answered
+                })
+            })
+            .collect();
+        // (In the middle of it.)
+        let enough = async {
+            while so_far.load(std::sync::atomic::Ordering::Relaxed) < 200 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), enough).await.expect("too few statements are answered");
+        told.send(33).unwrap();
+        relay.await.unwrap();
+        let mut answered = vec![];
+        for w in writers {
+            answered.extend(w.await.unwrap());
+        }
+        answered.sort_unstable();
+        let mut done: Vec<i32> = Vec::new();
+        for row in c.pages(&format!("SELECT k FROM ks.{table}"), Default::default()).collect().await.unwrap() {
+            done.push(i32::from_be_bytes(row[0].as_deref().unwrap().try_into().unwrap()));
+        }
+        done.sort_unstable();
+        assert_eq!(done, answered, "{table}: what was done, and what was answered");
+    }
+}

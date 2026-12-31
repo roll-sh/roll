@@ -180,6 +180,26 @@ message is never lost, and throughput rises with load instead of falling.
   own length and size limits hold for its letters too: a `reject-publish` queue takes no more
   messages once they fill it, any other gives up the oldest letters, logged and counted. Without a
   limit they add to what's stored, like messages nobody reads.
+- **A vhost has an id** (`vh_` and 20 hex digits), beside its name, with who made it, if that's known, and when. They're in its row, written
+  once, by whoever makes it: with a compare-and-swap, so of two nodes one does. One that's deleted and made again is another vhost, and a
+  node that hears of both at once lets go of the first one's queues and connections. Vhosts from before get an id from the first node that
+  starts with this version, or from whoever comes across one without. A deletion marks the row first and deletes it last. Until then nobody
+  else deletes, changes or makes a vhost of that name; if whoever deletes it is gone, another node ends it after five minutes. Rows that
+  a client still writes meanwhile are deleted when the next vhost of that name is made: they're older than its row.
+- **A durable delayed exchange has one owner** (`delayed.rs`), found and moved like a queue's: the holder of
+  the lease `mq:<vhost>//<exchange>`. Other nodes pass on what's published there. What a publish brings
+  along is the version of the metadata its node goes by, and the owner sends the message on once it has
+  followed the metadata that far: a queue bound just before is not missed. Each vhost's
+  changes are followed by themselves. While dozens of queues a second are declared and deleted in one, the owner
+  can be seconds behind, and what's sent there meanwhile waits until it has caught up. On three servers with some 90 queues a
+  second for three minutes, 7 of 3,600 messages with delays of 1 to 60 s came more than 0.15 s late, by 1.8 s at most: the owner was
+  up to 4 s behind (a longer delay hides that), and it didn't get worse. In a test in one process it was up to 11 s. What was sent
+  before, and other vhosts, aren't held up, so a later message of the same exchange can arrive before one that waits. The exchange's row has a
+  generation, which is also written in its log: an exchange declared again under the same name doesn't send
+  on what the one before held. A message is confirmed once it's in the log. If nobody takes it within ten
+  seconds the publisher hears no, though it may still arrive. An owner that dies between sending a message on and noting that sends it
+  again through the next one. Messages that aren't persistent are held in memory only, so they go when the
+  exchange moves. An exchange that isn't durable stays on the node it was declared on.
 - **Messages that move by themselves have a pace** (`pace.rs`): dead letters, those that ran out and
   delayed ones that fall due. Each copy counts before it's made. Over the pace a message stays in its
   queue's log until its turn comes; none is dropped for it. Per vhost and node that's 20,000 copies

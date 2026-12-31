@@ -434,6 +434,28 @@ async fn protocol_edges() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A request is as long as docs/code/mcp.md says, a longer one is told what else there is, and a batch has a hundred messages.
+#[tokio::test]
+async fn requests_have_limits() {
+    let a = app(Some("admin-secret"));
+    let text = |n: usize| json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": { "text": "x".repeat(n) } });
+    let mut admin = Client::new(&a, Some("admin-secret"));
+    admin.initialize("2025-06-18").await;
+    let (s, _, v) = admin.post(text((16 << 20) - 200), &[]).await;
+    assert_eq!((s, &v["result"]), (StatusCode::OK, &json!({})));
+    let (s, _, v) = admin.post(text(16 << 20), &[]).await;
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(s == StatusCode::PAYLOAD_TOO_LARGE && said.contains("16 MiB") && said.contains("git push") && said.contains("64 MiB"), "{s} {v}");
+    let batch = |n: u64| Value::Array((0..n).map(ping).collect());
+    let (s, _, v) = admin.post(batch(100), &[]).await;
+    assert_eq!((s, v.as_array().map(Vec::len)), (StatusCode::OK, Some(100)));
+    assert_eq!(admin.post(batch(101), &[]).await.0, StatusCode::BAD_REQUEST);
+    for token in [None, Some("rlc_nobodys")] {
+        let (s, _, v) = Client::new(&a, token).post(text(64 << 10), &[]).await;
+        assert!(s == StatusCode::UNAUTHORIZED && v["error"]["message"].as_str().unwrap().contains("64 KiB"), "{token:?} {s} {v}");
+    }
+}
+
 /// A token that was never valid gets 401 on initialize and ends a session it's used on; a
 /// session can't be used or ended by another caller (anonymous or another token).
 #[tokio::test]
@@ -2024,11 +2046,18 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
         "kind": "request", "id": "req_1", "thread": "thr_a", "run": "run_1", "node": "nod_1", "status": "pending", "created_at": 1,
         "body": { "type": "approval", "action": "command", "title": "Run `cargo test`", "decisions": ["accept", "decline"] }
     });
+    let mut chat = thread.clone();
+    for (k, v) in [("id", "thr_chat"), ("project", "prj_bots"), ("title", "@rollie with @ada"), ("private_to", "own_ada"), ("status", "idle")] {
+        chat[k] = json!(v);
+    }
     let items = vec![
         Stamped { seq: 1, entity: entity(json!({ "kind": "project", "id": "prj_1", "name": "api", "path": "/x", "repo": { "owner": "acme", "repo": "api" }, "created_at": 1, "updated_at": 1 })) },
         Stamped { seq: 2, entity: entity(thread) },
         Stamped { seq: 3, entity: entity(request) },
         Stamped { seq: 4, entity: entity(json!({ "kind": "project", "id": "prj_2", "name": "web", "path": "/y", "created_at": 1, "updated_at": 1 })) },
+        // A bot's chat, in the folder its daemon keeps for them: neither is the owner's to work in.
+        Stamped { seq: 5, entity: entity(json!({ "kind": "project", "id": "prj_bots", "name": "Bots' leads", "path": "/home/roll/agent/.local/share/roll/agent/leads", "created_at": 1, "updated_at": 1 })) },
+        Stamped { seq: 6, entity: entity(chat) },
     ];
     d.upsert(items).await;
     // The daemon: records each command, answers interrupts with `conflict`, the rest `created`.
@@ -2054,6 +2083,7 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     assert_eq!((machines["items"][0]["id"].as_str(), machines["items"][0]["online"].as_bool()), (Some(mid.as_str()), Some(true)), "{machines}");
     let listed = c.tool("list_agent_threads", json!({ "owner": "acme", "machine": "box" })).await;
     assert_eq!((listed["threads"][0]["id"].as_str(), listed["threads"][0]["project_name"].as_str()), (Some("thr_a"), Some("api")), "{listed}");
+    assert_eq!(listed["threads"].as_array().unwrap().len(), 1, "{listed}");
     assert_eq!((listed["threads"][0]["machine"].as_str(), listed["requests"][0]["id"].as_str()), (Some(mid.as_str()), Some("req_1")), "{listed}");
     // Projects, threads or not, with the repo each clones: where a new thread can start.
     let projects: Vec<(&str, &Value)> = listed["projects"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap(), &p["repo"])).collect();

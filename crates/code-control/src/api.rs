@@ -142,7 +142,7 @@ impl axum::extract::FromRequest<Arc<Code>> for Body {
 }
 
 /// A request's body, read as far as its caller may send one: past [`ANYBODYS`] only once it's known who that is.
-pub(crate) async fn body_of(code: &Code, req: axum::extract::Request) -> Result<bytes::Bytes> {
+async fn body_of(code: &Code, req: axum::extract::Request) -> Result<bytes::Bytes> {
     let (parts, mut body) = req.with_limited_body().into_parts();
     let (mut read, mut known) = (bytes::BytesMut::new(), false);
     while let Some(frame) = body.frame().await {
@@ -166,38 +166,14 @@ pub(crate) async fn body_of(code: &Code, req: axum::extract::Request) -> Result<
 }
 
 /// `json` decoded, if that takes no more than one body may, and as soon as the node has room for it.
-pub(crate) async fn decoded(json: &[u8]) -> Result<serde_json::Result<Value>> {
-    let takes = takes_decoded(json);
+async fn decoded(json: &[u8]) -> Result<serde_json::Result<Value>> {
+    let takes = budget::json::takes(json);
     if takes > DECODED {
         return Err(Error::Coded(413, "too_large", "the body has too many values for one request: send it in parts".into()));
     }
     let room = DECODING.acquire_many(((takes + json.len()) >> 10) as u32 + 1);
     let _room = tokio::time::timeout(DECODING_WAIT, room).await.ok().and_then(Result::ok).ok_or_else(|| Error::Unavailable("roll is reading as many large requests as it can just now: try again".into()))?;
     Ok(serde_json::from_slice(json))
-}
-
-/// What `json` takes once it's decoded, by its bytes alone and never too little (measured, with what an allocator adds): an object has
-/// room for eleven fields from its first on; a list doubles, and has its old room beside the new while it does; a string is a piece of
-/// its own. What stands inside a string is text.
-fn takes_decoded(json: &[u8]) -> usize {
-    let (mut takes, mut at) = (json.len(), 0);
-    while at < json.len() {
-        match json[at] {
-            b'"' => {
-                takes += 32;
-                at += 1;
-                while at < json.len() && json[at] != b'"' {
-                    at += 1 + usize::from(json[at] == b'\\');
-                }
-            }
-            b'{' => takes += 700,
-            b'[' => takes += 150,
-            b',' | b':' => takes += 100,
-            _ => {}
-        }
-        at += 1;
-    }
-    takes
 }
 
 /// The query string, or a JSON 400 (axum's own `Query` rejection is plain text).
@@ -233,7 +209,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/owners/{owner}/hosts/{id}", axum::routing::delete(delete_host_connection).put(replace_host_token))
         .route("/v1/code/owners/{owner}/hosts/{id}/repos", get(host_connection_repos))
         .route("/v1/code/hosts", get(host_kinds))
-        .route("/v1/code/hosts/hooks/{repo}", post(host_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
+        .route("/v1/code/hosts/hooks/{repo}", post(host_webhook))
         .route("/v1/code/repos", get(list_repos).post(create_repo))
         .route("/v1/code/search", get(search_documents))
         .route("/v1/code/review-requests", get(my_review_requests))
@@ -311,7 +287,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/owners/{owner}/github/{installation}", axum::routing::delete(owner_github_unbind))
         .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
-        .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
+        .route("/v1/code/github/webhook", post(github_webhook))
         .route("/v1/code/github/setup", get(github_setup))
         .merge(crate::review::api::routes())
         .merge(crate::ci::api::routes())
@@ -394,7 +370,7 @@ pub fn router(code: Arc<Code>) -> Router {
     let calls = crate::agents::ApiRouter(all.clone(), code.relay_api.clone());
     let all = all.layer(axum::Extension(calls));
     // MCP tools call the rest of the API on the caller's behalf (so they're routed the same way).
-    let mcp = crate::mcp::routes(code.clone(), all.clone()).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
+    let mcp = crate::mcp::routes(code.clone(), all.clone());
     let health = Router::new().route("/v1/code/health", get(health)).with_state(code.clone());
     let mut out = all.merge(mcp).merge(health);
     if let Some(cluster) = code.cluster() {
@@ -597,8 +573,8 @@ async fn host_connection_repos(
 
 /// A host's webhook for one connected repo: verified with that repo's secret, not a roll token
 /// (Azure DevOps sends its own `Authorization`).
-async fn host_webhook(State(code): S, Path(repo): Path<String>, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Result<StatusCode> {
-    crate::hosts::inbox::webhook(code, repo, headers, body).await
+async fn host_webhook(State(code): S, Path(repo): Path<String>, req: axum::extract::Request) -> Result<StatusCode> {
+    crate::hosts::inbox::webhook(code, repo, req).await
 }
 
 // ── repos ──
@@ -1900,8 +1876,8 @@ async fn github_callback(State(code): S, Q(q): Q<crate::github::people::Callback
     crate::github::people::callback(&code, q, &headers).await
 }
 
-async fn github_webhook(State(code): S, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Result<StatusCode> {
-    crate::github::webhook(code, headers, body).await
+async fn github_webhook(State(code): S, req: axum::extract::Request) -> Result<StatusCode> {
+    crate::github::webhook(code, req).await
 }
 
 /// The App's setup URL: back to the dashboard after installing it on GitHub, where the trip

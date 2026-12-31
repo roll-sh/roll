@@ -507,7 +507,7 @@ pub struct Node {
     /// hold all but one of them and several writing share them evenly.
     fair_write: Option<Arc<FairScheduler>>,
     /// Checks of passwords that have to be hashed.
-    passwords: crate::passwords::Passwords,
+    passwords: Arc<crate::passwords::Passwords>,
     leases: OnceLock<Arc<dyn Leases>>,
     /// Spec updates that arrived while their cluster was loading ([`Node::update_spec`]).
     pending_specs: Mutex<HashMap<String, ClusterSpec>>,
@@ -1815,6 +1815,7 @@ impl Node {
                 return Err(e);
             }
         };
+        let _ = cluster.xpack.password_turns.set(Box::new(crate::passwords::OfCluster { all: self.passwords.clone(), cluster: name.as_str().into() }));
         // The cap as the catalog has it now decides whether its jobs run.
         cluster.jobs.hold(&cluster, spec.spend_capped.is_some());
         // Loaded: its keys are the live cluster's again.
@@ -3479,6 +3480,48 @@ mod tests {
         let r = n.handle(req("/", None)).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body_json().get("cluster_name").and_then(|v| v.as_str()), Some("dev"));
+    }
+
+    /// What runs on a cluster that moves is told to end, and what waits for its turn doesn't begin then. No search answers with a part
+    /// of what it was asked for as if that were all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cluster_that_moves_ends_what_runs_and_what_waits() {
+        let catalog = Arc::new(StaticCatalog::new());
+        let mut spec = ClusterSpec::new("c");
+        spec.max_in_flight = 3;
+        catalog.insert(spec);
+        let n = Node::new(catalog, Arc::new(MemoryStores::new()), NodeConfig { default_cluster: Some("c".into()), ..NodeConfig::default() });
+        let ask = |method: &str, uri: &str, body: String| {
+            let (n, r) = (n.clone(), EsRequest::json(method, uri, body));
+            tokio::spawn(async move { n.handle(r).await })
+        };
+        // Two indices are searched through at once, the third takes minutes.
+        for (index, docs) in [("quick-a", 1), ("quick-b", 1), ("slow", 2000)] {
+            let bulk: String = (0..docs).map(|i| format!("{{\"index\":{{\"_index\":\"{index}\"}}}}\n{{\"n\":{i}}}\n")).collect();
+            assert_eq!(ask("POST", "/_bulk?refresh=true", bulk).await.unwrap().status, 200);
+        }
+        let query = r#"{"query":{"script_score":{"query":{"match_all":{}},"script":{"source":"double x = 0; for (int i = 0; i < 300000; i++) { x += i % 7; } return 1;"}}}}"#;
+        let runs = [
+            ask("POST", "/quick-a,quick-b,slow/_search", query.into()),
+            ask("POST", "/_msearch", format!("{{\"index\":\"quick-a\"}}\n{{}}\n{{\"index\":\"slow\"}}\n{query}\n")),
+            ask("POST", "/quick-a,slow/_count", r#"{"query":{"script":{"script":{"source":"double x = 0; for (int i = 0; i < 300000; i++) { x += i % 7; } return x > 0;"}}}}"#.into()),
+        ];
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let waits = [ask("POST", "/slow/_search", query.into()), ask("PUT", "/quick-a/_doc/new", "{}".into())];
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(runs.iter().chain(&waits).all(|r| !r.is_finished()) && !n.hand_over("c").await, "they run, or wait");
+        let began = Instant::now();
+        while !n.hand_over("c").await {
+            n.end_requests("c");
+            assert!(began.elapsed() < Duration::from_secs(20), "it is still in use");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for r in runs.into_iter().chain(waits) {
+            let r = r.await.unwrap();
+            let said = String::from_utf8_lossy(&r.body);
+            assert!(r.status == 503 && said.contains("is moving to another node"), "{} {said}", r.status);
+            assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && v == "1"), "{:?}", r.headers);
+        }
     }
 
     #[tokio::test]

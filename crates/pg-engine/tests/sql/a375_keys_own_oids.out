@@ -1,0 +1,179 @@
+> set client_min_messages = warning
+-- SET
+
+> create function a375ko_tf() returns trigger language plpgsql as $$ begin return new; end $$
+-- CREATE FUNCTION
+
+> create table a375ko_o (a int)
+-- CREATE TABLE
+
+> create table a375ko_r (a varchar primary key)
+-- CREATE TABLE
+
+> create table a375ko_rp (a varchar primary key) partition by list (a)
+-- CREATE TABLE
+
+> create table a375ko_rp1 partition of a375ko_rp for values in ('1')
+-- CREATE TABLE
+
+> insert into a375ko_r values ('1'), ('2')
+-- INSERT 0 2
+
+> insert into a375ko_rp values ('1')
+-- INSERT 0 1
+
+> create procedure a375ko_after(what text) language plpgsql as $$ declare n int; k text; begin
+>   for i in 1..7 loop execute format('create trigger tg%s before insert on a375ko_o for each row execute function a375ko_tf()', i); end loop;
+>   select count(*) - count(distinct oid) into n from pg_trigger;
+>   drop trigger tg1 on a375ko_o;
+>   for i in 2..7 loop execute format('drop trigger tg%s on a375ko_o', i); end loop;
+>   select string_agg(conrelid::regclass || '.' || conname, ' ' order by conrelid::regclass::text, conname) into k from pg_constraint where contype = 'f' and conrelid::regclass::text like 'a375ko%';
+>   raise warning '%: % shared, keys %', what, n, k;
+> end $$
+-- CREATE PROCEDURE
+
+> create table a375ko_s (a int, d varchar(10))
+-- CREATE TABLE
+
+> alter table a375ko_s add constraint k foreign key (d) references a375ko_r not enforced
+-- ALTER TABLE
+
+> alter table a375ko_s alter d type varchar(20)
+-- ALTER TABLE
+
+> alter table a375ko_s alter constraint k enforced
+-- ALTER TABLE
+
+> call a375ko_after('type')
+WARNING 01000: type: 0 shared, keys a375ko_s.k
+CONTEXT: PL/pgSQL function a375ko_after(text) line 7 at RAISE
+-- CALL
+
+> insert into a375ko_s values (1, '9')
+ERROR 23503: insert or update on table "a375ko_s" violates foreign key constraint "k"
+DETAIL: Key (d)=(9) is not present in table "a375ko_r".
+OBJECTS: schema=public table=a375ko_s constraint=k
+
+> alter table a375ko_s alter constraint k not enforced
+-- ALTER TABLE
+
+> alter table a375ko_s alter d type varchar(30)
+-- ALTER TABLE
+
+> begin
+-- BEGIN
+
+> alter table a375ko_s alter constraint k enforced
+-- ALTER TABLE
+
+> call a375ko_after('type again')
+WARNING 01000: type again: 0 shared, keys a375ko_s.k
+CONTEXT: PL/pgSQL function a375ko_after(text) line 7 at RAISE
+-- CALL
+
+> commit
+-- COMMIT
+
+> insert into a375ko_s values (1, '9')
+ERROR 23503: insert or update on table "a375ko_s" violates foreign key constraint "k"
+DETAIL: Key (d)=(9) is not present in table "a375ko_r".
+OBJECTS: schema=public table=a375ko_s constraint=k
+
+> create table a375ko_p (a int, d varchar(10)) partition by range (a)
+-- CREATE TABLE
+
+> create table a375ko_p1 partition of a375ko_p for values from (0) to (10)
+-- CREATE TABLE
+
+> alter table a375ko_p add constraint k foreign key (d) references a375ko_rp not enforced
+-- ALTER TABLE
+
+> alter table a375ko_p alter d type varchar(20)
+-- ALTER TABLE
+
+> create table a375ko_rp2 partition of a375ko_rp for values in ('2')
+-- CREATE TABLE
+
+> create table a375ko_p2 partition of a375ko_p for values from (10) to (20)
+-- CREATE TABLE
+
+> alter table a375ko_p alter constraint k enforced
+-- ALTER TABLE
+
+> call a375ko_after('partitioned')
+WARNING 01000: partitioned: 0 shared, keys a375ko_p.k a375ko_p.k_1 a375ko_p.k_2 a375ko_p1.k a375ko_p2.k a375ko_s.k
+CONTEXT: PL/pgSQL function a375ko_after(text) line 7 at RAISE
+-- CALL
+
+> insert into a375ko_p values (1, '9')
+ERROR 23503: insert or update on table "a375ko_p1" violates foreign key constraint "k"
+DETAIL: Key (d)=(9) is not present in table "a375ko_rp".
+OBJECTS: schema=public table=a375ko_p1 constraint=k
+
+> insert into a375ko_p values (11, '9')
+ERROR 23503: insert or update on table "a375ko_p2" violates foreign key constraint "k"
+DETAIL: Key (d)=(9) is not present in table "a375ko_rp".
+OBJECTS: schema=public table=a375ko_p2 constraint=k
+
+> alter table a375ko_p alter constraint k not enforced
+-- ALTER TABLE
+
+> alter table a375ko_p alter d type varchar(30)
+-- ALTER TABLE
+
+> alter table a375ko_p detach partition a375ko_p1
+-- ALTER TABLE
+
+> alter table a375ko_p1 alter constraint k enforced
+-- ALTER TABLE
+
+> call a375ko_after('detached')
+WARNING 01000: detached: 0 shared, keys a375ko_p.k a375ko_p.k_1 a375ko_p.k_2 a375ko_p1.k a375ko_p1.k_3 a375ko_p1.k_4 a375ko_p2.k a375ko_s.k
+CONTEXT: PL/pgSQL function a375ko_after(text) line 7 at RAISE
+-- CALL
+
+> insert into a375ko_p1 values (1, '9')
+ERROR 23503: insert or update on table "a375ko_p1" violates foreign key constraint "k"
+DETAIL: Key (d)=(9) is not present in table "a375ko_rp".
+OBJECTS: schema=public table=a375ko_p1 constraint=k
+
+> create table a375ko_q (a int, d varchar(10)) partition by range (a)
+-- CREATE TABLE
+
+> create table a375ko_q1 partition of a375ko_q for values from (0) to (10)
+-- CREATE TABLE
+
+> alter table a375ko_q1 add constraint own foreign key (d) references a375ko_rp
+-- ALTER TABLE
+
+> alter table a375ko_q detach partition a375ko_q1
+-- ALTER TABLE
+
+> call a375ko_after('own key')
+WARNING 01000: own key: 0 shared, keys a375ko_p.k a375ko_p.k_1 a375ko_p.k_2 a375ko_p1.k a375ko_p1.k_3 a375ko_p1.k_4 a375ko_p2.k a375ko_q1.own a375ko_q1.own_1 a375ko_q1.own_2 a375ko_s.k
+CONTEXT: PL/pgSQL function a375ko_after(text) line 7 at RAISE
+-- CALL
+
+> insert into a375ko_q1 values (1, '1')
+-- INSERT 0 1
+
+> insert into a375ko_q1 values (1, '9')
+ERROR 23503: insert or update on table "a375ko_q1" violates foreign key constraint "own"
+DETAIL: Key (d)=(9) is not present in table "a375ko_rp".
+OBJECTS: schema=public table=a375ko_q1 constraint=own
+
+> alter table a375ko_q1 drop constraint own
+-- ALTER TABLE
+
+> insert into a375ko_q1 values (1, '9')
+-- INSERT 0 1
+
+> drop table a375ko_s, a375ko_p, a375ko_p1, a375ko_q, a375ko_q1, a375ko_r, a375ko_rp, a375ko_o
+-- DROP TABLE
+
+> drop procedure a375ko_after
+-- DROP PROCEDURE
+
+> drop function a375ko_tf
+-- DROP FUNCTION
+

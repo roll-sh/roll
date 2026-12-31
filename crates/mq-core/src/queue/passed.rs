@@ -42,11 +42,15 @@ pub struct Passed {
     pub number: Number,
     /// Lives until nobody can send it again.
     pub held: Option<Arc<dyn Any + Send + Sync>>,
+    /// The version of the metadata that whoever passes it on goes by.
+    pub seen: u64,
+    /// The generation of the delayed exchange it's for, as they know it. (Empty for a queue.)
+    pub generation: String,
 }
 
 impl Number {
     /// Behind a message, where whoever doesn't know it doesn't look.
-    pub(super) fn encode(&self, out: &mut BytesMut) {
+    pub(crate) fn encode(&self, out: &mut BytesMut) {
         out.put_u8(NUMBER);
         out.put_u64(self.from);
         out.put_u64(self.n);
@@ -54,7 +58,7 @@ impl Number {
     }
 
     /// What's behind a message, if it's this.
-    pub(super) fn decode(rest: &mut Bytes) -> Option<Number> {
+    pub(crate) fn decode(rest: &mut Bytes) -> Option<Number> {
         if rest.len() < 25 || rest[0] != NUMBER {
             return None;
         }
@@ -63,13 +67,13 @@ impl Number {
     }
 
     /// That of the `i`th message of a batch.
-    pub(super) fn plus(self, i: usize) -> Number {
+    pub(crate) fn plus(self, i: usize) -> Number {
         Number { n: self.n + i as u64, ..self }
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Known {
+pub(crate) enum Known {
     New,
     /// It's in the queue, or was, as this seq.
     Stored(u64),
@@ -87,7 +91,7 @@ struct Sender {
 }
 
 /// The numbers an owner has stored.
-pub(super) struct Numbers {
+pub(crate) struct Numbers {
     senders: HashMap<u64, Sender>,
     /// As they were stored. (Some may be gone already.)
     order: VecDeque<(u64, u64)>,
@@ -96,7 +100,7 @@ pub(super) struct Numbers {
 }
 
 impl Numbers {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Numbers { senders: HashMap::new(), order: VecDeque::new(), len: 0, swept: Instant::now() }
     }
 
@@ -107,7 +111,7 @@ impl Numbers {
     }
 
     /// Whether this one is here already.
-    pub(super) fn look(&mut self, number: Number) -> Known {
+    pub(crate) fn look(&mut self, number: Number) -> Known {
         let now = Instant::now();
         if now.duration_since(self.swept) > SILENT / 10 {
             self.swept = now;
@@ -134,7 +138,7 @@ impl Numbers {
     }
 
     /// It's stored as `seq`, or about to be.
-    pub(super) fn store(&mut self, number: Number, seq: u64) {
+    pub(crate) fn store(&mut self, number: Number, seq: u64) {
         self.look(number);
         let Some(s) = self.senders.get_mut(&number.from) else { return };
         if s.stored.insert(number.n, seq).is_none() {
@@ -154,7 +158,7 @@ impl Numbers {
     }
 
     /// These weren't stored after all: they may come again.
-    pub(super) fn take_back(&mut self, seqs: &HashSet<u64>) {
+    pub(crate) fn take_back(&mut self, seqs: &HashSet<u64>) {
         let before = self.len;
         for s in self.senders.values_mut() {
             s.stored.retain(|_, seq| !seqs.contains(seq));

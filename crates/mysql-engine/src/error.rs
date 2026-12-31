@@ -1,7 +1,7 @@
 //! Other crates' errors as a client sees them.
 
 use mysql_types::Error;
-use tenant_log::{for_the_log, is_damage};
+use tenant_log::{for_the_log, is_damage, is_newer};
 
 const STORAGE: &str = "Got error 168 - 'Unknown (generic) error from engine' from storage engine";
 
@@ -47,6 +47,7 @@ pub fn unopened(tenant: &str, e: kv_store::Error) -> Error {
     use kv_store::Error as E;
     let (E::Storage(why) | E::Log(tenant_log::Error::Storage(why))) = &e else { return from_store(e) };
     match is_damage(why) {
+        false if is_newer(why) => tracing::warn!(tenant, error = for_the_log(why), "mysql: a database isn't opened on this node: a newer release wrote what is stored of it"),
         true => tracing::error!(tenant, error = for_the_log(why), "mysql: a database can't be opened, and it isn't that storage is away: what is stored of it is damaged"),
         false => tracing::warn!(tenant, error = for_the_log(why), "mysql: a database can't be opened: storage failed"),
     }

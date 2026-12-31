@@ -210,11 +210,12 @@ reads and a GET per log object it has to read, whatever the size of the stream.
 **Handoff** (a drain, rebalancing): the stream's connections close at random moments over up to a
 second (so its clients don't all reconnect at once) while the owner keeps serving; requests in
 flight finish (within 2 s, except produce: what waits for a group's other members or a long poll doesn't
-hold up the move); the owner writes the last write-ahead log object and uploads its partitions; only
-then is the lease released. A client sees its connection close and reconnects to the same
+hold up the move, nor does a client that takes nothing of its answers for a second, or not all in five); the owner writes the
+last write-ahead log object and uploads its partitions; only then is the lease released. A client sees its connection close and reconnects to the same
 hostname, which reaches the new owner (librdkafka and the Java client do this on their own; an
-idempotent producer neither loses nor duplicates anything). If the stream is lost rather than
-handed off (the owner was fenced), connections close at once, a produce waiting for its
+idempotent producer neither loses nor duplicates anything: it sends what has no answer again. Any other
+that does so writes a record twice if only its answer was cut off, as after a crash). If the stream is
+lost rather than handed off (the owner was fenced), connections close at once, a produce waiting for its
 acknowledgement gets `NOT_LEADER_OR_FOLLOWER`, a fetch parked on the partition gets
 `NOT_LEADER_OR_FOLLOWER`, and a group request waiting for a rebalance or committing offsets gets
 `NOT_COORDINATOR`, as Kafka answers when leadership moves; clients refresh their metadata and retry
@@ -435,7 +436,6 @@ These are planned work, not design limits:
 | `src/branch.rs` | copy-on-write branches of a stream |
 | `src/groups.rs`, `src/txn.rs` | group and transaction coordinators |
 | `src/auth.rs`, `src/tls.rs` | SASL and per-stream keys, TLS |
-| `src/sign_in.rs` | connections that haven't signed in yet: their time and their number |
 | `src/names.rs` | how the name of a key is looked up |
 | `src/records.rs` | record decoding for the few places that need it (compaction, timestamps, HTTP, key checks) |
 | `src/store.rs` | the catalog (`code-sql`: SQLite or the system database), fenced writes |

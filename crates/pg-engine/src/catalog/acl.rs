@@ -1112,3 +1112,19 @@ impl Catalog {
         (p & kind.all(), g & kind.all())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+
+    #[test]
+    fn default_privileges_of_public_go_when_a_database_is_opened() {
+        let mut c = Catalog::bootstrap("postgres");
+        for role in [0, 10] {
+            c.default_acls.push(DefaultAcl { oid: 20000 + role, role, schema: 0, objtype: 'r', acl: Acl::default() });
+        }
+        c.open_upgrades();
+        assert_eq!(c.default_acls.iter().map(|d| d.role).collect::<Vec<_>>(), [10]);
+    }
+}

@@ -444,6 +444,9 @@ fn describe(tag: &Tag, db: u32) -> String {
 struct ExclList {
     entries: Vec<(Vec<u8>, Vec<u8>, KeyHolder, u64)>,
     prune_at: usize,
+    /// The lock keys of the entries a speculative insertion made and hasn't completed: the only
+    /// ones looked for again among all of them.
+    speculative: std::collections::HashSet<Vec<u8>>,
 }
 
 /// Whether `owner`'s entry with lock `key` is still in progress: `owner` itself holds the lock, not a
@@ -706,8 +709,13 @@ impl State {
         *excl_made += 1;
         let list = excl.entry(con).or_default().entry(owner).or_default();
         // (An earlier try of the row's speculative insertion, given up.)
-        if let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some()) {
+        if list.speculative.remove(key)
+            && let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some())
+        {
             list.entries.remove(i);
+        }
+        if kh.token.is_some() {
+            list.speculative.insert(key.to_vec());
         }
         list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
         // (Its ended entries dropped as the list doubles: amortized, not per entry.)
@@ -1927,7 +1935,9 @@ impl LockManager {
             for o in owners {
                 let Some(list) = by.get_mut(&o) else { continue };
                 // (The entry just added is the last one, or near it.)
-                for (_, _, kh, _) in list.entries.iter_mut().rev().filter(|(k, ..)| k == key) {
+                if list.speculative.remove(key)
+                    && let Some((_, _, kh, _)) = list.entries.iter_mut().rev().find(|(k, _, kh, _)| k == key && kh.token.is_some())
+                {
                     kh.token = None;
                 }
             }

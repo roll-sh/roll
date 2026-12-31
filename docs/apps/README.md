@@ -290,8 +290,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     tenant's steps run in its network namespace or read its cache. Each builder runs on a
     network of its own, named as the builder, made as a closed build's is ("Egress":
     `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
-    rolld refuses to build on one whose IPAM still has a gateway, IPv4's or IPv6's (an older
-    Docker ignores the option). The builder's BuildKit is pinned by digest, as roll previews'
+    rolld refuses to build on one that isn't all of that, or on a Docker before 28 (it asks the
+    server's version): remove a network made on an older one after the upgrade. The builder's BuildKit is pinned by digest, as roll previews'
     builder's is (#2860), and a builder made with another is made again. It's a /28 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks' addresses"), made with
     the builder and removed with it. Nothing else is on it but the rolld's build proxy relay
     (and the layer cache's), one container connected to every builder's network with
@@ -2488,7 +2488,12 @@ that the person asks for it themselves (403 `reveal_approval_required`).
     (`api.rs::a_deployment_whose_maker_cant_be_checked_yet_isnt_held`): what runs is kept with what
     it has, one that crashes starts again as the same instance, and nothing else starts (a data
     copy's own tools do: they get nothing of the app's). A restart is refused (409), and a visitor
-    to a sleeping one gets the "Starting up" page, which names nothing.
+    to a sleeping one gets a 503 with `Retry-After` ("Not available right now"), which names nothing.
+  - A product or a store that doesn't answer at all counts as one that can't be read after five
+    seconds (`LiveConfig::load_within`). All who come at once wait for one reading, which goes on
+    if they leave; where nothing runs, they wait for a second one too, as long at most. Nothing
+    starts then, also where only a link's product is silent: unlike one that answers with an error
+    (below), it may be back in a moment, and nobody knows yet what's missing.
   - Only a link's variables missing: they're read once more before anything starts (a database
     product is often up only a moment after roll), and if they still can't be, or the product
     hasn't answered in five seconds, an instance starts without them, so a database that was
@@ -7323,7 +7328,8 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
 - **A network with no route out.** From its next deploy its instances run on
   `roll-apps-closed-<project>.<env>`, made `--internal` (the `.` is in no environment's name, so
   it's never another environment's open network, and a network already there with the wrong
-  kind is refused, not joined), with Docker 28's isolated gateway: the network has no address of
+  kind is refused, not joined), with Docker 28's isolated gateway (needs Docker 28 or later, and it's checked: on an older one no
+  such network is made, and what needs one is refused, saying so): the network has no address of
   the host's, so its code reaches none of the host's services (nothing the node serves on every
   interface), and no `host.docker.internal`. Docker publishes no port from such a network, and
   the host can't reach its addresses either, so a web instance's network sandbox runs `socat`
@@ -7340,6 +7346,12 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   (a network left behind holds a block of `ROLL_APPS_NETWORKS`).
   Its links' relays are on the same network, so roll's databases are reached as before; the
   project's other closed services there by name.
+- **A network from an older Docker.** An environment that runs on a network made with a Docker before
+  28 goes on running there, and its `notices` say that it isn't fully closed. Updating Docker doesn't
+  change a network that's there, nor does a deployment: what runs is still on it. So after the update,
+  remove what's on it and the network, then deploy each of its services again (roll makes it anew; they're down in between):
+  `docker rm -fv $(docker ps -aq --filter network=<network>)`, `docker network rm <network>`. The notice
+  names the network.
 - **Listed hosts through a proxy** (`runtime/egress.rs`). `hosts` (`api.stripe.com`, or
   `*.sentry.io` for its subdomains; names only, at most 20) go through a CONNECT and plain-HTTP
   proxy in rolld on a unix socket, reached from the network through a relay
@@ -8554,7 +8566,9 @@ storage bucket on the project's own canvas, nothing is pasted in (`roll apps dra
 drain a key of its own through the bucket link's provider (the permissions catalogue asks the
 caller for write on that bucket, as a link asks reveal), reaches roll storage's own endpoint
 past the public-only client, and revokes the key when the drain goes (the drain and its key's record are written and deleted in
-one transaction; the operator's projects, as a stream must be). `api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`.
+one transaction; the operator's projects, as a stream must be). A key just made is recorded in `retired_drain_keys` before it's
+used, due in ten minutes, and the write that gives it to its drain takes it out of there: one that no drain got ends by itself.
+`api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`.
 
 
 **Into a roll search cluster** (Elastic's and OpenSearch's ingestion, `{ search, namespace?,

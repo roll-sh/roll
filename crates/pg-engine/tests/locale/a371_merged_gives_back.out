@@ -1,0 +1,284 @@
+> CREATE DATABASE locale_mgb TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_mgb
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE t(k int, n text, c text COLLATE "C", u text COLLATE "en-US-x-icu", i text COLLATE ci, m name)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, x, x, x, x, x FROM unnest(ARRAY['b', 'A', 'a', 'B', '_', NULL, 'e']) WITH ORDINALITY z(x, g)
+-- INSERT 0 7
+
+> CREATE FUNCTION one(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sec(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION low(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)'
+-- CREATE FUNCTION
+
+> SELECT count(*), sum(k) FROM t WHERE c = one(c, u)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE sec(i, u) = u
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE u = sec(m, u)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c = one(c, u) AND k > 2
+count:int8 | sum:int8
+4 | 19
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c IN (one(NULL, u), 'a', 'q')
+count:int8 | sum:int8
+1 | 3
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE u IN (sec(c, NULL), 'a', 'q')
+count:int8 | sum:int8
+1 | 3
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c IN (low(NULL, u), 'a')
+count:int8 | sum:int8
+1 | 3
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE i IN (low(NULL, u), 'a', 'q')
+count:int8 | sum:int8
+2 | 5
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c NOT IN (low(NULL, u), 'a', 'q') OR k = 2
+count:int8 | sum:int8
+1 | 2
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c NOT IN (one(NULL, u), 'a', 'q')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c < one(NULL, u) OR k = 1
+count:int8 | sum:int8
+1 | 1
+-- SELECT 1
+
+> SELECT count(*) FROM t FULL JOIN t z ON sec(t.c, NULL) = z.n
+count:int8
+14
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c = one(NULL COLLATE "C", u COLLATE "en-US-x-icu")
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-US-x-icu" (at 66)
+
+> SELECT count(*), sum(k) FROM t WHERE c = one(u, c)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*), sum(k) FROM t WHERE c = two(c, u)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*), sum(k) FROM t WHERE c < one(c, u)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*), sum(k) FROM t WHERE c IN (one('a', u), 'q')
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT k, c = one(c, u) FROM t ORDER BY k
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*), min(z), max(z) FROM (SELECT upper(NULL COLLATE ci) z UNION ALL SELECT n FROM t) s
+count:int8 | min:text | max:text
+8 | _ | e
+-- SELECT 1
+
+> SELECT array_agg(z) FROM (SELECT coalesce(u, upper(NULL COLLATE "en-US-x-icu"), m::text) z FROM t UNION SELECT c FROM t ORDER BY 1) s
+array_agg:text[]
+{_,a,A,b,B,e,NULL}
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE i = ANY (ARRAY['B' || (NULL COLLATE "C"), coalesce(sec(NULL, u), u)])
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> CREATE FUNCTION pl(a text, b text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN coalesce($1, $2); END'
+-- CREATE FUNCTION
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (one(NULL, i), 'zz', 'E')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (sec(i, NULL), 'E', 'q')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n NOT IN (one(NULL, i), 'E', 'q') OR k = 6
+count:int8 | sum:int8
+1 | 6
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (one('E', i), 'E', 'q')
+count:int8 | sum:int8
+1 | 7
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN ('E', one('zz', i), 'q')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (pl(one(NULL, i), NULL), 'E', 'q')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (lower(one(NULL, i)), 'E', 'q')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN ('E', 'q', NULL::text COLLATE ci)
+count:int8 | sum:int8
+1 | 7
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (pl(NULL COLLATE ci, NULL), 'E')
+count:int8 | sum:int8
+1 | 7
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n = ANY (ARRAY[one(NULL, i), 'E'])
+count:int8 | sum:int8
+1 | 7
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE EXISTS (SELECT 1 FROM t z WHERE z.n IN (one(NULL, t.i), 'E', 'q'))
+count:int8 | sum:int8
+7 | 28
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (coalesce(NULL, CASE WHEN n IN (i, 'x', 'y') THEN 'E' END), 'E', 'q')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (SELECT two(s.u, s.c) FROM t s)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE c IN (SELECT two(s.u, s.c) FROM t s)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE i IN (SELECT two(s.u, s.c) FROM t s)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE 'a' IN (SELECT two(s.u, s.i) FROM t s)
+count:int8 | sum:int8
+7 | 28
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n NOT IN (SELECT two(s.u, s.c) FROM t s WHERE k < 3)
+count:int8 | sum:int8
+4 | 19
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (SELECT one(s.u, s.c) FROM t s)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE (k, n) IN (SELECT s.k, two(s.u, s.c) FROM t s)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (SELECT two(s.u, s.c) FROM t s WHERE s.k = t.k)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n >= ALL (SELECT two(s.u, s.c) FROM t s WHERE s.k < 4)
+count:int8 | sum:int8
+3 | 12
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n IN (SELECT z FROM (SELECT two(s.u, s.c) z FROM t s) q)
+count:int8 | sum:int8
+6 | 22
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n NOT IN (SELECT pl(s.u, s.c) FROM t s WHERE k < 3)
+count:int8 | sum:int8
+4 | 19
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n NOT IN (SELECT coalesce(s.u, s.c) FROM t s WHERE k < 3)
+count:int8 | sum:int8
+4 | 19
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE n >= ALL (SELECT pl(s.u, s.c) FROM t s WHERE s.k < 4)
+count:int8 | sum:int8
+3 | 12
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE i NOT IN ((SELECT t.c), NULL, 'B')
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM t WHERE i NOT IN (NULL, 'B', (SELECT s.c FROM t s WHERE s.k = t.k))
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT k FROM t WHERE i IN ((SELECT t.c), 'E') ORDER BY k
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT k FROM t WHERE n IN ((SELECT s.i FROM t s WHERE s.k = t.k), 'E', c) ORDER BY k
+k:int4
+1
+2
+3
+4
+5
+7
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT k FROM t WHERE n NOT IN ((SELECT t.c), 'b')
+QUERY PLAN:text
+Seq Scan on t
+  Filter: ((n <> 'b'::text) AND (n <> (SubPlan 1)))
+  SubPlan 1
+    ->  Result
+-- EXPLAIN
+

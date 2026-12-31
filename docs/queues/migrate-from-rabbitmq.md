@@ -30,6 +30,32 @@ export SRC=http://rabbit.internal:15672       # source management API
   `rabbit_password_hashing_sha256` and `rabbit_password_hashing_sha512`. Users with other
   hashes, such as MD5 from very old RabbitMQ, can't log in; reset them with
   `roll queues users passwd <name>`.
+- **Look for messages over 16 MiB.** That's the largest body roll queues takes, from clients and from
+  other brokers. RabbitMQ allowed 128 MiB by default before version 4. Only a queue with more
+  `message_bytes` than that can hold one:
+
+  ```sh
+  rabbitmqctl list_queues name messages message_bytes | awk '$3 > 16777216'
+  # the sizes of its first 100 messages (they go back, marked as redelivered)
+  curl -u admin:... -X POST http://rabbit.internal:15672/api/queues/%2F/orders/get \
+    -H 'content-type: application/json' \
+    -d '{"count":100,"ackmode":"ack_requeue_true","encoding":"auto","truncate":50}' | jq '.[].payload_bytes'
+  ```
+
+  Take such messages out on the source, or have them consumed there, before you move that queue.
+  [What a link does with one](#messages-a-link-doesnt-take) is below.
+- **Lift the delivery limit of quorum queues while you move them.** RabbitMQ 4 counts a delivery each time
+  a connection ends with a message unacknowledged. Every roll node has a connection for each link, and
+  opens a new one when it restarts. After 20 the source drops the message, or dead-letters it. A policy
+  on the source lifts the limit:
+
+  ```sh
+  rabbitmqctl set_policy move '^orders$' '{"delivery-limit":-1}' --apply-to quorum_queues
+  ```
+
+  Only one policy applies to a queue: if it has one already, add `"delivery-limit": -1` to that. The
+  import brings such a policy along, and it means the same on roll, so take it out on both sides
+  afterwards. A queue declared with an `x-delivery-limit` of its own keeps that limit.
 - **Plugins and auth backends.** roll authenticates against its own user store only (SASL
   `PLAIN` and `AMQPLAIN`). LDAP, OAuth 2.0 and x.509 (`EXTERNAL`) users aren't in the
   definitions and have no roll equivalent. Create them as roll users.
@@ -214,9 +240,27 @@ curl -u guest:guest -X PUT $ROLL_MGMT/api/parameters/shovel/%2F/move-orders \
   `reconnect-delay` (default 5 s).
 - For a stream queue, add `"src-consumer-args": {"x-stream-offset": "first"}`.
 - `amqps://` source URIs work; the default port is 5671.
+- A URI may ask for less than RabbitMQ's defaults with `?heartbeat=` (60 s), `&channel_max=` (2047) and
+  `&frame_max=` (131072). More, or a 0, means the default: `heartbeat=0` doesn't switch heartbeats off.
 
 Watch them with `GET $ROLL_MGMT/api/shovels`, then follow the [cutover order](#cutover-order)
 above.
+
+### Messages a link doesn't take
+
+A shovel or a federation link stops at a message of more than 16 MiB, and at one whose headers are
+nested more than 64 deep or have tens of thousands of values:
+
+- What came before it in the queue is moved. The message stays on the source, unacknowledged, with
+  what is behind it. The link's `reason` (a federation link's `error`) names the queue, the message's
+  size and the limit.
+- **The link stays stopped until you start it again**, on every roll node and also when a node restarts:
+  each try would only meet the same message, and would be one more delivery for a quorum queue's
+  `delivery-limit`. Take the message out on the source, then put the same shovel or
+  `federation-upstream` once more, or restart a shovel with
+  `DELETE $ROLL_MGMT/api/shovels/vhost/%2F/move-orders/restart`. Both start it on every node.
+- With `"ack-mode": "no-ack"` the source forgets a message as it sends it, so such a message is lost,
+  with what was on its way behind it. Move queues with the default, `on-confirm`.
 
 ## C. Federation for a gradual move
 
@@ -368,6 +412,11 @@ to 56613 (WebSocket: 55674 `/ws`), Stream protocol clients to 55552, and the man
   see them. Let them fire before you decommission the source.
 - **Delivery counts reset.** Messages moved by a shovel are new messages on roll, so their
   `x-delivery-count` starts again.
+- **Large messages on many channels.** A connection has room for ten messages of the largest size (16 MiB by default) that
+  are only half sent or in an open transaction. The channel that goes past it closes with 406 (an AMQP 1.0 link
+  detaches with `amqp:resource-limit-exceeded`). A connection a busy node has no room for isn't read on until there is, and
+  hears `connection.blocked`. While others wait, one that stops in the middle of a message for 20 seconds gives it up. If
+  so much is held that nobody can go on, one that has had its turn gives way too, even if it was neither silent nor slow.
 
 ## Verification checklist
 

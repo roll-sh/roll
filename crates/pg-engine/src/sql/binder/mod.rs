@@ -7,24 +7,29 @@
 
 pub mod ast;
 pub(crate) mod custom;
-mod dml;
+pub(crate) mod dml;
 mod expr;
-pub(crate) use expr::{domain_tag, numeric_const};
+pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
+pub(crate) mod decisions;
 pub(crate) mod optimize;
 pub(crate) mod partition;
 pub(crate) mod partprune;
 pub mod perms;
+pub(crate) mod pin;
 pub(crate) mod refute;
 mod recursion;
+mod look;
 pub(crate) mod refs;
+pub(crate) mod place;
 mod rls;
 pub(crate) mod rules;
 mod select;
+pub(crate) use select::const_srf;
 mod sqljson;
 mod sublink;
 mod xml;
@@ -35,7 +40,7 @@ pub(crate) mod unread;
 pub mod views;
 
 pub use dml::{bound_indexes, partition_routing, table_rules};
-pub(crate) use dml::column_key_colls;
+pub(crate) use dml::{ChecksNow, checks_now, column_key_colls, domain_now, equality_keys};
 pub use optimize::width as plan_width;
 pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
@@ -49,7 +54,7 @@ use crate::sql::plan::{AggCall, OutCol, Plan, SrfCall, WindowCall};
 use crate::types::DataType;
 use crate::types::Value;
 use crate::types::cast::{CastContext, cast_context, cast_value, common_type};
-use crate::types::text::parse_value_ex;
+use crate::types::text::{FormatCtx, parse_value_ex};
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 use std::collections::HashMap;
@@ -83,6 +88,9 @@ pub struct BoundQuery {
     /// (`Analyzed::run_plan`), with the plan: `gathers` is made of them the first time it runs.
     /// And what that run asks of the tree besides.
     pub found: std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>, crate::sql::explain::KeptSlot)>,
+    /// What of the catalog it reads, by which the prepared statement keeping it goes on with it after
+    /// others' DDL (`session::plandeps::Reads`).
+    pub reads: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// What planning ran or left of its immutable PL/pgSQL calls over constants
     /// (evaluate_function).
     pub procs: Procs,
@@ -146,7 +154,7 @@ impl ProcCalls {
 #[derive(Clone)]
 pub struct Analyzed {
     plan: Plan,
-    cols: Arc<[OutCol]>,
+    pub(crate) cols: Arc<[OutCol]>,
     params: Vec<DataType>,
     perms: perms::Perms,
     expanded: bool,
@@ -156,6 +164,7 @@ pub struct Analyzed {
     step: Step,
     /// Not a query bound only to be stored (`Binder::unplanned`): a merge join's keys are
     /// checked, and constants that failed to fold raise their errors.
+    /// (Nor evaluates its planning a call then: `planning`.)
     check_keys: bool,
     check_folds: bool,
     /// A DML statement's untyped parameter: raised after its planning's errors.
@@ -201,8 +210,20 @@ impl Analyzed {
         self.replannable && !matches!(self.step, Step::Planned)
     }
 
+    /// This analysis over `cat`, whose differences from its own catalog are none of what it reads
+    /// (`session::plandeps::Reads`).
+    pub fn over(&self, cat: &Arc<Catalog>, bound: perms::Bound) -> Analyzed {
+        let a = Analyzed { cat: cat.clone(), ..self.clone() };
+        a.perms.bound_over(bound);
+        a
+    }
+
     /// Plan the statement (again).
     pub fn plan(&self, ctx: &ExecCtx) -> Result<BoundQuery> {
+        planning(self.check_keys, || self.plan_here(ctx))
+    }
+
+    fn plan_here(&self, ctx: &ExecCtx) -> Result<BoundQuery> {
         // (Debug builds: the choice of a lone scan, the catalog and the sizes planning read,
         // for the checks below.)
         #[cfg(debug_assertions)]
@@ -234,6 +255,7 @@ impl Analyzed {
             gathers: Default::default(),
             cost: Default::default(),
             found: Default::default(),
+            reads: Default::default(),
             procs: self.procs.clone(),
         };
         bq.keep_found(found, ctx);
@@ -241,7 +263,11 @@ impl Analyzed {
     }
 
     /// `plan`, once.
-    pub fn into_bound(mut self, ctx: &ExecCtx) -> Result<BoundQuery> {
+    pub fn into_bound(self, ctx: &ExecCtx) -> Result<BoundQuery> {
+        planning(self.check_keys, || self.into_bound_here(ctx))
+    }
+
+    fn into_bound_here(mut self, ctx: &ExecCtx) -> Result<BoundQuery> {
         let plan = std::mem::replace(&mut self.plan, Plan::One);
         // (Debug builds: the choice of a lone scan, the catalog and the sizes planning read,
         // for the checks below.)
@@ -273,6 +299,7 @@ impl Analyzed {
             gathers: Default::default(),
             cost: Default::default(),
             found: Default::default(),
+            reads: Default::default(),
             procs: self.procs.clone(),
         };
         bq.keep_found(found, ctx);
@@ -352,7 +379,14 @@ impl Analyzed {
             }
             // (Planned level by level while it was analyzed: a join search that was ended leaves
             // a plan nobody may keep or show.)
-            Step::Planned => ctx.check_now()?,
+            Step::Planned => {
+                ctx.check_now()?;
+                // (A plan of ours that is wrong. A function's error isn't raised here: 18.6 plans a WITH nobody reads, a dead CASE
+                // branch or a view's column nobody asks for later or never.)
+                if let Some(e) = ctx.take_plan_fault() {
+                    return Err(e);
+                }
+            }
             Step::Select(t) => planned(&mut plan, t.lim, Some((t.pushed, t.own)))?,
             Step::Dml => {
                 planned(&mut plan, None, None)?;
@@ -406,6 +440,22 @@ pub struct ScopeCol {
     /// A record column of a VALUES list: parse analysis doesn't know its fields
     /// (expandRecordVariable doesn't look into a VALUES RTE), so `(x).f` fails.
     pub opaque_record: bool,
+    /// A column of its FROM item's relation (`table`, `attnum`) under a name the query gives it, so without a `src`.
+    pub renamed: bool,
+}
+
+impl ScopeCol {
+    /// It goes by the name `name`, which the query gives it.
+    pub(crate) fn rename(&mut self, name: String) {
+        self.name = name;
+        self.renamed |= self.src.is_some_and(|s| s >= -1);
+        self.src = None;
+    }
+
+    /// Its name, also of one that is out of the definition's reach (`LATER`).
+    pub(crate) fn shown_name(&self) -> String {
+        self.name.trim_start_matches(LATER).to_string()
+    }
 }
 
 /// A relation (FROM item) visible to name resolution.
@@ -463,6 +513,16 @@ pub struct ScopeRel {
     pub row_ty: Option<DataType>,
     /// What the statement writes (RETURNING's old and new are it too): `Binder::target_read`.
     pub target: bool,
+    /// The table the stored definition being bound is of (`Binder::own_columns`).
+    pub own: bool,
+    /// ON CONFLICT DO UPDATE's EXCLUDED. (Not told by the name: a table can have it.)
+    pub excluded: bool,
+}
+
+impl ScopeRel {
+    pub fn as_excluded(self) -> ScopeRel {
+        ScopeRel { excluded: true, ..self }
+    }
 }
 
 /// `ScopeCol::attnum` of a recursive self-reference's SEARCH / CYCLE column: `merged` (not
@@ -649,7 +709,9 @@ pub(crate) struct SelectState {
     /// Those of them a call or a used one is over, by index.
     pub used_windows: Vec<usize>,
     /// Deparse mode: each window function call as written (its name and OVER), by index.
-    pub window_defs: Vec<(String, pb::WindowDef)>,
+    pub window_defs: Vec<(String, pb::WindowDef, u32)>,
+    /// The user's window function that the call being bound means (0: none).
+    pub window_of: u32,
     pub in_agg: bool,
     /// Grouping-set queries, while the select list and HAVING are bound: the text of each
     /// GROUP BY item without columns (written as an expression). An occurrence of one inside
@@ -685,6 +747,33 @@ pub(crate) struct SelectState {
     pub group_srfs: usize,
 }
 
+/// The variables of the function a command runs in, for the query the command has: CREATE TABLE AS, EXPLAIN (transformCreateTableAsStmt
+/// and transformExplainStmt analyze it with the function's parser hooks). As they are now, their values constants, as in a custom plan.
+#[derive(Clone, Debug)]
+pub struct CallerVars {
+    /// `Level::fn_args`, `params` (a constant each), `param_colls`, `pl_vars`, `fn_name`, `fn_quals`, `fn_aliases` and `var_conflict`.
+    pub args: Vec<(Option<String>, DataType)>,
+    pub values: Vec<Expr>,
+    pub param_colls: Option<Vec<Option<String>>>,
+    pub pl_vars: Vec<(Option<String>, Option<u32>)>,
+    pub fn_name: String,
+    pub quals: Vec<(String, String, usize)>,
+    pub aliases: Vec<(String, usize)>,
+    pub conflict: Option<VarConflict>,
+}
+
+/// The parameters of SQL function `f` for `Level::pl_vars`: their domains, those its call gives polymorphic ones too (`with_poly_domains`).
+pub(crate) fn param_domains(f: &crate::catalog::Function) -> Vec<(Option<String>, Option<u32>)> {
+    (0..f.args.len()).map(|i| (None, f.arg_domain(i))).collect()
+}
+
+/// The domains of a user function's result, OUT parameters and parameters in a call (`Binder::poly_fn_domains`).
+pub(crate) struct PolyDomains {
+    pub ret: Option<u32>,
+    pub outs: Vec<Option<u32>>,
+    pub args: Vec<Option<u32>>,
+}
+
 pub(crate) struct Level {
     pub scope: Scope,
     pub params: Vec<Expr>,
@@ -694,7 +783,11 @@ pub(crate) struct Level {
     pub barrier: bool,
     /// A SQL function body: its arguments (name, type), read as this level's params.
     pub fn_args: Option<Vec<(Option<String>, DataType)>>,
-    /// PL/pgSQL variables' collations and declared domains, by argument index.
+    /// A SQL function body: the collation of each parameter in it, by name (sql_fn_make_param): what the call's arguments derive
+    /// together; its declared type's own, a domain's, where they derive none, and in a BEGIN ATOMIC or RETURN body, which was parsed
+    /// when the function was made. None: of no collatable type.
+    pub param_colls: Option<Vec<Option<String>>>,
+    /// PL/pgSQL variables' collations and declared domains, by argument index; a SQL function's parameters' domains alone.
     pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
     /// PL/pgSQL `label.variable` names: (label, variable, argument index).
@@ -797,6 +890,7 @@ impl Level {
             clause: Clause::Other,
             barrier: false,
             fn_args: None,
+            param_colls: None,
             pl_vars: Vec::new(),
             fn_name: String::new(),
             fn_quals: Vec::new(),
@@ -863,6 +957,8 @@ pub(crate) struct CteDef {
 struct UnknownParam {
     location: Option<i32>,
     unresolved: bool,
+    /// Where it is a field of a row, until that row is compared or made a composite type's, which gives its fields their types.
+    in_rows: Vec<i32>,
 }
 
 /// What `Binder::leave_statement` put aside.
@@ -871,6 +967,7 @@ pub(crate) struct Reach {
     future_ctes: Vec<String>,
     fn_levels: Vec<usize>,
     transitions: Transitions,
+    want_sys: bool,
 }
 
 /// Whether a statement sees the transition tables of the trigger function being run: SPI passes them to the function's
@@ -890,11 +987,26 @@ struct BoundNames {
     fmt: crate::types::text::FormatCtx,
 }
 
+/// Where an operator is looked for.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum OpScope {
+    /// The search path.
+    #[default]
+    Path,
+    /// One a construct of a stored text implies (`pin`): the schemas of the operands' own
+    /// types, then pg_catalog.
+    Implied,
+    /// `OPERATOR(schema.op)`.
+    Schema(Arc<str>),
+}
+
 pub struct Binder<'b, 'a> {
     pub ctx: &'b ExecCtx<'a>,
     /// Binding a definition the engine stored (`as_bound`): PostgreSQL reads its parse tree, which names
     /// objects by oid.
     bound_before: bool,
+    /// The path names are looked up through where it isn't the statement's: a command's, after a wait for a lock.
+    pub path: Option<crate::catalog::names::SearchPath>,
     /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
     pub creating: bool,
     bound_names: std::cell::OnceCell<Box<BoundNames>>,
@@ -921,13 +1033,17 @@ pub struct Binder<'b, 'a> {
     /// After `unify` failed: which of its expressions could not be matched with those before
     /// it (select_common_type's error position, `unmatched_at`).
     pub(crate) unmatched: Option<usize>,
-    /// Folded string constants whose collation isn't their type's default (keyed by their
-    /// text's address; the value keeps it alive): Postgres's folded Const keeps the
+    /// Folded string constants, and arrays of them, whose collation isn't their type's default (keyed by their
+    /// text's or array's address; the value keeps it alive): Postgres's folded Const keeps the
     /// collation its expression derived.
     pub(crate) const_colls: HashMap<usize, (Value, Coll)>,
     /// Scalar subqueries (by id) whose column is a table column with a collation other
     /// than its type's default: the collation the subquery derives.
     pub(crate) sub_colls: HashMap<usize, Coll>,
+    /// The same of the columns of a subquery that a row is compared with (its id, the column): each is a field of the record it gives.
+    pub(crate) sub_field_colls: HashMap<(usize, usize), Coll>,
+    /// While a simple CASE's comparisons are bound: the collation its operand derives, which `Expr::CaseTest` stands for.
+    pub(crate) case_test_coll: Option<Coll>,
     /// Scalar and ARRAY() subqueries (by id) whose column is of a domain: the domain (or
     /// array-of-domain) type the sub-select has.
     pub(crate) sub_domains: HashMap<usize, u32>,
@@ -941,11 +1057,10 @@ pub struct Binder<'b, 'a> {
     /// The next simple SELECT is a set-operation leaf: unknown-typed literals stay unknown
     /// so the set operation resolves them.
     pub(crate) keep_unknown: bool,
-    /// The statement mentions a system column, so table scans append them.
+    /// The text being bound names a system column, so the scans of its relations append them. Of the text alone:
+    /// `leave_statement` puts it aside, and who binds a stored text says what that names (`names_sys`). A relation
+    /// that needs them for itself (a policy, a virtual column) has them in its own scan, without this.
     pub(crate) want_sys: bool,
-    /// Where the system columns of the table whose policies `rls_using` binds are, in the
-    /// row its quals filter (None: not there).
-    pub(crate) rls_sys: Option<usize>,
     /// Binding for display (`pg_get_expr` & co.): keep casts and calls as written instead of
     /// folding them, like the trees Postgres stores.
     pub deparse: bool,
@@ -975,7 +1090,9 @@ pub struct Binder<'b, 'a> {
     /// Both of the last statement bound that writes.
     pub(crate) own_target: (bool, Vec<i32>),
     /// Whose rights the texts of views in a rewritten statement have (`rules::as_role`).
-    pub(crate) view_roles: Vec<Option<u32>>,
+    pub(crate) view_roles: Vec<(Option<u32>, bool)>,
+    /// The texts of views that are parts of one.
+    pub(crate) view_texts: Vec<rules::ViewText>,
     /// Inside an inlined SECURITY DEFINER body: its owner (what current_user is there).
     pub(crate) definer: Option<u32>,
     /// Tables whose policies are being expanded (to catch recursion).
@@ -1046,6 +1163,9 @@ pub struct Binder<'b, 'a> {
     /// Binding the body of a SQL function the planner runs: it is planned again when it
     /// runs, its PL/pgSQL calls are run then.
     pub(crate) skip_procs: bool,
+    /// A definition is being stored, or compared with what was written: PostgreSQL runs no function for that, SQL ones
+    /// neither (with `skip_procs`, for those of other languages).
+    pub(crate) nothing_runs: bool,
     /// How the call whose body is bound next takes a composite result, when it runs its
     /// function (`bind_user_body` takes it).
     pub(crate) call_row: crate::sql::plan::CallRow,
@@ -1076,6 +1196,8 @@ pub struct Binder<'b, 'a> {
     /// The locations of the source values `insert_row` coerces (a type mismatch points at
     /// its value: transformAssignedExpr).
     pub(crate) insert_locs: Vec<i32>,
+    /// The domains of the columns `insert_row` is given values of.
+    pub(crate) insert_domains: Vec<Option<u32>>,
     /// Binding a call the executor makes through fmgr (a partition key's support
     /// function): a SQL function's body is never inlined into it.
     pub(crate) fmgr_call: bool,
@@ -1114,6 +1236,8 @@ pub struct Binder<'b, 'a> {
     /// A function argument or PL/pgSQL variable was referenced (the statement has
     /// parameters: plpgsql's `paramnos`, which custom plans need).
     pub fn_args_used: bool,
+    /// A variable of the function the command runs in is used (`of_caller`).
+    pub caller_vars_used: bool,
     /// The next SQL function body bound is inlined in place of its call (`in_sql_fn`).
     pub(crate) inline_body: bool,
     /// The level whose expression is being bound (`bind_expr_unmarked`): a
@@ -1132,6 +1256,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) cte_refs: Option<std::collections::HashMap<String, usize>>,
     /// The privileges a SQL function run by the executor needs (`in_sql_fn`).
     pub fn_perms: Option<perms::Perms>,
+    /// What failed to fold in the body bound last (`in_sql_fn`), for its plan (`sql_fn_plan`).
+    pub(crate) fn_folds: Option<Vec<(Expr, crate::error::Error)>>,
+    /// A body bound again for a call: what failed to fold in it before (`Plan::Context::folds`). A call among it isn't run twice.
+    pub(crate) known_folds: Vec<(Expr, crate::error::Error)>,
     /// Collecting dependencies (pg_depend): (catalog, oid) of the user types values were
     /// coerced to and the user operators applied. Views referenced along the way don't
     /// contribute (nor their relations and functions).
@@ -1176,8 +1304,53 @@ pub struct Binder<'b, 'a> {
     pub(crate) last_written: Written,
     /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
     pub(crate) qual_root: bool,
+    /// While a value of an IN list is bound: the level the IN is of, and whether a column of it was read.
+    pub(crate) cols_read: Option<(usize, bool)>,
     /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
     pub(crate) late_exists: Vec<usize>,
+    /// How names are looked up: by the path, or in a stored definition's table (`decisions`).
+    pub(crate) mode: decisions::Mode,
+    /// Don't look into the bodies of the functions called: only the definition's own names matter, and
+    /// after a rename a body may not bind (`Reading::Follow`).
+    pub(crate) closed_bodies: bool,
+    /// A definition is followed through a rename (`Reading::Follow`), or this is one that it reads: no other
+    /// is read then but a view's query, for they may not have been followed yet (`place::stand_in`).
+    pub(crate) following: bool,
+    /// A tree is printed, over scopes of its own (`nodetree`): it asks which column a reference is, but doesn't
+    /// say.
+    pub(crate) own_scopes: bool,
+    /// The domains whose checks are being bound, the outermost first.
+    pub(crate) open_domains: Vec<u32>,
+    /// Domains' CHECKs that can't be bound fail the first value, not the statement (`bind_late`): the error of one is kept here.
+    pub(crate) late_domain: Option<Option<Error>>,
+    /// The definitions are bound for a row that is being written, not for a plan (`checks_now`, `domain_now`).
+    pub(super) for_a_row: bool,
+    /// The body of an immutable SQL function was run for its value as something was bound.
+    pub(crate) ran_body: bool,
+    /// What is bound is asked whether it could be written now: the literals of `plain_domains` are checked, though nothing runs.
+    pub(crate) as_written: bool,
+    /// A CHECK is being bound (`bind_late`, `domain_coerce`).
+    pub(super) in_check: bool,
+    /// The calls that planning runs and that were left (`skip_procs`), in an SQL function's body too.
+    pub(super) left_calls: Vec<crate::sql::plan::LeftCall>,
+    /// A body is merged with the calls left in it: they have values before what is bound runs (`TableRules::checks_anew`).
+    pub(super) merges_calls: bool,
+    /// Where the text being bound starts in the definition's (`Function::body_at`).
+    pub(crate) text_at: i32,
+    /// The next body bound is the definition whose names the mode finds: one being made, or renamed.
+    pub(crate) body_here: bool,
+    /// The body bound next is left to when it runs (`or_when_called`).
+    pub(crate) body_later: bool,
+    /// A stored definition's `ROW(...)::composite` whose type's columns have other types now.
+    pub(crate) stale_rows: Vec<StaleRow>,
+    /// A partition's trigger condition is bound over the partitioned table it was written for: that one's oid and the partition's,
+    /// which is what OLD's and NEW's `tableoid` is.
+    pub(crate) rows_of: Option<(u32, u32)>,
+    /// Where an operator written without a schema is looked for (`pin`).
+    pub(crate) op_scope: OpScope,
+    /// Binding a stored text's call: a literal read as a reg* type that names a built-in
+    /// object is that object (`pin::STORED_CALL`).
+    pub(crate) stored_call: bool,
 }
 
 /// Make what the binder reads of the catalog through thread-locals (made casts, built-in
@@ -1191,10 +1364,113 @@ pub(crate) fn note_catalog(cat: &crate::catalog::Catalog) {
     crate::types::collation::note_default(cat);
 }
 
+/// A ROW() a stored definition makes of a composite type, columns of which have other types now: running it is an
+/// error, `raises`; reading one of the others of `items` isn't.
+pub(crate) struct StaleRow {
+    pub error: Error,
+    raises: Expr,
+    items: Vec<Expr>,
+}
+
+impl StaleRow {
+    /// Whether `e` still computes it. (Not when a field was read of it, or of a row it is in.)
+    pub fn is_in(&self, e: &Expr) -> bool {
+        let mut found = false;
+        e.walk(&mut |x| found |= self.raises.same_as(x));
+        found
+    }
+}
+
+/// What the name of a column begins with that was added to a table after the stored definition being
+/// bound was made: no name in a text does.
+pub(crate) const LATER: char = '\0';
+
 /// The binder's thread-local flags not at rest (`scoped::unsettled_for_test`).
 pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
     expr::unsettled(out);
     sublink::unsettled(out);
+    if ONLY_LOOKING.get() {
+        out.push("binder::ONLY_LOOKING");
+    }
+}
+
+/// A column of a composite type as a text knows it, and where it is now (None: dropped).
+pub(crate) struct KnownField {
+    pub name: String,
+    pub ty: DataType,
+    pub now: Option<usize>,
+}
+
+/// How a literal read as its type was becomes a value of the type as it is (`Binder::literal_type`).
+enum WasOf {
+    Same,
+    Array(Box<WasOf>),
+    /// Of so many columns now: where each then is.
+    Row(usize, Vec<(Option<usize>, WasOf)>),
+}
+
+impl WasOf {
+    fn carry(&self, v: Value) -> Value {
+        match (self, v) {
+            (WasOf::Array(of), Value::Array(a)) if !matches!(**of, WasOf::Same) => {
+                let mut a = (*a).clone();
+                a.items = a.items.into_iter().map(|v| of.carry(v)).collect();
+                Value::Array(Arc::new(a))
+            }
+            (WasOf::Row(n, fields), Value::Record(r)) => {
+                let mut now = vec![Value::Null; *n];
+                for ((at, of), v) in fields.iter().zip(r.iter()) {
+                    if let Some(i) = at {
+                        now[*i] = of.carry(v.clone());
+                    }
+                }
+                Value::Record(Arc::new(now))
+            }
+            (_, v) => v,
+        }
+    }
+}
+
+thread_local! {
+    static ONLY_LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, which looks at stored definitions (for the types and columns in them, to store or to print one) and computes none:
+/// what it binds runs no function, whoever makes the binder, the planner's own too. What it bound can be computed afterwards:
+/// its calls are calls still.
+pub(crate) fn only_looking<R>(f: impl FnOnce() -> R) -> R {
+    let _looking = look();
+    f()
+}
+
+/// `only_looking` while it is held.
+#[must_use = "it is over when the guard is dropped"]
+pub(crate) fn look() -> crate::scoped::CellGuard<bool> {
+    crate::scoped::set(&ONLY_LOOKING, true, "binder::ONLY_LOOKING")
+}
+
+/// `f`, which computes what the command itself has written, though that is only analyzed (`Binder::check_literal`).
+fn computing<R>(f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&ONLY_LOOKING, false, "binder::ONLY_LOOKING");
+    f()
+}
+
+/// The planning `f` of an analyzed statement that is to be run or not (`runs`).
+fn planning<R>(runs: bool, f: impl FnOnce() -> R) -> R {
+    if runs { f() } else { only_looking(f) }
+}
+
+/// Whether `only_looking` runs: for what can do without a function's value.
+pub(crate) fn looks_only() -> bool {
+    ONLY_LOOKING.get()
+}
+
+/// A function is about to run: an error under `only_looking`, whose rights it would run with being nobody's decision.
+pub(crate) fn may_compute_now() -> Result<()> {
+    match ONLY_LOOKING.get() {
+        true => Err(crate::error::internal("a function would run for a definition that is only looked at")),
+        false => Ok(()),
+    }
 }
 
 impl<'b, 'a> Binder<'b, 'a> {
@@ -1209,11 +1485,12 @@ impl<'b, 'a> Binder<'b, 'a> {
                 .get_raw("enable_partition_pruning")
                 .is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "0")),
         );
-        let over = cat.version;
+        let over = ctx.bound(cat.version);
         Binder {
             cat,
             ctx,
             bound_before: false,
+            path: None,
             creating: false,
             bound_names: std::cell::OnceCell::new(),
             params,
@@ -1229,13 +1506,14 @@ impl<'b, 'a> Binder<'b, 'a> {
             unmatched: None,
             const_colls: HashMap::new(),
             sub_colls: HashMap::new(),
+            sub_field_colls: HashMap::new(),
+            case_test_coll: None,
             sub_domains: HashMap::new(),
             sublink_nodes: HashMap::new(),
             natural_using: HashMap::new(),
             join_inner: HashMap::new(),
             keep_unknown: false,
             want_sys: false,
-            rls_sys: None,
             deparse: false,
             mutable_default: false,
             defer_plan: Default::default(),
@@ -1248,6 +1526,15 @@ impl<'b, 'a> Binder<'b, 'a> {
             target_noted: false,
             own_target: Default::default(),
             view_roles: Vec::new(),
+            view_texts: Vec::new(),
+            open_domains: Vec::new(),
+            late_domain: None,
+            for_a_row: false,
+            ran_body: false,
+            as_written: false,
+            in_check: false,
+            left_calls: Vec::new(),
+            merges_calls: false,
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),
@@ -1272,7 +1559,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             unplanned_subs: Default::default(),
             defer_fold: false,
             defer_procs: false,
-            skip_procs: false,
+            skip_procs: ONLY_LOOKING.get(),
+            nothing_runs: ONLY_LOOKING.get(),
             call_row: Default::default(),
             procs: Procs::default(),
             proc_memo: None,
@@ -1283,8 +1571,20 @@ impl<'b, 'a> Binder<'b, 'a> {
             sql_fn_statement: false,
             persistent: false,
             insert_locs: Vec::new(),
+            insert_domains: Vec::new(),
             fmgr_call: false,
             param_consts: false,
+            mode: decisions::Mode::Free,
+            stale_rows: Vec::new(),
+            rows_of: None,
+            body_here: false,
+            body_later: false,
+            closed_bodies: false,
+            following: false,
+            own_scopes: false,
+            text_at: 0,
+            op_scope: OpScope::Path,
+            stored_call: false,
             kept_casts: false,
             keep_site: false,
             as_planned: false,
@@ -1297,12 +1597,15 @@ impl<'b, 'a> Binder<'b, 'a> {
             user_fn_loc: None,
             fold_args: false,
             fn_args_used: false,
+            caller_vars_used: false,
             inline_body: false,
             expr_top: usize::MAX,
             inlining: Vec::new(),
             bodies: Vec::new(),
             cte_refs: None,
             fn_perms: None,
+            fn_folds: None,
+            known_folds: Vec::new(),
             deps: None,
             rowtype_deps: Vec::new(),
             view_rowtypes: None,
@@ -1321,6 +1624,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             last_rt_flat: 0,
             last_written: Written::default(),
             qual_root: false,
+            cols_read: None,
             late_exists: Vec::new(),
         }
     }
@@ -1424,6 +1728,10 @@ impl<'b, 'a> Binder<'b, 'a> {
         // binder of its own, run in their caller's context, whose sub-selects and CTEs are
         // cached by id. (Wrapping well below the ids EXPLAIN and the planner hand out.)
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+        if let Some(id) = decisions::checking_id() {
+            self.next_id = id;
+            return id;
+        }
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (1 << 38);
         self.next_id = id.max(2);
         self.next_id
@@ -1552,12 +1860,20 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Bind a statement that runs as a plan: SELECT / VALUES / INSERT / UPDATE / DELETE.
     pub fn bind_statement(&mut self, n: &pb::Node) -> Result<BoundQuery> {
+        // (CREATE VIEW, WITH NO DATA: only analyzed by PostgreSQL. No function runs for an estimate, and none can raise.)
+        let _held = self.unplanned.then(|| self.ctx.hold_estimates());
         self.analyze_statement(n)?.into_bound(self.ctx)
+    }
+
+    /// What statement `n` is, to be compared (`decisions::as_written`).
+    pub(crate) fn shown_statement(&mut self, n: &pb::Node) -> Result<String> {
+        self.analyze_statement(n).map(|a| format!("{:?}", a.plan))
     }
 
     /// Parse analysis of a statement that runs as a plan: `bind_statement` without the
     /// planning of its top query level (`Analyzed::plan` does it, as often as asked).
     pub fn analyze_statement(&mut self, n: &pb::Node) -> Result<Analyzed> {
+        decisions::check_statement(self, n);
         // Postgres folds constant calls when it plans, after parse analysis: a call that
         // fails to fold fails only once the whole statement has been analysed.
         let prev = self.fold_err.replace(Vec::new());
@@ -1570,6 +1886,10 @@ impl<'b, 'a> Binder<'b, 'a> {
             (Ok(_), Some(e)) => Err(e),
             (r, _) => r,
         };
+        // (Who may not use the relation is told so, not what is wrong with it. The rights alone: nothing is locked yet.)
+        if matches!(&r, Err(e) if e.message == decisions::UNUSABLE) {
+            self.ctx.with_catalog(|cat| perms::check_privileges(&self.perms, cat, self.ctx))?;
+        }
         let plan_err = self.defer_plan.borrow_mut().pop().flatten();
         let fold_err = std::mem::replace(&mut self.fold_err, prev).unwrap_or_default();
         let mut a = r?;
@@ -1613,7 +1933,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     pub(crate) fn fold_failed(&mut self, e: &Expr, err: crate::error::Error) -> Result<()> {
-        if self.unplanned {
+        if self.unplanned || self.nothing_runs {
             return Ok(());
         }
         match &mut self.fold_err {
@@ -1635,6 +1955,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     fn bind_statement_inner(&mut self, n: &pb::Node) -> Result<Analyzed> {
+        let _looking = self.looking();
         crate::stack::check()?;
         let _rls = optimize::begin_statement_rls();
         // (Row-level security applying to a table the statement names: its own quals
@@ -1667,11 +1988,49 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// The same for field `e` of a ROW(), which `n` is. (Only as long as it is a row's: `fields_typed`.)
+    fn leave_field_untyped(&mut self, e: &Expr, n: &pb::Node) {
+        if let Expr::Param(i, DataType::Unknown) = e
+            && let Some(p) = self.unknown_params.get_mut(*i)
+        {
+            let at = if let Some(NodeEnum::ParamRef(p)) = ast::inner(n) { p.location } else { -1 };
+            if !p.in_rows.contains(&at) {
+                p.in_rows.push(at);
+            }
+        }
+    }
+
+    /// The fields of a row are compared with others', or are a composite type's: each parameter among them takes its type from there, as
+    /// one that stands by itself does (transformAExprOp compares two rows' fields, the row is gone). The last row it was in is this one.
+    fn fields_typed(&mut self, items: &[Expr]) {
+        for e in items {
+            if let Expr::Param(i, DataType::Unknown) = e
+                && let Some(p) = self.unknown_params.get_mut(*i)
+            {
+                p.in_rows.pop();
+            }
+        }
+    }
+
+    /// `e`, bound before a comparison that gave a parameter in it its type, for the next one (transformAExprBetween transforms a copy of the
+    /// written operand for each).
+    fn typed_since(&self, e: &Expr) -> Expr {
+        match e {
+            Expr::Param(i, DataType::Unknown) => Expr::Param(*i, self.params[*i].clone()),
+            Expr::Row(items, _) if items.iter().any(|i| matches!(i, Expr::Param(_, DataType::Unknown))) => {
+                let items: Vec<Expr> = items.iter().map(|i| self.typed_since(i)).collect();
+                let ty = DataType::row(items.iter().enumerate().map(|(i, e)| (format!("f{}", i + 1), e.ty())).collect());
+                Expr::Row(items, ty)
+            }
+            _ => e.clone(),
+        }
+    }
+
     fn check_untyped_params(&self) -> Result<()> {
         // check_variable_parameters precedes the final check for undetermined types.
         let mut first = None;
         for (i, p) in self.unknown_params.iter().enumerate() {
-            if !p.unresolved {
+            if !p.unresolved && p.in_rows.is_empty() {
                 continue;
             }
             if !matches!(self.params[i], DataType::Unknown) {
@@ -1712,7 +2071,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     fn bind_statement_body(&mut self, n: &pb::Node) -> Result<Analyzed> {
-        self.want_sys |= mentions_sys_column(n, None);
+        self.names_sys(n, None);
         // A relation with rules: the statements they make of it (planned already).
         if let Some((plan, cols)) = self.bind_rewritten(n)? {
             self.check_untyped_params()?;
@@ -1787,8 +2146,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             param_domains: self.param_domains.clone(),
             cat: self.cat.clone(),
             step,
-            check_keys: !self.unplanned,
-            check_folds: !self.deparse && !self.unplanned,
+            check_keys: !self.unplanned && !self.nothing_runs,
+            check_folds: !self.deparse && !self.unplanned && !self.nothing_runs,
             untyped,
             plan_err: None,
             fold_err: Vec::new(),
@@ -1800,9 +2159,17 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// A binder that runs nothing has the planner run nothing for it either, nor a partition's key be compared by a user's
+    /// function: held while it binds a statement or a query in one, whatever that asks on the way. That is one whose query is only
+    /// analyzed (`unplanned`), printed (`deparse`) or looked through for what it names (`deps`, `refs`), too.
+    pub(super) fn looking(&self) -> Option<crate::scoped::CellGuard<bool>> {
+        let runs = !(self.unplanned || self.nothing_runs || self.deparse || self.deps.is_some() || self.refs.is_some());
+        (!runs).then(|| crate::scoped::set(&ONLY_LOOKING, true, "binder::ONLY_LOOKING"))
+    }
+
     /// The path names in what is being bound are looked up through.
     pub(crate) fn names_path(&self) -> &crate::catalog::names::SearchPath {
-        if self.bound_before { &self.bound_names().path } else { &self.ctx.search_path }
+        if self.bound_before { &self.bound_names().path } else { self.path.as_ref().unwrap_or(&self.ctx.search_path) }
     }
 
     /// The path a relation is looked up through.
@@ -1821,7 +2188,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             if let Some(n) = fmt.names.as_ref().and_then(|n| n.as_bound()) {
                 fmt.names = Some(n);
             }
-            Box::new(BoundNames { path: self.ctx.search_path.as_bound(), fmt })
+            Box::new(BoundNames { path: self.path.as_ref().unwrap_or(&self.ctx.search_path).as_bound(), fmt })
         })
     }
 
@@ -1855,20 +2222,32 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Bind a scalar expression with no FROM (defaults, CALL arguments).
     pub fn bind_scalar(&mut self, n: &pb::Node, clause: Clause) -> Result<Expr> {
+        // (Its sub-selects: a PL/pgSQL expression is bound by this, not as a statement.)
+        self.names_sys(n, None);
         self.in_clause(clause, |b| b.bind_expr(n))
     }
 
     /// A table's virtual generated columns read as their expressions over its row (as the
     /// Postgres rewriter expands them), so a scan of a parent computes them its own way.
-    pub(crate) fn virtual_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel) -> Result<()> {
+    /// (`sys`: where the system columns are in that row, else `tableoid` is `t`'s.)
+    pub(crate) fn virtual_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel, sys: Option<usize>) -> Result<()> {
         if self.deparse {
             return Ok(());
         }
         for (i, c) in t.columns.iter().enumerate() {
-            if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated) {
-                let n = ast::parse_expr(sql)?;
-                let e = self.as_bound(|b| b.bind_over_table(t, &n, Clause::Generated))?;
-                let e = self.coerce_assign(e, &c.ty, &c.name)?;
+            if let (true, false, Some(d)) = (c.virtual_gen, c.dropped, &c.generated) {
+                let place = match sys {
+                    Some(sys) => place::Place::Virtual(t, &c.ty, &c.name, sys),
+                    None => place::Place::Generated(t, &c.ty, &c.name),
+                };
+                let e = match self.bind_def_at(place, d) {
+                    // (Whoever reads the column fails, not all who read the table: pg_dump stops at the first that does.)
+                    Err(e) if decisions::is_unusable(&e) => {
+                        let code = e.code;
+                        crate::sql::expr::raising_as(e, code, c.ty.clone())
+                    }
+                    r => r?,
+                };
                 // The column reads with its own collation, whatever the expression derives.
                 rel.cols[i].expr = match &c.collation {
                     Some(coll) if c.ty.collatable() => {
@@ -1881,6 +2260,15 @@ impl<'b, 'a> Binder<'b, 'a> {
         Ok(())
     }
 
+    /// Whether a virtual generated column of `t` reads `tableoid` while `t` has members, whose rows have their own:
+    /// the scan has to carry it.
+    pub(crate) fn virtual_reads_tableoid(&self, t: &Table) -> bool {
+        (t.partkey.is_some() || !self.cat.children(t.oid).is_empty())
+            && t.columns.iter().filter(|c| c.virtual_gen && !c.dropped).filter_map(|c| c.generated.as_ref()).any(|d| {
+                d.look_expr().is_ok_and(|e| e.mentions_sys_column())
+            })
+    }
+
     /// Put what the statement being bound has in reach aside, to bind a text that isn't its own: a view's query, a
     /// policy, a rule, a function's body, a table's expression. In 18.6 those are trees or parsed for themselves,
     /// so no WITH item, parameter or transition table of whoever uses them can stand for a relation or a value they
@@ -1891,11 +2279,20 @@ impl<'b, 'a> Binder<'b, 'a> {
             future_ctes: std::mem::take(&mut self.future_ctes),
             fn_levels: std::mem::take(&mut self.fn_levels),
             transitions: std::mem::take(&mut self.transitions),
+            // (What prints a definition says it once, of all of it.)
+            want_sys: if self.deparse { self.want_sys } else { std::mem::take(&mut self.want_sys) },
         }
+    }
+
+    /// `n` is of the text being bound (`text_len` long, if stored): the scans of what it reads carry the system columns
+    /// if it names one.
+    pub(crate) fn names_sys(&mut self, n: &pb::Node, text_len: Option<usize>) {
+        self.want_sys = self.want_sys || mentions_sys_column(n, text_len);
     }
 
     pub(crate) fn back_in_statement(&mut self, r: Reach) {
         (self.ctes, self.future_ctes, self.fn_levels, self.transitions) = (r.ctes, r.future_ctes, r.fn_levels, r.transitions);
+        self.want_sys = r.want_sys;
     }
 
     /// Bind an expression of a stored text with `f`, over nothing but `scope`: `leave_statement`, and no name goes on to
@@ -1925,6 +2322,24 @@ impl<'b, 'a> Binder<'b, 'a> {
         self
     }
 
+    /// For the query of a command that runs in a function: with the function's variables (`ExecCtx::caller_vars`).
+    pub(crate) fn of_caller(mut self) -> Self {
+        let Some(v) = self.ctx.caller_vars.clone() else { return self };
+        let lvl = &mut self.levels[0];
+        lvl.fn_args = Some(v.args.clone());
+        lvl.params = v.values.clone();
+        lvl.inline_args = true;
+        lvl.param_colls = v.param_colls.clone();
+        lvl.pl_vars = v.pl_vars.clone();
+        lvl.fn_name = v.fn_name.clone();
+        lvl.fn_quals = v.quals.clone();
+        lvl.fn_aliases = v.aliases.clone();
+        lvl.var_conflict = v.conflict;
+        lvl.barrier = true;
+        self.fn_levels.push(0);
+        self
+    }
+
     /// The transition table `rv` names, where one is in reach.
     pub(crate) fn transition_table(&self, rv: &pb::RangeVar) -> Result<Option<std::rc::Rc<crate::exec::Enr>>> {
         if self.transitions == Transitions::Unseen || !rv.schemaname.is_empty() {
@@ -1945,16 +2360,224 @@ impl<'b, 'a> Binder<'b, 'a> {
         n: &pb::Node,
         clause: Clause,
     ) -> Result<Expr> {
-        let mut rel = table_rel(t, &t.name, None);
+        let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
         // A policy may read the row's system columns (`USING (ctid IN ...)`); deparsed, a
         // generation expression's `tableoid` is the column, not the table's oid.
         if clause == Clause::Policy || self.deparse {
             rel.sys_col = Some(t.columns.len());
         }
-        self.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n)))
+        self.apart(Scope { rels: vec![rel] }, |b| {
+            // (A policy's sub-selects, whatever `clause` it is read as.)
+            b.names_sys(n, None);
+            b.in_clause(clause, |b| b.bind_expr(n))
+        })
+    }
+
+    /// `bind_over_table` in the binder's own mode.
+    pub(crate) fn bind_here_over(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<Expr> {
+        let sys = (clause == Clause::Policy || self.deparse).then_some(t.columns.len());
+        self.bind_here_over_row(t, n, clause, sys)
+    }
+
+    /// `bind_here_over`, the row's system columns at `sys` (None: `tableoid` is `t`'s own).
+    pub(crate) fn bind_here_over_row(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause, sys: Option<usize>) -> Result<Expr> {
+        let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
+        self.own_columns(t, &mut rel)?;
+        rel.sys_col = sys;
+        self.apart(Scope { rels: vec![rel] }, |b| {
+            // (A policy's sub-selects, whatever `clause` it is read as.)
+            b.names_sys(n, None);
+            b.in_clause(clause, |b| b.bind_expr(n))
+        })
+    }
+
+    /// The columns of the table a definition is of that its names reach: those there were.
+    pub(crate) fn own_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel) -> Result<()> {
+        use decisions::{Answer, Ask, Mode};
+        rel.own = true;
+        match &self.mode {
+            Mode::Free => Ok(()),
+            Mode::Record(_) => {
+                let cols = t.live_columns().map(|(_, c)| c.name.clone()).collect();
+                self.write_down(Ask::Own, Answer::Columns(cols))
+            }
+            Mode::Stored(d) => {
+                let Answer::Columns(known) = d.answer(&Ask::Own)? else {
+                    return Err(crate::error::internal("a stored definition doesn't know its table's columns"));
+                };
+                // (One it remembers that the table hasn't would be left out of `t.*` without a word: a policy would show what
+                // it hides. Every rename and drop is told to it, `Ddl::own_columns_now`.)
+                let gone = known.iter().filter(|k| !rel.cols.iter().any(|c| !c.hidden && c.name == **k)).count();
+                if gone > t.columns.iter().filter(|c| c.dropped).count() {
+                    return Err(crate::error::internal(format!("a stored definition remembers columns \"{}\" hasn't", t.name)));
+                }
+                for c in rel.cols.iter_mut().filter(|c| !c.hidden && c.attnum > 0 && !known.contains(&c.name)) {
+                    c.name.insert(0, LATER);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `bind_over_table` of an index's or a partition's key, and the collation it derives.
+    pub fn bind_key(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<(Expr, KeyCollation)> {
+        let rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
+        self.bind_key_over(rel, n, clause)
+    }
+
+    /// `bind_key` over `rel`.
+    pub(crate) fn bind_key_over(&mut self, rel: ScopeRel, n: &pb::Node, clause: Clause) -> Result<(Expr, KeyCollation)> {
+        self.apart(Scope { rels: vec![rel] }, |b| {
+            let e = b.in_clause(clause, |b| b.bind_expr(n))?;
+            let coll = match b.collation_of(&e)? {
+                _ if !e.ty().collatable() => KeyCollation::Default,
+                Coll::None | Coll::Conflict(..) => KeyCollation::Conflict,
+                Coll::Implicit(c) | Coll::Explicit(c, _) if c == "default" => KeyCollation::Default,
+                Coll::Implicit(c) | Coll::Explicit(c, _) => KeyCollation::Of(c),
+            };
+            Ok((e, coll))
+        })
     }
 
     // ── coercion ──
+
+    /// The columns of composite type `r` the text being bound knows: in a stored definition those it had
+    /// when that was made, and where each is now.
+    pub(crate) fn known_fields(&mut self, r: &crate::types::RowType) -> Result<Vec<KnownField>> {
+        use decisions::{Answer, Ask, Mode};
+        let now = || r.fields.iter().enumerate().map(|(i, (name, ty))| KnownField { name: name.clone(), ty: ty.clone(), now: Some(i) }).collect();
+        if r.oid < crate::catalog::FIRST_USER_OID || matches!(self.mode, Mode::Free) {
+            return Ok(now());
+        }
+        let ask = Ask::Fields { ty: r.oid };
+        let numbers = self.rowtype_attnums(r.oid).map(|x| x.1).unwrap_or_else(|| (1..=r.fields.len() as i16).collect());
+        let Mode::Stored(d) = &self.mode else {
+            let fields = r.fields.iter().zip(numbers).map(|((name, ty), n)| (name.clone(), ty.clone(), n)).collect();
+            self.write_down(ask, Answer::Fields(fields))?;
+            return Ok(now());
+        };
+        let Answer::Fields(was) = d.answer(&ask)? else {
+            return Err(crate::error::internal("a stored definition doesn't know a type's columns"));
+        };
+        let at = |n: &i16| numbers.iter().position(|x| x == n).filter(|i| *i < r.fields.len());
+        Ok(was.iter().map(|(name, ty, n)| KnownField { name: name.clone(), ty: ty.clone(), now: at(n) }).collect())
+    }
+
+    /// The column of composite type `r` that `name` is.
+    pub(crate) fn field_at(&mut self, r: &crate::types::RowType, name: &str) -> Result<Option<usize>> {
+        Ok(self.known_fields(r)?.iter().find(|f| f.name == name).and_then(|f| f.now))
+    }
+
+    /// Field `i`, of type `ty`, of `e`, when that is a ROW() of a stored definition some of whose columns have other types
+    /// now (`stale_rows`): its item, while this one's type is what it was. (eval_const_expressions takes a FieldSelect of a
+    /// RowExpr apart, `rowtype_field_matches`; what is left of the row fails as it is run.)
+    pub(crate) fn stale_item(&self, e: &Expr, i: usize, ty: &DataType) -> Option<Expr> {
+        let row = self.stale_rows.iter().rev().find(|r| r.raises.same_as(e))?;
+        row.items.get(i).filter(|x| x.ty() == *ty).cloned()
+    }
+
+    /// All the items of such a ROW() `e`.
+    pub(crate) fn stale_items(&self, e: &Expr) -> Option<Vec<Expr>> {
+        self.stale_rows.iter().rev().find(|r| r.raises.same_as(e)).filter(|r| !r.items.is_empty()).map(|r| r.items.clone())
+    }
+
+    /// Nothing of the ROW() `e` is left but what `stale_item` gave.
+    pub(crate) fn taken_apart(&mut self, e: &Expr) {
+        if let Some(at) = self.stale_rows.iter().rposition(|r| r.raises.same_as(e)) {
+            self.stale_rows.remove(at);
+        }
+    }
+
+    /// `(e).*`: the columns of the composite value `e` the text knows, by their names in it.
+    pub(crate) fn star_of(&mut self, e: Expr) -> Result<Vec<(String, Expr)>> {
+        let DataType::Row(r) = e.ty() else {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("type {} is not composite", e.ty().display())));
+        };
+        let (mut out, mut whole) = (Vec::new(), false);
+        for f in self.known_fields(&r)? {
+            let Some(i) = f.now else { continue };
+            self.note_field_select(&e, i);
+            let x = match &e {
+                Expr::Row(items, _) => items[i].clone(),
+                _ => self.stale_item(&e, i, &r.fields[i].1).unwrap_or_else(|| {
+                    whole = true;
+                    Expr::Field(Box::new(e.clone()), i, r.fields[i].1.clone())
+                }),
+            };
+            out.push((f.name, x));
+        }
+        if !whole {
+            self.taken_apart(&e);
+        }
+        Ok(out)
+    }
+
+    /// `known_fields` for a ROW() coerced to `r`, and ExecInitExprRec's error when they have other types
+    /// now.
+    fn fields_then(&mut self, r: &crate::types::RowType) -> Result<(Vec<KnownField>, Option<Error>)> {
+        let mut then = self.known_fields(r)?;
+        let mut stale = None;
+        for f in &mut then {
+            let Some(now) = f.now.map(|i| &r.fields[i].1) else { continue };
+            if f.ty.oid() != 0 && now.oid() != 0 && f.ty.oid() != now.oid() {
+                stale.get_or_insert_with(|| {
+                    Error::new(
+                        code::DATATYPE_MISMATCH,
+                        format!("ROW() column has type {} instead of type {}", f.ty.without_typmod().display(), now.without_typmod().display()),
+                    )
+                });
+            }
+            // (One that is a composite itself is as it is now.)
+            if matches!(f.ty, DataType::Row(_)) {
+                f.ty = now.clone();
+            }
+        }
+        Ok((then, stale))
+    }
+
+    /// A literal of type `to` read as it was when the stored definition it is in was made: its composites
+    /// by their columns then, and what a setting, the clock or the catalog says in it as it said then
+    /// (`Literals`). PostgreSQL stores the value.
+    fn read_literal(&mut self, s: &str, to: &DataType, explicit: bool) -> Result<Value> {
+        use decisions::{Literals, Mode};
+        let known = match &self.mode {
+            _ if !Literals::matter_in(to) => return parse_value_ex(s, to, self.literal_fmt(), explicit),
+            // (Of an older build's definition too: a date that its owner's settings can't read is read by `Literals`.)
+            Mode::Free if !crate::catalog::old_defs::reading() => return parse_value_ex(s, to, self.literal_fmt(), explicit),
+            Mode::Free | Mode::Record(_) => None,
+            Mode::Stored(d) => Some(d.clone()),
+        };
+        let (then, was) = self.literal_type(to)?;
+        let literals = Arc::new(Literals::new(self.cat.clone(), known));
+        let fmt = FormatCtx { literals: Some(literals.clone()), settings: 0, ..self.literal_fmt().clone() };
+        let v = parse_value_ex(s, &then, &fmt, explicit)?;
+        for (ask, answer) in literals.noted() {
+            self.write_down(ask, answer)?;
+        }
+        Ok(was.carry(v))
+    }
+
+    /// Type `t` with the columns its composites had then, and how a value of it becomes one of `t`.
+    fn literal_type(&mut self, t: &DataType) -> Result<(DataType, WasOf)> {
+        Ok(match t {
+            DataType::Array(e) => {
+                let (then, was) = self.literal_type(e)?;
+                (DataType::array_of(then), WasOf::Array(Box::new(was)))
+            }
+            DataType::Row(r) if r.oid >= crate::catalog::FIRST_USER_OID => {
+                let (mut fields, mut was) = (Vec::new(), Vec::new());
+                for f in self.known_fields(r)? {
+                    let ty = f.now.map_or(&f.ty, |i| &r.fields[i].1);
+                    let (then, inner) = self.literal_type(ty)?;
+                    fields.push((f.name, then));
+                    was.push((f.now, inner));
+                }
+                let then = crate::types::RowType { fields, ..(**r).clone() };
+                (DataType::Row(Arc::new(then)), WasOf::Row(r.fields.len(), was))
+            }
+            t => (t.clone(), WasOf::Same),
+        })
+    }
 
     /// coerce_record_to_complex: in a cast or an INSERT / UPDATE target as written, only a
     /// ROW() (or a whole-row reference) makes a record of another type a composite, whatever
@@ -2005,6 +2628,301 @@ impl<'b, 'a> Binder<'b, 'a> {
         self.with_field_domains(out, to, literal)
     }
 
+    /// The type `tn` names (`resolve_type_name`), with its modifiers, and the domain; noted as what a stored
+    /// definition refers to (`note_type_ref`). Every type a statement or an expression names is looked up here.
+    pub(crate) fn named_type(&mut self, tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
+        let (ty, domain) = self.type_named(tn)?;
+        if self.refs.is_some() {
+            let named = match (&ty, domain) {
+                // (`d[]` names the domain d: its array type has no name of its own here.)
+                (_, Some(d)) => match self.cat.domain_type(d) {
+                    Some((x, true)) if !tn.array_bounds.is_empty() => x.oid,
+                    _ => d,
+                },
+                (DataType::Array(e), None) if !tn.array_bounds.is_empty() => {
+                    crate::catalog::system::type_oid(&self.cat, e)
+                }
+                (t, None) => crate::catalog::system::type_oid(&self.cat, t),
+            };
+            self.note_type_ref(tn.location, named);
+        }
+        Ok((ty, domain))
+    }
+
+    fn type_named(&mut self, tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
+        use decisions::{Ask, Mode};
+        let parts = ast::names(&tn.names);
+        let [.., name] = parts.as_slice() else { return resolve_type_name(&self.cat, self.names_path(), tn) };
+        let ask = || Ask::Type { schema: parts.len().checked_sub(2).map(|i| parts[i].clone()), name: name.clone() };
+        if let Mode::Stored(d) = &self.mode {
+            let base = types::type_answered(&self.cat, d.answer(&ask())?)?;
+            return types::resolve_type_name_as(&self.cat, tn, base);
+        }
+        let found = resolve_type_name(&self.cat, self.names_path(), tn)?;
+        if matches!(self.mode, Mode::Record(_)) {
+            let base = type_from_names(&self.cat, self.names_path(), &parts, tn.location)?;
+            let answer = types::type_answer(&self.cat, name, &base)?;
+            self.write_down(ask(), answer)?;
+        }
+        Ok(found)
+    }
+
+    /// The statement being bound uses this object (`depend`).
+    pub(crate) fn depend_on(&mut self, class: u32, oid: u32) {
+        if let Some(deps) = &mut self.deps
+            && !deps.contains(&(class, oid))
+        {
+            deps.push((class, oid));
+        }
+    }
+
+    /// It uses this type, when a user made it, or the domain.
+    pub(crate) fn depend_on_type(&mut self, ty: &DataType, domain: Option<u32>) {
+        if self.deps.is_some()
+            && let Some(oid) = crate::catalog::depend::user_type(&self.cat, ty, domain)
+        {
+            self.depend_on(crate::catalog::depend::TYPE, oid);
+        }
+    }
+
+    /// The btree operator class a name in the text means.
+    pub(crate) fn named_opclass(&mut self, names: &[String]) -> Result<Option<crate::catalog::userobj::ClassInfo>> {
+        use decisions::{Answer, Ask, Mode, gone};
+        let ask = || Ask::Opclass { schema: names.len().checked_sub(2).map(|i| names[i].clone()), name: names.last().cloned().unwrap_or_default() };
+        if let Mode::Stored(d) = &self.mode {
+            return match d.answer(&ask())? {
+                Answer::Objects(v) if let [Some(oid)] = v[..] => self.cat.opclass_info(oid).map(Some).ok_or_else(|| gone("operator class", oid)),
+                _ => Ok(None),
+            };
+        }
+        let found = self.cat.find_opclass(403, names, self.names_path())?;
+        self.write_down(ask(), found.as_ref().map_or(Answer::Nothing, |c| Answer::Objects(vec![Some(c.oid)])))?;
+        Ok(found)
+    }
+
+    /// The collation a name in the text means.
+    pub(crate) fn named_collation(&mut self, names: &[String]) -> Result<Option<crate::types::collation::CollationDef>> {
+        use crate::types::collation::{def_by_oid, identity, resolve};
+        use decisions::{Answer, Ask, Mode, gone};
+        let ask = || Ask::Collation { schema: names.len().checked_sub(2).map(|i| names[i].clone()), name: names.last().cloned().unwrap_or_default() };
+        if let Mode::Stored(d) = &self.mode {
+            return match d.answer(&ask())? {
+                Answer::User(oid) => def_by_oid(&self.cat, *oid).map(Some).ok_or_else(|| gone("collation", *oid)),
+                Answer::Builtin(name, _) => Ok(crate::types::collation::def_by_name(&self.cat, name)),
+                _ => Ok(None),
+            };
+        }
+        let found = resolve(&self.cat, self.names_path(), names)?;
+        if matches!(self.mode, Mode::Record(_)) {
+            let answer = match &found {
+                Some(d) if d.oid >= crate::catalog::FIRST_USER_OID => Answer::User(d.oid),
+                Some(d) => Answer::Builtin(identity(d), vec![d.oid]),
+                None => Answer::Nothing,
+            };
+            self.write_down(ask(), answer)?;
+        }
+        Ok(found)
+    }
+
+    /// The kind of objects a literal of type `ty` names (its element type's, for an array), by the
+    /// type's oid.
+    fn names_objects(ty: &DataType) -> Option<u32> {
+        use DataType as T;
+        let e = ty.elem().unwrap_or(ty);
+        matches!(
+            e,
+            T::Regclass | T::Regtype | T::Regproc | T::Regprocedure | T::Regoper | T::Regoperator | T::Regnamespace | T::Regrole | T::Regconfig | T::Regdictionary | T::Regcollation
+        )
+        .then(|| ty.oid())
+    }
+
+    /// The value of a literal that names objects (`'t'::regclass`), in a stored definition.
+    fn object_literal(&mut self, ty: &DataType, s: &str) -> Result<Option<Value>> {
+        use decisions::{Answer, Ask, Mode};
+        let (Mode::Stored(d), Some(class)) = (&self.mode, Self::names_objects(ty)) else { return Ok(None) };
+        match d.answer(&Ask::Object { class, name: s.to_string() })? {
+            Answer::Objects(v) => {
+                if matches!(ty.elem().unwrap_or(ty), DataType::Regclass) {
+                    v.iter().flatten().for_each(|o| crate::catalog::planepoch::note(*o));
+                }
+                Ok(Some(match ty.elem() {
+                    None => v.first().copied().flatten().map_or(Value::Null, Value::Oid),
+                    Some(e) => {
+                        let items = v.iter().map(|o| o.map_or(Value::Null, Value::Oid)).collect();
+                        Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(e.clone(), items)))
+                    }
+                }))
+            }
+            // (An array of a shape of its own: read as it is written.)
+            _ => Ok(None),
+        }
+    }
+
+    fn object_answer(&mut self, ty: &DataType, s: &str, v: &Value) -> Result<()> {
+        use decisions::{Answer, Ask, Mode};
+        let (Mode::Record(_), Some(class)) = (&self.mode, Self::names_objects(ty)) else { return Ok(()) };
+        let oid = |v: &Value| if let Value::Oid(o) = v { Some(*o) } else { None };
+        let answer = match v {
+            // (Refused: `Decisions::storable`.)
+            Value::Array(a) if a.dims.len() > 1 || a.dims.iter().any(|d| d.1 != 1) => Answer::Nothing,
+            Value::Array(a) => Answer::Objects(a.items.iter().map(oid).collect()),
+            v => Answer::Objects(vec![oid(v)]),
+        };
+        self.write_down(Ask::Object { class, name: s.to_string() }, answer)
+    }
+
+    /// The user's relation a name in the text means (None: a system one, `named_system`, or none).
+    pub(crate) fn named_relation(&mut self, schema: Option<&str>, name: &str) -> Result<Option<crate::catalog::Relation>> {
+        let path = self.names_path().clone();
+        self.relation_named(schema, name, &path)
+    }
+
+    /// `named_relation` of a FROM item or a target.
+    pub(crate) fn named_relation_of(&mut self, rv: &pb::RangeVar) -> Result<Option<crate::catalog::Relation>> {
+        let path = self.relation_path(rv);
+        let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
+        self.relation_named(schema, &rv.relname, &path).map_err(|e| ast::with_pos(e, rv.location))
+    }
+
+    fn relation_named(&mut self, schema: Option<&str>, name: &str, path: &crate::catalog::names::SearchPath) -> Result<Option<crate::catalog::Relation>> {
+        use decisions::{Answer, Ask, Mode};
+        let ask = || Ask::Relation { schema: schema.map(str::to_string), name: name.to_string() };
+        if let Mode::Stored(d) = &self.mode {
+            let Answer::Relation(oid, _) = d.answer(&ask())? else { return Ok(None) };
+            return self.cat.relation_by_oid(*oid).map(Some).ok_or_else(|| decisions::gone("relation", *oid));
+        }
+        let found = self.cat.find(schema, name, path)?;
+        if matches!(self.mode, Mode::Record(_)) {
+            let system = || crate::catalog::system::SysTable::lookup(schema, name, path);
+            let answer = match &found {
+                Some(r) => Answer::Relation(r.oid(), decisions::columns_of(r)),
+                None => system().map_or(Answer::Nothing, |t| Answer::Builtin(name.to_string(), vec![t.oid()])),
+            };
+            self.write_down(ask(), answer)?;
+        }
+        Ok(found)
+    }
+
+    /// The system relation a name means that `named_relation` found no user's for.
+    pub(crate) fn named_system(&self, schema: Option<&str>, name: &str) -> Result<Option<crate::catalog::system::SysTable>> {
+        use crate::catalog::system::SysTable;
+        use decisions::{Answer, Ask, Mode};
+        let Mode::Stored(d) = &self.mode else {
+            return Ok(SysTable::lookup(schema, name, self.names_path()));
+        };
+        match d.answer(&Ask::Relation { schema: schema.map(str::to_string), name: name.to_string() })? {
+            Answer::Builtin(_, oid) => Ok(oid.first().and_then(|o| SysTable::by_oid(*o))),
+            _ => Ok(None),
+        }
+    }
+
+    /// The first relation of the level is a statement's target, bound as a FROM item: it is none
+    /// (`decisions::whose`).
+    pub(crate) fn first_is_target(&mut self) {
+        if let Some(r) = self.level().scope.rels.first_mut() {
+            r.src = None;
+            r.cols.iter_mut().for_each(|c| c.src = Some(-1));
+        }
+    }
+
+    /// Whether the definition being bound knows column `attnum` of relation `oid`: one made since is no part of it.
+    pub(crate) fn knows_column(&self, oid: u32, attnum: i16) -> bool {
+        match &self.mode {
+            decisions::Mode::Stored(d) => d.decisions().is_none_or(|d| d.knows_column(oid, attnum)),
+            _ => true,
+        }
+    }
+
+    /// Whether names are yet to be told apart. In a stored definition a renamed relation may have the name that
+    /// another goes by: which one each reference means is decided.
+    fn names_open(&self) -> bool {
+        !matches!(self.mode, decisions::Mode::Stored(_))
+    }
+
+    fn check_disjoint(&self, one: &Scope, other: &Scope) -> Result<()> {
+        if self.names_open() { one.check_disjoint(other) } else { Ok(()) }
+    }
+
+    /// Put `rel`'s columns the stored definition being bound didn't know out of reach of its names
+    /// (`ask`: how it knows the relation), also one it has a name for by now: the lists of column names that are written into
+    /// a definition grow with the table (`ddl::stored`). They are there otherwise: in a join's list of column names.
+    pub(crate) fn hide_later_columns(&self, ask: &decisions::Ask, rel: &mut ScopeRel) -> Result<()> {
+        if let decisions::Mode::Stored(d) = &self.mode
+            && let decisions::Answer::Relation(_, cols) = d.answer(ask)?
+        {
+            for c in rel.cols.iter_mut().filter(|c| !c.hidden && c.attnum > 0 && !cols.contains(&c.attnum)) {
+                c.name.insert(0, LATER);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `f`, which binds (part of) `d`: names mean what they meant when that was made.
+    pub(crate) fn in_def<T>(&mut self, d: &crate::catalog::Def, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.with_mode(d.mode(), f).0
+    }
+
+    /// Bind a stored definition's statement: its names mean what they meant when it was made.
+    pub(crate) fn bind_def(&mut self, d: &crate::catalog::Def) -> Result<BoundQuery> {
+        let (node, mode) = d.look()?.apart();
+        decisions::beside_the_search(self, d, |b| b.bind_statement(&node).map(|_| ()));
+        self.with_mode(mode, |b| b.bind_statement(&node)).0
+    }
+
+    /// Run `f` with names found by `mode`, which ends with it: `f`'s result, and the mode as `f` left
+    /// it (what `Mode::Record` wrote down).
+    pub(crate) fn with_mode<T>(&mut self, mode: decisions::Mode, f: impl FnOnce(&mut Self) -> Result<T>) -> (Result<T>, decisions::Mode) {
+        use crate::types::cast::{CastWorld, replace_world};
+        /// Puts the casts' world back, also when `f` panics.
+        struct Back(CastWorld);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                replace_world(std::mem::take(&mut self.0));
+            }
+        }
+        let world = match &mode {
+            decisions::Mode::Free => CastWorld::Catalog,
+            decisions::Mode::Record(_) => CastWorld::Noting(Vec::new()),
+            decisions::Mode::Stored(d) => CastWorld::Frozen(d.casts().to_vec()),
+        };
+        let back = Back(replace_world(world));
+        let stored = matches!(mode, decisions::Mode::Stored(_));
+        let sealed = crate::catalog::seal::seal(stored);
+        let _shown = matches!(mode, decisions::Mode::Free).then(crate::catalog::seal::hide_nothing);
+        let following = self.following;
+        self.following |= mode.renames();
+        let outer = std::mem::replace(&mut self.mode, mode);
+        // (Whoever made it had the rights on the schemas it names, and nobody is asked again.)
+        let bound_before = self.bound_before;
+        self.bound_before |= stored;
+        let text_at = std::mem::take(&mut self.text_at);
+        // (A stored definition has no part in the statement that uses it, whoever binds it.)
+        let reach = stored.then(|| self.leave_statement());
+        let text = self.enter_text();
+        let mut r = f(self);
+        self.leave_text(text);
+        if let Some(reach) = reach {
+            self.back_in_statement(reach);
+        }
+        let mut mode = std::mem::replace(&mut self.mode, outer);
+        self.bound_before = bound_before;
+        self.following = following;
+        self.text_at = text_at;
+        drop(sealed);
+        if stored && let Some(m) = crate::catalog::seal::take_broken() {
+            r = Err(decisions::missed(m));
+        }
+        if let (decisions::Mode::Record(d), CastWorld::Noting(noted)) = (&mut mode, replace_world(CastWorld::Catalog)) {
+            for c in noted {
+                if !d.casts.contains(&c) {
+                    d.casts.push(c);
+                }
+            }
+        }
+        drop(back);
+        (r, mode)
+    }
+
     /// `coerce_with` but for a composite's fields' domain checks.
     fn coerce_unchecked(
         &mut self,
@@ -2044,7 +2962,11 @@ impl<'b, 'a> Binder<'b, 'a> {
             && let Expr::Const(v, _) = &e
             && !v.is_null()
             && let Some(class) = reg_class_of(to)
-            && let Ok(Value::Oid(oid)) = cast_value(v.clone(), &from, to, self.literal_fmt(), true)
+            && let named = v.as_str().map(str::to_string)
+            && let Ok(Value::Oid(oid)) = match named.map(|s| self.object_literal(to, &s)).transpose()?.flatten() {
+                Some(known) => Ok(known),
+                None => cast_value(v.clone(), &from, to, self.literal_fmt(), true),
+            }
             && if class == crate::catalog::depend::TYPE {
                 self.cat.user_type_name(oid).is_some()
             } else {
@@ -2125,15 +3047,35 @@ impl<'b, 'a> Binder<'b, 'a> {
                             }
                             _ => to.without_typmod(),
                         };
-                        let v = parse_value_ex(&s, &base, self.literal_fmt(), explicit)
-                            .map_err(|e| ast::with_pos(e, loc))?;
+                        // (In a stored text, a built-in object's bare name is that object.)
+                        let builtin = match &base {
+                            _ if !self.stored_call => None,
+                            DataType::Regclass
+                            | DataType::Regproc
+                            | DataType::Regprocedure
+                            | DataType::Regoper
+                            | DataType::Regoperator
+                            | DataType::Regconfig
+                            | DataType::Regdictionary => pin::builtin_reg(&base.display(), &s),
+                            _ => None,
+                        };
+                        let v = match self.object_literal(&base, &s)? {
+                            Some(v) => v,
+                            None => {
+                                let v = self
+                                    .read_literal(builtin.as_deref().unwrap_or(&s), &base, explicit)
+                                    .map_err(|e| ast::with_pos(e, loc))?;
+                                self.object_answer(&base, &s, &v)?;
+                                v
+                            }
+                        };
                         // A range over a domain: its bounds went through the domain's input.
                         if let (DataType::Range(rt), Value::Range(r)) = (&base, &v)
                             && let Some(d) = rt.subtype_domain
                             && let Some(dc) = self.domain_coerce(d)?
                         {
                             for b in [&r.lower, &r.upper].into_iter().flatten() {
-                                dc.check(b, self.ctx).map_err(|e| ast::with_pos(e, loc))?;
+                                self.check_literal(&dc, b).map_err(|e| ast::with_pos(e, loc))?;
                             }
                         }
                         // A reg* literal of a stored definition names its object by oid.
@@ -2151,7 +3093,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                             }
                             && let Some(log) = self.ref_log()
                         {
-                            log.literals.push((loc, class, *o));
+                            log.literals.push(refs::LitRef { loc, class, oid: *o, value: s.to_string() });
                         }
                         // The input function's NOTICEs point at the literal too.
                         for n in crate::types::tsearch::take_notices() {
@@ -2238,7 +3180,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             return Ok(e);
         }
         if let (DataType::Row(ff), DataType::Row(tf)) = (&from, to) {
-            if ff == tf || tf.oid == 0 {
+            // (One type, though a rename may show in one of the two only.)
+            let renamed = ff.oid == tf.oid && ff.fields.len() == tf.fields.len() && ff.fields.iter().zip(&tf.fields).all(|(a, b)| a.1 == b.1);
+            if ff == tf || tf.oid == 0 || renamed {
                 return Ok(e);
             }
             // A table's row as an ancestor's (ConvertRowtypeExpr): its fields by name. A
@@ -2287,6 +3231,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // ROW(...) to a named composite: field by field.
             if let Expr::Row(items, _) = e {
+                self.fields_typed(&items);
+                let columns = tf;
+                let (tf, stale) = self.fields_then(tf)?;
                 let cannot = |more: &str| {
                     Error::new(
                         code::CANNOT_COERCE,
@@ -2304,7 +3251,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                     DataType::Row(r) => self.cat.row_field_domains(r),
                     _ => None,
                 };
-                for (i, (_, ft)) in tf.iter().enumerate() {
+                for (i, f) in tf.iter().enumerate() {
+                    let ft = &f.ty;
                     let item = items.next().ok_or_else(|| cannot("few"))?;
                     // (A column that can't be coerced: coerce_record_to_complex's error.)
                     let from_col = item.ty();
@@ -2313,7 +3261,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                             format!("Cannot cast type {} to {} in column {}.", from_col.display(), ft.display(), i + 1),
                         )
                     };
-                    let domain = field_domains.as_ref().and_then(|d| d.get(i).copied().flatten());
+                    let domain = field_domains.as_ref().and_then(|d| d.get(f.now?).copied().flatten());
                     // (A literal for a field of an array of a domain is read as that array
                     // type, its elements checked now: `literal_domain_check`.)
                     let lit = (domain.is_some() && matches!(item, Expr::Const(Value::Text(_), DataType::Unknown))).then(|| item.clone());
@@ -2328,6 +3276,29 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 if n > tf.len() {
                     return Err(cannot("many"));
+                }
+                // (The item of a dropped column is one of the row's still.)
+                let constant = out.iter().all(|x| matches!(x, Expr::Const(..)));
+                // (ExecInitExprRec, get_rule_expr: a column added since is null, one dropped isn't read.)
+                if tf.len() != columns.fields.len() || tf.iter().enumerate().any(|(i, f)| f.now != Some(i)) {
+                    let null = |ty: &DataType| Expr::null(if self.deparse { DataType::Void } else { ty.clone() });
+                    let mut now: Vec<Expr> = columns.fields.iter().map(|(_, ty)| null(ty)).collect();
+                    for (f, e) in tf.iter().zip(out) {
+                        if let Some(i) = f.now {
+                            now[i] = e;
+                        }
+                    }
+                    out = now;
+                }
+                // (The tree keeps the row, and prints it.)
+                if let Some(e) = stale.filter(|_| !self.deparse) {
+                    let raises = crate::sql::expr::raising(e.clone(), to.clone());
+                    // (One of constants alone is computed before a field of it is read.)
+                    if constant {
+                        out.clear();
+                    }
+                    self.stale_rows.push(StaleRow { error: e, raises: raises.clone(), items: out });
+                    return Ok(raises);
                 }
                 // Constants make a constant of the type (eval_const_expressions).
                 if !self.deparse
@@ -2380,6 +3351,50 @@ impl<'b, 'a> Binder<'b, 'a> {
             crate::catalog::system::type_oid(&self.cat, &from),
             crate::catalog::system::type_oid(&self.cat, to),
         );
+        let ask = decisions::Ask::Cast { from: fo, to: toid, how: cc };
+        if let decisions::Mode::Stored(d) = &self.mode {
+            use decisions::Answer;
+            let made = |method: char, func: u32| crate::catalog::userobj::Cast {
+                source: fo,
+                target: toid,
+                func,
+                method,
+                context: 'e',
+                oid: 0,
+                incast: 0,
+                outcast: 0,
+            };
+            let explicit = cc == CastContext::Explicit;
+            return match d.answer(&ask)? {
+                Answer::Conversion => self.fold_cast(e, from, to.clone(), explicit),
+                Answer::Relabel => self.user_cast_expr(e, &from, to, &made('b', 0), explicit),
+                Answer::InOut => self.user_cast_expr(e, &from, to, &made('i', 0), explicit),
+                Answer::User(f) if !self.cat.functions.contains_key(f) => Err(decisions::gone("function", *f)),
+                Answer::User(f) => self.user_cast_expr(e, &from, to, &made('f', *f), explicit),
+                _ => Err(err(&self.type_shown(&e))),
+            };
+        }
+        if matches!(self.mode, decisions::Mode::Record(_)) {
+            use decisions::Answer;
+            let answer = match self.cat.user_cast(fo, toid) {
+                Some(c) => {
+                    let least = match c.context {
+                        'i' => CastContext::Implicit,
+                        'a' => CastContext::Assignment,
+                        _ => CastContext::Explicit,
+                    };
+                    match c.method {
+                        _ if least > cc => Answer::Nothing,
+                        'f' => Answer::User(c.func),
+                        'b' => Answer::Relabel,
+                        _ => Answer::InOut,
+                    }
+                }
+                None if cast_context(&from, to).is_some_and(|c| c <= cc) => Answer::Conversion,
+                None => Answer::Nothing,
+            };
+            self.write_down(ask, answer)?;
+        }
         if let Some(c) = self.cat.user_cast(fo, toid).cloned() {
             let ctx = match c.context {
                 'i' => CastContext::Implicit,
@@ -2446,29 +3461,28 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// Whether `Expr::Outer(up, ..)`, read `depth` levels in, is a parameter of the function whose body that level is.
+    fn is_parameter(&self, up: usize, depth: usize) -> bool {
+        depth.checked_sub(up).and_then(|l| self.levels.get(l)).is_some_and(|l| l.fn_args.is_some())
+    }
+
     /// The (non-array) domain a value has: a domain-typed column, or a cast to a domain.
     fn domain_of(&self, e: &Expr) -> Option<u32> {
         let (level, col) = match e {
             Expr::CoerceToDomain(_, d) => return (!d.array && d.fields.is_empty()).then_some(d.oid),
             Expr::Col(i, _) => (self.levels.len().checked_sub(1)?, *i),
+            Expr::Outer(up, ..) if self.is_parameter(*up, self.levels.len()) => return None,
             Expr::Outer(up, i, _) => (self.levels.len().checked_sub(1 + *up)?, *i),
             _ => return None,
         };
-        let sc = self
-            .levels
-            .get(level)?
-            .scope
-            .rels
-            .iter()
-            .flat_map(|r| &r.cols)
-            .find(|c| matches!(c.expr, Expr::Col(j, _) if j == col))?;
-        let d = self
-            .cat
-            .tables
-            .get(&sc.table)?
-            .columns
-            .get(usize::try_from(sc.attnum).ok()?.checked_sub(1)?)?
-            .domain?;
+        // (A subquery's column, and a domain CHECK's VALUE, say it themselves. The column a JOIN .. USING merges is there
+        // twice, once without.)
+        let of = |c: &ScopeCol| match self.cat.tables.get(&c.table) {
+            Some(t) => t.columns.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?.domain,
+            None => c.domain,
+        };
+        let rels = &self.levels.get(level)?.scope.rels;
+        let d = rels.iter().flat_map(|r| &r.cols).filter(|c| matches!(c.expr, Expr::Col(j, _) if j == col)).find_map(of)?;
         self.cat
             .domain_type(d)
             .filter(|(_, array)| !array)
@@ -2524,6 +3538,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             // (A composite's fields' checks: the value is what it was.)
             Expr::CoerceToDomain(x, d) if !d.fields.is_empty() => return self.declared_domain_at(x, depth),
             Expr::CoerceToDomain(_, d) => return Some(d.oid),
+            // (exprType of a CollateExpr: its argument's.)
+            Expr::Collate(x, ..) => return self.declared_domain_at(x, depth),
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),
             Expr::Col(i, _) => (depth.checked_sub(1)?, *i),
@@ -2543,10 +3559,10 @@ impl<'b, 'a> Binder<'b, 'a> {
             {
                 return self.declared_domain_at(p, depth - 1);
             }
+            // (A function's parameter is what it is declared as, whatever column of the caller's stands at its number.)
+            Expr::Outer(up, i, _) if self.is_parameter(*up, depth) => return self.levels.get(depth.checked_sub(*up)?)?.pl_vars.get(*i)?.1,
             Expr::Outer(up, i, _) => (depth.checked_sub(1 + *up)?, *i),
-            Expr::Call(f, _, _) if f.oid >= crate::catalog::FIRST_USER_OID => {
-                return self.cat.functions.get(&f.oid)?.ret_domain;
-            }
+            Expr::Call(f, ..) if f.oid >= crate::catalog::FIRST_USER_OID => return self.user_fn_domain(f),
             Expr::Call(f, args, _)
                 if matches!(f.ret, crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray) =>
             {
@@ -2586,7 +3602,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             Expr::Srf(i, _) => {
                 let c = self.levels.get(depth.checked_sub(1)?)?.st.srfs.get(*i)?;
                 if c.func.oid >= crate::catalog::FIRST_USER_OID {
-                    return self.cat.functions.get(&c.func.oid)?.ret_domain;
+                    return self.user_fn_domain(&c.func);
                 }
                 return match c.func.ret {
                     crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray => self.poly_result_domain(&c.func, &c.args, depth),
@@ -2616,18 +3632,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // A call of a user function (its body run as a subquery).
             Expr::Subquery(sq) if sq.call.is_some() => {
-                let f = sq.call.as_ref()?.def.oid;
-                return self.cat.functions.get(&f)?.ret_domain;
+                return self.user_fn_domain(&sq.call.as_ref()?.def);
             }
             Expr::Subquery(sq) => return self.sub_domains.get(&sq.id).copied(),
-            // A STRICT one: NULL for NULL arguments.
-            Expr::Case { whens, else_: Some(e), .. }
-                if whens.len() == 1
-                    && matches!(&whens[0], (Expr::Or(_), Expr::Const(Value::Null, _)))
-                    && matches!(&**e, Expr::Subquery(sq) if sq.call.is_some()) =>
-            {
-                return self.declared_domain_at(e, depth);
-            }
             Expr::Case { whens, else_, .. } => {
                 // (A missing ELSE is a NULL of unknown type: no common domain.)
                 let else_ = else_.as_deref()?;
@@ -2683,10 +3690,53 @@ impl<'b, 'a> Binder<'b, 'a> {
         args: &[Expr],
         depth: usize,
     ) -> Option<u32> {
+        let e = self.poly_elem_domain(&mut f.args.iter().zip(args), depth)?;
+        match f.ret {
+            crate::sql::func::Ret::Poly => Some(e),
+            _ => self.domain_array_oid(e),
+        }
+    }
+
+    /// The oid of the array type of domain `d` (None: `d` is one).
+    fn domain_array_oid(&self, d: u32) -> Option<u32> {
+        match self.cat.domain_type(d)? {
+            (x, false) => Some(x.array_oid).filter(|&a| a != 0),
+            (_, true) => None,
+        }
+    }
+
+    /// The domains user function `f` gives its result and its OUT parameters in a call with `args`, where those are polymorphic: as
+    /// `poly_result_domain`, each family by its own arguments. `known`: whether an argument's type says anything (an unknown literal's doesn't).
+    pub(crate) fn poly_fn_domains(&self, f: &crate::catalog::Function, args: &[Expr], known: &dyn Fn(usize) -> bool, depth: usize) -> PolyDomains {
+        let compatible = |t: &DataType| matches!(t, DataType::AnyCompatible | DataType::AnyCompatibleNonArray | DataType::AnyCompatibleArray);
+        let simple = |t: &DataType| matches!(t, DataType::AnyElement | DataType::AnyNonArray | DataType::AnyArray);
+        let family = |second: bool| {
+            let mine = |t: &DataType| if second { compatible(t) } else { simple(t) };
+            let mut of = f.args.iter().map(|a| &a.1).zip(args).enumerate().filter(|(i, (t, _))| mine(t) && known(*i)).map(|(_, x)| x);
+            self.poly_elem_domain(&mut of, depth)
+        };
+        let of = |t: &DataType| {
+            let elem = if simple(t) { family(false)? } else if compatible(t) { family(true)? } else { return None };
+            if matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray) { self.domain_array_oid(elem) } else { Some(elem) }
+        };
+        PolyDomains {
+            ret: f.ret_domain.or_else(|| of(&f.ret)),
+            outs: f.out_cols.iter().enumerate().map(|(i, c)| f.out_domains.get(i).copied().flatten().or_else(|| of(&c.1))).collect(),
+            args: f.args.iter().enumerate().map(|(i, a)| f.arg_domain(i).or_else(|| of(&a.1))).collect(),
+        }
+    }
+
+    /// The domain a call of user function `f` gives, as it was resolved for the call.
+    fn user_fn_domain(&self, f: &crate::sql::func::FuncDef) -> Option<u32> {
+        f.ret_domain.or_else(|| self.cat.functions.get(&f.oid)?.ret_domain)
+    }
+
+    /// The domain a polymorphic call's element type is, by its parameters' types and its arguments; None: none, or they differ.
+    fn poly_elem_domain(&self, params: &mut dyn Iterator<Item = (&DataType, &Expr)>, depth: usize) -> Option<u32> {
         // (Some(None): a type that's no domain.)
         let mut elem: Option<Option<u32>> = None;
         let mut mixed = false;
-        for (t, a) in f.args.iter().zip(args) {
+        for (t, a) in params {
             let d = self.declared_domain_at(a, depth);
             let e = match t {
                 DataType::AnyElement
@@ -2708,14 +3758,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 _ => {}
             }
         }
-        let e = elem.flatten().filter(|_| !mixed)?;
-        match f.ret {
-            crate::sql::func::Ret::Poly => Some(e),
-            _ => match self.cat.domain_type(e)? {
-                (x, false) => Some(x.array_oid).filter(|&a| a != 0),
-                (_, true) => None,
-            },
-        }
+        elem.flatten().filter(|_| !mixed)
     }
 
     /// check_generic_type_consistency over the inputs' declared domains: an `anyelement`
@@ -2808,14 +3851,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// The declared collation of column `attnum` of table (or system catalog) `table`,
     /// when not its type's.
     pub(crate) fn declared_collation(&self, table: u32, attnum: i16) -> Option<String> {
-        let n = usize::try_from(attnum).ok()?.checked_sub(1)?;
-        match self.cat.tables.get(&table) {
-            Some(t) => t.columns.get(n)?.collation.clone(),
-            None if table < crate::catalog::FIRST_USER_OID => {
-                crate::catalog::system::sys_column_collation(table, n + 1).map(str::to_string)
-            }
-            None => None,
-        }
+        declared_collation(&self.cat, table, attnum)
     }
 
     /// The collation a query's output column derives from its target `e` (None: not
@@ -2875,42 +3911,49 @@ impl<'b, 'a> Binder<'b, 'a> {
         kid: &mut dyn FnMut(&Expr) -> Result<Coll>,
     ) -> Result<Coll> {
         let col = match e {
-            Expr::Collate(_, c, IMPLICIT_COLLATE) => return Ok(Coll::Implicit(c.clone())),
-            Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some((a, b)) = conflict_of(c) => return Ok(Coll::Conflict(a.to_string(), b.to_string())),
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if c == NO_COLLATION => return Ok(Coll::None),
+            Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
+            Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), written_at(*l))),
+            // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
+            Expr::CoerceToDomain(x, _) if let Some((c, l)) = collate_under_casts(x) => return Ok(Coll::Explicit(c.to_string(), l)),
+            // (A mark on a value that has the call's: a PL/pgSQL parameter's.)
+            Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) = &**x => return Ok(Coll::Implicit(c.clone())),
             // A domain declared with a collation gives its values that collation
             // (information_schema's text domains "C": `system::domain_collation`).
             Expr::CoerceToDomain(_, d)
-                if let Some(c) = self.cat.domains.get(&d.oid).and_then(|x| {
-                    x.collation.clone().or_else(|| {
-                        (x.schema == crate::catalog::INFORMATION_SCHEMA_OID
-                            && crate::catalog::system::type_collation(&x.base) != 0)
-                            .then(|| "C".to_string())
-                    })
-                }) =>
+                if let Some(c) = self.cat.domain_collation(d.oid) =>
             {
                 return Ok(Coll::Implicit(c));
             }
-            Expr::Const(Value::Text(t), _) => {
-                if let Some((_, c)) = self.const_colls.get(&(t.as_ptr() as usize)) {
+            Expr::Const(v @ (Value::Text(_) | Value::Array(_)), _) => {
+                if let Some((_, c)) = const_key(v).and_then(|k| self.const_colls.get(&k)) {
                     return Ok(c.clone());
                 }
                 None
             }
-            Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar => {
+            // (One of a type without collation brings none.)
+            Expr::Subquery(s) if matches!(s.kind, crate::sql::expr::SubqueryKind::Scalar | crate::sql::expr::SubqueryKind::Array { .. }) && s.ty.collatable() => {
                 if let Some(c) = self.sub_colls.get(&s.id) {
                     return Ok(c.clone());
                 }
                 // (Its output's, noted when it isn't the type's own; the values passed into it
                 // say nothing of it. A function's call is its arguments'.)
-                if s.func.is_none() && s.call.is_none() && s.ty.collatable() {
+                if s.func.is_none() && s.call.is_none() {
                     return Ok(Coll::Implicit(s.ty.default_collation().unwrap_or_default().to_string()));
                 }
                 None
             }
+            Expr::CaseTest(_) if let Some(c) = &self.case_test_coll => return Ok(c.clone()),
             Expr::Col(i, _) => depth.checked_sub(1).map(|l| (l, *i)),
             // A composite's field: the collation it is declared with (FieldSelect's
             // resultcollid, the attcollation).
             Expr::Field(inner, k, ty) if ty.collatable() => {
+                if let Expr::Subquery(s) = &**inner
+                    && let Some(c) = self.sub_field_colls.get(&(s.id, *k))
+                {
+                    return Ok(c.clone());
+                }
                 if let DataType::Row(rt) = inner.ty() {
                     kid(inner)?;
                     let c = crate::types::collation::field_collation(&self.cat, &rt, *k);
@@ -2920,14 +3963,15 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 None
             }
-            // An aggregate's / window function's result: what its arguments derive.
-            Expr::Agg(i, ty) | Expr::Window(i, ty) if ty.collatable() => {
+            // An aggregate's, a window function's or a set-returning function's result: what its arguments derive.
+            Expr::Agg(i, ty) | Expr::Window(i, ty) | Expr::Srf(i, ty) if ty.collatable() => {
                 let st = depth
                     .checked_sub(1)
                     .and_then(|l| self.levels.get(l))
                     .map(|l| &l.st);
                 let args = match e {
                     Expr::Agg(..) => st.and_then(|st| st.aggs.get(*i)).map(|a| a.args.clone()),
+                    Expr::Srf(..) => st.and_then(|st| st.srfs.get(*i)).map(|s| s.args.clone()),
                     _ => st.and_then(|st| st.windows.get(*i)).map(|w| w.args.clone()),
                 };
                 let mut merged = Coll::None;
@@ -2935,7 +3979,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     merged = merged.merge(self.collation_at(&a, depth)?)?;
                 }
                 return Ok(match merged {
-                    Coll::None => Coll::Implicit(ty.default_collation().unwrap_or_default().to_string()),
+                    Coll::None => self.type_coll(ty, self.declared_domain_at(e, depth)),
                     m => m,
                 });
             }
@@ -2951,6 +3995,14 @@ impl<'b, 'a> Binder<'b, 'a> {
                         .and_then(|(coll, _)| coll.clone()) =>
             {
                 return Ok(Coll::Implicit(c));
+            }
+            Expr::Outer(1, i, _)
+                if let Some(Some(c)) = depth
+                    .checked_sub(1)
+                    .and_then(|l| self.levels.get(l))
+                    .and_then(|l| l.param_colls.as_ref()?.get(*i)) =>
+            {
+                return Ok(if c == NO_COLLATION { Coll::None } else { Coll::Implicit(c.clone()) });
             }
             Expr::Outer(1, i, _)
                 if let Some(p) = depth
@@ -3018,11 +4070,20 @@ impl<'b, 'a> Binder<'b, 'a> {
                 k.extend([&**base, &**value]);
                 k
             }
-            _ => e.children(),
+            // (What a CASE compares says nothing of its result: its operand keeps its own collation.)
+            Expr::Case { operand: Some(op), .. } => {
+                kid(op)?;
+                e.children().into_iter().filter(|k| !std::ptr::eq(*k, &**op)).collect()
+            }
+            _ => e.children().into_iter().filter(|k| !omitted(k)).collect(),
         };
         for c in kids {
             let k = kid(c)?;
             merged = merged.merge(k)?;
+        }
+        // (A CASE without an ELSE has a NULL of its type there, a name's under C.)
+        if matches!(e, Expr::Cast(_, from, to, _) if array_to_names(from, to)) || matches!(e, Expr::Case { else_: None, ty: DataType::Name, .. }) {
+            merged = merged.merge(Coll::Implicit("C".to_string()))?;
         }
         if !ty.collatable() {
             return Ok(Coll::None);
@@ -3036,9 +4097,32 @@ impl<'b, 'a> Binder<'b, 'a> {
             return Ok(Coll::None);
         }
         Ok(match merged {
-            Coll::None => Coll::Implicit(ty.default_collation().unwrap_or_default().to_string()),
+            Coll::None => self.type_coll(&ty, self.declared_domain_at(e, depth)),
             m => m,
         })
+    }
+
+    /// The collation a value of type `ty`, declared as `domain`, has when nothing collatable went into it: its type's (typcollation).
+    fn type_coll(&self, ty: &DataType, domain: Option<u32>) -> Coll {
+        let own = || ty.default_collation().unwrap_or_default().to_string();
+        Coll::Implicit(domain.and_then(|d| self.cat.typcollation(d)).unwrap_or_else(own))
+    }
+
+    /// The collations a function in FROM gives `cols`, where none is known yet: those its composite type's fields are declared
+    /// with, else their domains' (its tuple descriptor's attcollation).
+    pub(crate) fn function_cols_collation(&self, ret: &DataType, cols: &mut [OutCol]) {
+        let row = match ret {
+            DataType::Row(r) if r.oid != 0 && r.fields.len() == cols.len() => Some(r),
+            _ => None,
+        };
+        for (i, c) in cols.iter_mut().enumerate().filter(|(_, c)| c.collation.is_none() && c.ty.collatable()) {
+            let field = row.and_then(|r| crate::types::collation::field_collation(&self.cat, r, i));
+            c.collation = field.or_else(|| self.cat.typcollation(c.domain?)).map(Coll::Implicit);
+        }
+        // (A domain's value is relabelled to its base type before anything compares it, and has the default then: `cast_default`.)
+        for c in cols.iter_mut().filter(|c| c.collation == Some(Coll::None) && c.domain.is_some()) {
+            c.collation = c.ty.default_collation().map(|d| Coll::Implicit(d.to_string()));
+        }
     }
 
     /// Whether `e` is a FULL JOIN USING column of a level within `depth`.
@@ -3054,7 +4138,18 @@ impl<'b, 'a> Binder<'b, 'a> {
         })
     }
 
+    /// `fold_cast`; a column without a collation has its new type's after it (assign_collations_walker: nothing collatable went in).
     fn fold_cast(&mut self, e: Expr, from: DataType, to: DataType, explicit: bool) -> Result<Expr> {
+        let bare = matches!(e, Expr::Col(..) | Expr::Outer(..)) && from.collatable() && from.oid() != to.oid() && matches!(self.collation_of(&e), Ok(Coll::None));
+        let coll = if bare { to.default_collation() } else { None };
+        let e = self.fold_cast_as_is(e, from, to, explicit)?;
+        Ok(match coll {
+            Some(c) if e.ty().collatable() => Expr::Collate(Box::new(e), c.to_string(), IMPLICIT_COLLATE),
+            _ => e,
+        })
+    }
+
+    fn fold_cast_as_is(&mut self, e: Expr, from: DataType, to: DataType, explicit: bool) -> Result<Expr> {
         // find_expr_references: a RelabelType (text / varchar to text, varchar, bpchar)
         // depends on its result's collation, its input's.
         if self.deps.is_some()
@@ -3063,7 +4158,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             && matches!(to.without_typmod(), DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
             && from.oid() != to.oid()
             && let Ok(Coll::Implicit(c) | Coll::Explicit(c, _)) = self.collation_of(&e)
-            && let Some(oid) = self.cat.collations.values().find(|d| d.name == c).map(|d| d.oid)
+            && let Some(oid) = crate::types::collation::identity_oid(&c)
             && let Some(d) = self.deps.as_mut()
             && !d.contains(&(crate::catalog::depend::COLLATION, oid))
         {
@@ -3094,12 +4189,27 @@ impl<'b, 'a> Binder<'b, 'a> {
             self.kept_casts = true;
             return Ok(Expr::Cast(Box::new(e), from, to, explicit));
         }
+        // (Nor does it fold one in what has to be immutable, which is refused for it: `('2024-01-06'::date)::text` goes by DateStyle.)
+        if matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate | Clause::Generated | Clause::PartitionKey)
+            && !self.deparse
+            && matches!(e, Expr::Const(ref v, _) if !v.is_null())
+            && !matches!(from, DataType::Unknown)
+            && !crate::sql::expr::cast_immutable(&from, &to)
+        {
+            return Ok(Expr::Cast(Box::new(e), from, to, explicit));
+        }
         if let Expr::Const(v, _) = &e
             && !self.deparse
         {
-            // (Only a literal is part of the parse tree: a typed value's cast runs when the statement does.)
-            let fmt = if matches!(from, DataType::Unknown) { self.literal_fmt() } else { self.ctx.fmt() };
-            let v = match cast_value(v.clone(), &from, &to, fmt, explicit) {
+            // (Run time, as `eval_now`'s, but for a literal's type, which is what the text says.)
+            let open = !matches!(from, DataType::Unknown);
+            let at_once = || {
+                let _open = open.then(|| crate::catalog::seal::seal(false));
+                // (Only a literal is part of the parse tree: a typed value's cast runs when the statement does.)
+                let fmt = if open { self.ctx.fmt() } else { self.literal_fmt() };
+                cast_value(v.clone(), &from, &to, fmt, explicit)
+            };
+            let v = match at_once() {
                 Ok(v) => v,
                 // A literal takes its type now (coerce_type: the parser runs the type's input
                 // function); the rest (a length coercion, a cast function) is folded when
@@ -3173,7 +4283,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// `folded`, the constant `e` folds into, keeps the collation `e` derives when that
     /// isn't its type's default (a name's C through a cast to text, say).
     pub(crate) fn note_const_coll(&mut self, e: &Expr, folded: &Expr) {
-        if !matches!(folded, Expr::Const(Value::Text(_), ty) if ty.collatable()) {
+        if !matches!(folded, Expr::Const(Value::Text(_) | Value::Array(_), ty) if ty.collatable()) || array_to_names(&e.ty(), &folded.ty()) {
             return;
         }
         if let Ok(c) = self.collation_of(e) {
@@ -3183,9 +4293,10 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// `folded`, a constant, keeps the collation `c` when that isn't its type's default.
     pub(crate) fn note_coll_of(&mut self, folded: &Expr, c: Coll) {
-        let Expr::Const(v @ Value::Text(t), ty) = folded else {
+        let Expr::Const(v, ty) = folded else {
             return;
         };
+        let Some(key) = const_key(v) else { return };
         if !ty.collatable() {
             return;
         }
@@ -3194,7 +4305,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             return;
         }
         self.const_colls
-            .insert(t.as_ptr() as usize, (v.clone(), c));
+            .insert(key, (v.clone(), c));
     }
 
     /// Explicit cast (`::`, CAST).
@@ -3415,6 +4526,8 @@ fn binary_coercion_call(e: Expr, to: &DataType) -> Expr {
         arg_names: Vec::new(),
         defaults: Vec::new(),
         coll: None,
+        ret_coll: None,
+        ret_domain: None,
     };
     Expr::Call(Arc::new(def), vec![e], to.clone())
 }
@@ -3466,7 +4579,7 @@ pub fn unify_types(types: &[DataType], context: &str) -> Result<DataType> {
 ///
 /// The walk recurses as deep as the tree goes: `text_len` is the length of the text the tree was
 /// parsed from when that isn't the running statement's (a view's query, a policy's expression).
-fn mentions_sys_column(n: &pb::Node, text_len: Option<usize>) -> bool {
+pub(crate) fn mentions_sys_column(n: &pb::Node, text_len: Option<usize>) -> bool {
     let walk = || {
         crate::sql::nodewalk::any(n, &mut |n| match ast::inner(n) {
             Some(pg_query::NodeEnum::ColumnRef(c)) => match c.fields.last().and_then(ast::inner) {
@@ -3502,6 +4615,7 @@ pub fn table_rel(t: &Arc<Table>, alias: &str, schema: Option<String>) -> ScopeRe
             rowtype_col: None,
             domain: c.domain,
             opaque_record: false,
+            renamed: false,
         })
         .collect();
     ScopeRel {
@@ -3526,6 +4640,8 @@ pub fn table_rel(t: &Arc<Table>, alias: &str, schema: Option<String>) -> ScopeRe
         scalar_row: false,
         row_ty: None,
         target: false,
+        own: false,
+        excluded: false,
     }
 }
 
@@ -3550,6 +4666,7 @@ pub fn derived_rel(alias: &str, cols: &[OutCol], offset: usize) -> ScopeRel {
                 rowtype_col: None,
                 domain: c.domain,
                 opaque_record: false,
+                renamed: false,
             })
             .collect(),
         table: None,
@@ -3570,6 +4687,8 @@ pub fn derived_rel(alias: &str, cols: &[OutCol], offset: usize) -> ScopeRel {
         scalar_row: false,
         row_ty: None,
         target: false,
+        own: false,
+        excluded: false,
     }
 }
 
@@ -3607,6 +4726,79 @@ fn reg_class_of(t: &DataType) -> Option<u32> {
 /// virtual generated column's own).
 pub(crate) const IMPLICIT_COLLATE: i32 = -2;
 
+/// The location of a COLLATE over an argument that a call left out, its parameter's DEFAULT: the collation of the parameter's type, as an
+/// implicit one. The planner puts such an argument in when the call has its collation, so it has no say in that (`omitted`).
+pub(crate) const OMITTED_COLLATE: i32 = -3;
+
+/// Whether `e` is an argument that the call left out (`OMITTED_COLLATE`).
+pub(crate) fn omitted(e: &Expr) -> bool {
+    matches!(e, Expr::Collate(_, _, OMITTED_COLLATE))
+}
+
+/// In the location of a COLLATE: it is written further in, in an argument of a merged call or a branch of a CASE, and what was around it is
+/// gone (`from_within`). A cast to a domain goes under a COLLATE only where that is written; here it is over it, and gives the domain's.
+const WITHIN_COLLATE: i32 = 1 << 30;
+
+/// Where the COLLATE at location `l` is written.
+fn written_at(l: i32) -> i32 {
+    if l < 0 { l } else { l & !WITHIN_COLLATE }
+}
+
+/// `e` as it may come to stand for what it is written in, a call that is merged or a CASE that folds: the COLLATE it is, if any, isn't
+/// written there (`WITHIN_COLLATE`).
+pub(crate) fn from_within(e: Expr) -> Expr {
+    match e {
+        Expr::Collate(x, c, l) if l >= 0 => Expr::Collate(x, c, l | WITHIN_COLLATE),
+        // (An argument the call left out has no say in the call, but is what the call gives now.)
+        Expr::Collate(x, c, OMITTED_COLLATE) => Expr::Collate(x, c, IMPLICIT_COLLATE),
+        Expr::Cast(x, from, to, explicit) if to.collatable() => Expr::Cast(Box::new(from_within(*x)), from, to, explicit),
+        Expr::Relabel(x, t) if t.collatable() => Expr::Relabel(Box::new(from_within(*x)), t),
+        // (Written under a cast to a domain, it is over that.)
+        Expr::CoerceToDomain(x, d) => match collate_under_casts(&x).map(|(c, l)| (c.to_string(), l)) {
+            Some((c, l)) if l >= 0 => Expr::Collate(Box::new(Expr::CoerceToDomain(Box::new(without_collate(*x)), d)), c, l | WITHIN_COLLATE),
+            _ => Expr::CoerceToDomain(Box::new(from_within(*x)), d),
+        },
+        e => e,
+    }
+}
+
+/// `e` without the COLLATE `collate_under_casts` finds.
+fn without_collate(e: Expr) -> Expr {
+    match e {
+        Expr::Collate(x, ..) => *x,
+        Expr::Cast(x, from, to, explicit) => Expr::Cast(Box::new(without_collate(*x)), from, to, explicit),
+        Expr::Relabel(x, t) => Expr::Relabel(Box::new(without_collate(*x)), t),
+        Expr::CoerceToDomain(x, d) => Expr::CoerceToDomain(Box::new(without_collate(*x)), d),
+        e => e,
+    }
+}
+
+/// The COLLATE clause `e` is once the casts over it are put under it.
+pub(crate) fn collate_under_casts(e: &Expr) -> Option<(&str, i32)> {
+    match e {
+        Expr::Collate(_, _, l) if *l >= WITHIN_COLLATE => None,
+        Expr::Collate(_, c, l) if *l > IMPLICIT_COLLATE => Some((c, *l)),
+        Expr::Cast(x, _, t, _) | Expr::Relabel(x, t) if t.collatable() => collate_under_casts(x),
+        Expr::CoerceToDomain(x, _) => collate_under_casts(x),
+        _ => None,
+    }
+}
+
+/// The address of a constant's text or array, by which `const_colls` knows it.
+fn const_key(v: &Value) -> Option<usize> {
+    match v {
+        Value::Text(t) => Some(t.as_ptr() as usize),
+        Value::Array(a) => Some(Arc::as_ptr(a) as usize),
+        _ => None,
+    }
+}
+
+/// Whether an array is cast to names from another type: each element goes through a function whose result has name's own
+/// collation, C, which the array's derives beside its own (assign_collations: ArrayCoerceExpr's elemexpr).
+fn array_to_names(from: &DataType, to: &DataType) -> bool {
+    matches!((from, to), (DataType::Array(f), DataType::Array(t)) if matches!(**t, DataType::Name) && !matches!(**f, DataType::Name))
+}
+
 /// A derived collation (parse_collate.c's strength and collation).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Coll {
@@ -3616,6 +4808,27 @@ pub enum Coll {
     Conflict(String, String),
     /// From a COLLATE clause (and where it is).
     Explicit(String, i32),
+}
+
+/// `Binder::declared_collation` in `cat`.
+pub(crate) fn declared_collation(cat: &crate::catalog::Catalog, table: u32, attnum: i16) -> Option<String> {
+    let n = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    match cat.tables.get(&table) {
+        Some(t) => t.columns.get(n)?.collation.clone(),
+        None if table < crate::catalog::FIRST_USER_OID => crate::catalog::system::sys_column_collation(table, n + 1).map(str::to_string),
+        None => None,
+    }
+}
+
+/// The collation the expression of an index's or a partition's key derives (`Binder::bind_key`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyCollation {
+    /// The database's, or its type has none.
+    Default,
+    /// Of a string type whose columns' collations conflict: it has none.
+    Conflict,
+    /// Another one, by name.
+    Of(String),
 }
 
 impl Coll {
@@ -3636,7 +4849,9 @@ impl Coll {
                     Error::new(
                         code::COLLATION_MISMATCH,
                         format!(
-                            "collation mismatch between explicit collations \"{a}\" and \"{b}\""
+                            "collation mismatch between explicit collations \"{}\" and \"{}\"",
+                            crate::types::collation::label(&a),
+                            crate::types::collation::label(&b)
                         ),
                     ),
                     at,
@@ -3651,6 +4866,15 @@ impl Coll {
             (a, _) => a,
         })
     }
+}
+
+/// The error a function's statement fails with as it is planned, when the function is called: `plan` was made with the calling
+/// statement, which doesn't look into it (`fold::first_error`). None too: nothing in it is a constant left to fold.
+pub(crate) fn planning_error(plan: &std::sync::Arc<Plan>, folds: &[(Expr, Error)], ctx: &ExecCtx) -> Option<Error> {
+    if folds.is_empty() && !fold::const_params(plan) {
+        return None;
+    }
+    fold::first_error(&settled(plan), folds, ctx)
 }
 
 /// A statement's plan with the constants its empty relations keep for their readers settled

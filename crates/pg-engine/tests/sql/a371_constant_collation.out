@@ -1,0 +1,259 @@
+> create collation bci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create domain bdz as text collate bci
+-- CREATE DOMAIN
+
+> create table bt(p text, n int, z text collate bci)
+-- CREATE TABLE
+
+> insert into bt select v, i, v from unnest(array['a','A','b','B','ä']) with ordinality u(v,i)
+-- INSERT 0 5
+
+> select 1, * from (select distinct p from bt where p = 'A'::bdz) s order by 2
+?column?:int4 | p:text
+1 | A
+1 | a
+-- SELECT 2
+
+> select 2, * from (select distinct p from bt where p = 'A' collate bci) s order by 2
+?column?:int4 | p:text
+2 | A
+2 | a
+-- SELECT 2
+
+> select 3, p from bt where p = 'A'::bdz order by p
+?column?:int4 | p:text
+3 | A
+3 | a
+-- SELECT 2
+
+> select 4, p from bt where p = 'A' collate bci order by p
+?column?:int4 | p:text
+4 | A
+4 | a
+-- SELECT 2
+
+> select 5, p from bt where p::bdz = 'A' order by p
+?column?:int4 | p:text
+5 | A
+5 | a
+-- SELECT 2
+
+> select 6, p, count(*) from bt where p = 'A'::bdz group by p order by p
+?column?:int4 | p:text | count:int8
+6 | A | 1
+6 | a | 1
+-- SELECT 2
+
+> select 7, x from (select p collate bci x from bt) s where x = 'A' order by x collate "C"
+?column?:int4 | x:text
+7 | A
+7 | a
+-- SELECT 2
+
+> select 8, z from bt where z = 'A' order by z::bdz, z collate "C"
+?column?:int4 | z:text
+8 | A
+8 | a
+-- SELECT 2
+
+> select 9, (select string_agg(p, ',' order by p) from bt where p = 'A'::bdz)
+?column?:int4 | string_agg:text
+9 | A,a
+-- SELECT 1
+
+> select 10, row_number() over (order by p), p from bt where p::bdz = 'A' order by 2
+?column?:int4 | row_number:int8 | p:text
+10 | 1 | A
+10 | 2 | a
+-- SELECT 2
+
+> select 11, a.p from bt a join bt b on a.p = b.p where b.p::bdz = 'A' order by a.p
+?column?:int4 | p:text
+11 | A
+11 | a
+-- SELECT 2
+
+> select 12, a.p from bt a join bt b on a.p = b.p where b.p = 'A'::bdz order by a.p
+?column?:int4 | p:text
+12 | A
+12 | a
+-- SELECT 2
+
+> select 13, p from bt where p::bdz = 'A' union select 13, p from bt where p = 'A'::bdz order by 2
+?column?:int4 | p:text
+13 | A
+13 | a
+-- SELECT 2
+
+> create function b1(bdz) returns boolean language sql immutable return $1 = 'A'
+-- CREATE FUNCTION
+
+> select 14, count(distinct p) from bt where b1(p)
+?column?:int4 | count:int8
+14 | 2
+-- SELECT 1
+
+> select 15, p from bt where b1(p) limit 1 offset 1
+?column?:int4 | p:text
+15 | A
+-- SELECT 1
+
+> select 16, * from (select distinct p from bt where p::bdz in ('A')) s order by 2
+?column?:int4 | p:text
+16 | A
+16 | a
+-- SELECT 2
+
+> select 17, * from (select distinct p from bt where p::bdz = any(array['A'])) s order by 2
+?column?:int4 | p:text
+17 | A
+17 | a
+-- SELECT 2
+
+> prepare q(text) as select 18, * from (select distinct p from bt where p::bdz = $1) s order by 2
+-- PREPARE
+
+> execute q('A')
+?column?:int4 | p:text
+18 | A
+18 | a
+-- SELECT 2
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> execute q('A')
+?column?:int4 | p:text
+18 | A
+18 | a
+-- SELECT 2
+
+> select 19, d.p from bt, lateral (select distinct p from bt b where b.p::bdz = bt.p) d where bt.n = 1 order by 2
+?column?:int4 | p:text
+19 | A
+19 | a
+-- SELECT 2
+
+> reset plan_cache_mode
+-- RESET
+
+> select 20, lower(p) x, p from bt where lower(p) = 'A'::bdz order by lower(p), p
+?column?:int4 | x:text | p:text
+20 | a | A
+20 | a | a
+-- SELECT 2
+
+> select 21, x from (select p || '' x from bt offset 0) s where x = 'A'::bdz order by x
+?column?:int4 | x:text
+21 | A
+21 | a
+-- SELECT 2
+
+> select 22, z || '' x, n from bt where z || '' = 'A' order by z || '', n desc
+?column?:int4 | x:text | n:int4
+22 | A | 2
+22 | a | 1
+-- SELECT 2
+
+> create table bo(p text, n int) partition by range (p, n)
+-- CREATE TABLE
+
+> create table bo1 partition of bo for values from ('A', 0) to ('a', 0)
+-- CREATE TABLE
+
+> create table bo2 partition of bo for values from ('a', 0) to ('zz', 0)
+-- CREATE TABLE
+
+> insert into bo select p, n from bt where n < 5
+-- INSERT 0 4
+
+> create index on bo (p, n)
+-- CREATE INDEX
+
+> analyze bo
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> select 23, p, n from bo where p = 'A'::bdz order by p, n
+?column?:int4 | p:text | n:int4
+23 | A | 2
+23 | a | 1
+-- SELECT 2
+
+> select 24, p, n from bo where p::bdz = 'B' order by p desc, n
+?column?:int4 | p:text | n:int4
+24 | b | 3
+24 | B | 4
+-- SELECT 2
+
+> select 25, * from (select distinct on (p) p, n from bo where p::bdz = 'B' order by p, n) s order by p collate "C"
+?column?:int4 | p:text | n:int4
+25 | B | 4
+25 | b | 3
+-- SELECT 2
+
+> reset enable_seqscan
+-- RESET
+
+> reset enable_sort
+-- RESET
+
+> explain (costs off) select distinct p from bt where p = 'A' collate bci
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: p
+        ->  Seq Scan on bt
+              Filter: (p = 'A'::text COLLATE bci)
+-- EXPLAIN
+
+> explain (costs off) select distinct z from bt where z = 'A'
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on bt
+        Filter: (z = 'A'::text)
+-- EXPLAIN
+
+> explain (costs off) select p from bt where p = 'A' collate bci order by p
+QUERY PLAN:text
+Sort
+  Sort Key: p
+  ->  Seq Scan on bt
+        Filter: (p = 'A'::text COLLATE bci)
+-- EXPLAIN
+
+> explain (costs off) select z from bt where z = 'A' order by z
+QUERY PLAN:text
+Seq Scan on bt
+  Filter: (z = 'A'::text)
+-- EXPLAIN
+
+> explain (costs off) select distinct p from bt where p = 'A'
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on bt
+        Filter: (p = 'A'::text)
+-- EXPLAIN
+
+> deallocate q
+-- DEALLOCATE
+
+> drop table bt, bo
+-- DROP TABLE
+
+> drop function b1
+-- DROP FUNCTION
+
+> drop domain bdz
+-- DROP DOMAIN
+
+> drop collation bci
+-- DROP COLLATION
+

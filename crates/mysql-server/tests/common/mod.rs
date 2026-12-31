@@ -98,6 +98,10 @@ impl Engine for Fake {
     async fn is_current(&self, _: &str, _: &FakeDb) -> bool {
         true
     }
+
+    fn fits(&self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl FakeDb {
@@ -408,18 +412,22 @@ impl Session for FakeSession {
 pub struct Users {
     pub local: Arc<LocalUsers>,
     pub lookups: AtomicUsize,
+    /// How often it was asked who pays.
+    pub payers: AtomicUsize,
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
     pub max_connections: Mutex<Option<u32>>,
     /// Who pays for whatever database is asked for.
     pub owner: Mutex<Option<String>>,
+    /// The database whose users can't be read: asked for them, it doesn't answer for as long as this is so.
+    pub silent: Mutex<Option<String>>,
 }
 
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -434,10 +442,16 @@ impl Catalog for Users {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
-        Box::pin(async move { Ok(known) })
+        Box::pin(async move {
+            while self.silent.lock().as_deref() == Some(db) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(known)
+        })
     }
 
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        self.payers.fetch_add(1, Ordering::SeqCst);
         let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
         Box::pin(async move { who })
     }

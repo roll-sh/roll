@@ -46,6 +46,7 @@ use stream_broker::fleet::{self, Hop, Io, Splicer};
 use stream_broker::store::{Settings, WalRow};
 use stream_broker::{Broker, server};
 use stream_log::batch::{self, BatchOptions, NewRecord};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -131,6 +132,8 @@ struct Fleet {
     linger: Duration,
     /// How long a transaction's end waits for its markers.
     markers_timeout: Duration,
+    /// How long a handoff waits for what still uses the stream, if not as long as the timings say.
+    handoff_timeout: Option<Duration>,
 }
 
 struct TestNode {
@@ -161,7 +164,7 @@ impl Fleet {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("catalog.db")), "streams").unwrap();
         // One object store for every node (S3 under one prefix with ROLL_E2E_S3_BUCKET).
         let storage = test_config(&dir).storage;
-        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200, linger: Duration::from_millis(5), markers_timeout: T })
+        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200, linger: Duration::from_millis(5), markers_timeout: T, handoff_timeout: None })
     }
 
     fn timings(&self, id: &str, url: &str) -> ClusterConfig {
@@ -170,7 +173,7 @@ impl Fleet {
             *d *= self.scale;
         }
         // Handoffs flush and upload before letting go.
-        c.handoff_timeout *= 2;
+        c.handoff_timeout = self.handoff_timeout.unwrap_or(c.handoff_timeout * 2);
         c
     }
 
@@ -765,6 +768,66 @@ async fn produce(c: &mut Conn, topic: &str, records: Bytes, wait: Duration) -> O
     let mut frame = tokio::time::timeout(wait, c.recv_frame()).await.ok().flatten()?;
     let _ = ResponseHeader::decode(&mut frame, 1).unwrap();
     Some(ProduceResponse::decode(&mut frame, 9).unwrap().responses[0].partition_responses[0].error_code)
+}
+
+/// A client whose side ends while it has requests open, on the owner and through another node (a node that leaves ends it so,
+/// `roll_edge::leaving`): whatever came whole is done and answered, in order, a fetch that waits too, and then the connection ends. What
+/// came in half isn't done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn what_is_open_when_the_clients_side_ends_is_answered() {
+    let f = Fleet::new(Kind::Memory, "half").unwrap();
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    create_topic(owner, "quiet", serde_json::json!({})).await;
+    for (at, topic) in [(owner, "here"), (via, "there")] {
+        create_topic(owner, topic, serde_json::json!({})).await;
+        let name = |t: &str| TopicName(StrBytes::from_string(t.into()));
+        let put = |v: i32, acks: i16| {
+            let one = batch::build(&[NewRecord { value: Some(Bytes::from(v.to_string())), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+            let t = TopicProduceData::default().with_name(name(topic)).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one))]);
+            ProduceRequest::default().with_acks(acks).with_timeout_ms(20_000).with_topic_data(vec![t])
+        };
+        let next = fetch_request::FetchPartition::default().with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let next = fetch_request::FetchTopic::default().with_topic(name("quiet")).with_partitions(vec![next]);
+        let next = FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(1500).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![next]);
+        let mut c = Conn::connect(&at.kafka).await;
+        let mut asked = vec![];
+        for v in 0..5 {
+            asked.push(c.send(9, &put(v, -1)).await);
+        }
+        c.send(9, &put(5, 0)).await;
+        asked.push(c.send(12, &next).await);
+        asked.push(c.send(9, &put(6, -1)).await);
+        c.send_half_and_end(9, &put(7, -1)).await;
+        let mut answered = vec![];
+        while let Some(frame) = c.recv_frame().await {
+            answered.push(i32::from_be_bytes(frame[..4].try_into().unwrap()));
+        }
+        assert_eq!(answered, asked, "{topic}");
+        assert_eq!(http_read(&at.http, topic).await, ["0", "1", "2", "3", "4", "5", "6"], "{topic}");
+    }
+}
+
+/// A client whose side ended and that still waits for an answer (a fetch that waits long) doesn't hold up its stream's move for longer than
+/// one that is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_client_whose_side_ended_doesnt_hold_up_a_move() {
+    let mut f = Fleet::new(Kind::Memory, "ended").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "quiet", serde_json::json!({})).await;
+    let next = fetch_request::FetchPartition::default().with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+    let next = fetch_request::FetchTopic::default().with_topic(TopicName(StrBytes::from_static_str("quiet"))).with_partitions(vec![next]);
+    let next = FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(12_000).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![next]);
+    let mut c = Conn::connect(&a.kafka).await;
+    c.send(12, &next).await;
+    c.end().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    next_tenure(&a, &id).await;
+    // (It leaves within a second, and stays two for its answers.)
+    assert!(began.elapsed() < Duration::from_secs(8), "the move took {:?}", began.elapsed());
 }
 
 async fn a_producer_goes_on_after_a_kill_without_an_answer(kind: Kind) {
@@ -1559,6 +1622,54 @@ async fn a_slow_handoff_answers_every_produce() {
     assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
 }
 
+/// The stream moves while a client that reads slowly has a large answer to take, and a produce's behind it: it has both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_slow_client_has_its_answers_when_the_stream_moves() {
+    let mut f = Fleet::new(Kind::Memory, "slow-client").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "large", serde_json::json!({})).await;
+    let one = |bytes: usize| batch::build(&[NewRecord { value: Some(vec![b'x'; bytes].into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    let mut c = Conn::connect(&a.kafka).await;
+    for _ in 0..24 {
+        assert_eq!(produce(&mut c, "large", one(900 << 10), T).await, Some(0));
+    }
+    let ask = async |c: &mut Conn, most: i32| {
+        let all = fetch_request::FetchPartition::default().with_partition_max_bytes(most).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let all = fetch_request::FetchTopic::default().with_topic(TopicName(StrBytes::from_static_str("large"))).with_partitions(vec![all]);
+        c.send(12, &FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(100).with_min_bytes(1).with_max_bytes(most).with_session_epoch(-1).with_topics(vec![all])).await;
+        let t = TopicProduceData::default().with_name(TopicName(StrBytes::from_static_str("large"))).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one(1)))]);
+        c.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await
+    };
+    // Half a megabyte at a time, and a pause.
+    let (near, far) = tokio::io::duplex(64 << 10);
+    let node = tokio::net::TcpStream::connect(&a.kafka).await.unwrap();
+    tokio::spawn(async move {
+        let ((mut from, mut to), (mut answers, mut on)) = (tokio::io::split(far), node.into_split());
+        tokio::spawn(async move { tokio::io::copy(&mut from, &mut on).await });
+        let mut b = vec![0; 512 << 10];
+        while let Ok(n @ 1..) = answers.read(&mut b).await {
+            to.write_all(&b[..n]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let _ = to.shutdown().await;
+    });
+    let mut slow = Conn::over(Box::new(near));
+    let last = ask(&mut slow, 32 << 20).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let hears = async {
+        let (mut heard, mut bytes) = (0, 0);
+        while let Some(frame) = slow.recv_frame().await {
+            (heard, bytes) = (i32::from_be_bytes(frame[..4].try_into().unwrap()), bytes + frame.len());
+        }
+        (heard, bytes)
+    };
+    let ((heard, bytes), ()) = tokio::join!(hears, next_tenure(&a, &id));
+    assert_eq!(heard, last, "its record is there, and it isn't told");
+    assert!(bytes > 20 << 20, "{bytes}");
+}
+
 /// Who shows no good key has no stream opened: nobody takes it over for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrong_key_opens_no_stream() {
@@ -1571,8 +1682,26 @@ async fn a_wrong_key_opens_no_stream() {
     };
     for n in &nodes {
         assert_eq!(ask(n, "wrong").await, 401);
+        // Nor for who asks as another node would, and isn't one.
+        let url = format!("{}/internal/streams/{}/topics/none/record", n.http, stream.id);
+        assert_eq!(reqwest::Client::new().post(url).body("x").send().await.unwrap().status().as_u16(), 401);
     }
     assert!(!nodes.iter().any(|n| serving(n, &stream.id)));
     assert_eq!(ask(&nodes[0], &secret).await, 404, "no such topic");
     assert!(nodes.iter().any(|n| serving(n, &stream.id)));
+
+    // A node's own request gets there, from the stream's owner and from the other, and passed on by one that isn't its owner.
+    let r = reqwest::Client::new().post(format!("{}/v1/streams/{}/topics", nodes[0].http, stream.id)).json(&serde_json::json!({ "name": "events" })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    for n in &nodes {
+        n.broker.refresh_streams().unwrap();
+        let stream = n.broker.stream(&stream.id).unwrap();
+        let topic = stream.topic("events").unwrap();
+        stream_broker::http::produce_one(&n.broker, &stream, &topic, None, Bytes::from_static(b"x"), Vec::new(), T).await.unwrap();
+        let path = format!("/internal/streams/{}/topics/events/record", stream.id);
+        let signed = n.cluster.sign(&reqwest::Method::POST, &path);
+        let one = serde_json::json!({ "key": null, "value": "eA==", "headers": [], "timeout_ms": 10_000 });
+        let r = reqwest::Client::new().post(format!("{}{path}", n.http)).headers(signed).json(&one).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 204);
+    }
 }

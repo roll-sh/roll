@@ -278,6 +278,10 @@ impl Connector for Wire {
         Ok(Arc::new(Conn { host: self.0.clone(), good, account, id, bot }))
     }
 
+    fn verify_headers(&self, kind: HostKind, h: &Headers<'_>, secret: &str) -> code_forge::Result<()> {
+        self.verify(kind, h, &[], secret)
+    }
+
     fn verify(&self, _: HostKind, h: &Headers<'_>, _: &[u8], secret: &str) -> code_forge::Result<()> {
         if h.get("x-fake-token") == Some(secret) { Ok(()) } else { Err(ForgeError::Invalid("bad token".into())) }
     }
@@ -674,7 +678,7 @@ async fn a_webhook_must_verify_and_counts_once() {
     assert_eq!(a.req("DELETE", &format!("/v1/code/owners/acme/hosts/{id}"), None, None).await.0, 204);
     let repo = a.ok("GET", "/v1/code/repos/acme/app", None).await;
     assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["mirror"]["state"].as_str()), (Some(false), Some("paused")));
-    assert_eq!(deliver(&a, &repo_id, &secret, "d2", json!({ "change": 7 })).await, 404);
+    assert_eq!(deliver(&a, &repo_id, &secret, "d2", json!({ "change": 7 })).await, 401);
 
     // Connected again through a new connection (a rotated token): the hook answers again.
     let (_, fresh) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "gitlab", "base_url": remote.base, "token": TOKEN })), None).await;

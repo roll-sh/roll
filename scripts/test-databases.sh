@@ -12,8 +12,8 @@ source scripts/lib/gate.sh
 
 product=${1:-}
 case "$product" in
-  sqlite) CRATES=(budget tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
-  mysql) CRATES=(budget thread-heap tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
+  sqlite) CRATES=(budget kept-formats tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
+  mysql) CRATES=(budget thread-heap kept-formats tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
   *) echo "usage: scripts/test-databases.sh sqlite|mysql [--force]" >&2; exit 2 ;;
 esac
 shift
@@ -25,12 +25,15 @@ for a in "$@"; do
 done
 
 PATHS=("${CRATES[@]/#/crates/}" crates/pg-storage crates/code-sql crates/roll-cluster crates/rolld/src/databases.rs crates/roll-cli/src/databases.rs
-       crates/roll-access/src/catalog.rs docs/"$product" Cargo.toml Cargo.lock scripts/test-databases.sh scripts/lib/gate.sh)
+       crates/roll-access/src/catalog.rs docs/"$product" Cargo.toml Cargo.lock scripts/test-databases.sh scripts/kept-formats.mjs scripts/lib/gate.sh)
 hash=$(hash_of "${PATHS[@]}")
 if ! stale "$TARGET/.test-$product.hash" "$hash"; then
   echo "$product: unchanged since its last green run; skipping it (--force to run anyway)"
   exit 0
 fi
+
+# What is stored stays readable: the recorded files are as main has them, and nothing is written that main doesn't read.
+node scripts/kept-formats.mjs
 
 # Every test binary of the product's crates, and the CLI's own tests of its commands.
 test_args() {
@@ -116,7 +119,7 @@ if [[ $product == mysql ]]; then
   slow=(a_few_rows_in_order a_statement_that_needs_too_much an_index_has_its_languages_order functions_take_from_their_statement every_plan_gives
         like_reads_the_range ordinary_statements_need_little windows_over_more_rows small_memory_changes between_bounds_that_are_no_dates
         a_query_ends_when_its_time_is_over definitions_change_under an_index_finds_numbers
-        an_empty_queue_locks numbers_of_another_type long_calls_leave_the_threads)
+        an_empty_queue_locks numbers_of_another_type long_calls_leave_the_threads nothing_stays_of_a_statement_that_has_ended)
   test_args() {
     [[ " ${CRATES[*]} " == *" $1 "* ]] || return 1
     [[ $2 == engine || $2 == programs ]] && ARGS=("${slow[@]/#/--skip=}")

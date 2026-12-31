@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import { useReducedMotion } from "@roll/brand";
-import { sharedProjectEdges, type Graph, type GraphNode } from "@/lib/agents-graph";
+import { FOLDED_MACHINES, sharedProjectEdges, type Graph, type GraphNode } from "@/lib/agents-graph";
 import {
   ACCESS_GAP,
   arrange,
@@ -259,7 +259,7 @@ export const AgentsCanvas = memo(forwardRef<
   const hosts = useMemo(() => {
     if (!hosted) return [];
     const used = new Set(allLinks.filter((l) => l.kind === "runs").map((l) => l.to));
-    return graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine" && (!fleet || used.has(k)));
+    return graph.roots.filter((k) => (graph.nodes.get(k)?.kind === "machine" && (!fleet || used.has(k))) || (!fleet && k === FOLDED_MACHINES));
   }, [hosted, allLinks, graph, fleet]);
   // Its machines with a few projects at most are tiles, everything on them stacked in one narrow
   // column: as a tree each took a row three cards wide. One that shares a project with another
@@ -268,7 +268,7 @@ export const AgentsCanvas = memo(forwardRef<
     if (!fleet && !hosted) return NO_FLEET.tiled;
     const shared = new Set(sharedProjectEdges(graph).flatMap((e) => [e.from, graph.nodes.get(e.to)?.parent ?? ""]));
     const few = (k: string) => graph.nodes.get(k)!.children.filter((c) => graph.nodes.get(c)?.kind === "project").length <= TILE_PROJECTS;
-    return new Set(graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine" && !shared.has(k) && few(k)));
+    return new Set(graph.roots.filter((k) => k === FOLDED_MACHINES || (graph.nodes.get(k)?.kind === "machine" && !shared.has(k) && few(k))));
   }, [graph, fleet, hosted]);
   const rootOf = useCallback(
     (key: string) => {

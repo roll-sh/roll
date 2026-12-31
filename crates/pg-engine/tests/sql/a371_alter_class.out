@@ -1,0 +1,173 @@
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE EXTENSION pg_trgm
+-- CREATE EXTENSION
+
+> CREATE SCHEMA am
+-- CREATE SCHEMA
+
+> CREATE FUNCTION am.back(int, int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT btint4cmp($2, $1)'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS am.back FOR TYPE int USING btree AS OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 am.back(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE a(id int, room int, t text, v varchar(20), n name)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT i, i % 7, 'v' || i, 'w' || i, 'n' || i FROM generate_series(1, 200) i
+-- INSERT 0 200
+
+> CREATE INDEX a_room ON a (room int4_ops)
+-- CREATE INDEX
+
+> CREATE UNIQUE INDEX a_id ON a (id int4_ops, room)
+-- CREATE INDEX
+
+> ALTER TABLE a ADD CONSTRAINT a_x EXCLUDE USING btree (id int4_ops WITH =)
+-- ALTER TABLE
+
+> CREATE INDEX a_h ON a USING hash (room int4_ops)
+-- CREATE INDEX
+
+> CREATE INDEX a_t ON a (t text_pattern_ops)
+-- CREATE INDEX
+
+> CREATE INDEX a_g ON a USING gin (t gin_trgm_ops)
+-- CREATE INDEX
+
+> CREATE INDEX a_v ON a (v varchar_ops)
+-- CREATE INDEX
+
+> CREATE INDEX a_vp ON a (v varchar_pattern_ops)
+-- CREATE INDEX
+
+> ALTER TABLE a ALTER room TYPE bigint, ALTER id TYPE bigint
+-- ALTER TABLE
+
+> SELECT indexrelid::regclass, pg_get_indexdef(indexrelid), indisvalid FROM pg_index WHERE indrelid = 'a'::regclass ORDER BY 1::text
+indexrelid:regclass | pg_get_indexdef:text | indisvalid:bool
+a_t | CREATE INDEX a_t ON public.a USING btree (t text_pattern_ops) | t
+a_g | CREATE INDEX a_g ON public.a USING gin (t gin_trgm_ops) | t
+a_v | CREATE INDEX a_v ON public.a USING btree (v varchar_ops) | t
+a_vp | CREATE INDEX a_vp ON public.a USING btree (v varchar_pattern_ops) | t
+a_x | CREATE INDEX a_x ON public.a USING btree (id) | t
+a_room | CREATE INDEX a_room ON public.a USING btree (room) | t
+a_id | CREATE UNIQUE INDEX a_id ON public.a USING btree (id, room) | t
+a_h | CREATE INDEX a_h ON public.a USING hash (room) | t
+-- SELECT 8
+
+> INSERT INTO a VALUES (5, 3000000000)
+ERROR 23P01: conflicting key value violates exclusion constraint "a_x"
+DETAIL: Key (id)=(5) conflicts with existing key (id)=(5).
+OBJECTS: schema=public table=a constraint=a_x
+
+> INSERT INTO a VALUES (3000000000, 3000000000, 'X')
+-- INSERT 0 1
+
+> SELECT id FROM a WHERE room = 3000000000
+id:int8
+3000000000
+-- SELECT 1
+
+> ALTER TABLE a ALTER room TYPE numeric
+-- ALTER TABLE
+
+> ALTER TABLE a ALTER room TYPE text
+-- ALTER TABLE
+
+> ALTER TABLE a ALTER t TYPE int USING length(t)
+ERROR 42804: operator class "text_pattern_ops" does not accept data type integer
+
+> ALTER TABLE a ALTER t TYPE name
+ERROR 42804: operator class "text_pattern_ops" does not accept data type name
+
+> ALTER TABLE a ALTER t TYPE citext
+-- ALTER TABLE
+
+> ALTER TABLE a ALTER v TYPE citext
+-- ALTER TABLE
+
+> SELECT indexrelid::regclass, pg_get_indexdef(indexrelid), indisvalid FROM pg_index WHERE indrelid = 'a'::regclass ORDER BY 1::text
+indexrelid:regclass | pg_get_indexdef:text | indisvalid:bool
+a_x | CREATE INDEX a_x ON public.a USING btree (id) | t
+a_room | CREATE INDEX a_room ON public.a USING btree (room) | t
+a_id | CREATE UNIQUE INDEX a_id ON public.a USING btree (id, room) | t
+a_h | CREATE INDEX a_h ON public.a USING hash (room) | t
+a_t | CREATE INDEX a_t ON public.a USING btree (t text_pattern_ops) | t
+a_g | CREATE INDEX a_g ON public.a USING gin (t gin_trgm_ops) | t
+a_v | CREATE INDEX a_v ON public.a USING btree (v varchar_ops) | t
+a_vp | CREATE INDEX a_vp ON public.a USING btree (v varchar_pattern_ops) | t
+-- SELECT 8
+
+> SELECT count(*) FROM a WHERE t = 'V7'
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM a WHERE v = 'W7'
+count:int8
+1
+-- SELECT 1
+
+> CREATE INDEX a_n ON a (n text_pattern_ops)
+ERROR 42804: operator class "text_pattern_ops" does not accept data type name
+
+> CREATE TABLE b(i int)
+-- CREATE TABLE
+
+> CREATE INDEX b_i ON b (i am.back)
+-- CREATE INDEX
+
+> ALTER TABLE b ALTER i TYPE bigint
+ERROR 42804: operator class "am.back" does not accept data type bigint
+
+> ALTER TABLE b ALTER i TYPE int
+-- ALTER TABLE
+
+> CREATE TABLE c(k int, i int) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE c1 PARTITION OF c DEFAULT
+-- CREATE TABLE
+
+> CREATE INDEX c_i ON c (i int4_ops)
+-- CREATE INDEX
+
+> ALTER TABLE c ALTER i TYPE bigint
+-- ALTER TABLE
+
+> INSERT INTO c VALUES (1, 3000000000)
+-- INSERT 0 1
+
+> SELECT indexrelid::regclass, pg_get_indexdef(indexrelid), indisvalid FROM pg_index WHERE indrelid IN ('c'::regclass, 'c1'::regclass) ORDER BY 1::text
+indexrelid:regclass | pg_get_indexdef:text | indisvalid:bool
+c_i | CREATE INDEX c_i ON ONLY public.c USING btree (i) | t
+c1_i_idx | CREATE INDEX c1_i_idx ON public.c1 USING btree (i) | t
+-- SELECT 2
+
+> CREATE TABLE d(v varchar)
+-- CREATE TABLE
+
+> CREATE INDEX d_v ON d USING gin (v gin_trgm_ops)
+-- CREATE INDEX
+
+> ALTER TABLE d ALTER v TYPE citext
+-- ALTER TABLE
+
+> DROP TABLE a, b, c, d
+-- DROP TABLE
+
+> DROP SCHEMA am CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function am.back(integer,integer)
+DETAIL: drop cascades to operator family am.back for access method btree
+-- DROP SCHEMA
+
+> DROP EXTENSION citext
+-- DROP EXTENSION
+
+> DROP EXTENSION pg_trgm
+-- DROP EXTENSION
+

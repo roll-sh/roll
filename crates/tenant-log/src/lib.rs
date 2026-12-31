@@ -207,6 +207,8 @@
 
 mod count;
 mod failure;
+#[cfg(test)]
+mod formats;
 mod gc;
 mod manifest;
 mod ranges;
@@ -227,7 +229,7 @@ use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
 use tuning::{HashSet, Moment, tuning};
 
-pub use failure::{for_the_log, is_damage};
+pub use failure::{Newer, for_the_log, is_damage, is_newer};
 #[doc(hidden)]
 pub use tuning::Tuning;
 pub use writer::Log;
@@ -257,6 +259,13 @@ pub enum Error {
     OutOfHistory(String),
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
+}
+
+impl Error {
+    /// What is stored has a version that this release doesn't know ([`Newer`]).
+    pub fn is_newer(&self) -> bool {
+        matches!(self, Error::Storage(e) if is_newer(e))
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -329,6 +338,11 @@ pub struct Collected {
     /// What it left alone, and will until a person has looked, each with why
     /// (docs/databases/garbage.md). A hundred at most.
     pub held: Vec<String>,
+    /// What it left alone because a newer release wrote it, each with why: nothing has to be done about that. Its garbage goes
+    /// once a node that knows it has the turn.
+    pub newer: Vec<String>,
+    /// It didn't look at anything, as a newer release wrote what the passes know. Then an empty [`Collected::held`] says nothing.
+    pub blind: bool,
     /// Who pays for what a tenant doesn't need itself any more: news of those this pass looked at, and once
     /// more of those the last one did, in case nobody heard it. What was said of others still holds.
     pub kept: Vec<Kept>,
@@ -663,7 +677,9 @@ impl Log {
         Ok(())
     }
 
-    /// Change a manifest whoever owns the tenant: the owner goes on from there.
+    /// Change a manifest whoever owns the tenant: the owner goes on from there. So its version stays as it is, and no key is let go of
+    /// here, which would need it raised if that is noted in a newer log ([`manifest::KNOWS`]). Only [`Log::delete`] does both, and
+    /// takes the tenant over with it.
     async fn edit(&self, id: &str, change: impl Fn(&mut Manifest)) -> Result<()> {
         // What was noted of it has to come true soon, or not at all (`gc`).
         let (began, quarantine) = (Moment::now(), self.config().quarantine);

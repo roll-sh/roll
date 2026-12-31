@@ -128,6 +128,9 @@ pub struct SqlCatalog {
 #[async_trait]
 impl Catalog for SqlCatalog {
     async fn lookup(&self, cluster: &str) -> anyhow::Result<Option<ClusterSpec>> {
+        if crate::cluster::is_nobodys(cluster) {
+            return Ok(None);
+        }
         {
             let mut st = self.wakes.inner.lock();
             if st.deleting.contains_key(cluster) {

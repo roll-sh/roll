@@ -232,6 +232,7 @@ export const Node = memo(function Node({
   removes,
   connects,
   alone = false,
+  bare = false,
   marks,
   asks,
 }: {
@@ -250,6 +251,8 @@ export const Node = memo(function Node({
   connects: boolean;
   /** Nothing is connected to it, as far as the apps here say. Only said while somebody looks at it. */
   alone?: boolean;
+  /** On a page that only shows it: no menu, and no stop for the keyboard. */
+  bare?: boolean;
   marks?: Marks;
   asks: Asks;
 }) {
@@ -270,7 +273,7 @@ export const Node = memo(function Node({
     ...(at ? { width: size.w, height: size.h, left: at.x - size.w / 2, top: at.y - size.h / 2 } : { minHeight: size.h }),
   };
   // Its "+" is in there too, as "Connect to…".
-  const menu = !s.staged && !(s.over && removes);
+  const menu = !bare && !s.staged && !(s.over && removes);
   return (
     <div
       className="pc-node"
@@ -289,7 +292,7 @@ export const Node = memo(function Node({
       onClick={(e) => !(e.target as Element).closest("button, a") && asks.open(s.key)}
       style={style}
     >
-      <button type="button" className="pc-card" data-card-face="" title={[s.why, cost].filter(Boolean).join(". ") || undefined} aria-label={[[s.name, s.what].filter(Boolean).join(" "), s.state, s.why, ...(s.envs ?? []).map((e) => `${e.secrets} in ${e.name}`), cost].filter(Boolean).join(", ")} aria-keyshortcuts={menu ? "M" : undefined} aria-current={current || undefined} onClick={() => asks.open(s.key)}>
+      <button type="button" tabIndex={bare ? -1 : undefined} className="pc-card" data-card-face="" title={[s.why, cost].filter(Boolean).join(". ") || undefined} aria-label={[[s.name, s.what].filter(Boolean).join(" "), s.state, s.why, ...(s.envs ?? []).map((e) => `${e.secrets} in ${e.name}`), cost].filter(Boolean).join(", ")} aria-keyshortcuts={menu ? "M" : undefined} aria-current={current || undefined} onClick={() => asks.open(s.key)}>
         <span className="pc-top">
           <span className="pc-title" data-card-title="">
             <Face kind={s.kind} logo={s.logo} size={32} />

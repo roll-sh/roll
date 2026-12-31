@@ -398,8 +398,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     finish in about a minute, except its `server` jobs: on a pull request they type-check every test
     of code-control, rolld, agent-host, roll-mcp and roll-access (about 4 minutes); in the merge
     queue they also run rolld's own tests, `coverage_map`, roll-mcp's lib tests and roll-access's
-    `access` suite (6 to 11), so a change there lands with no local compile. Nothing runs again on
-    main after the queue. They start from main's build of roll's crates
+    `access` suite (6 to 11), so a change there lands with no local compile. A change that decides who
+    may call what (`gate` in `scripts/ci-changed.sh`: the access crates, or a line that makes a route)
+    has rolld's auth suite there too (5 more). Nothing runs again on main after the queue. They start from main's build of roll's crates
     (`scripts/ci-workspace-cache.sh`); add nothing to them that doesn't build already.
     `docs/code/test-coverage.md` maps features to tests; update it when you add or remove either.
     `code-control/tests/coverage_map.rs` and `roll-cli`'s `every_code_command_is_in_the_coverage_map`
@@ -797,6 +798,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - "What must hold" there binds every change: an idle database costs its stored bytes and a catalog
     row, nothing else. No timer, lease, map entry or object request for a database that isn't in use.
   - MySQL and MariaDB are GPL: never read their source, tests or grammar.
+  - What is stored, or sent between nodes, has a version: a release first learns to read a new one, and only a later one writes
+    it ("What a release may write" there). `crates/<crate>/formats/` has every version as it was first written; those files never change.
   - `tenant-log` is the one log a node both write through; `tenant-control` is what their control
     planes share (trash, branches, restore, usage, leases). `sqlite-*` and `mysql-*` never depend on
     each other.

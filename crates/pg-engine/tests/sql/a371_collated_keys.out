@@ -1,0 +1,641 @@
+> create schema keys_c
+-- CREATE SCHEMA
+
+> set search_path = keys_c
+-- SET
+
+> create collation ci (provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create collation ai (provider=icu,locale='und-u-ks-level1',deterministic=false)
+-- CREATE COLLATION
+
+> create domain dt as text collate ci
+-- CREATE DOMAIN
+
+> create table t(a text collate ci, b text collate ai, c text, d dt, e text collate "C", i int, ar text[] collate ci)
+-- CREATE TABLE
+
+> insert into t select v,v,v,v,v,o,array[v] from unnest(array['a','A','e','é','E','b']) with ordinality q(v,o)
+-- INSERT 0 6
+
+> select count(*) from (select 1 from t group by case when i < 9 then c else (c collate ci) end) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by coalesce(c collate ci, c)) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by (c collate ci) || '') q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by coalesce(a, c)) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by a || '') q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by c::dt) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by (c collate ai)::dt) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by ar[1]) q
+count:int8
+4
+-- SELECT 1
+
+> select count(distinct coalesce(c collate ci, c)), count(distinct c::dt), count(distinct (c collate ai)::dt), count(distinct ar[1]), count(distinct a || '') from t
+count:int8 | count:int8 | count:int8 | count:int8 | count:int8
+4 | 4 | 3 | 4 | 4
+-- SELECT 1
+
+> select count(*) from (select distinct coalesce(c collate ci, c) from t) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select distinct on (a || '') 1 from t) q
+count:int8
+4
+-- SELECT 1
+
+> select dense_rank() over (order by coalesce(c collate ci, c)) from t
+dense_rank:int8
+1
+1
+2
+3
+3
+4
+-- SELECT 6
+
+> select count(*) over (partition by a || '') from t order by 1
+count:int8
+1
+1
+2
+2
+2
+2
+-- SELECT 6
+
+> select count(*) from (select c from t union select c collate ci from t) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select c from t union select a from t) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select c from t union select d from t) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select c from t union select (b collate ai)::dt from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select (select min(s.c) from t s where s.i = t.i) from t union select ((t).b)::varchar from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select (select min(s.c) from t s where s.i = t.i) from t union select b::varchar from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c || '' from t union select a || '' from t) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select c from t union select (t).b from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c || '' from t except select a from t) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from (select 'q' union select a from t union all select 'Q') q
+count:int8
+6
+-- SELECT 1
+
+> select count(*) from (select a from t union select 'B') q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from t where a in (select b from t)
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select count(*) from t where a not in (select b from t)
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select count(*) from t where a = any (select b from t where i < 0)
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from t x join t y on x.a = y.b
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select a in (select b from t s where s.i = t.i) from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select count(*) from t where exists (select from t s where s.b = t.a)
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select count(*) from (select a from t union select b from t) q
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 52)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select count(*) from (select a from t union all select b from t) q
+count:int8
+12
+-- SELECT 1
+
+> select count(*) from (select a from t except all select b from t) q
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 57)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select count(*) from (select coalesce(a, b) from t union select c from t) q
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 42)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select count(distinct coalesce(a, b)) from t
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 35)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select count(*) from (select distinct coalesce(a, b) from t) q
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 51)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select 1 from t group by coalesce(a, b)
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 38)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select 1 from t order by coalesce(a, b)
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 38)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select max(coalesce(a, b)) from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select count(*) from t where a < any (array['a']) and false
+count:int8
+0
+-- SELECT 1
+
+> select string_agg(c, ',' order by coalesce(a, b)) from t
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 47)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select rank() over (order by coalesce(a, b)) from t
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 42)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select distinct on (coalesce(a, b)) 1 from t
+ERROR 42P21: collation mismatch between implicit collations "ci" and "ai" (at 33)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> create function eqs(text, text) returns boolean language sql immutable as 'select $1 = $2'
+-- CREATE FUNCTION
+
+> create function eqv(text, text) returns boolean language sql volatile as 'select $1 = $2'
+-- CREATE FUNCTION
+
+> create function eqp(text, text) returns boolean language plpgsql as 'begin return $1 = $2; end'
+-- CREATE FUNCTION
+
+> create function gr(text, text) returns text language sql immutable as 'select greatest($1, $2)'
+-- CREATE FUNCTION
+
+> select eqs(a, b) from t
+eqs:bool
+t
+t
+t
+t
+t
+t
+-- SELECT 6
+
+> select eqv(a, b) from t
+eqv:bool
+t
+t
+t
+t
+t
+t
+-- SELECT 6
+
+> select eqp(a, b) from t
+eqp:bool
+t
+t
+t
+t
+t
+t
+-- SELECT 6
+
+> select gr(a, b) from t
+gr:text
+A
+E
+a
+b
+e
+é
+-- SELECT 6
+
+> select eqs(c, a) from t
+eqs:bool
+t
+t
+t
+t
+t
+t
+-- SELECT 6
+
+> select count(*) from t where eqs(a, b)
+count:int8
+6
+-- SELECT 1
+
+> select eqs('a' collate ci, 'A')
+eqs:bool
+t
+-- SELECT 1
+
+> select gr(a, b) = 'A' from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select eqp(a, 'A'), eqs(b, 'e') from t
+eqp:bool | eqs:bool
+f | f
+f | t
+f | t
+f | t
+t | f
+t | f
+-- SELECT 6
+
+> select count(*) from t where ar && array[d]::text[]
+count:int8
+6
+-- SELECT 1
+
+> select count(*) from t where array[d]::text[] = ar
+count:int8
+6
+-- SELECT 1
+
+> select pg_typeof(array[d]::text[]), pg_typeof(array[d]) from t limit 1
+pg_typeof:regtype | pg_typeof:regtype
+text[] | dt[]
+-- SELECT 1
+
+> select ar = array[a, 'B']::text[] from t
+?column?:bool
+f
+f
+f
+f
+f
+f
+-- SELECT 6
+
+> select ar = array[b, 'B']::text[] from t
+?column?:bool
+f
+f
+f
+f
+f
+f
+-- SELECT 6
+
+> select ar @> array[d] from t
+ERROR 42883: operator does not exist: text[] @> dt[] (at 11)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> create domain dn as text
+-- CREATE DOMAIN
+
+> create domain dcc as text collate ci check (value <> 'zz')
+-- CREATE DOMAIN
+
+> select collation for (c::dt), collation for ((c collate ai)::dt), collation for (b::dt), collation for (b::dn), collation for ((c collate ai)::dn), collation for (d::text), collation for (d::varchar), collation for (e::dt) from t limit 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+ci | ai | ci | ai | ai | ci | ci | ci
+-- SELECT 1
+
+> select collation for ((t).b), collation for (((t).b)::varchar), collation for ((t).c), collation for ((select b from t limit 1)), collation for ((select min(s.b) from t s)), collation for ((select b::varchar from t limit 1)), collation for ((row(a,b)).f2) from t limit 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+ai | ai | "default" | ai | ai | ai | ai
+-- SELECT 1
+
+> select collation for ((c collate ai)::dcc), collation for (b::dcc) from t limit 1
+pg_collation_for:text | pg_collation_for:text
+ai | ci
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by (c collate ai)::dt) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by (c collate ai)::dcc) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by b::dt) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by b::dcc) q
+count:int8
+4
+-- SELECT 1
+
+> select sum((x.b::dt = y.c)::int), sum(((x.c collate ai)::dt = y.c)::int), sum(((x.c collate ai)::dcc = y.c)::int), sum((x.b::dcc = y.c)::int), sum((x.c::dt = y.c)::int) from t x, t y
+sum:int8 | sum:int8 | sum:int8 | sum:int8 | sum:int8
+10 | 14 | 14 | 10 | 10
+-- SELECT 1
+
+> select x.i, y.i from t x join t y on (x.c collate ai)::dt = y.c and x.i < y.i order by 1, 2
+i:int4 | i:int4
+1 | 2
+3 | 4
+3 | 5
+4 | 5
+-- SELECT 4
+
+> select x.i, y.i from t x join t y on x.b::dt = y.c and x.i < y.i order by 1, 2
+i:int4 | i:int4
+1 | 2
+3 | 5
+-- SELECT 2
+
+> select count(*) from (select c from t union select (t).b from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from t union select b from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by (t).b) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by ((t).b)::varchar) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by (select b from t s where s.i = t.i)) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select 1 from t group by b::varchar) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from t union select ((t).b)::varchar from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from t union select b::varchar from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from t union select (select b from t s where s.i = t.i) from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t union select (select b from t s where s.i = t.i) from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t union select b from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select b from t union select (select b from t s where s.i = t.i) from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t union select ((t).b)::varchar from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c::varchar from t union select b::varchar from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c::varchar from t union select ((t).b)::varchar from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select (select min(s.c) from t s where s.i = t.i) from t union select b from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t intersect select b from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t except select b from t where i > 1) q(c)
+count:int8 | string_agg:text
+0 | NULL
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t union select ((select b from t s where s.i = t.i) || '') from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> select count(*), string_agg(distinct lower(c collate "C"), ' ') from (select c from t union select b || '' from t) q(c)
+count:int8 | string_agg:text
+3 | a b e
+-- SELECT 1
+
+> create function two(text, text) returns boolean language sql as 'select 1; select $1 = $2'
+-- CREATE FUNCTION
+
+> create function sec(text, text) returns boolean language sql immutable as 'select $2 = ''A'''
+-- CREATE FUNCTION
+
+> create function inn(text, text) returns bigint language sql stable as 'select count(*) from t where c = $1 and $2 = ''A'''
+-- CREATE FUNCTION
+
+> select two(a, c), sec(a, c), sec(c, a), sec(a, 'a'), inn(a, c), inn(c, c) from t
+two:bool | sec:bool | sec:bool | sec:bool | inn:int8 | inn:int8
+t | f | f | t | 0 | 0
+t | f | f | t | 0 | 0
+t | f | f | t | 0 | 0
+t | f | f | t | 0 | 0
+t | t | t | t | 2 | 0
+t | t | t | t | 2 | 1
+-- SELECT 6
+
+> select two(a, b) from t
+two:bool
+t
+t
+t
+t
+t
+t
+-- SELECT 6
+
+> select x.i from t x where exists (select from t y where eqs(x.a, y.c) and y.i < x.i) order by 1
+i:int4
+2
+5
+-- SELECT 2
+
+> select ar && array[b], ar @> array[b] from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select ar && array[b, null], ar <@ '{}', ar = array[b, 'x'], ar <> array[b, 'x'], ar && array[null, null]::text[] from t where i < 0
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+-- SELECT 0
+
+> select ar = array[b, 'x']::text[], ar <> array[b, 'x']::text[], ar && (array[b])[2:3], ar @> (array[b])[2:3], ar <@ (array[b])[2:3] from t
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | f | t | f
+f | t | f | t | f
+f | t | f | t | f
+f | t | f | t | f
+f | t | f | t | f
+f | t | f | t | f
+-- SELECT 6
+
+> select ar = array[b]::text[] from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select ar <> array[b]::text[] from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select ar <@ array[b]::text[] from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array[null]::text[] || (array[b])[2:3] = ar, array[null, a] @> array[b] from t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select collation for (case c when 'e' then a::name end), collation for (case c when 'e' then a::name else a end), collation for (case c when 'e' then a end) from t limit 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+NULL | ci | ci
+-- SELECT 1
+
+> select count(*) from (select case c when 'e' then a::name else a end from t union select c from t) q
+count:int8
+4
+-- SELECT 1
+
+> set enable_hashagg = off
+-- SET
+
+> select count(*) from (select c from t union select (select b from t s where s.i = t.i) from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from t intersect select (select b from t s where s.i = t.i) from t) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from t except select (select b from t s where s.i = t.i) from t where i > 5) q
+count:int8
+2
+-- SELECT 1
+
+> set enable_sort = off
+-- SET
+
+> reset enable_hashagg
+-- RESET
+
+> select count(*) from (select c from t union select (select b from t s where s.i = t.i) from t) q
+count:int8
+3
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema keys_c cascade
+-- DROP SCHEMA
+
+> reset search_path
+-- RESET
+
+> reset enable_sort
+-- RESET
+
+> reset enable_hashagg
+-- RESET
+
+> reset client_min_messages
+-- RESET
+

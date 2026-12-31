@@ -11,7 +11,7 @@ use crate::error::{Error, Result, code};
 use crate::{bail, err};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CastContext {
     Implicit,
     Assignment,
@@ -23,11 +23,54 @@ thread_local! {
     /// against: (source, target, context). See `set_user_casts`.
     static USER_CASTS: std::cell::RefCell<Vec<(u32, u32, CastContext)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Those of them that change nothing of a value and are implicit (`binary_casts`).
+    static BINARY_CASTS: std::cell::RefCell<Vec<(u32, u32, CastContext)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Which made casts there are for what is being bound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CastWorld {
+    /// The catalog's (`set_user_casts`).
+    #[default]
+    Catalog,
+    /// The catalog's, those found noted: a definition is being made, and its table keeps them.
+    Noting(Vec<(u32, u32, CastContext)>),
+    /// Exactly these: a stored definition's, as they were when it was made. (Which type a CASE
+    /// has, what a polymorphic function takes, depends on them too.)
+    Frozen(Vec<(u32, u32, CastContext)>),
+}
+
+thread_local! {
+    static WORLD: std::cell::RefCell<CastWorld> = const { std::cell::RefCell::new(CastWorld::Catalog) };
+}
+
+/// Run `f` in `world`.
+pub(crate) fn in_world<T>(world: CastWorld, f: impl FnOnce() -> T) -> T {
+    struct Back(CastWorld);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            replace_world(std::mem::take(&mut self.0));
+        }
+    }
+    let _back = Back(replace_world(world));
+    f()
+}
+
+/// `world` from now on; the one before.
+pub(crate) fn replace_world(world: CastWorld) -> CastWorld {
+    WORLD.with(|w| w.replace(world))
 }
 
 /// Make the catalog's made casts the ones `cast_context` knows (a binder over it starts).
 pub fn set_user_casts<'a>(casts: impl Iterator<Item = &'a crate::catalog::userobj::Cast>) {
+    let mut binary = Vec::new();
     let list: Vec<(u32, u32, CastContext)> = casts
+        .inspect(|c| {
+            if c.method == 'b' && c.context == 'i' {
+                binary.push((c.source, c.target, CastContext::Implicit));
+            }
+        })
         .map(|c| {
             (
                 c.source,
@@ -46,19 +89,42 @@ pub fn set_user_casts<'a>(casts: impl Iterator<Item = &'a crate::catalog::userob
             *u = list;
         }
     });
+    BINARY_CASTS.with(|u| {
+        let mut u = u.borrow_mut();
+        if *u != binary {
+            *u = binary;
+        }
+    });
+}
+
+/// The catalog's made casts that are implicit and without a function, which only a superuser can make: by them a type
+/// has the operator class of the one it is the same bytes as, citext that of text (GetDefaultOpClass).
+pub(crate) fn binary_casts() -> Vec<(u32, u32, CastContext)> {
+    BINARY_CASTS.with(|u| u.borrow().clone())
 }
 
 /// Whether the catalog the binder runs over has made casts (`set_user_casts`).
 pub fn has_user_casts() -> bool {
-    USER_CASTS.with(|u| !u.borrow().is_empty())
+    WORLD.with(|w| match &*w.borrow() {
+        CastWorld::Frozen(casts) => !casts.is_empty(),
+        _ => USER_CASTS.with(|u| !u.borrow().is_empty()),
+    })
 }
 
 fn user_cast_context(from: u32, to: u32) -> Option<CastContext> {
-    USER_CASTS.with(|u| {
-        u.borrow()
-            .iter()
-            .find(|c| c.0 == from && c.1 == to)
-            .map(|c| c.2)
+    let of = |casts: &[(u32, u32, CastContext)]| casts.iter().find(|c| c.0 == from && c.1 == to).copied();
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        let found = match &*w {
+            CastWorld::Frozen(casts) => of(casts),
+            _ => USER_CASTS.with(|u| of(&u.borrow())),
+        };
+        if let (CastWorld::Noting(noted), Some(c)) = (&mut *w, found)
+            && !noted.contains(&c)
+        {
+            noted.push(c);
+        }
+        found.map(|c| c.2)
     })
 }
 
@@ -258,6 +324,14 @@ pub fn int_range_error(ty: &DataType) -> Error {
         _ => "bigint",
     };
     err!(NUMERIC_VALUE_OUT_OF_RANGE, "{name} out of range")
+}
+
+/// numeric_int8_opt_error and its kin: neither NaN nor an infinity is an integer of type `to`.
+fn finite(n: &Numeric, to: &DataType) -> Result<()> {
+    if !n.is_finite() {
+        bail!(FEATURE_NOT_SUPPORTED, "cannot convert {} to {}", if n.is_nan() { "NaN" } else { "infinity" }, super::text::int_type_name(to));
+    }
+    Ok(())
 }
 
 fn int_from_i128(v: i128, ty: &DataType) -> Result<Value> {
@@ -503,14 +577,7 @@ fn cast_value_here(
         (Value::Float4(f), T::Int2 | T::Int4 | T::Int8) => float_to_int(*f as f64, to)?,
         (Value::Float8(f), T::Int2 | T::Int4 | T::Int8) => float_to_int(*f, to)?,
         (Value::Numeric(n), T::Int2 | T::Int4 | T::Int8) => {
-            if !n.is_finite() {
-                bail!(
-                    FEATURE_NOT_SUPPORTED,
-                    "cannot convert {} to {}",
-                    if n.is_nan() { "NaN" } else { "infinity" },
-                    super::text::int_type_name(to)
-                );
-            }
+            finite(n, to)?;
             int_from_i128(n.to_i128_round().ok_or_else(|| int_range_error(to))?, to)?
         }
         // xid(xid8): the low 32 bits.
@@ -570,11 +637,10 @@ fn cast_value_here(
         (Value::Int4(_) | Value::Int8(_), T::Money) => {
             Value::Money(v.as_i64().unwrap().checked_mul(100).ok_or_else(|| int_range_error(&T::Int8))?)
         }
-        (Value::Numeric(n), T::Money) => Value::Money(
-            n.mul(&Numeric::from_i64(100))
-                .to_i64_round()
-                .ok_or_else(|| int_range_error(&T::Int8))?,
-        ),
+        (Value::Numeric(n), T::Money) => {
+            finite(n, &T::Int8)?;
+            Value::Money(n.mul(&Numeric::from_i64(100)).to_i64_round().ok_or_else(|| int_range_error(&T::Int8))?)
+        }
         // oids
         (
             Value::Int2(_) | Value::Int4(_) | Value::Int8(_),

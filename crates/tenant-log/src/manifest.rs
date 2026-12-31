@@ -3,7 +3,7 @@
 use crate::count::Sizes;
 use crate::segment::{self, Span, pack, pack_json, unpack, unpack_json};
 use crate::tuning::{HashMap, HashSet, Moment, tuning};
-use crate::{At, Error, Lsn, Result, State};
+use crate::{At, Error, Lsn, Newer, Result, State};
 use anyhow::{Context, ensure};
 use base64::Engine;
 use bytes::Bytes;
@@ -162,19 +162,28 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// `raw`, unless more than `limit` is held already.
+    /// What one takes beside its frames, about.
+    const BESIDE: usize = 128;
+
+    /// Of a piece that is in memory anyway.
+    fn whole(raw: Bytes) -> Arc<Self> {
+        Arc::new(Self { held: Arc::new(AtomicUsize::new(raw.len() + Self::BESIDE)), raw })
+    }
+
+    /// A copy of `raw`, whose own memory may be larger, unless that made more than `limit`.
     pub fn new(raw: &Bytes, held: &Arc<AtomicUsize>, limit: usize) -> Option<Arc<Self>> {
-        if held.fetch_add(raw.len(), Relaxed) + raw.len() > limit {
-            held.fetch_sub(raw.len(), Relaxed);
+        let size = raw.len() + Self::BESIDE;
+        if held.fetch_add(size, Relaxed) + size > limit {
+            held.fetch_sub(size, Relaxed);
             return None;
         }
-        Some(Arc::new(Self { raw: raw.clone(), held: held.clone() }))
+        Some(Arc::new(Self { raw: Bytes::copy_from_slice(raw), held: held.clone() }))
     }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.held.fetch_sub(self.raw.len(), Relaxed);
+        self.held.fetch_sub(self.raw.len() + Self::BESIDE, Relaxed);
     }
 }
 
@@ -191,7 +200,7 @@ impl Piece {
 
     /// Frames about to be stored.
     pub fn waiting(b: &segment::Batch) -> Self {
-        let kept = Kept::new(&b.raw, &Default::default(), usize::MAX);
+        let kept = Some(Kept::whole(b.raw.clone()));
         Self { first: b.first, last: b.last, ms: b.ms, bytes: b.raw.len() as u64, place: Place::Memory, kept }
     }
 
@@ -289,6 +298,9 @@ pub enum Stored {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
+    /// [`KNOWS`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
     /// Makes two manifests different whatever they hold: a conditional write that finds its own
     /// bytes stored takes them for its own.
     pub made: u64,
@@ -344,6 +356,54 @@ pub struct Manifest {
     pub fresh: Arc<Sizes>,
 }
 
+/// The version of all that the log stores, except fences, which never change ([`crate::segment`]). A manifest has one number for
+/// itself and whatever it leads to: segments, indexes, lists and bases. So who doesn't know it refuses before it takes the tenant over,
+/// and not in the middle. An index and the book of the garbage collection have it too, as they are read without a manifest.
+///
+/// Whoever writes a newer log raises it in the manifest of every tenant whose frames are in there, and of every tenant that lets go of
+/// keys which are noted there: one that only stored a state has a note and no frame, and so may one that is deleted
+/// ([`crate::Log::delete`] makes a new manifest). A note doesn't only say what may go. It also says since when, and the later of two
+/// notes counts. A collection that can't read the later one would delete a key too early, and only that manifest stops it. And
+/// whoever changes the manifest of a tenant that somebody else owns leaves the number as it is.
+///
+/// Nothing writes a number yet: none is 1. A release that raises this reads the new version, and a later one writes it
+/// (docs/databases/README.md, "What a release may write").
+pub const KNOWS: u32 = 1;
+
+/// What has that version.
+pub trait Versioned: for<'a> Deserialize<'a> {
+    fn version(&self) -> Option<u32>;
+}
+
+/// `json`, if this release knows its version. A newer one is told from one that is damaged also if nothing else in it can be read.
+pub fn known<T: Versioned>(what: impl FnOnce() -> String, json: &[u8]) -> anyhow::Result<T> {
+    #[derive(Deserialize)]
+    struct Only {
+        #[serde(default)]
+        v: Option<u32>,
+    }
+    let read = serde_json::from_slice::<T>(json);
+    let v = match &read {
+        Ok(t) => t.version(),
+        Err(_) => serde_json::from_slice::<Only>(json).ok().and_then(|o| o.v),
+    };
+    if v.is_some_and(|v| v > KNOWS) {
+        Newer::check(what(), v, KNOWS)?;
+    }
+    Ok(read?)
+}
+
+/// The manifest of `id`, whose bytes these are.
+pub fn parse(id: &str, raw: &[u8]) -> anyhow::Result<Manifest> {
+    known(|| format!("the manifest of {id}"), raw)
+}
+
+impl Versioned for Manifest {
+    fn version(&self) -> Option<u32> {
+        self.v
+    }
+}
+
 pub async fn put_json(objects: &Objects, key: &str, v: &impl Serialize) -> anyhow::Result<()> {
     objects.put(key, pack_json(v)?).await
 }
@@ -367,7 +427,7 @@ pub async fn read(objects: &Objects, id: &str) -> Result<(Manifest, ObjectVersio
 pub async fn read_any(objects: &Objects, id: &str) -> Result<Option<(Manifest, ObjectVersion)>> {
     check_id(id)?;
     let Some((raw, version)) = objects.get_versioned(&manifest_key(id)).await? else { return Ok(None) };
-    let m = serde_json::from_slice(&raw).with_context(|| format!("the manifest of {id} is unreadable"))?;
+    let m = parse(id, &raw).with_context(|| format!("the manifest of {id} can't be read"))?;
     Ok(Some((m, version)))
 }
 
@@ -375,6 +435,7 @@ impl Manifest {
     pub fn new(Known { state, sizes }: Known, state_ms: i64, retention_ms: i64) -> Self {
         let now = now_ms();
         Self {
+            v: None,
             made: (tuning().random)(),
             wrote: (tuning().random)(),
             past: Vec::new(),

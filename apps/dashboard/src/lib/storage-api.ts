@@ -263,7 +263,7 @@ export interface Bucket {
   created_at: number;
   parent: { id: string; name: string; at: number } | null;
   branches: string[];
-  /** Of its own account: they keep it from being deleted. Not in a list of buckets, nor for an IAM user. */
+  /** Of its own account: they keep it from being deleted. Not in a list of buckets, nor for an IAM user who may not list them. */
   access_points?: AccessPoint[];
   objects: number;
   bytes: number;
@@ -605,11 +605,25 @@ export interface AccessKey {
   by?: { kind: string; id: string; name: string; /** The person whose token it was. */ person: string | null } | null;
 }
 
-/** How many of the account's keys, roles and policies name a bucket: answered when one is made or deleted. */
+/** The account's keys and roles limited to the name of a bucket that was just deleted: a new one of that name would be theirs too. */
 export interface NamedBy {
-  keys: number;
-  roles: number;
-  policies: number;
+  /** For that bucket alone, and only for who may list keys. */
+  keys: { id: string; name: string }[];
+  roles: string[];
+  /** How many there are besides. Whose those are isn't the bucket's to say. */
+  others: number;
+}
+
+export function saysNamedBy(bucket: string, by: NamedBy | undefined): string | null {
+  if (!by) return null;
+  const who = [
+    ...by.keys.map((k) => `key ${k.name}`),
+    ...by.roles.map((r) => `role ${r}`),
+    ...(by.others ? [`${by.others}${by.keys.length + by.roles.length ? " more" : ""} ${by.others === 1 ? "key or role" : "keys or roles"}`] : []),
+  ];
+  if (!who.length) return null;
+  const list = new Intl.ListFormat("en-US").format(who.length > 6 ? [...who.slice(0, 5), `${who.length - 5} more`] : who);
+  return `${bucket} is deleted. A new bucket of that name would also be open to ${list}.`;
 }
 
 export interface CreatedKey extends AccessKey {
@@ -852,7 +866,7 @@ export const storageApi = {
   updateBucket: (name: string, patch: BucketPatch) => call<Bucket>("PATCH", bucket(name), patch),
   /** Access points of its own account keep it, except the ones in `points`: they go with it. */
   deleteBucket: (name: string, force = false, points: readonly AccessPoint[] = []) =>
-    call<{ deleted: string; named_by: NamedBy; /** Those that went with it. */ access_points?: AccessPoint[] }>("DELETE", `${bucket(name)}${q({ force: force ? "true" : undefined, access_points: points.map((p) => p.name).join(), object_lambda: points.flatMap((p) => p.object_lambda).join() })}`),
+    call<{ deleted: string; /** Missing if there are none, and for an IAM user. */ named_by?: NamedBy; /** Those that went with it. */ access_points?: AccessPoint[] }>("DELETE", `${bucket(name)}${q({ force: force ? "true" : undefined, access_points: points.map((p) => p.name).join(), object_lambda: points.flatMap((p) => p.object_lambda).join() })}`),
   branch: (name: string, branch: string) => call<Bucket & { /** Kinds of settings the branch didn't get, since whoever made it may not set them there: `public`, `policy`, `acl`, `logging`, `inventory`, `replication`. */ left_out?: string[] }>("POST", `${bucket(name)}/branches`, { name: branch }),
 
   objects: (name: string, opts: { prefix?: string; delimiter?: string; cursor?: string | null; limit?: number } = {}) =>

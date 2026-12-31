@@ -470,7 +470,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
                 (eff == *g.scope).then_some((s, temps))
             });
             let user = g.user.as_deref().map(str::to_string);
-            let held = crate::decide::Held { scope: g.scope.as_ref().clone(), ask_otherwise: g.ask_otherwise, user: user.clone(), named, person: false, admin: false, session: None };
+            let held = crate::decide::Held { scope: g.scope.as_ref().clone(), ask_otherwise: g.ask_otherwise, user: user.clone(), named, person: false, admin: false, token: true, session: None };
             // Whose person: as a token of theirs is decided (an admin's is the operator's, narrowed).
             let held = match a.person_of(held).await? {
                 Ok(h) => h,

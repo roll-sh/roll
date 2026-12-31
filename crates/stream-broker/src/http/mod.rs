@@ -207,10 +207,12 @@ pub fn router(b: Arc<Broker>) -> Router {
     let to_owner = axum::middleware::from_fn_with_state(api.clone(), route_to_owner);
     let internal = Router::new()
         .route("/internal/streams/{s}/topics/{t}/record", post(internal_record))
+        .route_layer(to_owner.clone())
+        // (Before its stream is looked for or opened.)
         .route_layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::require_signed));
     control
-        .merge(internal)
         .layer(to_owner.clone())
+        .merge(internal)
         .merge(data.route_layer(to_owner).route_layer(key_first))
         .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::accept_forwarded))
         .with_state(api)

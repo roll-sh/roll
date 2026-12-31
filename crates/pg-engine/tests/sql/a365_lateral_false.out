@@ -1,0 +1,178 @@
+> CREATE TABLE a365lf_s(k int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO a365lf_s SELECT g, g % 5 FROM generate_series(1, 50) g
+-- INSERT 0 50
+
+> CREATE TABLE a365lf_d(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365lf_d VALUES (1, 10), (2, 20), (3, NULL)
+-- INSERT 0 3
+
+> CREATE TABLE a365lf_l(t text)
+-- CREATE TABLE
+
+> CREATE FUNCTION a365lf_badv(OUT a int, OUT b int) LANGUAGE sql VOLATILE AS $$SELECT 1 / (count(*) - count(*))::int, 1 FROM a365lf_s$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a365lf_badi(OUT a int, OUT b int) LANGUAGE sql STABLE AS $$SELECT 1 / (count(*) - count(*))::int, 1 FROM a365lf_s$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a365lf_bads() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT 1 / (count(*) - count(*))::int FROM a365lf_s$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a365lf_badk(p int, OUT a int, OUT b int) LANGUAGE sql STABLE AS $$SELECT k / 0, x FROM a365lf_s WHERE k = p$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a365lf_n(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE NOTICE 'n %', i; RETURN i; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a365lf_t(i int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 't %', i; RETURN NEXT i; END$$
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM a365lf_d LEFT JOIN a365lf_badi() ON false
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) ON false
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(z.a) FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) z ON NULL
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_n(k) ON false
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_t(k) ON 1 = 2
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_n(k) ON k > 5
+NOTICE 00000: n 1
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 2
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 3
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d x LEFT JOIN (a365lf_d y CROSS JOIN LATERAL a365lf_n(y.k) z) ON false
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_badv() z RIGHT JOIN a365lf_d ON false
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d, LATERAL a365lf_badk(k) WHERE false
+count:int8
+0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Join Filter: false
+  ->  Seq Scan on a365lf_d
+  ->  Result
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, z FROM a365lf_d LEFT JOIN LATERAL a365lf_n(k) z ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Join Filter: false
+  ->  Seq Scan on a365lf_d
+  ->  Result
+        One-Time Filter: false
+-- EXPLAIN
+
+> SELECT count(*) FROM a365lf_d LEFT JOIN LATERAL a365lf_badk(k) z ON a365lf_d.k = 1 AND a365lf_d.k = 2
+ERROR 22012: division by zero
+CONTEXT: SQL function "a365lf_badk" statement 1
+
+> SELECT count(*) FROM a365lf_d d LEFT JOIN LATERAL a365lf_n(d.k) z ON d.k = 1 AND d.k = 2
+NOTICE 00000: n 1
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 2
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 3
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d d LEFT JOIN a365lf_bads() z ON d.k = 1 AND d.k = 2
+ERROR 22012: division by zero
+CONTEXT: SQL function "a365lf_bads" statement 1
+
+> SELECT count(*) FROM a365lf_bads() z RIGHT JOIN a365lf_d d ON d.k = 1 AND d.k = 2
+ERROR 22012: division by zero
+CONTEXT: SQL function "a365lf_bads" statement 1
+
+> SELECT count(*) FROM a365lf_d d LEFT JOIN LATERAL a365lf_n(d.k) z ON d.k = 1 AND d.v = 20 AND d.k = 3
+NOTICE 00000: n 1
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 2
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 3
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d d LEFT JOIN LATERAL a365lf_n(d.k) z ON d.k = z AND d.k = 1 AND z = 2
+NOTICE 00000: n 1
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 2
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+NOTICE 00000: n 3
+CONTEXT: PL/pgSQL function a365lf_n(integer) line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d d JOIN LATERAL a365lf_n(d.k) z ON d.k = 1 AND d.k = 2
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a365lf_d d WHERE NOT EXISTS (SELECT 1 FROM a365lf_n(d.k) z WHERE d.k = 1 AND d.k = 2)
+count:int8
+3
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a365lf_d d0 USING a365lf_d d LEFT JOIN LATERAL a365lf_badk(d.k) m ON d.k = 1 AND d.k = 2 WHERE d0.k = d.k
+ERROR 22012: division by zero
+CONTEXT: SQL function "a365lf_badk" statement 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM a365lf_d
+count:int8
+3
+-- SELECT 1
+
+> DROP FUNCTION a365lf_n, a365lf_t, a365lf_badv, a365lf_badi, a365lf_bads, a365lf_badk
+-- DROP FUNCTION
+
+> DROP TABLE a365lf_s, a365lf_d, a365lf_l
+-- DROP TABLE
+

@@ -38,6 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Swap
         run: scripts/ci-swap.sh
       - name: Build tools
@@ -87,6 +88,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control
       # The confinement again in a container as the fleet's: its user, Docker's seccomp profile, no capability added.
       # And what the kernel says of a worker fifty times: it was red once, by looking before the worker was up.

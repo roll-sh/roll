@@ -3,6 +3,7 @@
 use crate::engine::{Database, Engine};
 use crate::logins::Logins;
 use crate::peers::{Budgets, ByDatabase, Why, shrink};
+use crate::resume::{Rest, Resume};
 use crate::scratch::{BLOCK, Scratch};
 use crate::socket::Socket;
 use budget::cores::Cores;
@@ -50,6 +51,9 @@ pub struct Config {
     pub max_handshakes: usize,
     /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
     pub max_handshakes_each: usize,
+    /// How many users may be looked up at a time for sessions that wake: as many as the catalog has connections, but for one. Clients
+    /// that log in have one lookup at a time, all together.
+    pub lookups: usize,
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops. (A move keeps the database's other clients waiting for a third of it at most.)
     pub grace: Duration,
@@ -91,6 +95,7 @@ impl Default for Config {
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
             max_handshakes_each: 64,
+            lookups: 1,
             grace: Duration::from_secs(10),
             idle_grace: Duration::from_secs(3),
             spread: Duration::from_secs(2),
@@ -342,7 +347,7 @@ pub struct Node<E: Engine> {
 impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
         Arc::new(Node {
-            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each),
+            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each).with_lookups(cfg.lookups),
             disk: Arc::new(Scratch::new(cfg.scratch.clone())),
             peers: Arc::new(ByDatabase::new(Budgets {
                 memory: cfg.memory.clone(),
@@ -690,6 +695,15 @@ impl<E: Engine> Node<E> {
                 self.close(&slot, Close::Now).await;
             })
             .await;
+    }
+
+    /// Whether a connection that another node offers can go on here with all it had; why not, if it can't. To be asked before
+    /// it's taken: until then that node still has it.
+    pub fn fits(&self, resume: &Resume) -> Result<(), String> {
+        match &resume.session {
+            Rest::Asleep { state, .. } => self.engine.fits(state),
+            Rest::New { .. } => Ok(()),
+        }
     }
 
     /// Whether the database is loaded here.

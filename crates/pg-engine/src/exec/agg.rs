@@ -183,6 +183,8 @@ impl Builder {
             arg_names: Vec::new(),
             defaults: vec![],
             coll: None,
+            ret_coll: None,
+            ret_domain: None,
         });
         self.out.entry(name).or_default().push(Arc::new(AggDef {
             sig,
@@ -2872,6 +2874,10 @@ pub fn finish(call: &AggCall, mut st: AggState, ctx: &ExecCtx) -> Result<Value> 
     }
     match st.extra.as_mut().and_then(|x| x.buffered.take()) {
         Some(Buffered::Sort(buf)) => {
+            // (Its sort is set up before a row is read, an ordered-set aggregate's with the first: a key without a collation fails then.)
+            if (buf.is_some() || call.def.kind == AggKind::Normal) && call.order_by.iter().any(|k| k.using.as_ref().is_some_and(|u| crate::sql::binder::is_indeterminate(u))) {
+                return Err(crate::sql::binder::wants_collation("string comparison"));
+            }
             if let Some(b) = buf {
                 let SortBuf { sort, keys: kcols, nonnull, .. } = *b;
                 let (mut rows, _, _) = sort.finish(ctx)?;
@@ -3250,7 +3256,7 @@ impl AggNode {
             // Sort node's rows): the quicksort's order below, without `compare_values` for
             // each of its comparisons. No two groups are told the same: with keys that
             // compare equal the quicksort itself runs there, over the bytes.)
-            if let Some(order) = super::fastsort::order_with(n, &sk, |i, k| &keys[i].0[k], |_, _| false, None) {
+            if let Some(order) = super::fastsort::order_with(&|| ctx.check_now(), n, &sk, |i, k| &keys[i].0[k], |_, _| false, None)? {
                 return Ok(order);
             }
             let mut idx: Vec<usize> = (0..n).collect();
@@ -3323,7 +3329,7 @@ impl AggNode {
             // q10's 40,162 groups by (c_custkey, n_name) cost 0.11 G through `compare_values`,
             // 2.5% of the query.)
             let by: Vec<SortKey> = sk.iter().map(|(_, k)| k.clone()).collect();
-            if let Some(order) = super::fastsort::order_with(n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None) {
+            if let Some(order) = super::fastsort::order_with(&|| ctx.check_now(), n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None)? {
                 return Ok(order);
             }
             let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
@@ -5042,23 +5048,24 @@ fn unmarked(g: &crate::sql::expr::Expr) -> &crate::sql::expr::Expr {
 /// groups come in that order, a group's rows in the sort's, and a group of values a
 /// nondeterministic collation finds equal shows the first of them so. The collation is the
 /// one the binder marked `e` with (a nondeterministic one, `sort_collations`), or, of a
-/// column of the plan `below` (the grouping's input), that column's as far as the planner
-/// traces it (`optimize::output_collation`: through projections, groupings, joins, a set
-/// operation's first arm, to a table's column). A computed key that isn't marked has none
-/// here. An enum orders by its labels' places, not their names, a composite by its fields under
+/// column of the plan `below` (the grouping's input) or a value computed of them, what that
+/// derives as far as it is found (`paths::colls`). An enum orders by its labels' places, not their names, a composite by its fields under
 /// theirs (`collation::for_type`), as the binder gives an ORDER BY key of one. None: by the
 /// values' own order (`SortKey::using` unset, the sorts' packed keys).
 pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::plan::Plan>, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
     use crate::sql::expr::Expr as E;
     let ty = e.ty();
     let c = match e {
+        E::Collate(..) => sort_collations(std::slice::from_ref(e), ctx).pop()??,
         E::Col(j, _) if ty.collatable() => {
-            let name = crate::sql::binder::optimize::output_collation(below?, *j);
+            let below = below?;
+            let name = super::nodes::column_collation(below, *j, ctx).or_else(|| crate::sql::binder::optimize::output_collation(below, *j));
             string_order(&ctx.catalog(), name.as_deref(), &ty)?
         }
+        e if ty.collatable() => string_order(&ctx.catalog(), crate::sql::paths::colls::run_expr_collation(below?, e, ctx).as_deref(), &ty)?,
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
-    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
+    let lt = crate::sql::func::family_op("<", &ty).ok()?.def;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 

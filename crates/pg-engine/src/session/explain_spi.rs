@@ -55,7 +55,7 @@ pub(crate) fn explain(
                 format!("prepared statement \"{}\" does not exist", e.name),
             ));
         };
-        let mut b = Binder::new(ctx, Vec::new());
+        let mut b = Binder::new(ctx, Vec::new()).of_caller();
         for (n, t) in e.params.iter().zip(&p.param_types) {
             let x = b.bind_scalar(n, crate::sql::binder::Clause::ExecuteParam)?;
             let x = b.coerce_assign(x, t, "parameter")?;
@@ -101,12 +101,14 @@ pub(crate) fn explain(
             .get_raw("plan_cache_mode")
             .as_deref()
             == Some("force_generic_plan");
-    let pctx = ctx.child(&values);
+    let mut pctx = ctx.child(&values);
+    // (A prepared statement has its own parameters only.)
+    pctx.caller_vars = ctx.caller_vars.clone().filter(|_| !prepared);
     let ctx = &pctx;
     let start = std::time::Instant::now();
     // (A prepared statement was analyzed for itself.)
     let bind = |ctx: &crate::exec::ExecCtx| {
-        let b = Binder::new(ctx, types.clone());
+        let b = Binder::new(ctx, types.clone()).of_caller();
         if prepared { b } else { b.of_trigger() }.bind_statement(q)
     };
     let bq = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |b| &b.perms, bind)?;

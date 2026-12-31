@@ -2,10 +2,11 @@
 //! persisted to the metadata store and recovered on start.
 
 use crate::auth::{Access, DEFAULT_EXCHANGE, Permission, RegexCache, TopicPermission, User, expand_vars};
-use crate::error::{ACCESS_REFUSED, AmqpError, INTERNAL_ERROR, NOT_ALLOWED, Result};
+use crate::error::{ACCESS_REFUSED, AmqpError, INTERNAL_ERROR, NOT_ALLOWED, NOT_FOUND, RESOURCE_LOCKED, Result};
 use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind};
+use crate::inflow::{Bounds, Inflow};
 use crate::log::LogStore;
-use crate::meta::{self, MetaStore, kind};
+use crate::meta::{self, Change, MetaStore, kind};
 use crate::picture::Picture;
 use crate::policy::{self, Policy};
 use crate::queue::{ChannelId, ConnId, unopened};
@@ -38,6 +39,8 @@ pub struct BrokerConfig {
     pub heartbeat: u16,
     /// Largest message body accepted (RabbitMQ 4 defaults to 16 MiB).
     pub max_message_size: u64,
+    /// The memory of this node, in bytes: what connections send and no queue has yet takes a part of it ([`crate::inflow`]).
+    pub memory: u64,
     /// Users that may only connect from loopback (RabbitMQ restricts `guest`).
     pub loopback_users: Vec<String>,
     /// Availability zone of this node (AZ-aware placement and routing).
@@ -67,6 +70,7 @@ impl Default for BrokerConfig {
             channel_max: 2047,
             heartbeat: 60,
             max_message_size: 16 << 20,
+            memory: 4 << 30,
             loopback_users: vec![],
             az: None,
             vhost_idle_suspend_ms: 0,
@@ -79,9 +83,20 @@ impl Default for BrokerConfig {
 
 /// Queues of a waking vhost that open their logs at once.
 const RECOVER_PARALLEL: usize = 32;
+/// A vhost's row that is marked as unfinished, being made or deleted, and hasn't changed for this long: whoever was at it is gone.
+const FINISHED_WITHIN: std::time::Duration = std::time::Duration::from_secs(300);
+/// How often whoever deletes a vhost says that it's still at it.
+const STILL_AT_IT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long whoever asks for a vhost waits until it's made, or until this node has caught up with it: it may have to go through the end
+/// of the last one of that name first.
+const IN_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// The key of the one row of [`kind::VHOST_IDS`].
+const GIVEN: &str = "given";
 
 /// After that long in vain the other changes are left for the next time.
 const IN_VAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// After so many tries nobody waits any more for a row that can't be applied.
+const UNFIT_AFTER: u32 = 3;
 /// Whoever wakes a vhost waits that long for the changes that came in meanwhile.
 const APPLIED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -156,8 +171,13 @@ impl Work {
     async fn apply(&self, change: &(String, String), last: u64, bindings: &mut Bindings) -> bool {
         let ((kind, key), picture) = (change, &self.b.picture);
         if let Err(e) = self.b.apply(kind, key, bindings).await {
-            if picture.miss(kind, key, true) == 1 {
+            let tries = picture.miss(kind, key, true);
+            if tries == 1 {
                 warn!(%kind, %key, error = %e, "a metadata change can't be applied yet; trying again");
+            }
+            // The row was read, and this version can't do anything with it.
+            if tries >= UNFIT_AFTER && e.is::<AmqpError>() && picture.is_unfit(kind, key) {
+                error!(%kind, %key, error = %e, "a metadata row can't be applied; messages go on without it");
             }
             return false;
         }
@@ -354,6 +374,8 @@ pub struct Broker {
     /// Memory/disk alarm: publishers are blocked while set (either of the two below, or set
     /// directly).
     pub alarm: AtomicBool,
+    /// What the connections have sent and no queue has yet.
+    pub inflow: Arc<Inflow>,
     pub alarm_cleared: Notify,
     pub mem_alarm: AtomicBool,
     pub disk_alarm: AtomicBool,
@@ -363,6 +385,8 @@ pub struct Broker {
     pub draining: AtomicBool,
     /// Signalled when draining starts.
     pub drain_started: Notify,
+    /// What delayed exchanges hold is run one at a time per log.
+    delayed_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Where queues run in a cluster (`None`: all local).
     placement: RwLock<Option<Arc<dyn crate::cluster::Placement>>>,
     /// Background loops park on this while the broker is quiet (see [`Broker::is_quiet`]).
@@ -420,6 +444,7 @@ impl Broker {
         logs: Arc<dyn LogStore>,
         placement: Option<Arc<dyn crate::cluster::Placement>>,
     ) -> anyhow::Result<Arc<Self>> {
+        let inflow = Inflow::new(Bounds::new(config.memory, config.max_message_size));
         let broker = Arc::new_cyclic(|me| Broker {
             me: me.clone(),
             config,
@@ -429,6 +454,7 @@ impl Broker {
             asleep: RwLock::default(),
             waking: Mutex::default(),
             picture: Arc::default(),
+            delayed_turns: Mutex::default(),
             wake_locks: Mutex::default(),
             users: RwLock::default(),
             permissions: RwLock::default(),
@@ -445,6 +471,7 @@ impl Broker {
             listeners: RwLock::default(),
             events: broadcast::channel(1024).0,
             alarm: AtomicBool::new(false),
+            inflow,
             alarm_cleared: Notify::new(),
             mem_alarm: AtomicBool::new(false),
             disk_alarm: AtomicBool::new(false),
@@ -511,6 +538,7 @@ impl Broker {
         }
         let any = self.mem_alarm.load(Ordering::Acquire) || self.disk_alarm.load(Ordering::Acquire);
         self.alarm.store(any, Ordering::Release);
+        self.inflow.alarm(any, self.mem_alarm.load(Ordering::Acquire));
         if !any {
             self.alarm_cleared.notify_waiters();
         }
@@ -525,13 +553,13 @@ impl Broker {
         for (k, v) in m.list(kind::PERMISSION).await? {
             let parts = meta::split_key(&k);
             if parts.len() == 2 {
-                self.permissions.write().insert((parts[0].into(), parts[1].into()), serde_json::from_value(v)?);
+                self.permissions.write().insert((parts[0].to_string(), parts[1].to_string()), serde_json::from_value(v)?);
             }
         }
         for (k, v) in m.list(kind::TOPIC_PERMISSION).await? {
             let parts = meta::split_key(&k);
             if parts.len() == 2 {
-                self.topic_permissions.write().insert((parts[0].into(), parts[1].into()), serde_json::from_value(v)?);
+                self.topic_permissions.write().insert((parts[0].to_string(), parts[1].to_string()), serde_json::from_value(v)?);
             }
         }
         for (_, v) in m.list(kind::POLICY).await? {
@@ -543,23 +571,35 @@ impl Broker {
         for (k, v) in m.list(kind::PARAMETER).await? {
             let p = meta::split_key(&k);
             if p.len() == 3 {
-                self.parameters.write().insert((p[0].into(), p[1].into(), p[2].into()), v);
+                self.parameters.write().insert((p[0].to_string(), p[1].to_string(), p[2].to_string()), v);
             }
         }
         for (k, v) in m.list(kind::GLOBAL_PARAMETER).await? {
             self.global_parameters.write().insert(k, v);
         }
+        if let Err(e) = self.give_ids().await {
+            warn!(error = %format!("{e:#}"), "not every vhost has been given an id yet: it's tried again");
+        }
         let vhosts = m.list(kind::VHOST).await?;
         if vhosts.is_empty() && self.users.read().is_empty() {
             info!(user = %self.config.default_user, vhost = %self.config.default_vhost, "first start: creating default vhost and user");
             let vh = self.config.default_vhost.clone();
-            self.create_vhost(VHostInfo { name: vh.clone(), description: "Default virtual host".into(), ..Default::default() }).await?;
+            self.make_vhost(VHostInfo { name: vh.clone(), description: "Default virtual host".into(), ..Default::default() }, Some(vhost::OPERATOR)).await?;
             let (u, p) = (self.config.default_user.clone(), self.config.default_pass.clone());
             self.put_user(User::new(&u, &p, vec!["administrator".into()])).await?;
             self.set_permission(&vh, &u, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
         } else {
             for (_, v) in vhosts {
                 let info: VHostInfo = serde_json::from_value(v)?;
+                if info.id.is_none() {
+                    self.learn_again(kind::VHOST, info.name.clone());
+                }
+                if let Some(since) = info.deleting {
+                    self.finish_deleting(&info.name, since);
+                    if info.is_being_made() {
+                        continue;
+                    }
+                }
                 if self.config.vhost_idle_suspend_ms > 0 {
                     // Scale-to-zero: vhosts load on first use.
                     self.asleep.write().insert(info.name.clone(), info);
@@ -586,7 +626,7 @@ impl Broker {
             let kind_name = v["type"].as_str().unwrap_or("direct");
             let Ok(kind) = ExchangeKind::parse(kind_name, &args) else { continue };
             if matches!(kind, ExchangeKind::Delayed(_)) {
-                delayed.push(name.to_string());
+                delayed.push((name.to_string(), meta::generation_of(&v).to_string()));
             }
             vh.restore_exchange(Exchange::new(
                 name,
@@ -597,8 +637,8 @@ impl Broker {
                 args,
             ));
         }
-        for name in delayed {
-            vh.restore_delayed(&name).await?;
+        for (name, generation) in delayed {
+            vh.start_delayed(&name, true, &generation);
         }
         // Queues open their logs in parallel: waking a vhost costs about one log open, not one
         // per queue.
@@ -700,6 +740,11 @@ impl Broker {
             return false;
         }
         let _g = self.wake_lock(name).await;
+        // (While this waited it may have been deleted, or be another one.)
+        let still = self.vhost(name).is_some_and(|now| Arc::ptr_eq(&now, &vh)) && vh.info.read().deleting.is_none();
+        if !still || vh.stats.connections.load(Ordering::Relaxed) > 0 {
+            return false;
+        }
         self.vhosts.write().remove(name);
         vh.stop().await;
         self.asleep.write().insert(name.to_string(), vh.info.read().clone());
@@ -729,61 +774,330 @@ impl Broker {
         self.vhosts.read().contains_key(name) || self.asleep.read().contains_key(name)
     }
 
-    pub async fn create_vhost(self: &Arc<Self>, info: VHostInfo) -> anyhow::Result<Arc<VHost>> {
-        if let Some(vh) = self.open_vhost(&info.name).await {
-            // Updating metadata of an existing vhost.
-            let limits = vh.info.read().limits.clone();
-            let updated = VHostInfo { limits, ..info.clone() };
-            *vh.info.write() = updated.clone();
-            vh.refresh_limits();
-            self.meta.put(kind::VHOST, &info.name, &serde_json::to_value(&updated)?).await?;
-            return Ok(vh);
+    /// Write a row. Fields that are in the one that's there and that this version doesn't write stay as they are: a node of a later
+    /// version may have put them there. So what's stored like this always writes all its fields (no `skip_serializing_if`): one that
+    /// was left out would keep its old value. And whoever adds a field that hangs on another (on a password, say) stores what it was
+    /// made from as well, as a node that doesn't know it changes only the other.
+    async fn put_row(&self, kind: &str, key: &str, row: &impl Serialize) -> anyhow::Result<()> {
+        let new = serde_json::to_value(row)?;
+        for _ in 0..20 {
+            let there = self.meta.get_versioned(kind, key).await?;
+            let (mut row, version) = (new.clone(), there.as_ref().map(|(_, version)| *version));
+            if let (Some(row), Some((Value::Object(there), _))) = (row.as_object_mut(), there) {
+                for (field, value) in there {
+                    row.entry(field).or_insert(value);
+                }
+            }
+            if self.meta.cas(kind, key, version, &row).await?.is_some() {
+                return Ok(());
+            }
         }
-        let vh = VHost::new(Arc::downgrade(self), info.clone());
-        self.meta.put(kind::VHOST, &info.name, &serde_json::to_value(&info)?).await?;
-        self.vhosts.write().insert(info.name.clone(), vh.clone());
-        self.emit(Event::VHostCreated { vhost: info.name.clone() });
-        Ok(vh)
+        anyhow::bail!("other nodes keep changing the same {kind}: try again")
     }
 
-    pub async fn delete_vhost(self: &Arc<Self>, name: &str) -> Result<()> {
-        let vh = self.open_vhost(name).await.ok_or_else(|| AmqpError::not_found(format!("vhost '{name}'")))?;
-        for c in self.connections().into_iter().filter(|c| c.vhost == name) {
-            c.request_close("vhost deleted");
+    /// Make a vhost like this, or give the one that's there these settings. (Its limits stay.)
+    pub async fn create_vhost(self: &Arc<Self>, info: VHostInfo) -> Result<Arc<VHost>> {
+        let (vh, new) = self.make_vhost(info.clone(), None).await?;
+        if new {
+            return Ok(vh);
         }
-        vh.destroy().await;
-        self.vhosts.write().remove(name);
-        let m = &self.meta;
-        let prefix = format!("{name}\u{1f}");
-        for k in [kind::EXCHANGE, kind::QUEUE, kind::BINDING, kind::PERMISSION, kind::TOPIC_PERMISSION, kind::POLICY, kind::OPERATOR_POLICY] {
-            for (key, _) in m.list(k).await? {
-                if key.starts_with(&prefix) {
-                    m.delete(k, &key).await?;
+        self.change_vhost(&info.name, |there| *there = VHostInfo { limits: std::mem::take(&mut there.limits), ..info.clone() }).await
+    }
+
+    /// Make a vhost, unless there's one of this name: then that one, as it is. Whether it's new: of two who make it at the same
+    /// moment, on whichever nodes, one hears yes. `by`: who makes it, if that's known ([`VHostInfo::made_by`]).
+    pub async fn make_vhost(self: &Arc<Self>, info: VHostInfo, by: Option<&str>) -> Result<(Arc<VHost>, bool)> {
+        let (b, by) = (self.clone(), by.map(String::from));
+        // (It goes on if whoever asked for it doesn't wait.)
+        tokio::spawn(async move { b.make(info, by).await }).await.map_err(AmqpError::internal)?
+    }
+
+    async fn make(self: Arc<Self>, info: VHostInfo, by: Option<String>) -> Result<(Arc<VHost>, bool)> {
+        let name = &*info.name.clone();
+        let until = tokio::time::Instant::now() + IN_LINE_WITHIN;
+        loop {
+            if let Some((row, _)) = self.meta.get_versioned(kind::VHOST, name).await? {
+                let there: VHostInfo = serde_json::from_value(row).map_err(AmqpError::internal)?;
+                if there.deleting.is_none() {
+                    return Ok((self.in_line(name, there.id).await?, false));
+                }
+                if !there.is_being_made() || tokio::time::Instant::now() > until {
+                    return Err(being_deleted(name));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            if vhost::reads_like_an_id(name) {
+                return Err(AmqpError::precondition(format!("vhost name '{name}' begins with 'vh_', as the ids of vhosts do")));
+            }
+            // Until all that the last one of this name has left behind is gone it's marked, and no node has it. If this one doesn't
+            // come so far, what there is of it is deleted again.
+            let now = crate::now_ms();
+            let mut new = VHostInfo { id: Some(vhost::new_id()), made_by: by.clone(), made_at: Some(now), deleting: Some(now), ..info.clone() };
+            let Some(version) = self.write_new(&new, None).await? else { continue };
+            let cleared = self.clear_rows(name, version).await;
+            new.deleting = None;
+            let made = match cleared {
+                Ok(()) => self.write_new(&new, Some(version)).await,
+                Err(e) => Err(e),
+            };
+            if !matches!(made, Ok(Some(_))) {
+                self.finish_deleting(name, now);
+                made?;
+                return Err(being_deleted(name));
+            }
+            return Ok((self.in_line(name, new.id).await?, true));
+        }
+    }
+
+    /// Write the row of a vhost that's being made, if it's at `version`. The version it has then; none if somebody else was there.
+    async fn write_new(&self, new: &VHostInfo, version: Option<i64>) -> anyhow::Result<Option<i64>> {
+        let row = serde_json::to_value(new)?;
+        let written = self.meta.cas(kind::VHOST, &new.name, version, &row).await;
+        if !matches!(written, Err(_) | Ok(None)) {
+            return written;
+        }
+        // It may be written all the same, and the answer got lost.
+        match self.meta.get_versioned(kind::VHOST, &new.name).await? {
+            Some((there, version)) if there["id"] == row["id"] && there["deleting"] == row["deleting"] => Ok(Some(version)),
+            _ => written,
+        }
+    }
+
+    /// The vhost with this id, once this node has it. It hears of it, as of all that's about a vhost, by the one who goes through that
+    /// vhost's changes, and by nobody beside.
+    async fn in_line(self: &Arc<Self>, name: &str, id: Option<String>) -> Result<Arc<VHost>> {
+        let until = tokio::time::Instant::now() + IN_LINE_WITHIN;
+        loop {
+            let has = |vh: &VHostInfo| vh.id.is_some() && (id.is_none() || vh.id == id);
+            if self.vhost_info(name).is_some_and(|vh| has(&vh))
+                && let Some(vh) = self.open_vhost(name).await
+                && has(&vh.info.read())
+            {
+                return Ok(vh);
+            }
+            if tokio::time::Instant::now() > until {
+                return Err(AmqpError::internal(format!("vhost '{name}' is there, but this node hasn't caught up with it yet")));
+            }
+            if !self.catch_up_with(name).await {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    /// Bring this node in line with a vhost's row. Whether that was done in time.
+    async fn catch_up_with(self: &Arc<Self>, name: &str) -> bool {
+        let (key, of) = ((kind::VHOST.to_string(), name.to_string()), Some(name.to_string()));
+        self.picture.miss(&key.0, &key.1, false);
+        self.take_changes(Vec::new());
+        let done = tokio::time::timeout(APPLIED_WITHIN, self.picture.at_rest(|w| !w.contains(&of))).await;
+        let done = done.is_ok() && !self.picture.waits_for(&key);
+        if !done {
+            self.learn_again(kind::VHOST, key.1);
+        }
+        done
+    }
+
+    /// A vhost as this node has it, loaded or not.
+    pub fn vhost_info(&self, name: &str) -> Option<VHostInfo> {
+        self.vhost(name).map(|vh| vh.info.read().clone()).or_else(|| self.asleep.read().get(name).cloned())
+    }
+
+    /// Change a vhost that's there, from what its row says now. It never makes one.
+    pub async fn change_vhost(self: &Arc<Self>, name: &str, change: impl Fn(&mut VHostInfo) + Send + Sync) -> Result<Arc<VHost>> {
+        let not_there = || AmqpError::not_found(format!("vhost '{name}'"));
+        for _ in 0..20 {
+            let Some((mut row, version)) = self.meta.get_versioned(kind::VHOST, name).await? else {
+                self.catch_up_with(name).await;
+                return Err(not_there());
+            };
+            let there: VHostInfo = serde_json::from_value(row.clone()).map_err(AmqpError::internal)?;
+            if there.deleting.is_some() {
+                return Err(being_deleted(name));
+            }
+            let mut info = there.clone();
+            change(&mut info);
+            let info = VHostInfo { name: there.name, id: there.id, made_by: there.made_by, made_at: there.made_at, deleting: None, ..info };
+            // (Fields that this version doesn't know stay.)
+            if let (Some(row), Value::Object(new)) = (row.as_object_mut(), serde_json::to_value(&info).map_err(AmqpError::internal)?) {
+                row.extend(new);
+            }
+            let written = self.meta.cas(kind::VHOST, name, Some(version), &row).await;
+            if matches!(written, Ok(None)) {
+                continue;
+            }
+            // (Also after an error: it may be written.)
+            self.catch_up_with(name).await;
+            written?;
+            return self.in_line(name, info.id).await;
+        }
+        Err(AmqpError::internal(format!("other nodes keep changing the vhost '{name}': try again")))
+    }
+
+    /// Delete a vhost and all that's in it.
+    pub async fn delete_vhost(self: &Arc<Self>, name: &str) -> Result<()> {
+        let (b, name) = (self.clone(), name.to_string());
+        // (It goes on if whoever asked for it doesn't wait.)
+        tokio::spawn(async move { b.delete_marked(&name, None).await }).await.map_err(AmqpError::internal)?
+    }
+
+    /// Delete a vhost: mark its row, so that nobody else begins to and nobody makes one of this name, and delete the row last. `began`:
+    /// go on with one that has been marked since then.
+    async fn delete_marked(self: &Arc<Self>, name: &str, began: Option<u64>) -> Result<()> {
+        let mut since = crate::now_ms();
+        let (info, version) = self.mark_deleted(name, began, since).await?;
+        let done = self.delete_all_of(name, info, version, &mut since).await;
+        if done.is_err() {
+            self.finish_deleting(name, since);
+        }
+        done
+    }
+
+    /// Mark a vhost as being deleted `since` then, if it's marked as `began` says. Its row as it is now, and that one's version.
+    async fn mark_deleted(self: &Arc<Self>, name: &str, began: Option<u64>, since: u64) -> Result<(VHostInfo, i64)> {
+        for _ in 0..20 {
+            let Some((mut row, version)) = self.meta.get_versioned(kind::VHOST, name).await? else {
+                self.catch_up_with(name).await;
+                return Err(AmqpError::not_found(format!("vhost '{name}'")));
+            };
+            if row["deleting"].as_u64() != began {
+                return Err(being_deleted(name));
+            }
+            row["deleting"] = since.into();
+            match self.meta.cas(kind::VHOST, name, Some(version), &row).await {
+                Ok(Some(version)) => {
+                    let info: VHostInfo = serde_json::from_value(row).map_err(AmqpError::internal)?;
+                    if let Some(vh) = self.vhost(name).filter(|vh| vh.info.read().id == info.id) {
+                        vh.info.write().deleting = info.deleting;
+                    }
+                    return Ok((info, version));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // If it's marked all the same, that's how this node hears of it and goes on.
+                    self.learn_again(kind::VHOST, name.into());
+                    return Err(e.into());
                 }
             }
         }
-        for (key, _) in m.list(kind::PARAMETER).await? {
-            if meta::split_key(&key).get(1) == Some(&name) {
-                m.delete(kind::PARAMETER, &key).await?;
+        Err(AmqpError::internal(format!("other nodes keep changing the vhost '{name}': try again")))
+    }
+
+    /// `since`: the mark as it is now. It's renewed for as long as this takes, and if somebody else has taken over, this ends.
+    async fn delete_all_of(self: &Arc<Self>, name: &str, info: VHostInfo, version: i64, since: &mut u64) -> Result<()> {
+        if !self.vhost_exists(name) {
+            // This node has never had it, or not any more.
+            self.asleep.write().insert(name.to_string(), info.clone());
+        }
+        let vh = self.open_vhost(name).await.filter(|vh| vh.info.read().id == info.id);
+        let vh = vh.ok_or_else(|| AmqpError::internal(format!("vhost '{name}' can't be opened to delete it")))?;
+        vh.info.write().deleting = Some(*since);
+        for c in self.connections().into_iter().filter(|c| c.vhost == name) {
+            c.request_close("vhost deleted");
+        }
+        {
+            let all = vh.destroy(version);
+            tokio::pin!(all);
+            while tokio::time::timeout(STILL_AT_IT, &mut all).await.is_err() {
+                let now = crate::now_ms();
+                self.mark_deleted(name, Some(*since), now).await?;
+                *since = now;
             }
         }
-        m.delete(kind::VHOST, name).await?;
-        self.permissions.write().retain(|(v, _), _| v != name);
-        self.topic_permissions.write().retain(|(v, _), _| v != name);
-        self.policies.write().retain(|p| p.vhost != name);
-        self.operator_policies.write().retain(|p| p.vhost != name);
-        self.parameters.write().retain(|(_, v, _), _| v != name);
-        self.emit(Event::VHostDeleted { vhost: name.into() });
+        loop {
+            // Written again: what clients have declared until now goes as well.
+            let now = crate::now_ms();
+            let (_, version) = self.mark_deleted(name, Some(*since), now).await?;
+            *since = now;
+            self.clear_rows(name, version).await?;
+            if self.meta.delete_at(kind::VHOST, name, version).await? {
+                break;
+            }
+        }
+        // This node lets go of it as every other does.
+        self.catch_up_with(name).await;
         Ok(())
     }
 
-    pub async fn set_vhost_limits(self: &Arc<Self>, name: &str, limits: HashMap<String, i64>) -> Result<()> {
-        let vh = self.open_vhost(name).await.ok_or_else(|| AmqpError::not_found(format!("vhost '{name}'")))?;
-        vh.info.write().limits = limits;
-        vh.refresh_limits();
-        let v = serde_json::to_value(&*vh.info.read()).map_err(AmqpError::internal)?;
-        self.meta.put(kind::VHOST, name, &v).await?;
+    /// Go on with a vhost that has been unfinished `since`, if nobody does by [`FINISHED_WITHIN`] from now: delete it.
+    fn finish_deleting(&self, name: &str, since: u64) {
+        let (me, name) = (self.me.clone(), name.to_string());
+        tokio::spawn(async move {
+            // (By this node's clock alone: another's may be wrong.)
+            tokio::time::sleep(FINISHED_WITHIN).await;
+            let Some(b) = me.upgrade().filter(|b| !b.picture.is_closed()) else { return };
+            match b.delete_marked(&name, Some(since)).await {
+                Ok(()) => info!(vhost = %name, "a vhost that was left half deleted, or half made, is deleted"),
+                // (It's done, or another node is at it.)
+                Err(e) if matches!(e.code, NOT_FOUND | RESOURCE_LOCKED) => {}
+                Err(e) => warn!(vhost = %name, error = %e, "a vhost that was left half deleted, or half made, can't be deleted yet"),
+            }
+        });
+    }
+
+    /// Delete a vhost's rows, but its own, that were written before `version`. (One of the same name that has been made since has
+    /// written its own after that.)
+    async fn clear_rows(&self, vhost: &str, version: i64) -> anyhow::Result<()> {
+        let m = &self.meta;
+        let mut rows = Vec::new();
+        let topology = [kind::EXCHANGE, kind::QUEUE, kind::BINDING, kind::PERMISSION, kind::TOPIC_PERMISSION, kind::POLICY, kind::OPERATOR_POLICY];
+        for k in topology.into_iter().chain([kind::WEBHOOK, kind::STREAM_OFFSET, kind::STREAM_PUBLISHER, kind::MQTT_RETAINED]) {
+            rows.extend(m.list_vhost(k, vhost).await?.into_iter().map(|(key, _)| (k, key)));
+        }
+        rows.extend(m.list(kind::PARAMETER).await?.into_iter().filter(|(key, _)| meta::split_key(key).get(1).is_some_and(|v| v == vhost)).map(|(key, _)| (kind::PARAMETER, key)));
+        rows.extend(m.list(kind::TOKEN).await?.into_iter().filter(|(_, t)| t["vhost"] == vhost).map(|(key, _)| (kind::TOKEN, key)));
+        for (k, key) in rows {
+            while let Some((_, at)) = m.get_versioned(k, &key).await?.filter(|(_, at)| *at < version) {
+                if m.delete_at(k, &key, at).await? {
+                    break;
+                }
+            }
+            if k == kind::WEBHOOK {
+                self.emit(Event::MetaChanged { kind: k.into(), key });
+            }
+        }
         Ok(())
+    }
+
+    /// Give every vhost from before there were ids one, once: they're all the operator's. One that comes without an id after that (a
+    /// node of an earlier version made it) gets one too, but nobody knows whose it is.
+    async fn give_ids(&self) -> anyhow::Result<()> {
+        if self.meta.get(kind::VHOST_IDS, GIVEN).await?.is_some() {
+            return Ok(());
+        }
+        for (name, row) in self.meta.list(kind::VHOST).await? {
+            if vhost::reads_like_an_id(&name) {
+                warn!(vhost = %name, "this vhost's name begins as ids do: it can be taken for one");
+            }
+            if row["id"].is_null() {
+                self.identified(&name).await?;
+            }
+        }
+        // (Several nodes may do this at once. Each row and this one are written once.)
+        self.meta.cas(kind::VHOST_IDS, GIVEN, None, &json!({ "at": crate::now_ms() })).await?;
+        Ok(())
+    }
+
+    /// A vhost's row, with an id: it's given one if it has none.
+    async fn identified(&self, name: &str) -> anyhow::Result<Option<Value>> {
+        for _ in 0..20 {
+            let Some((mut row, version)) = self.meta.get_versioned(kind::VHOST, name).await? else { return Ok(None) };
+            if !row["id"].is_null() {
+                return Ok(Some(row));
+            }
+            // (Asked after the row was read: one that was there before everybody had an id is the operator's.)
+            let from_before = self.meta.get(kind::VHOST_IDS, GIVEN).await?.is_none();
+            row["id"] = vhost::new_id().into();
+            row["made_by"] = from_before.then_some(vhost::OPERATOR).into();
+            if self.meta.cas(kind::VHOST, name, Some(version), &row).await?.is_some() {
+                return Ok(Some(row));
+            }
+        }
+        anyhow::bail!("other nodes keep changing the vhost '{name}'")
+    }
+
+    pub async fn set_vhost_limits(self: &Arc<Self>, name: &str, limits: HashMap<String, i64>) -> Result<()> {
+        self.change_vhost(name, |vh| vh.limits = limits.clone()).await.map(|_| ())
     }
 
     // ── users & permissions ──
@@ -799,7 +1113,7 @@ impl Broker {
     }
 
     pub async fn put_user(&self, user: User) -> anyhow::Result<()> {
-        self.meta.put(kind::USER, &user.name, &serde_json::to_value(&user)?).await?;
+        self.put_row(kind::USER, &user.name, &user).await?;
         self.users.write().insert(user.name.clone(), user);
         Ok(())
     }
@@ -856,7 +1170,7 @@ impl Broker {
     }
 
     pub async fn set_permission(&self, vhost: &str, user: &str, p: Permission) -> anyhow::Result<()> {
-        self.meta.put(kind::PERMISSION, &perm_key(vhost, user), &serde_json::to_value(&p)?).await?;
+        self.put_row(kind::PERMISSION, &perm_key(vhost, user), &p).await?;
         self.permissions.write().insert((vhost.into(), user.into()), p);
         Ok(())
     }
@@ -972,7 +1286,7 @@ impl Broker {
         policy::validate_definition(&p.definition, operator).map_err(AmqpError::precondition)?;
         regex::Regex::new(&p.pattern).map_err(|e| AmqpError::precondition(format!("invalid pattern: {e}")))?;
         let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
-        self.meta.put(k, &meta::key(&[&p.vhost, &p.name]), &serde_json::to_value(&p).map_err(AmqpError::internal)?).await?;
+        self.put_row(k, &meta::key(&[&p.vhost, &p.name]), &p).await?;
         {
             let list = if operator { &self.operator_policies } else { &self.policies };
             let mut l = list.write();
@@ -1104,6 +1418,11 @@ impl Broker {
         self.connections.read().values().filter(|c| c.user == user).count()
     }
 
+    /// Whose vhost `name` is: what is shared out between customers goes by it. It's asked once for each connection.
+    pub fn whose(&self, _name: &str) -> crate::Whose {
+        crate::Whose::Operators
+    }
+
     pub fn vhost_connections(&self, vhost: &str) -> usize {
         self.connections.read().values().filter(|c| c.vhost == vhost).count()
     }
@@ -1190,8 +1509,11 @@ impl Broker {
         let in_scope = |vh: &str| only_vhost.is_none_or(|x| x == vh);
         let m = &self.meta;
         let mut exchanges = Vec::new();
-        for (_, v) in m.list(kind::EXCHANGE).await? {
+        for (_, mut v) in m.list(kind::EXCHANGE).await? {
             if in_scope(v["vhost"].as_str().unwrap_or("")) {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("generation");
+                }
                 exchanges.push(v);
             }
         }
@@ -1269,7 +1591,13 @@ impl Broker {
     /// `queue-master-locator` are dropped from policies, which RabbitMQ 4 no longer has. Every
     /// skipped or changed item is in the report. Only metadata-store failures abort.
     pub async fn import_definitions_with(self: &Arc<Self>, defs: &Value, only_vhost: Option<&str>, opts: &ImportOptions) -> Result<ImportReport> {
-        let arr = |k: &str| defs.get(k).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        // (Nothing is put into a vhost that can't be made.)
+        let refused = |name: &str| vhost::reads_like_an_id(name) && !self.vhost_exists(name);
+        if let Some(vh) = only_vhost.filter(|vh| refused(vh)) {
+            return Err(AmqpError::precondition(format!("vhost name '{vh}' begins with 'vh_', as the ids of vhosts do")));
+        }
+        let of_refused = |v: &Value| only_vhost.is_none() && v["vhost"].as_str().is_some_and(refused);
+        let arr = |k: &str| -> Vec<Value> { defs.get(k).and_then(|v| v.as_array()).into_iter().flatten().filter(|v| !of_refused(v)).cloned().collect() };
         let vh_of = |v: &Value| only_vhost.map(String::from).unwrap_or_else(|| v["vhost"].as_str().unwrap_or("/").to_string());
         let ie = |e: anyhow::Error| AmqpError::internal(format!("{e:#}"));
         let mut report = ImportReport::default();
@@ -1299,6 +1627,10 @@ impl Broker {
         }
         for v in arr("vhosts") {
             let name = v["name"].as_str().unwrap_or("/").to_string();
+            if refused(&name) {
+                report.skip("vhost", None, &name, "a vhost's name can't begin with 'vh_', as the ids of vhosts do; what's in it is left out too");
+                continue;
+            }
             let md = v.get("metadata").cloned().unwrap_or(Value::Null);
             let info = VHostInfo {
                 name: name.clone(),
@@ -1307,13 +1639,14 @@ impl Broker {
                 default_queue_type: v["default_queue_type"].as_str().or(md["default_queue_type"].as_str()).map(String::from),
                 tracing: false,
                 limits: v.get("limits").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
+                ..Default::default()
             };
-            self.create_vhost(info).await.map_err(ie)?;
+            self.create_vhost(info).await?;
         }
         if let Some(vh) = only_vhost
             && !self.vhost_exists(vh)
         {
-            self.create_vhost(VHostInfo { name: vh.into(), ..Default::default() }).await.map_err(ie)?;
+            self.create_vhost(VHostInfo { name: vh.into(), ..Default::default() }).await?;
         }
         for p in arr("permissions") {
             let (vhost, user) = (vh_of(&p), p["user"].as_str().unwrap_or_default().to_string());
@@ -1487,7 +1820,7 @@ fn last_line(s: &str) -> &str {
 /// Something [`Broker::import_definitions`] left out or changed, and why.
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Skipped {
-    /// `user`, `permission`, `topic_permission`, `parameter`, `policy`, `exchange`, `queue`,
+    /// `user`, `vhost`, `permission`, `topic_permission`, `parameter`, `policy`, `exchange`, `queue`,
     /// `binding` (or, from migration, `shovel`).
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1542,12 +1875,12 @@ impl Broker {
         self.placement.read().clone()
     }
 
-    /// Apply what other nodes changed (kind and key, oldest first), and try again what failed
+    /// Apply what other nodes changed (oldest first; the rows are read when it's done), and try again what failed
     /// earlier. Each vhost's changes are gone through by themselves: none waits for another's. This doesn't wait for any.
-    pub fn take_changes(self: &Arc<Self>, new: Vec<(String, String)>) {
+    pub fn take_changes(self: &Arc<Self>, new: Vec<Change>) {
         // Kept until it's applied: whoever does that here may be gone before it's through.
-        for (kind, key) in &new {
-            self.picture.miss(kind, key, false);
+        for c in &new {
+            self.picture.note(&c.kind, &c.key, c.version.max(0) as u64, false);
         }
         for of in self.picture.start_on() {
             tokio::spawn(Work { b: self.clone(), of, at: None, ended: false }.run());
@@ -1555,8 +1888,14 @@ impl Broker {
         self.picture.passed();
     }
 
+    pub(crate) fn delayed_turn(&self, log: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.delayed_turns.lock();
+        turns.retain(|_, t| Arc::strong_count(t) > 1);
+        turns.entry(log.into()).or_default().clone()
+    }
+
     /// [`Broker::take_changes`], and wait until each was tried.
-    pub async fn apply_changes(self: &Arc<Self>, new: Vec<(String, String)>) {
+    pub async fn apply_changes(self: &Arc<Self>, new: Vec<Change>) {
         self.take_changes(new);
         self.picture.at_rest(|w| w.is_empty()).await;
     }
@@ -1588,6 +1927,7 @@ impl Broker {
 
     async fn apply(self: &Arc<Self>, kind_name: &str, key: &str, bindings: &mut Bindings) -> anyhow::Result<()> {
         let parts = meta::split_key(key);
+        let parts: Vec<&str> = parts.iter().map(|p| &**p).collect();
         let in_vhost = matches!(kind_name, kind::EXCHANGE | kind::QUEUE | kind::BINDING);
         if in_vhost
             && self.vhost(parts[0]).is_none()
@@ -1604,26 +1944,49 @@ impl Broker {
             Some(vh) => Some(vh.topo.lock().await),
             None => None,
         };
-        let current = self.picture.asks(self.meta.get(kind_name, key)).await?;
+        // (Whoever makes, wakes or suspends a vhost has it too: what's read here is not older than what they did.)
+        let _waking = if kind_name == kind::VHOST { Some(self.wake_lock(key).await) } else { None };
+        let mut current = self.picture.asks(self.meta.get(kind_name, key)).await?;
+        if kind_name == kind::VHOST && current.as_ref().is_some_and(|v| v["id"].is_null()) {
+            current = self.picture.asks(self.identified(key)).await?;
+        }
         match kind_name {
             kind::VHOST => match current {
                 Some(v) => {
                     let info: VHostInfo = serde_json::from_value(v)?;
-                    let name = info.name.clone();
-                    if let Some(vh) = self.vhost(&name) {
-                        *vh.info.write() = info;
-                        vh.refresh_limits();
-                    } else if self.asleep.read().contains_key(&name) || self.config.vhost_idle_suspend_ms > 0 {
-                        self.asleep.write().insert(name, info);
-                    } else {
-                        let _g = self.wake_lock(&name).await;
-                        if self.vhost(&name).is_none() {
-                            let vh = VHost::new(Arc::downgrade(self), info);
-                            self.recover_vhost(&vh).await?;
-                            self.vhosts.write().insert(name.clone(), vh);
-                            self.emit(Event::VHostCreated { vhost: name });
-                        }
+                    let had = self.vhost_info(key);
+                    if let Some(since) = info.deleting {
+                        self.finish_deleting(key, since);
                     }
+                    // (From none to an id it's still the same one.)
+                    if had.as_ref().is_some_and(|had| had.id.is_none() || had.id == info.id) {
+                        match self.vhost(key) {
+                            Some(vh) => {
+                                *vh.info.write() = info;
+                                vh.refresh_limits();
+                            }
+                            None => _ = self.asleep.write().insert(key.into(), info),
+                        }
+                        return Ok(());
+                    }
+                    // One that's unfinished is nobody's yet, or not any more.
+                    let unfinished = info.deleting.is_some();
+                    let sleeps = unfinished || self.config.vhost_idle_suspend_ms > 0;
+                    if had.is_some() {
+                        self.replaced(key, sleeps).await?;
+                    }
+                    if unfinished {
+                        return Ok(());
+                    }
+                    self.learn_rights(key).await?;
+                    if sleeps {
+                        self.asleep.write().insert(key.into(), info);
+                    } else {
+                        let vh = VHost::new(Arc::downgrade(self), info);
+                        self.recover_vhost(&vh).await?;
+                        self.vhosts.write().insert(key.into(), vh);
+                    }
+                    self.emit(Event::VHostCreated { vhost: key.into() });
                 }
                 None => {
                     self.asleep.write().remove(key);
@@ -1638,6 +2001,7 @@ impl Broker {
                                 p.forget(key, &q.meta.name);
                             }
                         }
+                        vh.forget_delayed();
                         self.permissions.write().retain(|(v, _), _| v != key);
                         self.topic_permissions.write().retain(|(v, _), _| v != key);
                         self.policies.write().retain(|p| p.vhost != key);
@@ -1721,16 +2085,20 @@ impl Broker {
                         let args = FieldTable::from_json(&v["arguments"]);
                         let kind = ExchangeKind::parse(v["type"].as_str().unwrap_or("direct"), &args)?;
                         let delayed = matches!(kind, ExchangeKind::Delayed(_));
+                        let generation = meta::generation_of(&v);
                         let bindings = bindings.of(self, &vh, |b| b.source == name).await?;
-                        if vh.exchange(name).is_none() {
+                        let other = vh.is_other_exchange(name, &kind, generation);
+                        if vh.exchange(name).is_none() || other {
                             let auto_delete = v["auto_delete"].as_bool().unwrap_or(false);
                             let internal = v["internal"].as_bool().unwrap_or(false);
                             vh.restore_exchange(Exchange::new(name, kind, true, auto_delete, internal, args));
                         }
                         // Those that came while the exchange wasn't here had nothing to hold on to.
                         bindings.into_iter().for_each(|b| vh.restore_binding(b));
-                        if delayed && !vh.has_delayed(name) {
-                            vh.restore_delayed(name).await?;
+                        if delayed {
+                            vh.start_delayed(name, true, generation);
+                        } else if other {
+                            vh.end_delayed(name);
                         }
                     }
                     None => vh.forget_exchange(name),
@@ -1790,6 +2158,81 @@ impl Broker {
         }
         Ok(())
     }
+}
+
+impl Broker {
+    /// The vhost of this name isn't the one any more that this node has: let go of all there is of that one. `sleeps`: the next one won't
+    /// be loaded now.
+    async fn replaced(&self, name: &str, sleeps: bool) -> anyhow::Result<()> {
+        // A queue that the new one has too takes over from the old one's as it's opened.
+        let rows = if sleeps { Vec::new() } else { self.picture.asks(self.meta.list_vhost(kind::QUEUE, name)).await? };
+        let stays = |queue: &str| rows.iter().any(|(key, _)| meta::split_key(key).get(1).is_some_and(|q| q == queue));
+        self.asleep.write().remove(name);
+        let had = self.vhosts.write().remove(name);
+        let Some(vh) = had else { return Ok(()) };
+        for c in self.connections().into_iter().filter(|c| c.vhost == name) {
+            c.request_close("vhost deleted");
+        }
+        for q in vh.queues() {
+            vh.forget_queue(&q.meta.name);
+            if !stays(&q.meta.name)
+                && let Some(p) = self.placement()
+            {
+                p.forget(name, &q.meta.name);
+            }
+        }
+        vh.forget_delayed();
+        self.emit(Event::VHostDeleted { vhost: name.into() });
+        Ok(())
+    }
+
+    /// Who may do what in a vhost, and its policies and parameters, as they're stored now, in place of what this node had for one of that
+    /// name. (Each row's change comes too, but maybe only after others: until then the last one's users could use this one.)
+    async fn learn_rights(&self, vhost: &str) -> anyhow::Result<()> {
+        let m = &self.meta;
+        let rows = async |k: &'static str| self.picture.asks(m.list_vhost(k, vhost)).await;
+        let of_user = |key: &str| meta::split_key(key).get(1).map(|u| (vhost.to_string(), u.to_string()));
+        let mut permissions = Vec::new();
+        for (key, v) in rows(kind::PERMISSION).await? {
+            permissions.extend(of_user(&key).map(|of| anyhow::Ok((of, serde_json::from_value(v)?))).transpose()?);
+        }
+        let mut topics = Vec::new();
+        for (key, v) in rows(kind::TOPIC_PERMISSION).await? {
+            topics.extend(of_user(&key).map(|of| anyhow::Ok((of, serde_json::from_value(v)?))).transpose()?);
+        }
+        let policies = async |k| rows(k).await?.into_iter().map(|(_, v)| Ok(serde_json::from_value(v)?)).collect::<anyhow::Result<Vec<Policy>>>();
+        let (users, operators) = (policies(kind::POLICY).await?, policies(kind::OPERATOR_POLICY).await?);
+        let all = self.picture.asks(m.list(kind::PARAMETER)).await?;
+        let parameters = all.into_iter().filter_map(|(key, v)| match &meta::split_key(&key)[..] {
+            [component, of, name] if of == vhost => Some(((component.to_string(), of.to_string(), name.to_string()), v)),
+            _ => None,
+        });
+        {
+            let mut all = self.permissions.write();
+            all.retain(|(v, _), _| v != vhost);
+            all.extend(permissions);
+        }
+        {
+            let mut all = self.topic_permissions.write();
+            all.retain(|(v, _), _| v != vhost);
+            all.extend(topics);
+        }
+        {
+            let mut all = self.parameters.write();
+            all.retain(|(_, v, _), _| v != vhost);
+            all.extend(parameters);
+        }
+        for (all, new) in [(&self.policies, users), (&self.operator_policies, operators)] {
+            let mut all = all.write();
+            all.retain(|p| p.vhost != vhost);
+            all.extend(new);
+        }
+        Ok(())
+    }
+}
+
+fn being_deleted(vhost: &str) -> AmqpError {
+    AmqpError::locked(format!("vhost '{vhost}' is being deleted"))
 }
 
 /// The bindings of vhosts, each vhost's read once: a node that hears of many queues would read them
@@ -1927,6 +2370,7 @@ mod tests {
                 {"vhost": "/", "name": "mirrored-ttl", "pattern": "^orders", "apply-to": "queues", "definition": {"ha-mode": "exactly", "ha-params": 2, "ha-sync-batch-size": 5, "queue-master-locator": "min-masters", "message-ttl": 60000}, "priority": 1},
                 {"vhost": "/", "name": "lookahead", "pattern": "^(?!amq\\.).*", "apply-to": "all", "definition": {"max-length": 10}, "priority": 0},
                 {"vhost": "/", "name": "plugin", "pattern": ".*", "apply-to": "all", "definition": {"some-plugin-key": 1}, "priority": 0},
+                {"vhost": "/", "name": "tries-on", "pattern": "^jobs", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1, "dead-letter-exchange": "dlx"}, "priority": 0},
             ],
             "exchanges": [
                 {"vhost": "/", "name": "orders.x", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
@@ -1962,6 +2406,7 @@ mod tests {
         assert!(vh.exchange("orders.x").is_some() && vh.queue("orders").is_some());
         assert!(vh.exchange("orders.x").unwrap().bindings().iter().any(|x| x.routing_key == "order.#"));
         assert_eq!(report.skipped.len(), 8, "{:#?}", report.skipped);
+        assert!(b.policies.read().iter().any(|p| p.name == "tries-on" && p.definition == json!({"delivery-limit": -1, "dead-letter-exchange": "dlx"})));
 
         // Parameters can be validated by the caller.
         let defs = json!({"parameters": [

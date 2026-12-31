@@ -268,6 +268,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         // A read region's replica asked to write: rolld's region layer asks the home instead.
         Error::Db(code_sql::Error::ReadOnly(_)) => (StatusCode::SERVICE_UNAVAILABLE, Some("region_read_only")),
         Error::Db(e) if e.is_unavailable() => (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
+        Error::Db(code_sql::Error::Unfit(_)) => (StatusCode::BAD_REQUEST, None),
         Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
     }
 }
@@ -278,7 +279,8 @@ impl IntoResponse for Error {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!("roll secrets: {self}");
         }
-        let mut body = json!({ "error": self.to_string() });
+        let said = if let Error::Db(code_sql::Error::Unfit(why)) = &self { why.to_string() } else { self.to_string() };
+        let mut body = json!({ "error": said });
         if let Some(c) = code {
             body["code"] = json!(c);
         }

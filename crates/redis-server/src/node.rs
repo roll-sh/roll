@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::{OnceCell, OwnedMutexGuard};
+use tokio::sync::OwnedMutexGuard;
 
 /// What a node needs to know to serve a database.
 #[derive(Clone, Debug)]
@@ -191,14 +191,12 @@ pub trait Tenure: Send + Sync + 'static {
     fn is_ending(&self) -> bool;
 }
 
-type Slot = Arc<OnceCell<Arc<Database>>>;
-
 pub struct Node {
     pub catalog: Arc<dyn Catalog>,
     /// Durability; without it databases live only in memory and are never unloaded.
     pub shipper: Option<Arc<Shipper>>,
     pub cfg: NodeConfig,
-    dbs: Mutex<HashMap<String, Slot>>,
+    dbs: Mutex<HashMap<String, Arc<Database>>>,
     followers: Mutex<HashMap<String, Arc<Follower>>>,
     idle_overrides: Mutex<HashMap<String, Duration>>,
     retention: Mutex<HashMap<String, Duration>>,
@@ -353,11 +351,11 @@ impl Node {
 
     /// Loaded databases.
     pub fn loaded(&self) -> Vec<Arc<Database>> {
-        self.dbs.lock().values().filter_map(|s| s.get().cloned()).collect()
+        self.dbs.lock().values().cloned().collect()
     }
 
     pub fn get_loaded(&self, id: &str) -> Option<Arc<Database>> {
-        self.dbs.lock().get(id).and_then(|s| s.get().cloned())
+        self.dbs.lock().get(id).cloned()
     }
 
     /// Whether `id` is loaded here but on its way to another node (it takes no new sessions).
@@ -371,7 +369,7 @@ impl Node {
             .into_iter()
             .filter(|d| {
                 let idle = overrides.get(&d.id).copied().unwrap_or(default);
-                d.connections.load(Ordering::SeqCst) == 0 && !idle.is_zero() && d.idle_ms() >= idle.as_millis() as u64
+                d.connections.load(Ordering::SeqCst) == 0 && !idle.is_zero() && d.idle_ms() >= idle.as_millis() as u64 && !crate::repl::psync::follows(d)
             })
             .map(|d| d.id.clone())
             .collect()
@@ -395,24 +393,14 @@ impl Node {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
-            let slot = self.dbs.lock().entry(spec.id.clone()).or_default().clone();
-            // The tenure a fresh load took, held once the database is in its slot.
-            let fresh: Mutex<Option<Box<dyn Tenure>>> = Mutex::new(None);
-            let db = slot
-                .get_or_try_init(|| async {
-                    let lock = self.transition_lock(&spec.id);
-                    let _g = lock.lock().await;
-                    if let Some(o) = self.owner.get() {
-                        let t = o.claim(&spec.id, spec.replica_of.as_deref()).await.map_err(anyhow::Error::from)?;
-                        *fresh.lock() = Some(t);
-                    }
-                    self.load(spec).await
-                })
-                .await?
-                .clone();
-            if let Some(t) = fresh.lock().take() {
-                self.hold(&db, t);
-            }
+            let db = match self.get_loaded(&spec.id) {
+                Some(db) => db,
+                None => {
+                    let turn = self.transition_lock(&spec.id).lock_owned().await;
+                    let Some(node) = self.me.upgrade() else { anyhow::bail!("this node is stopping") };
+                    persist::to_its_end(format!("loading redis database {}", spec.id), node.take(spec.clone(), turn)).await?
+                }
+            };
             if !db.closed.load(Ordering::SeqCst) {
                 return Ok(db);
             }
@@ -424,6 +412,24 @@ impl Node {
                 anyhow::bail!("database {} is closing; retry", spec.id);
             }
         }
+    }
+
+    /// Claims a database and loads it, unless somebody did while this waited for its turn. Runs to its end whatever becomes of the
+    /// caller.
+    async fn take(self: Arc<Self>, spec: DbSpec, _turn: OwnedMutexGuard<()>) -> anyhow::Result<Arc<Database>> {
+        if let Some(db) = self.get_loaded(&spec.id) {
+            return Ok(db);
+        }
+        let tenure = match self.owner.get() {
+            Some(o) => Some(o.claim(&spec.id, spec.replica_of.as_deref()).await.map_err(anyhow::Error::from)?),
+            None => None,
+        };
+        let db = self.load(&spec).await?;
+        self.dbs.lock().insert(spec.id.clone(), db.clone());
+        if let Some(t) = tenure {
+            self.hold(&db, t);
+        }
+        Ok(db)
     }
 
     /// Build a database from object storage and start shipping (or following) it.
@@ -444,8 +450,9 @@ impl Node {
             self.retention.lock().insert(spec.id.clone(), spec.history_retention);
             if let Some(primary) = &spec.replica_of {
                 let Some(shipper) = &self.shipper else { anyhow::bail!("replicas need object storage") };
-                persist::restore_at(&shipper.objects, primary, &db, persist::Until::LATEST, shipper.codec().as_deref()).await?;
+                let m = persist::restore_at(&shipper.objects, primary, &db, persist::Until::LATEST, shipper.codec().as_deref()).await?;
                 let f = Follower::with_codec(db.clone(), shipper.codec());
+                f.started_from(&m);
                 tokio::spawn(f.clone().tail_storage(shipper.objects.clone(), primary.clone(), self.replica_poll));
                 self.followers.lock().insert(spec.id.clone(), f);
                 db.start_cron();
@@ -528,6 +535,7 @@ impl Node {
                 tokio::time::sleep(Duration::from_millis(200 * tries)).await;
             }
         }
+        crate::repl::psync::stop_following(db);
         self.forget(&db.id);
         tracing::info!(db = db.id, "database handed over");
     }
@@ -548,6 +556,7 @@ impl Node {
         if let Some(shipper) = &self.shipper {
             shipper.abandon(&db);
         }
+        crate::repl::psync::stop_following(&db);
         self.followers.lock().remove(id);
         self.forget(id);
     }
@@ -609,6 +618,7 @@ impl Node {
             }
             shipper.detach(&db).await?;
         }
+        crate::repl::psync::stop_following(&db);
         drop(leaving);
         tracing::info!(db = id, "database unloaded");
         Ok(true)
@@ -702,6 +712,7 @@ impl Node {
                 restored_ms: Some(at_ms),
             }),
             end: m.end,
+            restored_ms: Some(at_ms),
             version: current.version.clone(),
             ..Default::default()
         };
@@ -730,6 +741,10 @@ impl Directory for Node {
             let full = req.password;
             let platform = spec.secrets.iter().any(|s| ct_eq(s.value.as_bytes(), secret) || ct_eq(s.value.as_bytes(), full));
             let is_default = user.as_deref().is_none_or(|u| u == "default");
+            // Who has shown the database's own credential waits for it as long as it takes.
+            if platform && is_default && let Some(p) = req.place {
+                p.signed_in();
+            }
             // Only known databases are loaded: a wrong token for an existing database still
             // wakes it, but that is needed to check tenant-defined ACL users anyway.
             loop {

@@ -93,13 +93,13 @@ impl Layer {
 
 /// Pages in order, `BLOCK_PAGES` to a block.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Section {
+pub(crate) struct Section {
     /// Runs of consecutive pages: the first page, and how many pages come before the run.
-    runs: Vec<(u32, u32)>,
-    pages: u32,
+    pub runs: Vec<(u32, u32)>,
+    pub pages: u32,
     /// Where each block ends in the object.
-    ends: Vec<u64>,
-    start: u64,
+    pub ends: Vec<u64>,
+    pub start: u64,
 }
 
 impl Section {
@@ -167,8 +167,8 @@ impl Section {
 /// block of a dense one.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Index {
-    leaf: Section,
-    inner: Section,
+    pub leaf: Section,
+    pub inner: Section,
 }
 
 impl Index {
@@ -220,7 +220,7 @@ impl Index {
         })
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut raw = Vec::new();
         self.leaf.encode(&mut raw);
         self.inner.encode(&mut raw);

@@ -152,7 +152,35 @@ async fn only_a_preview_is_looked_for_at_its_holder() {
         assert_eq!(traces(other, &token).await, wrong, "{other}");
         assert_eq!(call("GET", format!("{other}/errors/count")).await.0, 404, "{other}");
     }
+    let held: Vec<String> = n.owned().into_iter().map(|(k, _)| k).filter(|k| k.starts_with("preview:")).collect();
+    assert_eq!(held, [preview_key(&id)], "only the preview has a holder");
     assert_eq!(traces(&id, &token).await.0, 200);
     assert_eq!(traces(&id.replace('_', "%5F"), &token).await.0, 200);
     assert_eq!(call("GET", format!("{id}/errors/count")).await.0, 200);
+}
+
+/// The lease of a preview that's gone goes back once nothing uses it; one whose preview is there stays, however long it sleeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_gone_previews_lease_goes_back() {
+    use roll_cluster::Route;
+    let e = env(json!({ "enabled": true }));
+    let n = node(&MemoryStore::new(), "a");
+    assert!(eventually(Duration::from_secs(10), || n.nodes().len() == 1));
+    let _ = e.engine.cluster.set(n.clone());
+    e.code.open(change("chg_g", 5));
+    e.engine.pass().await.unwrap();
+    let there = preview_key(&e.engine.store.row_by_change("chg_g").unwrap().unwrap().id);
+    let gone = preview_key("pv_goneabcdefgh");
+    let Ok(Route::Local(used)) = n.route_async(&gone).await else { panic!("the only node") };
+    assert!(n.owns(&there) && n.owns(&gone));
+    e.engine.give_back_gone(Duration::ZERO).await;
+    assert!(n.owns(&gone), "something still uses it");
+    drop(used);
+    let odd = preview_key("a\0b");
+    assert!(matches!(n.route_async(&odd).await, Ok(Route::Local(_))));
+    e.engine.give_back_gone(Duration::from_secs(60)).await;
+    assert!(n.owns(&gone), "used a moment ago");
+    e.engine.give_back_gone(Duration::ZERO).await;
+    assert!(eventually(Duration::from_secs(5), || !n.owns(&gone) && !n.owns(&odd)), "nothing uses them");
+    assert!(n.owns(&there), "its preview is there");
 }

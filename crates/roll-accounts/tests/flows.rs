@@ -327,6 +327,9 @@ async fn a_mailed_link_signs_in_the_browser_that_asked_and_asks_any_other() {
     assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_link")), "{}", a.json);
     let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/verify", Some(json!({ "challenge": challenge, "code": code }))).await;
     assert_eq!(a.json["code"], "bad_code", "{}", a.json);
+    // So does one that no challenge can be (Postgres can't look for a NUL).
+    let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/verify", Some(json!({ "challenge": "chl_\0", "code": code }))).await;
+    assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_code")), "{}", a.json);
     // Another browser whose person says yes signs in; the code spends the link the same way.
     let (link, ..) = mail(&mut Browser::default()).await;
     let a = open(&mut other, &link, true).await;

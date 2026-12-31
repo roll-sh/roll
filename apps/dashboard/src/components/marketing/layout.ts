@@ -9,3 +9,5 @@ export const H2 = "text-4xl leading-[1.02] font-semibold tracking-[-0.05em] text
 
 /** The small mono label over a headline. */
 export const EYEBROW = "font-mono text-[11px] tracking-wide text-subtle uppercase";
+/** Out to the screen's edges: the product cards, the hero's window, the CI charts. Words stay on `WRAP`. */
+export const WIDE = "mx-auto w-full max-w-[116rem] px-5 sm:px-8 lg:px-12";

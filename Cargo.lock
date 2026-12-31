@@ -1833,6 +1833,9 @@ dependencies = [
 name = "budget"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http-body 1.1.0",
+ "http-body-util",
  "parking_lot",
  "rustix 1.1.5",
  "thiserror 2.0.21",
@@ -2237,6 +2240,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -2421,6 +2425,7 @@ dependencies = [
  "redis-server",
  "reqwest",
  "roll-billing",
+ "roll-cluster",
  "roll-crypto",
  "roll-fetch",
  "roll-keyring",
@@ -5283,6 +5288,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kept-formats"
+version = "0.1.0"
+
+[[package]]
 name = "keyed_priority_queue"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5304,6 +5313,7 @@ dependencies = [
  "crossbeam-skiplist",
  "futures",
  "hashbrown 0.16.1",
+ "kept-formats",
  "libc",
  "object_store",
  "parking_lot",
@@ -6138,6 +6148,8 @@ name = "mq-shovel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-rs",
+ "async-trait",
  "axum",
  "bytes",
  "futures-util",
@@ -6258,6 +6270,7 @@ dependencies = [
  "code-sql",
  "futures",
  "hex",
+ "kept-formats",
  "kv-store",
  "mysql-engine",
  "mysql-proto",
@@ -6296,6 +6309,7 @@ dependencies = [
  "budget",
  "bytes",
  "futures",
+ "kept-formats",
  "kv-store",
  "memchr",
  "mysql-parser",
@@ -6350,6 +6364,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
+ "kept-formats",
  "kv-store",
  "libc",
  "mimalloc",
@@ -6386,6 +6401,7 @@ dependencies = [
  "chrono-tz",
  "crc32fast",
  "flate2",
+ "kept-formats",
  "memchr",
  "miniz_oxide 0.9.1",
  "regex-automata",
@@ -6569,6 +6585,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-sign-in",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6662,6 +6679,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "reqwest",
+ "roll-sign-in",
  "roll-tls",
  "scylla",
  "serde",
@@ -7382,6 +7400,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "chrono",
  "code-sql",
@@ -8808,6 +8827,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-sign-in",
  "serde",
  "serde_json",
  "tempfile",
@@ -8873,6 +8893,7 @@ dependencies = [
  "redis-proto",
  "reqwest",
  "roll-net",
+ "roll-sign-in",
  "roll-tls",
  "serde",
  "serde_json",
@@ -9046,8 +9067,10 @@ dependencies = [
  "futures",
  "hex",
  "html5ever",
+ "http-body 1.1.0",
  "http-body-util",
  "ipnet",
+ "parking_lot",
  "percent-encoding",
  "reqwest",
  "roll-auth",
@@ -9337,6 +9360,7 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "ipnet",
+ "libc",
  "pg-proxy",
  "pg-storage",
  "rcgen",
@@ -9344,6 +9368,7 @@ dependencies = [
  "roll-crypto",
  "roll-dns-update",
  "roll-keyring",
+ "roll-sign-in",
  "roll-tls",
  "serde",
  "serde_json",
@@ -9442,6 +9467,7 @@ dependencies = [
  "apps-control",
  "axum",
  "base64 0.22.1",
+ "budget",
  "chrono",
  "code-control",
  "code-sql",
@@ -9475,7 +9501,10 @@ version = "0.1.0"
 name = "roll-net"
 version = "0.1.0"
 dependencies = [
+ "hickory-resolver",
+ "parking_lot",
  "reqwest",
+ "serde_json",
  "tokio",
  "url",
 ]
@@ -9512,6 +9541,7 @@ name = "roll-oidc"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "budget",
  "roll-crypto",
  "serde_json",
  "tracing",
@@ -9719,6 +9749,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-sign-in"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "roll-tls"
 version = "0.1.0"
 dependencies = [
@@ -9870,6 +9908,7 @@ dependencies = [
  "roll-seal",
  "roll-secrets",
  "roll-secrets-wrap",
+ "roll-sign-in",
  "roll-tls",
  "roll-uploads",
  "roll-workspace",
@@ -10923,6 +10962,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "clap",
  "flate2",
@@ -11525,6 +11565,7 @@ dependencies = [
  "code-sql",
  "futures",
  "hex",
+ "kept-formats",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -11589,6 +11630,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "futures",
+ "kept-formats",
  "libc",
  "lz4_flex 0.11.6",
  "object_store",
@@ -11760,6 +11802,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "code-sql",
  "futures",
@@ -11776,6 +11819,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-sign-in",
  "roll-tls",
  "rustls-pemfile",
  "serde",
@@ -12073,6 +12117,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "code-sql",
+ "kept-formats",
  "parking_lot",
  "pg-storage",
  "roll-auth",
@@ -12096,6 +12141,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
+ "kept-formats",
  "object_store",
  "parking_lot",
  "pg-storage",

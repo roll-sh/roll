@@ -8,22 +8,25 @@
 //! When the stream moves the connection closes (after a moment, on a handoff) and the client
 //! reconnects to the same hostname, which reaches the new owner.
 //!
-//! Until a connection has its stream it may name only small requests ([`sign_in::MAX_FRAME`]) and
-//! has a limited time; how many may be at that point is limited too (`sign_in.rs`).
+//! Until a connection has its stream it may name only small requests ([`SIGN_IN_FRAME`]) and
+//! has a limited time; how many may be at that point is limited too (`roll_sign_in`).
 
 use crate::auth;
 use crate::broker::{Broker, Stream};
 use crate::fleet::{Hop, Io, Lease, Reached, Routed};
 use crate::handlers::{self, Handled, Reply};
 use crate::open::{Cut, Opened};
-use crate::sign_in::{self, SigningIn};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader, ResponseKind};
 use kafka_protocol::protocol::{Decodable, Encodable};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use roll_sign_in::SigningIn;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -108,7 +111,7 @@ pub async fn serve_on(broker: Arc<Broker>, listener: TcpListener) -> anyhow::Res
         tokio::spawn(async move {
             match tls {
                 Some(acceptor) => {
-                    let signing_in = b.sign_ins.enter(&b.config, peer.ip(), b.config.sign_in_timeout);
+                    let signing_in = b.sign_ins.enter(peer.ip(), b.config.sign_in_timeout);
                     match signing_in.during(acceptor.accept(sock)).await {
                         Some(Ok(s)) => {
                             let entry = default_stream(&b).map_or(Entry::New(signing_in), Entry::Open);
@@ -133,7 +136,7 @@ pub async fn serve_connection<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tl
             // Whoever did the TLS handshake gave it a time of its own: a third of the whole.
             let time = b.config.sign_in_timeout;
             let time = if tls { time * 2 / 3 } else { time };
-            Entry::New(b.sign_ins.enter(&b.config, peer.ip(), time))
+            Entry::New(b.sign_ins.enter(peer.ip(), time))
         }
     };
     run(b, io, peer, tls, advertised, entry).await
@@ -178,6 +181,9 @@ async fn read_frame(r: &mut (impl AsyncRead + Unpin), len: usize) -> std::io::Re
     Ok(buf.into())
 }
 
+/// The largest request before a connection has signed in: Apache Kafka's default
+/// `sasl.server.max.receive.size`.
+pub const SIGN_IN_FRAME: usize = 512 * 1024;
 const FIRST_READ: usize = 64 * 1024;
 
 /// Returns when the client closed its connection, if it said nothing before that which nobody has read yet. (Not in the
@@ -194,7 +200,8 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     let (r, w) = tokio::io::split(io);
     let mut reader = BufReader::with_capacity(64 * 1024, r);
     let (tx, rx) = mpsc::channel::<Out>(b.config.max_in_flight.max(1));
-    let mut writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, w), rx));
+    let taken = Arc::new(Taken::default());
+    let mut writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, Counted(w, taken.clone())), rx));
     let was_spliced = matches!(entry, Entry::Spliced(..));
     let (stream, principal, mut signing_in) = match entry {
         Entry::Open(s) => (Some(s), None, None),
@@ -223,15 +230,17 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     // Resolves once this node no longer serves the stream: what's still unanswered then won't be.
     let mut over: BoxFuture<'static, ()> = Box::pin(std::future::pending());
     let mut moving = false;
-    // Held by every produce that has no answer yet.
-    let produces = Arc::new(());
+    // Held by every produce whose answer isn't known yet, and by every one whose answer isn't written yet.
+    let (unknown, unwritten) = (Arc::new(()), Arc::new(()));
+    // An answer that found no place in the queue before the stream began to move.
+    let mut last = None;
     loop {
         let max = match session.stream {
             Some(_) => {
                 signing_in = None;
                 b.config.max_request_bytes
             }
-            None => b.config.max_request_bytes.min(sign_in::MAX_FRAME),
+            None => b.config.max_request_bytes.min(SIGN_IN_FRAME),
         };
         let len = tokio::select! {
             biased;
@@ -250,7 +259,15 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
             debug!(%peer, len, "rejecting frame size");
             break;
         }
-        let raw = match cut.or(in_time(&signing_in, read_frame(&mut reader, len))).await {
+        let raw = tokio::select! {
+            r = cut.or(in_time(&signing_in, read_frame(&mut reader, len))) => r,
+            // Half a request isn't done.
+            _ = &mut leaving => {
+                moving = true;
+                break;
+            }
+        };
+        let raw = match raw {
             Some(Some(Ok(raw))) => raw,
             Some(_) => break,
             None => return writer.abort(),
@@ -293,10 +310,19 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                 // Answer at v0 with what we support so the client can pick a version.
                 let resp = handlers::api_versions_unsupported();
                 let out = Out::Response { correlation_id, api, version: 0, body: Body::Now(resp), _until: None };
-                match cut.or(in_time(&signing_in, tx.send(out))).await {
-                    Some(Some(Ok(()))) => continue,
-                    Some(_) => break,
-                    None => return writer.abort(),
+                tokio::select! {
+                    r = cut.or(in_time(&signing_in, tx.reserve())) => match r {
+                        Some(Some(Ok(place))) => {
+                            place.send(out);
+                            continue;
+                        }
+                        Some(_) => break,
+                        None => return writer.abort(),
+                    },
+                    _ = &mut leaving => {
+                        (moving, last) = (true, Some(out));
+                        break;
+                    }
                 }
             }
             debug!(%peer, ?api, version, "unsupported version; closing");
@@ -346,7 +372,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     first.put_u32(len as u32);
                     first.put_slice(&raw);
                     first.put_slice(reader.buffer());
-                    let mut io = reader.into_inner().unsplit(w.into_inner());
+                    let mut io = reader.into_inner().unsplit(w.into_inner().0);
                     debug!(%peer, stream = %stream.id, to = %node.id, "splicing the connection to the stream's owner");
                     // From the first byte on the connection is this owner's: when that fails it closes, and nothing is sent to another.
                     let spliced = async {
@@ -389,45 +415,137 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         let out = match reply {
             Reply::Now(r) | Reply::Last(r) => Out::Response { correlation_id, api, version, body: Body::Now(r), _until: None },
             Reply::Later(f) => {
-                let _until = (api == ApiKey::Produce).then(|| produces.clone());
-                Out::Response { correlation_id, api, version, body: Body::Later(tokio::spawn(f)), _until }
+                let produce = api == ApiKey::Produce;
+                let until = produce.then(|| unknown.clone());
+                let answer = tokio::spawn(async move {
+                    let answer = f.await;
+                    drop(until);
+                    answer
+                });
+                Out::Response { correlation_id, api, version, body: Body::Later(answer), _until: produce.then(|| unwritten.clone()) }
             }
             Reply::None => continue,
             Reply::Close => Out::Close,
         };
-        match cut.or(in_time(&signing_in, tx.send(out))).await {
-            Some(Some(Ok(()))) if !close => {}
-            Some(_) => break,
-            None => return writer.abort(),
+        tokio::select! {
+            r = cut.or(in_time(&signing_in, tx.reserve())) => match r {
+                Some(Some(Ok(place))) => place.send(out),
+                Some(_) => break,
+                None => return writer.abort(),
+            },
+            // As many as may wait do already.
+            _ = &mut leaving => {
+                (moving, last) = (true, Some(out));
+                break;
+            }
+        }
+        if close {
+            break;
         }
         if throttle_ms > 0 {
             // KIP-219: the response carries the throttle time; stop reading for that long.
-            let _ = cut.or(tokio::time::sleep(Duration::from_millis(throttle_ms as u64))).await;
+            tokio::select! {
+                _ = cut.or(tokio::time::sleep(Duration::from_millis(throttle_ms as u64))) => {}
+                _ = &mut leaving => {
+                    moving = true;
+                    break;
+                }
+            }
         }
     }
-    drop(tx);
+    match last {
+        // (Ends with the writer.)
+        Some(out) => drop(tokio::spawn(async move { tx.send(out).await })),
+        None => drop(tx),
+    }
     // What was answered still goes out, but nobody who never signed in is waited for past their
     // time, and nobody whose key was deleted at all. When the stream moves, requests that may wait for
     // anything (a group's other members, say) hold up neither the move nor what the client has sent
     // since, which nobody reads any more: it asks the next owner. A produce is waited for as long as the
-    // stream is here: a producer that isn't idempotent writes twice if it isn't answered.
+    // stream is here: a producer that isn't idempotent writes twice if it isn't answered. Once its answer
+    // is known the stream's other clients don't wait long for this one to take it.
     let waited = async {
+        if !moving {
+            // Its client's side ended before, and the stream may move yet.
+            (&mut leaving).await;
+        }
         tokio::time::sleep(LEAVES_WITHIN).await;
-        while Arc::strong_count(&produces) > 1 {
+        while Arc::strong_count(&unknown) > 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let _ = tokio::time::timeout(WRITTEN_WITHIN, taken.all_of(&unwritten)).await;
     };
-    let answered = tokio::select! {
-        r = cut.or(in_time(&signing_in, &mut writer)) => matches!(r, Some(Some(_))),
-        () = &mut over => false,
-        () = waited, if moving => false,
-    };
-    if !answered {
-        writer.abort();
+    let (mut answered, mut late) = (false, false);
+    tokio::select! {
+        r = cut.or(in_time(&signing_in, &mut writer)) => answered = matches!(r, Some(Some(_))),
+        () = &mut over => {}
+        () = waited => late = Arc::strong_count(&unwritten) > 1,
     }
     // Requests in flight are answered before the lease's guard goes (a handoff waits for it).
     drop(session);
+    if late {
+        // Its client is slow, or takes nothing. It has a while more, and the stream doesn't wait for that.
+        let _ = cut.or(tokio::time::timeout(LAST_GOODBYE, taken.all_of(&unwritten))).await;
+    }
+    if !answered {
+        writer.abort();
+    }
 }
+
+/// What a client takes of its answers.
+#[derive(Default)]
+struct Taken {
+    bytes: AtomicU64,
+    /// Something waits for the client to take it.
+    waits: AtomicBool,
+}
+
+impl Taken {
+    /// Resolves once nothing is `unwritten` any more, or an answer has waited for the client for [`GOODBYE`] and it took
+    /// nothing at all meanwhile.
+    async fn all_of(&self, unwritten: &Arc<()>) {
+        let (mut had, mut since) = (self.bytes.load(Relaxed), tokio::time::Instant::now());
+        while Arc::strong_count(unwritten) > 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let has = self.bytes.load(Relaxed);
+            if has != had || !self.waits.load(Relaxed) {
+                (had, since) = (has, tokio::time::Instant::now());
+            } else if since.elapsed() >= GOODBYE {
+                return;
+            }
+        }
+    }
+}
+
+struct Counted<W>(W, Arc<Taken>);
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Counted<W> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.0).poll_write(cx, b);
+        self.1.waits.store(r.is_pending(), Relaxed);
+        if let Poll::Ready(Ok(n)) = &r {
+            self.1.bytes.fetch_add(*n as u64, Relaxed);
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let r = Pin::new(&mut self.0).poll_flush(cx);
+        self.1.waits.store(r.is_pending(), Relaxed);
+        r
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// So long a stream that moves waits for a client to take the answers of its produces,
+const WRITTEN_WITHIN: Duration = Duration::from_secs(5);
+/// and only so long if it takes nothing at all.
+const GOODBYE: Duration = Duration::from_secs(1);
+/// And so long it may still take some of them after that.
+const LAST_GOODBYE: Duration = Duration::from_secs(30);
 
 /// How long a connection stays for its answers when its stream moves to another node. (Longer for a
 /// produce.)
@@ -459,6 +577,8 @@ fn leave_when_moving(b: &Arc<Broker>, lease: &Lease) -> BoxFuture<'static, ()> {
 }
 
 async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Receiver<Out>) -> Option<BufWriter<W>> {
+    // Of a produce whose answer is encoded and not written yet.
+    let mut has = None;
     let mut buf = BytesMut::with_capacity(64 * 1024);
     let mut detach = false;
     while let Some(out) = rx.recv().await {
@@ -482,6 +602,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Re
                                 return None;
                             }
                             buf.clear();
+                            has = None;
                         }
                         match h.await {
                             Ok(r) => r,
@@ -492,6 +613,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Re
                         }
                     }
                 };
+                has = _until.or(has);
                 if let Err(e) = encode_response(&mut buf, correlation_id, api, version, &resp) {
                     warn!(error = %e, ?api, version, "encoding response");
                     break;
@@ -504,6 +626,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Re
                 return None;
             }
             buf.clear();
+            has = None;
         }
     }
     if !buf.is_empty() && w.write_all(&buf).await.is_err() {

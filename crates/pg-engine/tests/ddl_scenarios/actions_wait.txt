@@ -1183,3 +1183,80 @@ s1: BEGIN
 s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
 s2: DELETE FROM tp WHERE id = 1 AND v @> 15
 s1: COMMIT
+== key: MERGE changes the key a new row refers to
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET a = v
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE changes another column than the key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET id = id
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE deletes the row a new row refers to
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN DELETE
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE changes the key, the new row taken back
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET a = v
+s1: ROLLBACK
+F: SELECT * FROM k ORDER BY id
+== key: UPDATE changes a generated key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,NULL,2)
+s2: UPDATE k SET x = 9 WHERE id = 1
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE changes a generated key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,NULL,2)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET x = v
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: ON CONFLICT changes a generated key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,NULL,2)
+s2: INSERT INTO k(id, x) VALUES (1,9) ON CONFLICT (id) DO UPDATE SET x = 9
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: ON CONFLICT whose trigger changes the key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5); CREATE FUNCTION kf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 7; RETURN NEW; END'; CREATE TRIGGER kt BEFORE UPDATE ON k FOR EACH ROW EXECUTE FUNCTION kf()
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: INSERT INTO k(id, x) VALUES (1,9) ON CONFLICT (id) DO UPDATE SET x = 9
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE whose trigger changes the key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5); CREATE FUNCTION kf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 7; RETURN NEW; END'; CREATE TRIGGER kt BEFORE UPDATE ON k FOR EACH ROW EXECUTE FUNCTION kf()
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET x = v
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE changes a partition's key
+s0: CREATE TABLE k(id int, a int, x int, UNIQUE (id, a)) PARTITION BY LIST (id); CREATE TABLE k1 PARTITION OF k FOR VALUES IN (1); CREATE TABLE k2 PARTITION OF k DEFAULT; INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int, amount int, FOREIGN KEY (id, r) REFERENCES k (id, a)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET a = v
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id
+== key: MERGE moves the row to another partition
+s0: CREATE TABLE k(id int, a int, x int, UNIQUE (id, a)) PARTITION BY LIST (id); CREATE TABLE k1 PARTITION OF k FOR VALUES IN (1); CREATE TABLE k2 PARTITION OF k DEFAULT; INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int, amount int, FOREIGN KEY (id, r) REFERENCES k (id, a)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+s1: BEGIN
+s1: INSERT INTO c VALUES (1,1,NULL)
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET id = 2
+s1: COMMIT
+F: SELECT * FROM k ORDER BY id

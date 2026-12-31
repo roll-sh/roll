@@ -48,6 +48,11 @@ impl Shared {
         Shared { dir, db, log: Default::default(), storage: Arc::default() }
     }
 
+    /// With its catalog in `db`.
+    pub fn on(db: code_sql::Db) -> Shared {
+        Shared { dir: tempfile::tempdir().unwrap(), db, log: Default::default(), storage: Arc::default() }
+    }
+
     /// One whose databases write their memory out soon.
     pub async fn node_that_flushes(&self, name: &str, memtable_bytes: usize) -> Node {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();

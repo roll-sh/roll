@@ -13,141 +13,25 @@
 #[path = "../../tenant-log/tests/common/mod.rs"]
 mod bucket;
 mod common;
+mod world;
 
-use bucket::{Bucket, Faults};
-use common::{Node, Shared};
-use kv_store::StoreOptions;
+use bucket::Faults;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Error};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
-use roll_edge::splice::{Handlers, Signer, router};
+use roll_cluster::Cluster;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tenant_control::Engine as _;
-use tokio::runtime::Runtime;
 use tokio::time::{sleep, timeout};
+use world::*;
 
 /// As in rolld: what a statement takes while it is bound is counted, and bounded.
 #[global_allocator]
 static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
-
-const SECRET: &str = "mysql nodes test secret";
-const MS: Duration = Duration::from_millis(1);
-/// What statements and transactions get when their database moves: as on a real node, more than is
-/// between a lease that ran out and its next holder.
-const GRACE: Duration = Duration::from_millis(3000);
-
-/// What all nodes share.
-struct World {
-    shared: Shared,
-    leases: MemoryStore,
-    bucket: Arc<Bucket>,
-    /// How long a lease that is handed over waits for its database.
-    waits: Duration,
-}
-
-struct Machine {
-    /// Taken when it ends.
-    runtime: Option<Runtime>,
-    node: Arc<Node>,
-    cluster: Arc<Cluster>,
-    bucket: Arc<Bucket>,
-}
-
-impl World {
-    fn new(name: &str, seed: u64, faults: Faults) -> Arc<World> {
-        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults), waits: MS * 1500 })
-    }
-
-    /// As with real nodes, where a lease waits for longer than statements and transactions may go on.
-    fn patient(name: &str, seed: u64, faults: Faults) -> Arc<World> {
-        Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(World::new(name, seed, faults)).unwrap() })
-    }
-
-    async fn start(self: &Arc<Self>, name: &str) -> Machine {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let (w, bucket) = (self.clone(), self.bucket.another());
-        let (objects, node_name) = (bucket.objects(), name.to_string());
-        let started = runtime.spawn(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let (backend, mut cfg) = (Box::new(Memory::new(w.leases.clone())), ClusterConfig::for_tests(node_name.clone(), url, SECRET.as_bytes().to_vec()));
-            cfg.handoff_timeout = w.waits;
-            let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
-            // Written out often, so that takeovers meet flushes and merges.
-            let options = StoreOptions { memtable_bytes: 32 << 10, ..Default::default() };
-            let node = w.shared.node_on(&node_name, Some(cluster.clone()), objects, options, GRACE).await;
-            let handlers = Handlers::default();
-            handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
-            let internal = mysql_control::api::router(node.mysql.clone())
-                .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
-                .merge(router(Signer::new(SECRET).unwrap(), handlers));
-            tokio::spawn(async move { axum::serve(listener, internal).await });
-            (Arc::new(node), cluster)
-        });
-        let (node, cluster) = started.await.unwrap();
-        Machine { runtime: Some(runtime), node, cluster, bucket }
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        if let Some(r) = self.runtime.take() {
-            r.shutdown_background();
-        }
-    }
-}
-
-impl Machine {
-    /// Run `f` as this machine would.
-    async fn run<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
-        self.runtime.as_ref().expect("it runs").spawn(f).await.unwrap()
-    }
-
-    /// A new database, made on this machine: its id and URL. (Object storage may refuse something.)
-    async fn create(&self, name: &str) -> (String, String) {
-        let (node, name) = (self.node.clone(), name.to_string());
-        let made = async move {
-            for _ in 0..5 {
-                let (status, d) = node.call("POST", "/v1/mysql/databases", serde_json::json!({ "name": name })).await;
-                if status.is_success() {
-                    return (d["id"].as_str().unwrap().into(), d["user"]["url"].as_str().unwrap().into());
-                }
-            }
-            panic!("a database can't be made");
-        };
-        self.run(made).await
-    }
-
-    fn has(&self, id: &str) -> bool {
-        self.cluster.owns(&lease(id))
-    }
-
-    /// The process is gone, in the middle of whatever it did.
-    fn die(self) {
-        self.bucket.die();
-        self.cluster.fault_kill();
-    }
-
-    /// The process is asked to stop.
-    async fn leave(self) {
-        let (node, cluster) = (self.node.clone(), self.cluster.clone());
-        let left = self.run(async move {
-            cluster.drain(MS * 5000).await;
-            node.front.shutdown().await;
-            node.mysql.control.log.flush().await.unwrap();
-        });
-        timeout(MS * 30_000, left).await.expect("a node that is asked to stop does");
-    }
-}
-
-fn lease(id: &str) -> String {
-    format!("mysql:db:{id}")
-}
 
 /// All of a node's cluster layer stands still, as when its machine is suspended, or goes on. (A release build can't, and
 /// there only what renews leases does: what ends them goes on.)
@@ -158,21 +42,6 @@ fn suspend(c: &Cluster, on: bool) {
     c.fault_freeze(on);
 }
 
-/// Which of `all` has database `id`, once it's where it stays: made on one node, it may belong on
-/// another.
-async fn owner(all: &[Machine], id: &str) -> usize {
-    let found = async {
-        loop {
-            let home = |m: &Machine| m.cluster.preferred(&lease(id)).is_some_and(|n| n.id == m.cluster.node_id());
-            if let Some(n) = all.iter().position(|m| m.has(id) && home(m)) {
-                return n;
-            }
-            sleep(MS * 10).await;
-        }
-    };
-    timeout(MS * 10_000, found).await.expect("some node has it")
-}
-
 fn code(e: &Error) -> Option<u16> {
     match e {
         Error::Server(e) => Some(e.code),
@@ -181,50 +50,6 @@ fn code(e: &Error) -> Option<u16> {
 }
 
 // -- one thing at a time
-
-/// Run what a test begins with, until all of it is done: the machine may stand still, and object storage refuse
-/// something. (So it must be fit to run twice.)
-async fn set_up(m: &Machine, url: &str, all: &[&str]) {
-    let began = Instant::now();
-    loop {
-        let r = async {
-            let mut c = m.node.connect(url).await?;
-            for sql in all {
-                c.query_drop(*sql).await?;
-            }
-            Ok::<_, Error>(())
-        };
-        let Err(e) = r.await else { return };
-        assert!(began.elapsed() < MS * 40_000, "{e}");
-        sleep(MS * 50).await;
-    }
-}
-
-async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
-    pair_in(World::new(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
-}
-
-async fn patient_pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
-    pair_in(World::patient(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
-}
-
-async fn pair_in(w: Arc<World>) -> (Arc<World>, Vec<Machine>, String, String) {
-    let all = vec![w.start("node-a").await, w.start("node-b").await];
-    // (One that knows of no other takes every database for its own, and hands half of them over when it does.)
-    let meet = async {
-        while all.iter().any(|m| m.cluster.nodes().len() < all.len()) {
-            sleep(MS * 10).await;
-        }
-    };
-    timeout(MS * 15_000, meet).await.expect("they find each other");
-    let (id, url) = all[0].create("d").await;
-    set_up(&all[0], &url, &["CREATE TABLE IF NOT EXISTS t (a INT PRIMARY KEY)"]).await;
-    (w, all, id, url)
-}
-
-async fn rows(c: &mut Conn) -> Vec<i64> {
-    c.query("SELECT a FROM t ORDER BY a").await.unwrap()
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transaction_that_is_open_when_its_database_moves() {
@@ -287,39 +112,28 @@ async fn who_waits_for_a_database_of_a_node_that_leaves_is_answered() {
     drop(held);
 }
 
-/// Clients ask something ten times a second, directly at a node that goes. Each of its connections ends, but while nobody waits for
-/// anything on it: a command that was sent before that has its answer. (rv-wire's)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn who_asks_while_a_node_goes_is_answered() {
-    let (_w, mut all, id, url) = patient_pair("mysql_asks_going").await;
+/// A command that comes by a node waits for a lock, and the node stops. It has as long as nodes give (10 seconds, as real ones do): the
+/// database's own node doesn't take the other for gone, though it has nothing more to do than carry this. (rv-wire's)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_waits_by_a_node_that_goes_is_answered() {
+    let patient = World::patient("mysql_waits_going", 1, Faults { latency: MS * 5, ..Default::default() });
+    let (_w, mut all, id, url) = pair_in(Arc::new(World { grace: MS * 10_000, ..Arc::into_inner(patient).unwrap() })).await;
     let at = owner(&all, &id).await;
-    let mut clients = Vec::new();
-    for n in 0..40 {
-        clients.push((n, all[at].node.connect(&url).await.unwrap()));
-    }
-    let leaves = all.remove(at);
-    let asks = clients.into_iter().map(|(n, mut c)| async move {
-        let (mut rng, mut stored) = (StdRng::seed_from_u64(n as u64), Vec::new());
-        for row in n * 10_000.. {
-            let asked = Instant::now();
-            if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
-                // (A connection that had ended before says so at once, which on a busy machine took up to 18 ms.)
-                let lost = asked.elapsed() > MS * 40 && !e.to_string().contains("1053");
-                return (stored, lost.then_some((Instant::now(), row, e.to_string())));
-            }
-            stored.push(row);
-            sleep(MS * rng.gen_range(50..150)).await;
-        }
-        (stored, None)
-    });
-    let began = Instant::now();
-    let (of, ()) = tokio::join!(futures::future::join_all(asks), leaves.leave());
-    let there: BTreeSet<i64> = rows(&mut all[0].node.connect(&url).await.unwrap()).await.into_iter().collect();
-    assert!(of.iter().flat_map(|o| &o.0).all(|row| there.contains(row)), "an acknowledged row is lost");
-    let lost: Vec<_> = of.iter().filter_map(|o| o.1.as_ref()).map(|(at, row, e)| format!("after {:.1?}, stored: {}: {e}", at.duration_since(began), there.contains(row))).collect();
-    println!("ASKS {} of 40 had no answer: {lost:#?}", lost.len());
-    // (At the end of its time a node can't wait for the last.)
-    assert!(lost.len() <= 4, "{} of 40 had no answer: {lost:#?}", lost.len());
+    let mut holds = all[at].node.connect(&url).await.unwrap();
+    holds.query_drop("BEGIN").await.unwrap();
+    holds.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    let mut asks = all[1 - at].node.connect(&url).await.unwrap();
+    asks.query_drop("DO 1").await.unwrap();
+    let goes = all.remove(1 - at);
+    let asks = tokio::spawn(async move { asks.query_drop("INSERT INTO t VALUES (1)").await });
+    let frees = async {
+        // (One that is missed among the nodes is given up after some 4 seconds here.)
+        sleep(MS * 6000).await;
+        holds.query_drop("ROLLBACK").await.unwrap();
+    };
+    tokio::join!(goes.leave(), frees);
+    asks.await.unwrap().unwrap();
+    assert_eq!(rows(&mut holds).await, [1]);
 }
 
 /// A database is to move, and a transaction holds that up: until it does, whoever logs in by another node is served
@@ -607,7 +421,8 @@ async fn a_locking_read_that_fails_has_told_no_rows() {
         let mut told = BTreeMap::<String, u32>::new();
         for r in reads {
             let r: Result<i32, (i32, String)> = timeout(MS * 15_000, r).await.expect("an answer").unwrap();
-            if !matches!(r, Err((0, _))) {
+            // (One that is asked only once the commit is lost finds the table empty, as it is.)
+            if !matches!(r, Err((0, _)) | Ok(0)) {
                 wrong.push(format!("{what}: {r:?}"));
             }
             *told.entry(format!("{r:?}")).or_default() += 1;

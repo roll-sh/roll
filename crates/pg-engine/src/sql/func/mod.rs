@@ -113,6 +113,12 @@ pub struct FuncDef {
     /// The collation the call runs under (its input collation), when that isn't the
     /// database default.
     pub coll: Option<Arc<crate::types::collation::Collation>>,
+    /// The collation, by name, a user function's result has when nothing collatable went in: of the domain it is declared to
+    /// return (typcollation), when that isn't the base type's own.
+    pub ret_coll: Option<Arc<str>>,
+    /// The domain a user function gives in this call: the declared one, or what the arguments of a polymorphic one fix
+    /// (`Binder::with_poly_domains`, which knows which of them were literals of no type).
+    pub ret_domain: Option<u32>,
 }
 
 fn builtin_signature(oid: u32) -> Option<&'static crate::catalog::system::ProcSig> {
@@ -158,6 +164,8 @@ impl FuncDef {
             arg_names: self.arg_names.clone(),
             defaults: self.defaults.clone(),
             coll: self.coll.clone(),
+            ret_coll: self.ret_coll.clone(),
+            ret_domain: self.ret_domain,
         }
     }
 }
@@ -386,6 +394,8 @@ impl Registry {
             arg_names: Vec::new(),
             defaults: vec![],
             coll: None,
+            ret_coll: None,
+            ret_domain: None,
         }
     }
 
@@ -1400,6 +1410,12 @@ pub fn resolve_among(
     inputs: &[DataType],
     spread: bool,
 ) -> Result<Resolved> {
+    crate::catalog::seal::by_name("function", name);
+    resolve_decided(cands, name, inputs, spread)
+}
+
+/// `resolve_among` where what a call means is decided: `cands` has it alone.
+pub fn resolve_decided(cands: &[Arc<FuncDef>], name: &str, inputs: &[DataType], spread: bool) -> Result<Resolved> {
     let spread_cands: Vec<Arc<FuncDef>>;
     let cands = if spread {
         spread_cands = cands
@@ -1479,7 +1495,46 @@ fn builtin_scalar(t: &DataType) -> bool {
     )
 }
 
+/// The built-in function a construct is made of (CURRENT_USER, FORMAT JSON ENCODING): the engine names it,
+/// not the text.
+pub fn construct_call(name: &str, inputs: &[DataType]) -> Result<Resolved> {
+    let _open = crate::catalog::seal::seal(false);
+    resolve_function(name, inputs)
+}
+
+/// Whether there is a built-in operator `op` for these types at all.
+pub fn has_builtin_op(op: &str, l: &DataType, r: &DataType) -> bool {
+    let _open = crate::catalog::seal::seal(false);
+    resolve_binop(op, l, r).is_ok()
+}
+
+/// The built-in operator `op` of two values of one type (`planner_op`). What orders them (`<`, `>`) carries the order's
+/// collation: a type that is the same bytes as another (`cast::binary_casts`) has that one's. Its equality is its own.
+pub fn family_op(op: &str, ty: &DataType) -> Result<Resolved> {
+    match op {
+        "<" | ">" => planner_op_among(op, ty, ty, crate::types::cast::binary_casts()),
+        _ => planner_op(op, ty, ty),
+    }
+}
+
+/// The built-in operator `op` between these types as the operator families have it: what sorting,
+/// grouping, joining and the planner's own clauses use. Made casts, which could take the values to
+/// another type's operator, aren't asked. For what a text says, `resolve_binop`.
+pub fn planner_op(op: &str, l: &DataType, r: &DataType) -> Result<Resolved> {
+    planner_op_among(op, l, r, Vec::new())
+}
+
+fn planner_op_among(op: &str, l: &DataType, r: &DataType, casts: Vec<(u32, u32, crate::types::cast::CastContext)>) -> Result<Resolved> {
+    use crate::types::cast::{CastWorld, has_user_casts, in_world};
+    let _open = crate::catalog::seal::seal(false);
+    if casts.is_empty() && !has_user_casts() || builtin_scalar(l) && builtin_scalar(r) && !has_user_casts() {
+        return resolve_binop(op, l, r);
+    }
+    in_world(CastWorld::Frozen(casts), || resolve_binop(op, l, r))
+}
+
 pub fn resolve_binop(op: &str, l: &DataType, r: &DataType) -> Result<Resolved> {
+    crate::catalog::seal::by_name("operator", op);
     if !(builtin_scalar(l) && builtin_scalar(r)) || crate::types::cast::has_user_casts() {
         return resolve_binop_builtin(op, l, r);
     }
@@ -1517,6 +1572,7 @@ fn resolve_binop_builtin(op: &str, l: &DataType, r: &DataType) -> Result<Resolve
 }
 
 pub fn resolve_prefix(op: &str, t: &DataType) -> Result<Resolved> {
+    crate::catalog::seal::by_name("operator", op);
     let reg = registry();
     let err = || {
         Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {op} {}", t.without_typmod().display()))
@@ -1637,12 +1693,13 @@ pub fn candidate_def(oid: u32, args: Vec<DataType>, ret: DataType) -> Arc<FuncDe
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: None,
+        ret_domain: None,
     })
 }
 
-/// A call target for a user function in a tree bound only for display (it is never run). Names
-/// are interned, so repeated display of the same function doesn't grow memory.
-/// An operator only shown, never run (a deparsed row comparison's).
+/// An operator only shown, never run.
+#[cfg(test)]
 pub fn display_op(name: &str, args: Vec<DataType>, ret: DataType) -> Arc<FuncDef> {
     Arc::new(FuncDef {
         oid: 0,
@@ -1661,10 +1718,19 @@ pub fn display_op(name: &str, args: Vec<DataType>, ret: DataType) -> Arc<FuncDef
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: None,
+        ret_domain: None,
     })
 }
 
-pub fn display_def(f: &crate::catalog::Function) -> Arc<FuncDef> {
+/// `FuncDef::ret_coll` of `f`.
+pub(crate) fn result_collation(cat: &crate::catalog::Catalog, f: &crate::catalog::Function) -> Option<Arc<str>> {
+    f.ret_domain.and_then(|d| cat.typcollation(d)).map(Arc::from)
+}
+
+/// A call target for a user function in a tree bound only for display (it is never run). Names
+/// are interned, so repeated display of the same function doesn't grow memory.
+pub fn display_def(cat: &crate::catalog::Catalog, f: &crate::catalog::Function) -> Arc<FuncDef> {
     Arc::new(FuncDef {
         oid: f.oid,
         name: intern(&f.name),
@@ -1682,6 +1748,8 @@ pub fn display_def(f: &crate::catalog::Function) -> Arc<FuncDef> {
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: result_collation(cat, f),
+        ret_domain: f.ret_domain,
     })
 }
 

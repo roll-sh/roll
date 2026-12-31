@@ -1,0 +1,97 @@
+> CREATE TABLE fr (a int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO fr VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE TABLE fp (a int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE fp1 PARTITION OF fp FOR VALUES FROM (0) TO (10)
+-- CREATE TABLE
+
+> CREATE TABLE fp2 PARTITION OF fp FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE fp21 (x int, a int)
+-- CREATE TABLE
+
+> ALTER TABLE fp21 DROP x
+-- ALTER TABLE
+
+> ALTER TABLE fp2 ATTACH PARTITION fp21 FOR VALUES FROM (10) TO (15)
+-- ALTER TABLE
+
+> INSERT INTO fp VALUES (1), (11)
+-- INSERT 0 2
+
+> ALTER TABLE fp ADD COLUMN bad int DEFAULT 77 REFERENCES fr
+ERROR 23503: insert or update on table "fp1" violates foreign key constraint "fp_bad_fkey"
+DETAIL: Key (bad)=(77) is not present in table "fr".
+OBJECTS: schema=public table=fp1 constraint=fp_bad_fkey
+
+> ALTER TABLE fp ADD COLUMN d int DEFAULT 2 CONSTRAINT fk REFERENCES fr ON DELETE SET NULL, ADD COLUMN e int REFERENCES fr
+-- ALTER TABLE
+
+> SELECT c.conrelid::regclass, c.conname, c.conkey, c.convalidated, c.conislocal, c.coninhcount, p.conrelid::regclass AS under
+>   FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid WHERE c.contype = 'f' AND c.confrelid = 'fr'::regclass ORDER BY c.conrelid::regclass::text, c.conname
+conrelid:regclass | conname:name | conkey:int2[] | convalidated:bool | conislocal:bool | coninhcount:int2 | under:regclass
+fp | fk | {2} | t | t | 0 | NULL
+fp | fp_e_fkey | {3} | t | t | 0 | NULL
+fp1 | fk | {2} | t | f | 1 | fp
+fp1 | fp_e_fkey | {3} | t | f | 1 | fp
+fp2 | fk | {2} | t | f | 1 | fp
+fp2 | fp_e_fkey | {3} | t | f | 1 | fp
+fp21 | fk | {3} | t | f | 1 | fp2
+fp21 | fp_e_fkey | {4} | t | f | 1 | fp2
+-- SELECT 8
+
+> INSERT INTO fp VALUES (2, 77)
+ERROR 23503: insert or update on table "fp1" violates foreign key constraint "fk"
+DETAIL: Key (d)=(77) is not present in table "fr".
+OBJECTS: schema=public table=fp1 constraint=fk
+
+> INSERT INTO fp1 VALUES (2, 77)
+ERROR 23503: insert or update on table "fp1" violates foreign key constraint "fk"
+DETAIL: Key (d)=(77) is not present in table "fr".
+OBJECTS: schema=public table=fp1 constraint=fk
+
+> INSERT INTO fp21 (a, d) VALUES (12, 77)
+ERROR 23503: insert or update on table "fp21" violates foreign key constraint "fk"
+DETAIL: Key (d)=(77) is not present in table "fr".
+OBJECTS: schema=public table=fp21 constraint=fk
+
+> UPDATE fp SET e = 5
+ERROR 23503: insert or update on table "fp1" violates foreign key constraint "fp_e_fkey"
+DETAIL: Key (e)=(5) is not present in table "fr".
+OBJECTS: schema=public table=fp1 constraint=fp_e_fkey
+
+> DELETE FROM fr WHERE a = 2
+-- DELETE 1
+
+> SELECT tableoid::regclass, a, d, e FROM fp ORDER BY a
+tableoid:regclass | a:int4 | d:int4 | e:int4
+fp1 | 1 | NULL | NULL
+fp21 | 11 | NULL | NULL
+-- SELECT 2
+
+> CREATE TABLE fp3 PARTITION OF fp FOR VALUES FROM (20) TO (30)
+-- CREATE TABLE
+
+> INSERT INTO fp3 VALUES (20, 77)
+ERROR 23503: insert or update on table "fp3" violates foreign key constraint "fk"
+DETAIL: Key (d)=(77) is not present in table "fr".
+OBJECTS: schema=public table=fp3 constraint=fk
+
+> ALTER TABLE fp DROP CONSTRAINT fk
+-- ALTER TABLE
+
+> INSERT INTO fp VALUES (2, 77), (13, 77)
+-- INSERT 0 2
+
+> ALTER TABLE fp ADD COLUMN s int REFERENCES fp
+ERROR 42704: there is no primary key for referenced table "fp"
+
+> DROP TABLE fp, fr
+-- DROP TABLE
+

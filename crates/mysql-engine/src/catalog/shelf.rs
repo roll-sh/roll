@@ -14,7 +14,7 @@ use budget::Hold;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 pub struct Shelf {
@@ -139,7 +139,7 @@ impl Shelf {
     }
 
     pub fn forget_routines(&self, names: &[Name]) {
-        let mut routines = self.routines.lock().unwrap();
+        let mut routines = self.routines.lock().unwrap_or_else(PoisonError::into_inner);
         let gone: Vec<_> = names.iter().filter_map(|n| routines.remove(n)).collect();
         drop(routines);
         drop(gone);
@@ -176,7 +176,7 @@ impl Shelf {
     }
 
     pub fn forget_relations<'a>(&self, names: impl Iterator<Item = (&'a str, &'a str)>) {
-        let mut relations = self.relations.lock().unwrap();
+        let mut relations = self.relations.lock().unwrap_or_else(PoisonError::into_inner);
         let gone: Vec<_> = names.filter_map(|(schema, name)| relations.get_mut(schema)?.remove(name)).collect();
         drop(relations);
         drop(gone);

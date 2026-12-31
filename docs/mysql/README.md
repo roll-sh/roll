@@ -76,11 +76,13 @@ What `mysql-control` decides:
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
-    client has been silent for 3 seconds, or after 8 of the 10 seconds as soon as nobody waits for an answer. Behind the
-    edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is left
-    (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long. A client that
-    never pauses, such as an import, leaves no such moment: it may lose the answer to one command when the node stops, and has to look
-    whether that was stored.
+    client has been silent for 3 seconds, or after half of the 10 seconds at the next pause between two commands (of 50 ms at first,
+    of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error.
+    Behind the edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is
+    left (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long.
+    So three kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
+    one that takes longer than the half that is left then, one of a client that never pauses, such as an import, and one with a long
+    answer that pauses for more than 50 ms on its way, such as a large `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
@@ -457,6 +459,7 @@ one budget holds everything that clients make the node keep in memory:
 | What | Counted |
 | --- | --- |
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
+| A query over HTTP (`mysql-control/src/held.rs`) | its body as it arrives, and three times its length while it's read, five with escapes in it: refused at once (503 `busy`) where there's no room. Then its statements and the values of one of them, as each statement's are made when its turn comes; its rows as they come, by what they take here and not in JSON (1041, and a statement that did something answers without the rest); its answer until the client has it |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | A large value (from 256 KB) that is read | before it is read, until its row is counted |
@@ -473,10 +476,12 @@ one budget holds everything that clients make the node keep in memory:
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
-block of its own, which is 8 MB. Whoever keeps rows for longer copies their short texts out of the blocks first
-(`Charge::keep`). A sort copies them only where it keeps few rows of a block (`exec/near.rs`), and counts the rest of the
-blocks it keeps. Until it has looked, the rows of the last 32 blocks aren't counted for them, 1 to 2 MB for each sort.
-`mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
+block of its own, which is 8 MB. A value's bytes know what they are a part of (`mysql_types::Text`), and whoever keeps a
+row counts that; if its texts are together less than half of it they are copied out first (`Charge::keep`). A sort copies
+them only where it keeps few rows of a block (`exec/near.rs`), and counts the blocks it keeps, each once. Until it has
+looked, the rows of the last 32 blocks aren't counted for them, 1 to 2 MB for each sort. Whoever forgets to copy counts the
+blocks, so it goes to disk early or is refused, and never holds what nobody counted. `mysql-engine/tests/kept.rs`
+compares what is kept with what is counted, for every way to keep a row.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -489,6 +494,21 @@ blocks it keeps. Until it has looked, the rows of the last 32 blocks aren't coun
 rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
 for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
 counts for both, down to 32 MB, which any database has.
+
+**Before a password is checked** a client is a stranger, and has this (`mysql_server::Config`, `logins.rs`):
+
+| | |
+| --- | --- |
+| Places for logins | 1,024, and 64 of them for one network (an IPv4 address, an IPv6 /64); its others wait, no longer than a login may take. When all places are taken and one more comes, the oldest login ends |
+| How long | 10 s in all, waiting for a place included |
+| What it says | up to 80 KB, as clients may send 64 KB of attributes. What is over 4 KB counts for all logins together: 16 MB, and who finds no room is refused (1040) |
+| What is kept of that | names up to 300 bytes (longer ones are cut, and are nobody's), 512 bytes of attributes and 128 of them |
+| Once it's refused | a second to read why. It has its place until it's gone; who found none is told if it takes that at once |
+| A look at the users | one at a time for all strangers together, and in that line each network has one place. Sessions that wake, and logged in clients that change their user, have a line of their own, with one place for each database, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
+| A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
+
+**What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked
+up, so it ends without a word, whoever it is. And a customer in the same network as many strangers stands in line with them. Sessions that are logged in notice neither.
 
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
@@ -529,7 +549,10 @@ counts for both, down to 32 MB, which any database has.
     rows each, four times, on a node that is empty otherwise (29 December 2026): 126 of 160 were answered with 60,000 numbers and 64
     of 160 with 100,000. When those who were refused asked again, all 34 were answered with 60,000 and 73 of 96 with 100,000. With
     triggers of up to 20,000 numbers nobody was refused. Functions with such lists that call one another do the same: of 20
-    connections with ten in one another 15 were answered.
+    connections with ten in one another 15 were answered. Measured again on 31 December, 40 connections at once, six rounds, so 240 in
+    all: with 100,000 numbers 91 were answered on a node that is empty otherwise, and 117 while others held 30 % of the node; with 60,000
+    numbers 122 while others held 40 %. With 5,000 and 20,000 numbers all were answered, also with 40 % held, and so were 40 connections
+    that each sent an IN list of 20,000 numbers.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
@@ -541,6 +564,18 @@ counts for both, down to 32 MB, which any database has.
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
   sets 315 aside; a pair of numbers takes about 1,100 in the plan and an operator with a constant about 700. The rows of
   an `INSERT` aren't bound by this: they are read some at a time.
+  While such a long statement is planned, others of the same database can be refused with 1041. Nothing of them is stored, and they can be
+  sent again. With 192 MB for the database, which only a node of 24 GB or more gives, that began between 90,000 and 100,000 conditions
+  (`n <> 1 AND n <> 2 …`; 31 December 2026). With less memory, 96 MB
+  on smaller nodes and down to 32 MB on small plans, it takes fewer; that wasn't measured.
+  Values that are sent take more than those in the text. These went through three times (31 December 2026):
+
+  | Memory of the database | Numbers in an IN list, as text | … prepared | Strings of 36 characters, as text | … prepared | Rows of ten columns, a prepared INSERT |
+  | --- | --- | --- | --- | --- | --- |
+  | 32 MB, a small plan's, with a user made by CREATE USER | 60,000 | 50,000 | 40,000 | 30,000 | 4,000 |
+  | 96 MB, with the database's own user, who may have 8 MB more | 160,000 | 65,000 | 80,000 | 65,000 | not measured |
+
+  With 32 MB, 60,000 prepared numbers, 50,000 strings as text, 40,000 prepared ones and 5,000 rows were refused with 1041.
 - What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
   goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
   37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
@@ -716,6 +751,22 @@ log could save uploads up. Real object storage adds its own time to write an obj
 Counting memory, the lease and the account's part of the node costs a point read nothing that shows here: 38 µs in the
 engine before, 33 to 38 after.
 
+### Subqueries over large tables
+
+A subquery that MySQL would run as a join of its own kind is asked for each row here, or gone through for each row, in these forms. On small tables nobody
+notices; over 120,000 rows beside 80,000 each of them ran into a limit of 20 s where the other way took one to three (one processor, an optimised build):
+
+| Slow | Write instead | Measured |
+| --- | --- | --- |
+| `EXISTS (SELECT 1 FROM r WHERE r.d = t.d AND r.n > t.n)`: an equality and another condition, without an index | the same with an index on the column of the equality, better on both | 2.6 s with `(d)`, 1.3 s with `(d, n)` |
+| `(g, n) NOT IN (SELECT g, n FROM r)`; no index helps | `LEFT JOIN r ON r.g = t.g AND r.n = t.n WHERE r.id IS NULL` with `r`'s primary key `id` | 1.4 s without an index |
+| the same | `NOT EXISTS (SELECT 1 FROM r WHERE r.g = t.g AND r.n = t.n)` and an index on `r (g, n)` | 1.4 s |
+| `(g, n) IN (SELECT …)` under OR or in the select list; no index helps | `EXISTS (SELECT 1 FROM r WHERE r.g = t.g AND r.n = t.n)` and an index on `r (g, n)` | 1.9 s under OR |
+
+The two for NOT IN find the same rows only if none of the four columns can be NULL: with a NULL in the subquery NOT IN takes no row that might be equal to it.
+In the select list EXISTS says 0 where IN says NULL.
+`(g, n) IN (SELECT g, n FROM r)` that is a condition of WHERE by itself, or joined with AND, is a join and needs none of this (1.3 s).
+
 ### Why a prepared statement is planned each time
 
 It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
@@ -798,6 +849,14 @@ in both.
   join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
+- **A quotient in a pair that isn't the same for every row**, `(g, i / 3) IN (SELECT g, i / 3 FROM r)`, also `(g, IF(id > 0, 1 / 3, 5.5))`: here the digits that both sides show are
+  compared, and MySQL's plan may count all of them. **A DELETE with NOT IN may take other rows:** over tables of 23 and 30 rows it took 12 where MySQL took 3. To avoid it,
+  `(g, ROUND(i / 3, 4)) IN (SELECT g, ROUND(i / 3, 4) …)`. With a constant, `(g, 1 / 3) IN (…)`, all digits count in both, but for these: inside an IF of the select list MySQL finds
+  none; in the ON of a LEFT JOIN it finds 0.3333; a text, `(g, '0.3333')`, is found here and not there; and over a derived table with DISTINCT 1 / 3 is found there and not here.
+- **A text looked for by its bytes in a UNION, EXCEPT or INTERSECT of a column without case**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')`: MySQL looks for `b` in each branch, here the
+  set is made first, by the collation of its column, and of 'a' and 'A' one is left. With EXCEPT and INTERSECT one such column in both branches is enough; a UNION differs only if its branches
+  have two collations. **A DELETE with NOT IN takes other rows:** 20 for MySQL's 16 with EXCEPT, 11 for 4 with INTERSECT. To avoid it, give the column the other's collation,
+  `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
@@ -915,6 +974,20 @@ A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQ
 `SELECT id FROM m WHERE n / k IN (SELECT n / k FROM a)`, plain, with GROUP BY or out of a derived table: over tables of a few rows MySQL compares all
 digits, and here the digits that show are compared, as MySQL does it once the tables have more rows (51 queries found so far).
 
+**A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
+a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
+characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
+column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
+
+How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
+
+| What becomes a text | In MySQL | Here |
+|---|---|---|
+| `IFNULL(g, 1)`, `COALESCE(g, 1)`, `COALESCE(g, g)`, `ANY_VALUE(g)` | a DOUBLE's digits, 19.989999771118164 for 19.99 | a FLOAT's six |
+| `CASE WHEN 1 THEN g ELSE f END` | a FLOAT's six | a DOUBLE's |
+| `IF(1, f, 0)`, `NULLIF(f, 9)`, `f` out of a derived table with DISTINCT | 24 characters | 22 |
+| `MAX(f)`, `(SELECT f …)` | 22 characters | 24 |
+
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
 FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
@@ -954,11 +1027,15 @@ table that has some keeps them, and what mysqldump writes of it loads, as a dump
 
 **A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
 parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
-an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), `COALESCE(tinytext, 'a')` is a TEXT
-(LONGTEXT there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
-`CAST(d AS CHAR)` of a DOUBLE or FLOAT is wider, as a small number has all its zeros here (0.0000123457 for 1.23457e-5), with several
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+`CAST(d AS CHAR)` of a DOUBLE column has 24 characters (22 there, where a number whose text is longer is refused), with several
 sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
 makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).
+
+Some text columns are smaller here. The query's own values always fit, but a text of more than 65,535 bytes that is written later is refused with 1406
+(without strict mode it is cut and warned of), where MySQL's column takes it: `COALESCE(tinytext, 'a')` and `NULLIF(text, 'a')` are a TEXT here and a LONGTEXT there,
+`(SELECT text FROM …)` and `LAG(text) OVER ()` a TEXT here and a MEDIUMTEXT there. `ANY_VALUE(mediumtext)` is a MEDIUMTEXT here and a LONGTEXT there. To have
+the larger one, name the column's type: `CREATE TABLE c (x LONGTEXT) SELECT NULLIF(t, 'a') x FROM a`.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
@@ -981,6 +1058,9 @@ Queries over the same mixtures answer with other rows in 51 of 2,400 at random: 
 column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), `i IN (SELECT da …)`, and LEAST of a date and what is none where a
 number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
 `tests/compat/sql/review`, and listed in `pending.txt`.
+
+**CONCAT and GROUP_CONCAT of a utf8mb4 and a utf16 column** are refused here with 1267, "Illegal mix of collations"; MySQL answers. `CONVERT(c USING utf8mb4)`
+makes one of the other.
 
 **An UPDATE that reads its own table in a derived table's sub-select** is done here, with the values the table had before it:
 `UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open
@@ -1046,8 +1126,8 @@ thread's other work on before it is parsed and bound, which have nowhere to wait
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
 `sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes), `nodes.rs` (three nodes that
-freeze, leave and die under many clients, whose every answer is checked afterwards) and `idle.rs` (what an
-unused database costs).
+freeze, leave and die under many clients, whose every answer is checked afterwards), `going.rs` (what clients hear of
+a node that stops) and `idle.rs` (what an unused database costs).
 
 The engine's are in `mysql-engine/tests/`:
 

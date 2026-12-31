@@ -1,0 +1,564 @@
+> CREATE DATABASE locale_dua TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_dua
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE s(d text, i int)
+-- CREATE TABLE
+
+> INSERT INTO s SELECT (ARRAY['a','A','b','B','_x','e','z','10','9','Z'])[1+x%10], x FROM generate_series(1, 40) x
+-- INSERT 0 40
+
+> ANALYZE s
+-- ANALYZE
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i)) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i) GROUP BY k) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x a b e z
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i)
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i)) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i) GROUP BY k) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x a b e z
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i)
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i)) z
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i) GROUP BY k) z
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x e
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) GROUP BY k) z
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x e
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) GROUP BY k) z
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x e
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i)) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i) GROUP BY k) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x a b e z
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i)
+count:int8
+10
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i)) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i) GROUP BY k) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x a b e z
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "C", i FROM s) x(k, i)
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i)) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i) GROUP BY k) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x a b e z
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE "sv-x-icu", i FROM s) x(k, i)
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i)) z
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i) GROUP BY k) z
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x e
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d, i FROM s) x(k, i)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) GROUP BY k) z
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x e
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) GROUP BY k) z
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x e
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT k, i FROM (SELECT d COLLATE "C" k, i FROM s) q UNION ALL SELECT d COLLATE ci, i FROM s) x(k, i)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT DISTINCT k FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i)) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i) GROUP BY k) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k, i % 2 FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i)) z
+count:int8
+10
+-- SELECT 1
+
+> SELECT string_agg(k COLLATE "C", ' ' ORDER BY k COLLATE "C") FROM (SELECT DISTINCT ON (k) k FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i) ORDER BY k, k COLLATE "C") z
+string_agg:text
+10 9 A B Z _x a b e z
+-- SELECT 1
+
+> SELECT count(DISTINCT k) FROM (SELECT d COLLATE "C", i FROM s UNION ALL SELECT k, i FROM (SELECT d COLLATE ci k, i FROM s) q) x(k, i)
+count:int8
+10
+-- SELECT 1
+
+> CREATE TABLE b(c char(4))
+-- CREATE TABLE
+
+> INSERT INTO b VALUES ('a'), ('A '), ('a  '), ('b')
+-- INSERT 0 4
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT count(*) FROM (SELECT DISTINCT k FROM (SELECT k FROM (SELECT c COLLATE ci k FROM b) q UNION ALL SELECT c COLLATE "C" FROM b) x) z
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT k FROM (SELECT k FROM (SELECT ARRAY[d] COLLATE ci k FROM s) q UNION ALL SELECT ARRAY[d] COLLATE "C" FROM s) x) z
+count:int8
+10
+-- SELECT 1
+
+> CREATE TABLE lf(d text, z text COLLATE ci, c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO lf SELECT d, d, d FROM s
+-- INSERT 0 40
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) EXCEPT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) INTERSECT SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) INTERSECT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) UNION SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM lf EXCEPT (SELECT z k FROM lf UNION ALL SELECT c FROM lf)) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT z k FROM lf UNION ALL SELECT c FROM lf) y EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) EXCEPT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) INTERSECT SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) INTERSECT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) UNION SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM lf EXCEPT (SELECT c k FROM lf UNION ALL SELECT z FROM lf)) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT c k FROM lf UNION ALL SELECT z FROM lf) y EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) EXCEPT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) INTERSECT SELECT d FROM lf) x
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) INTERSECT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) UNION SELECT d FROM lf) x
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM lf EXCEPT (SELECT z k FROM lf UNION ALL SELECT d FROM lf)) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT z k FROM lf UNION ALL SELECT d FROM lf) y EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) EXCEPT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) INTERSECT SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) INTERSECT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT c FROM lf) UNION SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM lf EXCEPT (SELECT z k FROM lf UNION ALL SELECT c FROM lf)) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT z k FROM lf UNION ALL SELECT c FROM lf) y EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) EXCEPT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) INTERSECT SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) INTERSECT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT c k FROM lf UNION ALL SELECT z FROM lf) UNION SELECT d FROM lf) x
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM lf EXCEPT (SELECT c k FROM lf UNION ALL SELECT z FROM lf)) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT c k FROM lf UNION ALL SELECT z FROM lf) y EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) EXCEPT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) INTERSECT SELECT d FROM lf) x
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) INTERSECT ALL SELECT d FROM lf) x
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ((SELECT z k FROM lf UNION ALL SELECT d FROM lf) UNION SELECT d FROM lf) x
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM lf EXCEPT (SELECT z k FROM lf UNION ALL SELECT d FROM lf)) x
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT z k FROM lf UNION ALL SELECT d FROM lf) y EXCEPT SELECT d FROM lf) x
+count:int8
+0
+-- SELECT 1
+

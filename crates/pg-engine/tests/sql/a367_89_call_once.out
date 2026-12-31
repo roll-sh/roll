@@ -1,0 +1,148 @@
+> create function told(int) returns int language plpgsql immutable as 'begin raise notice ''told''; return $1; end'
+-- CREATE FUNCTION
+
+> create function over(int) returns boolean language sql immutable as 'select $1 > told(0)'
+-- CREATE FUNCTION
+
+> create function over2(int) returns boolean language sql immutable as 'select over($1) and $1 > told(-1)'
+-- CREATE FUNCTION
+
+> create table t(k int, check (over(k)))
+-- CREATE TABLE
+
+> insert into t values (1), (2), (3)
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+-- INSERT 0 3
+
+> insert into t select g from generate_series(4, 9) g
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+-- INSERT 0 6
+
+> prepare q as insert into t values (10), (11)
+-- PREPARE
+
+> execute q
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+-- INSERT 0 2
+
+> execute q
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+-- INSERT 0 2
+
+> update t set k = k + 1
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+-- UPDATE 13
+
+> copy t from stdin
+>> 1
+>> 2
+>> 3
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+CONTEXT: COPY t, line 1: "1"
+-- COPY 3
+
+> create table u(k int, check (over2(k)))
+-- CREATE TABLE
+
+> insert into u values (1), (2), (3)
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+CONTEXT: SQL function "over2" during inlining
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over2" during inlining
+-- INSERT 0 3
+
+> create function boom(int) returns int language plpgsql immutable as 'begin raise ''boom''; end'
+-- CREATE FUNCTION
+
+> create function arm(int) returns boolean language sql immutable as 'select $1 > 0 or boom(0) = 1'
+-- CREATE FUNCTION
+
+> create table w(k int, check (arm(k)))
+-- CREATE TABLE
+
+> insert into w values (1)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" during inlining
+
+> copy w from stdin
+>> 1
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" during inlining
+CONTEXT: COPY w, line 1: "1"
+
+> select count(*) from w
+count:int8
+0
+-- SELECT 1
+
+> create table m(k int, constraint c check (k < 100), constraint a check (over(k)), constraint b check (k <> 5))
+-- CREATE TABLE
+
+> insert into m values (5)
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+ERROR 23514: new row for relation "m" violates check constraint "b"
+DETAIL: Failing row contains (5).
+OBJECTS: schema=public table=m constraint=b
+
+> insert into m values (100)
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+ERROR 23514: new row for relation "m" violates check constraint "c"
+DETAIL: Failing row contains (100).
+OBJECTS: schema=public table=m constraint=c
+
+> insert into m values (0)
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+ERROR 23514: new row for relation "m" violates check constraint "a"
+DETAIL: Failing row contains (0).
+OBJECTS: schema=public table=m constraint=a
+
+> insert into m values (1), (2)
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+-- INSERT 0 2
+
+> create function above(int) returns boolean language sql immutable as 'select $1 > boom(0)'
+-- CREATE FUNCTION
+
+> create table z(a int check (a > 0 or above(a)))
+-- CREATE TABLE
+
+> insert into z values (null)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom(integer) line 1 at RAISE
+CONTEXT: SQL function "above" during inlining
+
+> insert into z values (5)
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom(integer) line 1 at RAISE
+CONTEXT: SQL function "above" during inlining
+
+> insert into z select 5
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom(integer) line 1 at RAISE
+CONTEXT: SQL function "above" during inlining
+

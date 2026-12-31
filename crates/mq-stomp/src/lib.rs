@@ -13,7 +13,7 @@ mod frame;
 mod props;
 mod ws;
 
-pub use conn::{serve, serve_connection, serve_listener};
+pub use conn::{serve, serve_client, serve_connection, serve_listener};
 pub use ws::{serve_ws, serve_ws_listener};
 
 use std::net::SocketAddr;

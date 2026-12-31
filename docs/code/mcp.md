@@ -372,7 +372,11 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
   sessions the least recently used go.
 - **Messages:**
   - Notifications and responses get `202 Accepted`.
-  - JSON-RPC batches are accepted, and the reply has one answer per request.
+  - JSON-RPC batches of up to 100 messages are accepted, and the reply has one answer per request.
+  - A request has at most 16 MiB (413 past that): push longer files with `git push`, or send them to the
+    [API](http-api.md) itself, which takes 64 MiB a request. Without a valid token it's 64 KiB (401 past that).
+    While a node is reading as much as it has room for, a request waits for a moment, then it's a 503 with
+    `Retry-After` (docs/cloud/README.md, "What requests take of a node").
   - Responses are plain JSON by default. A request whose `Accept` is `text/event-stream` (without
     `application/json`) gets the answer as server-sent events instead: one `message` event per
     response, with `:` keep-alive comments every 15 seconds while a long call (a `land` waiting on

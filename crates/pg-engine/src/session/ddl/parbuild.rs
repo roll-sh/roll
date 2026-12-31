@@ -43,6 +43,11 @@ struct Entries {
 /// DISTINCT).
 const CHECKED: u32 = 1 << 31;
 
+/// The key length in an entry's lengths word where its lengths don't fit there: they are in the eight
+/// bytes before the key, the key's and the tail's. (A long text that compresses below a btree's limit
+/// has such a key, and is such a tail where the rows are kept by it: `PK_CLUSTERED`.)
+const WIDE: u32 = 0xffff;
+
 /// (Two words, not a `u128`: its 16-byte alignment made an entry 32 bytes.)
 type Ent = ([u64; 2], u32, u32);
 
@@ -73,9 +78,25 @@ fn head_prefix(w: [u64; 2], n: usize) -> u128 {
     if n >= 16 { x } else { x & !(u128::MAX >> (8 * n as u32)) }
 }
 
-/// A tail length out of an entry's lengths word.
-fn tail_len(lens: u32) -> usize {
-    ((lens & !CHECKED) >> 16) as usize
+/// What an entry's key says beside its bytes: how many of them, at its end, are the row's (its data
+/// key's), and whether its values take part in the unique check (`CHECKED`).
+#[derive(Clone, Copy)]
+struct RowPart {
+    tail: usize,
+    checked: bool,
+}
+
+/// The key's and the tail's length of an entry with lengths word `lens`; `wide`: the eight bytes before
+/// a `WIDE` one's key.
+#[inline]
+fn lengths(lens: u32, wide: impl FnOnce() -> [u8; 8]) -> (usize, usize) {
+    match lens & 0xffff {
+        WIDE => {
+            let w = u64::from_le_bytes(wide());
+            (w as u32 as usize, (w >> 32) as usize)
+        }
+        n => (n as usize, ((lens & !CHECKED) >> 16) as usize),
+    }
 }
 
 impl Entries {
@@ -86,9 +107,16 @@ impl Entries {
     }
 
     /// An entry whose key was appended to `data` from `at` on.
-    fn push_at(&mut self, at: usize, tail: usize, checked: bool) {
+    fn push_at(&mut self, mut at: usize, tail: usize, checked: bool) {
+        let n = self.data.len() - at;
+        let mut lens = n as u32 | (tail as u32) << 16;
+        if n >= WIDE as usize || tail >= (CHECKED >> 16) as usize {
+            self.data.splice(at..at, (n as u64 | (tail as u64) << 32).to_le_bytes());
+            at += 8;
+            lens = WIDE;
+        }
         let k = &self.data[at..];
-        let lens = k.len() as u32 | (tail as u32) << 16 | if checked { CHECKED } else { 0 };
+        let lens = lens | if checked { CHECKED } else { 0 };
         self.ents.push((words(k), at as u32, lens));
     }
 
@@ -98,7 +126,23 @@ impl Entries {
     }
 
     fn key(&self, e: Ent) -> &[u8] {
-        &self.data[e.1 as usize..(e.1 + (e.2 & 0xffff)) as usize]
+        &self.data[e.1 as usize..self.end(e)]
+    }
+
+    /// Where an entry's key ends in `data`.
+    #[inline]
+    fn end(&self, e: Ent) -> usize {
+        e.1 as usize + self.lengths(e).0
+    }
+
+    #[inline]
+    fn lengths(&self, e: Ent) -> (usize, usize) {
+        lengths(e.2, || self.data[e.1 as usize - 8..e.1 as usize].try_into().unwrap())
+    }
+
+    #[inline]
+    fn row(&self, e: Ent) -> RowPart {
+        RowPart { tail: self.lengths(e).1, checked: e.2 & CHECKED != 0 }
     }
 
     /// An entry's index tuple size (`sized`'s; else 0).
@@ -106,7 +150,7 @@ impl Entries {
         if !self.sized {
             return 0;
         }
-        let at = (e.1 + (e.2 & 0xffff)) as usize;
+        let at = self.end(e);
         u16::from_le_bytes([self.data[at], self.data[at + 1]]) as u32
     }
 
@@ -206,7 +250,11 @@ impl Gathered {
         self.runs.push(RunFile::write(dir, e.ents.len(), |w| {
             for &x in &e.ents {
                 w.write_all(&x.2.to_le_bytes())?;
-                w.write_all(e.key(x))?;
+                let k = e.key(x);
+                if x.2 & 0xffff == WIDE {
+                    w.write_all(&e.data[x.1 as usize - 8..x.1 as usize])?;
+                }
+                w.write_all(k)?;
                 if e.sized {
                     w.write_all(&(e.size(x) as u16).to_le_bytes())?;
                 }
@@ -238,7 +286,8 @@ impl Gathered {
 }
 
 /// A sorted run a participant spilled (`Gathered::spill`): `n` records in the build's
-/// directory, removed when this goes. An entry is its lengths word (`Ent`'s third) and key,
+/// directory, removed when this goes. An entry is its lengths word (`Ent`'s third; after it the
+/// lengths of a `WIDE` one) and key,
 /// then its size (two bytes) when its participant's entries are `sized`; a measure key its two
 /// prefix words, size, the longer part's length (0: none) and bytes.
 struct RunFile {
@@ -274,6 +323,9 @@ const RUN_IO: usize = 32 << 10;
 /// How many rows a participant reads between its checks of what it holds (and of cancels).
 const SPILL_CHECK: usize = 1024;
 
+/// The most a participant holds, whatever maintenance_work_mem is: an entry's place among them is 32 bits (`Ent`).
+const MOST_HELD: usize = 2 << 30;
+
 /// The least a participant holds before it spills (a small maintenance_work_mem would make
 /// hundreds of runs, each open in the merge).
 const MIN_SPILL: usize = 4 << 20;
@@ -292,20 +344,20 @@ impl Drop for SpillDir {
 /// spilled, its current entry read into `key`.
 enum Source<'a> {
     Mem(&'a Entries, usize),
-    File { r: std::io::BufReader<std::fs::File>, left: usize, key: Vec<u8>, lens: u32, words: [u64; 2], sized: bool, size: u32 },
+    File { r: std::io::BufReader<std::fs::File>, left: usize, key: Vec<u8>, row: RowPart, words: [u64; 2], sized: bool, size: u32 },
 }
 
 impl Source<'_> {
     /// A run of entries, `sized` as its participant's (`Entries::sized`).
     fn file(run: &RunFile, sized: bool) -> Result<Source<'static>> {
-        let mut s = Source::File { r: run.open()?, left: run.n, key: Vec::new(), lens: 0, words: [0; 2], sized, size: 0 };
+        let mut s = Source::File { r: run.open()?, left: run.n, key: Vec::new(), row: RowPart { tail: 0, checked: false }, words: [0; 2], sized, size: 0 };
         s.read()?;
         Ok(s)
     }
 
     /// A file's next entry into its buffer (none left: `left` is 0 and the key empty).
     fn read(&mut self) -> Result<()> {
-        let Source::File { r, left, key, lens, words: w, sized, size } = self else { return Ok(()) };
+        let Source::File { r, left, key, row, words: w, sized, size } = self else { return Ok(()) };
         key.clear();
         if *left == 0 {
             return Ok(());
@@ -313,8 +365,14 @@ impl Source<'_> {
         *left -= 1;
         let mut b = [0u8; 4];
         r.read_exact(&mut b)?;
-        *lens = u32::from_le_bytes(b);
-        key.resize((*lens & 0xffff) as usize, 0);
+        let lens = u32::from_le_bytes(b);
+        let mut wide = [0u8; 8];
+        if lens & 0xffff == WIDE {
+            r.read_exact(&mut wide)?;
+        }
+        let (n, tail) = lengths(lens, || wide);
+        *row = RowPart { tail, checked: lens & CHECKED != 0 };
+        key.resize(n, 0);
         r.read_exact(key)?;
         *w = words(key);
         if *sized {
@@ -325,11 +383,11 @@ impl Source<'_> {
         Ok(())
     }
 
-    /// The current entry: its sort words, key and lengths word.
-    fn head(&self) -> Option<([u64; 2], &[u8], u32)> {
+    /// The current entry: its sort words and key.
+    fn head(&self) -> Option<([u64; 2], &[u8], RowPart)> {
         match self {
-            Source::Mem(e, at) => e.ents.get(*at).map(|&x| (x.0, e.key(x), x.2)),
-            Source::File { key, lens, words, .. } => (!key.is_empty()).then_some((*words, key.as_slice(), *lens)),
+            Source::Mem(e, at) => e.ents.get(*at).map(|&x| (x.0, e.key(x), e.row(x))),
+            Source::File { key, row, words, .. } => (!key.is_empty()).then_some((*words, key.as_slice(), *row)),
         }
     }
 
@@ -352,9 +410,9 @@ impl Source<'_> {
     }
 }
 
-/// The sources' entries merged in key order, each given to `f` (sort words, key, lengths
-/// word, size).
-fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], u32, u32) -> Result<()>) -> Result<()> {
+/// The sources' entries merged in key order, each given to `f` (sort words, key, the row's
+/// part of it, size).
+fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], RowPart, u32) -> Result<()>) -> Result<()> {
     srcs.retain(|s| s.head().is_some());
     let less = |srcs: &[Source<'_>], a: usize, b: usize| {
         let (x, y) = (srcs[a].head().unwrap(), srcs[b].head().unwrap());
@@ -384,8 +442,8 @@ fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], u
     }
     while let Some(&top) = heap.first() {
         {
-            let (w, k, lens) = srcs[top].head().unwrap();
-            f(w, k, lens, srcs[top].size())?;
+            let (w, k, row) = srcs[top].head().unwrap();
+            f(w, k, row, srcs[top].size())?;
         }
         srcs[top].advance()?;
         if srcs[top].head().is_none() {
@@ -418,11 +476,11 @@ fn duplicate_in(sorted: &[Entries]) -> Option<&[u8]> {
     // (An entry's key values: its key without its row's tail, `index_entry_key`.)
     fn values(e: &Entries, x: Ent) -> &[u8] {
         let k = e.key(x);
-        &k[..k.len() - tail_len(x.2)]
+        &k[..k.len() - e.row(x).tail]
     }
     fn tail(e: &Entries, x: Ent) -> &[u8] {
         let k = e.key(x);
-        &k[k.len() - tail_len(x.2)..]
+        &k[k.len() - e.row(x).tail..]
     }
     let mut at = vec![0usize; sorted.len()];
     // (The current group of equal checked keys: its first entry and how many so far; and the
@@ -459,18 +517,18 @@ fn duplicate_in(sorted: &[Entries]) -> Option<&[u8]> {
 /// `duplicate_in` over spilled runs too: the entries stream by, the last checked one copied.
 fn duplicate_in_runs(srcs: Vec<Source<'_>>) -> Result<Option<Vec<u8>>> {
     let mut d = Dups::default();
-    merge_entries(srcs, &mut |w, k, lens, _| {
-        d.push(w, k, lens);
+    merge_entries(srcs, &mut |w, k, row, _| {
+        d.push(w, k, row);
         Ok(())
     })?;
     Ok(d.first())
 }
 
 /// What the write pass (`Ddl::put_runs`) also looks at in each entry (sort words, key,
-/// lengths word): nothing (`()`), a unique build's duplicates (`Dups`), or
+/// the row's part of it): nothing (`()`), a unique build's duplicates (`Dups`), or
 /// a modelled integer build's entries (`ModelRun`).
 trait Seen {
-    fn push(&mut self, _words: [u64; 2], _key: &[u8], _lens: u32) {}
+    fn push(&mut self, _words: [u64; 2], _key: &[u8], _row: RowPart) {}
     fn in_memory(&mut self, _source: usize, _entries: &Entries, _entry: Ent) {}
     /// A duplicate was found: the run is given up.
     fn found(&self) -> bool { false }
@@ -509,10 +567,10 @@ impl ModelRun<'_> {
 
 impl Seen for ModelRun<'_> {
     fn in_memory(&mut self, source: usize, entries: &Entries, entry: Ent) {
-        let end = entry.1 as usize + (entry.2 & 0xffff) as usize;
+        let end = entries.end(entry);
         let ordinal = u32::from_le_bytes(entries.data[end..end + 4].try_into().unwrap());
         let IndexRow { row: tid, decoded } = &mut self.sources[source][ordinal as usize];
-        let values = &entries.data[entry.1 as usize + 8..end - tail_len(entry.2)];
+        let values = &entries.data[entry.1 as usize + 8..end - entries.row(entry).tail];
         self.tree.push(values, *tid, || {
             if let Some(key) = decoded.take() {
                 return key;
@@ -530,8 +588,8 @@ impl Seen for () {}
 
 impl Seen for Dups {
     #[inline]
-    fn push(&mut self, w: [u64; 2], k: &[u8], lens: u32) {
-        Dups::push(self, w, k, lens);
+    fn push(&mut self, w: [u64; 2], k: &[u8], row: RowPart) {
+        Dups::push(self, w, k, row);
     }
 
     fn found(&self) -> bool {
@@ -562,11 +620,11 @@ struct Dups {
 
 impl Dups {
     #[inline]
-    fn push(&mut self, w: [u64; 2], k: &[u8], lens: u32) {
-        if lens & CHECKED == 0 {
+    fn push(&mut self, w: [u64; 2], k: &[u8], row: RowPart) {
+        if !row.checked {
             return;
         }
-        let (values, tail) = k.split_at(k.len() - tail_len(lens));
+        let (values, tail) = k.split_at(k.len() - row.tail);
         // (Every entry's values start with the index's prefix: equal past it, equal.)
         let same = self.n > 0
             && values.len() == self.vlen
@@ -872,7 +930,7 @@ impl Plan<'_> {
         if !self.fused {
             super::table::key_bytes_into(&mut g.sort, &vals);
         }
-        let k = &g.entries.data[at..];
+        let k = g.entries.key(*g.entries.ents.last().expect("the entry pushed"));
         let nk = self.cols.len();
         vals.extend(self.ix.include.iter().enumerate().map(|(n, &i)| value(nk + n, i)));
         let size = match self.fixed {
@@ -1287,7 +1345,7 @@ impl Ddl<'_, '_> {
         };
         let spill = (!model).then(|| {
             let dir = self.ctx.sess.db.store.spill_dir().join(format!("build-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed)));
-            let budget = crate::exec::parscan::build_spill_bytes().unwrap_or(((mwm_kb << 10) / (got + 1)).max(MIN_SPILL));
+            let budget = crate::exec::parscan::build_spill_bytes().unwrap_or((mwm_kb.saturating_mul(1024) / (got + 1)).max(MIN_SPILL)).min(MOST_HELD);
             (dir, budget)
         });
         let _spill_dir = spill.as_ref().map(|(d, _)| SpillDir(d.clone()));
@@ -1692,7 +1750,7 @@ impl Ddl<'_, '_> {
             Some((live, _)) => live,
             None => blocks as i32,
         };
-        let pages = merged_pages(plan, bix, &types, parts, &starts, &|i| places.tid(i), live as u32);
+        let pages = merged_pages(plan, bix, &types, parts, &starts, &|i| places.tid(i), live as u32, &|| self.ctx.check_now())?;
         progress.loaded(rows);
         let measure = super::vacuum::RowMeasure::with_estimate(rows as usize, live, kept.is_none(), vec![(ix.oid, pages, rows as f64)]);
         Ok(Some(ParBuilt::Measured(measure)))
@@ -1711,9 +1769,9 @@ impl Ddl<'_, '_> {
         if !runs.is_empty() {
             let mut srcs = Some(sources(sorted, runs)?);
             return self.ctx.txn.borrow_mut().put_index_run(start, &mut |emit| {
-                merge_entries(srcs.take().expect("one merge"), &mut |w, k, lens, size| {
-                    let tail = tail_len(lens);
-                    seen.push(w, k, lens);
+                merge_entries(srcs.take().expect("one merge"), &mut |w, k, row, size| {
+                    let tail = row.tail;
+                    seen.push(w, k, row);
                     if let Some(m) = measure.as_deref_mut() {
                         m.push(w, &k[8..k.len() - tail], size);
                     }
@@ -1754,8 +1812,9 @@ impl Ddl<'_, '_> {
                 let mut i = at[m];
                 loop {
                     let x = e.ents[i];
-                    let (k, tail) = (e.key(x), tail_len(x.2));
-                    seen.push(x.0, k, x.2);
+                    let (k, row) = (e.key(x), e.row(x));
+                    let tail = row.tail;
+                    seen.push(x.0, k, row);
                     seen.in_memory(m, e, x);
                     if let Some(f) = measure.as_deref_mut() {
                         f.push(x.0, &k[8..k.len() - tail], e.size(x));

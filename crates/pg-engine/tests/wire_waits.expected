@@ -128,7 +128,7 @@ idle_session outside a block: ok, ok; then connection closed; connection: FATAL 
 idle_session in a block: ok, ok, ok; then ok; connection: closed cleanly
 SET LOCAL in a DO block: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
 SET LOCAL in a DO block, a row: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: while updating tuple (…) in relation "t" | SQL statement "UPDATE t SET v = 1 WHERE id = 5" | PL/pgSQL function inline_code_block line 1 at SQL statement), ok; connection: closed cleanly
-SET LOCAL in a DO block, DDL: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "ALTER TABLE t ADD z int" | PL/pgSQL function inline_code_block line 1 at SQL statement), ok; connection: closed cleanly
+SET LOCAL in a DO block, DDL: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "ALTER TABLE t2 ADD z int" | PL/pgSQL function inline_code_block line 1 at SQL statement), ok; connection: closed cleanly
 set_config in the select list: ERROR 55P03 canceling statement due to lock timeout, ok; connection: closed cleanly
 a function's SET clause: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function limited(text) line 1 at EXECUTE), ok; connection: closed cleanly
 a function's SET clause is over: ERROR 57014 canceling statement due to statement timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly

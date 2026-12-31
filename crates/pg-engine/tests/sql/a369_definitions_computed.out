@@ -1,0 +1,786 @@
+> CREATE SCHEMA a369_dc
+-- CREATE SCHEMA
+
+> SET search_path = a369_dc
+-- SET
+
+> CREATE SEQUENCE noted
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION note() RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT nextval(''a369_dc.noted'') > 0'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION yes() RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT a369_dc.note()'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION yes_pl() RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a369_dc.note(); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION calls() RETURNS bool LANGUAGE plpgsql AS 'DECLARE n bool; BEGIN SELECT is_called INTO n FROM a369_dc.noted; PERFORM setval(''a369_dc.noted'', 1, false); RETURN n; END'
+-- CREATE FUNCTION
+
+> CREATE DOMAIN dom AS int CHECK (yes() AND yes_pl() AND VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE t (a int, b int DEFAULT CASE WHEN yes() AND yes_pl() THEN 1 END, c text, d dom, e int, g int GENERATED ALWAYS AS (CASE WHEN yes() AND yes_pl() THEN a END) STORED,
+>   CHECK (yes() AND yes_pl() AND a > 0))
+-- CREATE TABLE
+
+> CREATE INDEX ON t ((CASE WHEN yes() AND yes_pl() THEN a END))
+-- CREATE INDEX
+
+> CREATE INDEX ON t (a) WHERE yes() AND yes_pl() AND a > 0
+-- CREATE INDEX
+
+> CREATE TRIGGER w BEFORE INSERT ON t FOR EACH ROW WHEN (yes() AND yes_pl() AND NEW.a > 5) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> CREATE TABLE p (a int, b int) PARTITION BY RANGE ((CASE WHEN yes() AND yes_pl() THEN a END))
+-- CREATE TABLE
+
+> CREATE TABLE other (id int, v text, w int)
+-- CREATE TABLE
+
+> CREATE TYPE comp AS (x int, y int)
+-- CREATE TYPE
+
+> INSERT INTO t (a, d) VALUES (1, 1)
+-- INSERT 0 1
+
+> INSERT INTO other VALUES (1, 'a', 1)
+-- INSERT 0 1
+
+> SELECT calls() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> ALTER TABLE other ADD n int
+-- ALTER TABLE
+
+> ALTER TABLE other DROP n
+-- ALTER TABLE
+
+> ALTER TABLE other ALTER v TYPE varchar(9)
+-- ALTER TABLE
+
+> ALTER TABLE other ALTER w SET NOT NULL, ALTER w SET DEFAULT 4
+-- ALTER TABLE
+
+> ALTER TABLE other ADD CHECK (w > 0), ADD PRIMARY KEY (id)
+-- ALTER TABLE
+
+> ALTER TABLE other SET (fillfactor = 90)
+-- ALTER TABLE
+
+> ALTER TYPE comp ALTER ATTRIBUTE y TYPE text
+-- ALTER TYPE
+
+> CREATE VIEW vo AS SELECT * FROM other
+-- CREATE VIEW
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t ADD n int
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t ADD m int DEFAULT 4
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t DROP n
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t ALTER c TYPE varchar
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t ALTER e SET DEFAULT 5
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t ADD CHECK (a < 1000)
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t SET (fillfactor = 90)
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE t ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> ALTER TABLE p ADD c int
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> CREATE VIEW vt AS SELECT * FROM t
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW vt AS SELECT * FROM t WHERE a > 0
+-- CREATE VIEW
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> CREATE TYPE pair AS (x dom, y int)
+-- CREATE TYPE
+
+> CREATE TYPE pairs AS (p pair, l dom[])
+-- CREATE TYPE
+
+> CREATE FUNCTION first(pair) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT ($1).x::int'
+-- CREATE FUNCTION
+
+> CREATE VIEW lv AS SELECT '(5,1)'::pair AS p, '("(5,1)","{5,6}")'::pairs AS q, '{5,6}'::dom[] AS l
+-- CREATE VIEW
+
+> CREATE TABLE lt (id int, p pair DEFAULT '(5,1)', q pairs DEFAULT '("(5,1)","{5}")', l dom[] DEFAULT '{5}', v varchar(9), CHECK (id < first('(5,1)')))
+-- CREATE TABLE
+
+> CREATE INDEX li ON lt ((id + first('(5,1)')))
+-- CREATE INDEX
+
+> CREATE POLICY lp ON lt USING (first('(5,1)') > 0)
+-- CREATE POLICY
+
+> CREATE TABLE lg (id int, g int GENERATED ALWAYS AS (id + first('(5,1)')) STORED)
+-- CREATE TABLE
+
+> CREATE FUNCTION lf(pair DEFAULT '(5,1)') RETURNS int LANGUAGE sql AS 'SELECT first($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION la() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT first('(5,1)'); END
+-- CREATE FUNCTION
+
+> CREATE RULE lr AS ON UPDATE TO lg DO ALSO SELECT first('(5,1)')
+-- CREATE RULE
+
+> CREATE TRIGGER lw BEFORE INSERT ON lt FOR EACH ROW WHEN (first('(5,1)') = NEW.id) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> SELECT calls() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> ALTER TABLE lt ADD n int
+-- ALTER TABLE
+
+> ALTER TABLE lt ALTER v TYPE text
+-- ALTER TABLE
+
+> ALTER TABLE lg ADD n int
+-- ALTER TABLE
+
+> ALTER TABLE other ADD o int
+-- ALTER TABLE
+
+> CREATE VIEW lvv AS SELECT * FROM lv
+-- CREATE VIEW
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> INSERT INTO lt (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO lg (id) VALUES (1)
+-- INSERT 0 1
+
+> SELECT id, p, q, l FROM lt
+id:int4 | p:user | q:user | l:user
+1 | (5,1) | ("(5,1)",{5}) | {5}
+-- SELECT 1
+
+> SELECT * FROM lg
+id:int4 | g:int4 | n:int4
+1 | 6 | NULL
+-- SELECT 1
+
+> SELECT * FROM lvv
+p:user | q:user | l:user
+(5,1) | ("(5,1)","{5,6}") | {5,6}
+-- SELECT 1
+
+> SELECT lf(), la()
+lf:int4 | la:int4
+5 | 5
+-- SELECT 1
+
+> SELECT calls() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> CREATE TABLE ix (a int, c varchar(9))
+-- CREATE TABLE
+
+> CREATE INDEX ix_e ON ix ((CASE WHEN yes() AND yes_pl() THEN a END))
+-- CREATE INDEX
+
+> CREATE INDEX ix_p ON ix (c) WHERE yes() AND yes_pl() AND a > 0
+-- CREATE INDEX
+
+> INSERT INTO ix VALUES (1, 'a'), (2, 'b')
+-- INSERT 0 2
+
+> ALTER TABLE ix ALTER a TYPE bigint
+-- ALTER TABLE
+
+> ALTER TABLE ix ALTER c TYPE text, ALTER a TYPE int
+-- ALTER TABLE
+
+> SELECT indexrelid::regclass, indisvalid, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 'ix'::regclass ORDER BY 1
+indexrelid:regclass | indisvalid:bool | pg_get_indexdef:text
+ix_p | t | CREATE INDEX ix_p ON a369_dc.ix USING btree (c) WHERE (yes() AND yes_pl() AND (a > 0))
+ix_e | t | CREATE INDEX ix_e ON a369_dc.ix USING btree ((
+CASE
+    WHEN (yes() AND yes_pl()) THEN (a)::bigint
+    ELSE (NULL::integer)::bigint
+END))
+-- SELECT 2
+
+> SELECT calls() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> CREATE TABLE da (a int, c text, s text, g int GENERATED ALWAYS AS (CASE WHEN yes_pl() THEN a ELSE 1 / 0 END) STORED,
+>   CHECK (CASE WHEN yes() THEN a ELSE ('n/' || 'a')::int END > 0), CHECK (CASE WHEN yes() THEN true ELSE sqrt(-1) > a END))
+-- CREATE TABLE
+
+> CREATE INDEX da_e ON da (a, (CASE WHEN yes() THEN c ELSE substring('a', 1, -1) END))
+-- CREATE INDEX
+
+> CREATE INDEX da_c ON da ((CASE WHEN yes() THEN c ELSE substring('a', 1, -1) END COLLATE "C"))
+-- CREATE INDEX
+
+> CREATE TRIGGER dw BEFORE INSERT ON da FOR EACH ROW WHEN (CASE WHEN yes_pl() THEN NEW.a ELSE 1 / 0 END > 5) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> ALTER TABLE da ADD z int
+-- ALTER TABLE
+
+> ALTER TABLE da ALTER s TYPE varchar(9)
+-- ALTER TABLE
+
+> ALTER TABLE da ADD CHECK (z > 0), ADD CONSTRAINT nv CHECK (CASE WHEN yes() THEN z ELSE 1 / 0 END > 0) NOT VALID
+-- ALTER TABLE
+
+> CREATE TABLE dl (LIKE da INCLUDING ALL)
+-- CREATE TABLE
+
+> TRUNCATE da
+-- TRUNCATE TABLE
+
+> INSERT INTO da (a, c, z) VALUES (1, 'x', 1)
+-- INSERT 0 1
+
+> SELECT a, c, g, z FROM da
+a:int4 | c:text | g:int4 | z:int4
+1 | x | 1 | 1
+-- SELECT 1
+
+> SELECT indexrelid::regclass, pg_get_indexdef(indexrelid, 1, true) FROM pg_index WHERE indrelid = 'da'::regclass ORDER BY indexrelid
+indexrelid:regclass | pg_get_indexdef:text
+da_e | a
+da_c | (
+CASE
+    WHEN yes() THEN c
+    ELSE "substring"('a'::text, 1, '-1'::integer)
+END)
+-- SELECT 2
+
+> CREATE FUNCTION cmp(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM a369_dc.note(); RETURN btint4cmp($1, $2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION hsh(int, int8) RETURNS int8 LANGUAGE sql IMMUTABLE AS 'SELECT $1::int8 + $2'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS made FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS own FOR TYPE int USING hash AS OPERATOR 1 =, FUNCTION 2 hsh(int, int8)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE pr (a int, b text) PARTITION BY RANGE (a made)
+-- CREATE TABLE
+
+> CREATE TABLE pr1 PARTITION OF pr FOR VALUES FROM (10) TO (20)
+-- CREATE TABLE
+
+> CREATE TABLE pr2 PARTITION OF pr FOR VALUES FROM (0) TO (10)
+-- CREATE TABLE
+
+> CREATE TABLE pl (a int) PARTITION BY LIST (a made)
+-- CREATE TABLE
+
+> CREATE TABLE pl1 PARTITION OF pl FOR VALUES IN (1, 3)
+-- CREATE TABLE
+
+> CREATE TABLE pl2 PARTITION OF pl DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE ph (a int) PARTITION BY HASH (a own)
+-- CREATE TABLE
+
+> CREATE TABLE ph0 PARTITION OF ph FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE ph1 PARTITION OF ph FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+-- CREATE TABLE
+
+> INSERT INTO pr VALUES (15, 'x'), (5, 'y')
+-- INSERT 0 2
+
+> INSERT INTO pl VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> INSERT INTO ph VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> ANALYZE pr
+-- ANALYZE
+
+> CREATE OPERATOR <<< (FUNCTION = int4gt, LEFTARG = int, RIGHTARG = int, RESTRICT = scalarltsel)
+-- CREATE OPERATOR
+
+> CREATE MATERIALIZED VIEW mr AS SELECT * FROM pr WHERE a = 5
+-- SELECT 1
+
+> CREATE MATERIALIZED VIEW mo AS SELECT * FROM pr WHERE a = 5 OR a = 12 OR a <<< first('(9,1)') AND NOT a <<< 17
+-- SELECT 2
+
+> CREATE MATERIALIZED VIEW mw AS SELECT * FROM pl WHERE a = 2 WITH NO DATA
+-- CREATE MATERIALIZED VIEW
+
+> REFRESH MATERIALIZED VIEW mw
+-- REFRESH MATERIALIZED VIEW
+
+> DO $$BEGIN CREATE VIEW vr AS SELECT * FROM pr WHERE a > 7; INSERT INTO pr VALUES (3, 'z'); END$$
+-- DO
+
+> CREATE FUNCTION many() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM a369_dc.pr WHERE a < 4 OR a = 5'
+-- CREATE FUNCTION
+
+> CREATE TABLE cm (a int, CHECK (a <= many()))
+-- CREATE TABLE
+
+> INSERT INTO cm VALUES (2)
+-- INSERT 0 1
+
+> ALTER TABLE cm ALTER a TYPE bigint
+-- ALTER TABLE
+
+> INSERT INTO cm VALUES (3)
+ERROR 23514: new row for relation "cm" violates check constraint "cm_a_check"
+DETAIL: Failing row contains (3).
+OBJECTS: schema=a369_dc table=cm constraint=cm_a_check
+
+> CREATE MATERIALIZED VIEW mh AS SELECT * FROM ph WHERE a = 3
+-- SELECT 1
+
+> SELECT * FROM mr, mw, vr, mh ORDER BY 1, 2, 3, 4, 5, 6
+a:int4 | b:text | a:int4 | a:int4 | b:text | a:int4
+5 | y | 2 | 15 | x | 3
+-- SELECT 1
+
+> SELECT * FROM pr ORDER BY a
+a:int4 | b:text
+3 | z
+5 | y
+15 | x
+-- SELECT 3
+
+> SELECT * FROM mo ORDER BY a
+a:int4 | b:text
+5 | y
+15 | x
+-- SELECT 2
+
+> SELECT calls() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> CREATE VIEW vp AS SELECT * FROM pr WHERE a = 5 OR a = 12
+-- CREATE VIEW
+
+> CREATE VIEW vk AS SELECT * FROM ph WHERE a = 3
+-- CREATE VIEW
+
+> CREATE RULE rp AS ON UPDATE TO other DO ALSO SELECT * FROM pl WHERE a = 2
+-- CREATE RULE
+
+> CREATE FUNCTION fp() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM pr WHERE a = 5; END
+-- CREATE FUNCTION
+
+> SELECT pg_get_viewdef('vp'::regclass), pg_get_viewdef('vk'::regclass), pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'rp'
+pg_get_viewdef:text | pg_get_viewdef:text | pg_get_ruledef:text
+ SELECT a,
+    b
+   FROM pr
+  WHERE ((a = 5) OR (a = 12)); |  SELECT a
+   FROM ph
+  WHERE (a = 3); | CREATE RULE rp AS
+    ON UPDATE TO a369_dc.other DO  SELECT pl.a
+   FROM pl
+  WHERE (pl.a = 2);
+-- SELECT 1
+
+> SELECT count(*) > 0 FROM pg_depend d WHERE d::text IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> SELECT count(*) > 0 FROM pg_rewrite r WHERE r::text IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> ALTER TABLE other ADD q int
+-- ALTER TABLE
+
+> ALTER VIEW vp RENAME TO vp2
+-- ALTER VIEW
+
+> DROP VIEW vp2
+-- DROP VIEW
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> CREATE TABLE pd (a int, b int) PARTITION BY LIST (a made)
+-- CREATE TABLE
+
+> CREATE TABLE pd1 PARTITION OF pd FOR VALUES IN (3, 1)
+-- CREATE TABLE
+
+> CREATE TABLE pd2 PARTITION OF pd FOR VALUES IN (2)
+-- CREATE TABLE
+
+> CREATE TABLE pd3 PARTITION OF pd DEFAULT
+-- CREATE TABLE
+
+> CREATE INDEX pd_b ON pd (b)
+-- CREATE INDEX
+
+> SELECT calls() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> REINDEX TABLE pd
+-- REINDEX
+
+> SELECT partdefid::regclass FROM pg_partitioned_table WHERE partrelid = 'pd'::regclass
+partdefid:regclass
+pd3
+-- SELECT 1
+
+> DROP INDEX pd_b
+-- DROP INDEX
+
+> DROP TABLE pd
+-- DROP TABLE
+
+> SELECT calls()
+calls:bool
+f
+-- SELECT 1
+
+> INSERT INTO t (a, d) VALUES (2, 2)
+-- INSERT 0 1
+
+> SELECT calls()
+calls:bool
+t
+-- SELECT 1
+
+> ALTER TABLE t ADD CHECK (yes() AND a < 1000)
+-- ALTER TABLE
+
+> SELECT calls()
+calls:bool
+t
+-- SELECT 1
+
+> SELECT a, b, d, g, m FROM t ORDER BY a
+a:int4 | b:int4 | d:int4 | g:int4 | m:int4
+1 | 1 | 1 | 1 | 4
+2 | 1 | 2 | 2 | 4
+-- SELECT 2
+
+> CREATE FUNCTION one() RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM nextval(''a369_dc.noted''); RETURN 1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION at_least(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 >= a369_dc.one()'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION few() RETURNS bool LANGUAGE plpgsql AS 'DECLARE n bigint; BEGIN SELECT last_value INTO n FROM a369_dc.noted; PERFORM setval(''a369_dc.noted'', 1, false); RETURN n < 6; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE gone (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION lost() RETURNS int LANGUAGE sql STABLE AS 'SELECT count(*)::int FROM a369_dc.gone'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_im() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1 FROM a369_dc.gone'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_pl() RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a369_dc.nowhere(); END'
+-- CREATE FUNCTION
+
+> DROP TABLE gone
+-- DROP TABLE
+
+> CREATE TABLE em (a int)
+-- CREATE TABLE
+
+> CREATE TABLE ro (a int)
+-- CREATE TABLE
+
+> INSERT INTO ro SELECT generate_series(1, 30)
+-- INSERT 0 30
+
+> CREATE TABLE pa (a int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE pa1 PARTITION OF pa DEFAULT
+-- CREATE TABLE
+
+> SELECT few() IS NOT NULL
+?column?:bool
+t
+-- SELECT 1
+
+> ALTER TABLE ro ADD d1 int DEFAULT one()
+-- ALTER TABLE
+
+> ALTER TABLE ro ADD CHECK (at_least(a))
+-- ALTER TABLE
+
+> SELECT few()
+few:bool
+t
+-- SELECT 1
+
+> ALTER TABLE ro ADD CONSTRAINT nv CHECK (at_least(d1)) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE ro VALIDATE CONSTRAINT nv
+-- ALTER TABLE
+
+> SELECT few()
+few:bool
+t
+-- SELECT 1
+
+> ALTER TABLE ro ADD g1 int GENERATED ALWAYS AS (CASE WHEN at_least(a) THEN a + one() END) STORED
+-- ALTER TABLE
+
+> SELECT few()
+few:bool
+t
+-- SELECT 1
+
+> ALTER TABLE em ADD d1 int DEFAULT lost()
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT count(*)::int FROM a369_dc.gone (at 27)
+CONTEXT: SQL function "lost" during inlining
+
+> ALTER TABLE em ADD d2 int DEFAULT lost_im()
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT 1 FROM a369_dc.gone (at 15)
+CONTEXT: SQL function "lost_im" statement 1
+
+> ALTER TABLE em ADD d3 int DEFAULT lost_pl()
+ERROR 42883: function a369_dc.nowhere() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: a369_dc.nowhere() (at 1)
+CONTEXT: PL/pgSQL function lost_pl() line 1 at RETURN
+
+> ALTER TABLE em ADD g1 int GENERATED ALWAYS AS (a + lost_im()) STORED
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT 1 FROM a369_dc.gone (at 15)
+CONTEXT: SQL function "lost_im" statement 1
+
+> ALTER TABLE em ADD CHECK (a > lost_im())
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT 1 FROM a369_dc.gone (at 15)
+CONTEXT: SQL function "lost_im" statement 1
+
+> ALTER TABLE em ADD CHECK (a > lost_pl())
+ERROR 42883: function a369_dc.nowhere() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: a369_dc.nowhere() (at 1)
+CONTEXT: PL/pgSQL function lost_pl() line 1 at RETURN
+
+> ALTER TABLE ro ADD d2 int DEFAULT lost()
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT count(*)::int FROM a369_dc.gone (at 27)
+CONTEXT: SQL function "lost" during inlining
+
+> ALTER TABLE ro ADD d3 int DEFAULT lost_im()
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT 1 FROM a369_dc.gone (at 15)
+CONTEXT: SQL function "lost_im" statement 1
+
+> ALTER TABLE ro ADD d4 int DEFAULT lost_pl()
+ERROR 42883: function a369_dc.nowhere() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: a369_dc.nowhere() (at 1)
+CONTEXT: PL/pgSQL function lost_pl() line 1 at RETURN
+
+> ALTER TABLE ro ADD g2 int GENERATED ALWAYS AS (a + lost_im()) STORED
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT 1 FROM a369_dc.gone (at 15)
+CONTEXT: SQL function "lost_im" statement 1
+
+> ALTER TABLE ro ADD CHECK (a > lost_im())
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT 1 FROM a369_dc.gone (at 15)
+CONTEXT: SQL function "lost_im" statement 1
+
+> ALTER TABLE ro ADD CONSTRAINT lo CHECK (a > lost_pl()) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE ro VALIDATE CONSTRAINT lo
+ERROR 42883: function a369_dc.nowhere() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: a369_dc.nowhere() (at 1)
+CONTEXT: PL/pgSQL function lost_pl() line 1 at RETURN
+
+> ALTER TABLE pa ADD d1 int DEFAULT lost()
+ERROR 42P01: relation "a369_dc.gone" does not exist
+QUERY: SELECT count(*)::int FROM a369_dc.gone (at 27)
+CONTEXT: SQL function "lost" during inlining
+
+> ALTER TABLE ro ALTER a SET DEFAULT lost()
+-- ALTER TABLE
+
+> ALTER TABLE ro ADD d5 int DEFAULT 7
+-- ALTER TABLE
+
+> SELECT a, d1, g1, d5 FROM ro WHERE a < 3 ORDER BY a
+a:int4 | d1:int4 | g1:int4 | d5:int4
+1 | 1 | 2 | 7
+2 | 1 | 3 | 7
+-- SELECT 2
+
+> SELECT a, d1, g1, d5 FROM ro WHERE a = 30
+a:int4 | d1:int4 | g1:int4 | d5:int4
+30 | 1 | 31 | 7
+-- SELECT 1
+
+> SELECT attrelid::regclass, attname FROM pg_attribute WHERE attrelid IN ('em'::regclass, 'pa'::regclass, 'pa1'::regclass) AND attnum > 0 ORDER BY 1, attnum
+attrelid:regclass | attname:name
+em | a
+pa | a
+pa1 | a
+-- SELECT 3
+
+> DROP SCHEMA a369_dc CASCADE
+NOTICE 00000: drop cascades to 50 other objects
+DETAIL: drop cascades to sequence noted
+DETAIL: drop cascades to function note()
+DETAIL: drop cascades to function yes()
+DETAIL: drop cascades to function yes_pl()
+DETAIL: drop cascades to function calls()
+DETAIL: drop cascades to type dom
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to table p
+DETAIL: drop cascades to table other
+DETAIL: drop cascades to type comp
+DETAIL: drop cascades to view vo
+DETAIL: drop cascades to view vt
+DETAIL: drop cascades to type pair
+DETAIL: drop cascades to type pairs
+DETAIL: drop cascades to function first(pair)
+DETAIL: drop cascades to view lv
+DETAIL: drop cascades to table lt
+DETAIL: drop cascades to table lg
+DETAIL: drop cascades to function lf(pair)
+DETAIL: drop cascades to function la()
+DETAIL: drop cascades to view lvv
+DETAIL: drop cascades to table ix
+DETAIL: drop cascades to table da
+DETAIL: drop cascades to table dl
+DETAIL: drop cascades to function cmp(integer,integer)
+DETAIL: drop cascades to function hsh(integer,bigint)
+DETAIL: drop cascades to operator family made for access method btree
+DETAIL: drop cascades to operator family own for access method hash
+DETAIL: drop cascades to table pr
+DETAIL: drop cascades to table pl
+DETAIL: drop cascades to table ph
+DETAIL: drop cascades to operator <<<(integer,integer)
+DETAIL: drop cascades to materialized view mr
+DETAIL: drop cascades to materialized view mo
+DETAIL: drop cascades to materialized view mw
+DETAIL: drop cascades to view vr
+DETAIL: drop cascades to function many()
+DETAIL: drop cascades to table cm
+DETAIL: drop cascades to materialized view mh
+DETAIL: drop cascades to view vk
+DETAIL: drop cascades to function fp()
+DETAIL: drop cascades to function one()
+DETAIL: drop cascades to function at_least(integer)
+DETAIL: drop cascades to function few()
+DETAIL: drop cascades to function lost()
+DETAIL: drop cascades to function lost_im()
+DETAIL: drop cascades to function lost_pl()
+DETAIL: drop cascades to table em
+DETAIL: drop cascades to table ro
+DETAIL: drop cascades to table pa
+-- DROP SCHEMA
+

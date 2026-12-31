@@ -1,0 +1,22 @@
+-- A partition key with a constant call of a user's function is compared by its value: the partitions a condition leaves out aren't read, rows go where they belong.
+create function k(int) returns int language plpgsql immutable as 'begin return $1; end';
+create function ks(int) returns int language plpgsql immutable strict as 'begin return $1; end';
+create function kq(int) returns int language sql immutable as 'select k($1) + 1';
+create table a(i int, j int) partition by list ((i + k(1)));
+create table a1 partition of a for values in (1, 2); create table a2 partition of a for values in (3) partition by range ((j * kq(1)));
+create table a2l partition of a2 for values from (minvalue) to (10); create table a2h partition of a2 for values from (10) to (maxvalue); create table ad partition of a default;
+insert into a select g % 5, g from generate_series(0, 19) g;
+select tableoid::regclass, count(*), min(i), max(i) from a group by 1 order by 1;
+explain (costs off) select * from a where i + k(1) = 1;
+explain (costs off) select * from a where i + 1 = 3 and j * 2 < 4;
+explain (costs off) select * from a where i + ks(1) = 3 and j * kq(1) >= 10;
+explain (costs off) select * from a where i + k(1) in (1, 7);
+explain (costs off) delete from a where i + k(1) = 2;
+prepare p(int) as select count(*) from a where i + k(1) = $1; set plan_cache_mode = force_generic_plan;
+explain (costs off) execute p(3); execute p(3); execute p(9);
+reset plan_cache_mode;
+create table h(i int) partition by hash ((i + ks(0))); create table h0 partition of h for values with (modulus 2, remainder 0); create table h1 partition of h for values with (modulus 2, remainder 1);
+insert into h select generate_series(1, 9);
+explain (costs off) select * from h where i + ks(0) = 4; select * from h where i + ks(0) = 4;
+update a set i = i + 1 where i = 1; select tableoid::regclass, count(*) from a group by 1 order by 1;
+insert into a1 values (7, 7);

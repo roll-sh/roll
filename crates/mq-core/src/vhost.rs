@@ -40,6 +40,38 @@ pub struct VHostInfo {
     /// `max-publish-bytes-rate` (negative or absent: unlimited, or the broker's default budget).
     #[serde(default)]
     pub limits: HashMap<String, i64>,
+    /// `vh_` and 20 hex digits. This and the next two are written once and never change: whoever makes a vhost of the same name
+    /// later makes another one. (None: from before there were any, for as long as it takes to give it one.)
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Who made it: [`OPERATOR`], or nobody knows.
+    #[serde(default)]
+    pub made_by: Option<String>,
+    /// In ms since 1970, if that's known.
+    #[serde(default)]
+    pub made_at: Option<u64>,
+    /// Since when it's being deleted. One that's being made has this too until it's done, the same as `made_at`: it's nobody's yet, and if
+    /// whoever makes it doesn't come so far it's deleted again.
+    #[serde(default)]
+    pub deleting: Option<u64>,
+}
+
+impl VHostInfo {
+    pub(crate) fn is_being_made(&self) -> bool {
+        self.deleting.is_some() && self.deleting == self.made_at
+    }
+}
+
+/// [`VHostInfo::made_by`]: a request with roll's own operator token.
+pub const OPERATOR: &str = "operator";
+
+pub(crate) fn new_id() -> String {
+    format!("vh_{:016x}{:04x}", crate::rand_u64(), crate::rand_u64() as u16)
+}
+
+/// Whether a name could be taken for an id. No vhost gets such a name.
+pub fn reads_like_an_id(name: &str) -> bool {
+    name.starts_with("vh_")
 }
 
 #[derive(Default, Debug)]
@@ -692,19 +724,25 @@ impl VHost {
         if name.starts_with("amq.") {
             return Err(AmqpError::access_refused(format!("exchange name '{name}' contains reserved prefix 'amq.*'")));
         }
-        let ex = Arc::new(Exchange::new(name, kind.clone(), durable, auto_delete, internal, args.clone()));
-        if let ExchangeKind::Delayed(_) = kind {
-            let d = Delayed::start(self.me.clone(), name, durable).await?;
-            self.delayed.lock().insert(name.to_string(), d);
-        }
+        let delayed = matches!(kind, ExchangeKind::Delayed(_));
+        let ex = Arc::new(Exchange::new(name, kind, durable, auto_delete, internal, args.clone()));
+        let mut generation = String::new();
         if durable {
-            let v = json!({
+            let mut v = json!({
                 "name": name, "vhost": self.name, "type": kind_name, "durable": durable,
                 "auto_delete": auto_delete, "internal": internal, "arguments": args.to_json(),
             });
-            self.broker().meta.put(kind::EXCHANGE, &meta::key(&[&self.name, name]), &v).await?;
+            if delayed {
+                v["generation"] = format!("{:016x}", crate::rand_u64()).into();
+                generation = self.claim_delayed(name, &v).await?;
+            } else {
+                self.broker().meta.put(kind::EXCHANGE, &meta::key(&[&self.name, name]), &v).await?;
+            }
         }
         self.exchanges.write().insert(name.to_string(), ex.clone());
+        if delayed {
+            self.start_delayed(name, durable, &generation);
+        }
         Ok(ex)
     }
 
@@ -772,9 +810,7 @@ impl VHost {
                 self.maybe_auto_delete_exchange(&src).await;
             }
         }
-        if let Some(d) = self.delayed.lock().remove(name) {
-            d.destroy();
-        }
+        self.end_delayed(name);
         self.dedup.lock().remove(name);
         Ok(())
     }
@@ -921,7 +957,7 @@ impl VHost {
         let durable = meta.durable && meta.exclusive_owner.is_none();
         let log_key = format!("q/{}/{}/{}", self.name, name, meta.generation);
         let partitions = if kind == QueueType::Stream { 1 } else { config.partitions.max(1) };
-        let start = crate::cluster::QueueStart { meta, kind, config, log_key, durable, host: self.host(), partition: 0 };
+        let start = crate::cluster::QueueStart { meta, kind, config, log_key, durable, host: self.host(), partition: 0, delayed: None };
         let placement = broker.placement();
         let place = async |s: crate::cluster::QueueStart| match &placement {
             Some(p) if s.placeable() => p.start(s).await,
@@ -1153,7 +1189,8 @@ impl VHost {
                 "destination_type": match dest.kind { DestKind::Queue => "queue", DestKind::Exchange => "exchange" },
                 "routing_key": routing_key, "arguments": args.to_json(),
             });
-            self.broker().meta.put(kind::BINDING, &Self::binding_key(&b, &self.name), &v).await?;
+            let version = self.broker().meta.put(kind::BINDING, &Self::binding_key(&b, &self.name), &v).await?;
+            self.broker().picture.wrote(version);
         }
         self.restore_binding(Binding { source: source.into(), dest, routing_key: routing_key.into(), args });
         Ok(())
@@ -1217,14 +1254,50 @@ impl VHost {
         self.exchanges.write().insert(ex.name.clone(), Arc::new(ex));
     }
 
-    pub(crate) async fn restore_delayed(&self, name: &str) -> anyhow::Result<()> {
-        let d = Delayed::start(self.me.clone(), name, true).await?;
-        self.delayed.lock().insert(name.to_string(), d);
-        Ok(())
+    /// Have what `name` holds held, by the exchange of this generation. (One that has it already goes on.)
+    pub(crate) fn start_delayed(&self, name: &str, durable: bool, generation: &str) {
+        let mut delayed = self.delayed.lock();
+        if delayed.get(name).is_none_or(|d| !meta::same_exchange(generation, &d.generation)) {
+            delayed.insert(name.to_string(), Arc::new(Delayed::start(&self.me(), name, durable, generation)));
+        }
     }
 
-    pub(crate) fn has_delayed(&self, name: &str) -> bool {
-        self.delayed.lock().contains_key(name)
+    /// Whether the exchange here isn't the one that the row is about: it was deleted meanwhile, and another
+    /// one declared, and one of them is a delayed one.
+    pub(crate) fn is_other_exchange(&self, name: &str, kind: &ExchangeKind, generation: &str) -> bool {
+        let Some(ex) = self.exchange(name) else { return false };
+        match (&ex.kind, kind) {
+            (ExchangeKind::Delayed(_), ExchangeKind::Delayed(_)) => self.delayed.lock().get(name).is_some_and(|d| !meta::same_exchange(generation, &d.generation)),
+            (ExchangeKind::Delayed(_), _) | (_, ExchangeKind::Delayed(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Write a new delayed exchange's row, unless it has one already. Returns the generation it has.
+    async fn claim_delayed(&self, name: &str, row: &Value) -> Result<String> {
+        let (meta, key) = (&self.broker().meta, meta::key(&[&self.name, name]));
+        let claimed = meta.cas(kind::EXCHANGE, &key, None, row).await;
+        let there = match &claimed {
+            Ok(Some(_)) => None,
+            // It has one. Or it's written, and the answer got lost.
+            _ => meta.get(kind::EXCHANGE, &key).await?.filter(crate::delayed::is_delayed),
+        };
+        if there.is_none() && !matches!(claimed, Ok(Some(_))) {
+            claimed?;
+            meta.put(kind::EXCHANGE, &key, row).await?;
+        }
+        Ok(meta::generation_of(there.as_ref().unwrap_or(row)).into())
+    }
+
+    /// There's another exchange of this name now, which holds nothing.
+    pub(crate) fn end_delayed(&self, name: &str) {
+        if let Some(d) = self.delayed.lock().remove(name) {
+            d.delete();
+        }
+    }
+
+    pub(crate) fn forget_delayed(&self) {
+        self.delayed.lock().drain().for_each(|(_, d)| d.delete());
     }
 
     pub(crate) fn restore_queue(&self, q: QueueRef) {
@@ -1324,14 +1397,12 @@ impl VHost {
         ex.stats.publish_in.fetch_add(1, Ordering::Relaxed);
 
         if let ExchangeKind::Delayed(_) = ex.kind
-            && let Some(delay) = msg.props.header("x-delay").and_then(|v| v.as_i64())
-            && delay > 0
+            && crate::delayed::delay_ms(&msg).is_some()
         {
             let d = self.delayed.lock().get(exchange).cloned();
-            // Without its log, which couldn't be opened yet, it can't keep the message: letting go of
-            // the ticket says no.
+            // (Letting go of the ticket says no.)
             if let Some(d) = d {
-                d.schedule(msg, delay as u64, confirm).await;
+                d.schedule(msg, confirm).await;
             }
             return Ok(PublishOutcome { routed: 1, confirm: None });
         }
@@ -1628,9 +1699,9 @@ impl VHost {
         for q in self.queues() {
             q.stop().await;
         }
-        for d in self.delayed.lock().drain() {
-            d.1.stop();
-        }
+        let delayed: Vec<_> = self.delayed.lock().drain().map(|(_, d)| d).collect();
+        let mut stopping: tokio::task::JoinSet<()> = delayed.into_iter().map(|d| async move { d.stop().await }).collect();
+        while stopping.join_next().await.is_some() {}
     }
 
     /// No message moves on by itself any more, and those on their way have had time to arrive.
@@ -1639,13 +1710,22 @@ impl VHost {
     }
 
     /// Delete everything (the vhost is being deleted).
-    pub async fn destroy(&self) {
+    /// Delete all queues, and what delayed exchanges hold that were declared before `version`.
+    pub(crate) async fn destroy(&self, version: i64) {
         for q in self.queues() {
             let _ = self.delete_queue(&q.meta.name.clone(), false, false, None).await;
         }
-        for d in self.delayed.lock().drain() {
-            d.1.destroy();
+        // Their rows first: they look whether they're really deleted.
+        let delayed: Vec<String> = self.delayed.lock().keys().cloned().collect();
+        for name in delayed {
+            let (meta, key) = (&self.broker().meta, meta::key(&[&self.name, &name]));
+            if let Ok(Some((_, at))) = meta.get_versioned(kind::EXCHANGE, &key).await
+                && at < version
+            {
+                let _ = meta.delete_at(kind::EXCHANGE, &key, at).await;
+            }
         }
+        self.forget_delayed();
     }
 
     /// Nothing is waiting on a timer (delayed messages, TTLs, expiring queues), so the vhost can
@@ -1697,9 +1777,7 @@ impl VHost {
                 set.remove(name);
             }
         }
-        if let Some(d) = self.delayed.lock().remove(name) {
-            d.stop();
-        }
+        self.end_delayed(name);
         self.dedup.lock().remove(name);
     }
 

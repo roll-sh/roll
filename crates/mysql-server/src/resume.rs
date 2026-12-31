@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 5;
+pub(crate) const VERSION: u8 = 5;
 /// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
 /// closes instead.
 const MAX: usize = 96 << 20;
@@ -68,7 +68,7 @@ impl Resume {
         self.peer
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut o = vec![VERSION];
         o.extend_from_slice(&self.id.to_le_bytes());
         for s in [&self.db, &self.user, &self.peer.to_string(), &self.host] {
@@ -123,7 +123,7 @@ impl Resume {
         o
     }
 
-    fn decode(bytes: &[u8]) -> Result<Resume, Malformed> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Resume, Malformed> {
         let mut c = Cursor(bytes);
         if c.u8()? != VERSION {
             return Err(Malformed);
@@ -171,6 +171,10 @@ impl Resume {
         };
         let command = Bytes::copy_from_slice(c.lenenc_bytes()?);
         let (plain, raw) = (BytesMut::from(c.lenenc_bytes()?), BytesMut::from(c.lenenc_bytes()?));
+        // (Something that a newer release says, and that would be lost here.)
+        if !c.0.is_empty() {
+            return Err(Malformed);
+        }
         Ok(Resume { id, db, who, user, peer, tls, stamp, host, account, most, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
     }
 
@@ -240,6 +244,7 @@ mod tests {
             assert_eq!(from, b"rest");
             let bytes = r.encode();
             assert!((0..bytes.len()).all(|cut| Resume::decode(&bytes[..cut]).is_err()));
+            assert!(Resume::decode(&[&bytes[..], &[0]].concat()).is_err(), "more than it knows");
         }
     }
 }

@@ -1,0 +1,235 @@
+> CREATE DATABASE locale_una TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_una
+
+> CREATE TABLE t(k int, c text COLLATE "C", u text COLLATE "en-US-x-icu", n text)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 'a', 'A', 'a'), (2, 'B', 'b', 'b')
+-- INSERT 0 2
+
+> CREATE FUNCTION one(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(a text, b text) RETURNS text LANGUAGE sql AS 'SELECT $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION less(a text, b text, x text) RETURNS text LANGUAGE sql AS 'SELECT (a < b)::text'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION part(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN $1 IS NULL THEN $2 ELSE upper($1) END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION called(a text, b text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nested(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT one($1, $2)'
+-- CREATE FUNCTION
+
+> SELECT one(u, replace(c, u, 'x')), two(lower(c || u), c), less(c, 'b', (c < u)::text), nested(u, replace(c, u, 'x')) FROM t ORDER BY k
+one:text | two:text | less:text | nested:text
+A | a | true | A
+b | B | true | b
+-- SELECT 2
+
+> SELECT one(u, replace(c, u, 'x') COLLATE "C") FROM t ORDER BY k
+one:text
+A
+b
+-- SELECT 2
+
+> SELECT called(u, replace(c, u, 'x')) FROM t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT part(c, u), part(NULL, one(c, u)) FROM t ORDER BY k
+part:text | part:text
+A | a
+B | B
+-- SELECT 2
+
+> SELECT one(c, u) = 'a' FROM t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT one(c, u) < n FROM t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT one(c, u) COLLATE "C" < n FROM t ORDER BY k
+?column?:bool
+f
+t
+-- SELECT 2
+
+> SELECT k FROM t WHERE one(c, u) IN ('a', 'b')
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT lower(one(c, u)) FROM t
+ERROR 42P22: could not determine which collation to use for lower() function
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT length(one(c, u)), one(c, u) || 'x', one(one(c, u), n) FROM t ORDER BY k
+length:int4 | ?column?:text | one:text
+1 | ax | a
+1 | Bx | B
+-- SELECT 2
+
+> SELECT one(c, u) FROM t ORDER BY 1
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 15)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT one(c, u) x FROM t GROUP BY 1
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 15)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT DISTINCT one(c, u) FROM t
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 24)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT max(one(c, u)) FROM t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT one(c, u) FROM t UNION SELECT 'a'
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 15)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT count(*) FROM (SELECT one(c, u) FROM t UNION ALL SELECT 'a') z
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT one(c, u) x FROM t OFFSET 0) z WHERE x > 'a'
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM t a JOIN t b ON one(a.c, a.u) = b.n
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT pg_collation_for(one(c, u)) FROM t
+pg_collation_for:text
+NULL
+NULL
+-- SELECT 2
+
+> CREATE VIEW v AS SELECT k, one(u, replace(c, u, 'x')) x FROM t
+ERROR 42P22: could not determine which collation to use for view column "x"
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT k, x FROM v ORDER BY k
+ERROR 42P01: relation "v" does not exist (at 18)
+
+> CREATE INDEX ON t (one(c, u))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE INDEX ON t (one(u, replace(c, u, 'x')) text_pattern_ops)
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE made AS SELECT one(c, u) x, one(u, c) y FROM t
+-- SELECT 2
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'made'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191
+x | "C"
+y | "en-US-x-icu"
+-- SELECT 2
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN du AS text COLLATE "en-US-x-icu"
+-- CREATE DOMAIN
+
+> CREATE FUNCTION up(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN $1 IS NULL THEN $2 ELSE upper($1) END'
+-- CREATE FUNCTION
+
+> CREATE TABLE m1 AS SELECT one(u, c) z, k FROM t ORDER BY k
+-- SELECT 2
+
+> CREATE TABLE m2 AS SELECT one(u, c) z FROM t LIMIT 1
+-- SELECT 1
+
+> CREATE TABLE m3 AS SELECT k, one(u, c) z FROM t ORDER BY n
+-- SELECT 2
+
+> CREATE TABLE m4 AS SELECT z FROM (SELECT one(u, c) z FROM t LIMIT 5) s
+-- SELECT 2
+
+> CREATE TABLE m5 AS SELECT two(c::dc, u::du) z, one(one(u, c), c) y, up(u, c) x FROM t
+-- SELECT 2
+
+> CREATE TABLE m6 AS SELECT one(max(u), max(c)) z FROM t GROUP BY k
+-- SELECT 2
+
+> CREATE TABLE m7 AS SELECT row_number() OVER () k, one(a.u, b.c) z FROM t a LEFT JOIN t b USING (k) ORDER BY a.k
+-- SELECT 2
+
+> SELECT one(u, replace(c, u, 'x')) z INTO m8 FROM t
+-- SELECT 2
+
+> SELECT attrelid::regclass, attname, attcollation::regcollation, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid::regclass::text ~ '^m[0-9]$' AND attnum > 0 ORDER BY attrelid::regclass::text COLLATE "C", attnum
+attrelid:regclass | attname:name | attcollation:4191 | format_type:text
+m1 | z | "en-US-x-icu" | text
+m1 | k | - | integer
+m2 | z | "en-US-x-icu" | text
+m3 | k | - | integer
+m3 | z | "en-US-x-icu" | text
+m4 | z | "en-US-x-icu" | text
+m5 | z | "en-US-x-icu" | text
+m5 | y | "en-US-x-icu" | text
+m5 | x | "default" | text
+m6 | z | "en-US-x-icu" | text
+m7 | k | - | bigint
+m7 | z | "en-US-x-icu" | text
+m8 | z | "en-US-x-icu" | text
+-- SELECT 13
+
+> CREATE TABLE unmade AS SELECT c z FROM t UNION ALL SELECT u FROM t
+ERROR 42P22: no collation was derived for column "z" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE unmade AS SELECT CASE WHEN k = 1 THEN one(c, u) ELSE coalesce(u, c) END z FROM t ORDER BY k LIMIT 1
+ERROR 42P22: no collation was derived for column "z" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE unmade AS SELECT called(c, u) x FROM t
+ERROR 42P22: no collation was derived for column "x" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE unmade AS SELECT coalesce(c, u) x FROM t
+ERROR 42P22: no collation was derived for column "x" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT one(c, u), one(c, u) || 'x' FROM t WHERE length(one(u, c)) = 1
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: c, (c || 'x'::text)
+  Filter: (length(t.u) = 1)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT one('a' COLLATE "C", u), one(c, u) || one('b', c) FROM t WHERE one(lower(c), u) IS NOT NULL
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: 'a'::text COLLATE "C", (c || 'b'::text COLLATE "C")
+  Filter: (lower(t.c) IS NOT NULL)
+-- EXPLAIN
+
+> CREATE INDEX t_len ON t (length(u))
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT k FROM t WHERE length(one(u, c)) = 1 ORDER BY k
+k:int4
+1
+2
+-- SELECT 2
+

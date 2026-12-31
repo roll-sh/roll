@@ -15,6 +15,7 @@ use mq_core::auth::{Access, User};
 use mq_core::broker::{ChannelInfo, ConnectionInfo};
 use mq_core::error::{ACCESS_REFUSED, PRECONDITION_FAILED};
 use mq_core::exchange::Dest;
+use mq_core::inflow::{FREE, Part, Source};
 use mq_core::queue::{ConfirmTicket, ConsumerSink, ConsumerSpec, Delivery, Outcome, QueueHandle, QueueRef, QueueType};
 use mq_core::transport::send;
 use mq_core::value::{FieldTable, FieldValue};
@@ -52,12 +53,44 @@ enum ReadError {
     Closed,
     Io(std::io::Error),
     Decode(DecodeError),
+    /// Others wait for room, and this packet has to go.
+    GivesWay,
 }
 
 struct Reader<R> {
     rd: R,
     buf: BytesMut,
     info: Option<Arc<ConnectionInfo>>,
+    /// What is here of a packet is counted, once the client has signed in.
+    counted: Option<Counted>,
+}
+
+struct Counted {
+    broker: Arc<Broker>,
+    source: Source,
+    part: Part,
+    /// It isn't read on.
+    held: bool,
+}
+
+impl Counted {
+    /// What is here of a packet: so much. Until there is room for more; whether there is.
+    async fn more(&mut self, here: usize) -> bool {
+        self.part.is(here);
+        self.held = false;
+        // (While there is an alarm, only small packets still come.)
+        let (broker, large) = (&self.broker, here > FREE);
+        let alarm = || large && broker.alarm.load(Ordering::Acquire);
+        if self.source.lacks(alarm()) {
+            self.held = true;
+            let told = tokio::select! {
+                _ = self.source.told() => true,
+                _ = self.source.room(alarm) => false,
+            };
+            return !told;
+        }
+        true
+    }
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
@@ -70,7 +103,19 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 }
                 return Ok(p);
             }
-            let n = self.rd.read_buf(&mut self.buf).await.map_err(ReadError::Io)?;
+            let n = match &mut self.counted {
+                None => self.rd.read_buf(&mut self.buf).await,
+                Some(c) => {
+                    if !c.more(self.buf.len()).await {
+                        return Err(ReadError::GivesWay);
+                    }
+                    tokio::select! {
+                        _ = c.source.told(), if c.source.holds() => return Err(ReadError::GivesWay),
+                        n = self.rd.read_buf(&mut self.buf) => n,
+                    }
+                }
+            };
+            let n = n.map_err(ReadError::Io)?;
             if n == 0 {
                 return Err(ReadError::Closed);
             }
@@ -249,7 +294,7 @@ fn pick_vhost(broker: &Broker, cfg: &Config, username: &str, local: SocketAddr) 
 /// known.
 pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketAddr, local: SocketAddr, tls: bool, cfg: Arc<Config>, signed_in: impl FnOnce()) -> anyhow::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = Reader { rd, buf: BytesMut::with_capacity(8 * 1024), info: None };
+    let mut reader = Reader { rd, buf: BytesMut::with_capacity(8 * 1024), info: None, counted: None };
     let first = match tokio::time::timeout(cfg.login_timeout, reader.next(0, cfg.max_packet_size_unauthenticated)).await {
         Err(_) => bail!("login timeout"),
         Ok(Ok(Packet::Connect(c))) => *c,
@@ -260,7 +305,7 @@ pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketA
         }
         Ok(Err(ReadError::Decode(e))) => bail!("{e}"),
         Ok(Err(ReadError::Io(e))) => return Err(e.into()),
-        Ok(Err(ReadError::Closed)) => return Ok(()),
+        Ok(Err(ReadError::Closed | ReadError::GivesWay)) => return Ok(()),
     };
     let version = first.version;
     let refuse = async |wr: &mut tokio::io::WriteHalf<S>, code: u8, why: String| -> anyhow::Result<()> {
@@ -359,6 +404,8 @@ pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketA
     });
     broker.register_connection(info.clone());
     reader.info = Some(info.clone());
+    let source = broker.inflow.source(&broker.whose(&vhost_name), &vhost_name);
+    reader.counted = Some(Counted { broker: broker.clone(), part: source.part(), source, held: false });
     let chan = Arc::new(ChannelInfo {
         id: broker.next_id(),
         conn: id,
@@ -824,6 +871,11 @@ impl Session {
                 }
                 Some(ev) = self.events.recv() => self.on_event(ev).await,
                 _ = tokio::time::sleep_until(deadline), if ka.is_some() => {
+                    if reader.counted.as_ref().is_some_and(|c| c.held) {
+                        // It's this node that doesn't read on.
+                        last = tokio::time::Instant::now();
+                        continue;
+                    }
                     warn!(conn = %info.name, client_id = %self.client_id, "closing MQTT connection (keepalive timeout)");
                     self.disconnect(rc::KEEP_ALIVE_TIMEOUT);
                     Some(true)
@@ -831,7 +883,15 @@ impl Session {
                 r = reader.next(self.version, max_in) => {
                     last = tokio::time::Instant::now();
                     match r {
-                        Ok(p) => self.on_packet(p).await,
+                        Ok(p) => {
+                            let _busy = reader.counted.as_ref().filter(|c| c.source.holds()).map(|c| c.source.busy());
+                            self.on_packet(p).await
+                        }
+                        Err(ReadError::GivesWay) => {
+                            warn!(conn = %info.name, client_id = %self.client_id, "closing MQTT connection: a packet wasn't complete while others waited for room");
+                            self.disconnect(rc::QUOTA_EXCEEDED);
+                            Some(true)
+                        }
                         Err(ReadError::Closed) => Some(true),
                         Err(ReadError::Io(e)) => {
                             debug!(conn = %info.name, error = %e, "MQTT network error");

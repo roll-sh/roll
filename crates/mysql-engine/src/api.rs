@@ -16,6 +16,7 @@ use tokio::sync::futures::Notified;
 
 /// Who a connection is, once its password was checked.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Login {
     pub connection_id: u32,
     /// The name the client gave.
@@ -50,6 +51,7 @@ impl Login {
 
 /// The client's capabilities that change what a statement does or answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientOptions {
     /// `CLIENT_FOUND_ROWS`: an UPDATE's affected rows are those it matched.
     pub found_rows: bool,
@@ -66,7 +68,7 @@ pub struct ClientOptions {
 /// Whose privileges a session has (docs/databases/mysql-users.md). `mysql-server` checked the password
 /// against the control plane's catalog already: no database wakes for a wrong one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Access {
     /// All that a customer may do, and nothing the database's accounts say: roll's own requests.
     Full,
@@ -270,6 +272,8 @@ struct KillState {
     waits_for: std::sync::Mutex<Option<&'static str>>,
     /// Its place in its database's memory.
     place: crate::exec::place::Place,
+    /// What it needs no more and has still to let go of.
+    left: crate::exec::many::Left,
     /// Whether its client has closed the connection ([`Killer::ask`]), and when that was last asked, in microseconds
     /// since [`EPOCH`].
     closed: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -372,6 +376,10 @@ impl Killer {
 
     pub(crate) fn place(&self) -> &crate::exec::place::Place {
         &self.0.place
+    }
+
+    pub(crate) fn left(&self) -> &crate::exec::many::Left {
+        &self.0.left
     }
 
     pub(crate) fn begin(&self) {
@@ -488,6 +496,7 @@ pub enum Awake {
 /// A session with its database unloaded: everything the connection must find again. Small (what a
 /// client set, and its prepared statements' texts), and `serde` makes it bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Asleep {
     pub login: Login,
     /// The roles that were active.
@@ -518,6 +527,7 @@ pub struct Asleep {
 
 /// A user variable's value as text, and what makes it that value again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum StoredVariable {
     Null,
     Int(i64),
@@ -572,6 +582,12 @@ impl Asleep {
     /// The database it was in, for [`Process::asleep`](crate::Process::asleep).
     pub fn database(&self) -> Option<&str> {
         self.database.as_deref()
+    }
+
+    /// An error if it can't go on here with all it had: a newer release may have put it to sleep, on another node. For
+    /// whoever may still leave it there.
+    pub fn fits(&self) -> Result<()> {
+        crate::vars::Vars::from_stored(self.variables.clone()).map(drop)
     }
 
     /// About how much memory it takes: a server with a limit for sleepers reads it.
