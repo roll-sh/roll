@@ -17,7 +17,7 @@ use redis_proto::Reply;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -361,8 +361,11 @@ impl Follower {
                 _ = stopped => return,
                 r = self.redis_link(&conf) => {
                     if self.connected.swap(false, Ordering::SeqCst) {
-                        self.link_changed.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
-                        refusals = 0;
+                        let now = redis_engine::util::now_ms() as u64;
+                        // (A primary that hovers around what fits is up again after each copy, for a while.)
+                        if now.saturating_sub(self.link_changed.swap(now, Ordering::Relaxed)) >= STEADY_MS {
+                            refusals = 0;
+                        }
                     }
                     self.syncing.store(false, Ordering::Relaxed);
                     self.set_state("connect");
@@ -431,8 +434,11 @@ impl Follower {
             let replid = self.db.replid.lock();
             (replid.clone(), self.applied() + 1)
         };
-        let off = offset.to_string();
         let failing_over = self.db.failover.lock().as_ref().is_some_and(|f| f.in_progress);
+        // What's here is too much already: going on from it can only be refused again. All of the primary's
+        // data, as it is by now, may fit.
+        let whole = !failing_over && self.room().await?.is_full();
+        let (replid, off) = if whole { ("?".to_string(), "-1".to_string()) } else { (replid, offset.to_string()) };
         if failing_over {
             send(&mut wr, &[b"PSYNC", replid.as_bytes(), off.as_bytes(), b"FAILOVER"]).await?;
         } else {
@@ -514,9 +520,12 @@ impl Follower {
         };
         wr.write_all(&ack(self.applied())).await?;
         let mut dbsel = self.selected.load(Ordering::SeqCst);
-        for o in self.apply_redis(&mut buf, &mut dbsel)? {
+        // (With the copy, if there was one.)
+        let mut room = self.room().await?;
+        for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
             wr.write_all(&ack(o)).await?;
         }
+        room.check(buf.len())?;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -527,11 +536,16 @@ impl Follower {
                     }
                     self.db.io.repl_in.fetch_add(n as u64, Ordering::Relaxed);
                     self.last_contact.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
-                    for o in self.apply_redis(&mut buf, &mut dbsel)? {
+                    for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
                         wr.write_all(&ack(o)).await?;
                     }
+                    room.check(buf.len())?;
                 }
                 _ = tick.tick() => {
+                    if let Some(eng) = self.db.try_engine(0) {
+                        room.look(&eng);
+                    }
+                    room.check(buf.len())?;
                     wr.write_all(&ack(self.applied())).await?;
                     let idle = redis_engine::util::now_ms() as u64 - self.last_contact.load(Ordering::Relaxed);
                     if idle > 60_000 {
@@ -540,6 +554,12 @@ impl Follower {
                 }
             }
         }
+    }
+
+    /// (A script may hold the engine.)
+    async fn room(&self) -> anyhow::Result<Room> {
+        let db = self.db.clone();
+        Ok(tokio::task::spawn_blocking(move || Room::of(&db.engine(0))).await?)
     }
 
     /// Who stores this database, if anybody does.
@@ -601,8 +621,9 @@ impl Follower {
     }
 
     /// Apply the complete commands in `buf`. Every byte counts in the offset, PINGs and
-    /// `REPLCONF GETACK` included; returns the offsets GETACKs asked to acknowledge.
-    fn apply_redis(&self, buf: &mut BytesMut, dbsel: &mut u16) -> anyhow::Result<Vec<u64>> {
+    /// `REPLCONF GETACK` included; returns the offsets GETACKs asked to acknowledge. `room` learns what the
+    /// database takes with them.
+    fn apply_redis(&self, buf: &mut BytesMut, dbsel: &mut u16, room: &mut Room) -> anyhow::Result<Vec<u64>> {
         let mut effects = Vec::new();
         let mut acks = Vec::new();
         let mut offset = self.applied();
@@ -639,6 +660,7 @@ impl Follower {
             self.db.publish_bytes(raw.slice(..consumed), *dbsel);
             self.selected.store(*dbsel, Ordering::SeqCst);
             self.applied.store(offset, Ordering::SeqCst);
+            room.look(&eng);
         }
         Ok(acks)
     }
@@ -656,8 +678,8 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// How long until the primary is asked again, after its data was refused `refusals` times without a copy
-/// in between: a minute, then twice as long each time, up to an hour.
+/// How long until the primary is asked again, after its data was refused `refusals` times without
+/// [`STEADY_MS`] of a link in between: a minute, then twice as long each time, up to an hour.
 fn asks_again(refusals: u32) -> Duration {
     Duration::from_secs((60 << (refusals - 1).min(6)).min(3600))
 }
@@ -666,6 +688,62 @@ fn asks_again(refusals: u32) -> Duration {
 fn copy_limit(cfg: &redis_engine::Config) -> Option<u64> {
     Some(if cfg.maxmemory_cap > 0 { cfg.maxmemory_cap } else { cfg.maxmemory }).filter(|n| *n > 0)
 }
+
+/// What a copy may take of `max`: a primary whose own maximum is the same can count a little more here.
+fn with_room(max: u64) -> u64 {
+    max + max / 8
+}
+
+/// Whether what a primary goes on sending still fits. The link ends as refused when it hasn't for a while
+/// ([`Room::WHILE`]), or by far. What's here stays, and can be read.
+struct Room {
+    /// The memory the database takes, and may take (`None`: any).
+    used: u64,
+    max: Option<u64>,
+    over: Option<Instant>,
+}
+
+impl Room {
+    /// (Much can be written and removed again in one go.)
+    const WHILE: Duration = Duration::from_secs(5);
+
+    fn of(eng: &redis_engine::Engine) -> Room {
+        Room { used: eng.used_memory() as u64, max: copy_limit(&eng.cfg), over: None }
+    }
+
+    fn look(&mut self, eng: &redis_engine::Engine) {
+        (self.used, self.max) = (eng.used_memory() as u64, copy_limit(&eng.cfg));
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        self.max.is_none_or(|max| bytes <= with_room(max))
+    }
+
+    fn is_full(&self) -> bool {
+        !self.fits(self.used)
+    }
+
+    /// `waiting`: bytes of a command that isn't all there yet. None that fits is longer than the database
+    /// may be.
+    fn check(&mut self, waiting: usize) -> anyhow::Result<()> {
+        let Some(max) = self.max else { return Ok(()) };
+        if !self.fits(waiting as u64) {
+            return Err(too_large(max));
+        }
+        if !self.is_full() {
+            self.over = None;
+            return Ok(());
+        }
+        let since = *self.over.get_or_insert_with(Instant::now);
+        if self.used > max + max / 4 || since.elapsed() >= Self::WHILE {
+            return Err(too_large(max));
+        }
+        Ok(())
+    }
+}
+
+/// A link that was up for so long starts counting refusals anew.
+const STEADY_MS: u64 = 3_600_000;
 
 fn too_large(limit: u64) -> anyhow::Error {
     Refused(format!("the primary's data takes more than the {} MB of memory this database may have", limit >> 20)).into()
@@ -697,6 +775,9 @@ async fn send(wr: &mut (impl AsyncWrite + Unpin), args: &[&[u8]]) -> anyhow::Res
     Ok(())
 }
 
+/// No answer in the handshake comes near it.
+const MAX_LINE: usize = 64 << 10;
+
 /// One reply line without its CRLF (a bare `\n` keepalive reads as an empty line).
 async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> anyhow::Result<String> {
     loop {
@@ -706,6 +787,7 @@ async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> any
             let l = l.strip_suffix(b"\r").unwrap_or(l);
             return Ok(String::from_utf8_lossy(l).into_owned());
         }
+        anyhow::ensure!(buf.len() <= MAX_LINE, "bad protocol from MASTER, a line without an end");
         let r = tokio::time::timeout(Duration::from_secs(60), rd.read_buf(buf)).await??;
         if r == 0 {
             anyhow::bail!("master closed the link");
@@ -714,8 +796,8 @@ async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> any
 }
 
 /// The snapshot after FULLRESYNC: `$<len>\r\n<bytes>` (disk-based) or `$EOF:<mark>\r\n<bytes><mark>`
-/// (diskless), after any `\n` keepalives sent while the primary prepares it. One larger than `limit` is
-/// refused, as soon as that shows.
+/// (diskless), after any `\n` keepalives sent while the primary prepares it. One larger than `limit` (and
+/// some room) is refused, as soon as that shows.
 async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, limit: Option<u64>) -> anyhow::Result<Bytes> {
     let header = loop {
         let l = read_line(rd, buf).await?;
@@ -723,7 +805,7 @@ async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, lim
             break l;
         }
     };
-    let within = |n: u64| limit.filter(|max| n > *max).map_or(Ok(()), |max| Err(too_large(max)));
+    let within = |n: u64| limit.filter(|max| n > with_room(*max)).map_or(Ok(()), |max| Err(too_large(max)));
     let Some(spec) = header.strip_prefix('$') else { anyhow::bail!("bad protocol from MASTER, the first byte is not '$': {header}") };
     if let Some(mark) = spec.strip_prefix("EOF:") {
         let mark = mark.as_bytes().to_vec();
@@ -771,7 +853,7 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
                 if !d.keys.contains_key(&key[..]) {
                     d.insert_new(&key, entry);
                 }
-                over = limit.is_some_and(|max| eng.used_memory() as u64 > max);
+                over = limit.is_some_and(|max| eng.used_memory() as u64 > with_room(max));
                 if over {
                     return Err(RdbError::Corrupt("more than fits"));
                 }
@@ -780,7 +862,7 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
         }
         Ok::<(), RdbError>(())
     });
-    if let Some(max) = limit.filter(|max| over || eng.used_memory() as u64 > *max) {
+    if let Some(max) = limit.filter(|max| over || eng.used_memory() as u64 > with_room(*max)) {
         return Err(too_large(max));
     }
     if let Some(i) = beyond {
