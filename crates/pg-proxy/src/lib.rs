@@ -196,7 +196,7 @@ impl<R: Router> Proxy<R> {
     /// it was told as `host` (empty for a cancel request); `asks`: it waits for what [`passed`] says.
     pub async fn serve_spliced<S: Io>(&self, client: S, named: String, peer: SocketAddr, asks: bool) -> anyhow::Result<()> {
         let by = if asks { By::Asking } else { By::Node };
-        self.serve_from(Passed::new(client, asks), Some(named).filter(|n| !n.is_empty()), Some(peer), by).await
+        self.serve_from(Passed::new(client, asks), Some(named).filter(|n| !n.is_empty()), Some(peer), by, || ()).await
     }
 
     /// Serve a connection whose transport is already set up (the edge's TLS stream).
@@ -204,18 +204,31 @@ impl<R: Router> Proxy<R> {
     /// TLS server name); a client may name one in `options=endpoint=` instead, but not another.
     /// `peer`: the client's address (after a PROXY header), for a decoy's alert.
     pub async fn serve_connection<S: Io>(&self, client: S, named: Option<String>, peer: Option<SocketAddr>) -> anyhow::Result<()> {
-        self.serve_from(Passed::new(client, false), named, peer, By::Client).await
+        self.serve_client(client, named, peer, || ()).await
     }
 
-    async fn serve_from<S: Io>(&self, mut client: Passed<S>, named: Option<String>, peer: Option<SocketAddr>, by: By) -> anyhow::Result<()> {
+    /// [`Proxy::serve_connection`]; `known` is called once the client has said where it wants to go: until then whoever took the
+    /// connection sees to its time.
+    pub async fn serve_client<S: Io>(&self, client: S, named: Option<String>, peer: Option<SocketAddr>, known: impl FnOnce() + Send) -> anyhow::Result<()> {
+        self.serve_from(Passed::new(client, false), named, peer, By::Client, known).await
+    }
+
+    async fn serve_from<S: Io>(&self, mut client: Passed<S>, named: Option<String>, peer: Option<SocketAddr>, by: By, known: impl FnOnce() + Send) -> anyhow::Result<()> {
+        // At most one request for each kind of encryption, as libpq asks.
+        let mut asked = 0;
         let (version, mut params) = loop {
             match read_startup(&mut client).await? {
                 // Plain listener: no TLS here (roll-edge terminates it in front). Inside TLS: already encrypted.
-                Startup::Ssl | Startup::GssEnc => write_all(&mut client, b"N").await?,
+                Startup::Ssl | Startup::GssEnc if asked < 2 => {
+                    asked += 1;
+                    write_all(&mut client, b"N").await?;
+                }
+                Startup::Ssl | Startup::GssEnc => anyhow::bail!("a client asks for encryption again and again"),
                 Startup::Cancel { pid, key } => return self.forward_cancel(pid, key, by != By::Client).await,
                 Startup::Params { version, params } => break (version, params),
             }
         };
+        known();
 
         let mut endpoint = None;
         let mut named = named;

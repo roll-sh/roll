@@ -16,6 +16,8 @@ pub struct AuthRequest<'a> {
     /// entries of failed attempts.
     pub client: Option<&'a Client>,
     pub command: &'a [u8],
+    /// The connection's place among those that haven't signed in, for whoever knows before the end that it does.
+    pub place: Option<&'a roll_sign_in::Place>,
 }
 
 #[derive(Clone)]

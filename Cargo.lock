@@ -6570,6 +6570,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-sign-in",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6663,6 +6664,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "reqwest",
+ "roll-sign-in",
  "roll-tls",
  "scylla",
  "serde",
@@ -8809,6 +8811,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-sign-in",
  "serde",
  "serde_json",
  "tempfile",
@@ -8874,6 +8877,7 @@ dependencies = [
  "redis-proto",
  "reqwest",
  "roll-net",
+ "roll-sign-in",
  "roll-tls",
  "serde",
  "serde_json",
@@ -9345,6 +9349,7 @@ dependencies = [
  "roll-crypto",
  "roll-dns-update",
  "roll-keyring",
+ "roll-sign-in",
  "roll-tls",
  "serde",
  "serde_json",
@@ -9720,6 +9725,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-sign-in"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "roll-tls"
 version = "0.1.0"
 dependencies = [
@@ -9871,6 +9884,7 @@ dependencies = [
  "roll-seal",
  "roll-secrets",
  "roll-secrets-wrap",
+ "roll-sign-in",
  "roll-tls",
  "roll-uploads",
  "roll-workspace",
@@ -11777,6 +11791,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-sign-in",
  "roll-tls",
  "rustls-pemfile",
  "serde",
