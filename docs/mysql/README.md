@@ -76,13 +76,15 @@ What `mysql-control` decides:
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
-    client has been silent for 3 seconds, or after half of the 10 seconds at the next pause between two commands (of 50 ms at first,
-    of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error.
+    client has been silent for 3 seconds, or after three tenths of the 10 seconds at the next pause between two commands (of 50 ms
+    at first, then of 10). After half of them nothing new is passed on: a client that never pauses loses its connection with a
+    command that wasn't run, and one that was passed on before has the other 5 seconds for its answer. A transaction that is still
+    open then is undone, and its client's next command gets an error.
     Behind the edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is
     left (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long.
-    So three kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
-    one that takes longer than the half that is left then, one of a client that never pauses, such as an import, and one with a long
-    answer that pauses for more than 50 ms on its way, such as a large `SELECT`.
+    So two kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
+    one that takes longer than the half that is left then, and one with a long answer that pauses for more than 50 ms on its way,
+    such as a large `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
