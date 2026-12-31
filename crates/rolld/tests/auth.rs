@@ -3577,3 +3577,56 @@ async fn an_answer_that_sets_no_cache_control_comes_back_private() {
         assert_eq!(cc.as_deref(), Some("private, no-cache"), "{path} ({}) answered {cc:?}", r.status());
     }
 }
+
+/// What somebody sends whom nobody knows takes the room of unknown callers, whichever public route it goes to and also with a token
+/// that is nobody's: once there's none, the next such body is asked to come again, and the operator's is served as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_callers_bodies_take_no_room_of_anybody_elses() {
+    use tokio::io::AsyncWriteExt;
+    let home = tempfile::tempdir().unwrap();
+    let env = [("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "tasks".to_string()), ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-unknown-callers-test".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let addrs = started.addrs(&mut child).await;
+    let _d = Rolld(child);
+    let (api, port) = (addrs.url("api"), addrs.port("api"));
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let sends = |path: &str, token: Option<&str>, body: Vec<u8>| {
+        let mut req = http.post(format!("{api}{path}")).header("content-type", "application/json").body(body);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    let login = || sends("/v1/secrets/login", None, br#"{"identity":"idn_nobody","token":"x"}"#.to_vec());
+    assert_eq!(login().await, 401);
+    // They send most of their bodies, and then nothing: many short ones, until what is left of their part is too little for a long one.
+    let mut stopped = Vec::new();
+    for n in 0..90 {
+        let (path, more) = [("/v1/secrets/login", ""), ("/v1/access/oauth/revoke", ""), ("/v1/secrets/login", "Authorization: Bearer nobodys\r\n")][n % 3];
+        let kind = if n % 3 == 1 { "application/x-www-form-urlencoded" } else { "application/json" };
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {kind}\r\n{more}Content-Length: 200000\r\n\r\n").as_bytes()).await.unwrap();
+        c.write_all(&vec![b' '; 130_000]).await.unwrap();
+        stopped.push(c);
+    }
+    // (Those for whom there's none are told so after 5 s.)
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let long = || vec![b' '; 1_000_000];
+    assert_eq!(sends("/v1/secrets/login", None, long()).await, 503);
+    let began = std::time::Instant::now();
+    let known = sends("/v1/workspace/projects", Some(TOKEN), long()).await;
+    assert!(known == 400 && began.elapsed() < Duration::from_secs(3), "{known} after {:?}", began.elapsed());
+    drop(stopped);
+    let since = std::time::Instant::now();
+    while sends("/v1/secrets/login", None, long()).await == 503 {
+        assert!(since.elapsed() < Duration::from_secs(20), "their room never came back");
+    }
+    assert_eq!(login().await, 401);
+}

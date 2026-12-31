@@ -957,6 +957,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     room.halve(listen::held());
     logs::watch_room(&room);
+    auth.count_unknown(&room);
     let access = access::open(
         &args,
         &room,
@@ -1556,7 +1557,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let router = on
         .info_route(trial, cluster.node_id().to_string())
         .merge(on.off_routes())
-        .merge(roll_access::oauth::public_router(access.clone()))
+        .merge(auth.counted(roll_access::oauth::public_router(access.clone())))
         .merge(auth.gate("api", router))
         .layer(axum::middleware::from_fn(nul::front));
     // The home of several regions: each write's answer, roll secrets' and those of the products a
