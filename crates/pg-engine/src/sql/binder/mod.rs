@@ -50,7 +50,7 @@ use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::{Expr, Joined};
-use crate::sql::plan::{AggCall, OutCol, Plan, SrfCall, WindowCall};
+use crate::sql::plan::{AggCall, JoinKind, OutCol, Plan, SrfCall, WindowCall};
 use crate::types::DataType;
 use crate::types::Value;
 use crate::types::cast::{CastContext, cast_context, cast_value, common_type};
@@ -1824,8 +1824,33 @@ impl<'b, 'a> Binder<'b, 'a> {
         clause: Clause,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.in_condition(clause, matches!(clause, Clause::Where | Clause::JoinOn), f)
+    }
+
+    /// Bind a join's ON. (pull_up_sublinks: none of a full join's sub-selects is made a join, and of an outer join's only one that reads nothing but
+    /// its nullable side. `nleft`: the left side's columns.)
+    pub(crate) fn in_on(&mut self, kind: JoinKind, nleft: usize, f: impl FnOnce(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let e = self.in_condition(Clause::JoinOn, kind != JoinKind::Full, f)?;
+        if !matches!(kind, JoinKind::Left | JoinKind::Right) {
+            return Ok(e);
+        }
+        e.transform(&mut |x| {
+            Ok(match x {
+                Expr::Subquery(mut s) => {
+                    let other = s.left.iter().chain(&s.params).any(|e| e.columns().iter().any(|&c| (c < nleft) == (kind == JoinKind::Left)));
+                    if other {
+                        s.joined = Joined::No;
+                    }
+                    Expr::Subquery(s)
+                }
+                x => x,
+            })
+        })
+    }
+
+    fn in_condition<T>(&mut self, clause: Clause, root: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let prev = std::mem::replace(&mut self.level().clause, clause);
-        self.qual_root = matches!(clause, Clause::Where | Clause::JoinOn);
+        self.qual_root = root;
         let r = f(self);
         self.qual_root = false;
         self.level().clause = prev;

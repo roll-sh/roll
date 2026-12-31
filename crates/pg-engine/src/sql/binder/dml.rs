@@ -3258,7 +3258,18 @@ impl Binder<'_, '_> {
         // ON
         self.level().scope = full.clone();
         let on = s.join_condition.as_deref().unwrap();
-        let cond = self.in_clause(Clause::JoinOn, |b| b.bind_expr(on))?;
+        // (transform_MERGE_to_join: by the actions there are, DO NOTHING ones aside.)
+        let acting = |m: MergeWhen| whens.iter().any(|w| merge_when(w) == m && merge_cmd(w) != pb::CmdType::CmdNothing);
+        let kind = match (
+            by_target && acting(MergeWhen::NotMatchedByTarget),
+            by_source && acting(MergeWhen::NotMatchedBySource),
+        ) {
+            (false, false) => JoinKind::Inner,
+            (true, false) => JoinKind::Left,
+            (false, true) => JoinKind::Right,
+            (true, true) => JoinKind::Full,
+        };
+        let cond = self.in_on(kind, off, |b| b.bind_expr(on))?;
         // Postgres doesn't coerce MERGE's join condition: a non-boolean value is read as a
         // boolean when it runs (an integer is true when not zero).
         let cond = match cond.ty() {
@@ -3271,17 +3282,6 @@ impl Binder<'_, '_> {
                 &|_| crate::error::internal("int4 to boolean"),
             )?,
             _ => Expr::IsNull(Box::new(cond), true),
-        };
-        // (transform_MERGE_to_join: by the actions there are, DO NOTHING ones aside.)
-        let acting = |m: MergeWhen| whens.iter().any(|w| merge_when(w) == m && merge_cmd(w) != pb::CmdType::CmdNothing);
-        let kind = match (
-            by_target && acting(MergeWhen::NotMatchedByTarget),
-            by_source && acting(MergeWhen::NotMatchedBySource),
-        ) {
-            (false, false) => JoinKind::Inner,
-            (true, false) => JoinKind::Left,
-            (false, true) => JoinKind::Right,
-            (true, true) => JoinKind::Full,
         };
         let plan = super::optimize::join(
             &self.cat,

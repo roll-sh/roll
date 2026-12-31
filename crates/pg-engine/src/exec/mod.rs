@@ -2727,14 +2727,18 @@ impl<'a> ExecCtx<'a> {
         if equal && (!epq::read_in_part(s) || epq::made_join(s)) || s.test_op.is_some() || !s.params.is_empty() || !self.outer.borrow().is_empty() && reads_enclosing(&s.plan, 0) {
             return Ok(None);
         }
-        if let Some(known) = self.in_turn.borrow().get(&s.id) {
+        // (A recheck keeps none of them: EvalPlanQualStart has no plan of a sub-select rewind, so ExecReScanMaterial reads it anew each time.)
+        let anew = self.rechecks_now();
+        if !anew && let Some(known) = self.in_turn.borrow().get(&s.id) {
             return Ok(known.clone());
         }
         let rows = match crate::sql::explain::plan_observable(&s.plan) {
             true => Some(Rc::new(RefCell::new(InTurn { node: Some(nodes::open(&s.plan, self)?), rows: Vec::new() }))),
             false => None,
         };
-        self.in_turn.borrow_mut().insert(s.id, rows.clone());
+        if !anew {
+            self.in_turn.borrow_mut().insert(s.id, rows.clone());
+        }
         Ok(rows)
     }
 
