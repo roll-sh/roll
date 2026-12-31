@@ -20,7 +20,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
 - A product page: seven sections, each with its own composition (see "The product pages"). Agents,
-  Code, Secrets, Redis and Storage have pages of their own, each with a section below.
+  Code, Secrets, Redis, Storage and Tasks have pages of their own, each with a section below.
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -330,6 +330,32 @@ full of files with a bin on it. Each part is one thing roll does with files, and
 - Every file on the desk is also a real button, so the keyboard and a screen reader get all of it.
 - The days, the commands and the S3 address are roll's own: when `recover_days`' default or the
   hosted address changes, change them here.
+
+## The tasks page
+
+`/products/tasks` (`routes/products/tasks.tsx`, `components/marketing/tasks-day/`) is one day on a
+small planet, from midnight to midnight, which goes by as the page scrolls. What roll tasks does
+happens at its hour:
+
+| Hour | What you do | What it says |
+| --- | --- | --- |
+| 02:00 (`scenes/tidy.ts`) | make a mess | a schedule |
+| 09:00 (`scenes/paper.ts`) | send another paper | time zones, and clock changes |
+| 13:07 (`scenes/stairs.ts`) | take a step away, put it back | steps, retries, and what is set aside |
+| 15:30 (`scenes/line.ts`) | send ten more | a queue's limit |
+| 18:00 (`scenes/nap.ts`) | tear off a day | waiting for days in the middle of a job |
+| any (`scenes/own.ts`) | type "every weekday at 7" | your own job, and its command |
+
+- How far the page is scrolled is the only truth (`world.ts`, `KEYS`): playing, dragging the sun and
+  turning the planet all scroll the window. `day.ts` runs it on the Agents page's `ticker.ts`.
+- `job.ts` reads the sentence. It answers nothing rather than a wrong schedule.
+- The same day is written down under it as commands and code (`written.tsx`).
+- The day is dark in both themes, or midnight wouldn't be: its sky goes from black at night to a dark
+  grey at noon and back, and the sun and the moon say the hour. Its greys are in `colours.ts`; the bots
+  are the colour, with a small mark where something says something (a finished step, a failed one, the
+  barrier, the door's knob). The header is white over it (`DayHeader`), and what's written under the
+  day follows the theme. Every class starts with `td-`.
+- It plays once by itself if nobody touches it. Under reduced motion each scene shows how it ends.
 
 ## Screenshots and the tour
 

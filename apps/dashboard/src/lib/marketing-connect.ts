@@ -174,47 +174,6 @@ ch = conn.channel()
 ch.basic_publish(exchange="", routing_key="orders", body=b'{"id":1042}')`,
     },
   ],
-  // README.md, Tasks, and packages/tasks/README.md.
-  tasks: [
-    {
-      label: "roll",
-      lang: "sh",
-      code: `roll tasks publish https://example.com/hook -b '{"hi":1}' --delay 30s --retries 5
-
-roll tasks schedules create '0 9 * * MON-FRI' \\
-  --url https://example.com/report --tz Europe/Budapest`,
-    },
-    {
-      label: "TypeScript",
-      lang: "ts",
-      code: `import { Tasks } from "@roll/tasks";
-
-const tasks = new Tasks(); // ROLL_TASKS_URL, ROLL_TASKS_TOKEN
-
-await tasks.publish({
-  url: "https://example.com/hooks/welcome",
-  body: { userId: 42 },
-  delay: "10m",
-  retries: 5,
-});`,
-    },
-    {
-      label: "Workflow",
-      lang: "ts",
-      code: `import { createFunction, serve } from "@roll/tasks";
-
-export const onboarding = createFunction(
-  { id: "onboarding", trigger: { event: "user.created" }, retries: 3 },
-  async ({ event, step }) => {
-    const user = await step.run("load-user", () => db.users.find(event.data.id));
-    await step.run("send-welcome", () => email.send(user.email, "Welcome!"));
-    await step.sleep("wait-a-day", "1d");
-  },
-);
-
-const handler = serve({ appId: "my-app", functions: [onboarding] });`,
-    },
-  ],
   // docs/apps/README.md: `roll up`, `roll logs`, `roll apps rollback`, roll.toml's `[app]`.
   apps: [
     {

@@ -431,14 +431,13 @@ export const PRODUCTS: Product[] = [
         label: "roll tasks",
         lines: [
           cmd(`roll tasks publish https://example.com/hook -b '{"hi":1}' --delay 30s --retries 5`),
-          out("msg_8f2c  delivers in 30s", "ok"),
+          out("msg_01kds7m4x2q9v8r3tbn6wchz5e  https://example.com/hook", "ok"),
           cmd("roll tasks schedules create '0 9 * * MON-FRI' --url https://example.com/report --tz Europe/Budapest"),
-          out("sched_41a0  next: Mon 09:00 Europe/Budapest"),
+          out("schedule sch_01kds7p8c5j2y6fgqa4xemv9rt  next in 14h"),
         ],
       },
     ],
     dashboard: "/dashboard",
-    status: "Delivery is at least once.",
   },
   {
     slug: "apps",
