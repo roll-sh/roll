@@ -10,6 +10,9 @@ pub enum StoreError {
     BucketNotEmpty(String),
     #[error("bucket {0} has branches; delete them first")]
     BucketHasBranches(String),
+    /// Access points of its own account are on it: `points` names them.
+    #[error("bucket {bucket} has access points: {points}; delete them first, or name them to go with it")]
+    BucketHasAccessPoints { bucket: String, points: String },
     #[error("no such key {0}")]
     NoSuchKey(String),
     #[error("no such upload {0}")]

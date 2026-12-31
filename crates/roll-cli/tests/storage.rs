@@ -401,6 +401,15 @@ async fn branches_and_delete() {
 
     t.ok(&["create", "empty"]).await;
     assert_eq!(t.ok(&["delete", "empty"]).await, "deleted bucket empty\n");
+
+    // Access points keep it, unless they go too.
+    t.ok(&["create", "doors"]).await;
+    for (kind, name, on) in [(s3_store::AccessPointKind::Standard, "reader", "doors"), (s3_store::AccessPointKind::ObjectLambda, "upper", "reader")] {
+        let new = s3_store::NewAccessPoint { account: t.store.account_id(), name: name.into(), bucket: on.into(), ..Default::default() };
+        t.store.create_access_point(kind, new).await.unwrap();
+    }
+    assert!(t.fail(&["delete", "doors", "--force"]).await.contains("bucket doors has access points: reader (Object Lambda: upper)"));
+    assert_eq!(t.ok(&["delete", "doors", "--with-access-points"]).await, "deleted bucket doors\ndeleted access point reader\ndeleted Object Lambda access point upper\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

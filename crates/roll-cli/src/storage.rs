@@ -105,6 +105,9 @@ pub enum Storage {
         /// Delete every object first.
         #[arg(long)]
         force: bool,
+        /// Delete the access points on it too. Without this they keep the bucket.
+        #[arg(long)]
+        with_access_points: bool,
     },
     /// Branch a bucket: an instant copy-on-write copy under a new name.
     Branch { bucket: String, name: String },
@@ -950,11 +953,25 @@ pub async fn run(api: &Api, as_json: bool, cmd: Storage) -> anyhow::Result<()> {
             }
             v
         }
-        Storage::Delete { bucket, force } => {
-            let q = if force { "?force=true" } else { "" };
-            let v = api.call(Method::DELETE, &bucket_path(&bucket, q), None).await?;
+        Storage::Delete { bucket, force, with_access_points } => {
+            let mut q = format!("?force={force}");
+            if with_access_points {
+                // Those there are now, by name: one that's added meanwhile keeps the bucket.
+                let b = api.get(&bucket_path(&bucket, "")).await?;
+                let points = b["access_points"].as_array().cloned().unwrap_or_default();
+                let names = |all: Vec<&Value>| all.into_iter().filter_map(Value::as_str).map(enc).collect::<Vec<_>>().join(",");
+                q += &format!("&access_points={}", names(points.iter().map(|p| &p["name"]).collect()));
+                q += &format!("&object_lambda={}", names(points.iter().flat_map(|p| p["object_lambda"].as_array().into_iter().flatten()).collect()));
+            }
+            let v = api.call(Method::DELETE, &bucket_path(&bucket, &q), None).await?;
             if !as_json {
                 println!("deleted bucket {bucket}");
+                for p in v["access_points"].as_array().into_iter().flatten() {
+                    println!("deleted access point {}", s(&p["name"]));
+                    for o in p["object_lambda"].as_array().into_iter().flatten() {
+                        println!("deleted Object Lambda access point {}", s(o));
+                    }
+                }
                 return Ok(());
             }
             v
