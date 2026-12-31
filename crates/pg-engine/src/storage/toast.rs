@@ -238,6 +238,11 @@ pub fn decode_into(
 
 /// The pointers of the stored row `bytes` (column, value id).
 pub fn pointers(bytes: &[u8]) -> Result<Vec<(usize, ValueId)>> {
+    Ok(sized_pointers(bytes)?.into_iter().map(|(i, id, _)| (i, id)).collect())
+}
+
+/// `pointers`, with the length of each value as encoded.
+pub fn sized_pointers(bytes: &[u8]) -> Result<Vec<(usize, ValueId, usize)>> {
     let mut out = Vec::new();
     if !has_external(bytes) {
         return Ok(out);
@@ -246,11 +251,16 @@ pub fn pointers(bytes: &[u8]) -> Result<Vec<(usize, ValueId)>> {
     let n = get_varint(bytes, &mut pos)? as usize;
     for i in 0..n {
         match read_pointer(bytes, &mut pos)? {
-            Some((id, _)) => out.push((i, id)),
+            Some((id, len)) => out.push((i, id, len)),
             None => skip_value(bytes, &mut pos)?,
         }
     }
     Ok(out)
+}
+
+/// The bytes of a string whose value takes `encoded` bytes (`row::encode_value`: its tag, its length, the bytes).
+pub fn string_len(encoded: usize) -> Option<usize> {
+    (1..=9).map_while(|n| encoded.checked_sub(1 + n).map(|len| (n, len))).find(|(n, len)| len.checked_shr(7 * (*n as u32 - 1)).unwrap_or(0) > 0 && len >> (7 * n) == 0).map(|(_, len)| len)
 }
 
 /// Out-of-line value `key` as a reader with snapshot `ts` of `view` sees it.

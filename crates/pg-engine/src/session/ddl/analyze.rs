@@ -33,6 +33,252 @@ impl Drop for ProgressEnd<'_> {
     }
 }
 
+/// A row of the sample.
+enum Kept {
+    /// Of a catalog or a foreign table.
+    Made(Row),
+    /// As stored, its out-of-line values left where they are: its key, its bytes (None: they are read again), and which of the
+    /// sample's `sources` it is of.
+    Stored(Box<[u8]>, Option<Box<[u8]>>, usize),
+}
+
+impl Kept {
+    fn stored(batch: &crate::storage::batch::RowBatch, lz: &crate::storage::batch::LazyRows, i: usize, from: usize) -> Kept {
+        Kept::Stored(batch.key(i).into(), Some(stored_row(batch, lz, i).into()), from)
+    }
+
+    /// The memory it takes, about.
+    fn size(&self) -> usize {
+        size_of::<(usize, Kept)>() + match self {
+            Kept::Made(r) => crate::exec::workmem::row_memory(r),
+            Kept::Stored(k, b, _) => k.len() + 16 + b.as_ref().map_or(0, |b| b.len() + 16),
+        }
+    }
+}
+
+/// A table that rows of the sample are of.
+struct Source {
+    table: Arc<Table>,
+    /// Where it has the analyzed table's columns, if it isn't that.
+    map: Option<Vec<Option<usize>>>,
+    values: Option<Arc<crate::txn::toast::Source>>,
+}
+
+impl Source {
+    fn of(t: &Table, map: Option<Vec<Option<usize>>>, ctx: &crate::exec::ExecCtx) -> Source {
+        let start = crate::storage::keys::index_prefix(t.oid, 0);
+        let values = ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start)).source().cloned();
+        Source { table: Arc::new(t.clone()), map, values }
+    }
+}
+
+/// The sample, in the table's order.
+struct Sample {
+    rows: Vec<Kept>,
+    sources: Vec<Source>,
+}
+
+impl Sample {
+    /// Each row, one at a time: nothing of it is held after `f`.
+    fn each(&self, ctx: &crate::exec::ExecCtx, mut f: impl FnMut(&mut SampleRow) -> Result<()>) -> Result<()> {
+        for kept in &self.rows {
+            ctx.check()?;
+            let of = match kept {
+                Kept::Made(_) => None,
+                Kept::Stored(_, _, from) => self.sources.get(*from),
+            };
+            f(&mut SampleRow { kept, of, row: Vec::new(), left: Vec::new() })?;
+        }
+        Ok(())
+    }
+}
+
+/// A row of the sample as `Sample::each` hands it out: `read` or `whole` first.
+struct SampleRow<'a> {
+    kept: &'a Kept,
+    of: Option<&'a Source>,
+    /// Its values, in its own table's order.
+    row: Row,
+    /// The columns whose values weren't read, too wide to be looked at, each with its width.
+    left: Vec<(usize, usize)>,
+}
+
+impl SampleRow<'_> {
+    fn stored(&self, key: &[u8], bytes: &Option<Box<[u8]>>, ctx: &crate::exec::ExecCtx) -> Result<bytes::Bytes> {
+        match bytes {
+            Some(b) => Ok(bytes::Bytes::copy_from_slice(b)),
+            None => {
+                crate::exec::dml::SAMPLED_AGAIN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ctx.txn.borrow().get_raw(key)?.ok_or_else(|| crate::error::internal("a row of ANALYZE's sample is gone"))
+            }
+        }
+    }
+
+    /// Reads it for the statistics of `cols` (of the analyzed table; whether the column's values are needed however wide they are).
+    fn read(&mut self, cols: impl Iterator<Item = (usize, bool)>, ctx: &crate::exec::ExecCtx) -> Result<()> {
+        use crate::storage::toast;
+        let (key, bytes, of) = match (self.kept, self.of) {
+            (Kept::Stored(key, bytes, _), Some(of)) => (key, self.stored(key, bytes, ctx)?, of),
+            (Kept::Made(r), _) => {
+                self.row = r.clone();
+                return Ok(());
+            }
+            _ => return Err(crate::error::internal("a row of ANALYZE's sample without its table")),
+        };
+        let t = &of.table;
+        let apart = toast::sized_pointers(&bytes)?;
+        if apart.is_empty() {
+            self.row = crate::exec::scan::decode_table_row(t, &bytes)?;
+            return Ok(());
+        }
+        let utf8 = crate::types::collation::database_encoding() == crate::types::collation::dblocale::UTF8;
+        let mut need = vec![false; t.columns.len()];
+        for (c, reads) in cols {
+            if let Some(i) = self.at(c) {
+                // (A string's width is known from its length alone, where the database's encoding is the one it is stored in.)
+                let wide = apart.iter().find(|a| a.0 == i).and_then(|a| match t.columns[i].ty {
+                    DataType::Text | DataType::Varchar(_) | DataType::Json if !utf8 => None,
+                    DataType::Text | DataType::Varchar(_) | DataType::Json | DataType::Bytea => toast::string_len(a.2).map(|l| l + 4),
+                    _ => None,
+                });
+                match wide.filter(|w| !reads && *w > WIDTH_THRESHOLD) {
+                    Some(w) => self.left.push((i, w)),
+                    None => need[i] = true,
+                }
+            }
+        }
+        let data = crate::exec::scan::row_data(&bytes)?;
+        let stored = crate::storage::sst::get_varint(data, &mut 0)? as usize;
+        self.row = t.columns.iter().enumerate().map(|(i, c)| c.missing.clone().filter(|_| i >= stored).unwrap_or(Value::Null)).collect();
+        let values = of.values.as_ref().ok_or_else(|| crate::error::internal("a row's out-of-line values without their source"))?;
+        toast::decode_into(key, data, &need, &mut self.row, &mut |k| values.fetch(k))
+    }
+
+    /// Reads all of it: a row of the analyzed table.
+    fn whole(&mut self, ctx: &crate::exec::ExecCtx) -> Result<&Row> {
+        if let (Kept::Stored(key, bytes, _), Some(of)) = (self.kept, self.of) {
+            let bytes = self.stored(key, bytes, ctx)?;
+            let whole = match &of.values {
+                Some(v) => v.resolve(key, bytes)?,
+                None => bytes,
+            };
+            self.row = crate::exec::scan::decode_table_row(&of.table, &whole)?;
+        } else {
+            self.read(std::iter::empty(), ctx)?;
+        }
+        if let Some(map) = self.of.and_then(|o| o.map.as_ref()) {
+            self.row = map.iter().map(|m| m.and_then(|i| self.row.get(i).cloned()).unwrap_or(Value::Null)).collect();
+        }
+        Ok(&self.row)
+    }
+
+    /// Where it has column `col` of the analyzed table.
+    fn at(&self, col: usize) -> Option<usize> {
+        match self.of.and_then(|o| o.map.as_ref()) {
+            Some(map) => map.get(col).copied().flatten(),
+            None => Some(col),
+        }
+    }
+
+    /// Its value of column `col` goes to `to`: the memory that takes.
+    fn give(&mut self, col: usize, to: &mut ColumnSample, fmt: &FormatCtx) -> usize {
+        let Some(i) = self.at(col).filter(|i| *i < self.row.len()) else { return to.add(Value::Null, fmt) };
+        if let Some((_, width)) = self.left.iter().find(|l| l.0 == i) {
+            to.add_wide(*width);
+            return 0;
+        }
+        to.add(std::mem::replace(&mut self.row[i], Value::Null), fmt)
+    }
+}
+
+/// What the statistics of one column keep of its sampled values.
+struct ColumnSample {
+    ty: DataType,
+    fresh: bool,
+    kind: Kind,
+    rows: usize,
+    nulls: usize,
+    /// The ones that aren't too wide, in order.
+    values: Vec<Value>,
+    /// How many are (past WIDTH_THRESHOLD, uncompressed).
+    wide: usize,
+    /// All of theirs.
+    width: usize,
+    /// The memory `values` takes.
+    bytes: usize,
+}
+
+/// How a column's values are looked at: nothing but their size (compute_trivial_stats), as they are, by an array's elements too, or by
+/// a tsvector's lexemes alone.
+enum Kind {
+    Counted,
+    Values,
+    Elements(Elements, DataType),
+    Lexemes(Lexemes),
+}
+
+impl ColumnSample {
+    fn new(tg: &Target, cat: &crate::catalog::Catalog) -> ColumnSample {
+        let kind = match &tg.ty {
+            DataType::TsVector => Kind::Lexemes(Lexemes::new(tg)),
+            DataType::Range(_) | DataType::Multirange(_) => Kind::Values,
+            ty if type_ops(cat, ty).0 == 0 => Kind::Counted,
+            DataType::Array(e) if matches!(type_ops(cat, e), (eq, lt) if eq != 0 && lt != 0) && cat.type_hashable(e) => {
+                Kind::Elements(Elements::new(tg), (**e).clone())
+            }
+            _ => Kind::Values,
+        };
+        ColumnSample { ty: tg.ty.clone(), fresh: tg.fresh, kind, rows: 0, nulls: 0, values: Vec::new(), wide: 0, width: 0, bytes: 0 }
+    }
+
+    /// Whether the values are needed however wide they are.
+    fn reads(&self) -> bool {
+        matches!(self.kind, Kind::Elements(..) | Kind::Lexemes(_)) || self.keeps_all()
+    }
+
+    fn keeps_all(&self) -> bool {
+        matches!(self.ty, DataType::Range(_) | DataType::Multirange(_))
+    }
+
+    /// A value too wide, of `width`.
+    fn add_wide(&mut self, width: usize) {
+        self.rows += 1;
+        self.wide += 1;
+        self.width += width;
+    }
+
+    /// The next row's value: the memory it takes from now on.
+    fn add(&mut self, v: Value, fmt: &FormatCtx) -> usize {
+        self.rows += 1;
+        if v.is_null() {
+            self.nulls += 1;
+            return 0;
+        }
+        let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
+        let len = relsize::typlen(&self.ty);
+        let raw = if len < 0 { relsize::datum_width(&v, &self.ty, &text) } else { 0 };
+        // A short header (1 byte) where a new datum has 4.
+        self.width += if self.fresh && len == -1 && raw <= 127 { raw + 3 } else { raw };
+        match &mut self.kind {
+            Kind::Counted => return 0,
+            Kind::Lexemes(l) => {
+                l.add(&v);
+                return 0;
+            }
+            Kind::Elements(e, _) if raw <= ARRAY_WIDTH_THRESHOLD => e.add(&v),
+            _ => {}
+        }
+        if raw > WIDTH_THRESHOLD && !self.keeps_all() {
+            self.wide += 1;
+            return 0;
+        }
+        self.values.push(v);
+        let more = crate::exec::workmem::row_memory(&self.values[self.values.len() - 1..]);
+        self.bytes += more;
+        more
+    }
+}
+
 /// One column (or index expression) to analyze.
 struct Target {
     attnum: i16,
@@ -176,16 +422,35 @@ impl Ddl<'_, '_> {
             z ^ (z >> 31)
         };
         // (Each kept row with its place in the table; a stored row is decoded only once it
-        // is in the sample at the end, the same picks.)
-        let mut reservoir: Vec<(usize, std::result::Result<Row, Vec<u8>>)> = Vec::new();
-        let mut total = 0usize;
-        let mut offer = |row: &mut dyn FnMut() -> std::result::Result<Row, Vec<u8>>| {
-            if total < want {
-                reservoir.push((total, row()));
-            } else {
-                let j = (next() % (total as u64 + 1)) as usize;
-                if j < want {
-                    reservoir[j] = (total, row());
+        // is in the sample at the end, the same picks, and its out-of-line values are read then.)
+        let mut reservoir: Vec<(usize, Kept)> = Vec::new();
+        let mut sources: Vec<Source> = Vec::new();
+        let mut held = crate::exec::workmem::Held::new(self.ctx);
+        let (mut total, mut keys) = (0usize, false);
+        let mut offer = |row: &mut dyn FnMut() -> Kept| {
+            let at = if total < want { reservoir.len() } else { (next() % (total as u64 + 1)) as usize };
+            if at < want {
+                let mut row = row();
+                if let (true, Kept::Stored(_, bytes, _)) = (keys, &mut row) {
+                    *bytes = None;
+                }
+                let mut size = held.bytes() + row.size();
+                match reservoir.get_mut(at) {
+                    Some(r) => {
+                        size -= r.1.size();
+                        *r = (total, row);
+                    }
+                    None => reservoir.push((total, row)),
+                }
+                if held.now(size) && !keys {
+                    // (Too much for the rows as well: they are read again by their keys.)
+                    keys = true;
+                    for (_, r) in &mut reservoir {
+                        if let Kept::Stored(_, bytes, _) = r {
+                            *bytes = None;
+                        }
+                    }
+                    held.now(reservoir.iter().map(|r| r.1.size()).sum());
                 }
             }
             total += 1;
@@ -195,16 +460,13 @@ impl Ddl<'_, '_> {
         // are is what the caller would count again.)
         let mut local = None;
         if inherit {
-            for row in self.inherited_rows(t)? {
-                let mut row = Some(row);
-                offer(&mut || Ok(row.take().unwrap()));
-            }
+            self.inherited_rows(t, &mut sources, &mut offer)?;
         } else if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&self.cat, t) {
             // postgresAcquireSampleRowsFunc: the remote table's rows, sampled remotely when
             // it has more than the sample takes; its pages and rows are pg_class's.
             let s = crate::ext::postgres_fdw::scan::remote_sample(t, self.ctx, want, &mut |row| {
                 let mut row = Some(row);
-                offer(&mut || Ok(row.take().unwrap()));
+                offer(&mut || Kept::Made(row.take().unwrap()));
             })?;
             self.cat.relstats.insert(t.oid, RelStats { pages: s.pages, tuples: s.total, allvisible: 0, allfrozen: 0 });
             if s.sampled {
@@ -214,7 +476,7 @@ impl Ddl<'_, '_> {
             // file_fdw's file_acquire_sample_rows.
             for row in crate::ext::file_fdw::read_all(t, self.ctx)? {
                 let mut row = Some(row);
-                offer(&mut || Ok(row.take().unwrap()));
+                offer(&mut || Kept::Made(row.take().unwrap()));
             }
         } else if let Some(st) = crate::sql::paths::stand_in_of(t) {
             // A system catalog: the rows it shows.
@@ -222,7 +484,7 @@ impl Ddl<'_, '_> {
             local = Some(rows.len());
             for row in rows {
                 let mut row = Some(row);
-                offer(&mut || Ok(row.take().unwrap()));
+                offer(&mut || Kept::Made(row.take().unwrap()));
             }
         } else {
             let start = crate::storage::keys::index_prefix(t.oid, 0);
@@ -242,6 +504,7 @@ impl Ddl<'_, '_> {
             // pages are read, each a row id range of the estimate's pages over the ids there
             // are (acquire_sample_rows' two stages: the block sampler, then the reservoir),
             // and its tuples are estimated from them, as PostgreSQL's are.
+            sources.push(Source::of(t, None, self.ctx));
             let ranges = match &chosen {
                 Some(c) if estimated && t.has_rowid() => self.rowid_blocks(t, &start, &end, c)?,
                 _ => None,
@@ -267,7 +530,7 @@ impl Ddl<'_, '_> {
                     page()?;
                     // (A batch at a time: the rows by reference, as a scan node reads them,
                     // not a copy of each row's key and value.)
-                    let mut scan = self.ctx.txn.borrow().scan(&ranges[i].0, &ranges[j - 1].1);
+                    let mut scan = self.ctx.txn.borrow().scan(&ranges[i].0, &ranges[j - 1].1).raw();
                     let mut batch = crate::storage::batch::RowBatch::default();
                     let (mut lz, cols) = (crate::storage::batch::LazyRows::default(), scan.has_cols());
                     loop {
@@ -286,7 +549,7 @@ impl Ddl<'_, '_> {
                             page()?;
                         }
                         seen += 1;
-                        offer(&mut || Err(stored_row(&batch, &lz, row)));
+                        offer(&mut || Kept::stored(&batch, &lz, row, 0));
                     }
                     // (The run's last pages without rows.)
                     for _ in at + 1..j {
@@ -302,7 +565,7 @@ impl Ddl<'_, '_> {
                 let db = &self.ctx.sess.db;
                 let read_once = !estimated && t.indexes.is_empty() && t.pkey_index.is_none()
                     && db.unchanged.bulk_loaded(&db.store, t.oid);
-                let mut scan = self.ctx.txn.borrow().scan(&start, &end);
+                let mut scan = self.ctx.txn.borrow().scan(&start, &end).raw();
                 let mut batch = crate::storage::batch::RowBatch::default();
                 let (mut lz, cols) = (crate::storage::batch::LazyRows::default(), scan.has_cols());
                 let mut i = 0usize;
@@ -335,7 +598,7 @@ impl Ddl<'_, '_> {
                         progress.set(2, blocks_done);
                         self.vacuum_delay_point(1)?;
                     }
-                    offer(&mut || Err(stored_row(&batch, &lz, at)));
+                    offer(&mut || Kept::stored(&batch, &lz, at, 0));
                 }
             }
             sampled = chosen.is_some();
@@ -364,61 +627,76 @@ impl Ddl<'_, '_> {
         // (Sampled by pages: the table's rows all the same.)
         let total = if sampled { all_rows } else { total };
         reservoir.sort_unstable_by_key(|(i, _)| *i);
-        let sample: Vec<Row> = reservoir
-            .into_iter()
-            .map(|(_, r)| match r {
-                Ok(row) => Ok(row),
-                Err(bytes) => crate::exec::scan::decode_table_row(t, &bytes),
-            })
-            .collect::<Result<_>>()?;
-        if sample.is_empty() {
+        if reservoir.is_empty() {
             return Ok(local);
         }
+        let sample = Sample { rows: reservoir.into_iter().map(|(_, r)| r).collect(), sources };
         progress.set(0, 3);
         let fmt = FormatCtx::default();
         let mut computed = Vec::new();
-        for tg in &targets {
-            let col = (tg.attnum - 1) as usize;
-            let values: Vec<&Value> = sample
-                .iter()
-                .map(|r| r.get(col).unwrap_or(&Value::Null))
-                .collect();
-            if let Some(st) = self.column_stats(tg, &values, total as f64, &fmt)? {
-                // (do_analyze_rel: the column's n_distinct, or n_distinct_inherited for the
-                // inheritance tree's statistics, set by ALTER COLUMN ... SET, stands for what
-                // the sample gave.)
-                let opt = if inherit { "n_distinct_inherited=" } else { "n_distinct=" };
-                let set = (t.columns.get(col).into_iter())
-                    .flat_map(|c| c.options.iter())
-                    .find_map(|o| o.strip_prefix(opt)?.parse::<f64>().ok())
-                    .filter(|d| *d != 0.0);
-                computed.push(ColStats {
-                    attnum: tg.attnum,
-                    inherit,
-                    distinct: set.map_or(st.distinct, |d| d as f32),
-                    ..st
-                });
+        // (As many columns at a time as may be held of the sample: the others' values with another pass over it.)
+        let mut left: Vec<&Target> = targets.iter().collect();
+        while !left.is_empty() {
+            let mut cols: Vec<ColumnSample> = left.iter().map(|tg| ColumnSample::new(tg, &self.cat)).collect();
+            let mut held = crate::exec::workmem::Held::new(self.ctx);
+            sample.each(self.ctx, |r| {
+                r.read(left[..cols.len()].iter().zip(&cols).map(|(tg, c)| ((tg.attnum - 1) as usize, c.reads())), self.ctx)?;
+                let mut more = 0;
+                for (tg, c) in left.iter().zip(&mut cols) {
+                    more += r.give((tg.attnum - 1) as usize, c, &fmt);
+                }
+                if held.add(more) && cols.len() > 1 {
+                    // (The last columns go: of what each holds, enough for the rest.)
+                    let had = held.bytes();
+                    let mut now = had;
+                    while cols.len() > 1 && now > had / 2 {
+                        now -= cols.pop().map_or(0, |c| c.bytes).min(now);
+                    }
+                    held.now(now);
+                }
+                Ok(())
+            })?;
+            if cols.len() < left.len() {
+                crate::exec::dml::SAMPLED_AGAIN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for (tg, values) in left.drain(..cols.len()).zip(cols) {
+                let col = (tg.attnum - 1) as usize;
+                if let Some(st) = self.column_stats(tg, values, total as f64, &fmt)? {
+                    // (do_analyze_rel: the column's n_distinct, or n_distinct_inherited for the
+                    // inheritance tree's statistics, set by ALTER COLUMN ... SET, stands for what
+                    // the sample gave.)
+                    let opt = if inherit { "n_distinct_inherited=" } else { "n_distinct=" };
+                    let set = (t.columns.get(col).into_iter())
+                        .flat_map(|c| c.options.iter())
+                        .find_map(|o| o.strip_prefix(opt)?.parse::<f64>().ok())
+                        .filter(|d| *d != 0.0);
+                    computed.push(ColStats {
+                        attnum: tg.attnum,
+                        inherit,
+                        distinct: set.map_or(st.distinct, |d| d as f32),
+                        ..st
+                    });
+                }
             }
         }
         store(&mut self.cat.colstats, t.oid, inherit, computed);
         self.analyze_statistics(t, &targets, &sample, total as f64, inherit, &fmt)?;
         for (bix, cols) in index_targets {
-            let mut keys: Vec<Vec<Value>> = Vec::new();
-            for row in &sample {
-                if let Some(v) = super::table::index_values(&bix, row, self)? {
-                    keys.push(v);
+            let mut values: Vec<ColumnSample> = cols.iter().map(|tg| ColumnSample::new(tg, &self.cat)).collect();
+            sample.each(self.ctx, |r| {
+                if let Some(mut keys) = super::table::index_values(&bix, r.whole(self.ctx)?, self)? {
+                    for (tg, c) in cols.iter().zip(&mut values) {
+                        c.add(std::mem::replace(&mut keys[(tg.attnum - 1) as usize], Value::Null), &fmt);
+                    }
                 }
-            }
-            if keys.is_empty() {
-                continue;
-            }
+                Ok(())
+            })?;
+            let Some(keys) = values.first().map(|c| c.rows).filter(|n| *n > 0) else { continue };
             // The index's share of the table, scaled from the sample.
-            let total_index = (keys.len() as f64 * total as f64 / sample.len() as f64).ceil();
+            let total_index = (keys as f64 * total as f64 / sample.rows.len() as f64).ceil();
             let mut computed = Vec::new();
-            for tg in &cols {
-                let values: Vec<&Value> =
-                    keys.iter().map(|k| &k[(tg.attnum - 1) as usize]).collect();
-                if let Some(st) = self.column_stats(tg, &values, total_index, &fmt)? {
+            for (tg, values) in cols.iter().zip(values) {
+                if let Some(st) = self.column_stats(tg, values, total_index, &fmt)? {
                     computed.push(ColStats {
                         attnum: tg.attnum,
                         inherit: false,
@@ -492,7 +770,7 @@ impl Ddl<'_, '_> {
         &mut self,
         t: &Table,
         targets: &[Target],
-        sample: &[Row],
+        sample: &Sample,
         total: f64,
         inherit: bool,
         fmt: &FormatCtx,
@@ -508,7 +786,7 @@ impl Ddl<'_, '_> {
             .cloned()
             .collect();
         let ta = Arc::new(t.clone());
-        let numrows = sample.len();
+        let numrows = sample.rows.len();
         for st in objs {
             let cols: Option<Vec<&Target>> = st
                 .columns
@@ -542,62 +820,38 @@ impl Ddl<'_, '_> {
             if stattarget == 0 {
                 continue;
             }
+            let key = |attnum, ty: DataType, type_oid, coll, fresh| StatKey {
+                like: type_coll(&self.cat, &ty, coll).filter(|c| !c.deterministic),
+                attnum, ty, type_oid, coll, values: Vec::with_capacity(numrows), wide: Vec::with_capacity(numrows), fresh,
+            };
             let mut keys: Vec<StatKey> = cols
                 .iter()
-                .map(|c| {
-                    let col = &t.columns[c.attnum as usize - 1];
-                    let values = sample
-                        .iter()
-                        .map(|r| r.get(c.attnum as usize - 1).cloned().unwrap_or(Value::Null))
-                        .collect();
-                    StatKey {
-                        attnum: c.attnum,
-                        ty: c.ty.clone(),
-                        type_oid: col.domain.unwrap_or_else(|| c.ty.oid()),
-                        coll: c.coll,
-                        values,
-                        fresh: false,
-                    }
-                })
+                .map(|c| key(c.attnum, c.ty.clone(), t.columns[c.attnum as usize - 1].domain.unwrap_or_else(|| c.ty.oid()), c.coll, false))
                 .collect();
-            for (i, e) in st.exprs.iter().enumerate() {
-                let ex = self.binder().bind_def_at(crate::sql::binder::place::Place::Key(&ta), e)?;
-                let values = sample
-                    .iter()
-                    .map(|r| crate::sql::expr::eval(&ex, r, self.ctx))
-                    .collect::<Result<Vec<_>>>()?;
+            let exprs = st.exprs.iter().map(|e| self.binder().bind_def_at(crate::sql::binder::place::Place::Key(&ta), e)).collect::<Result<Vec<_>>>()?;
+            for (i, ex) in exprs.iter().enumerate() {
                 let ty = ex.ty();
-                keys.push(StatKey {
-                    attnum: -(i as i16) - 1,
-                    type_oid: ty.oid(),
-                    coll: crate::catalog::system::type_collation(&ty),
-                    ty,
-                    values,
-                    fresh: fresh_value(&ex),
-                });
+                keys.push(key(-(i as i16) - 1, ty.clone(), ty.oid(), crate::catalog::system::type_collation(&ty), fresh_value(ex)));
             }
+            let mut held = crate::exec::workmem::Held::new(self.ctx);
+            sample.each(self.ctx, |r| {
+                let row = r.whole(self.ctx)?;
+                let mut more = 0;
+                for (i, k) in keys.iter_mut().enumerate() {
+                    let v = match i.checked_sub(cols.len()) {
+                        None => row.get(cols[i].attnum as usize - 1).cloned().unwrap_or(Value::Null),
+                        Some(e) => crate::sql::expr::eval(&exprs[e], row, self.ctx)?,
+                    };
+                    more += k.add(v, fmt);
+                }
+                held.add(more);
+                Ok(())
+            })?;
             let cmps: Vec<Box<dyn Fn(&Value, &Value) -> Ordering>> =
                 keys.iter().map(|k| value_cmp(&self.cat, &k.ty, k.coll)).collect();
-            // Rows with a value too wide to sort (build_sorted_items leaves them out).
-            let wide: Vec<Vec<bool>> = keys
-                .iter()
-                .map(|k| {
-                    let text =
-                        |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
-                    k.values
-                        .iter()
-                        .map(|v| {
-                            !v.is_null()
-                                && relsize::typlen(&k.ty) < 0
-                                && relsize::datum_width(v, &k.ty, &text) > WIDTH_THRESHOLD
-                        })
-                        .collect()
-                })
-                .collect();
             let sets = StatSets {
                 keys: &keys,
                 cmps: &cmps,
-                wide: &wide,
                 numrows,
             };
             let mut data = StatExtData {
@@ -633,8 +887,12 @@ impl Ddl<'_, '_> {
                                 stattarget,
                                 fresh: k.fresh,
                             };
-                            let vals: Vec<&Value> = k.values.iter().collect();
-                            out.push(self.column_stats(&tg, &vals, numrows as f64, fmt)?.map(
+                            let mut vals = ColumnSample::new(&tg, &self.cat);
+                            k.values.iter().zip(&k.wide).for_each(|(v, w)| match w {
+                                Some(w) => vals.add_wide(w.size),
+                                None => _ = vals.add(v.clone(), fmt),
+                            });
+                            out.push(self.column_stats(&tg, vals, numrows as f64, fmt)?.map(
                                 |cs| ColStats {
                                     attnum: 0,
                                     inherit: false,
@@ -656,10 +914,8 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// An inheritance tree's rows in the parent's column order: the parent's own, then each
-    /// child's.
-    fn inherited_rows(&self, t: &Table) -> Result<Vec<Row>> {
-        let mut out = Vec::new();
+    /// An inheritance tree's rows, the parent's own, then each child's (whose columns `Source::map` puts in the parent's order).
+    fn inherited_rows(&self, t: &Table, sources: &mut Vec<Source>, offer: &mut dyn FnMut(&mut dyn FnMut() -> Kept)) -> Result<()> {
         for oid in self.cat.inheritors(t.oid) {
             let Some(c) = self.cat.tables.get(&oid).cloned() else {
                 continue;
@@ -667,98 +923,71 @@ impl Ddl<'_, '_> {
             if c.partkey.is_some() {
                 continue;
             }
-            let map: Vec<Option<usize>> = t
-                .columns
-                .iter()
-                .map(|pc| {
-                    if pc.dropped {
-                        None
-                    } else {
-                        c.column_index(&pc.name)
-                    }
-                })
-                .collect();
-            for (_, r) in self.table_rows(&c)? {
-                out.push(
-                    map.iter()
-                        .map(|m| m.map_or(Value::Null, |i| r[i].clone()))
-                        .collect(),
-                );
+            let map = t.columns.iter().map(|pc| if pc.dropped { None } else { c.column_index(&pc.name) }).collect();
+            let from = sources.len();
+            sources.push(Source::of(&c, Some(map), self.ctx));
+            let mut scan = self.scan_rows(&c).scan.raw();
+            let mut batch = crate::storage::batch::RowBatch::default();
+            let (mut lz, cols) = (crate::storage::batch::LazyRows::default(), scan.has_cols());
+            loop {
+                batch.clear();
+                fill_sample(&mut scan, &mut batch, &mut lz, cols)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for i in batch.pos()..batch.len() {
+                    self.ctx.check()?;
+                    offer(&mut || Kept::stored(&batch, &lz, i, from));
+                }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The statistics of one column over its sampled values (`None`: nothing to store).
     fn column_stats(
         &self,
         tg: &Target,
-        values: &[&Value],
+        values: ColumnSample,
         total: f64,
         fmt: &FormatCtx,
     ) -> Result<Option<ColStats>> {
-        let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
-        let width = |v: &Value| match relsize::datum_width(v, &tg.ty, &text) {
-            // A short header (1 byte) where a new datum has 4.
-            w if tg.fresh && relsize::typlen(&tg.ty) == -1 && w <= 127 => w + 3,
-            w => w,
-        };
-        let raw = |v: &Value| {
-            if relsize::typlen(&tg.ty) < 0 {
-                relsize::datum_width(v, &tg.ty, &text)
-            } else {
-                0
-            }
-        };
-        match &tg.ty {
-            DataType::Range(rt) | DataType::Multirange(rt) => {
-                let ranges: Vec<Option<crate::types::range::Range>> = values
-                    .iter()
-                    .map(|v| match v {
-                        Value::Range(r) => Some((**r).clone()),
-                        Value::Multirange(m) => Some(match (m.first(), m.last()) {
-                            (Some(a), Some(b)) => crate::types::range::Range {
-                                empty: false,
-                                lower: a.lower.clone(),
-                                upper: b.upper.clone(),
-                                lower_inc: a.lower_inc,
-                                upper_inc: b.upper_inc,
-                            },
-                            _ => crate::types::range::Range::empty(),
-                        }),
-                        _ => None,
-                    })
-                    .collect();
-                let widths: Vec<usize> = values
-                    .iter()
-                    .filter(|v| !v.is_null())
-                    .map(|v| width(v))
-                    .collect();
-                return Ok(self.range_stats(tg, rt, &ranges, &widths, fmt));
-            }
-            _ => {}
-        }
-        if tg.ty == DataType::TsVector {
-            return Ok(Some(tsvector_stats(tg, values, &width)));
+        if let DataType::Range(rt) | DataType::Multirange(rt) = &tg.ty {
+            let ranges = values.values.iter().filter_map(|v| match v {
+                Value::Range(r) => Some((**r).clone()),
+                Value::Multirange(m) => Some(match (m.first(), m.last()) {
+                    (Some(a), Some(b)) => crate::types::range::Range {
+                        empty: false,
+                        lower: a.lower.clone(),
+                        upper: b.upper.clone(),
+                        lower_inc: a.lower_inc,
+                        upper_inc: b.upper_inc,
+                    },
+                    _ => crate::types::range::Range::empty(),
+                }),
+                _ => None,
+            });
+            return Ok(self.range_stats(tg, rt, ranges.collect(), &values, fmt));
         }
         let (eq, lt) = type_ops(&self.cat, &tg.ty);
         // (Values sort and compare under the column's collation, attcollation: a
         // non-byte-order one's groups and order are its own.)
         let coll = type_coll(&self.cat, &tg.ty, tg.coll);
-        let mut st = if lt != 0 {
-            scalar_stats(tg, values, total, eq, lt, &width, &raw, fmt, coll.as_deref())
-        } else if eq != 0 {
-            distinct_stats(tg, values, total, eq, &width, &raw, fmt)
-        } else {
-            trivial_stats(&tg.ty, values, &width)
-        };
-        if let (Some(st), DataType::Array(elem)) = (&mut st, &tg.ty) {
-            let (eeq, elt) = type_ops(&self.cat, elem);
-            if eeq != 0 && elt != 0 && self.cat.type_hashable(elem) {
-                array_stats(tg, elem, eeq, values, st, &raw, fmt, coll.as_deref());
+        Ok(match &values.kind {
+            Kind::Lexemes(c) => Some(c.stats(tg, &values)),
+            Kind::Counted => trivial_stats(&tg.ty, &values),
+            Kind::Values | Kind::Elements(..) => {
+                let mut st = if lt != 0 {
+                    scalar_stats(tg, &values, total, eq, lt, fmt, coll.as_deref())
+                } else {
+                    distinct_stats(tg, &values, total, eq, fmt)
+                };
+                if let (Some(st), Kind::Elements(c, elem)) = (&mut st, &values.kind) {
+                    c.stats(tg, elem, type_ops(&self.cat, elem).0, st, fmt, coll.as_deref());
+                }
+                st
             }
-        }
-        Ok(st)
+        })
     }
 
     /// compute_range_stats: a bounds histogram and a length histogram with the empty fraction.
@@ -766,12 +995,11 @@ impl Ddl<'_, '_> {
         &self,
         tg: &Target,
         rt: &crate::types::range::RangeType,
-        ranges: &[Option<crate::types::range::Range>],
-        widths: &[usize],
+        ranges: Vec<crate::types::range::Range>,
+        values: &ColumnSample,
         fmt: &FormatCtx,
     ) -> Option<ColStats> {
-        let samplerows = ranges.len();
-        let null_cnt = ranges.iter().filter(|r| r.is_none()).count();
+        let (samplerows, null_cnt) = (values.rows, values.nulls);
         let non_null = samplerows - null_cnt;
         if non_null == 0 {
             return (null_cnt > 0).then(|| ColStats {
@@ -784,14 +1012,14 @@ impl Ddl<'_, '_> {
             });
         }
         let nonempty: Vec<&crate::types::range::Range> =
-            ranges.iter().flatten().filter(|r| !r.empty).collect();
+            ranges.iter().filter(|r| !r.empty).collect();
         let empty_cnt = non_null - nonempty.len();
         let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
         let mut st = ColStats {
             attnum: 0,
             inherit: false,
             nullfrac,
-            width: (widths.iter().sum::<usize>() as f64 / non_null as f64) as i32,
+            width: (values.width as f64 / non_null as f64) as i32,
             distinct: -(1.0 - nullfrac as f64) as f32,
             slots: Vec::new(),
         };
@@ -901,15 +1129,51 @@ struct StatKey {
     /// The type as pg_statistic_ext_data records it (a domain's own oid).
     type_oid: u32,
     coll: u32,
+    /// Its values; NULL stands for a wide one.
     values: Vec<Value>,
+    wide: Vec<Option<Wide>>,
     fresh: bool,
+    /// The collation, where unequal strings may be equal under it.
+    like: Option<Arc<crate::types::collation::Collation>>,
+}
+
+/// A value past WIDTH_THRESHOLD, which isn't held: statistics of several columns count its row, by its hash, but don't show it.
+#[derive(Clone, Copy)]
+struct Wide {
+    hash: u128,
+    size: usize,
+}
+
+impl StatKey {
+    /// The next row's value: what it takes in memory.
+    fn add(&mut self, v: Value, fmt: &FormatCtx) -> usize {
+        let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
+        let size = if v.is_null() || relsize::typlen(&self.ty) >= 0 { 0 } else { relsize::datum_width(&v, &self.ty, &text) };
+        if size <= WIDTH_THRESHOLD {
+            self.wide.push(None);
+            self.values.push(v);
+            return crate::exec::workmem::row_memory(&self.values[self.values.len() - 1..]);
+        }
+        let half = |seed: u8| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            seed.hash(&mut h);
+            match (&self.like, &v) {
+                (Some(c), Value::Text(s)) => c.key(s).hash(&mut h),
+                _ => v.hash(&mut h),
+            }
+            u128::from(h.finish())
+        };
+        self.wide.push(Some(Wide { hash: half(0) << 64 | half(1), size }));
+        self.values.push(Value::Null);
+        size_of::<Value>() + size_of::<Option<Wide>>()
+    }
 }
 
 /// A statistics object's sampled keys, with their orderings.
 struct StatSets<'a> {
     keys: &'a [StatKey],
     cmps: &'a [Box<dyn Fn(&Value, &Value) -> Ordering>],
-    wide: &'a [Vec<bool>],
     numrows: usize,
 }
 
@@ -917,7 +1181,11 @@ impl StatSets<'_> {
     /// multi_sort_compare over the keys `dims` of rows `a` and `b`.
     fn cmp_rows(&self, a: usize, b: usize, dims: &[usize]) -> Ordering {
         for &d in dims {
-            let o = (self.cmps[d])(&self.keys[d].values[a], &self.keys[d].values[b]);
+            let k = &self.keys[d];
+            let o = match (&k.wide[a], &k.wide[b]) {
+                (None, None) => (self.cmps[d])(&k.values[a], &k.values[b]),
+                (a, b) => a.map(|w| w.hash).cmp(&b.map(|w| w.hash)),
+            };
             if o != Ordering::Equal {
                 return o;
             }
@@ -928,7 +1196,7 @@ impl StatSets<'_> {
     /// build_sorted_items: the rows without too-wide values in `dims`, sorted.
     fn sorted_rows(&self, dims: &[usize]) -> Vec<usize> {
         let mut rows: Vec<usize> = (0..self.numrows)
-            .filter(|&i| !dims.iter().any(|&d| self.wide[d][i]))
+            .filter(|&i| !dims.iter().any(|&d| self.keys[d].wide[i].is_some()))
             .collect();
         crate::sort::pg_qsort(&mut rows, |a, b| self.cmp_rows(*a, *b, dims));
         rows
@@ -1414,12 +1682,10 @@ fn sort_keys(values: &[(&Value, usize)]) -> Option<(Vec<(u64, u32)>, bool)> {
 #[allow(clippy::too_many_arguments)]
 fn scalar_stats(
     tg: &Target,
-    values: &[&Value],
+    values: &ColumnSample,
     totalrows: f64,
     eq: u32,
     lt: u32,
-    width: &dyn Fn(&Value) -> usize,
-    raw: &dyn Fn(&Value) -> usize,
     fmt: &FormatCtx,
     coll: Option<&crate::types::collation::Collation>,
 ) -> Option<ColStats> {
@@ -1427,27 +1693,9 @@ fn scalar_stats(
         Some(c) => crate::types::collation::cmp_values(c, a, b),
         None => a.cmp_total(b),
     };
-    let samplerows = values.len();
-    let (mut null_cnt, mut nonnull_cnt, mut toowide_cnt, mut total_width) =
-        (0usize, 0usize, 0usize, 0usize);
-    let mut sorted: Vec<(&Value, usize)> = Vec::new();
-    let varlena = relsize::typlen(&tg.ty) < 0;
-    for v in values {
-        if v.is_null() {
-            null_cnt += 1;
-            continue;
-        }
-        nonnull_cnt += 1;
-        if varlena {
-            total_width += width(v);
-            if raw(v) > WIDTH_THRESHOLD {
-                toowide_cnt += 1;
-                continue;
-            }
-        }
-        let tupno = sorted.len();
-        sorted.push((v, tupno));
-    }
+    let (samplerows, null_cnt, toowide_cnt, total_width) = (values.rows, values.nulls, values.wide, values.width);
+    let nonnull_cnt = samplerows - null_cnt;
+    let mut sorted: Vec<(&Value, usize)> = values.values.iter().zip(0..).collect();
     let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
     let values_cnt = sorted.len();
     if values_cnt == 0 {
@@ -1630,33 +1878,17 @@ fn scalar_stats(
 /// compute_distinct_stats: types with only "=" — an MCV list.
 fn distinct_stats(
     tg: &Target,
-    values: &[&Value],
+    values: &ColumnSample,
     totalrows: f64,
     eq: u32,
-    width: &dyn Fn(&Value) -> usize,
-    raw: &dyn Fn(&Value) -> usize,
     fmt: &FormatCtx,
 ) -> Option<ColStats> {
-    let samplerows = values.len();
+    let (samplerows, null_cnt, toowide_cnt, total_width) = (values.rows, values.nulls, values.wide, values.width);
+    let nonnull_cnt = samplerows - null_cnt;
     let num_mcv_max = tg.stattarget as usize;
     let track_max = (2 * num_mcv_max).max(10);
     let mut track: Vec<(&Value, usize)> = Vec::new();
-    let (mut null_cnt, mut nonnull_cnt, mut toowide_cnt, mut total_width) =
-        (0usize, 0usize, 0usize, 0usize);
-    let varlena = relsize::typlen(&tg.ty) < 0;
-    for v in values {
-        if v.is_null() {
-            null_cnt += 1;
-            continue;
-        }
-        nonnull_cnt += 1;
-        if varlena {
-            total_width += width(v);
-            if raw(v) > WIDTH_THRESHOLD {
-                toowide_cnt += 1;
-                continue;
-            }
-        }
+    for v in &values.values {
         let mut firstcount1 = track.len();
         let mut found = None;
         for (j, t) in track.iter().enumerate() {
@@ -1765,23 +1997,12 @@ fn distinct_stats(
 }
 
 /// compute_trivial_stats: types without "=": the null fraction and width.
-fn trivial_stats(
-    ty: &DataType,
-    values: &[&Value],
-    width: &dyn Fn(&Value) -> usize,
-) -> Option<ColStats> {
-    let null_cnt = values.iter().filter(|v| v.is_null()).count();
-    let nonnull: Vec<&&Value> = values.iter().filter(|v| !v.is_null()).collect();
-    let total: usize = if relsize::typlen(ty) < 0 {
-        nonnull.iter().map(|v| width(v)).sum()
-    } else {
-        0
-    };
+fn trivial_stats(ty: &DataType, values: &ColumnSample) -> Option<ColStats> {
     Some(ColStats {
         attnum: 0,
         inherit: false,
-        nullfrac: (null_cnt as f64 / values.len() as f64) as f32,
-        width: avg_width(ty, total, nonnull.len()),
+        nullfrac: (values.nulls as f64 / values.rows as f64) as f32,
+        width: avg_width(ty, values.width, values.rows - values.nulls),
         distinct: 0.0,
         slots: Vec::new(),
     })
@@ -1790,105 +2011,121 @@ fn trivial_stats(
 /// compute_tsvector_stats (ts_typanalyze): the null fraction, the average width, the column
 /// taken as unique, and the most common lexemes by Lossy Counting, sorted by length then bytes
 /// (tsmatchsel's binary search), their frequencies followed by the least and the greatest.
-fn tsvector_stats(tg: &Target, values: &[&Value], width: &dyn Fn(&Value) -> usize) -> ColStats {
-    let num_mcelem = tg.stattarget as usize * 10;
-    let bucket_width = (num_mcelem + 10) * 1000 / 7;
-    // (lexeme, frequency, delta)
-    let mut items: Vec<(String, usize, usize)> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let (mut null_cnt, mut total_width, mut lexeme_no, mut b_current) = (0usize, 0f64, 0usize, 1usize);
-    for v in values {
-        let Value::TsVector(tv) = v else {
-            null_cnt += 1;
-            continue;
-        };
-        total_width += width(v) as f64;
+struct Lexemes {
+    bucket_width: usize,
+    /// (lexeme, frequency, delta)
+    items: Vec<(String, usize, usize)>,
+    index: std::collections::HashMap<String, usize>,
+    lexeme_no: usize,
+    b_current: usize,
+}
+
+impl Lexemes {
+    fn new(tg: &Target) -> Lexemes {
+        let bucket_width = (tg.stattarget as usize * 10 + 10) * 1000 / 7;
+        Lexemes { bucket_width, items: Vec::new(), index: Default::default(), lexeme_no: 0, b_current: 1 }
+    }
+
+    fn add(&mut self, v: &Value) {
+        let Value::TsVector(tv) = v else { return };
         for lx in &tv.lexemes {
-            match index.get(&lx.word) {
-                Some(&i) => items[i].1 += 1,
+            match self.index.get(&lx.word) {
+                Some(&i) => self.items[i].1 += 1,
                 None => {
-                    index.insert(lx.word.clone(), items.len());
-                    items.push((lx.word.clone(), 1, b_current - 1));
+                    self.index.insert(lx.word.clone(), self.items.len());
+                    self.items.push((lx.word.clone(), 1, self.b_current - 1));
                 }
             }
-            lexeme_no += 1;
-            if lexeme_no % bucket_width == 0 {
+            self.lexeme_no += 1;
+            if self.lexeme_no % self.bucket_width == 0 {
                 // prune_lexemes_hashtable.
-                items.retain(|it| it.1 + it.2 > b_current);
-                index = items.iter().enumerate().map(|(i, it)| (it.0.clone(), i)).collect();
-                b_current += 1;
+                let b = self.b_current;
+                self.items.retain(|it| it.1 + it.2 > b);
+                self.index = self.items.iter().enumerate().map(|(i, it)| (it.0.clone(), i)).collect();
+                self.b_current += 1;
             }
         }
     }
-    let samplerows = values.len();
-    if null_cnt >= samplerows {
-        return ColStats { attnum: 0, inherit: false, nullfrac: 1.0, width: 0, distinct: 0.0, slots: Vec::new() };
+
+    fn stats(&self, tg: &Target, values: &ColumnSample) -> ColStats {
+        let num_mcelem = tg.stattarget as usize * 10;
+        let (samplerows, null_cnt, total_width) = (values.rows, values.nulls, values.width as f64);
+        let (items, lexeme_no, bucket_width) = (&self.items, self.lexeme_no, self.bucket_width);
+        if null_cnt >= samplerows {
+            return ColStats { attnum: 0, inherit: false, nullfrac: 1.0, width: 0, distinct: 0.0, slots: Vec::new() };
+        }
+        let nonnull_cnt = (samplerows - null_cnt) as f64;
+        let nullfrac = null_cnt as f64 / samplerows as f64;
+        let mut st = ColStats {
+            attnum: 0,
+            inherit: false,
+            nullfrac: nullfrac as f32,
+            width: (total_width / nonnull_cnt) as i32,
+            distinct: -(1.0 - nullfrac) as f32,
+            slots: Vec::new(),
+        };
+        let cutoff = 9 * lexeme_no / bucket_width;
+        let mut track: Vec<&(String, usize, usize)> = items.iter().filter(|it| it.1 > cutoff).collect();
+        let mut minfreq = track.iter().map(|t| t.1).min().unwrap_or(lexeme_no).min(lexeme_no);
+        let maxfreq = track.iter().map(|t| t.1).max().unwrap_or(0);
+        let mut keep = track.len();
+        if num_mcelem < track.len() {
+            track.sort_by_key(|t| std::cmp::Reverse(t.1));
+            minfreq = track[num_mcelem - 1].1;
+            keep = num_mcelem;
+        }
+        track.truncate(keep);
+        if !track.is_empty() {
+            track.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
+            let mut numbers: Vec<f32> = track.iter().map(|t| (t.1 as f64 / nonnull_cnt) as f32).collect();
+            numbers.push((minfreq as f64 / nonnull_cnt) as f32);
+            numbers.push((maxfreq as f64 / nonnull_cnt) as f32);
+            st.slots.push(StatSlot {
+                kind: KIND_MCELEM,
+                // (TextEqualOperator, the default collation.)
+                op: 98,
+                coll: 100,
+                numbers: Some(numbers),
+                values: Some((DataType::Text, track.iter().map(|t| t.0.clone()).collect())),
+                parsed: Default::default(),
+            });
+        }
+        st
     }
-    let nonnull_cnt = (samplerows - null_cnt) as f64;
-    let nullfrac = null_cnt as f64 / samplerows as f64;
-    let mut st = ColStats {
-        attnum: 0,
-        inherit: false,
-        nullfrac: nullfrac as f32,
-        width: (total_width / nonnull_cnt) as i32,
-        distinct: -(1.0 - nullfrac) as f32,
-        slots: Vec::new(),
-    };
-    let cutoff = 9 * lexeme_no / bucket_width;
-    let mut track: Vec<&(String, usize, usize)> = items.iter().filter(|it| it.1 > cutoff).collect();
-    let mut minfreq = track.iter().map(|t| t.1).min().unwrap_or(lexeme_no).min(lexeme_no);
-    let maxfreq = track.iter().map(|t| t.1).max().unwrap_or(0);
-    let mut keep = track.len();
-    if num_mcelem < track.len() {
-        track.sort_by_key(|t| std::cmp::Reverse(t.1));
-        minfreq = track[num_mcelem - 1].1;
-        keep = num_mcelem;
-    }
-    track.truncate(keep);
-    if !track.is_empty() {
-        track.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
-        let mut numbers: Vec<f32> = track.iter().map(|t| (t.1 as f64 / nonnull_cnt) as f32).collect();
-        numbers.push((minfreq as f64 / nonnull_cnt) as f32);
-        numbers.push((maxfreq as f64 / nonnull_cnt) as f32);
-        st.slots.push(StatSlot {
-            kind: KIND_MCELEM,
-            // (TextEqualOperator, the default collation.)
-            op: 98,
-            coll: 100,
-            numbers: Some(numbers),
-            values: Some((DataType::Text, track.iter().map(|t| t.0.clone()).collect())),
-            parsed: Default::default(),
-        });
-    }
-    st
 }
 
 /// compute_array_stats: the most common elements (with the minimum, maximum and null-element
 /// frequencies after them) and a histogram of distinct-element counts.
-fn array_stats(
-    tg: &Target,
-    elem: &DataType,
-    eq: u32,
-    values: &[&Value],
-    st: &mut ColStats,
-    raw: &dyn Fn(&Value) -> usize,
-    fmt: &FormatCtx,
-    coll: Option<&crate::types::collation::Collation>,
-) {
-    let num_mcelem = tg.stattarget as usize * 10;
-    let bucket_width = num_mcelem * 1000 / 7;
-    // (element, frequency, delta, last array)
-    let mut items: Vec<(Value, usize, usize, usize)> = Vec::new();
-    let mut index: std::collections::HashMap<Value, usize> = std::collections::HashMap::new();
-    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    let (mut analyzed_rows, mut element_no, mut null_elem_cnt, mut b_current) =
-        (0usize, 0usize, 0usize, 1usize);
-    for (array_no, v) in values.iter().enumerate() {
-        let Value::Array(a) = v else { continue };
-        if raw(v) > ARRAY_WIDTH_THRESHOLD {
-            continue;
+struct Elements {
+    bucket_width: usize,
+    /// (element, frequency, delta, last array)
+    items: Vec<(Value, usize, usize, usize)>,
+    index: std::collections::HashMap<Value, usize>,
+    counts: std::collections::BTreeMap<usize, usize>,
+    analyzed_rows: usize,
+    element_no: usize,
+    null_elem_cnt: usize,
+    b_current: usize,
+}
+
+impl Elements {
+    fn new(tg: &Target) -> Elements {
+        Elements {
+            bucket_width: tg.stattarget as usize * 10 * 1000 / 7,
+            items: Vec::new(),
+            index: Default::default(),
+            counts: Default::default(),
+            analyzed_rows: 0,
+            element_no: 0,
+            null_elem_cnt: 0,
+            b_current: 1,
         }
-        analyzed_rows += 1;
+    }
+
+    fn add(&mut self, v: &Value) {
+        let Value::Array(a) = v else { return };
+        let array_no = self.analyzed_rows;
+        self.analyzed_rows += 1;
         let mut null_present = false;
         let mut distinct_count = 0;
         for x in &a.items {
@@ -1896,108 +2133,115 @@ fn array_stats(
                 null_present = true;
                 continue;
             }
-            match index.get(x) {
+            match self.index.get(x) {
                 Some(&i) => {
-                    if items[i].3 == array_no {
+                    if self.items[i].3 == array_no {
                         continue;
                     }
-                    items[i].1 += 1;
-                    items[i].3 = array_no;
+                    self.items[i].1 += 1;
+                    self.items[i].3 = array_no;
                 }
                 None => {
-                    index.insert(x.clone(), items.len());
-                    items.push((x.clone(), 1, b_current - 1, array_no));
+                    self.index.insert(x.clone(), self.items.len());
+                    self.items.push((x.clone(), 1, self.b_current - 1, array_no));
                 }
             }
             distinct_count += 1;
-            element_no += 1;
-            if element_no % bucket_width == 0 {
+            self.element_no += 1;
+            if self.element_no % self.bucket_width == 0 {
                 // Prune items that can't be frequent.
-                let keep: Vec<(Value, usize, usize, usize)> = items
-                    .drain(..)
-                    .filter(|it| it.1 + it.2 > b_current)
-                    .collect();
-                items = keep;
-                index = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, it)| (it.0.clone(), i))
-                    .collect();
-                b_current += 1;
+                let b = self.b_current;
+                self.items.retain(|it| it.1 + it.2 > b);
+                self.index = self.items.iter().enumerate().map(|(i, it)| (it.0.clone(), i)).collect();
+                self.b_current += 1;
             }
         }
         if null_present {
-            null_elem_cnt += 1;
+            self.null_elem_cnt += 1;
         }
-        *counts.entry(distinct_count).or_default() += 1;
+        *self.counts.entry(distinct_count).or_default() += 1;
     }
-    if analyzed_rows == 0 {
-        return;
-    }
-    let nonnull_cnt = analyzed_rows as f64;
-    let cutoff = 9 * element_no / bucket_width;
-    let mut track: Vec<&(Value, usize, usize, usize)> =
-        items.iter().filter(|it| it.1 > cutoff).collect();
-    let mut minfreq = track
-        .iter()
-        .map(|t| t.1)
-        .min()
-        .unwrap_or(analyzed_rows)
-        .min(analyzed_rows);
-    let maxfreq = track.iter().map(|t| t.1).max().unwrap_or(0);
-    let mut keep = track.len();
-    if num_mcelem < track.len() {
-        track.sort_by_key(|b| std::cmp::Reverse(b.1));
-        minfreq = track[num_mcelem - 1].1;
-        keep = num_mcelem;
-    }
-    track.truncate(keep);
-    if !track.is_empty() {
-        track.sort_by(|a, b| match coll {
-            Some(c) => crate::types::collation::cmp_values(c, &a.0, &b.0),
-            None => a.0.cmp_total(&b.0),
-        });
-        let mut numbers: Vec<f32> = track
+
+    fn stats(
+        &self,
+        tg: &Target,
+        elem: &DataType,
+        eq: u32,
+        st: &mut ColStats,
+        fmt: &FormatCtx,
+        coll: Option<&crate::types::collation::Collation>,
+    ) {
+        let num_mcelem = tg.stattarget as usize * 10;
+        let (items, counts, bucket_width) = (&self.items, &self.counts, self.bucket_width);
+        let (analyzed_rows, element_no, null_elem_cnt) = (self.analyzed_rows, self.element_no, self.null_elem_cnt);
+        if analyzed_rows == 0 {
+            return;
+        }
+        let nonnull_cnt = analyzed_rows as f64;
+        let cutoff = 9 * element_no / bucket_width;
+        let mut track: Vec<&(Value, usize, usize, usize)> =
+            items.iter().filter(|it| it.1 > cutoff).collect();
+        let mut minfreq = track
             .iter()
-            .map(|t| (t.1 as f64 / nonnull_cnt) as f32)
-            .collect();
-        numbers.push((minfreq as f64 / nonnull_cnt) as f32);
-        numbers.push((maxfreq as f64 / nonnull_cnt) as f32);
-        numbers.push((null_elem_cnt as f64 / nonnull_cnt) as f32);
-        let vals: Vec<&Value> = track.iter().map(|t| &t.0).collect();
-        st.slots.push(StatSlot {
-            kind: KIND_MCELEM,
-            op: eq,
-            coll: tg.coll,
-            numbers: Some(numbers),
-            values: Some(slot_values(elem, &vals, fmt)),
-            parsed: Default::default(),
-        });
-    }
-    if !counts.is_empty() {
-        let num_hist = (tg.stattarget as usize).max(2);
-        let sorted: Vec<(usize, usize)> = counts.into_iter().collect();
-        let mut hist = vec![0f32; num_hist + 1];
-        hist[num_hist] = (element_no as f64 / nonnull_cnt) as f32;
-        let delta = analyzed_rows as i64 - 1;
-        let mut j = 0;
-        let mut frac = sorted[0].1 as i64 * (num_hist as i64 - 1);
-        for h in hist.iter_mut().take(num_hist) {
-            while frac <= 0 {
-                j += 1;
-                frac += sorted[j].1 as i64 * (num_hist as i64 - 1);
-            }
-            *h = sorted[j].0 as f32;
-            frac -= delta;
+            .map(|t| t.1)
+            .min()
+            .unwrap_or(analyzed_rows)
+            .min(analyzed_rows);
+        let maxfreq = track.iter().map(|t| t.1).max().unwrap_or(0);
+        let mut keep = track.len();
+        if num_mcelem < track.len() {
+            track.sort_by_key(|b| std::cmp::Reverse(b.1));
+            minfreq = track[num_mcelem - 1].1;
+            keep = num_mcelem;
         }
-        st.slots.push(StatSlot {
-            kind: KIND_DECHIST,
-            op: eq,
-            coll: tg.coll,
-            numbers: Some(hist),
-            values: None,
-            parsed: Default::default(),
-        });
+        track.truncate(keep);
+        if !track.is_empty() {
+            track.sort_by(|a, b| match coll {
+                Some(c) => crate::types::collation::cmp_values(c, &a.0, &b.0),
+                None => a.0.cmp_total(&b.0),
+            });
+            let mut numbers: Vec<f32> = track
+                .iter()
+                .map(|t| (t.1 as f64 / nonnull_cnt) as f32)
+                .collect();
+            numbers.push((minfreq as f64 / nonnull_cnt) as f32);
+            numbers.push((maxfreq as f64 / nonnull_cnt) as f32);
+            numbers.push((null_elem_cnt as f64 / nonnull_cnt) as f32);
+            let vals: Vec<&Value> = track.iter().map(|t| &t.0).collect();
+            st.slots.push(StatSlot {
+                kind: KIND_MCELEM,
+                op: eq,
+                coll: tg.coll,
+                numbers: Some(numbers),
+                values: Some(slot_values(elem, &vals, fmt)),
+                parsed: Default::default(),
+            });
+        }
+        if !counts.is_empty() {
+            let num_hist = (tg.stattarget as usize).max(2);
+            let sorted: Vec<(usize, usize)> = counts.iter().map(|(c, n)| (*c, *n)).collect();
+            let mut hist = vec![0f32; num_hist + 1];
+            hist[num_hist] = (element_no as f64 / nonnull_cnt) as f32;
+            let delta = analyzed_rows as i64 - 1;
+            let mut j = 0;
+            let mut frac = sorted[0].1 as i64 * (num_hist as i64 - 1);
+            for h in hist.iter_mut().take(num_hist) {
+                while frac <= 0 {
+                    j += 1;
+                    frac += sorted[j].1 as i64 * (num_hist as i64 - 1);
+                }
+                *h = sorted[j].0 as f32;
+                frac -= delta;
+            }
+            st.slots.push(StatSlot {
+                kind: KIND_DECHIST,
+                op: eq,
+                coll: tg.coll,
+                numbers: Some(hist),
+                values: None,
+                parsed: Default::default(),
+            });
+        }
     }
 }
 
