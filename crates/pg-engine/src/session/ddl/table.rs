@@ -4095,8 +4095,6 @@ impl Ddl<'_, '_> {
             ix.unique && bix.by_class.is_none(),
         );
         let own = made.measures();
-        // (Half the spill threshold, at most 32 MB: a build too big to buffer.)
-        let run_bytes = (self.ctx.txn.borrow().db.store.txn_spill_bytes() / 2).min(32 << 20);
         // (An SP-GiST quad_point_ops build: the points so far, and whether one has a NaN.)
         let quad = crate::exec::dml::quad_point_index(&bix, self.ctx);
         let (mut points, mut nan) = (0usize, false);
@@ -4130,9 +4128,9 @@ impl Ddl<'_, '_> {
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
         let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad && bix.by_class.is_none() {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
-                // A modelled row-id heap of at least 1 MiB can amortize a linked
+                // A modelled row-id heap of at least 64 KiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
-                0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
+                0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 8 => None,
                 w => self.build_index_parallel(t, ix, &bix, w, &progress, if measures { None } else { writes }, given)?,
             },
             false => None,
@@ -4198,7 +4196,7 @@ impl Ddl<'_, '_> {
         }
         // (PostgreSQL forms every heap row before its unique sort: one that can't be formed has failed by now.)
         if serial
-            && let Some((pages, est)) = made.finish(self, t, ix, &bix, run_bytes)?
+            && let Some((pages, est)) = made.finish(self, t, ix, &bix)?
             && let Some(m) = &mut measured
         {
             crate::exec::sizing::btree_estimated(t.oid, ix.oid, est, &self.ctx.sess.db);

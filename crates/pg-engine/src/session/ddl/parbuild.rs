@@ -190,7 +190,7 @@ struct Gathered {
     model: Vec<(Key, Vec<u8>)>,
     /// For modelled integer indexes, the row-key tail in entries.data.
     /// Only a row decoded by the general path has a separate model key.
-    int_rows: Vec<IndexRow<Range<u32>>>,
+    int_rows: Vec<IndexRow>,
     /// A row's key values and sort key (`row`'s, kept for the next row: no allocation each).
     vals: Vec<Value>,
     /// The values of `Plan::read` a row holds (`row`'s, kept for the next row).
@@ -206,8 +206,8 @@ struct Gathered {
     reserved: bool,
 }
 
-struct IndexRow<R> {
-    row: R,
+struct IndexRow {
+    row: Range<u32>,
     decoded: Option<Key>,
 }
 
@@ -618,10 +618,17 @@ trait Seen {
 /// the heap lock before writing the merged run. The merge supplies the
 /// model's key order for ascending integer/date attributes without INCLUDE.
 struct ModelRun<'a> {
-    sources: Vec<Vec<IndexRow<Tid>>>,
+    sources: Vec<ModelRows>,
     sizes: &'a [usize],
     buf: Vec<u8>,
     tree: OrderedBuild,
+}
+
+/// A participant's rows by their ordinals: the entries come in their keys' order, so each is looked up
+/// at a random place. The TIDs lie by themselves for that; few rows, if any, have a key decoded.
+struct ModelRows {
+    tids: Vec<Tid>,
+    decoded: std::collections::HashMap<u32, Key>,
 }
 
 impl ModelRun<'_> {
@@ -629,17 +636,21 @@ impl ModelRun<'_> {
         heap: &Heap,
         start: &[u8],
         sorted: &[Entries],
-        rows: Vec<Vec<IndexRow<Range<u32>>>>,
-    ) -> Option<Vec<Vec<IndexRow<Tid>>>> {
+        rows: Vec<Vec<IndexRow>>,
+    ) -> Option<Vec<ModelRows>> {
         let mut row = start.to_vec();
         let mut sources = Vec::with_capacity(rows.len());
         for (part, entries) in rows.into_iter().zip(sorted) {
-            let source = part.into_iter().map(|IndexRow { row: tail, decoded }| {
+            let mut source = ModelRows { tids: Vec::with_capacity(part.len()), decoded: Default::default() };
+            for (i, IndexRow { row: tail, decoded }) in part.into_iter().enumerate() {
                 row.truncate(start.len());
                 row.extend_from_slice(&entries.data[tail.start as usize..tail.end as usize]);
-                Some(IndexRow { row: heap.tid_of(&row)?, decoded })
-            });
-            sources.push(source.collect::<Option<Vec<_>>>()?);
+                source.tids.push(heap.tid_of(&row)?);
+                if let Some(k) = decoded {
+                    source.decoded.insert(i as u32, k);
+                }
+            }
+            sources.push(source);
         }
         Some(sources)
     }
@@ -649,10 +660,13 @@ impl Seen for ModelRun<'_> {
     fn in_memory(&mut self, source: usize, entries: &Entries, entry: Ent) {
         let end = entries.end(entry);
         let ordinal = u32::from_le_bytes(entries.data[end..end + 4].try_into().unwrap());
-        let IndexRow { row: tid, decoded } = &mut self.sources[source][ordinal as usize];
+        let ModelRows { tids, decoded } = &mut self.sources[source];
+        let tid = &tids[ordinal as usize];
         let values = &entries.data[entry.1 as usize + 8..end - entries.row(entry).tail];
         self.tree.push(values, *tid, || {
-            if let Some(key) = decoded.take() {
+            if !decoded.is_empty()
+                && let Some(key) = decoded.remove(&ordinal)
+            {
                 return key;
             }
             // put_int_key encodes each non-null value as its tag and eight bytes.
@@ -1250,6 +1264,9 @@ fn merge_runs<'a, T: Ord + 'a>(lists: Vec<Box<dyn Iterator<Item = T> + 'a>>) -> 
     })
 }
 
+/// The fewest entries a build puts in as a run of their own: fewer go through the write buffer.
+const RUN_ENTRIES: usize = 1000;
+
 /// Whether a btree's measure can be taken from its entries (`Plan::fused`).
 fn measured_by_entries(ix: &Index, bix: &BoundIndex) -> bool {
     ix.include.is_empty()
@@ -1326,16 +1343,16 @@ impl SerialBuild {
         }
     }
 
-    /// The entries go in, in their order: as one run if they are many (`run_bytes`) and none are there
+    /// The entries go in, in their order: as one run if they are many (`RUN_ENTRIES`) and none are there
     /// (`Txn::index_runs_direct`). The btree's pages, if they measure it. A duplicate is the error.
-    pub(super) fn finish(mut self, d: &Ddl, t: &Table, ix: &Index, bix: &BoundIndex, run_bytes: usize) -> Result<Option<(i32, crate::exec::sizing::btest::BtEst)>> {
+    pub(super) fn finish(mut self, d: &Ddl, t: &Table, ix: &Index, bix: &BoundIndex) -> Result<Option<(i32, crate::exec::sizing::btest::BtEst)>> {
         self.g.entries.sort();
         let (runs, sorted) = (std::mem::take(&mut self.g.runs), [std::mem::take(&mut self.g.entries)]);
         crate::exec::parscan::count_build_spills(runs.len());
         let start = crate::storage::keys::index_prefix(t.oid, 0);
         let mut measure = self.measure.take().map(|m| m.0);
         let mut dups = Dups::default();
-        let many = !runs.is_empty() || sorted[0].data.len() + self.n * 80 >= run_bytes;
+        let many = !runs.is_empty() || self.n >= RUN_ENTRIES;
         let first = crate::storage::keys::index_prefix(t.oid, ix.id);
         let put = if self.stored && many && d.ctx.txn.borrow().index_runs_direct(&first, &crate::storage::keys::prefix_end(&first))? {
             match self.unique {
@@ -2003,6 +2020,10 @@ impl Ddl<'_, '_> {
                 let mut i = at[m];
                 loop {
                     let x = e.ents[i];
+                    // (The entries lie in the rows' order, read here in their keys': fetched some ahead.)
+                    if let Some(&y) = e.ents.get(i + 12) {
+                        crate::storage::sst::prefetch(&e.data[y.1 as usize..], 1);
+                    }
                     let (k, row) = (e.key(x), e.row(x));
                     let tail = row.tail;
                     seen.push(x.0, k, row);

@@ -6296,7 +6296,7 @@ const TOP: usize = 64;
 /// Ask for the first `lines` cache lines of `b` ahead of their use: a hint, which the
 /// hardware's own prefetching follows on from (nothing on other targets).
 #[inline(always)]
-fn prefetch(b: &[u8], lines: usize) {
+pub(crate) fn prefetch(b: &[u8], lines: usize) {
     #[cfg(target_arch = "x86_64")]
     for off in (0..b.len().min(lines * 64)).step_by(64) {
         // SAFETY: the address is inside `b`; a prefetch reads nothing the program sees.
