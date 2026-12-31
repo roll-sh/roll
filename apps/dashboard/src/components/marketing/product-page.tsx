@@ -3,7 +3,6 @@ import { useRef, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { snippetsFor } from "@/lib/marketing-connect";
 import { GROUPS, PRODUCTS, type Fact, type Product } from "@/lib/marketing";
-import { AgentsCanvas } from "./agents-canvas";
 import { HERO } from "./art/hero";
 import { ART, Bento } from "./bento";
 import { BranchTimeline } from "./branch-timeline";
@@ -202,11 +201,6 @@ const DEMOS: Record<NonNullable<Product["visual"]>, { title: string; lede: strin
   zero: { title: "Scale to zero", lede: "Send it a request, then leave it alone for a few seconds, and watch what it bills against a server that never sleeps.", render: () => <ScaleSim /> },
   stream: { title: "A topic, live", lede: "Choose how many producers to run and watch the consumers keep up. The steps under it point at each part.", render: () => <StreamFlow /> },
   queue: { title: "The merge queue", lede: "Open a pull request and follow it through its batch's checks onto main, or out of the queue.", render: () => <MergeQueue /> },
-  agents: {
-    title: "Machines, threads, one question",
-    lede: "Each machine with its threads under it. Drag them around, and answer the one that's waiting.",
-    render: () => <AgentsCanvas className="bg-bg py-12 sm:py-16" />,
-  },
 };
 
 /** The product's demo, on a band of its own. */

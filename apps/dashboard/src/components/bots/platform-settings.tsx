@@ -70,7 +70,7 @@ export function PlatformForm({ bot: b, canChange, onSave }: { bot: BotRow; canCh
         <div className="min-w-0 flex-1">
           <p className="text-[13px]">Make what it needs</p>
           <p className="text-[12px] text-subtle">
-            {p.enabled ? "Projects, services, databases: made as you, within what you can do. Deleting, production and passwords ask you first." : "Off. It works in its repos only."}
+            {p.enabled ? "Projects, apps, databases: made as you, within what you can do. Deleting, production and passwords ask you first." : "Off. It works in its repos only."}
             {canChange ? "" : ` ${b.owner}'s admins change it.`}
           </p>
         </div>

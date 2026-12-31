@@ -258,7 +258,10 @@ async fn base(State(pk): S, req: Request) -> Response {
 async fn token(State(pk): S, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let now = pk.now();
-    let ip = parts.extensions.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()).unwrap_or_default();
+    let failed = format!("fail:{}", address(&parts).unwrap_or_default());
+    if pk.limits.count(&failed, now) >= 10 {
+        return too_many(60);
+    }
     // The query, or an OAuth2 form (containerd's `grant_type=password`).
     let mut q: Vec<(String, String)> = parts.uri.query().map(parse_query).unwrap_or_default();
     let mut password = None;
@@ -292,7 +295,7 @@ async fn token(State(pk): S, req: Request) -> Response {
         match pk.credentials.authenticate(secret.as_deref()).await {
             Ok(Some(c)) => c,
             Ok(None) if secret.is_some() => {
-                if !pk.limits.hit(&format!("fail:{ip}"), 10, now) {
+                if !pk.limits.hit(&failed, 10, now) {
                     return too_many(60);
                 }
                 return challenge(&pk, None, false);
@@ -301,7 +304,12 @@ async fn token(State(pk): S, req: Request) -> Response {
             Err(e) => return unavailable(e),
         }
     };
-    if pk.limits.count(&format!("fail:{ip}"), now) >= 10 {
+    let issued_at = chrono::DateTime::from_timestamp_millis(now).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(handle) = caller.handle.clone() else {
+        let t = crate::ANONYMOUS_TOKEN.to_string();
+        return with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response());
+    };
+    if !pk.limits.hit(&format!("mint:{handle}"), pk.config.mint_rate, now) {
         return too_many(60);
     }
     // Each scope: what the caller may do now, never more than asked (`*` is pull and push).
@@ -314,14 +322,6 @@ async fn token(State(pk): S, req: Request) -> Response {
         };
         granted.push(Granted { name: s.name, actions });
     }
-    let issued_at = chrono::DateTime::from_timestamp_millis(now).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let Some(handle) = caller.handle.clone() else {
-        let t = crate::ANONYMOUS_TOKEN.to_string();
-        return with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response());
-    };
-    if !pk.limits.hit(&format!("mint:{handle}"), pk.config.mint_rate, now) {
-        return too_many(60);
-    }
     let t = roll_auth::credentials::new_secret(TOKEN_PREFIX);
     let access = serde_json::to_string(&granted).unwrap_or_else(|_| "[]".into());
     let expires = now + crate::TOKEN_SECONDS * 1000;
@@ -329,6 +329,15 @@ async fn token(State(pk): S, req: Request) -> Response {
         return unavailable(e);
     }
     with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response())
+}
+
+/// Whose requests are counted together: an address, or an IPv6 one's /64, all of which one host has.
+fn address(parts: &Parts) -> Option<String> {
+    let ip = parts.extensions.get::<roll_auth::ClientIp>()?.0.to_canonical();
+    Some(match ip {
+        std::net::IpAddr::V6(v6) => std::net::Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64).to_string(),
+        v4 => v4.to_string(),
+    })
 }
 
 fn too_many(secs: u64) -> Response {
@@ -409,7 +418,7 @@ async fn dispatch(State(pk): S, req: Request) -> Response {
         Route::Uploads { name } if m == Method::POST => start_upload(&pk, req, &name, digest, mount, from).await,
         Route::Upload { name, id } => upload_request(&pk, req, m, &name, &id, t, digest).await,
         Route::Tags { name } if m == Method::GET => tags(&pk, req, &name, n, last).await,
-        Route::Referrers { name, digest: d } if m == Method::GET => referrers(&pk, req, &name, &d, artifact_type).await,
+        Route::Referrers { name, digest: d } if m == Method::GET => referrers(&pk, req, &name, &d, artifact_type, last).await,
         _ => unsupported(),
     }
 }
@@ -424,8 +433,21 @@ struct Req {
     body: Body,
 }
 
+/// How many blobs an anonymous address may ask for, for each of its other requests ([`crate::Config::anon_rate`]).
+const BLOBS_A_MANIFEST: u32 = 10;
+
 async fn auth_for(pk: &Packages, parts: &Parts, name: &str, action: Action) -> Result<(Authed, Target), Response> {
     let a = authed(pk, &parts.headers, &parts.extensions).await?;
+    // Blobs have a count of their own: an image has many.
+    if a.caller.is_anonymous()
+        && let Some(ip) = address(parts)
+    {
+        let blob = parts.uri.path().contains("/blobs/");
+        let (kind, most) = if blob { ("anon-blob", pk.config.anon_rate.saturating_mul(BLOBS_A_MANIFEST)) } else { ("anon", pk.config.anon_rate) };
+        if !pk.limits.hit(&format!("{kind}:{ip}"), most, pk.now()) {
+            return Err(too_many(60));
+        }
+    }
     let t = decide(pk, &a, name, action).await?;
     Ok((a, t))
 }
@@ -454,12 +476,6 @@ async fn get_manifest(pk: &Packages, req: Req, name: &str, reference: &str, head
         Ok(x) => x,
         Err(r) => return r,
     };
-    if a.caller.is_anonymous()
-        && let Some(ip) = req.parts.extensions.get::<roll_auth::ClientIp>()
-        && !pk.limits.hit(&format!("anon:{}", ip.0), pk.config.anon_rate, pk.now())
-    {
-        return too_many(60);
-    }
     let p = match readable(&t) {
         Ok(p) => p,
         Err(r) => return r,
@@ -1148,9 +1164,13 @@ async fn tags(pk: &Packages, req: Req, name: &str, n: Option<String>, last: Opti
     with_version(r)
 }
 
-async fn referrers(pk: &Packages, req: Req, name: &str, digest: &str, artifact_type: Option<String>) -> Response {
+/// The bytes of referrers' manifests a page reads for their annotations: it ends with the one that passes them. (As many as there may
+/// be come in one page: some clients, go-containerregistry's among them, never ask for the next.)
+const REFERRERS_BYTES: i64 = 16 << 20;
+
+async fn referrers(pk: &Packages, req: Req, name: &str, digest: &str, artifact_type: Option<String>, last: Option<String>) -> Response {
     let Ok(digest) = Digest::parse(digest) else { return oci(OciError::new(Code::DigestInvalid)) };
-    let (_, t) = match auth_for(pk, &req.parts, name, Action::Pull).await {
+    let (a, t) = match auth_for(pk, &req.parts, name, Action::Pull).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -1159,17 +1179,35 @@ async fn referrers(pk: &Packages, req: Req, name: &str, digest: &str, artifact_t
         Err(r) => return r,
     };
     let rows: Vec<store::ManifestRow> = match pk.db.read(|c| {
-        c.query(&format!("SELECT {} FROM manifests WHERE package_id = ? AND subject = ? ORDER BY digest LIMIT ?", store::MAN_COLS), params![p.id, digest.as_str(), oci_proto::MAX_PAGE as i64], store::man_row)
+        c.query(
+            &format!("SELECT {} FROM manifests WHERE package_id = ? AND subject = ? AND digest > ? AND (CAST(? AS TEXT) IS NULL OR artifact_type = ?) ORDER BY digest LIMIT ?", store::MAN_COLS),
+            params![p.id, digest.as_str(), last.as_deref().unwrap_or_default(), artifact_type.as_deref(), artifact_type.as_deref(), oci_proto::MAX_PAGE as i64 + 1],
+            store::man_row,
+        )
     }) {
         Ok(r) => r,
         Err(e) => return unavailable(e),
     };
-    let filtered: Vec<store::ManifestRow> = rows.into_iter().filter(|m| artifact_type.as_deref().is_none_or(|a| m.artifact_type.as_deref() == Some(a))).collect();
-    let mut list = Vec::new();
-    for m in &filtered {
+    // Each is an object read: a hundred count as one request more.
+    if a.caller.is_anonymous()
+        && let Some(ip) = address(&req.parts)
+        && (0..rows.len() / 100).any(|_| !pk.limits.hit(&format!("anon:{ip}"), pk.config.anon_rate, pk.now()))
+    {
+        return too_many(60);
+    }
+    let (mut list, mut read) = (Vec::new(), 0);
+    for m in rows.iter().take(oci_proto::MAX_PAGE) {
         list.push(referrer_descriptor(pk, &p.id, m).await);
+        read += m.size;
+        if read >= REFERRERS_BYTES {
+            break;
+        }
     }
     let mut r = (StatusCode::OK, [(header::CONTENT_TYPE, media::OCI_INDEX)], serde_json::to_vec(&json!({ "schemaVersion": 2, "mediaType": media::OCI_INDEX, "manifests": list })).unwrap_or_default()).into_response();
+    if let Some(l) = list.len().checked_sub(1).filter(|_| list.len() < rows.len()).map(|i| &rows[i].digest) {
+        let kind = artifact_type.as_deref().map(|a| format!("&artifactType={}", oci_proto::auth::encode(a))).unwrap_or_default();
+        r.headers_mut().insert(header::LINK, hv(&oci_proto::auth::next_link(&format!("/v2/{}/referrers/{digest}", t.full), oci_proto::MAX_PAGE, l, &kind)));
+    }
     if artifact_type.is_some() {
         r.headers_mut().insert("oci-filters-applied", HeaderValue::from_static("artifactType"));
     }

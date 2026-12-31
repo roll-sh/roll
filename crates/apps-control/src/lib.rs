@@ -118,6 +118,7 @@ pub mod vulns;
 pub mod checks;
 pub mod forms;
 pub mod track;
+mod uploads;
 pub mod traffic;
 pub mod flows;
 
@@ -188,6 +189,9 @@ pub enum Error {
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),
+    /// Nothing was done, as there is no room just now: it may be asked again in so many seconds.
+    #[error("{1}")]
+    Full(u64, String),
     /// Too soon after the last time (a link's run within its floor): a 429, its `Retry-After` the
     /// seconds to wait.
     #[error("{1}")]
@@ -505,6 +509,9 @@ pub struct AppsConfig {
     pub prices: Prices,
     /// The biggest `roll up` upload.
     pub upload_max: usize,
+    /// What uploads take of this node's memory at once: all of them, and one project's. Each has room for one of
+    /// [`AppsConfig::upload_max`].
+    pub upload_room: budget::Share,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
     /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
@@ -593,6 +600,7 @@ impl AppsConfig {
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,
+            upload_room: budget::Share { node: 1 << 30, owner: 512 << 20, database: 512 << 20 },
             web_url: None,
             api_url: None,
             visitor_recheck: Duration::from_secs(300),
@@ -646,6 +654,8 @@ pub struct Apps {
     pub store: Store,
     pub deps: Deps,
     pub logs: Arc<LogHub>,
+    /// What is being uploaded ([`uploads`]).
+    uploads: Arc<budget::Budget>,
     lives: Mutex<HashMap<String, Arc<EnvLive>>>,
     queues: Mutex<HashMap<String, Arc<Notify>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
@@ -1290,6 +1300,7 @@ impl ResolvedVars {
 
 impl Apps {
     pub fn new(cfg: AppsConfig, store: Store, deps: Deps) -> Arc<Apps> {
+        let uploads = uploads::budget(cfg.upload_room);
         let cfg_allow = cfg.allow_private;
         let logs = LogHub::new(deps.objects.clone());
         let (preview_lines, preview_lines_rx) = tokio::sync::mpsc::channel(drains::PREVIEW_BATCHES);
@@ -1306,6 +1317,7 @@ impl Apps {
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
             fenced: Mutex::default(),
+            uploads,
             data_rollbacks: Mutex::default(),
             follows_busy: Mutex::default(),
             follow_retry_at: Mutex::default(),
@@ -2312,8 +2324,8 @@ impl Apps {
         let (sid, env, active) = (e.service.clone(), e.name.clone(), e.active.clone());
         let (svc_row, latest, active) = self
             .db(move |s| {
-                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { id: d.id, status: d.status });
-                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at });
+                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { made: MadeWith::of(&d), id: d.id, status: d.status });
+                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { made: MadeWith::of(&d), id: d.id, revision: d.revision, created_at: d.created_at });
                 Ok((s.service(&sid).ok(), latest, active))
             })
             .await?;
@@ -2360,7 +2372,8 @@ impl Apps {
             _ => false,
         };
         let region = self.cfg.regions.of(&e.run, &svc_row.map(|s| s.run.clone()).unwrap_or_default()).0;
-        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral, region })
+        let plan = active.as_ref().and_then(|a| a.made.clone()).or_else(|| latest.as_ref().and_then(|l| l.made.clone()));
+        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, plan, attention, needs_deploy, ephemeral: e.ephemeral, region })
     }
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>, gate: ProductionCode<'_>) -> Result<Service> {
@@ -5027,7 +5040,7 @@ impl Apps {
             let (this, sid, en, active) = (self.clone(), service.to_string(), env.to_string(), row.active.clone().unwrap_or_default());
             tokio::spawn(async move {
                 let log = this.logs.sink(format!("env:{sid}/{en}"), crate::logs::Stream::System);
-                match this.rollback(&sid, &en, &active, Some("roll".into()), true, false, None).await {
+                match this.rollback(&sid, &en, &active, Some(model::ROLL.into()), true, false, None).await {
                     Ok(d) => log.line(format!("taken over with instances that trust an interception CA this node never had: moving them ({}) to the one its proxy serves", d.id)),
                     Err(e) => log.line(format!("taken over with instances that trust an interception CA this node never had, and moving them didn't start: {e}")),
                 }
@@ -8151,8 +8164,10 @@ impl Apps {
         for (q, v) in [("0.5", r.p50_ms), ("0.95", r.p95_ms), ("0.99", r.p99_ms)] {
             gauge("roll_apps_latency_ms", "Request latency in the last finished minute, by quantile.", v, &format!(",quantile=\"{q}\""));
         }
-        gauge("roll_apps_cpu_seconds_per_minute", "CPU time its instances used in the last finished minute.", r.cpu, "");
-        gauge("roll_apps_memory_bytes", "Memory its instances held.", r.memory_bytes as f64, "");
+        if r.measured() {
+            gauge("roll_apps_cpu_seconds_per_minute", "CPU time its instances used in the last finished minute.", r.cpu, "");
+            gauge("roll_apps_memory_bytes", "Memory its instances held.", r.memory_bytes as f64, "");
+        }
         gauge("roll_apps_instances", "Instances that were up.", r.instances as f64, "");
         gauge("roll_apps_cold_starts_per_minute", "Cold starts in the last finished minute.", r.cold_starts as f64, "");
         gauge("roll_apps_cold_start_ms", "Their mean time to answer.", r.cold_start_ms, "");
@@ -8362,8 +8377,9 @@ impl Apps {
             out.entry("p50_ms").or_default().push(r.p50_ms.into());
             out.entry("p95_ms").or_default().push(r.p95_ms.into());
             out.entry("p99_ms").or_default().push(r.p99_ms.into());
-            out.entry("cpu").or_default().push(r.cpu.into());
-            out.entry("memory_bytes").or_default().push(r.memory_bytes.into());
+            // Null where instances ran and nothing could measure them.
+            out.entry("cpu").or_default().push(r.measured().then_some(r.cpu).into());
+            out.entry("memory_bytes").or_default().push(r.measured().then_some(r.memory_bytes).into());
             out.entry("instances").or_default().push(r.instances.into());
             out.entry("cold_starts").or_default().push(r.cold_starts.into());
             out.entry("cold_start_ms").or_default().push(r.cold_start_ms.into());

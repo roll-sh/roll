@@ -23,7 +23,7 @@ export type Making =
   /** A resource whose card is there already: its name, before it's made. */
   | { what: "staged"; staged: Staged; /** The service it's linked to once made. */ linked?: string };
 
-const LABEL = { repo: "Add a repository", service: "New service", mcp: "Add an MCP server", ci: "CI", staged: "New resource" } as const;
+const LABEL = { repo: "Add a repository", service: "New app", mcp: "Add an MCP server", ci: "CI", staged: "New resource" } as const;
 
 /** The canvas's one popup for making things: whichever `making` says. */
 export function MakePopup({

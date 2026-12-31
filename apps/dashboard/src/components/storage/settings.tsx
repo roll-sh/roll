@@ -17,6 +17,7 @@ import {
   splitSize,
   storageApi,
   effectiveBlock,
+  type AccessPoint,
   type Bucket,
   type CorsRule,
   type LifecycleRule,
@@ -701,6 +702,9 @@ function DeletePanel({
   onDeleted: () => void;
 }) {
   const [deleting, setDeleting] = useState(false);
+  /** They keep the bucket unless they're named to go with it, so what's sent is what was shown. */
+  const [points, setPoints] = useState<AccessPoint[]>([]);
+  const pointNames = points.flatMap((p) => [p.name, ...p.object_lambda]);
   const hasBranches = bucket.branches.length > 0;
   // Older versions and delete markers count too: S3 won't delete a bucket that still has any.
   const nonEmpty = bucket.objects > 0 || bucket.versions > 0;
@@ -727,15 +731,27 @@ function DeletePanel({
             busy={busy === "delete"}
             onCancel={() => setDeleting(false)}
             onConfirm={async () => {
-              const r = await run("delete", () => storageApi.deleteBucket(bucket.name, nonEmpty));
+              const r = await run("delete", () => storageApi.deleteBucket(bucket.name, nonEmpty, points));
               if (r) onDeleted();
             }}
           >
+            {pointNames.length > 0 && (
+              <>
+                {pointNames.length === 1 ? "Its access point " : "Its access points "}
+                <span className="font-mono">{pointNames.join(", ")}</span> {pointNames.length === 1 ? "is" : "are"} deleted too.{" "}
+              </>
+            )}
             This can&apos;t be undone.
           </Confirm>
         ) : (
           <button
-            onClick={() => setDeleting(true)}
+            onClick={() => {
+              setDeleting(true);
+              void storageApi.bucket(bucket.name).then(
+                (b) => setPoints(b.access_points ?? []),
+                () => {},
+              );
+            }}
             disabled={hasBranches}
             className={`${btn} hover:border-danger/50 hover:text-danger`}
           >

@@ -127,14 +127,16 @@ impl Cluster {
 /// A body that takes longer to arrive isn't kept: it goes on as it comes.
 const ARRIVES: Duration = Duration::from_secs(5);
 
-pub(crate) enum Filled {
+/// What became of a body ([`fill`]).
+pub enum Filled {
     Whole(Bytes),
     /// It takes long: all of it, to be read once.
     Partly(Body),
 }
 
-/// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`].
-pub(crate) async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
+/// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`]; it fails if it's longer. For whoever has a room of their own for
+/// what they keep: nothing is counted here, so they hold a place for `most` before. ([`Cluster::keep`] has one.)
+pub async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
     let (mut read, until) = (Vec::new(), tokio::time::Instant::now() + ARRIVES);
     loop {
         match tokio::time::timeout_at(until, body.frame()).await {

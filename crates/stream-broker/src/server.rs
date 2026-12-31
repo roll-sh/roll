@@ -41,6 +41,8 @@ pub struct Session {
     pub sasl: Option<auth::Session>,
     /// After SaslHandshake v0 the next frames are raw SASL tokens, not Kafka requests.
     pub raw_sasl: bool,
+    /// Exchanges it began since it last signed in.
+    pub handshakes: u8,
     pub tls: bool,
     /// The broker address (host, port) metadata gives this connection: the config's, or the
     /// hostname the client connected with (the edge: one virtual broker per tenant hostname).
@@ -207,6 +209,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         mechanism: None,
         sasl: None,
         raw_sasl: false,
+        handshakes: 0,
         tls,
         advertised,
         lease: None,

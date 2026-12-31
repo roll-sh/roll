@@ -163,11 +163,25 @@ impl Code {
                         }
                         Err(e) => tracing::warn!(error = %e, "machine expiry: reading owners"),
                     }
+                    code.cut_old_output().await;
                 }
                 drop(code);
                 tokio::time::sleep(every).await;
             }
         });
+    }
+
+    /// Cuts the mirror's old step output ([`store::cut_old_output`]) for all owners: it only
+    /// touches the database, so any one node may. A backlog goes over several looks.
+    async fn cut_old_output(&self) {
+        for _ in 0..50 {
+            let db = self.db.sql().clone();
+            match tokio::task::spawn_blocking(move || store::cut_old_output(&db, code_sql::now_ms())).await {
+                Ok(Ok(true)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Ok(Ok(false)) | Err(_) => return,
+                Ok(Err(e)) => return tracing::warn!(error = %e, "cutting old step output"),
+            }
+        }
     }
 
     /// One look at the owner's temporary machines, on the node holding its agents.

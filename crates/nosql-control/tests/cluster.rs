@@ -185,7 +185,7 @@ impl Fleet {
         let edge = edge_listener.local_addr().unwrap();
         let edge_dir = dir.clone();
         let door = roll_edge::listener::serve_tls(edge_listener, roll_edge::tls::server_config(store, &[]), Default::default(), drain.clone(), move |tls, a| {
-            let details = nosql_server::net::tls_details(tls.get_ref().1);
+            let details = nosql_server::net::tls_details(tls.get_ref().get_ref().1);
             let accepted = nosql_server::conn::Accepted { peer: a.peer, sni: a.sni, shard_aware: false, tls: details, certificate: None };
             nosql_server::conn::serve(Box::new(tls), accepted, edge_dir.clone())
         });

@@ -28,7 +28,9 @@ async function call(fetchFn, api, method, path, token, body, headers = {}) {
     } catch {
       // not JSON: the status says it
     }
-    throw new Error(`${method} ${path}: ${msg}`);
+    // Roll has no room for it just now, and says when to come again.
+    const after = res.status === 503 ? Number(res.headers?.get?.("retry-after")) : 0;
+    throw Object.assign(new Error(`${method} ${path}: ${msg}`), { retryAfter: after > 0 ? Math.min(after, 20) : 0 });
   }
   return text ? JSON.parse(text) : null;
 }
@@ -161,7 +163,15 @@ async function run(env, out, fetchFn = fetch, exec = childProcess.execFileSync, 
     const headers = { "content-type": "application/gzip", "idempotency-key": key, "x-roll-message": encodeURIComponent(message) };
     // What's sent is the checkout's HEAD (on a pull request, GitHub's merge commit): named as it.
     headers["x-roll-revision"] = git(["rev-parse", "HEAD"], top).toString().trim();
-    deployment = await call(fetchFn, api, "POST", `${envPath}/deploys`, token, Buffer.from(tgz), headers);
+    for (let left = 8; !deployment; left--) {
+      try {
+        deployment = await call(fetchFn, api, "POST", `${envPath}/deploys`, token, Buffer.from(tgz), headers);
+      } catch (e) {
+        if (!e.retryAfter || left <= 1) throw e;
+        out.write(`roll has no room for the upload just now: trying again in ${e.retryAfter} s\n`);
+        await sleep(e.retryAfter * 1000);
+      }
+    }
   } else if (kind === "image") {
     throw new Error("an image service deploys an image: pass image (a tag or digest of its repository)");
   } else {

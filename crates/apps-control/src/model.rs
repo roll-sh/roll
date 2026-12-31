@@ -2420,12 +2420,36 @@ pub struct DeployRef {
     pub id: String,
     pub revision: Option<String>,
     pub created_at: i64,
+    #[serde(skip)]
+    pub made: Option<MadeWith>,
+}
+
+/// What a deployment's build found its app is made with, of its plan: a list or a canvas card
+/// shows its logo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MadeWith {
+    pub provider: String,
+    #[serde(default)]
+    pub framework: Option<String>,
+}
+
+impl MadeWith {
+    /// From a deployment's plan as it's stored. None without one, or one that doesn't say.
+    pub fn read(plan: Option<&str>) -> Option<MadeWith> {
+        serde_json::from_str(plan?).ok()
+    }
+
+    pub fn of(d: &Deployment) -> Option<MadeWith> {
+        MadeWith::deserialize(d.plan.as_ref()?).ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LatestRef {
     pub id: String,
     pub status: DeployStatus,
+    #[serde(skip)]
+    pub made: Option<MadeWith>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2435,6 +2459,9 @@ pub struct EnvironmentSummary {
     pub url: Option<String>,
     pub active: Option<DeployRef>,
     pub latest: Option<LatestRef>,
+    /// What its build found it's made with: what runs, else its newest deployment's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<MadeWith>,
     /// What wants its owner's eye, for a list or a canvas card (Render's, Railway's): a crash loop,
     /// the project capped by its spend limit, maintenance, its latest deploy failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -3949,6 +3976,26 @@ impl Trigger {
         }
     }
 }
+
+/// Who makes roll's own moves: the instances of what's live go to a new deployment of the same
+/// image (another interception CA, another project, an address that leaked). No request can be it
+/// (`api.rs`, `actor`).
+///
+/// **A move changes where the same version runs, and nothing else:**
+/// - it supersedes no deploy that waits, and none supersedes it (`Store::insert_deployment`);
+/// - it holds no deploys back, as a rollback does (`Apps::rollback`);
+/// - it's put live only over what it was made of. When another deploy went live meanwhile, that
+///   one stays: it's moved instead, if it was under way before there was a reason (`Apps::gave_way`);
+/// - what is live is still what somebody deployed (`Store::live_deployment`).
+pub const ROLL: &str = "roll";
+
+/// Whether a deployment is one of [`ROLL`]'s moves.
+pub fn is_move(trigger: Trigger, actor: Option<&str>) -> bool {
+    trigger == Trigger::Rollback && actor == Some(ROLL)
+}
+
+/// The same of a row of `deployments`, in SQL.
+pub const IS_MOVE: &str = "cause = 'rollback' AND COALESCE(actor, '') = 'roll'";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Deployment {

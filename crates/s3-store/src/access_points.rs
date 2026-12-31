@@ -3,9 +3,10 @@
 //! own policy, public access block and network origin, addressed by ARN, host name or alias.
 //!
 //! The store keeps their definitions (`access_points`, one durable row each); requests through
-//! them are `s3-server`'s (`accesspoint/`). An access point names its bucket by name, as on S3:
-//! deleting the bucket leaves the access point, whose requests then find no bucket. An Object
-//! Lambda access point names its supporting access point instead, and keeps its configuration
+//! them are `s3-server`'s (`accesspoint/`). An access point names its bucket by name, as on S3, and
+//! keeps it: a bucket isn't deleted while its own account has access points on it, unless they are
+//! named to go with it ([`Store::delete_bucket_with`]). Another account's stay, and their requests
+//! then find no bucket. An Object Lambda access point names its supporting access point instead, and keeps its configuration
 //! (the transformations) as JSON that `s3-server` owns.
 
 use crate::config::PublicAccessBlock;
@@ -71,6 +72,43 @@ pub struct NewAccessPoint {
     pub vpc_id: Option<String>,
     pub block: PublicAccessBlock,
     pub config: Option<String>,
+}
+
+/// An access point on a bucket, and the Object Lambda ones built on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Attached {
+    pub name: String,
+    pub object_lambda: Vec<String>,
+}
+
+/// Those that `account` has on `bucket`, by name.
+fn attached(c: &Connection, account: &str, bucket: &str) -> Result<Vec<Attached>> {
+    let on = |kind: AccessPointKind, of: &str| -> Result<Vec<String>> {
+        Ok(c.prepare_cached("SELECT name FROM access_points WHERE account = ?1 AND kind = ?2 AND bucket = ?3 ORDER BY name")?.query_map(params![account, kind.col(), of], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    };
+    on(AccessPointKind::Standard, bucket)?.into_iter().map(|name| Ok(Attached { object_lambda: on(AccessPointKind::ObjectLambda, &name)?, name })).collect()
+}
+
+/// The access points that go with `bucket`: all that its own account has on it, if `with` names each.
+pub(crate) fn going(c: &Connection, account: &str, bucket: &str, with: &[Attached]) -> Result<Vec<Attached>> {
+    let all = attached(c, account, bucket)?;
+    let named = |a: &Attached| with.iter().any(|w| w.name == a.name) && a.object_lambda.iter().all(|o| with.iter().any(|w| w.object_lambda.contains(o)));
+    if all.iter().all(named) {
+        return Ok(all);
+    }
+    let points = all.iter().map(|a| if a.object_lambda.is_empty() { a.name.clone() } else { format!("{} (Object Lambda: {})", a.name, a.object_lambda.join(", ")) });
+    Err(StoreError::BucketHasAccessPoints { bucket: bucket.to_string(), points: points.collect::<Vec<_>>().join(", ") })
+}
+
+pub(crate) fn delete(c: &Connection, account: &str, points: &[Attached]) -> Result<()> {
+    let one = |kind: AccessPointKind, name: &str| c.execute("DELETE FROM access_points WHERE account = ?1 AND kind = ?2 AND name = ?3", params![account, kind.col(), name]);
+    for a in points {
+        one(AccessPointKind::Standard, &a.name)?;
+        for o in &a.object_lambda {
+            one(AccessPointKind::ObjectLambda, o)?;
+        }
+    }
+    Ok(())
 }
 
 const COLS: &str = "account, kind, name, alias, bucket, network_origin, vpc_id, policy, block, config, created_at";
@@ -162,6 +200,11 @@ impl Store {
         })
         .await?;
         self.access_point(&ap.account, kind, &ap.name)?.ok_or_else(|| StoreError::internal("access point vanished"))
+    }
+
+    /// The access points of a bucket's own account that are on it: they keep it from being deleted.
+    pub fn attached(&self, account: &str, bucket: &str) -> Result<Vec<Attached>> {
+        self.read(|c| attached(c, account, bucket))
     }
 
     pub fn access_point(&self, account: &str, kind: AccessPointKind, name: &str) -> Result<Option<AccessPoint>> {

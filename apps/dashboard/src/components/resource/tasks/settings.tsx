@@ -359,8 +359,8 @@ function ServiceKeys({ kept }: { kept: Kept }) {
   };
   return (
     <Setting
-      name="Keys your services have"
-      hint={`Each was made when the service was connected. ${all.some((k) => k.kind === "service") ? `With it the service sends, runs, takes from queues, and keeps its own functions, queues and schedules. It can listen to every event sent to ${card.name} and take from its other queues too, but opens nothing else that's stored, can't change the server, and only hears how its own functions' runs end. One that looks after everybody's failed runs needs a key from the list above.` : "It's a full key, like the ones above."}${small && all.some((k) => k.kind === "service") && all.some((k) => k.kind !== "service") ? " A full key can do what the ones above can." : ""}`}
+      name="Keys your apps have"
+      hint={`Each was made when the app was connected. ${all.some((k) => k.kind === "service") ? `With it the app sends, runs, takes from queues, and keeps its own functions, queues and schedules. It can listen to every event sent to ${card.name} and take from its other queues too, but opens nothing else that's stored, can't change the server, and only hears how its own functions' runs end. One that looks after everybody's failed runs needs a key from the list above.` : "It's a full key, like the ones above."}${small && all.some((k) => k.kind === "service") && all.some((k) => k.kind !== "service") ? " A full key can do what the ones above can." : ""}`}
     >
       <Lines>
         {all.map((k) => {
@@ -528,7 +528,7 @@ function Signing({ kept }: { kept: Kept }) {
   const unsure = !made || !settled
     ? ""
     : unread || (services.length > 0 && !behind.value)
-    ? `roll couldn't check whether every service that's connected has ${keysNow}.`
+    ? `roll couldn't check whether every app that's connected has ${keysNow}.`
     : unseen.length === 1
     ? `You can't open ${unseen[0]!.name}, so roll can't say whether it has ${keysNow}. If it's still there, somebody in its project can tell you.`
     : unseen.length
@@ -538,7 +538,7 @@ function Signing({ kept }: { kept: Kept }) {
   const cut = made ? [] : services;
   const all = !made && unread;
   const cuts = all || cut.length > 0;
-  const cutNames = all ? "every service that's connected" : listed(cut.map((s) => s.name));
+  const cutNames = all ? "every app that's connected" : listed(cut.map((s) => s.name));
   const one = all || cut.length === 1;
   const read = async (which: "current" | "next") => (await callQuiet<SigningKeys>(path))[which];
   const reveal = (which: "current" | "next") => {
@@ -550,7 +550,7 @@ function Signing({ kept }: { kept: Kept }) {
     // Whoever has neither of the two there are now has none after another change.
     const breaks = late.length > 0 || cuts;
     const question = !made
-      ? `Change the signing keys? ${cuts ? `${all ? "Every service that's connected" : cutNames} ${one ? "refuses" : "refuse"} roll's calls from then on, until ${one ? "it's" : "they're"} deployed again. ` : ""}An app that ${cuts ? "runs elsewhere and " : ""}only has the current key refuses roll's calls until it has both new ones. If somebody else has the keys, change them a second time once your apps have the new ones.`
+      ? `Change the signing keys? ${cuts ? `${all ? "Every app that's connected" : cutNames} ${one ? "refuses" : "refuse"} roll's calls from then on, until ${one ? "it's" : "they're"} deployed again. ` : ""}An app that ${cuts ? "runs elsewhere and " : ""}only has the current key refuses roll's calls until it has both new ones. If somebody else has the keys, change them a second time once your apps have the new ones.`
       : first && breaks
       ? `Change them now? ${lateNames} may only have the current one, and then ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it's" : "they're"} deployed.`
       : breaks
@@ -688,7 +688,7 @@ function Signing({ kept }: { kept: Kept }) {
           </Line>
         ))}
       </Lines>
-      <p className="tk-quiet tk-none">In your code they are ROLL_TASKS_SIGNING_KEY and ROLL_TASKS_SIGNING_KEY_NEXT. {services.length > 0 && `A service that's connected gets ${made ? "them" : "the current one"} when it's deployed.`}</p>
+      <p className="tk-quiet tk-none">In your code they are ROLL_TASKS_SIGNING_KEY and ROLL_TASKS_SIGNING_KEY_NEXT. {services.length > 0 && `An app that's connected gets ${made ? "them" : "the current one"} when it's deployed.`}</p>
       <p className="tk-quiet tk-none">
         @roll/tasks checks every call. Without it, any{" "}
         <a href="https://www.standardwebhooks.com/" target="_blank" rel="noreferrer">

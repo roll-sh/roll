@@ -41,7 +41,7 @@ export function FolderDeploy({
       let made: Service | undefined;
       let id = service;
       if (!id) {
-        if (!make) throw new Error("no service to deploy to");
+        if (!make) throw new Error("no app to deploy to");
         setBusy(`Making ${serviceName(name)}…`);
         made = await make(serviceName(name));
         id = made.id;
@@ -74,7 +74,7 @@ export function FolderDeploy({
         <p className="shimmer text-[12.5px] text-muted">{busy}</p>
       ) : (
         <p className="text-[12.5px] text-muted">
-          {make ? "Drop your site's or app's folder here to make a service and deploy it, or" : "Drop a folder here to deploy it, or"}{" "}
+          {make ? "Drop your site's or app's folder here to make an app and deploy it, or" : "Drop a folder here to deploy it, or"}{" "}
           <button type="button" className="text-accent hover:underline" onClick={() => picker.current?.click()}>
             choose one
           </button>

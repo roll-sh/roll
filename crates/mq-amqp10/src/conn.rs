@@ -4,7 +4,7 @@
 
 use crate::frames::{AmqpErr, FRAME_AMQP, FRAME_SASL, Open, Performative, SASL_AUTH, SASL_OK, Sasl, parse_frame, write_frame};
 use crate::session::{Event, Session};
-use crate::types::Value;
+use crate::types::{Budget, Value};
 use anyhow::{Context, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use mq_amqp::Stream;
@@ -193,6 +193,11 @@ fn amqp_frame(p: &Performative) -> BytesMut {
     b
 }
 
+/// What stands at the front of a frame. (A frame is no longer than `max_frame_size`, and what it says is a few names and numbers.)
+fn performative(body: &mut Bytes) -> crate::types::CodecResult<Value> {
+    Value::decode_within(body, &mut Budget::within(body.len(), 1 << 20))
+}
+
 fn decode_body<T>(f: Bytes, kind: u8, parse: impl FnOnce(Value) -> crate::types::CodecResult<T>) -> anyhow::Result<T> {
     let raw = parse_frame(f)?;
     if raw.kind != kind {
@@ -202,7 +207,7 @@ fn decode_body<T>(f: Bytes, kind: u8, parse: impl FnOnce(Value) -> crate::types:
     if body.is_empty() {
         bail!("unexpected empty frame");
     }
-    Ok(parse(Value::decode(&mut body)?)?)
+    Ok(parse(performative(&mut body)?)?)
 }
 
 fn server_properties(broker: &Broker) -> Value {
@@ -589,7 +594,7 @@ impl Conn {
             return Err(AmqpErr::new("amqp:connection:framing-error", format!("unexpected frame type {}", raw.kind)));
         }
         let mut body = raw.body;
-        let v = Value::decode(&mut body).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
+        let v = performative(&mut body).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
         let p = Performative::decode(v).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
         let ch = raw.channel;
         match p {

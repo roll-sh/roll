@@ -9,6 +9,7 @@
 use crate::logs::LogLine;
 use crate::model::{By, Trigger};
 use crate::audit::Pending;
+use crate::uploads::Sent;
 use crate::{Apps, Audit, Error, lease_key};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
@@ -36,7 +37,7 @@ impl IntoResponse for Error {
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) | Error::ApprovalRequired(..) => StatusCode::FORBIDDEN,
-            Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Unavailable(_) | Error::Full(..) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -61,7 +62,7 @@ impl IntoResponse for Error {
             _ => {}
         }
         let mut r = (status, Json(body)).into_response();
-        if let Error::TooSoon(secs, _) = &self {
+        if let Error::TooSoon(secs, _) | Error::Full(secs, _) = &self {
             r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from(*secs));
         }
         r
@@ -179,7 +180,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/restart"), post(restart))
         .route(&format!("{env}/cache/purge"), post(purge_cache))
         .route(&format!("{env}/instances/{{name}}/restart"), post(restart_instance))
-        .route(&format!("{env}/files"), get(read_files).put(write_files).layer(DefaultBodyLimit::max(crate::shell::FILES_MAX)))
+        .route(&format!("{env}/files"), get(read_files).put(write_files))
         .route(&format!("{env}/sleep"), post(sleep))
         .route(&format!("{env}/data/reset"), post(reset_data))
         .route(&format!("{env}/preview-seed"), post(seed_again))
@@ -1557,19 +1558,19 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     // names) runs with the environment's values, as an exec's command does: asked the same. The
     // service's own image, and the head of the branch the environment follows, are a plain deploy.
     let archive = ct.starts_with("application/gzip") || ct.starts_with("application/x-gzip") || ct.starts_with("application/x-docker-image");
-    let most = if archive { apps.cfg.upload_max } else { DEPLOY_JSON };
-    let b = axum::body::to_bytes(req.into_body(), most).await.map_err(|_| Error::TooLarge(format!("a deploy's body is at most {} KiB, and it has to arrive whole", most >> 10)))?;
+    // An archive is read only once it's known that it may be deployed.
+    let (b, upload) = match archive {
+        true => (Bytes::new(), Some(Sent::new(req.into_body()))),
+        false => (axum::body::to_bytes(req.into_body(), DEPLOY_JSON).await.map_err(|_| Error::TooLarge(format!("a deploy's body is at most {} KiB, and it has to arrive whole", DEPLOY_JSON >> 10)))?, None),
+    };
     let json = if archive { None } else { serde_json::from_slice::<Value>(&b).ok() };
     let outside = archive
         || match json.as_ref().and_then(|v| v.get("image")).and_then(Value::as_str) {
             Some(img) => !matches!(apps.service(&id).await?.source, crate::model::Source::Image { image } if image == img),
             None => false,
         };
-    // On production that's choosing the code it runs (review 32, finding 1).
-    if outside && env == crate::model::PRODUCTION {
-        check_production_code(&apps, &ext, &id, "deploying code from outside the service's source into production").await?;
-    } else if outside {
-        apps.check_secret_reveal_if_there(&id, &env, asker(&ext)).await?;
+    if outside {
+        may_bring_code(&apps, &ext, &id, &env).await?;
     }
     // On production, another revision than the head of its branch (any other branch, tag or
     // commit) never went through what lands there: changing the code production runs (review 30,
@@ -1581,6 +1582,15 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
         check_production_code(&apps, &ext, &id, "deploying another revision than its branch's head into production").await?;
     }
     let key = callers_key(&headers)?;
+    let upload = match upload {
+        Some(sent) => {
+            let b = apps.upload(&id, sent, apps.cfg.upload_max).await?;
+            // That may have taken minutes.
+            may_bring_code(&apps, &ext, &id, &env).await?;
+            Some(b)
+        }
+        None => None,
+    };
     let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
     // A freeze's override is always the header (roll-access makes it admin); never the body.
     let over = headers.get("x-roll-override").is_some_and(|v| v == "1");
@@ -1594,11 +1604,11 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
         // The checkout's branch (percent-encoded, as the message) and whether its tree had local changes.
         let branch = headers.get("x-roll-branch").and_then(|v| v.to_str().ok()).map(|b| percent_encoding::percent_decode_str(b).decode_utf8_lossy().into_owned()).filter(|b| (1..=255).contains(&b.len()) && !b.chars().any(char::is_control));
         let dirty = headers.get("x-roll-dirty").is_some_and(|v| v == "1");
-        apps.deploy(&id, &env, json!({ "message": message, "revision": revision, "branch": branch, "dirty": dirty, "no_cache": no_cache, "no_traffic": no_traffic, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
+        apps.deploy(&id, &env, json!({ "message": message, "revision": revision, "branch": branch, "dirty": dirty, "no_cache": no_cache, "no_traffic": no_traffic, "override": over }), By { trigger: Trigger::Upload, actor }, upload, key).await?
     } else if ct.starts_with("application/x-docker-image") {
         // An image built elsewhere (`docker save`'s archive, `roll apps deploy --image-file`).
         let message = headers.get("x-roll-message").and_then(|v| v.to_str().ok()).map(|m| percent_encoding::percent_decode_str(m).decode_utf8_lossy().into_owned()).unwrap_or_default();
-        apps.deploy(&id, &env, json!({ "message": message, "image_upload": true, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
+        apps.deploy(&id, &env, json!({ "message": message, "image_upload": true, "override": over }), By { trigger: Trigger::Upload, actor }, upload, key).await?
     } else {
         // Boxed: what it checks is a deep future, and a deploy's handler is deep already.
         let body = Box::pin(own_deploy_pinned(&apps, &id, &env, &headers, body(&b)?, true)).await?;
@@ -2134,6 +2144,15 @@ async fn shares_production_data(apps: &Arc<Apps>, id: &str, env: &str, put: &Val
     }))
 }
 
+/// Whether they may deploy code from outside the service's own source into `env`. On production that's choosing the code it runs
+/// (review 32, finding 1).
+async fn may_bring_code(apps: &Arc<Apps>, ext: &Extensions, id: &str, env: &str) -> Result<(), Error> {
+    match env == crate::model::PRODUCTION {
+        true => check_production_code(apps, ext, id, "deploying code from outside the service's source into production").await,
+        false => apps.check_secret_reveal_if_there(id, env, asker(ext)).await,
+    }
+}
+
 /// [`Apps::check_production_code`] for this request: a fresh session, `reveal` on production too
 /// (`Grant::allows`), and roll secrets' reveal rule there.
 async fn check_production_code(apps: &Arc<Apps>, ext: &Extensions, id: &str, what: &str) -> Result<(), Error> {
@@ -2494,7 +2513,13 @@ fn link_headers(mut r: Response) -> Response {
     r
 }
 
-async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
+async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, req: Request) -> R {
+    // The hook first, then what was sent to it.
+    apps.hook_live(&id, &env, &token).await?;
+    let b = match <Bytes as axum::extract::FromRequest<()>>::from_request(req, &()).await {
+        Ok(b) => b,
+        Err(e) => return Ok(e.into_response()),
+    };
     // A repository's webhook: JSON, or GitHub's default form encoding (`payload=<JSON>`), and
     // the event its platform names. Anything else is a plain deploy.
     let event = ["x-github-event", "x-gitlab-event", "x-event-key"].iter().find_map(|h| headers.get(*h)).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -3124,7 +3149,12 @@ async fn read_files(State(apps): S, Path((id, env)): Path<(String, String)>, Que
 }
 
 /// `PUT …/files?path=` (a tar): its files written under the path in an instance.
-async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FilesQuery>, ext: Extensions, b: Bytes) -> R {
+async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FilesQuery>, ext: Extensions, req: Request) -> R {
+    let sent = Sent::new(req.into_body());
+    need_fresh_on(&ext, &env, "writing production's files")?;
+    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    let b = apps.upload(&id, sent, crate::shell::FILES_MAX).await?;
+    // That may have taken minutes.
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, b).await?;

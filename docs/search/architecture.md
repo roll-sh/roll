@@ -1843,7 +1843,16 @@ applies: every cluster is this node's.
   when the guard's tenure ends (a handoff, a drain, the lease lost): its running tasks stop as
   cancelled with the reason "the node handed the cluster over" (a migration's copy shows it as
   its `canceled`), and its connector syncs as `suspended` for the next owner to resume
-  ([Connectors](#connectors)). It waits for the requests that run on it, not for answers it still
+  ([Connectors](#connectors)). While it's being handed over the lease is still this node's and is
+  renewed, so the requests that run on it finish and their writes are acknowledged; new ones wait
+  for the next owner. What still runs after 2 s is told to end: a search answers a `503` with
+  `Retry-After`, a request that changes documents by a query says how far it got and that the node
+  handed the cluster over. After 5 s the cluster goes without them: a write that isn't acknowledged
+  by then is refused with a `503`, and may or may not have been stored, as after any lost answer
+  (sending a bulk again is safe with ids of one's own; without, it may store documents twice). An
+  async search ends as cancelled, and whoever asks for it at the next owner hears that.
+  A node that dies hands nothing over: its running syncs are taken up once they have been silent
+  for five minutes. A handover waits for the requests that run on it, not for answers it still
   streams (a completion's, a chat's): they need only their upstream, and go on from the node that
   began them, which stays in the cluster until they're sent, for as long as a handoff may take.
   Their tokens are metered from there: a node that stops makes its last metering pass after that.

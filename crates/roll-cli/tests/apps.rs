@@ -555,6 +555,39 @@ async fn an_upload_from_a_git_checkout_carries_its_commit_and_branch() {
     assert!(!vars.contains("ghp_remote_secret") && !vars.contains("ROLL_GIT_URL"), "{vars}");
 }
 
+/// An upload roll has no room for just now goes again by itself, and is one deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_finds_no_room_is_sent_again() {
+    use axum::response::IntoResponse;
+    let keys: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen = keys.clone();
+    let t = start_behind(false, move |router, _, _, _| {
+        router.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let seen = seen.clone();
+            async move {
+                if req.method() == "POST" && req.uri().path().ends_with("/deploys") {
+                    let first = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(req.headers()["idempotency-key"].to_str().unwrap().to_string());
+                        seen.len() == 1
+                    };
+                    if first {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], "{}").into_response();
+                    }
+                }
+                next.run(req).await
+            }
+        }))
+    })
+    .await;
+    std::fs::write(t.work.path().join("index.html"), "<h1>hi</h1>").unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll")).args(["up", "-p", "acme", "--detach"]).current_dir(t.work.path()).env("ROLL_API_URL", &t.api).env_remove("ROLL_API_KEY").stdin(Stdio::null()).output().await.unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.contains("trying again in 1 s"), "{err}");
+    let keys = keys.lock().unwrap().clone();
+    assert!(keys.len() == 2 && keys[0] == keys[1], "{keys:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_projects_services_logs_read_together() {
     let t = start().await;

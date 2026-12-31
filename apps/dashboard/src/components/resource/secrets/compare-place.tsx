@@ -292,7 +292,7 @@ function Line({ open, toggle, on, tick, waits, ...its }: Of & { waits: boolean; 
   );
 }
 
-const never = "Never shown. Only services get it";
+const never = "Never shown. Only apps get it";
 type Seen = { value?: string; says?: string };
 /** Both values, and what's written about them where that differs. Nothing is opened until it's asked for. */
 function Opened({ room: { of, project }, p, from, to, came }: Of) {

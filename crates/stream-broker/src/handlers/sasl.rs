@@ -5,14 +5,23 @@
 use super::{Handled, Reply, now, s};
 use crate::auth::{self, Mechanism, Step};
 use crate::broker::Broker;
+use crate::names::NotAsked;
 use crate::server::Session;
+use crate::store::Credential;
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::{SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// So many exchanges a connection may begin until it has signed in. (Clients begin one, or another when they don't get the mechanism
+/// they asked for.)
+const HANDSHAKES: u8 = 3;
 
 pub fn handshake(session: &mut Session, version: i16, req: SaslHandshakeRequest) -> Handled {
+    if session.handshakes >= HANDSHAKES {
+        return Handled { reply: Reply::Close, throttle_ms: 0 };
+    }
+    session.handshakes += 1;
     let mechanisms = auth::MECHANISMS.iter().map(|m| s(*m)).collect();
     let mut resp = SaslHandshakeResponse::default().with_mechanisms(mechanisms);
     match Mechanism::parse(&req.mechanism) {
@@ -35,25 +44,33 @@ enum Outcome {
     Away,
 }
 
-async fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
-    let Some(sasl) = session.sasl.as_mut() else { return Outcome::Fail("SaslHandshake required first".into()) };
-    let away = AtomicBool::new(false);
-    let lookup = |u: &str| {
-        b.credential(u).unwrap_or_else(|e| {
+async fn look_up(b: &Broker, name: &str, from: std::net::IpAddr) -> Result<Option<Credential>, Outcome> {
+    b.credential_from(name, from).await.map_err(|e| {
+        if let NotAsked::Failed(e) = e {
             tracing::warn!(error = %format!("{e:#}"), "looking up an API key failed");
-            away.store(true, Relaxed);
-            None
-        })
+        }
+        Outcome::Away
+    })
+}
+
+async fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
+    let from = session.peer.ip();
+    let Some(sasl) = session.sasl.as_mut() else { return Outcome::Fail("SaslHandshake required first".into()) };
+    let found = match sasl.names(token) {
+        Some(name) => match look_up(b, &name, from).await {
+            Ok(found) => found,
+            Err(away) => return away,
+        },
+        None => None,
     };
-    let next = sasl.step(token, lookup, &b.plain).await;
-    if away.load(Relaxed) {
-        return Outcome::Away;
-    }
-    match next {
+    match sasl.step(token, |name| found.clone().filter(|c| c.username == name), &b.plain).await {
         Step::Continue(c) => Outcome::Continue(c),
         Step::Done { username, response } => {
-            let Some(cred) = lookup(&username) else {
-                return if away.load(Relaxed) { Outcome::Away } else { Outcome::Fail("Authentication failed: invalid credentials".into()) };
+            // (Again: SCRAM takes a while, and the key may be gone.)
+            let cred = match look_up(b, &username, from).await {
+                Ok(Some(cred)) => cred,
+                Ok(None) => return Outcome::Fail("Authentication failed: invalid credentials".into()),
+                Err(away) => return away,
             };
             let Some(stream) = b.stream(&cred.stream_id) else {
                 // The fleet reads a stream it hasn't seen from the catalog too: refused only when the
@@ -72,6 +89,7 @@ async fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
             session.principal = Some(username);
             session.sasl = None;
             session.raw_sasl = false;
+            session.handshakes = 0;
             Outcome::Done(response)
         }
         Step::Busy => Outcome::Away,

@@ -333,6 +333,9 @@ impl Edge {
         // Under the supervisor the sockets are shared with the process this one takes over
         // from: it takes nothing until it has a certificate to serve.
         let opts = ListenOptions { proxy_protocol: e.proxy_protocol, until_serving: crate::listen::supervised(), ..Default::default() };
+        // Redis asks and waits: the edge knows best when a client can go. (Not Kafka's and CQL's clients, which have several requests on
+        // a connection at once.)
+        let carried = ListenOptions { between_commands: true, ..opts };
         let plain = roll_edge::tls::server_config(store.clone(), &[]);
 
         let mut served: Vec<Served> = vec![];
@@ -394,9 +397,9 @@ impl Edge {
         if let Some(r) = p.redis {
             let l = bind(e.redis_listen).await?;
             let front = r.front.clone();
-            served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
-                let fd = { use std::os::fd::AsRawFd; tls.get_ref().0.as_raw_fd() as i64 };
-                front.clone().serve(tls, a.peer, a.local, a.sni, fd)
+            served.push(io(listener::serve_tls(l, plain.clone(), carried, drain.clone(), move |tls, a| {
+                let fd = { use std::os::fd::AsRawFd; tls.get_ref().get_ref().0.as_raw_fd() as i64 };
+                front.clone().serve(redis_server::conn::Fixed(tls), a.peer, a.local, a.sni, fd)
             })));
         }
         // roll mysql: MySQL's protocol starts in the clear and turns to TLS, whose server name
@@ -425,7 +428,7 @@ impl Edge {
             let l = bind(e.nosql_listen).await?;
             let dir: Arc<dyn nosql_server::Directory> = n.control.node.clone();
             served.push(io(listener::serve_tls(l, plain.clone(), opts, drain.clone(), move |tls, a| {
-                let details = nosql_server::net::tls_details(tls.get_ref().1);
+                let details = nosql_server::net::tls_details(tls.get_ref().get_ref().1);
                 let accepted = nosql_server::conn::Accepted { peer: a.peer, sni: a.sni, shard_aware: false, tls: details, certificate: None };
                 nosql_server::conn::serve(Box::new(tls), accepted, dir.clone())
             })));
@@ -467,12 +470,12 @@ pub fn splice_routes(cluster: &roll_cluster::Cluster, p: &Products<'_>) -> anyho
     let handlers = roll_edge::splice::Handlers::default();
     // A connection another node read the startup packet of: the proxy, as if it came here.
     if let Some(pg) = p.pg.clone() {
-        handlers.register(
+        handlers.register_saying(
             "pg",
-            Arc::new(move |io, hop| {
+            Arc::new(move |io, hop, asks| {
                 let pg = pg.clone();
                 Box::pin(async move {
-                    if let Err(e) = pg.serve_spliced(io, hop.tenant, hop.client).await {
+                    if let Err(e) = pg.serve_spliced(io, hop.tenant, hop.client, asks).await {
                         tracing::debug!(error = %e, "edge: spliced postgres connection ended with an error");
                     }
                 })
@@ -534,6 +537,14 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
         .await;
     info!("edge: closing the connections left");
     true
+}
+
+/// Returns once the clients of the protocols that the edge only carries went, or their time is over: before that, this node has to be
+/// known to the nodes that it passes them on to.
+pub async fn clients_went() {
+    if let Some((drain, _)) = STOPPING.get() {
+        drain.clients_went().await;
+    }
 }
 
 /// Closes the edge's connections now (this process ends without a drain).

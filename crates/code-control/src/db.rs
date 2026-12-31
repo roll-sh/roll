@@ -742,6 +742,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // A bot's private chat and the agents it starts (docs/code/bots.md, "Agents a bot starts"):
     // the person who alone sees the record.
     ("agent_entities", "private_to", "TEXT"),
+    // When a step's long output is cut here (`agents::store::cut_old_output`). NULL: nothing to
+    // cut. 0, as every row from before: not looked at yet.
+    ("agent_entities", "cut_at", "INTEGER DEFAULT 0"),
     ("agent_logins", "hostname", "TEXT"),
     ("agent_logins", "os", "TEXT"),
     // Agents databases from before sandboxes.
@@ -975,6 +978,9 @@ impl Db {
                 "CREATE INDEX IF NOT EXISTS changes_milestone ON changes (repo_id, milestone) WHERE milestone IS NOT NULL; \
                  CREATE INDEX IF NOT EXISTS work_milestone ON work_items (repo_id, milestone) WHERE milestone IS NOT NULL",
             )
+        })?;
+        sql.migrate("agent_entities_cut_index", |c| {
+            c.execute_batch("CREATE INDEX IF NOT EXISTS agent_entities_cut ON agent_entities (cut_at) WHERE kind = 'node' AND cut_at IS NOT NULL")
         })?;
         sql.migrate("feed_indexes", |c| c.execute_batch(crate::feed::INDEXES))?;
         // The picture sweep looks for links in a repo's own text (`attachments.rs`).

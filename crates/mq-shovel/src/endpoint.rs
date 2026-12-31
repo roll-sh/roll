@@ -8,6 +8,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use lapin::options::*;
+use lapin::uri::AMQPUri;
 use lapin::{Connection, ConnectionProperties};
 use mq_core::VHost;
 use mq_core::broker::{Broker, ConnectionInfo};
@@ -25,6 +26,12 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// What a link asks of the other broker, which may ask for less: RabbitMQ's own defaults.
+const FRAME_MAX: u32 = 128 << 10;
+/// The least that AMQP allows, as RabbitMQ has it.
+const FRAME_MIN: u32 = 8 << 10;
+const CHANNEL_MAX: u16 = 2047;
+const HEARTBEAT: u16 = 60;
 
 /// A message taken from a source.
 pub struct InMsg {
@@ -105,6 +112,16 @@ pub struct Remote {
     paused: bool,
 }
 
+/// Where a link connects, and what it asks for there: what its address names, if that's no more than ours.
+fn address(uri: &str) -> Result<AMQPUri, String> {
+    let mut a: AMQPUri = uri.parse()?;
+    let q = &mut a.query;
+    q.frame_max = Some(q.frame_max.filter(|n| *n > 0).unwrap_or(FRAME_MAX).clamp(FRAME_MIN, FRAME_MAX));
+    q.channel_max = Some(q.channel_max.filter(|n| *n > 0).unwrap_or(CHANNEL_MAX).min(CHANNEL_MAX));
+    q.heartbeat = Some(q.heartbeat.filter(|n| *n > 0).unwrap_or(HEARTBEAT).min(HEARTBEAT));
+    Ok(a)
+}
+
 impl Session {
     /// Open a session; `label` names the connection (management UI).
     pub async fn connect(target: &Target, broker: &Arc<Broker>, label: &str) -> anyhow::Result<Session> {
@@ -112,7 +129,8 @@ impl Session {
             Target::Local { vhost } => Ok(Session::Local(Local::open(broker, vhost, label).await?)),
             Target::Remote { uri, .. } => {
                 let props = ConnectionProperties::default().with_connection_name(label.into());
-                let conn = tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect(uri, props))
+                let address = address(uri).map_err(|e| anyhow!("{}: {e}", crate::uri::redact(uri)))?;
+                let conn = tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect_uri(address, props))
                     .await
                     .map_err(|_| anyhow!("timed out connecting to {}", crate::uri::redact(uri)))?
                     .with_context(|| format!("connecting to {}", crate::uri::redact(uri)))?;
@@ -583,5 +601,25 @@ impl Control {
                 Ok(ch.exchange_unbind(short(dest), short(source), short(key), ExchangeUnbindOptions::default(), convert::table_to_lapin(args)).await?)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_asks_for_no_more_than_a_link_does() {
+        let asks = |uri: &str| {
+            let q = address(uri).unwrap().query;
+            (q.frame_max.unwrap(), q.channel_max.unwrap(), q.heartbeat.unwrap())
+        };
+        assert_eq!(asks("amqp://u:p@h/v"), (FRAME_MAX, CHANNEL_MAX, HEARTBEAT));
+        assert_eq!(asks("amqps://h/v?frame_max=16384&channel_max=10&heartbeat=5"), (16384, 10, 5));
+        assert_eq!(asks("amqp://h/v?frame_max=1048576&channel_max=65535&heartbeat=600"), (FRAME_MAX, CHANNEL_MAX, HEARTBEAT));
+        assert_eq!(asks("amqp://h/v?frame_max=0&channel_max=0&heartbeat=0"), (FRAME_MAX, CHANNEL_MAX, HEARTBEAT));
+        assert_eq!(asks("amqp://h/v?frame_max=64").0, FRAME_MIN);
+        let a = address("amqp://u:p%40@h:1234/a%2Fb").unwrap();
+        assert_eq!((a.authority.userinfo.password.as_str(), a.authority.port, a.vhost.as_str()), ("p@", 1234, "a/b"));
     }
 }

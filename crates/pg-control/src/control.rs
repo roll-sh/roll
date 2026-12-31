@@ -1899,8 +1899,8 @@ pub struct QueryOutput {
 pub struct ProxyRouter(pub Arc<Control>);
 
 impl Router for ProxyRouter {
-    async fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, spliced: bool) -> pg_proxy::Located {
-        self.0.locate(endpoint, host, peer, spliced).await
+    async fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, by: pg_proxy::By, start: &[u8]) -> pg_proxy::Located {
+        self.0.locate(endpoint, host, peer, by, start).await
     }
 
     async fn others(&self) -> Vec<Box<dyn pg_proxy::Io>> {
@@ -1916,6 +1916,7 @@ impl Router for ProxyRouter {
             Ok(Some(addr)) => Ok(addr),
             Ok(None) => Err(RouteError::NoPooler(format!("this endpoint's compute has no pooler: {endpoint}-pooler isn't available; use the endpoint's direct URL"))),
             Err(ControlError::NotFound(_)) => Err(RouteError::NotFound(format!("endpoint {endpoint} does not exist"))),
+            Err(e @ ControlError::Elsewhere(_)) => Err(RouteError::Moved(format!("endpoint {endpoint} could not start: {e}"))),
             Err(e) => Err(RouteError::Unavailable(format!("endpoint {endpoint} could not start: {e}"))),
         }
     }

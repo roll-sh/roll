@@ -182,12 +182,8 @@ impl Apps {
         let mut failed = Vec::new();
         for e in envs.iter().filter(|e| e.active.is_some()) {
             let active = e.active.clone().unwrap_or_default();
-            match self.rollback(&svc.id, &e.name, &active, Some("roll".into()), true, true, None).await {
-                Ok(d) => {
-                    let (sid, en, did) = (svc.id.clone(), e.name.clone(), d.id.clone());
-                    let _ = self.db(move |s| s.clear_hold_if(&sid, &en, &did)).await;
-                    redeployed.push(json!({ "environment": e.name, "deployment": d.id }));
-                }
+            match self.rollback(&svc.id, &e.name, &active, Some(crate::model::ROLL.into()), true, true, None).await {
+                Ok(d) => redeployed.push(json!({ "environment": e.name, "deployment": d.id })),
                 Err(err) => failed.push(json!({ "environment": e.name, "error": err.to_string() })),
             }
         }

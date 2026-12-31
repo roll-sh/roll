@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::future::BoxFuture;
 use roll_auth::{Grant, Operator};
-use roll_cluster::{Cluster, Forwarded, Guard, Route, placement};
+use roll_cluster::{Cluster, Filled, Forwarded, Guard, Route, placement};
 use crate::uploads::Lost;
 use s3_store::handed::{Answer, Handed};
 use s3_store::{Backend, Follower, Store, StoreConfig, StoreError};
@@ -740,7 +740,8 @@ impl StorageNode {
     /// died and whose lease hasn't run out), or when the owner's store closed before it took the
     /// request's write ([`Self::local`]), for as long as [`Self::patience`]. A request with a
     /// bigger body is sent once, after an owner said it takes requests; so is one whose caller
-    /// isn't known from its headers, or that finds no room ([`NodeConfig::keep`]).
+    /// isn't known from its headers, that finds no room ([`NodeConfig::keep`]), or whose body takes
+    /// long to arrive: it gives its place to others and goes on as it comes.
     async fn ride(self: &Arc<Self>, surface: Surface, req: Request) -> Response {
         let Some(len) = small(req.body()) else {
             self.wait_ready().await;
@@ -764,18 +765,30 @@ impl StorageNode {
             Surface::Control if len <= DOOR_BODY => (Some(&self.door), Some(DOOR_TIME)),
             _ => (None, None),
         };
-        let Some(_kept) = room.and_then(|r| r.try_acquire_many(len as u32).ok()) else {
+        // A client that waits to be told to send is told as the body is asked for: a forward asks at
+        // once.
+        let waits = parts.headers.contains_key(header::EXPECT);
+        let Some(kept) = room.and_then(|r| r.try_acquire_many(len as u32).ok()) else {
             if surface == Surface::Control {
                 self.wait_ready().await;
             }
             drop(held);
-            return self.once(surface, parts, body).await;
+            return self.once(surface, parts, body, waits).await;
         };
         let reading = Instant::now();
-        let read = axum::body::to_bytes(body, RETRY_BODY as usize);
         let read = match within {
-            None => read.await,
-            Some(t) => match tokio::time::timeout(t, read).await {
+            None => match roll_cluster::fill(body, len as usize).await {
+                Ok(Filled::Whole(b)) => Ok(b),
+                Ok(Filled::Partly(body)) => {
+                    drop(held);
+                    // What has come is in memory until somebody reads on.
+                    self.wait_ready().await;
+                    drop(kept);
+                    return self.once(surface, parts, body, false).await;
+                }
+                Err(e) => Err(e),
+            },
+            Some(t) => match tokio::time::timeout(t, axum::body::to_bytes(body, RETRY_BODY as usize)).await {
                 Ok(r) => r,
                 Err(_) => return (StatusCode::REQUEST_TIMEOUT, axum::Json(serde_json::json!({ "error": "the request body took too long" }))).into_response(),
             },
@@ -844,11 +857,8 @@ impl StorageNode {
     }
 
     /// Send a request with a small body as the body is read, keeping none of it: refused from its
-    /// headers, it's answered without the body.
-    async fn once(self: &Arc<Self>, surface: Surface, parts: Parts, body: Body) -> Response {
-        // A client that waits to be told to send is told as the body is asked for: a forward asks at
-        // once.
-        let waits = parts.headers.contains_key(header::EXPECT);
+    /// headers, it's answered without the body. `waits`: its sender still waits to be told to send it.
+    async fn once(self: &Arc<Self>, surface: Surface, parts: Parts, body: Body, waits: bool) -> Response {
         let (pass, body) = Passing::of(body, false, waits);
         let resp = self.dispatch(surface, Request::from_parts(parts, body)).await;
         // It may still be on its way to the owner, which reads what's left ([`Self::forwarded`]),
@@ -1072,9 +1082,6 @@ impl StorageNode {
                     return Err(if asked { Lost::Unheard(e) } else { Lost::Unasked(e) });
                 }
                 _ => {
-                    if resp.status() == StatusCode::LOOP_DETECTED {
-                        self.cluster.forget_now(KEY);
-                    }
                     // (An owner that is unavailable hasn't taken it, or not for sure.)
                     asked = true;
                     self.pause(unavailable_for(&resp).unwrap_or(Duration::from_millis(100)))

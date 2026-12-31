@@ -152,6 +152,7 @@ impl From<StoreError> for ApiError {
             StoreError::BucketExists(_) => Self::bucket_exists(),
             StoreError::BucketNotEmpty(_) => Self::bucket_not_empty(),
             StoreError::BucketHasBranches(b) => Self::new(409, "ResourceNotEmpty", "ResourceNotEmpty", format!("Bucket {b} has branches; delete them first")),
+            StoreError::BucketHasAccessPoints { bucket, .. } => Self::new(409, "ResourceNotEmpty", "ResourceNotEmpty", format!("Bucket {bucket} has access points; delete them first")),
             StoreError::NoSuchKey(_) | StoreError::NotFound(_) | StoreError::NoSuchVersion(..) | StoreError::DeleteMarker { .. } => Self::no_such_key(),
             StoreError::NoSuchUpload(_) => Self::no_such_upload(),
             StoreError::PreconditionFailed => Self::key_exists(),

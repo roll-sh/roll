@@ -236,7 +236,7 @@ pub(crate) struct Inner {
     pub(crate) looked: crate::hop::Looked,
     pub(crate) room: crate::keep::Room,
     pub(crate) waits: crate::forward::Waits,
-    /// Answers still being sent, whose keys may move ([`Stay`]).
+    /// Answers still being sent, whose keys may move, and clients' connections ([`Stay`]).
     staying: AtomicUsize,
 }
 
@@ -300,6 +300,15 @@ impl Guard {
         st.held.get(&self.key).is_some_and(|h| Arc::ptr_eq(&h.tenure, &self.tenure) && h.deadline > clock::now() && h.handoff.is_none())
     }
 
+    /// Whether the key is still this node's, also while it's being handed off: until the last guard on it is gone or
+    /// `handoff_timeout` is over, no other node can take it. It's renewed meanwhile like any other, and this says no as soon as a
+    /// renewal is too late (the local deadline) or finds it gone. For finishing what began before the handoff; what is new asks
+    /// [`Guard::is_valid`]. As there, correctness must still come from compare-and-swap writes.
+    pub fn is_held(&self) -> bool {
+        let st = self.inner.state.lock();
+        st.held.get(&self.key).is_some_and(|h| Arc::ptr_eq(&h.tenure, &self.tenure) && h.deadline > clock::now())
+    }
+
     /// Whether the key started being handed off or was lost.
     pub fn is_ending(&self) -> bool {
         *self.tenure.ending.borrow()
@@ -332,8 +341,9 @@ impl Drop for Guard {
     }
 }
 
-/// An answer that this node is still sending, after [`Guard::let_go`]. A node that drains stays a member until the last of them is sent,
-/// for up to `handoff_timeout`: the others end what they pass on from a node that is gone.
+/// An answer that this node is still sending, after [`Guard::let_go`], or clients' connections that it still carries
+/// ([`Cluster::stay`]). A node that drains stays a member until the last of them is over, for up to `handoff_timeout`, or
+/// [`CARRIES_ON`] after its last key went: the others end what they pass on from a node that is gone, and what comes by it.
 pub struct Stay(Arc<Inner>);
 
 impl Drop for Stay {
@@ -341,6 +351,9 @@ impl Drop for Stay {
         self.0.staying.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+/// So long at least a node that drains waits for what it carries ([`Stay`]) once it holds no key, if its time isn't over.
+const CARRIES_ON: Duration = Duration::from_secs(10);
 
 /// How many pages of expired leases one sweep reads at most.
 const SWEEP_PAGES: usize = 16;
@@ -1504,9 +1517,24 @@ impl Cluster {
         self.inner.flags.held.load(Ordering::SeqCst)
     }
 
+    /// Keep this node a member while it drains, for connections it carries that belong to no key of its own (a client's, passed on to
+    /// the key's owner). Taken before [`Cluster::drain`]; whoever has it drops it in time, or the drain waits its `handoff_timeout`.
+    pub fn stay(&self) -> Stay {
+        self.inner.staying.fetch_add(1, Ordering::AcqRel);
+        Stay(self.inner.clone())
+    }
+
+    /// Returns once this node, which drains, holds no key any more, or has left.
+    pub async fn handed_over(&self) {
+        let f = &self.inner.flags;
+        while !f.left.load(Ordering::SeqCst) && !(f.draining.load(Ordering::SeqCst) && self.inner.state.lock().held.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Leave gracefully (SIGTERM): mark this node draining so no node picks it, hand every key
     /// off (each waits for its guards, up to `handoff_timeout`), and [`Cluster::leave`] once
-    /// nothing is held and what it still sends is sent ([`Stay`], up to `handoff_timeout` too), or
+    /// nothing is held and what it still sends or carries is over ([`Stay`], up to `handoff_timeout` too), or
     /// `timeout` has passed.
     pub async fn drain(&self, timeout: Duration) {
         let inner = self.inner.clone();
@@ -1536,6 +1564,8 @@ impl Cluster {
         while Instant::now() < deadline && !inner.state.lock().held.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // (Clients begin to go when the last key has: it may have taken nearly all of that time.)
+        let sent_by = sent_by.max(Instant::now() + CARRIES_ON.min(inner.cfg.handoff_timeout)).min(deadline);
         while Instant::now() < sent_by && inner.staying.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1606,6 +1636,8 @@ impl Cluster {
     #[doc(hidden)]
     pub fn fault_kill(&self) {
         let inner = &self.inner;
+        // What it's in the middle of doesn't reach the backend any more either.
+        inner.faults.fail_db.store(true, Ordering::SeqCst);
         inner.flags.left.store(true, Ordering::SeqCst);
         inner.flags.stop.store(true, Ordering::SeqCst);
         inner.faults.freeze.store(true, Ordering::SeqCst);

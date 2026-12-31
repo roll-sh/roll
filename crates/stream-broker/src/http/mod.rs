@@ -16,6 +16,7 @@ use crate::auth;
 use crate::broker::{Broker, Stream, Topic};
 use crate::error::KafkaError;
 use crate::ids::now;
+use crate::names::NotAsked;
 use crate::store::{Credential, Settings};
 use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -27,6 +28,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -134,7 +136,7 @@ fn routed_stream(b: &Broker, path: &str, key: Option<&Credential>) -> Option<Arc
 /// The data plane's callers show their key first: before their stream is looked for or opened, and before a body is read.
 async fn key_first(State(api): S, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let (operator, auth) = (roll_auth::Operator::on(req.extensions()), req.headers().get(header::AUTHORIZATION).cloned());
-    match principal(&api, operator, auth).await {
+    match principal(&api, operator, auth, client(&req)).await {
         Ok(Some(cred)) => _ = req.extensions_mut().insert(Key(Arc::new(cred))),
         Ok(None) => {}
         Err(e) if req.uri().path().starts_with("/kafka/") => return confluent::V3Error(e).into_response(),
@@ -327,9 +329,18 @@ fn ask_again(e: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the API key can't be checked right now: try again")
 }
 
+/// Whose address a request counts for: the client's as rolld's gate read it, or as the node that passed the request on did (a signed
+/// hop), else the connection's. Requests of whom nothing is known count together.
+fn client(req: &Request) -> IpAddr {
+    let x = req.extensions();
+    let of_hop = || x.get::<roll_cluster::Forwarded>().map(|f| f.client.as_deref().and_then(|c| c.parse().ok()));
+    let peer = || x.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    x.get::<roll_auth::ClientIp>().map(|c| c.0).or_else(|| of_hop().unwrap_or_else(peer)).unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
 /// The API key in `Authorization` (Basic `user:secret`, or Bearer `user:secret`), verified. None
 /// for the operator, and where nobody needs one.
-async fn principal(api: &Api, operator: bool, auth: Option<header::HeaderValue>) -> ApiResult<Option<Credential>> {
+async fn principal(api: &Api, operator: bool, auth: Option<header::HeaderValue>, from: IpAddr) -> ApiResult<Option<Credential>> {
     if operator {
         return Ok(None);
     }
@@ -346,7 +357,11 @@ async fn principal(api: &Api, operator: bool, auth: Option<header::HeaderValue>)
         return Err(unauthorized());
     };
     let (user, secret) = pair.split_once(':').ok_or_else(unauthorized)?;
-    let cred = api.b.credential(user).map_err(ask_again)?.ok_or_else(unauthorized)?;
+    let cred = api.b.credential_from(user, from).await.map_err(|e| match e {
+        NotAsked::Busy => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "too many API keys are being looked up: try again"),
+        NotAsked::Failed(e) => ask_again(e),
+    })?;
+    let cred = cred.ok_or_else(unauthorized)?;
     match api.b.plain.verify(&cred, secret).await {
         Ok(true) => Ok(Some(cred)),
         Ok(false) => Err(unauthorized()),

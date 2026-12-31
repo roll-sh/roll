@@ -2846,6 +2846,8 @@ impl EnvLive {
             e
         };
         let (mut cpu, mut mem, mut up) = (0.0, 0u64, 0usize);
+        // What the instances nothing could measure were given.
+        let (mut cpu_given, mut mem_given) = (0.0, 0u64);
         // What was measured, and what those instances could have used (`run.cpu` each), and
         // their memory against its limits.
         let (mut used, mut capacity) = (0.0, 0.0);
@@ -2891,14 +2893,16 @@ impl EnvLive {
                 // time) meters what it was given: its CPU for the interval and its memory.
                 None => {
                     if let Some(tpl) = self.serving(&i.deployment) {
-                        cpu += tpl.run.cpu * elapsed;
-                        mem += (tpl.run.memory_mb as u64) << 20;
+                        cpu_given += tpl.run.cpu * elapsed;
+                        mem_given += (tpl.run.memory_mb as u64) << 20;
                     }
                 }
             }
         }
         if up > 0 || elapsed > 0.0 {
-            self.meter.lock().sample(now_ms(), cpu, mem, elapsed, up);
+            let mut m = self.meter.lock();
+            m.sample(now_ms(), cpu, mem, elapsed, up);
+            m.given(now_ms(), cpu_given, mem_given, elapsed);
         }
         for (samples, used, cap) in [(&self.cpu_samples, used, capacity), (&self.mem_samples, mem_used, mem_cap)] {
             let mut s = samples.lock();

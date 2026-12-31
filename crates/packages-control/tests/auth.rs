@@ -136,3 +136,37 @@ async fn data_host_locations_carry_a_capability() {
     e.at(T0 + 601_000);
     assert_eq!(e.get(path, None).await.status, StatusCode::UNAUTHORIZED);
 }
+
+/// What an address may ask for before anybody knows who it is: ten wrong logins and `anon_rate` anonymous requests a minute, and
+/// more for blobs. Whoever is signed in isn't counted.
+#[tokio::test]
+async fn an_address_is_counted_before_its_caller_is_known() {
+    let e = env_with(|c| c.anon_rate = 3);
+    let tok = e.push_token("rlc_acme", "acme/api").await;
+    let d = e.push_image(&tok, "acme/api", "1", "amd64", &[b"x"]).await;
+    let a = e.api(Method::PATCH, "/v1/packages/owners/acme/packages/api", Some("rlc_acme"), Some(json!({ "visibility": "public" }))).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", String::from_utf8_lossy(&a.body));
+    let ask = async |ip: &str, uri: &str, auth: Option<&str>| {
+        let mut b = axum::http::Request::get(uri).extension(roll_auth::ClientIp(ip.parse().unwrap()));
+        if let Some(a) = auth {
+            b = b.header("authorization", a);
+        }
+        tower::ServiceExt::oneshot(e.router.clone(), b.body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16()
+    };
+    let (manifest, blob) = (format!("/v2/acme/api/manifests/{d}"), format!("/v2/acme/api/blobs/{}", digest(b"x")));
+    let referrers = format!("/v2/acme/api/referrers/{d}");
+    for uri in [manifest.as_str(), "/v2/acme/api/tags/list", &referrers] {
+        assert_eq!(ask("2001:db8::1", uri, None).await, 200, "{uri}");
+    }
+    // (The whole /64 is one.)
+    for uri in [manifest.as_str(), "/v2/acme/api/tags/list", &referrers] {
+        assert_eq!(ask("2001:db8::2", uri, None).await, 429, "{uri}");
+    }
+    assert_eq!((ask("2001:db8::2", &blob, None).await, ask("2001:db8::2", &manifest, Some(&tok)).await, ask("192.0.2.1", &manifest, None).await), (200, 200, 200));
+    let token = "/v2/token?scope=repository:acme/api:pull";
+    for _ in 0..10 {
+        assert_eq!(ask("192.0.2.1", token, Some(&basic("wrong"))).await, 401);
+    }
+    assert_eq!(ask("192.0.2.1", token, Some(&basic("rlc_acme"))).await, 429);
+    assert_eq!((ask("192.0.2.2", token, Some(&basic("rlc_acme"))).await, ask("192.0.2.2", token, None).await), (200, 200));
+}

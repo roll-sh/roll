@@ -401,6 +401,36 @@ async fn branches_and_delete() {
 
     t.ok(&["create", "empty"]).await;
     assert_eq!(t.ok(&["delete", "empty"]).await, "deleted bucket empty\n");
+
+    // Access points keep it, unless they go too.
+    t.ok(&["create", "doors"]).await;
+    for (kind, name, on) in [(s3_store::AccessPointKind::Standard, "reader", "doors"), (s3_store::AccessPointKind::ObjectLambda, "upper", "reader")] {
+        let new = s3_store::NewAccessPoint { account: t.store.account_id(), name: name.into(), bucket: on.into(), ..Default::default() };
+        t.store.create_access_point(kind, new).await.unwrap();
+    }
+    assert!(t.fail(&["delete", "doors", "--force"]).await.contains("bucket doors has access points: reader (Object Lambda: upper)"));
+    assert_eq!(t.ok(&["delete", "doors", "--with-access-points"]).await, "deleted bucket doors\ndeleted access point reader\ndeleted Object Lambda access point upper\n");
+}
+
+/// `roll` may be newer than the server: one that doesn't list a bucket's access points would delete the bucket and leave them.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_points_go_only_where_the_server_knows_them() {
+    let mut t = start().await;
+    let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = deletes.clone();
+    let older = axum::Router::new().route(
+        "/v1/storage/buckets/{name}",
+        axum::routing::get(|| async { axum::Json(json!({ "name": "doors", "branches": [] })) }).delete(move || async move {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({ "deleted": "doors" }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    t.api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+    assert!(t.fail(&["delete", "doors", "--force", "--with-access-points"]).await.contains("nothing was deleted"));
+    assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(t.ok(&["delete", "doors"]).await, "deleted bucket doors\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

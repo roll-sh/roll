@@ -82,7 +82,7 @@ impl Apps {
                 let (sid, en) = (s.clone(), e.clone());
                 let active = this.db(move |st| st.environment(&sid, &en)).await.ok().and_then(|r| r.active);
                 let done = match active {
-                    Some(a) => this.rollback(&s, &e, &a, Some("roll".into()), true, false, None).await.map(|_| ()),
+                    Some(a) => this.rollback(&s, &e, &a, Some(crate::model::ROLL.into()), true, false, None).await.map(|_| ()),
                     None => Ok(()),
                 };
                 match done {
@@ -104,13 +104,7 @@ impl Apps {
     ///
     /// [`GitPush`]: crate::integrations::GitPush
     pub async fn run_hook(self: &Arc<Self>, service: &str, env: &str, token: &str, image: Option<String>, payload: Option<Webhook>) -> Result<HookOutcome> {
-        let none = || Error::NotFound("no such hook".into());
-        let (sid, e) = (service.to_string(), env.to_string());
-        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await.map_err(|_| none())?;
-        let Some(hash) = row.hook_hash.as_deref() else { return Err(none()) };
-        if !crate::public::same(&crate::public::token_hash(token), hash) {
-            return Err(none());
-        }
+        let svc = self.hook_live(service, env, token).await?;
         let mut body = json!({ "message": "deploy hook" });
         if let (Source::Git { .. }, Some(w)) = (&svc.source, payload.as_ref()) {
             match self.git_event(service, &svc, w, Some(env), "deploy hook").await? {
@@ -134,6 +128,14 @@ impl Apps {
             return Err(crate::Error::Refused(*code, format!("{why}: resume them (or deploy) first")));
         }
         self.deploy(service, env, hold.body(body), By { trigger: Trigger::Api, actor: Some("deploy hook".into()) }, None, None).await.map(|d| HookOutcome::Deployed(Box::new(d)))
+    }
+
+    /// The service of a hook, if it is one.
+    pub(crate) async fn hook_live(self: &Arc<Self>, service: &str, env: &str, token: &str) -> Result<crate::store::ServiceRow> {
+        let none = || Error::NotFound("no such hook".into());
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await.map_err(|_| none())?;
+        row.hook_hash.as_deref().filter(|hash| crate::public::same(&crate::public::token_hash(token), hash)).map(|_| svc).ok_or_else(none)
     }
 
     /// A repository's event for a Git URL service (its hook's, or roll's GitHub App's, verified

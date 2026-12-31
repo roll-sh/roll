@@ -111,12 +111,19 @@ fn info(server: &Server, key: &AccessKey, id: &Identity, token: Option<String>) 
     }
 }
 
-/// Sign an IAM user in with its password (and MFA code; with `new_password`, a password that
+/// The address a request came from, as the node that it reached first saw it.
+pub fn client(req: &axum::extract::Request) -> Option<IpAddr> {
+    let a = roll_cluster::client_addr(req)?;
+    a.parse().ok().or_else(|| a.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// Sign an IAM user in, who comes from `client`, with its password (and MFA code; with `new_password`, a password that
 /// must change is changed first).
-pub async fn sign_in(server: &Arc<Server>, account: &str, user: &str, password: &str, mfa_code: Option<&str>, new_password: Option<&str>) -> Result<SessionInfo, ConsoleError> {
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_in(server: &Arc<Server>, client: Option<IpAddr>, account: &str, user: &str, password: &str, mfa_code: Option<&str>, new_password: Option<&str>) -> Result<SessionInfo, ConsoleError> {
     use crate::iam::login::SignInError as E;
     let store = &server.store;
-    let signed = crate::iam::login::sign_in(store, account, user, password, mfa_code, new_password).await.map_err(|e| match e {
+    let signed = crate::iam::login::sign_in(store, client, account, user, password, mfa_code, new_password).await.map_err(|e| match e {
         E::InvalidCredentials => ConsoleError::new(401, "InvalidCredentials", "Your authentication information is incorrect. Please try again."),
         E::MfaRequired => ConsoleError::new(401, "MfaRequired", "Enter the code of your MFA device."),
         E::InvalidMfaCode => ConsoleError::new(401, "InvalidMfaCode", "The MFA code isn't valid. Wait for the next code and try again."),

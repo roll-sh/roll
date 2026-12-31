@@ -794,10 +794,10 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                 };
                 let private_to = private_of(c, machine_id, &entity)?;
                 c.execute(
-                    "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json, private_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                    "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json, private_to, cut_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON CONFLICT (machine_id, kind, id) DO UPDATE SET thread = excluded.thread, scope = excluded.scope, seq = excluded.seq, \
-                     cursor = excluded.cursor, json = excluded.json, private_to = excluded.private_to",
-                    params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to],
+                     cursor = excluded.cursor, json = excluded.json, private_to = excluded.private_to, cut_at = excluded.cut_at",
+                    params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to, long_output(&entity).map(|_| now + CUT_AFTER_MS)],
                 )?;
                 // An agent delegated to, or a fork, is its root's bot turn's too (`bots::lower::turn_of`).
                 if turns
@@ -820,6 +820,67 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
             params![ack as i64, ack as i64, now, records.max(0), size.max(0), machine_id],
         )?;
         Ok(Some(Mirroring { ack, changed, refused, automated }))
+    })
+}
+
+/// How long the mirror keeps all of a step's output. The machine keeps it for good.
+pub const CUT_AFTER_MS: i64 = 30 * 86_400_000;
+/// What stays of it then: its end, this many characters.
+const CUT_TO: usize = 2_000;
+/// Output shorter than this (in bytes) is never cut.
+const CUT_FROM: usize = 4 << 10;
+/// Records one write looks at.
+const CUT_BATCH: i64 = 100;
+
+/// A finished step's output, when it's long enough to cut.
+fn long_output(entity: &Entity) -> Option<&str> {
+    use agent_proto::{NodeBody, NodeStatus};
+    match entity {
+        Entity::Node(n) if !matches!(n.status, NodeStatus::Running | NodeStatus::Waiting) => match &n.body {
+            NodeBody::Tool(t) => t.output.as_deref().filter(|o| o.len() > CUT_FROM),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Cuts a batch of the outputs that are due to their end; whether there may be more. The record
+/// keeps its `seq` and cursor: it isn't a change, so no client is told and the machine isn't asked
+/// for it again.
+pub fn cut_old_output(db: &code_sql::Db, now: i64) -> code_sql::Result<bool> {
+    db.write(|c| {
+        let due: Vec<(String, String, i64, String)> = c.query(
+            "SELECT machine_id, id, cut_at, json FROM agent_entities WHERE kind = 'node' AND cut_at IS NOT NULL AND cut_at <= ? ORDER BY cut_at LIMIT ?",
+            params![now, CUT_BATCH],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let mut freed: std::collections::BTreeMap<&str, i64> = Default::default();
+        for (machine, id, cut_at, json) in &due {
+            let mut entity = serde_json::from_str::<Entity>(json).ok();
+            let Some((output, Entity::Node(n))) = entity.as_ref().and_then(|e| Some((long_output(e)?.to_string(), e))) else {
+                c.execute("UPDATE agent_entities SET cut_at = NULL WHERE machine_id = ? AND kind = 'node' AND id = ?", [machine, id])?;
+                continue;
+            };
+            // From before the column: its time is the step's own.
+            let ends = i64::try_from(n.completed_at.unwrap_or(n.started_at)).unwrap_or(now).min(now) + CUT_AFTER_MS;
+            if *cut_at == 0 && ends > now {
+                c.execute("UPDATE agent_entities SET cut_at = ? WHERE machine_id = ? AND kind = 'node' AND id = ?", params![ends, machine, id])?;
+                continue;
+            }
+            let from = output.char_indices().rev().nth(CUT_TO - 1).map_or(0, |(i, _)| i);
+            if let Some(Entity::Node(n)) = &mut entity
+                && let agent_proto::NodeBody::Tool(t) = &mut n.body
+            {
+                t.output = Some(format!("… [{from} bytes cut after 30 days: the machine has all of it] …\n{}", &output[from..]));
+            }
+            let short = serde_json::to_string(&entity).unwrap_or_default();
+            *freed.entry(machine).or_default() += json.chars().count() as i64 - short.chars().count() as i64;
+            c.execute("UPDATE agent_entities SET json = ?, cut_at = NULL WHERE machine_id = ? AND kind = 'node' AND id = ?", [&short, machine, id])?;
+        }
+        for (machine, freed) in freed {
+            c.execute("UPDATE agent_machines SET size = CASE WHEN size > ? THEN size - ? ELSE 0 END WHERE id = ?", params![freed, freed, machine])?;
+        }
+        Ok(due.len() as i64 == CUT_BATCH)
     })
 }
 

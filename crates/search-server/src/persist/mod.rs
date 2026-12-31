@@ -242,7 +242,7 @@ impl PersistError {
     pub fn to_es(&self, cluster: &str) -> EsError {
         match self {
             PersistError::Busy(m) => EsError::too_many_requests(format!("rejected execution of write: the write-ahead log is full ({m})")),
-            PersistError::Lost(m) => EsError::new(503, "cluster_block_exception", format!("cluster [{cluster}] is no longer owned by this node: {m}")),
+            PersistError::Lost(m) => EsError::new(503, "cluster_block_exception", format!("cluster [{cluster}] is no longer owned by this node: {m}")).with_header("Retry-After", "1"),
             PersistError::Failed(e) => EsError::new(500, "translog_exception", format!("failed to make the write durable: {e:#}")),
         }
     }

@@ -364,8 +364,16 @@ here and on `…/redeploy`: put something of yours in front.
 
 Statuses: 400 a bad body, name, env or query; 404 no such service, environment, deployment or
 domain; 409 a name or hostname that's taken, a rollback to a deployment with no image, a redeploy of an environment with nothing deployed, a cancel
-of a finished deployment, a second volume instance; 413 an upload over 512 MiB; 503 with
-`Retry-After` while the service's owner moves.
+of a finished deployment, a second volume instance; 413 an upload over 512 MiB (over half of what
+a node takes at once, where that's less); 503 with `Retry-After` while the service's owner moves,
+and for an upload the node has no room for.
+
+An upload (`…/deploys` with an archive, `PUT …/files`) is read once its caller is known to be
+allowed it, and counts while it arrives: a node takes an eighth of its memory at once (256 MiB to
+2 GiB) and one owner's projects at most half of that. One that finds no room waits a few seconds, then
+answers 503 with `Retry-After`; send it again, a deploy with the same `Idempotency-Key`. It has a
+minute to arrive and a second more for each 32 KiB: a slower one, or one that stops for 20 seconds,
+is a 400.
 
 ### A rollback with its data
 
@@ -668,6 +676,7 @@ type EnvironmentSummary = {
   url: string | null;
   active: { id: string; revision: string | null; created_at: number } | null;
   latest: { id: string; status: DeployStatus } | null;
+  plan?: { provider: string; framework: string | null }; // what its build found it's made with: what runs, else its newest deployment's (absent: not built yet, or an image)
   attention?: ("crash_loop" | "capped" | "paused" | "held" | "maintenance" | "deploy_failed")[]; // what wants its owner's eye (absent: nothing)
   needs_deploy: boolean;     // settings, variables, links or the project's secrets changed since the active deployment (cached a minute per environment)
   ephemeral: boolean;        // a preview environment
@@ -1179,8 +1188,8 @@ type Metrics = {
   minutes: number[];         // unix minute of each point, oldest first
   requests: number[]; errors: number[]; // 5xx
   p50_ms: number[]; p95_ms: number[]; p99_ms: number[];
-  cpu: number[];             // cores used, average over the minute
-  memory_bytes: number[];    // resident, max over the minute
+  cpu: (number | null)[];    // cores used, average over the minute; null, as memory_bytes: instances ran and nothing could measure them (Fargate): they're metered by their size
+  memory_bytes: (number | null)[]; // resident, max over the minute
   instances: number[];
   cold_starts: number[];
   cold_start_ms: number[];   // average of the minute's cold starts (0 when none)
