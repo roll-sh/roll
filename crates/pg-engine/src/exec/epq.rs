@@ -439,7 +439,8 @@ fn compared(s: &Subquery) -> (Vec<Expr>, bool) {
             crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
             for q in parts {
                 let had = out.len();
-                let around = |e: &Expr| e.has_outer_refs() && e.columns().is_empty() && !e.is_volatile();
+                // (Perhaps in a sub-select: `x = (SELECT t.k)`.)
+                let around = |e: &Expr| e.has_outer_refs() && e.columns().is_empty() && !asks_volatile(e);
                 if let Expr::Call(d, args, ..) = &q
                     && d.name == "="
                     && args.len() == 2
@@ -775,26 +776,37 @@ fn partners_stand(plan: &Plan, tests: &[Test], ctx: &ExecCtx) -> Result<bool> {
 /// EvalPlanQual for SELECT ... FOR UPDATE / SHARE: the level's plan run again with `tests`, one for each table with a row
 /// mark, beside the same rows of its other sources (`copies`, in `row`); its semi joins with the rows they had found.
 pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
-    let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::plan_volatile_deep(plan) && !crate::sql::paths::locks_rows(plan);
-    let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() else {
+    let up = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::locks_rows(plan);
+    let volatile = up && crate::sql::paths::plan_volatile_deep(plan);
+    let alike = reads_alike(plan) && !secured(plan);
+    let again = |tests: Vec<Test>| {
         begin(level_exprs(plan).iter(), row, false, ctx)?;
         let changed = tests.clone();
-        let now = ctx.in_recheck(reads_alike(plan) && !secured(plan), || run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
-        return Ok(match now {
+        let now = ctx.in_recheck(alike, || run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
+        Ok(match now {
             Some(r) if partners_stand(plan, &changed, ctx)? => Some(r),
             _ => None,
-        });
+        })
     };
+    let Some((joined, marks)) = up.then(|| crate::sql::paths::with_rows(plan)).flatten() else { return again(tests) };
     let joined = Arc::new(joined);
     let col = |r: &Row, c: usize| marks.column(c).map_or(Value::Null, |k| r[k].clone());
     let read: Vec<Test> = tests.iter().map(|t| match t {
         Test::Row(k, _) => Test::Row(k.clone(), None),
         t => t.clone(),
     }).collect();
-    let same = |r: &Row| Ok((0..row.len()).all(|c| col(r, c) == row[c]));
-    let Some(found) = run(&joined, marks.tests(&read, |_| Test::Reads), ctx, same)? else { return Ok(None) };
+    // (Nothing volatile is asked again to look the row up: its tables' rows are given, and the other sources' tell which it was.)
+    let look = volatile.then(|| Arc::new(crate::sql::paths::looked_up(&joined)));
+    let told: Vec<usize> = if volatile { copies.copied().collect() } else { (0..row.len()).collect() };
+    let same = |r: &Row| Ok(told.iter().all(|&c| col(r, c) == row[c]));
+    let Some(found) = run(look.as_ref().unwrap_or(&joined), marks.tests(&read, |_| Test::Reads), ctx, same)? else {
+        return if volatile { again(tests) } else { Ok(None) };
+    };
     let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, &found));
     begin(level_exprs(plan).iter(), row, false, ctx)?;
-    let now = ctx.in_recheck(reads_alike(plan) && !secured(plan), || run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true)))?;
+    let now = ctx.in_recheck(alike, || run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true)))?;
+    if volatile && now.is_some() && !partners_stand(plan, &tests, ctx)? {
+        return Ok(None);
+    }
     Ok(now.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()))
 }
