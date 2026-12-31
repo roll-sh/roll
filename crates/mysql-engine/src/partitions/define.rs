@@ -237,7 +237,7 @@ impl Session {
         t.next_column += 1;
         let mut made = Partitioning {
             column, by: main, sub, partitions: vec![], listed: !p.partitions.is_empty(),
-            sub_listed: p.partitions.iter().any(|p| !p.subpartitions.is_empty()), next: 1, bound: Once::default(),
+            sub_listed: p.partitions.iter().any(|p| !p.subpartitions.is_empty()), next: 1, rules: crate::catalog::rules_now(), bound: Once::default(),
         };
         made.partitions = match p.partitions.is_empty() {
             true => made.plain(p.count.unwrap_or(1))?,

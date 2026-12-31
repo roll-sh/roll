@@ -125,12 +125,33 @@ pub fn check_do(ctx: &ExecCtx, body: &str, sql: &str) -> Result<()> {
 }
 
 /// The anonymous tuple descriptor of a record variable or a caller's column list.
-pub(crate) fn record_type(cols: &[OutCol]) -> DataType {
+pub(crate) fn record_type(cat: &crate::catalog::Catalog, cols: &[OutCol]) -> DataType {
     let mut ty = DataType::row(cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
     if let DataType::Row(row) = &mut ty {
-        Arc::make_mut(row).domains = Some(cols.iter().map(|c| c.domain).collect());
+        let row = Arc::make_mut(row);
+        row.domains = Some(cols.iter().map(|c| c.domain).collect());
+        let colls: Vec<_> = cols.iter().map(|c| c.own_collation(cat).map(Arc::from)).collect();
+        if colls.iter().any(Option::is_some) {
+            row.colls = colls;
+        }
     }
     ty
+}
+
+/// The columns of the rows a statement assigns, and the record they are, made once for all of them.
+struct Shape<'a> {
+    cols: &'a [OutCol],
+    record: std::cell::OnceCell<DataType>,
+}
+
+impl<'a> Shape<'a> {
+    fn of(cols: &'a [OutCol]) -> Shape<'a> {
+        Shape { cols, record: Default::default() }
+    }
+
+    fn record(&self, ctx: &ExecCtx) -> DataType {
+        self.record.get_or_init(|| ctx.with_catalog(|cat| record_type(cat, self.cols))).clone()
+    }
 }
 
 /// A row of no named type is a `record`, whatever is in it (its type's oid is RECORDOID), and an array of them `record[]`.
@@ -448,8 +469,7 @@ impl compile::Env for CatalogEnv<'_> {
             compile::TypeRef::Row(names) => TypeSpec::RowType(names.join(".")),
             compile::TypeRef::Column(names) => TypeSpec::TypeOf(names.to_vec()),
         };
-        let (ty, _) = resolve_spec(&cat, &self.ctx.search_path, &spec)?;
-        Ok(var_type(&ty))
+        Ok(var_type(&resolve_spec(&cat, &self.ctx.search_path, &spec)?.0))
     }
 
     fn collation(&mut self, names: &[String]) -> Result<()> {
@@ -464,15 +484,18 @@ impl compile::Env for CatalogEnv<'_> {
     }
 }
 
-/// A declared type naming no variable: a SQL type, `table%ROWTYPE`, `table.column%TYPE`; and
-/// the domain (or array of one) it names.
+/// A declared type; the domain (or array of one) it names; and, of a column or a variable (`%TYPE`), the collation that has, as
+/// `Var::coll`. (A variable of any other type has the call's input collation: `Interp::push_var`.)
+type Declared = (DataType, Option<u32>, Option<Option<String>>);
+
+/// A declared type naming no variable: a SQL type, `table%ROWTYPE`, `table.column%TYPE`.
 fn resolve_spec(
     cat: &crate::catalog::Catalog,
     path: &crate::catalog::names::SearchPath,
     t: &TypeSpec,
-) -> Result<(DataType, Option<u32>)> {
-    // A table's (or system catalog's) name and columns: (name, type, domain).
-    type Cols = Vec<(String, DataType, Option<u32>)>;
+) -> Result<Declared> {
+    // A relation's name and columns: (name, type, domain, collation).
+    type Cols = Vec<(String, DataType, Option<u32>, Option<String>)>;
     let parts = |name: &str| -> Vec<String> {
         name
             .split('.')
@@ -492,17 +515,24 @@ fn resolve_spec(
         } else {
             (None, parts[0].as_str())
         };
-        if let Some(Relation::Table(t)) = cat.find(schema, rel, path)? {
-            let cols = t
-                .columns
-                .iter()
-                .map(|c| (c.name.clone(), c.ty.clone(), c.domain));
-            return Ok((t.name.clone(), cols.collect()));
+        match cat.find(schema, rel, path)? {
+            Some(Relation::Table(t)) => {
+                let cols = t.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone(), c.domain, c.collation.clone()));
+                return Ok((t.name.clone(), cols.collect()));
+            }
+            Some(Relation::View(v)) => {
+                let cols = v.columns.iter().enumerate().map(|(i, (n, t))| {
+                    (n.clone(), t.clone(), v.domains.get(i).copied().flatten(), v.collations.get(i).cloned().flatten())
+                });
+                return Ok((v.name.clone(), cols.collect()));
+            }
+            _ => {}
         }
         match crate::catalog::system::SysTable::lookup(schema, rel, path) {
             Some(st) => {
                 let cols = st.columns();
-                let cols = cols.iter().map(|(n, t)| (n.clone(), t.clone(), None));
+                let coll = |i: usize| crate::sql::binder::declared_collation(cat, st.oid(), i as i16 + 1);
+                let cols = cols.iter().enumerate().map(|(i, (n, t))| (n.clone(), t.clone(), None, coll(i)));
                 Ok((rel.to_string(), cols.collect()))
             }
             None => Err(Error::new(
@@ -513,9 +543,9 @@ fn resolve_spec(
     };
     let row = |cols: Cols| DataType::row(cols.into_iter().map(|c| (c.0, c.1)).collect());
     match t {
-        TypeSpec::Record => Ok((DataType::Record, None)),
+        TypeSpec::Record => Ok((DataType::Record, None, None)),
         TypeSpec::ArrayOf(inner) => {
-            resolve_spec(cat, path, inner).map(|(t, _)| (DataType::array_of(t), None))
+            resolve_spec(cat, path, inner).map(|(t, _, coll)| (DataType::array_of(t), None, coll))
         }
         // (The relation's own row type.)
         TypeSpec::RowType(name) => {
@@ -527,16 +557,33 @@ fn resolve_spec(
                 _ => None,
             };
             match oid.and_then(|oid| cat.row_type_of(oid)) {
-                Some(ty) => Ok((ty, None)),
-                None => table(name).map(|(_, cols)| (row(cols), None)),
+                Some(ty) => Ok((ty, None, None)),
+                None => table(name).map(|(_, cols)| (row(cols), None, None)),
             }
         }
         TypeSpec::TypeOf(parts) => {
             if parts.len() >= 2 {
                 let (rel, col) = (parts[..parts.len() - 1].join("."), &parts[parts.len() - 1]);
-                let (name, cols) = table(&rel)?;
+                let (name, cols) = match table(&rel) {
+                    Ok(t) => t,
+                    // (An attribute of a type made by CREATE TYPE .. AS.)
+                    Err(e) => match resolve_spec(cat, path, &TypeSpec::Named(rel.clone())) {
+                        Ok((DataType::Row(r), None, _)) if cat.composites.contains_key(&r.oid) => {
+                            let domains = cat.row_field_domains(&r);
+                            let cols = r.fields.iter().enumerate().map(|(i, (n, t))| {
+                                let domain = domains.as_ref().and_then(|d| d.get(i).copied().flatten());
+                                (n.clone(), t.clone(), domain, crate::types::collation::field_collation(cat, &r, i))
+                            });
+                            (rel.clone(), cols.collect())
+                        }
+                        _ => return Err(e),
+                    },
+                };
                 return match cols.into_iter().find(|c| c.0 == *col) {
-                    Some(c) => Ok((c.1, c.2)),
+                    Some((_, ty, domain, coll)) => {
+                        let own = coll.filter(|c| ty.default_collation() != Some(c.as_str()));
+                        Ok((ty, domain, Some(own)))
+                    }
                     None => Err(Error::new(
                         code::UNDEFINED_COLUMN,
                         format!("column \"{col}\" of relation \"{name}\" does not exist"),
@@ -576,10 +623,10 @@ fn resolve_spec(
                 ));
             };
             match crate::sql::binder::resolve_type_name(cat, path, &tn) {
-                Ok(r) => Ok(r),
+                Ok((ty, domain)) => Ok((ty, domain, None)),
                 // A table name is also its row type.
                 Err(e) => table(name)
-                    .map(|(_, cols)| (row(cols), None))
+                    .map(|(_, cols)| (row(cols), None, None))
                     .map_err(|_| e),
             }
         }
@@ -1557,11 +1604,11 @@ pub(crate) fn sql_record_type(ctx: &ExecCtx, f: &Function, bodies: &[u32]) -> Op
                 // (A row as one value: without domains, by which `coldef_fn_body` tells it from
                 // a query's columns.)
                 [OutCol { ty: DataType::Row(r), .. }] => Some(match r.oid {
-                    0 => DataType::row(r.fields.clone()),
+                    0 => DataType::Row(Arc::new(crate::types::RowType { domains: None, ..(**r).clone() })),
                     _ => cols[0].ty.clone(),
                 }),
                 [c] if c.ty == DataType::Record => None,
-                _ => Some(record_type(&cols)),
+                _ => Some(ctx.with_catalog(|cat| record_type(cat, &cols))),
             })
         })
     });
@@ -2779,7 +2826,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     fn same_as_generic(&self, own: &Plan, generic: &Plan) -> bool {
         let mut g = format!("{generic:?}");
         for (i, v) in self.vars.iter().enumerate() {
-            if v.coll.is_some() || v.value.is_null() {
+            if v.value.is_null() {
                 continue;
             }
             let var = format!("{:?}", Expr::Outer(1, i, v.ty.clone()));
@@ -2953,7 +3000,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         for v in &self.vars {
             (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
             if let DataType::Row(row) = &v.ty {
-                row.domains.hash(&mut h);
+                (&row.domains, &row.colls).hash(&mut h);
             }
         }
         for e in self.ctx.enrs.borrow().iter() {
@@ -3378,34 +3425,30 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     // ── declarations ──
 
-    fn resolve_type(&self, t: &TypeSpec) -> Result<DataType> {
-        self.resolve_type_domain(t).map(|r| r.0)
-    }
-
-    /// A declared type, and the domain (or array of one) it names.
-    fn resolve_type_domain(&self, t: &TypeSpec) -> Result<(DataType, Option<u32>)> {
+    fn resolve_type(&self, t: &TypeSpec) -> Result<Declared> {
+        let like = |s: usize| (self.vars[s].ty.clone(), self.vars[s].declared_domain(), Some(self.vars[s].coll.clone()));
         if let TypeSpec::ArrayOf(inner) = t {
-            let (ty, _) = self.resolve_type_domain(inner)?;
-            return Ok((DataType::array_of(ty), None));
+            let (ty, _, coll) = self.resolve_type(inner)?;
+            return Ok((DataType::array_of(ty), None, coll));
         }
         if let TypeSpec::TypeOf(parts) = t {
             if parts.len() == 1
                 && let Some(s) = self.lookup(&parts[0])
             {
-                return Ok((self.vars[s].ty.clone(), self.vars[s].declared_domain()));
+                return Ok(like(s));
             }
             if parts.len() == 2
                 && let Some(s) = self.lookup(&parts[0])
                 && let DataType::Row(f) = &self.vars[s].ty
                 && let Some((_, ty)) = f.iter().find(|(n, _)| *n == parts[1])
             {
-                return Ok((ty.clone(), None));
+                return Ok((ty.clone(), None, None));
             }
             // label.variable%TYPE
             if parts.len() == 2
                 && let Some(s) = self.label_lookup(&parts[0], &parts[1])
             {
-                return Ok((self.vars[s].ty.clone(), self.vars[s].declared_domain()));
+                return Ok(like(s));
             }
         }
         // (Declarations are compiled with the function, before any statement of it runs: a
@@ -3422,7 +3465,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 default,
                 collate,
             } => {
-                let (ty, domain) = self.resolve_type_domain(ty)?;
+                let (ty, domain, coll) = self.resolve_type(ty)?;
                 let domain = match domain {
                     Some(d) => Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?,
                     // (A composite whose fields are of domains: what is assigned to the
@@ -3472,6 +3515,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                     ));
                 }
                 let slot = self.push_var(&d.name, ty, value);
+                if let Some(coll) = coll {
+                    self.vars[slot].coll = coll;
+                }
                 if !collate.is_empty()
                     && let Some(c) = crate::types::collation::resolve(
                         &self.cx().catalog(),
@@ -3774,7 +3820,8 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 
     /// Assign a result row to INTO / FOR targets.
-    fn assign_row(&mut self, targets: &[Target], row: Option<Row>, cols: &[OutCol]) -> Result<()> {
+    fn assign_row(&mut self, targets: &[Target], row: Option<Row>, shape: &Shape) -> Result<()> {
+        let cols = shape.cols;
         let have_row = row.is_some();
         let row = row.unwrap_or_else(|| vec![Value::Null; cols.len()]);
         if targets.len() == 1 {
@@ -3792,7 +3839,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     let n = rt.fields.len();
                     self.multi_assign_check(n.saturating_sub(cols.len()), cols.len() > n)?;
                 }
-                let rty = record_type(cols);
+                let rty = shape.record(&self.cx());
                 let v = Value::Record(Arc::new(row));
                 let v = self.cast(v, &rty, &p.ty)?;
                 let vty = if p.ty == DataType::Record {
@@ -4140,8 +4187,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let sess = self.cx().sess;
                 sess.portal_ran();
                 let _portal = sess.still_uses();
+                let shape = Shape::of(&cols);
                 for row in rows {
-                    self.assign_row(targets, Some(row), &cols)?;
+                    self.assign_row(targets, Some(row), &shape)?;
                     let f = self.stmts(body)?;
                     if let Some(f) = Self::loop_flow(f, label) {
                         self.set_found(any);
@@ -4249,7 +4297,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         let ty = if whole && p.ty == DataType::Record { &vty } else { &p.ty };
                         self.store(&p, v, ty)?;
                     } else {
-                        self.assign_row(targets, Some(row), &cols)?;
+                        self.assign_row(targets, Some(row), &Shape::of(&cols))?;
                     }
                     let f = self.stmts(body)?;
                     if let Some(f) = Self::loop_flow(f, label) {
@@ -4659,7 +4707,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     return Err(no_cursor(&name));
                 };
                 if let Some(into) = into {
-                    self.assign_row(&into.targets, rows.first().cloned(), &cols)?;
+                    self.assign_row(&into.targets, rows.first().cloned(), &Shape::of(&cols))?;
                 }
                 self.row_count = n;
                 self.set_found(n > 0);
@@ -4693,6 +4741,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
                 let r = (|| -> Result<Option<Flow>> {
                     let mut any = false;
+                    // (An open cursor's columns stay as they are: one record for all its rows.)
+                    let mut record = std::cell::OnceCell::new();
                     loop {
                         let Some((rows, cols, _)) = crate::session::cursor::fetch(
                             &self.cx(),
@@ -4707,7 +4757,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                         let row = rows.into_iter().next();
                         let Some(row) = row else { break };
                         any = true;
-                        self.assign_row(targets, Some(row), &cols)?;
+                        let shape = Shape { cols: &cols, record };
+                        self.assign_row(targets, Some(row), &shape)?;
+                        record = shape.record;
                         let f = self.stmts(body)?;
                         if let Some(f) = Self::loop_flow(f, label) {
                             self.set_found(any);
@@ -4859,7 +4911,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             return Err(e);
         }
-        self.assign_row(&into.targets, rows.into_iter().next(), cols)
+        self.assign_row(&into.targets, rows.into_iter().next(), &Shape::of(cols))
     }
 
     /// `format_expr_params`: the variables a statement uses, `name = 'value'`, in the order
@@ -5341,7 +5393,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 self.assign_row(
                     std::slice::from_ref(t),
                     Some(vec![v]),
-                    std::slice::from_ref(c),
+                    &Shape::of(std::slice::from_ref(c)),
                 )?;
             }
         }
@@ -5412,7 +5464,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 for ((_, ty), (_, e)) in params.iter().zip(args) {
-                    let ty = self.resolve_type(ty)?;
+                    let (ty, _, coll) = self.resolve_type(ty)?;
                     let (v, _) = self.eval(e, Some(&ty)).map_err(|mut err| {
                         if let Some(c) = &err.context {
                             let one = format!("PL/pgSQL expression \"{}\"", e.text);
@@ -5421,12 +5473,15 @@ impl<'c, 'a> Interp<'c, 'a> {
                         }
                         err
                     })?;
-                    values.push(Some((v, ty)));
+                    values.push(Some((v, ty, coll)));
                 }
                 let (scope, nvars) = (self.scope.len(), self.vars.len());
                 for ((p, _), v) in params.iter().zip(values) {
-                    let (v, ty) = v.expect("checked");
-                    self.push_var(p, ty, v);
+                    let (v, ty, coll) = v.expect("checked");
+                    let slot = self.push_var(p, ty, v);
+                    if let Some(coll) = coll {
+                        self.vars[slot].coll = coll;
+                    }
                 }
                 let r = self.cursor_query(&query);
                 self.scope.truncate(scope);
@@ -5917,6 +5972,9 @@ fn bind_simple(
         };
         let mut col = OutCol::new(name, e.ty());
         col.domain = b.declared_domain(&e);
+        if targets.is_none() && col.ty.collatable() {
+            col.collation = b.collation_of(&e).ok();
+        }
         outcols.push(col);
         out.push(e);
     }

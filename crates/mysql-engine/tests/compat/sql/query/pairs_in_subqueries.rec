@@ -1,0 +1,230 @@
+>>> f496eded s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, s VARCHAR(20), d DATE, q DECIMAL(8,2))
+  ok 0
+>>> 637054da s1 CREATE TABLE r (id INT PRIMARY KEY, g INT, n INT, s VARCHAR(20) COLLATE utf8mb4_bin, d DATE, q DECIM
+  ok 0
+>>> 800cdcc5 s1 INSERT INTO t VALUES (1, 1, 1, 'a', '2024-01-01', 1.50), (2, 1, 2, 'b', '2024-01-02', 2.50), (3, 2, 
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> cbad4e5c s1 INSERT INTO r VALUES (1, 1, 1, 'a', '2024-01-01', 1.50, 1.5), (2, 1, 1, 'a', '2024-01-01', 1.50, 1.5
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 38e1f46a s1 ANALYZE TABLE t, r
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.r | analyze | status | OK
+  rows 2
+>>> 83a6dc43 s1 SELECT id FROM t WHERE (g, n) IN (SELECT g, n FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> 1a57be18 s1 SELECT id FROM t WHERE (g, n) IN (SELECT g, n FROM r WHERE id > 100) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> 914bb6c2 s1 SELECT id FROM t WHERE (g, n) NOT IN (SELECT g, n FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  7
+  rows 1
+>>> cd64787b s1 SELECT id FROM t WHERE (g, n) NOT IN (SELECT g, n FROM r WHERE id > 100) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  rows 7
+>>> a02dd561 s1 SELECT id FROM t WHERE (g, n) NOT IN (SELECT g, n FROM r WHERE g IS NOT NULL AND n IS NOT NULL) ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  7
+  rows 1
+>>> 00b871c1 s1 SELECT id, (g, n) IN (SELECT g, n FROM r) x, (g, n) IN (SELECT g, n FROM r WHERE id > 100) y FROM t 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+# y longlong(1) charset 63 binary
+  = id | x | y
+  1 | 1 | 0
+  2 | 1 | 0
+  3 | \N | 0
+  4 | \N | 0
+  5 | \N | 0
+  6 | 1 | 0
+  7 | 0 | 0
+  rows 7
+>>> ab8a2d93 s1 SELECT id FROM t WHERE (g, n) IN (SELECT g, n FROM r) OR id = 7 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  7
+  rows 4
+>>> a04ea059 s1 SELECT id FROM t WHERE ((g, n) IN (SELECT g, n FROM r)) IS NOT TRUE ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  7
+  rows 4
+>>> 383d42af s1 SELECT id FROM t WHERE ((g, n) IN (SELECT g, n FROM r)) IS NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> 078926b1 s1 SELECT id FROM t WHERE (g, n, d) IN (SELECT g, n, d FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  6
+  rows 2
+>>> bb549434 s1 SELECT id FROM t WHERE (g, 1) IN (SELECT g, n FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  3
+  6
+  rows 4
+>>> d581f0de s1 SELECT id FROM t WHERE (1, 1) IN (SELECT g, n FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  rows 7
+>>> 17b05d62 s1 SELECT id FROM t WHERE (g + 1, n) IN (SELECT g, n FROM r) AND id < 5 ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  rows 1
+>>> ffc4193f s1 SELECT id FROM t WHERE (s, d) IN (SELECT s, d FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  6
+  rows 2
+>>> 279207c5 s1 SELECT id FROM t WHERE (g, s) IN (SELECT g, s FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  rows 2
+>>> a9b7637d s1 SELECT id FROM t WHERE (g, q) IN (SELECT g, q FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 01891cbc s1 SELECT id FROM t WHERE (g, q) IN (SELECT g, f FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  rows 2
+>>> d5c4e2f8 s1 SELECT id FROM t WHERE (g, q) IN (SELECT g, SUM(q) FROM r GROUP BY g) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> cd71da57 s1 SELECT id FROM t WHERE (g, n) IN (SELECT g, MAX(n) FROM r GROUP BY g) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  6
+  rows 2
+>>> 7ed4576c s1 SELECT id FROM t WHERE (g, n) IN (SELECT g, n FROM r UNION SELECT 3, 3) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  7
+  rows 4
+>>> ea548089 s1 SELECT id FROM t WHERE (g, n) IN (SELECT r.g, r.n FROM r WHERE r.d = t.d) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  6
+  rows 2
+>>> 8bffff6b s1 SELECT t.id, u.id FROM t JOIN t u ON (t.g, u.n) IN (SELECT g, n FROM r) AND u.id < 3 ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.t
+# id long(11) charset 63 not_null no_default_value from test.u (t.id)
+  = id | id
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  6 | 1
+  rows 6
+>>> e837684a s1 SELECT t.id, u.id FROM t LEFT JOIN t u ON u.id = t.id + 1 AND (u.g, u.n) IN (SELECT g, n FROM r) ORD
+# id long(11) charset 63 not_null no_default_value from test.t
+# id long(11) charset 63 no_default_value from test.u (t.id)
+  = id | id
+  1 | 2
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | 6
+  6 | \N
+  7 | \N
+  rows 7
+>>> 4be2edf7 s1 SELECT COUNT(*), SUM(id) FROM t WHERE (g, n) IN (SELECT g, n FROM r) AND (n, g) IN (SELECT n, g FROM
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  3 | 9
+  rows 1
+>>> 6e2e17dd s1 UPDATE t SET s = 'found' WHERE (g, n) IN (SELECT g, n FROM r)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 820fbf58 s1 SELECT id, s FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# s var_string(80) charset 255 from test.t
+  = id | s
+  1 | found
+  2 | found
+  3 | C
+  4 | \N
+  5 | a
+  6 | found
+  7 | z
+  rows 7
+>>> 41f382eb s1 DELETE FROM t WHERE (g, n) IN (SELECT g, n FROM r WHERE id = 5)
+  ok 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  7
+  rows 6
+>>> ca1a4a64 s1 INSERT INTO r (id, g, n) SELECT id + 100, g, n FROM t WHERE (g, n) IN (SELECT g, n FROM r)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5e5cc6d5 s1 SELECT id, g, n FROM r WHERE id > 100 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# g long(11) charset 63 from test.r
+# n long(11) charset 63 from test.r
+  = id | g | n
+  101 | 1 | 1
+  102 | 1 | 2
+  rows 2
+>>> 736340cd s1 DROP TABLE t, r
+  ok 0

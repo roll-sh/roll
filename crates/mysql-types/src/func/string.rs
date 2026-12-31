@@ -8,9 +8,9 @@ use crate::compare::{Coercibility, mix};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, Type};
+use crate::held_text::Text;
 use crate::value::Value;
 use base64::Engine;
-use bytes::Bytes;
 
 pub(super) static DEFS: &[Def] = &[
     def("ascii", 1, 1, small_int::<3>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e)?.first().copied().unwrap_or(0) as i64))),
@@ -237,12 +237,12 @@ fn field_type(c: &mut Call, env: &Env) -> Result<()> {
 // Arguments.
 
 /// Argument `i`'s bytes, in its own character set.
-pub(super) fn bytes(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Bytes> {
+pub(super) fn bytes(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Text> {
     cast::text_of(&a[i], c.arg(i), env)
 }
 
 /// Argument `i` as text in the call's collation.
-pub(super) fn text(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Bytes> {
+pub(super) fn text(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Text> {
     cast::to_collation(&a[i], c.arg(i), c.collation, env)
 }
 
@@ -282,8 +282,8 @@ pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> Result<bool> {
 }
 
 /// These one after the other, with `between` where they meet.
-fn join(c: &Call, parts: &[Bytes], between: &[u8], env: &mut Env) -> Result<Value> {
-    let n = parts.iter().map(Bytes::len).sum::<usize>() + between.len() * parts.len().saturating_sub(1);
+fn join(c: &Call, parts: &[Text], between: &[u8], env: &mut Env) -> Result<Value> {
+    let n = parts.iter().map(|p| p.len()).sum::<usize>() + between.len() * parts.len().saturating_sub(1);
     if too_long(c, n, env)? {
         return Ok(Value::Null);
     }
@@ -606,27 +606,17 @@ fn locate_at(c: &Call, a: &[Value], which: (usize, usize), from: Option<&Value>,
     Ok(Value::Int(c.collation.find(&hay, &needle, offset, &mut env.work)?.map_or(0, |(at, _)| cs.chars(&hay[..at]) as i64 + 1)))
 }
 
-/// A part of `s`. If it is the smaller half it is copied, and counted before: a part keeps all of the text.
-fn piece(s: &Bytes, range: impl std::ops::RangeBounds<usize>, env: &mut Env) -> Result<Value> {
-    let part = s.slice(range);
-    if part.len() >= s.len() / 2 {
-        return Ok(Value::Bytes(part));
-    }
-    env.work.build(part.len())?;
-    Ok(Value::Bytes(Bytes::copy_from_slice(&part)))
-}
-
 fn left(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     let to = c.collation.charset().offset(&s, n);
-    piece(&s, ..to, env)
+    Ok(Value::Bytes(s.part(..to)))
 }
 
 fn right(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     let cs = c.collation.charset();
     let from = cs.offset(&s, cs.chars(&s).saturating_sub(n));
-    piece(&s, from.., env)
+    Ok(Value::Bytes(s.part(from..)))
 }
 
 fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -636,11 +626,11 @@ fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let chars = cs.chars(&s) as i64;
     let start = if pos > 0 { pos - 1 } else { chars.saturating_add(pos) };
     if pos == 0 || len <= 0 || start < 0 || start >= chars {
-        return Ok(Value::Bytes(Bytes::new()));
+        return Ok(Value::Bytes(Text::default()));
     }
     let from = cs.offset(&s, start as usize);
     let to = from + cs.offset(&s[from..], usize::try_from(len).unwrap_or(usize::MAX));
-    piece(&s, from..to, env)
+    Ok(Value::Bytes(s.part(from..to)))
 }
 
 fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
@@ -650,11 +640,11 @@ fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
     let have = cs.chars(&s);
     if n <= have {
         let to = cs.offset(&s, n);
-        return piece(&s, ..to, env);
+        return Ok(Value::Bytes(s.part(..to)));
     }
     let each = cs.chars(&with);
     if each == 0 {
-        return Ok(Value::Bytes(Bytes::new()));
+        return Ok(Value::Bytes(Text::default()));
     }
     let missing = n - have;
     let part = &with[..cs.offset(&with, missing % each)];
@@ -677,7 +667,7 @@ fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
 fn trim(c: &Call, a: &[Value], env: &mut Env, front: bool, back: bool) -> Result<Value> {
     let s = text(c, a, 0, env)?;
     let cs = c.collation.charset();
-    let what = if a.len() == 2 { text(c, a, 1, env)? } else { Bytes::from(cs.encode(" ")) };
+    let what = if a.len() == 2 { text(c, a, 1, env)? } else { cs.encode(" ").into() };
     let (mut from, mut to) = (0, s.len());
     if what.is_empty() {
         return Ok(Value::Bytes(s));
@@ -692,7 +682,7 @@ fn trim(c: &Call, a: &[Value], env: &mut Env, front: bool, back: bool) -> Result
         }
         to -= what.len();
     }
-    piece(&s, from..to, env)
+    Ok(Value::Bytes(s.part(from..to)))
 }
 
 fn make_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -707,7 +697,7 @@ fn make_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn export_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let bits = cast::to_i128(&a[0], c.arg(0), env)? as u64;
     let (on, off) = (text(c, a, 1, env)?, text(c, a, 2, env)?);
-    let sep = if a.len() > 3 { text(c, a, 3, env)? } else { Bytes::from(c.collation.charset().encode(",")) };
+    let sep = if a.len() > 3 { text(c, a, 3, env)? } else { c.collation.charset().encode(",").into() };
     let n = if a.len() > 4 { int(c, a, 4, env)? } else { 64 };
     let n = if (0..=64).contains(&n) { n } else { 64 };
     // Refused by what it could be: the longer one everywhere.
@@ -752,7 +742,7 @@ fn quote(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn repeat(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     if s.is_empty() || n == 0 {
-        return Ok(Value::Bytes(Bytes::new()));
+        return Ok(Value::Bytes(Text::default()));
     }
     if too_long(c, s.len().saturating_mul(n), env)? {
         return Ok(Value::Null);
@@ -856,7 +846,7 @@ fn soundex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         }
     }
     if out.is_empty() {
-        return Ok(Value::Bytes(Bytes::new()));
+        return Ok(Value::Bytes(Text::default()));
     }
     while out.chars().count() < 4 {
         out.push('0');
@@ -867,7 +857,7 @@ fn soundex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, d, n) = (text(c, a, 0, env)?, text(c, a, 1, env)?, int(c, a, 2, env)?);
     if n == 0 || d.is_empty() || s.is_empty() {
-        return Ok(Value::Bytes(Bytes::new()));
+        return Ok(Value::Bytes(Text::default()));
     }
     let step = c.collation.charset().min_len();
     if n > 0 {
@@ -881,7 +871,7 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
             left -= 1;
             if left == 0 {
-                return piece(&s, ..i, env);
+                return Ok(Value::Bytes(s.part(..i)));
             }
             at = i + d.len();
         }
@@ -895,7 +885,7 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
             left += 1;
             if left == 0 {
-                return piece(&s, i + d.len().., env);
+                return Ok(Value::Bytes(s.part(i + d.len()..)));
             }
             end = i;
         }

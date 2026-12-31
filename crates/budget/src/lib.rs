@@ -4,6 +4,7 @@
 //! node is open to them: its last quarter only to those who hold next to nothing, so that a few owners who take all they can
 //! don't keep the others out (docs/databases/README.md, "What a node gives away").
 
+pub mod body;
 pub mod cores;
 pub mod counts;
 pub mod json;
@@ -12,6 +13,7 @@ pub mod room;
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -41,6 +43,18 @@ pub struct Who {
 impl Who {
     pub fn new(owner: &str, database: &str) -> Self {
         Who { owner: owner.into(), database: database.into(), percent: 100, beyond: 0 }
+    }
+
+    /// Whoever is at an address, where nobody knows more: an IPv6 one's /64 within its /48, which are one customer's, as a rule.
+    pub fn address(ip: Option<IpAddr>) -> Self {
+        match ip.map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V6(a)) => {
+                let net = |bits: u32| IpAddr::V6((u128::from(a) >> (128 - bits) << (128 - bits)).into()).to_string();
+                Who::new(&net(48), &net(64))
+            }
+            Some(v4) => Who::new(&v4.to_string(), &v4.to_string()),
+            None => Who::new("", ""),
+        }
     }
 
     pub fn with_percent(self, percent: u8) -> Self {

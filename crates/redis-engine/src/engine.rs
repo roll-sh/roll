@@ -1528,7 +1528,9 @@ impl Engine {
             self.exec_time = now;
         }
         let max = self.cfg.maxmemory as usize;
-        if max == 0 || self.used_memory() <= max {
+        // (A replica holds what its primary holds, and removes nothing but what that one does: as with
+        // `replica-ignore-maxmemory yes`, here whatever that says.)
+        if max == 0 || self.replica || self.used_memory() <= max {
             return true;
         }
         if self.cfg.maxmemory_policy == Policy::NoEviction || self.cfg.import_mode || self.pause_active(now) {

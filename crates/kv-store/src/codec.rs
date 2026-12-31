@@ -4,6 +4,7 @@ use crate::table::Local;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use std::sync::Arc;
+use tenant_log::Newer;
 
 pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -16,6 +17,24 @@ pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
 pub fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     put_uvarint(out, b.len() as u64);
     out.extend_from_slice(b);
+}
+
+/// Of everything the store writes: the manifest, tables with their indexes and filters, large values, and what a commit has in
+/// the log. Who changes how one of them is written, or read, raises it, and still reads the older ones: a database that isn't in
+/// use isn't written anew.
+pub const FORMAT: u32 = 1;
+
+/// `what` has something that isn't known here, and doesn't say its number: it's newer than [`FORMAT`], by one at least.
+pub fn newer(what: impl Into<String>) -> Newer {
+    Newer { what: what.into(), version: FORMAT + 1, knows: FORMAT }
+}
+
+/// Read JSON that the store wrote. A field that isn't known is a newer release's: no damage, and not to be passed over.
+pub fn known<T>(what: &str, read: serde_json::Result<T>) -> Result<T> {
+    match read {
+        Err(e) if e.to_string().starts_with("unknown field") => Err(newer(what).into()),
+        r => r.with_context(|| what.to_string()),
+    }
 }
 
 /// Reads what was written, never past its end: a length is checked against the bytes present.
@@ -31,6 +50,11 @@ impl<'a> Reader<'a> {
 
     pub fn left(&self) -> usize {
         self.buf.len() - self.at
+    }
+
+    /// Nothing follows. What does is from a build that has more to say about `what`: not to be passed over.
+    pub fn end(&self, what: &str) -> Result<()> {
+        if self.left() > 0 { Err(newer(format!("{what}, which has {} bytes more,", self.left())).into()) } else { Ok(()) }
     }
 
     pub fn u8(&mut self) -> Result<u8> {
@@ -131,7 +155,9 @@ impl Large {
     fn decode(b: &Bytes) -> Result<Self> {
         let mut r = Reader::new(b);
         let object = std::str::from_utf8(&r.bytes()?)?.into();
-        Ok(Self { local: None, object, offset: r.uvarint()?, stored: u32::try_from(r.uvarint()?)?, raw: u32::try_from(r.uvarint()?)? })
+        let l = Self { local: None, object, offset: r.uvarint()?, stored: u32::try_from(r.uvarint()?)?, raw: u32::try_from(r.uvarint()?)? };
+        r.end("where a large value is")?;
+        Ok(l)
     }
 }
 
@@ -164,7 +190,8 @@ impl Value {
             0 => Value::Put(payload),
             1 => Value::Large(Large::decode(&payload)?),
             2 => Value::Delete,
-            k => bail!("corrupt data: unknown kind of value {k}"),
+            // (Checksums say that this was written so.)
+            k => return Err(newer(format!("a value or a record of kind {k}")).into()),
         })
     }
 

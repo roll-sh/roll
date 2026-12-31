@@ -7,6 +7,9 @@ pub mod api;
 pub mod cluster;
 mod console;
 pub mod engine;
+#[cfg(test)]
+mod formats;
+pub mod held;
 pub mod sql;
 pub mod users;
 
@@ -27,7 +30,14 @@ pub const USER: &str = "app";
 /// it counts what they did in the [`Usage`] it was made with. Its methods are called on the
 /// database's owner only.
 pub trait Engine: tenant_control::Engine {
-    fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>>;
+    /// Room for a query of database `id`'s, nothing taken yet.
+    fn room_for(&self, id: &str) -> held::Room;
+    /// `room`: what the query takes already. It comes back with the answer, which it counts too.
+    fn run_in<'a>(&'a self, d: &'a Database, q: Query, room: held::Room) -> Fut<'a, Result<(Answer, held::Room)>>;
+    /// For roll itself.
+    fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>> {
+        Box::pin(async move { Ok(self.run_in(d, q, self.room_for(&d.id)).await?.0) })
+    }
     /// End the connections of a user that was changed or deleted: they are what it was. Those on this node.
     fn end_user<'a>(&'a self, login: &'a Login) -> Fut<'a, ()>;
     /// The users made through the API are others now: the database learns it if it is open.

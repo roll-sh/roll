@@ -8,7 +8,7 @@ use redis_server::client::RespClient;
 use redis_server::directory::AuthRequest;
 use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, Owner, Refused, StaticCatalog, Tenure, route};
 use redis_server::persist::{Shipper, ShipperConfig};
-use redis_server::{Directory, serve_tcp};
+use redis_server::{Database, Directory, serve_tcp};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ fn spec(id: &str, secret: &str) -> DbSpec {
 
 async fn start(idle: Option<Duration>) -> (SocketAddr, Arc<Node>) {
     let o = redis_server::persist::test_objects("node");
-    let cfg = ShipperConfig { flush_interval: Duration::from_millis(20), ..Default::default() };
+    let cfg = ShipperConfig { flush_interval: Duration::from_millis(20), codec: Some(Arc::new(redis_server::RdbCodec)), ..Default::default() };
     let shipper = Shipper::start("n1", o, cfg).await.unwrap();
     let catalog = Arc::new(StaticCatalog::default());
     catalog.insert(spec("alpha", "pa"));
@@ -213,6 +213,66 @@ async fn scales_to_zero_and_back() {
     assert_eq!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
     assert_eq!(c.cmd(["DBSIZE"]).await.unwrap(), Reply::Int(500));
     assert_eq!(c.cmd(["GET", "key:499"]).await.unwrap(), Reply::bulk(b"value 499"));
+}
+
+/// Whoever moves a server here doesn't have to stay connected: a database that follows one is in use. It
+/// sleeps again once it follows nobody, or when its primary has been gone for a day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_follows_an_outside_primary_stays_awake() {
+    use std::sync::atomic::Ordering;
+    let idle = Duration::from_millis(100);
+    let (addr, node) = start(Some(idle)).await;
+    let set = |db: &Database, k: &str| {
+        let args: Vec<bytes::Bytes> = ["SET", k, "v"].iter().map(|s| bytes::Bytes::copy_from_slice(s.as_bytes())).collect();
+        assert_eq!(db.engine(0).call(&mut redis_engine::Client::new(1), &args).unwrap_reply(), Reply::Ok);
+    };
+    let until = async |what: &str, f: &dyn Fn() -> bool| {
+        for _ in 0..1000 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never: {what}");
+    };
+    for left in [true, false] {
+        let out = Database::new("outside", Default::default(), 1);
+        set(&out, "before");
+        let primary = redis_server::start_single(out.clone(), None).await.unwrap();
+        let id = if left { "alpha" } else { "beta" };
+        let mut c = RespClient::connect(addr).await.unwrap();
+        assert_eq!(c.cmd(["AUTH", if left { "alpha_pa" } else { "beta_pb" }]).await.unwrap(), Reply::Ok);
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &primary.port().to_string()]).await.unwrap(), Reply::Ok);
+        drop(c);
+        let db = node.get_loaded(id).unwrap();
+        let link = db.upstream.lock().as_ref().unwrap().follower.upgrade().unwrap();
+        until("the link", &|| link.connected.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(idle * 10).await;
+        set(&out, "after");
+        until("the later write", &|| db.total_keys() == 2).await;
+        assert!(node.get_loaded(id).is_some_and(|now| Arc::ptr_eq(&now, &db)), "it slept");
+        if left {
+            redis_server::repl::psync::unset_master(&db);
+        } else {
+            // Out of reach, for as long as a day.
+            link.connected.store(false, Ordering::SeqCst);
+            link.link_changed.fetch_sub(86_400_000, Ordering::Relaxed);
+        }
+        until("asleep", &|| node.get_loaded(id).is_none()).await;
+    }
+    // One that never reached its primary (a firewall that isn't open yet) goes on trying as long.
+    let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let mut c = RespClient::connect(addr).await.unwrap();
+    assert_eq!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
+    assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &nobody.port().to_string()]).await.unwrap(), Reply::Ok);
+    drop(c);
+    let db = node.get_loaded("alpha").unwrap();
+    tokio::time::sleep(idle * 10).await;
+    assert!(node.get_loaded("alpha").is_some_and(|now| Arc::ptr_eq(&now, &db)), "it slept");
+    let link = db.upstream.lock().as_ref().unwrap().follower.upgrade().unwrap();
+    assert!(!link.connected.load(Ordering::SeqCst));
+    link.link_changed.fetch_sub(86_400_000, Ordering::Relaxed);
+    until("asleep", &|| node.get_loaded("alpha").is_none()).await;
 }
 
 #[tokio::test]

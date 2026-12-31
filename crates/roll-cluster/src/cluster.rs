@@ -1165,8 +1165,8 @@ impl Cluster {
     /// The number of `key`'s stay on this node, if this node owns it: another one after every time
     /// it was lost, and also while it's being handed off the same. To know whether nobody else had
     /// the key since some moment, compare this and not the epoch: a lease that is given up
-    /// ([`Cluster::release_if_idle`], [`Cluster::retire`]) is deleted, and the next one's epoch is
-    /// 1 again. It means nothing to another process.
+    /// ([`Cluster::release_if_idle`], [`Cluster::retire`]) is deleted, and the next one's epoch goes
+    /// by the time alone, which two nodes may see a second apart. It means nothing to another process.
     pub fn tenure(&self, key: &str) -> Option<u64> {
         let st = self.inner.state.lock();
         st.held.get(key).filter(|h| h.deadline > clock::now()).map(|h| h.tenure.number)

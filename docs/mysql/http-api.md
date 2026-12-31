@@ -179,8 +179,9 @@ type Query = (Statement | { statements: Statement[] /* 1–100 */ }) & {
   schema?: string;                   // the current database (USE); default "app"
   read_only?: boolean;               // the engine refuses to write
 };
-interface Statement { sql: string; params?: Value[] /* for its "?"s */ }
+interface Statement { sql: string; params?: Value[] /* for its "?"s: 65,535 at most */ }
 
+// An answer over 64 KB breaks off when nothing of it is read for 30 s, or after 30 s and 4 s for each megabyte in all.
 interface QueryAnswer { results: Result[]; ms: number }
 interface Result {
   columns: { name: string; type: string /* "bigint unsigned", "varchar(255)", "json" */ }[];
@@ -292,3 +293,8 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | `admin`, beside the query's own | users and privileges in SQL (`CREATE USER`, `ALTER USER`, `GRANT`…): the engine refuses them (1227) in a `query` of a caller without it, also inside a stored program |
 | `reveal` | make a user (one with full access needs `write` too). Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `user.password` is `"[redacted]"`, and so is the password in `user.url` |
 | `admin` | delete for good; a new password for a user, delete a user; `protected` |
+
+**`reveal` and `write` together are full rights inside a database.** Whoever has both can make a user with full access and log in
+as them, and in SQL that user drops tables and makes other users, which the API asks `delete` and `admin` for. A developer has
+both on a database that isn't protected (docs/members.md). To keep somebody to less, give them a user with `read_only` access, or
+`write` without `reveal`.

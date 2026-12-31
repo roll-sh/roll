@@ -6,9 +6,14 @@ use crate::conn::{ConnSink, Msg, next_client_id};
 use crate::database::Database;
 use crate::directory::Session;
 use bytes::Bytes;
+use redis_engine::commands::replication::ServerAction;
 use redis_engine::{Client, Outcome, Reply, Sink};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// The port a primary lists for a database that was told to follow it from here: there's no connection
+/// that says which one this server listens on.
+const DEFAULT_PORT: u16 = 6379;
 
 pub struct Detached {
     pub client: Client,
@@ -34,6 +39,7 @@ impl Detached {
         let mut it = cmds.into_iter().peekable();
         while it.peek().is_some() {
             let mut blocked = None;
+            let mut actions = Vec::new();
             {
                 let Some(mut eng) = self.db.engine_unless_busy(0) else {
                     let args = it.next().unwrap();
@@ -42,15 +48,27 @@ impl Detached {
                 };
                 for args in it.by_ref() {
                     let client = &mut self.client;
-                    match crate::conn::long_running(&args, || eng.call(client, &args)) {
+                    let outcome = crate::conn::long_running(&args, || eng.call(client, &args));
+                    actions = eng.take_server_actions();
+                    match outcome {
                         Outcome::Reply(r) => out.push(r),
                         Outcome::Blocked => {
                             blocked = Some(eng.block_deadline(self.client.id).unwrap_or(0));
                             break;
                         }
                     }
+                    // What comes next finds it done, and so does whoever gets the answer.
+                    if !actions.is_empty() {
+                        break;
+                    }
                 }
             }
+            if actions.iter().any(|a| matches!(a, ServerAction::Restart { .. } | ServerAction::LdbFork { .. }))
+                && let Some(r) = out.last_mut()
+            {
+                *r = Reply::error("ERR this needs a connection of its own");
+            }
+            crate::conn::carry_out(&self.db, actions, DEFAULT_PORT);
             self.db.touch(1);
             if let Some(deadline) = blocked {
                 out.push(self.wait_unblock(deadline).await);

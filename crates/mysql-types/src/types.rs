@@ -71,7 +71,8 @@ pub struct Type {
     /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
     pub dated: bool,
     /// Where a DOUBLE is wanted any text of it is one, the number it begins with or 0, without a warning or the end of a strict
-    /// change: a column of a TEXT or a BLOB, and what COALESCE chose.
+    /// change: a column of a TEXT or a BLOB, and what COALESCE chose. (Of a DOUBLE or FLOAT itself: its text has as much room as
+    /// `length` says, a UNION's with texts.)
     pub loose: bool,
 }
 

@@ -372,7 +372,7 @@ products together may hold up to two fifths of it, whatever clients ask. Beside 
 
 **What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB), and
 40% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
-tenant log (64 MB on its way and 16 MB kept for closings), the kernel and its cache of files. Nothing reserves it: the bounds
+tenant log (one for both products: 64 MB on its way, and 64 MB kept for flushes and closings), the kernel and its cache of files. Nothing reserves it: the bounds
 are on what the two databases take, not on what others do. When it gets tight, in this order:
 
 1. **Work goes to disk**: a statement's sorts and groups and a transaction's changes, once a quarter of their database's part is
@@ -457,12 +457,16 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
-  `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105: the database or its users couldn't be
-  read just now, or what should never happen did). The first two may be one account at its own bound, which is as it
+  `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105 and 1030: the database or its users
+  couldn't be read just now, storage failed under a statement, or what should never happen did). What a client raises itself, with
+  `SIGNAL … SET MYSQL_ERRNO = 1105` say, isn't counted. The first two may be one account at its own bound, which is as it
   should be, or the node, and **the node refuses long before it's full**: whoever holds much themselves from half of it on, others from
-  three quarters on. So a `MysqlMemory` of 50 may be the node already. A query over HTTP isn't counted.
+  three quarters on, and who asks for some 100 MB at once from a third on. So a `MysqlMemory` of 50 may be the node already. A query
+  over HTTP isn't counted.
 - **`MysqlMemory`** and **`MysqlUnflushed`**, in percent: how much is taken of what clients may hold of the node's memory, and
-  of what commits may take until they are in tables. While the second stays over 75, large commits wait for storage, and near 100 all do.
+  of what commits may take until they are in tables. While the second stays over 75, large commits wait for storage, and near 100 all do;
+  up to 50 is ordinary, as only then a node writes out more than it has to. (What is kept only to spare, tables' definitions and compiled
+  triggers that nobody uses, isn't in the first: it goes before anybody is refused.)
 - **`MysqlOpen`**: databases that are loaded. Without use it's 0.
 
 All of these come from each node and have no dimension that says which: look at the `Maximum` of a wait or a percentage, as an average
@@ -567,7 +571,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   seconds before its first lock or change, and up to 30 at its commit, but no longer than 2 there when somebody waits for
   one of its locks or a table it used; for room in the log (64 MB on its way for all databases) up to 10. KILL ends each
   of these waits. Then it is rolled back with error 1041, which says so: that is how it's meant when more is committed at
-  once than storage takes in that time. An owner whose tables storage doesn't take fills only their own part: three of
+  once than storage takes in that time. Nothing of it is stored, and it can be sent again. (On a slow node that can happen to a
+  commit because of what other databases committed before.) An owner whose tables storage doesn't take fills only their own part: three of
   them leave half of the room for others' large commits, six none, and small commits still go on. What that costs, on a
   node of 8 GB with the largest commits that stay in memory, 7.5 MB each and one after the other (30 December 2026, in turns
   with a build without the bound): next to nothing, 8.7 s for 8.5 for an owner alone, and 40 at once were as fast, also while
@@ -660,6 +665,69 @@ what, and what each crate does for it.
 - Unsupported SQL is an error that says so, never a wrong answer.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
+
+## What a release may write
+
+In every deploy old and new nodes run side by side, and a deploy can be taken back. So a release must be able to read what
+the next one stored.
+
+- **What is stored or sent between nodes has a version. A release first learns to read a new one, and only a later release
+  writes it.** A version that a node doesn't know is refused with an error that says so (`tenant_log::Newer`): it isn't guessed
+  at, and nothing of it is written back. Clients hear that the database can't be opened just now, and nobody that it is damaged.
+- **A connection that goes from node to node** speaks a new version only once every node understands it, and until then both
+  are accepted. (`Resume::decode` takes only the one there is today. Whoever makes another teaches it both first.)
+- **Who changes the manifest of a database that somebody else owns leaves its version as it is** (a change of retention, a
+  branch made of it, the garbage collection). With a higher one an older node that serves the database would give it up, though
+  nobody has taken it over.
+- **A new field, a new kind of a thing or a new name for one is a new version too.** So is a new session variable, or a new
+  value of one that has a list: a sleeping session takes it along to other nodes.
+- **What has been written stays readable for good.** A branch, a restore or a database that sleeps for a year may lead to it.
+- **Other keys for the same rows are a new format.** A collation's weights, how a value is made into a key, which partition a
+  row is in, the words of a FULLTEXT index, and what the expression of a functional index, of an indexed generated column or
+  of a partition answers: if one changes, an index doesn't find its rows, or takes the same value twice.
+
+Which version says what:
+
+| Number | It covers | None means |
+| --- | --- | --- |
+| `v` in a tenant's manifest (`tenant-log`, `manifest::KNOWS`) | the manifest, and the segments, indexes, lists and stored states it leads to. A node that doesn't know it refuses before it takes the database over. A release that writes a new segment or index raises it for every tenant whose frames are in there, **and in every manifest that lets go of keys which are noted there**, a deleted tenant's too: a note also says how long a key has to stay, and a node that can't read it deletes the key too early unless the manifest stops it | 1 |
+| `v` in an index of the log, and in the garbage collection's book | itself: both are read without a manifest | 1 |
+| `format` in kv-store's state | tables, their indexes and filters, and large values | |
+| the kind of an entry in kv-store's log: 0-2, 16, 17. The next one that is free is **18** | itself. A database that never flushed has nothing but its log, so what the state's number announces needs a new kind there too. **3 is kept for a fourth kind of value**: a table's entry has only two bits for that, so it would be 3 in the log and in tables, with a new `format` | |
+| `v` in sqlite-store's state, and the kind of a commit in its log (1, 2) | layers and their indexes; the commit. New layers need both, as kind 2 names layers | |
+| `v` in front of each of MySQL's definitions, from 2 on: `{"v":2,"is":…}` (`mysql-engine`, `catalog/store.rs`) | itself, and how its table's rows and keys are written | 1 |
+| `rules` in an index's and a partitioning's definition (`catalog::RULES`) | the rules its keys were made by, those of the last point above | 1 |
+| `VERSION` of a connection between nodes (`mysql-server`, `resume.rs`) | all that is sent with it, the sleeping session too | |
+
+There is no number for a whole MySQL database. A release that needs one can bring it in with a kind of entry of its own: every
+node since this rule refuses that. An index whose `rules` are lower than the rules in force has to be built anew before it is used;
+nothing does that yet. **Until it does, whoever repairs a function that an index or a partition may be made with has to say in the
+release which indexes to drop and add again.** (`ALTER TABLE … FORCE` and `OPTIMIZE TABLE` rebuild nothing here.) So an index
+over a number as a text, `KEY ((CONCAT(d)))`, that was made on a test installation before 30 December 2026 has to be dropped and
+added again: some long ones are other texts now.
+
+**Before a release writes the first higher number**, these have to be done. Nothing needs them until then:
+
+- **For `v` in a manifest, an index or the collection's book:** garbage that stays because a newer release wrote it raises no alarm
+  today, not even if nothing is collected at all ([garbage.md](garbage.md)). After a deploy that is taken back for good it would grow
+  unseen. It has to count as stopped (`GarbageStoppedHours`) once it has lasted some days.
+- **For a newer log:** the test of a key that a branch lets go of later than its parent did, noted in a log that an older node can't
+  read (`tenant-log/tests/newer.rs`, `a_key_stays_while_a_newer_release_has_a_branch_that_may_need_it`, says what's missing).
+- **For another form of the lists under `h/`:** the collection also follows lists that are garbage already, without their manifest,
+  and would call one it can't read damaged.
+- **For another `VERSION` of a connection:** `Resume::decode` has to take both.
+
+**Fences never change**: the segment `TLS1` with nothing but `fences`, each with its two fields. They have to stop an owner of
+any release there ever was.
+
+In the control planes' tables, which nodes of both releases use at once, columns are only added, and may be NULL or have a
+default.
+
+Tests keep this. `crates/<crate>/formats/` has what each version looks like, written by the first release that wrote it, and
+those files never change. Today's code has to write the same bytes and read every one of them (`crates/kept-formats`,
+`cargo test -p <crate> formats`). A new version gets a new file, with `ROLL_FORMATS=record`. `scripts/kept-formats.mjs` holds those
+files against main, in the merge gate too: none is changed or deleted, and a version is only written once main has its file, so
+once a release may read it.
 
 ## Who pays for what is stored
 
@@ -757,7 +825,8 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - Past the storage, the account's databases **don't grow**: roll sqlite answers `SQLITE_FULL`, "the database may not
   grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
   open database learns it within a minute. A statement that is running goes on to its end, so one long one can go
-  past the limit.
+  past the limit. (At full speed an account got 1 to 1.3 GB past it in roll mysql: four connections with rows of 1 or 10 MB that don't pack,
+  storage on the same machine's disk, six rounds, 31 December 2026.)
 
 ## Bills and the spend cap
 

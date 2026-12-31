@@ -1,0 +1,5 @@
+dblog/seg/node.0123456789abcdef/0000000000000007.zst
+dblog/idx/node.0123456789abcdef/0000000000000256.zst
+dblog/t/mysql/my-1/manifest.json
+dblog/t/mysql/my-0/b/mysql/my-1
+dblog/gc/book.zst

@@ -78,6 +78,8 @@ struct Conn<E: Engine> {
     first: Bytes,
     /// Of the password it logged in with.
     stamp: [u8; 16],
+    /// Who pays was asked just now, at its login or by the node that handed it on: its first wake doesn't ask again.
+    payer_known: bool,
     /// When it last did something: not when it asked whether it is still there.
     used: Instant,
 }
@@ -220,6 +222,8 @@ impl<E: Engine> Node<E> {
             Rest::New { .. } => (max_connections as usize, most as usize),
             Rest::Asleep { .. } => (usize::MAX, 0),
         };
+        // (One without a command may sleep on for days.)
+        let payer_known = who.is_some() && (matches!(session, Rest::New { .. }) || !command.is_empty());
         let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
@@ -247,7 +251,7 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, payer_known, used: Instant::now() }))
     }
 }
 
@@ -410,13 +414,19 @@ impl<E: Engine> Conn<E> {
             _ = tokio::time::sleep_until(until) => self.inactive(),
             _ = stopping.cancelled() => {
                 let spread = self.node.cfg.spread.as_millis() as u64;
-                let mine = u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1);
-                tokio::select! {
-                    biased;
-                    // (Its client doesn't know, and what it asks until then is answered.)
-                    r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => return self.arrived(r),
-                    _ = close.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(mine)) => {}
+                let mut mine = Duration::from_millis(u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1));
+                loop {
+                    tokio::select! {
+                        biased;
+                        // (Its client doesn't know, and what it asks until then is answered.)
+                        r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => return self.arrived(r),
+                        _ = close.cancelled() => break,
+                        _ = tokio::time::sleep(mine) => {}
+                    }
+                    if !self.wire.output.link.has_unread() {
+                        break;
+                    }
+                    mine = Duration::from_millis(1);
                 }
                 Next::Close(None)
             }
@@ -490,6 +500,8 @@ impl<E: Engine> Conn<E> {
         if matches!(self.life, Life::Awake { .. }) {
             return Ok(());
         }
+        // (Said for this moment only: if this fails, the next asks.)
+        let payer_known = std::mem::take(&mut self.payer_known);
         // (In a cluster the database's next owner answers.)
         if self.node.stopping.is_cancelled() && !self.entry.of.elsewhere() {
             return Err(Stop::Close(Some(shutdown())));
@@ -498,6 +510,22 @@ impl<E: Engine> Conn<E> {
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
+        let closed = self.entry.handle.close.clone();
+        // (Those before it may each wait for the catalog in vain, one after the other.)
+        let turn = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.logins.customers_turn(self.entry.of.asks.clone()));
+        let turn = tokio::select! {
+            biased;
+            _ = closed.cancelled() => return Err(Stop::Close(None)),
+            _ = self.node.stopping.cancelled(), if !self.entry.of.elsewhere() => return Err(Stop::Close(Some(shutdown()))),
+            turn = turn => turn.map_err(|_| {
+                tracing::warn!(db = self.db, "mysql: no turn to read the users, others wait for the catalog");
+                try_again("'s users couldn't be read", login)
+            })?,
+        };
+        // Whoever left while they stood in line isn't looked up, and their statement isn't run.
+        if self.wire.output.link.has_closed() {
+            return Err(Stop::Close(None));
+        }
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             try_again("'s users couldn't be read", login)
@@ -509,8 +537,10 @@ impl<E: Engine> Conn<E> {
         };
         (self.most, self.max_connections) = (account.most, account.max_connections);
         let owners = account.owners;
-        self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
-        let closed = self.entry.handle.close.clone();
+        if !payer_known {
+            self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
+        }
+        drop(turn);
         let opened = tokio::select! {
             biased;
             o = self.node.open(&self.db) => o,
@@ -541,8 +571,9 @@ impl<E: Engine> Conn<E> {
         self.entry.handle.awake.store(lease.round(), Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
         self.life = Life::Awake { session: Box::new(session), lease };
-        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
-        if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
+        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin. The same if its client left: nobody
+        // would hear that the statement was run. (Once one runs, `listen` hears that.)
+        if closed.is_cancelled() || self.wire.output.link.has_closed() { Err(Stop::Close(None)) } else { Ok(()) }
     }
 
     fn obey(&mut self, settings: Settings) {
@@ -869,7 +900,8 @@ impl<E: Engine> Conn<E> {
         long.failed = if param >= params {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
         } else if before + data.len() > max {
-            Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
+            let too_long = SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes");
+            Some(SqlError { own: true, ..too_long })
         } else {
             long.share.set(held).err().map(no_memory)
         };
@@ -913,7 +945,9 @@ impl<E: Engine> Conn<E> {
             _ => who.user,
         };
         // Whatever goes wrong from here ends the connection, as MySQL does.
-        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, None);
+        // (In the customers' line: somebody logged in here before.)
+        let line = Some(self.entry.of.asks.clone());
+        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, line, None);
         let account = match tokio::time::timeout(self.node.cfg.handshake_timeout, asked).await {
             Ok(checked) => checked.map_err(Stop::Close)?,
             Err(_) => return Err(Stop::Close(Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")))),

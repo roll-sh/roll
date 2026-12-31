@@ -3,22 +3,30 @@
 
 use crate::engine::{Engine, SqlError};
 use crate::io::{Broken, Io, Wire};
+use crate::logins::Login;
 use crate::node::{Account, Node};
 use crate::resume::{Resume, Rest};
 use crate::told::tell;
 use bytes::{Bytes, BytesMut};
 use mysql_proto::auth::{self, Nonce};
-use mysql_proto::handshake::{Answer, Greeting, Login};
-use mysql_proto::{Error, Writer, cap};
+use mysql_proto::handshake::{Answer, Greeting};
+use mysql_proto::{Error, Writer, cap, handshake};
+use futures::FutureExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
 
-/// The most a login may hold: names, a password, the client's attributes (64 KB of them).
+/// The most a login may say: names, a password, the client's attributes (64 KB of them, of which few are kept).
 const MAX_LOGIN: usize = 80 << 10;
+/// And its second answer, which is to a nonce: it has 32 bytes.
+const MAX_ANSWER: usize = 1 << 10;
+/// So long whoever is refused may take to read why, and to go.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 /// utf8mb4_0900_ai_ci, as MySQL 8.4 greets.
 pub(crate) const CHARSET: u8 = 255;
 
@@ -79,39 +87,47 @@ impl<E: Engine> Node<E> {
     pub async fn accept(self: &Arc<Self>, io: Io, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Option<(Io, Resume)> {
         // An IPv4 client is one, whichever socket it came to.
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        let until = tokio::time::Instant::now() + self.cfg.handshake_timeout;
+        let too_many = || SqlError::new(1040, "08004", "Too many connections");
+        let too_long = || SqlError::new(1159, "08S01", "Got timeout reading communication packets");
+        // From here until this returns: whatever is done for somebody whom nobody knows is done in a place.
+        let place = match tokio::time::timeout_at(until, self.logins.enter(peer.ip())).await {
+            Ok(Some(place)) => place,
+            none => {
+                last_words(io, None, &if none.is_ok() { too_many() } else { too_long() }).now_or_never();
+                return None;
+            }
+        };
         let mut io = Some(io);
         let mut greeted = None;
         // Its own allocation: a login takes far more room than the connection does later.
-        let login = Box::pin(self.login(&mut io, &mut greeted, peer, tls));
-        let refusal = match tokio::time::timeout(self.cfg.handshake_timeout, login).await {
-            Ok(Ok(done)) => return Some(done),
-            Ok(Err(refusal)) => refusal,
-            Err(_) => Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")),
+        let login = Box::pin(self.login_now(&mut io, &mut greeted, peer, tls, &place));
+        let refusal = tokio::select! {
+            biased;
+            _ = place.out.cancelled() => Some(too_many()),
+            done = tokio::time::timeout_at(until, login) => match done {
+                Ok(Ok(done)) => return Some(done),
+                Ok(Err(refusal)) => refusal,
+                Err(_) => Some(too_long()),
+            },
         };
         if let (Some(e), Some(io)) = (refusal, io) {
-            let mut w = Writer { out: Vec::new(), seq: greeted.unwrap_or(0) };
-            tell(&mut w, &e, greeted.is_some());
-            let mut wire = Wire::new(io, CancellationToken::new());
-            wire.output.packets = w;
-            Box::pin(wire.farewell()).await;
+            let mut said = Box::pin(last_words(io, greeted, &e));
+            // (Whose place somebody else needs hears it if it takes that at once.)
+            if (&mut said).now_or_never().is_none() {
+                tokio::select! {
+                    biased;
+                    _ = place.out.cancelled() => {}
+                    _ = tokio::time::timeout(LAST_WORDS, said) => {}
+                }
+            }
         }
         None
     }
 
-    /// [`Node::login_now`], in its turn.
-    async fn login(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
-        let refused = || Err(Some(SqlError::new(1040, "08004", "Too many connections")));
-        let Some(place) = self.logins.enter(peer.ip()).await else { return refused() };
-        tokio::select! {
-            biased;
-            _ = place.out.cancelled() => refused(),
-            done = self.login_now(io, seq, peer, tls) => done,
-        }
-    }
-
     /// `io` is taken only to put another in its place or to give it back, so that there is one to
     /// refuse the client on; `seq` is the number of the next packet to it, once it is greeted.
-    async fn login_now(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
+    async fn login_now(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>, place: &Login<'_>) -> Result<(Io, Resume), Refusal> {
         let nonce = auth::nonce();
         // Not a counter: a connection keeps its id wherever its database goes.
         let id = u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1;
@@ -124,11 +140,11 @@ impl<E: Engine> Node<E> {
         greets.flush().await.map_err(|_| None)?;
         let first = io.insert(greets);
         *seq = Some(1);
-        let mut answer = first_packet(first, 1).await?;
+        let mut answer = first_packet(first, 1, place).await?;
         *seq = Some(2);
         let mut sni = None;
         let mut secured = None;
-        if Answer::decode(&answer, offered) == Ok(Answer::Tls) {
+        if Answer::decode(&answer.0, offered) == Ok(Answer::Tls) {
             let (Some(tls), Some(plain)) = (tls, io.take()) else { return Err(None) };
             let stream = tls.accept(plain).await.map_err(|e| {
                 tracing::debug!(%peer, error = %e, "mysql: TLS failed");
@@ -140,10 +156,13 @@ impl<E: Engine> Node<E> {
             let cipher = session.negotiated_cipher_suite().map(|s| openssl_name(s.suite().as_str().unwrap_or_default()));
             secured = Some((version.to_string(), cipher.unwrap_or_default()));
             let first = io.insert(Box::new(stream));
-            answer = first_packet(first, 2).await?;
+            answer = first_packet(first, 2, place).await?;
             *seq = Some(3);
         }
-        let login = match Answer::decode(&answer, offered) {
+        let said = Answer::decode(&answer.0, offered);
+        // (What it was read from goes, before anything else is waited for.)
+        drop(answer);
+        let login = match said {
             Ok(Answer::Login(login)) => login,
             Ok(Answer::TooOld) => return Err(Some(SqlError::new(1251, "08004", "Client does not support authentication protocol requested by server; consider upgrading MySQL client"))),
             Ok(Answer::Tls) | Err(_) => return Err(Some(SqlError::new(1043, "08S01", "Bad handshake"))),
@@ -157,11 +176,11 @@ impl<E: Engine> Node<E> {
             e.message.push_str(": which database? Connect to its own host name over TLS, or give the user as <user>.<database id>");
             return Err(Some(e));
         };
-        let Login { capabilities, charset, auth: had, database, plugin, attributes, zstd_level, .. } = login;
+        let handshake::Login { capabilities, charset, auth: had, database, plugin, attributes, zstd_level, .. } = login;
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, None, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -202,12 +221,18 @@ impl<E: Engine> Node<E> {
 
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
-    /// before the OK is left unsent in `wire`.
-    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+    /// before the OK is left unsent in `wire`. `line` is its database's place among customers; without, it's a stranger.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, line: Option<Arc<Semaphore>>, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let turn = match line {
+            Some(its) => self.logins.customers_turn(its).await,
+            None => self.logins.strangers_turn(peer.ip()).await,
+        };
         let known = self.catalog.lookup(db, user).await.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(try_again("'s users couldn't be read", true))
         })?;
+        drop(turn);
         let account = known.account(peer.ip(), tls);
         // Nobody learns whether the database or the user exists: both look like a wrong password.
         let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
@@ -217,7 +242,7 @@ impl<E: Engine> Node<E> {
             Some((auth::CACHING_SHA2, answer, nonce)) => (nonce, Bytes::copy_from_slice(answer)),
             _ => {
                 new = auth::nonce();
-                let answer = wire.ask(|o| auth::switch(o, auth::CACHING_SHA2, &new), MAX_LOGIN).await.map_err(broken)?;
+                let answer = wire.ask(|o| auth::switch(o, auth::CACHING_SHA2, &new), MAX_ANSWER).await.map_err(broken)?;
                 (&new, answer)
             }
         };
@@ -244,8 +269,17 @@ fn openssl_name(suite: &str) -> String {
     name.strip_suffix("-POLY1305-SHA256").map_or(name.clone(), |n| format!("{n}-POLY1305"))
 }
 
-/// One packet of a login, and not a byte more: what follows may be a TLS handshake.
-async fn first_packet(io: &mut Io, seq: u8) -> Result<Vec<u8>, Refusal> {
+/// Tells a client why it can't come in, and lets it read that before the socket closes.
+async fn last_words(io: Io, seq: Option<u8>, e: &SqlError) {
+    let mut w = Writer { out: Vec::new(), seq: seq.unwrap_or(0) };
+    tell(&mut w, e, seq.is_some());
+    let mut wire = Wire::new(io, CancellationToken::new());
+    wire.output.packets = w;
+    wire.farewell().await;
+}
+
+/// One packet of a login, and not a byte more: what follows may be a TLS handshake. With its room, if it's a long one.
+async fn first_packet<'l>(io: &mut Io, seq: u8, place: &Login<'l>) -> Result<(Vec<u8>, Option<SemaphorePermit<'l>>), Refusal> {
     let mut header = [0; 4];
     io.read_exact(&mut header).await.map_err(|_| None)?;
     let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
@@ -255,9 +289,10 @@ async fn first_packet(io: &mut Io, seq: u8) -> Result<Vec<u8>, Refusal> {
     if len > MAX_LOGIN {
         return Err(Some(protocol(Error::TooLarge)));
     }
+    let room = place.room(len).ok_or_else(|| Some(SqlError::new(1040, "08004", "Too many connections")))?;
     let mut payload = Vec::new();
     io.take(len as u64).read_to_end(&mut payload).await.map_err(|_| None)?;
-    if payload.len() < len { Err(None) } else { Ok(payload) }
+    if payload.len() < len { Err(None) } else { Ok((payload, room)) }
 }
 
 #[cfg(test)]

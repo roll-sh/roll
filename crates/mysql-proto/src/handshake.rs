@@ -63,6 +63,11 @@ pub struct Login {
 
 /// As much of a client's attributes as MySQL keeps (`performance_schema_session_connect_attrs_size`).
 const MAX_ATTRIBUTES: usize = 512;
+/// And as many: one may have neither a name nor a value.
+const MOST_ATTRIBUTES: usize = 128;
+/// More than any name a login can mean something by: a user of 32 characters and a database's id, or a schema of 64, with four bytes
+/// each. What is longer is cut to this, and nobody's name. (Whoever logs in is a stranger, and each byte that is no text becomes three.)
+const MAX_NAME: usize = 300;
 
 /// Names and values, each with its length. What doesn't fit or isn't well formed is left out: no
 /// login fails for it.
@@ -70,7 +75,7 @@ fn attributes(bytes: &[u8]) -> Vec<(String, String)> {
     let (mut c, mut out, mut size) = (Cursor(bytes), Vec::new(), 0);
     while let (Ok(name), Ok(value)) = (c.lenenc_bytes(), c.lenenc_bytes()) {
         size += name.len() + value.len();
-        if size > MAX_ATTRIBUTES {
+        if size > MAX_ATTRIBUTES || out.len() == MOST_ATTRIBUTES {
             break;
         }
         out.push((text(name), text(value)));
@@ -82,8 +87,12 @@ fn text(s: &[u8]) -> String {
     String::from_utf8_lossy(s).into_owned()
 }
 
+fn cut(s: &[u8]) -> &[u8] {
+    &s[..s.len().min(MAX_NAME)]
+}
+
 fn some(s: &[u8]) -> Option<String> {
-    (!s.is_empty()).then(|| text(s))
+    (!s.is_empty()).then(|| text(cut(s)))
 }
 
 impl Answer {
@@ -104,7 +113,7 @@ impl Answer {
         if capabilities & cap::PLUGIN_AUTH == 0 {
             return Ok(Answer::TooOld);
         }
-        let user = text(c.nul()?);
+        let user = text(cut(c.nul()?));
         let auth = if capabilities & cap::PLUGIN_AUTH_LENENC != 0 {
             c.lenenc_bytes()?
         } else if capabilities & cap::SECURE_CONNECTION != 0 {
@@ -112,11 +121,12 @@ impl Answer {
             c.take(n as usize)?
         } else {
             c.nul()?
-        }
-        .to_vec();
+        };
+        // (A real one has 32 bytes.)
+        let auth = cut(auth).to_vec();
         // From here on clients differ in what they leave off the end.
         let database = if capabilities & cap::CONNECT_WITH_DB != 0 && !c.is_empty() { some(c.nul()?) } else { None };
-        let plugin = if c.is_empty() { String::new() } else { text(c.nul().unwrap_or_else(|_| c.rest())) };
+        let plugin = if c.is_empty() { String::new() } else { text(cut(c.nul().unwrap_or_else(|_| c.rest()))) };
         let attributes = if capabilities & cap::CONNECT_ATTRS != 0 && !c.is_empty() { attributes(c.lenenc_bytes()?) } else { Vec::new() };
         let zstd_level = if capabilities & cap::ZSTD != 0 { c.u8().unwrap_or(3) } else { 0 };
         Ok(Answer::Login(Login { capabilities, max_packet, charset, user, auth, database, plugin, attributes, zstd_level }))
@@ -139,7 +149,7 @@ impl ChangeUser {
     /// The body after the command's byte.
     pub fn decode(body: &[u8], capabilities: u32) -> Result<ChangeUser, Malformed> {
         let mut c = Cursor(body);
-        let user = text(c.nul()?);
+        let user = text(cut(c.nul()?));
         let n = c.u8()?;
         c.take(n as usize)?;
         let database = some(c.nul()?);

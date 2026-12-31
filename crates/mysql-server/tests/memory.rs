@@ -118,6 +118,11 @@ fn long_data_of_many_statements_is_bounded() {
         c.command(&[&[0x18, id, 0, 0, 0, 0, 0][..], &megabyte].concat()).await;
     }
     assert_eq!(c.ask(b"\x0e").await[0], 0);
+    // The execute hears of what was too long. That's the client's own doing, though its number is that of a fault of roll's.
+    c.command(&[&[0x18, 1, 0, 0, 0, 0, 0][..], &megabyte].concat()).await;
+    let told = mysql_server::told_so_far();
+    assert_eq!(error(&c.ask(&[0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfc, 0]).await).0, 1105);
+    assert_eq!(mysql_server::told_so_far(), told);
     let kept = (LIVE.load(SeqCst) - before) / MB;
     println!("64 statements of one connection hold {kept} MB of long data");
     assert!(kept < 8, "{kept} MB held by one connection whose max_allowed_packet is 1 MB");

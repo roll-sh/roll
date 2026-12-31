@@ -1,0 +1,1 @@
+{"made":9223372036854775808,"wrote":12345,"created_ms":1796000000000,"epoch":1796000000002,"retention_ms":86400000,"state":{"state":null,"covered":0,"refs":[]},"number":0,"state_ms":1797500000000}

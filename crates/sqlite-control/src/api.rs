@@ -127,10 +127,11 @@ async fn counted(State(s): Me, Path(p): Path<HashMap<String, String>>, req: Requ
 
 async fn query(State(s): Me, Path(id): Path<String>, Raw(body): Raw) -> Result<Response> {
     let d = s.control.catalog.live(&id)?;
-    let q = match Query::parse(&body) {
+    let (q, _read) = match s.server.read_query(&s.engine.who(&id), &body) {
         Ok(q) => q,
         Err(refused) => return Ok(refused.into_response()),
     };
+    drop(body);
     let db = s.engine.db(&d.id).await?;
     Ok(match sqlite_server::query(&db, q, &s.engine.cfg).await {
         Ok(answer) => answer.into_response(),

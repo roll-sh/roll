@@ -1,0 +1,2 @@
+{"view":{"schema":"s","name":"v","query":"select 1 AS `1`","columns":["1"],"named":true,"algorithm":"MERGE","definer":"root@%","invoker":true,"check_option":null,"version":2,"updatable":true,"client":"latin1","connection":"latin1_swedish_ci"}}
+{"view":{"schema":"s","name":"v","query":"select 1 AS `1`","columns":["1"],"named":true,"algorithm":"MERGE","definer":"root@%","invoker":true,"check_option":"LOCAL","version":2,"updatable":true,"client":"latin1","connection":"latin1_swedish_ci"}}

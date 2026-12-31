@@ -1134,7 +1134,7 @@ impl Typing<'_> {
                 }
             }
             C::Float => Type::new(Kind::Float),
-            C::Double => Type::double(),
+            C::Double => Type { length: 23, ..Type::double() },
             C::Json => Type::new(Kind::Json),
             C::Geometry(_) => return Err(Error::unsupported("spatial types")),
         })

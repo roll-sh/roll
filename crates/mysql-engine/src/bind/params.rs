@@ -143,7 +143,11 @@ impl Binder<'_> {
     /// Parameter `n`, now that its type is known. A new table's column isn't of the value that was sent, but of the type that a
     /// parameter has which takes such a value, and may be NULL.
     pub(super) fn parameter(&mut self, at: ast::Span, n: u32, want: &Type, sits: Sits) -> Bound<Expr> {
-        let e = self.sent(at, n, want, sits)?;
+        let mut e = self.sent(at, n, want, sits)?;
+        if e.ty.kind == Kind::Double {
+            // (It has room for as long a text as a calculated one: `cast::real_width`.)
+            e.ty.length = 23;
+        }
         if !self.makes_columns {
             return Ok(e);
         }
@@ -472,7 +476,7 @@ impl Binder<'_> {
         if !self.has_params {
             return match list {
                 [c, rest @ ..] if name == "if" => {
-                    let mut all = vec![self.keeping(false, |s| s.expr(c))?];
+                    let mut all = vec![self.keeping(false, |s| { s.stands = Stands::Part; s.expr(c) })?];
                     all.append(&mut self.exprs(rest)?);
                     Ok(all)
                 }
@@ -493,7 +497,7 @@ impl Binder<'_> {
                     looked_up(two.iter_mut(), beside_text, self.types.env.collation);
                 }
                 self.hands_out = false;
-                two.insert(0, self.keeping(false, |s| s.truth(c))?);
+                two.insert(0, self.keeping(false, |s| { s.stands = Stands::Part; s.truth(c) })?);
                 Ok(two)
             }
             ("mod" | "abs" | "ceil" | "ceiling" | "floor", _) => self.open_operands(&all, wanted, double(), By::First),

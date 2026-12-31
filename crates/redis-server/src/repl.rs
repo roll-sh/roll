@@ -689,7 +689,13 @@ impl Follower {
         let mut segs: Vec<(String, u64)> = m.segments.iter().filter(|s| s.end > applied).map(|s| (s.node.clone(), s.seq)).collect();
         if let Some(node) = &m.node {
             let later = persist::later_segments(objects, node, m.after_seq, None).await?;
-            segs.extend(later.into_iter().map(|s| (node.clone(), s)));
+            let later: Vec<_> = later.into_iter().map(|s| (node.clone(), s)).filter(|s| !seen.contains_key(s)).collect();
+            // As for whoever restores (`persist::read_with_log`): they go on from what this manifest names
+            // only if the primary is still that state. If not, or if it's gone, the next look sees to it.
+            if !later.is_empty() && persist::read_manifest(objects, id).await?.is_none_or(|now| now.restored_at() != m.restored_at()) {
+                return Ok(());
+            }
+            segs.extend(later);
         }
         for seg in segs {
             if seen.contains_key(&seg) {

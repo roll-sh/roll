@@ -165,7 +165,9 @@ impl Binder<'_> {
             QueryBody::SetOperation(s) => {
                 let mut reads = BTreeSet::new();
                 let mut arms = Vec::with_capacity(s.rest.len() + 1);
-                let (into, which) = (std::mem::take(&mut self.goes_into), self.which);
+                // (EXCEPT ALL and INTERSECT ALL count how often a value comes.)
+                let which = self.which && s.rest.iter().all(|a| a.op == ast::SetOp::Union);
+                let into = std::mem::take(&mut self.goes_into);
                 for body in std::iter::once(&s.first).chain(s.rest.iter().map(|a| &a.body)) {
                     (self.goes_into, self.which) = (into.clone(), which);
                     let (q, r) = self.body(body, &[], None, &[])?;
@@ -173,6 +175,7 @@ impl Binder<'_> {
                     arms.push(q);
                 }
                 (self.goes_into, self.which) = (GoesInto::default(), false);
+                let mixed = arms.iter().any(|a| a.mixed) || is_mixed(&arms);
                 let columns = one_shape(&mut arms, self.types)?;
                 let mut arms = arms.into_iter().map(Arc::new);
                 let first = arms.next().unwrap();
@@ -186,7 +189,7 @@ impl Binder<'_> {
                 }).collect::<Vec<_>>();
                 let rows = first.root.rows + rest.iter().map(|(_, _, q)| q.root.rows).sum::<f64>();
                 let root = Node { op: Op::Set { first, rest }, rows, cost: rows };
-                self.ordered(Query::new(root, 0, columns, Arc::from([])), reads, order, limit)
+                self.ordered(Query { mixed, ..Query::new(root, 0, columns, Arc::from([])) }, reads, order, limit)
             }
         }
     }
@@ -218,10 +221,11 @@ impl Binder<'_> {
         let b = self.blocks.pop().unwrap();
         let (by, limit) = bound?;
         if inner_reads {
+            let mixed = q.mixed;
             // Its expressions number their own subqueries: it stays a query of its own.
             let rows = q.root.rows;
             let op = Op::Set { first: Arc::new(q), rest: vec![] };
-            q = Query::new(Node { op, rows, cost: rows }, 0, columns, Arc::from([]));
+            q = Query { mixed, ..Query::new(Node { op, rows, cost: rows }, 0, columns, Arc::from([])) };
         }
         q.subqueries = b.subqueries.into();
         q.root = planner::sort_and_limit(q.root, by, limit);
@@ -399,7 +403,10 @@ impl Binder<'_> {
 
         let mut having = Vec::new();
         if let Some(h) = &s.having {
-            conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
+            conjuncts(self.during("having clause", phase, |b| {
+                b.stands = Stands::Part;
+                b.truth(h)
+            })?, &mut having);
         }
 
         let varies = self.varying != varying;
@@ -575,8 +582,12 @@ impl Binder<'_> {
         if !windows.is_empty() {
             node = planner::window(node, windows);
         }
+        // To IN and its like DISTINCT says nothing, and it may take a value away that they look for: of 'a' and 'A' in a column without case one is left, and
+        // a column that is compared by its bytes asks for the other. (A calculated DECIMAL has the digits then that it shows.)
+        let is_calculated = |e: &Expr| e.ty.kind == Kind::Decimal && !matches!(e.kind, ExprKind::Slot(_));
+        let unasked = which && limit.is_none() && exprs[..width].iter().any(|e| e.ty.is_string()) && !exprs[..width].iter().any(is_calculated);
         node = planner::project(node, exprs);
-        if s.options.distinct && !differ {
+        if s.options.distinct && !differ && !unasked {
             node = planner::distinct(node, width);
         }
         if ordered {
@@ -831,9 +842,7 @@ impl Binder<'_> {
                         let hidden = self.hide(0..start);
                         let bound = self.during("on clause", Phase::Input, |b| {
                             // (An inner join's is as good as in WHERE.)
-                            if j.kind == JoinKind::Inner {
-                                b.stands = Stands::Itself;
-                            }
+                            b.stands = if j.kind == JoinKind::Inner { Stands::Itself } else { Stands::Part };
                             b.truth(e)
                         });
                         self.show(hidden);
@@ -1203,6 +1212,10 @@ impl Query {
                 // (A number among texts is a text with all its digits. Those that the column has no room for are cut off, and nothing is said.)
                 if b.ty.is_string() {
                     typing::with_its_digits(&mut e);
+                    // (A DOUBLE or FLOAT is written into the room that they have together: [`mysql_types::cast::real_width`].)
+                    if e.ty.is_real() && e.ty.scale == mysql_types::types::NOT_FIXED && !b.ty.is_blob() {
+                        (e.ty.length, e.ty.loose) = (b.ty.length, true);
+                    }
                 }
                 if e.ty.kind == Kind::Decimal && e.ty.scale == mysql_types::types::NOT_FIXED && b.ty.length < DIGITS {
                     let all = types.cast(e, Type { length: DIGITS, ..b.ty.clone() })?;
@@ -1237,6 +1250,23 @@ fn origin(e: &ast::Expr) -> Origin {
 
 fn slot(n: usize, o: &Output) -> Expr {
     Expr { strength: o.strength, ..typing::column(n, o.ty.clone(), o.nullable) }
+}
+
+/// A column of theirs has texts of tables' columns, or with COLLATE, of two collations.
+fn is_mixed(arms: &[Query]) -> bool {
+    (0..arms[0].columns.len()).any(|n| {
+        let mut its = arms.iter().filter_map(|a| a.columns.get(n)).filter(|c| c.ty.is_string() && c.strength <= Coercibility::Implicit).map(|c| c.ty.collation);
+        its.next().is_some_and(|one| its.any(|o| o != one))
+    })
+}
+
+/// It has an EXCEPT or an INTERSECT, whose rows aren't simply those of its branches.
+pub(super) fn takes_away(b: &QueryBody) -> bool {
+    match b {
+        QueryBody::SetOperation(s) => takes_away(&s.first) || s.rest.iter().any(|a| a.op != ast::SetOp::Union || takes_away(&a.body)),
+        QueryBody::Nested(q) => walk::deeper(|| takes_away(&q.body)),
+        _ => false,
+    }
 }
 
 /// The arms of a set operation with the types that hold all of theirs. Names are the first's.

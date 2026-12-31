@@ -337,6 +337,28 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// What a statement needs no more is let go of in parts, and all of it by its end, however it ends: its connection may say nothing for hours.
+#[tokio::test]
+async fn nothing_stays_of_a_statement_that_has_ended() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 40000)";
+    c.run(&format!("SET cte_max_recursion_depth = 40000; CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(40)); INSERT INTO t {rows} SELECT n, CONCAT('text ', n) FROM r")).await;
+    for (sql, says) in [
+        ("SELECT COUNT(DISTINCT s) FROM t", "40000"),
+        ("SELECT DISTINCT LEFT(s, 4) FROM (SELECT DISTINCT s FROM t) x LIMIT 1", "text"),
+        ("SELECT (SELECT DISTINCT s FROM t)", "1242 "),
+        ("CREATE TABLE a SELECT DISTINCT s FROM t", "ok 40000"),
+        ("CREATE TABLE b SELECT x.id FROM t x JOIN t y ON x.s = y.s LIMIT 5", "ok 5"),
+        ("CREATE TABLE c (n INT NOT NULL) SELECT NULLIF(COUNT(*), 1) AS n FROM t GROUP BY s", "1048 "),
+        ("DELETE FROM a WHERE s IN (SELECT s FROM t)", "ok 40000"),
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with(says), "{sql}: {said}");
+        assert_eq!(s.work.used(), (0, 0), "{sql}");
+    }
+}
+
 /// Ends a statement when it is dropped. A test that fails while a long call goes on would wait for it: the
 /// runtime doesn't stop before its threads do.
 struct Ends(mysql_engine::Killer);
@@ -2626,4 +2648,58 @@ async fn a_list_is_the_same_for_everybody_who_reads_it() {
     c.run(&format!("CREATE VIEW v AS SELECT id, n, n IN (id, id + 2, 6) AS x, n IN ({long}) AS y FROM l")).await;
     assert_eq!(c.run("SELECT GROUP_CONCAT(a.x, b.x, a.y, b.y ORDER BY a.id) FROM v a JOIN v b ON b.id = a.id + 1").await, "1101,1110,1001,0111");
     assert_eq!(c.run("SELECT GROUP_CONCAT(id ORDER BY id) FROM v WHERE x AND y").await, "2,5");
+}
+
+/// Where MySQL looks for a text in each branch by one collation, and here the set is made first by another: nothing is changed or stored.
+#[tokio::test]
+async fn a_change_refuses_a_set_of_texts_with_another_collation() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9), b VARCHAR(9) COLLATE utf8mb4_bin, i INT); INSERT INTO t VALUES (1, 'a', 'a', 1), (2, 'A', 'A', 2); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    let asks = |c: &str| [format!("DELETE FROM t WHERE {c}"), format!("UPDATE t SET i = 3 WHERE {c}"), format!("INSERT INTO r SELECT id + 5, s, b, i FROM t WHERE {c}"), format!("CREATE TABLE n AS SELECT id FROM t WHERE {c}")];
+    for refused in [
+        "b NOT IN (SELECT s FROM r INTERSECT SELECT s FROM r)", "b IN (SELECT s FROM r EXCEPT SELECT 'b')", "b = ANY (SELECT s FROM r EXCEPT ALL SELECT s FROM r)",
+        "s <> ALL (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT b FROM r UNION SELECT s FROM r)", "(i, b) IN (SELECT i, s FROM r INTERSECT SELECT i, s FROM r)",
+        "b IN ((SELECT s FROM r INTERSECT SELECT s FROM r) UNION SELECT 'x')",
+    ] {
+        for sql in asks(refused) {
+            let said = c.run(&sql).await;
+            assert!(said.starts_with("1235 ") && said.contains("COLLATE"), "{sql}: {said}");
+        }
+        assert!(!c.run(&format!("SELECT id FROM t WHERE {refused}")).await.starts_with("1235 "), "{refused}");
+    }
+    assert_eq!(c.run("SELECT GROUP_CONCAT(id, i) FROM t").await, "11,22");
+    for done in [
+        "b NOT IN (SELECT s COLLATE utf8mb4_bin FROM r INTERSECT SELECT s COLLATE utf8mb4_bin FROM r)", "b IN (SELECT s FROM r UNION SELECT 'none')", "b NOT IN (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT s FROM r EXCEPT SELECT s FROM r)",
+        "b IN (SELECT b FROM r INTERSECT SELECT b FROM r)", "i IN (SELECT i FROM r EXCEPT SELECT i FROM r)", "b IN (SELECT DISTINCT s FROM r)", "b IN (SELECT x.s FROM (SELECT s FROM r EXCEPT SELECT 'b') x)",
+    ] {
+        for sql in asks(done) {
+            let said = c.run(&format!("START TRANSACTION; {sql}; ROLLBACK; DROP TABLE IF EXISTS n")).await;
+            assert!(!said.contains("1235 "), "{sql}: {said}");
+        }
+    }
+}
+
+/// `(g, i / 3) NOT IN (…)`: a pair that is there isn't deleted because one side has more digits than the other shows. With IN in a condition the
+/// shown ones count, as on MySQL with fresh statistics.
+#[tokio::test]
+async fn all_digits_of_a_pair_count_where_false_isnt_unknown() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, i INT); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3), (4, 2, 4), (5, 3, 5), (6, 3, 6); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    for (none, sql) in [("ok 0", "DELETE FROM t WHERE {}"), ("ok 0", "UPDATE t SET g = 9 WHERE {}"), ("0", "SELECT COUNT(*) FROM t WHERE {}"), ("0", "SELECT SUM({}) FROM t")] {
+        for pair in ["(g, i / 3) NOT IN (SELECT g, i / 3 FROM r)", "NOT ((g, i / 3) IN (SELECT DISTINCT g, i / 3 FROM r))", "(g, i / 3) <> ALL (SELECT g, i / 3 FROM r WHERE r.g = t.g)", "(id, g, i / 3) NOT IN (SELECT id, g, i / 3 FROM r)", "((g, i / 3) NOT IN (SELECT g, i / 3 FROM r) OR g > 7)"] {
+            let sql = sql.replace("{}", pair);
+            assert!(c.run(&sql).await.starts_with(none), "{sql}");
+        }
+    }
+    for (found, sql) in [
+        ("6", "SELECT SUM({}) FROM t"), ("6", "SELECT COUNT(*) FROM t WHERE CASE WHEN {} THEN 1 ELSE 0 END = 1"), ("6", "SELECT COUNT(*) FROM t WHERE ({}) = 1"),
+        ("2", "SELECT COUNT(*) FROM t WHERE NOT ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) OR id < 0"), ("4", "SELECT COUNT(*) FROM t WHERE ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) IS NOT FALSE"),
+        ("2", "SELECT COUNT(*) FROM t WHERE {} OR id < 0"), ("2", "SELECT COUNT(*) FROM (SELECT id, g, i FROM t HAVING {}) x"), ("2", "SELECT COUNT(*) FROM t WHERE IF({}, 1, 0)"),
+        ("4", "SELECT COUNT(*) FROM t WHERE ({}) IS NOT TRUE"), ("4", "SELECT COUNT(*) FROM t WHERE (NOT ({})) IS NOT FALSE"), ("2", "SELECT COUNT(*) FROM t WHERE NOT (NOT ({})) OR id < 0"), ("ok 2", "DELETE FROM t WHERE {} OR id < 0"),
+    ] {
+        let sql = sql.replace("{}", "(g, i / 3) IN (SELECT g, i / 3 FROM r)");
+        assert!(c.run(&sql).await.starts_with(found), "{sql}");
+    }
 }

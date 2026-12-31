@@ -1,0 +1,42 @@
+crowded.account TEXT KEY
+crowded.since_ms BIGINT
+crowded.reach_ms BIGINT
+databases.id TEXT KEY
+databases.name TEXT NOT NULL
+databases.region TEXT NOT NULL
+databases.tenant TEXT NOT NULL
+databases.parent_id TEXT
+databases.parent_at_ms INTEGER
+databases.history_days INTEGER NOT NULL
+databases.protected INTEGER NOT NULL
+databases.size_bytes INTEGER NOT NULL
+databases.created_ms INTEGER NOT NULL
+databases.last_used_ms INTEGER
+databases.deleted_ms INTEGER
+databases.purge_ms INTEGER
+databases.account TEXT
+databases.history_ms BIGINT
+jobs.name TEXT KEY
+jobs.at_ms INTEGER NOT NULL
+kept.made_by TEXT KEY
+kept.payer TEXT KEY
+kept.bytes INTEGER NOT NULL
+notices.account TEXT KEY
+notices.sent_ms INTEGER NOT NULL
+notices.confirmed INTEGER DEFAULT 1
+notices.tries INTEGER DEFAULT 0
+stops.account TEXT KEY
+stops.bytes INTEGER KEY
+stops.until_ms INTEGER
+usage_days.id TEXT KEY
+usage_days.day INTEGER KEY
+usage_days.queries INTEGER NOT NULL
+usage_days.rows_read INTEGER NOT NULL
+usage_days.rows_written INTEGER NOT NULL
+usage_days.commits INTEGER NOT NULL
+usage_days.wakes INTEGER NOT NULL
+usage_days.stored_bytes INTEGER NOT NULL
+usage_days.kept_bytes BIGINT DEFAULT 0
+usage_days.growing_bytes BIGINT DEFAULT 0
+usage_days.account TEXT
+usage_days.work_us BIGINT DEFAULT 0

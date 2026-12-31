@@ -4993,7 +4993,7 @@ impl Apps {
             return Ok(live);
         }
         // Refused, what's live is loaded and served all the same: only deploys stop on it (the
-        // worker). A cluster table made anew counts epochs from 1 again, and the fences stay.
+        // worker). A cluster table made anew by nodes of an older version counts epochs from 1 again, and the fences stay.
         if let Err(e) = self.fence(service).await
             && self.owns(service)
         {

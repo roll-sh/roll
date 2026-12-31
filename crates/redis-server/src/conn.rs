@@ -994,7 +994,7 @@ impl Conn {
                 _ => None,
             });
             if !actions.is_empty() {
-                self.server_actions(&db, actions);
+                carry_out(&db, actions, self.listening_port());
             }
             if let Some(delay_ms) = restart {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -1228,45 +1228,6 @@ impl Conn {
             });
         }
         None
-    }
-
-    /// Carry out what the engine asked for after a command (REPLICAOF).
-    fn server_actions(&mut self, db: &Arc<Database>, actions: Vec<ServerAction>) {
-        for action in actions {
-            match &action {
-                ServerAction::Restart { .. } | ServerAction::LdbFork { .. } => continue,
-                ServerAction::ChangeReplId => {
-                    *db.replid.lock() = crate::database::new_replid();
-                    *db.replid2.lock() = None;
-                    continue;
-                }
-                ServerAction::Replicate(args) => {
-                    db.publish_raw(&args.iter().map(|a| &a[..]).collect::<Vec<_>>());
-                    continue;
-                }
-                _ => {}
-            }
-            let upstream = db.upstream.lock().clone();
-            if let Some(f) = upstream.as_ref().and_then(|u| u.follower.upgrade()) {
-                match action {
-                    ServerAction::NoOne => f.promote(),
-                    ServerAction::ReplicaOf { .. } => f.stop(),
-                    _ => {}
-                }
-            }
-            match action {
-                ServerAction::NoOne => {
-                    *db.upstream.lock() = None;
-                    psync::shift_replid(db);
-                }
-                ServerAction::ReplicaOf { host, port } => {
-                    psync::follow(db, host, port, self.listening_port());
-                }
-                _ => {}
-            }
-            // Replicas reconnect to learn the new history.
-            db.replicas_reset.notify_waiters();
-        }
     }
 
     /// Stream the database's writes to a replica that SYNC/PSYNC accepted, reading its acks.
@@ -1688,6 +1649,46 @@ fn parse_timeout(b: &[u8]) -> Result<Duration, Reply> {
         // The deadline (now + timeout) would overflow.
         Some(t) if t > i64::MAX - redis_engine::util::now_ms() => Err(Reply::error("ERR timeout is out of range")),
         Some(t) => Ok(Duration::from_millis(t as u64)),
+    }
+}
+
+/// Carry out what the engine asked for after a command (REPLICAOF). `listening_port`: this server's, which a
+/// primary lists.
+pub(crate) fn carry_out(db: &Arc<Database>, actions: Vec<ServerAction>, listening_port: u16) {
+    for action in actions {
+        match &action {
+            ServerAction::Restart { .. } | ServerAction::LdbFork { .. } => continue,
+            ServerAction::ChangeReplId => {
+                *db.replid.lock() = crate::database::new_replid();
+                *db.replid2.lock() = None;
+                continue;
+            }
+            ServerAction::Replicate(args) => {
+                db.publish_raw(&args.iter().map(|a| &a[..]).collect::<Vec<_>>());
+                continue;
+            }
+            _ => {}
+        }
+        let upstream = db.upstream.lock().clone();
+        if let Some(f) = upstream.as_ref().and_then(|u| u.follower.upgrade()) {
+            match action {
+                ServerAction::NoOne => f.promote(),
+                ServerAction::ReplicaOf { .. } => f.stop(),
+                _ => {}
+            }
+        }
+        match action {
+            ServerAction::NoOne => {
+                *db.upstream.lock() = None;
+                psync::shift_replid(db);
+            }
+            ServerAction::ReplicaOf { host, port } => {
+                psync::follow(db, host, port, listening_port);
+            }
+            _ => {}
+        }
+        // Replicas reconnect to learn the new history.
+        db.replicas_reset.notify_waiters();
     }
 }
 

@@ -221,7 +221,7 @@ fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, a
 fn apps_node(home: &std::path::Path, db: code_sql::Db, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>, shared: Option<Arc<apps_control::runtime::fake::Fake>>) -> (Arc<apps_control::Apps>, Arc<apps_control::runtime::fake::Fake>) {
     use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
     let store = apps_control::store::Store::new(db, apps_control::store::Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
-    let fake = shared.unwrap_or_else(apps_control::runtime::fake::Fake::new);
+    let fake = shared.unwrap_or_default();
     let mut cfg = apps_control::AppsConfig::new(home.to_path_buf());
     cfg.allow_private = true;
     let deps = apps_control::Deps { runtime: fake.clone(), builder: fake.clone(), sources: None, secrets: Arc::new(NoSecrets), resources: Arc::new(NoResources), resolver: Arc::new(StaticDns::default()), tls: Arc::new(NoTls), objects: None, cluster, workspace: Some(workspace) };

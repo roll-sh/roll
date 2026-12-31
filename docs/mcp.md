@@ -82,7 +82,7 @@ roll code had an MCP server of its own at `/v1/code/mcp`, and it stays for roll 
 request checks and answer fields are `roll_auth::mcp`, shared by both servers). `/v1/mcp` fronts all of its tools under product names (`search_code` is
 `code_search`, `land` is `code_land`, `list_agent_machines` is `agents_list_machines`), through the
 gate. Scoped tokens can't call `/v1/code/mcp`: that server calls roll code's routes without the
-gate. Two keep their names: `search` and `fetch`, which ChatGPT's deep research and company
+gate. A request to it has at most 16 MiB (docs/code/mcp.md, "Messages"). Two keep their names: `search` and `fetch`, which ChatGPT's deep research and company
 knowledge ask an MCP server for. `search` finds the changes and work items of the caller's own repos
 that mention a query (`GET /v1/code/search`: never someone else's public repo, a scoped token's
 results kept to its repos by the gate), each with an id and its roll URL; `fetch` reads one in full

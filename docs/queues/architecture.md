@@ -113,7 +113,8 @@ every queue and its logs are local.
 - **Queues that come and go.** A node that takes a lease for a queue of a vhost asleep here wakes
   the vhost. A deleted queue's owner gives its lease up for good (a new queue of that name has a
   new log); a queue that still exists keeps its lease record, because its log refuses epochs
-  older than its last owner's and a deleted record starts over at 1.
+  older than its last owner's, and without the record the next one goes by the time alone, which two
+  nodes may see up to a second apart.
 - **Draining** (SIGTERM: a deploy, scale-in, Spot): rolld's drain (`ROLL_DRAIN_TIMEOUT`) hands every
   queue off while the node keeps serving its clients through the moves; after the 15 s it keeps
   serving for the load balancer, it closes its client connections spread over the rest of the
@@ -179,6 +180,12 @@ message is never lost, and throughput rises with load instead of falling.
   own length and size limits hold for its letters too: a `reject-publish` queue takes no more
   messages once they fill it, any other gives up the oldest letters, logged and counted. Without a
   limit they add to what's stored, like messages nobody reads.
+- **A vhost has an id** (`vh_` and 20 hex digits), beside its name, with who made it, if that's known, and when. They're in its row, written
+  once, by whoever makes it: with a compare-and-swap, so of two nodes one does. One that's deleted and made again is another vhost, and a
+  node that hears of both at once lets go of the first one's queues and connections. Vhosts from before get an id from the first node that
+  starts with this version, or from whoever comes across one without. A deletion marks the row first and deletes it last. Until then nobody
+  else deletes, changes or makes a vhost of that name; if whoever deletes it is gone, another node ends it after five minutes. Rows that
+  a client still writes meanwhile are deleted when the next vhost of that name is made: they're older than its row.
 - **A durable delayed exchange has one owner** (`delayed.rs`), found and moved like a queue's: the holder of
   the lease `mq:<vhost>//<exchange>`. Other nodes pass on what's published there. What a publish brings
   along is the version of the metadata its node goes by, and the owner sends the message on once it has

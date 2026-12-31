@@ -85,7 +85,8 @@ async fn socket(at: SocketAddr) -> Result<Socket, tokio_tungstenite::tungstenite
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_answered_is_stored() {
     let _turn = TURN.lock().await;
-    let (node, at) = start(|c| c.statement_time = Duration::from_millis(300)).await;
+    // (For the second statement of the pipeline, which never ends by itself. The first of all has its process to start.)
+    let (node, at) = start(|c| c.statement_time = Duration::from_secs(3)).await;
     assert_eq!(post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(n)" })).await.0, 200);
     let before = node.a.store.snapshot().unwrap().version();
     node.bucket.faults.lock().refused = 1.0;

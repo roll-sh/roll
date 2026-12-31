@@ -928,8 +928,46 @@ docker build -f deploy/cloud/Dockerfile --build-arg PROFILE=dev -t roll-cloud-te
    `aws autoscaling set-instance-protection --no-protected-from-scale-in --auto-scaling-group-name <group> --instance-ids …`.
 3. The stack keeps what holds data: the data bucket (`roll-cloud-data-<account>`), the KMS key and
    the `ROLL_SECRET_KEY` secret. It keeps the cluster table (`roll-cluster`) with them: the data
-   refuses owners whose lease epochs are lower than the last ones, and a new table begins at 1. To
+   refuses owners whose lease epochs are lower than the last ones ("The cluster table", below). To
    delete the data for good, empty the bucket (every version), delete it, delete the secret and the
    table (`aws dynamodb update-table --table-name roll-cluster --no-deletion-protection-enabled`
    first), and schedule the key's deletion. That can't be undone. A new stack can't be made while a
    table of that name is there: import it, or delete it with the data.
+
+### The cluster table
+
+Every lease has a number, its epoch: one more than before with each new holder, or the time in ms
+if that's higher. Roll queues, roll apps and roll code's prepared checkouts store it and refuse a
+lower one, so that an earlier owner can't write any more.
+
+**First stop all nodes,** whether the table is made anew or restored. One that still runs goes on
+with its leases until they run out, or longer, while another takes them from the new table.
+Without the table no node can renew its leases anyway. Suspend the scaling of `rolld`, or it
+starts nodes again, then set `rolld` and `rolld-canary` to 0 tasks.
+
+- **Lost:** make an empty one. The numbers begin at the time, which is higher than all before, so
+  nothing has to be restored. The stack doesn't notice that a table is gone, so make it as the
+  stack does:
+
+  ```sh
+  aws dynamodb create-table --table-name roll-cluster --billing-mode PAY_PER_REQUEST \
+    --deletion-protection-enabled \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE
+  aws dynamodb wait table-exists --table-name roll-cluster
+  aws dynamodb update-continuous-backups --table-name roll-cluster \
+    --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true
+  ```
+
+- **Restoring it all the same:** a restore always makes a new table, and the stack and the nodes'
+  rights know only the name `roll-cluster`. Restore under another name, delete the old one (its
+  deletion protection off first), back the copy up and restore that as `roll-cluster`. Then turn
+  on point-in-time recovery, which a restore doesn't bring along, and look whether deletion
+  protection is on.
+- **Rolling back to a version from before this rule,** on the same table, is harmless for a lease
+  that has a record there: its nodes add one to the number they find. But one that was given up
+  and is taken again begins at 1, far below what's stored, and never gets there by counting:
+  prepared checkouts of repositories that were idle aren't made any more. So go forward again
+  soon.
+- **Never make the table anew, or restore a copy, with such a version.** Its nodes begin at 1, or
+  at the copy's numbers, and the data refuses them for good. Then only the newer version helps.

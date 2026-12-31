@@ -65,13 +65,25 @@ jobs:
             cat /tmp/routes >> /tmp/changed
           fi
           head -50 /tmp/changed
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           scripts/ci-changed.sh "$EVENT" < /tmp/changed | tee -a "$GITHUB_OUTPUT"
+      - name: What roll's databases have stored stays readable (crates/*/formats)
+        if: steps.changed.outputs.base != ''
+        env:
+          BASE: ${{ steps.changed.outputs.base }}
+        run: node scripts/kept-formats.mjs "$BASE" HEAD
       - name: The roll secrets GitHub Action (sdk/github-action)
         run: node --test sdk/github-action/test.js
       - name: The roll apps deploy GitHub Action (sdk/apps-github-action)
         run: node --test sdk/apps-github-action/test.js
       - name: Removed containers take their anonymous volumes (docker rm -fv)
         run: node scripts/docker-rm-volumes.mjs
+      - name: Every file's name can be checked out on Windows
+        run: |
+          # Windows keeps con, nul, com1 and the like for itself, with any ending and as folders too, and
+          # refuses a trailing dot or space: git there fails the whole checkout, roll's own release with it.
+          bad=$(git ls-files -z | grep -ziE '(^|/)((con|prn|aux|nul|com[1-9]|lpt[1-9]) *(\.[^/]*)?|[^/]*[. ])(/|$)|[<>:"|?*\]' | tr '\0' '\n')
+          [ -z "$bad" ] || { printf 'Windows has no files with these names; rename them:\n%s\n' "$bad"; exit 1; }
       - name: Validate test scripts
         run: |
           for script in scripts/test-*.sh scripts/lib/*.sh scripts/nosql-conformance.sh; do
@@ -123,6 +135,9 @@ jobs:
       - run: >-
           cargo test --locked --lib -p code-git -p code-review -p redis-proto -p s3-proto -p roll-secrets
           -p roll-debug-scan -p roll-tls -p search-codec -p roll-auth
+      # What roll sqlite and roll mysql store is written as it was, and every version there was can be read
+      # (docs/databases/README.md, "What a release may write"). The larger crates' are in their local gates.
+      - run: cargo test --locked --lib --test formats -p kept-formats -p tenant-log -p kv-store -p sqlite-store -p mysql-types
 
   # The server, which the smoke tests above don't build: code-control, rolld and the crates
   # around them, so a change there lands with no local compile. Three runners, each one cargo
