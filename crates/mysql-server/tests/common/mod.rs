@@ -453,7 +453,11 @@ impl Catalog for Users {
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(self.takes.load(Ordering::SeqCst))).await;
+            // (No sleep of nothing: that takes a turn of the runtime, and a catalog that answers at once wouldn't.)
+            match self.takes.load(Ordering::SeqCst) {
+                0 => {}
+                ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+            }
             while self.silent.lock().as_deref() == Some(db) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
