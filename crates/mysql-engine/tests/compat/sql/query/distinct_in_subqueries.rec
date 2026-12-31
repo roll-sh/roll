@@ -1,0 +1,435 @@
+>>> 68e44437 s1 CREATE TABLE t (id INT PRIMARY KEY, b VARCHAR(10) COLLATE utf8mb4_bin, c VARCHAR(10) COLLATE utf8mb4
+  ok 0
+>>> b57647f6 s1 CREATE TABLE r (id INT PRIMARY KEY, s VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, e VARCHAR(10) COLLATE 
+  ok 0
+>>> 4bcde7aa s1 INSERT INTO t VALUES (1, 'a', 'a', 'a', 1), (2, 'A', 'A', 'A', 1), (3, 'á', 'á', 'á', 2), (4, 'b', '
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> 79985e88 s1 INSERT INTO r VALUES (1, 'a', 'a', 'a', 1, 1, 3), (2, 'A', 'A', 'A ', 1, 1, 3), (3, 'Á', 'á', 'á', 2
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> c68f2c6a s1 CREATE VIEW v AS SELECT DISTINCT s FROM r
+  ok 0
+>>> 38e1f46a s1 ANALYZE TABLE t, r
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.r | analyze | status | OK
+  rows 2
+>>> 4f638dc1 s1 SELECT id FROM t WHERE b IN (SELECT DISTINCT s FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  4
+  5
+  8
+  rows 5
+>>> de507844 s1 SELECT id FROM t WHERE b NOT IN (SELECT DISTINCT s FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  6
+  rows 2
+>>> 41a94f27 s1 SELECT id FROM t WHERE b = ANY (SELECT DISTINCT s FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  4
+  5
+  8
+  rows 5
+>>> f232ab87 s1 SELECT id FROM t WHERE b <> ALL (SELECT DISTINCT s FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  6
+  rows 2
+>>> 86c75aad s1 SELECT id FROM t WHERE b > ALL (SELECT DISTINCT s FROM r WHERE g = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  6
+  rows 3
+>>> 18037a1d s1 SELECT id FROM t WHERE b <= ANY (SELECT DISTINCT s FROM r WHERE g = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  8
+  rows 4
+>>> 7664a969 s1 SELECT id, b IN (SELECT DISTINCT s FROM r) x, b NOT IN (SELECT DISTINCT s FROM r) y FROM t ORDER BY 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+# y longlong(1) charset 63 binary
+  = id | x | y
+  1 | 1 | 0
+  2 | 1 | 0
+  3 | 0 | 1
+  4 | 1 | 0
+  5 | 1 | 0
+  6 | 0 | 1
+  7 | \N | \N
+  8 | 1 | 0
+  rows 8
+>>> c56e5a38 s1 SELECT id FROM t WHERE c IN (SELECT DISTINCT e FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  rows 6
+>>> 46817a75 s1 SELECT id FROM t WHERE c NOT IN (SELECT DISTINCT e FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  rows 1
+>>> a42bc517 s1 SELECT id FROM t WHERE h IN (SELECT DISTINCT s FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  4
+  5
+  8
+  rows 5
+>>> 909bbc3c s1 SELECT id FROM t WHERE b IN (SELECT DISTINCT p FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  rows 6
+>>> 259b4bec s1 SELECT id FROM t WHERE (b, g) IN (SELECT DISTINCT s, g FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  8
+  rows 3
+>>> 36fc72ff s1 SELECT id FROM t WHERE (b, g) NOT IN (SELECT DISTINCT s, g FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+>>> b8240d16 s1 SELECT id FROM t WHERE b IN (SELECT DISTINCT UPPER(s) FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  2
+  5
+  rows 2
+>>> 7e9a8fb3 s1 SELECT id FROM t WHERE b IN (SELECT DISTINCT s FROM r WHERE r.g = t.g) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  8
+  rows 3
+>>> 6abaf752 s1 SELECT id FROM t WHERE b NOT IN (SELECT DISTINCT s FROM r WHERE r.g = t.g) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+>>> 77ad88d5 s1 SELECT id FROM t WHERE b IN (SELECT DISTINCT MAX(s) FROM r GROUP BY g) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  8
+  rows 4
+>>> 683ca3f4 s1 SELECT id FROM t WHERE b IN (SELECT s FROM r GROUP BY s) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  4
+  5
+  8
+  rows 5
+>>> 8bae337d s1 SELECT id FROM t WHERE b NOT IN (SELECT s FROM r GROUP BY s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  6
+  rows 2
+>>> 6be815dc s1 SELECT id FROM t WHERE b IN (SELECT s FROM r GROUP BY s HAVING s < 'b') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  8
+  rows 2
+>>> 4ab0ebee s1 SELECT id FROM t WHERE b IN (SELECT s FROM r GROUP BY s HAVING COUNT(*) > 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  8
+  rows 3
+>>> 41e0c470 s1 SELECT id FROM t WHERE b IN (SELECT s FROM r UNION SELECT p FROM r) ORDER BY id
+  error 1271 HY000 Illegal mix of collations for operation 'UNION'
+>>> ab192ff2 s1 SELECT id FROM t WHERE b NOT IN (SELECT s FROM r UNION SELECT s FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  6
+  rows 2
+>>> 66529175 s1 SELECT id FROM t WHERE b IN (SELECT DISTINCT s FROM r UNION ALL SELECT 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  8
+  rows 5
+>>> 3b0dae41 s1 SELECT id FROM t WHERE g IN (SELECT DISTINCT g FROM r EXCEPT ALL SELECT 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+>>> 35a7d614 s1 SELECT id FROM t WHERE g IN (SELECT g FROM r GROUP BY g EXCEPT ALL SELECT 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+>>> afaca6a1 s1 SELECT id FROM t WHERE b IN (SELECT s FROM (SELECT DISTINCT s FROM r) x) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  5
+  8
+  rows 3
+>>> a036f120 s1 SELECT id FROM t WHERE b NOT IN (SELECT s FROM (SELECT DISTINCT s FROM r) x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  6
+  rows 4
+>>> 0323e15b s1 SELECT id FROM t WHERE b IN (SELECT s FROM v) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  5
+  8
+  rows 3
+>>> 1e8fc67f s1 SELECT id FROM t WHERE EXISTS (SELECT DISTINCT s FROM r WHERE s = b) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  4
+  5
+  8
+  rows 5
+>>> 25264018 s1 UPDATE t SET g = g + 10 WHERE b IN (SELECT DISTINCT s FROM r)
+  ok 5 Rows matched: 5  Changed: 5  Warnings: 0
+>>> 0e6cc5f4 s1 SELECT id, g FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# g long(11) charset 63 from test.t
+  = id | g
+  1 | 11
+  2 | 11
+  3 | 2
+  4 | 12
+  5 | 13
+  6 | 3
+  7 | 1
+  8 | 11
+  rows 8
+>>> 51272f06 s1 UPDATE t SET g = g - 10 WHERE b IN (SELECT DISTINCT s FROM r)
+  ok 5 Rows matched: 5  Changed: 5  Warnings: 0
+>>> 197f3e5f s1 CREATE TABLE u AS SELECT id, b FROM t WHERE b NOT IN (SELECT DISTINCT s FROM r)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2e9b3e5e s1 SELECT id, b FROM u ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.u
+# b var_string(40) charset 255 binary from test.u
+  = id | b
+  3 | á
+  6 | c
+  rows 2
+>>> de62c624 s1 SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  7
+  8
+  rows 4
+>>> ef13f8fd s1 SELECT id FROM t WHERE (g, 0.3333) IN (SELECT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> 64f8e79c s1 SELECT id FROM t WHERE (g, 0.333333333) IN (SELECT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  7
+  8
+  rows 4
+>>> daf52b29 s1 SELECT id FROM t WHERE (g, 1 / 3) NOT IN (SELECT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+>>> b09d9984 s1 SELECT id FROM t WHERE (g, 0.3333) NOT IN (SELECT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> a949f894 s1 SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT DISTINCT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  7
+  8
+  rows 4
+>>> 6c6c38bb s1 SELECT id FROM t WHERE (g, 1 / 3) NOT IN (SELECT g, AVG(n / k) FROM r GROUP BY g) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> 2c83b999 s1 SELECT id, (g, 1 / 3) IN (SELECT g, n / k FROM r) x, (g, 0.3333) IN (SELECT g, n / k FROM r) y FROM 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+# y longlong(1) charset 63 binary
+  = id | x | y
+  1 | 1 | 0
+  2 | 1 | 0
+  3 | 0 | 0
+  4 | 0 | 0
+  5 | 0 | 0
+  6 | 0 | 0
+  7 | 1 | 0
+  8 | 1 | 0
+  rows 8
+>>> 4cbd0a2e s1 SELECT id FROM t WHERE (g, g / 3) IN (SELECT g, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  3
+  4
+  7
+  8
+  rows 6
+>>> 2d13de3c s1 SELECT id, (g, 1 / 3) NOT IN (SELECT g, n / k FROM r) x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | 1
+  7 | 0
+  8 | 0
+  rows 8
+>>> ffd91c5f s1 SELECT g FROM t GROUP BY g HAVING (g, 1 / 3) IN (SELECT g, n / k FROM r) ORDER BY g
+# g long(11) charset 63 num from test.t
+  = g
+  1
+  rows 1
+>>> c7b15b5c s1 SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r) OR id = 7 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  7
+  8
+  rows 4
+>>> 585264ef s1 SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r WHERE r.id > t.id) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  rows 1
+>>> 2cd1c57d s1 SELECT id FROM t WHERE (b, 1 / 3) IN (SELECT DISTINCT s, n / k FROM r) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  8
+  rows 3
+>>> 686f449e s1 UPDATE t SET c = 'found' WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r)
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> df5c9f28 s1 SELECT id, c FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# c var_string(40) charset 255 from test.t
+  = id | c
+  1 | found
+  2 | found
+  3 | á
+  4 | b
+  5 | B
+  6 | c
+  7 | found
+  8 | found
+  rows 8
+>>> 8293a019 s1 DELETE FROM t WHERE (g, 1 / 3) NOT IN (SELECT g, n / k FROM r)
+  ok 4
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  7
+  8
+  rows 4
+>>> fb7dd848 s1 DELETE FROM t WHERE b NOT IN (SELECT DISTINCT s FROM r)
+  ok 0
+>>> 734b2342 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  7
+  8
+  rows 4
+>>> a1fb817c s1 DROP VIEW v
+  ok 0
+>>> 890267cc s1 DROP TABLE t, r, u
+  ok 0

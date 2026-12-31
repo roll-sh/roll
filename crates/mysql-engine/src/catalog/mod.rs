@@ -16,6 +16,44 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// How a row's keys and its partition are made of its values: the weights of the collations, how a value is made into a key, the
+/// words of a FULLTEXT index, what the expressions of functional indexes and partitions answer. An index made by others doesn't find
+/// its rows, so one that a newer release made isn't touched here. If they change, a release first has to know the new ones, and one
+/// that has lower ones has to be built anew before it is used (docs/databases/README.md, "What a release may write").
+///
+/// Whoever raises this: CREATE TABLE … LIKE and an ALTER that copies the rows take the definition over, with the rules of the old
+/// keys, and make new ones. They have to set [`rules_now`] then, as those do that make an index or divide a table.
+pub const RULES: u32 = 1;
+
+/// What the definition says of keys that are made now. (Of the first rules nothing.)
+pub fn rules_now() -> Option<u32> {
+    Some(RULES).filter(|r| *r > 1)
+}
+
+/// What is kept as JSON in the store.
+pub trait Definition: serde::de::DeserializeOwned {
+    /// The highest [`RULES`] that keys were made by which this describes.
+    fn rules(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl Definition for Relation {
+    fn rules(&self) -> Option<u32> {
+        let Relation::Table(t) = self else { return None };
+        t.indexes.iter().map(|i| i.rules).chain(t.partitioning.iter().map(|p| p.rules)).max().flatten()
+    }
+}
+
+impl Definition for Schema {}
+impl Definition for Stats {}
+impl Definition for Routine {}
+impl Definition for Event {}
+impl Definition for crate::names::Name {}
+/// A temporary table that somebody made, and an index that isn't finished: what a crash leaves is dropped by these.
+impl Definition for u32 {}
+impl Definition for (u32, u32) {}
+
 /// `CREATE DATABASE`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Schema {
@@ -165,6 +203,9 @@ pub struct Index {
     /// `WITH PARSER ngram`, of a FULLTEXT index.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ngram: bool,
+    /// The rules its keys were made by, which is [`RULES`] when it's made. Nothing writes them yet: none is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

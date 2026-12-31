@@ -1,0 +1,12 @@
+logins.db_id TEXT KEY
+logins.name TEXT KEY
+logins.host TEXT KEY
+logins.id INTEGER NOT NULL
+logins.access TEXT
+logins.inherited INTEGER NOT NULL
+logins.verifier TEXT
+logins.locked INTEGER NOT NULL
+logins.require_tls INTEGER NOT NULL
+logins.max_connections INTEGER NOT NULL
+logins.created_ms INTEGER NOT NULL
+logins.password_ms INTEGER NOT NULL

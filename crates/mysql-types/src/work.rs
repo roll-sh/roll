@@ -12,6 +12,7 @@
 use crate::error::Result;
 use crate::json::Doc;
 use crate::value::Value;
+use crate::held_text::{BLOCK, Text};
 use bytes::Bytes;
 use std::fmt;
 use std::sync::Arc;
@@ -183,9 +184,16 @@ impl Work {
 
     /// The function is done: its result holds what it takes, and the rest goes back. One that is a part
     /// of an argument holds nothing more: they share their bytes.
-    pub fn done(&mut self, v: Value, args: &[Value]) -> Result<Value> {
+    pub fn done(&mut self, mut v: Value, args: &[Value]) -> Result<Value> {
+        // A little of something large that the function made on the way, or was given: that goes with it.
+        if let Value::Bytes(b) = &mut v
+            && b.len() < LARGE
+            && b.holds() > BLOCK
+        {
+            b.keep();
+        }
         let large = match &v {
-            Value::Bytes(b) => b.len() >= LARGE,
+            Value::Bytes(b) => b.holds() >= LARGE,
             v => matches!(v, Value::Json(_)),
         };
         if !large && self.result.is_empty() {
@@ -197,9 +205,8 @@ impl Work {
         }
         held.host = self.host.clone();
         Ok(match v {
-            Value::Bytes(b) if b.len() >= LARGE && !args.iter().any(|a| matches!(a, Value::Bytes(a) if shares(a, &b))) => {
-                held.is(b.len())?;
-                Value::Bytes(Bytes::from_owner(Kept { bytes: b, _held: held }))
+            Value::Bytes(b) if b.holds() >= LARGE && !args.iter().any(|a| matches!(a, Value::Bytes(a) if shares(a, &b))) => {
+                Value::Bytes(counted(b, held)?)
             }
             Value::Json(mut d) => {
                 // (One that others have too is counted already.)
@@ -217,14 +224,20 @@ impl Work {
     }
 
     /// A text that was made of another, counted from here on.
-    pub fn keep(&self, b: Bytes, mut held: Held) -> Result<Bytes> {
-        if self.host.is_none() || b.len() < LARGE {
+    pub fn keep(&self, b: Text, mut held: Held) -> Result<Text> {
+        if self.host.is_none() || b.holds() < LARGE {
             return Ok(b);
         }
         held.host = self.host.clone();
-        held.is(b.len())?;
-        Ok(Bytes::from_owner(Kept { bytes: b, _held: held }))
+        counted(b, held)
     }
+}
+
+/// `b` with what is counted for it: all that it keeps, until the last copy of it is gone.
+fn counted(b: Text, mut held: Held) -> Result<Text> {
+    let size = b.holds();
+    held.is(size)?;
+    Ok(b.with(|bytes| Kept { bytes, _held: held }))
 }
 
 /// Is `part` in `whole`'s buffer?

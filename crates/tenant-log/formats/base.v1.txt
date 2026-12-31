@@ -1,0 +1,1 @@
+{"state":{"format":1,"level0":[]},"covered":5,"refs":["dblog/t/mysql/my-1/o/table-1-2-3","dblog/t/mysql/my-0/o/large-1-2-3"],"sizes":[[4096,0],[100,1]]}

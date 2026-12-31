@@ -7,7 +7,7 @@
 //! levels 1..          one run each, about ten times the one before
 //! ```
 
-use crate::codec::{Large, Reader, Value, intact, put_bytes, put_uvarint, seal_to, unseal};
+use crate::codec::{FORMAT, Large, Reader, Value, intact, known, newer, put_bytes, put_uvarint, seal_to, unseal};
 use crate::cache::Cache;
 use crate::mem::Mem;
 use crate::merge::*;
@@ -19,6 +19,7 @@ use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tenant_log::Newer;
 
 /// The first deep level gets as large as this many tables.
 const LEVEL_TABLES: u64 = 8;
@@ -58,16 +59,17 @@ pub struct Tree {
     pub claimed: Arc<HashMap<u64, Arc<Table>>>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Manifest {
-    format: u32,
-    level0: Vec<Vec<TableRef>>,
-    levels: Vec<Vec<TableRef>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    drops: Vec<Dropped>,
-}
+const STATE: &str = "the manifest of a database's tables";
 
-const FORMAT: u32 = 1;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub format: u32,
+    pub level0: Vec<Vec<TableRef>>,
+    pub levels: Vec<Vec<TableRef>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drops: Vec<Dropped>,
+}
 
 impl Dropped {
     /// The table holds nothing that this doesn't hide.
@@ -116,9 +118,12 @@ impl Levels {
         if state.is_null() {
             return Ok(Self { covered, ..Self::default() });
         }
-        let m: Manifest = serde_json::from_value(state.clone()).context("the database's manifest")?;
+        // (First: a newer one may have anything beside it.)
+        let format = state.get("format").and_then(serde_json::Value::as_u64).map(|f| f.try_into().unwrap_or(u32::MAX));
+        Newer::check(STATE, format, FORMAT)?;
+        let m: Manifest = known(STATE, serde_json::from_value(state.clone()))?;
         if m.format != FORMAT {
-            bail!("the database's format {} isn't known here", m.format);
+            bail!("{STATE} has format {}", m.format);
         }
         let run = |r: Vec<TableRef>| Arc::new(r.into_iter().map(|t| Table::new(cache, t, None)).collect::<Vec<_>>());
         Ok(Self { level0: m.level0.into_iter().map(run).collect(), deep: m.levels.into_iter().map(run).collect(), covered, drops: m.drops, change: 0 })
@@ -634,7 +639,9 @@ impl Commit {
         while r.left() > 0 {
             match r.u8()? {
                 DROP => c.drops.push((r.bytes()?, r.bytes()?)),
-                TABLES => c.tables = serde_json::from_slice(&r.bytes()?)?,
+                TABLES => c.tables = known("a commit's tables", serde_json::from_slice(&r.bytes()?))?,
+                // (Before anything of it is read: it may have another form.)
+                kind if kind > 2 => return Err(newer(format!("a record of kind {kind} in the log")).into()),
                 kind => {
                     let key = r.bytes()?;
                     let payload = if kind == Value::Delete.kind() { Bytes::new() } else { r.bytes()? };
@@ -643,5 +650,62 @@ impl Commit {
             }
         }
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tenant_log::{is_damage, is_newer};
+
+    /// What this release writes it reads, and what a newer one adds to it, wherever it does, is refused as that: not passed over, and
+    /// no damage. (A rollback, or a node that is still the older one, meets it.)
+    #[tokio::test]
+    async fn what_a_newer_release_adds_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().into())).unwrap();
+        let cache = Cache::new(objects, 1 << 20, None, None).unwrap();
+        let state = json!({
+            "format": 1,
+            "level0": [[{ "object": "o", "size": 9, "index_at": 4, "index_raw": 5, "rows": 1, "first": "YQ", "last": "Yg", "versions": [1, 2], "large": { "l": { "used": 1, "size": 2 } } }]],
+            "levels": [],
+            "drops": [{ "from": "YQ", "to": "Yg", "version": 3 }]
+        });
+        let load = |s: &serde_json::Value| Levels::load(s, 0, &cache);
+        assert_eq!(load(&state).unwrap().tables().count(), 1);
+        for at in ["", "/level0/0/0", "/level0/0/0/large/l", "/drops/0"] {
+            let mut s = state.clone();
+            s.pointer_mut(at).unwrap()["more"] = json!(0);
+            let e = load(&s).err().unwrap_or_else(|| panic!("{at}: passed over"));
+            assert!(is_newer(&e) && !is_damage(&e), "{at}: {e:#}");
+        }
+        // Whatever else is there.
+        let e = load(&json!({ "format": 7, "tables": "elsewhere" })).err().unwrap();
+        assert!(is_newer(&e) && format!("{e:#}").contains("version is 7"), "{e:#}");
+        // Not everything that can't be read is newer.
+        assert!(is_damage(&load(&json!({ "format": 1, "level0": [] })).err().unwrap()));
+
+        let large = Value::Large(Large { local: None, object: "l".into(), offset: 1, stored: 2, raw: 3 });
+        let tables = vec![serde_json::from_value(state["level0"][0][0].clone()).unwrap()];
+        let c = Commit { rows: vec![("a".into(), Value::Put("b".into())), ("c".into(), large.clone()), ("d".into(), Value::Delete)], drops: vec![("e".into(), "f".into())], tables };
+        let frame: Bytes = c.pieces().unwrap().concat().into();
+        assert_eq!(Commit::decode(&frame).unwrap().rows, c.rows);
+        let record = |kind: u8, parts: &[&[u8]]| {
+            let mut out = vec![kind];
+            parts.iter().for_each(|p| put_bytes(&mut out, p));
+            out
+        };
+        let mut table = state["level0"][0][0].clone();
+        table["more"] = json!(0);
+        for (what, more) in [
+            ("a kind of record", vec![18, 255]),
+            ("a field of a table", record(TABLES, &[json!([table]).to_string().as_bytes()])),
+            ("more behind a large value's place", record(1, &[b"g", &[&large.payload()[..], b"!"].concat()])),
+        ] {
+            let e = Commit::decode(&[&frame[..], &more].concat().into()).err().unwrap_or_else(|| panic!("{what}: passed over"));
+            assert!(is_newer(&e) && !is_damage(&e), "{what}: {e:#}");
+        }
+        assert!(is_damage(&Commit::decode(&frame.slice(..frame.len() - 1)).err().unwrap()));
     }
 }

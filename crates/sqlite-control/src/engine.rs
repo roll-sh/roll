@@ -412,6 +412,7 @@ fn stored(e: sqlite_store::Error) -> Error {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
         E::Unknown => Error::Uncertain(e.to_string()),
         E::Fenced | E::Closed | E::Busy => Error::Busy("the database is moving to another node; try again".into()),
+        E::Storage(why) if tenant_log::is_newer(&why) => tenant_control::newer(&why),
         e => Error::Internal(e.into()),
     }
 }

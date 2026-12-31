@@ -18,6 +18,8 @@
 
 mod conn;
 pub mod engine;
+#[cfg(test)]
+mod formats;
 mod io;
 mod local;
 mod login;
@@ -36,10 +38,10 @@ pub use engine::{Database, Engine, Field, Prepared, Sent, Session, Settings, Sql
 pub use io::{Io, Stream};
 pub use local::{LocalUsers, managed_login};
 pub use login::identify;
-pub use mysql::{Directories, Mysql, Served};
+pub use mysql::{Directories, Mysql, Served, fits};
 pub use node::{Catalog, Config, Known, Lease, Node, OpenError, Owner, Refused, Tenure, prepare_socket, tls_acceptor};
 pub use peers::{Asleep, Connections};
 pub use results::{Gone, Results};
 pub use resume::Resume;
-pub use socket::{Heard, Link, Socket, has_closed};
+pub use socket::{Heard, Link, Socket, has_closed, has_unread};
 pub use told::{Told, told_so_far};

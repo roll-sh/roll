@@ -1,0 +1,1 @@
+{"rows":5,"sampled":4,"distinct":{"1":[2.0,2.5]}}

@@ -11,7 +11,8 @@
 //! taken over from the log's writer. An entry without frames says that the tenant's manifest is about
 //! to name this log. Notes tell garbage collection what changed.
 
-use crate::{Frame, Lsn};
+use crate::manifest::{Versioned, known};
+use crate::{Frame, Lsn, Newer};
 use anyhow::{Context, bail, ensure};
 use bytes::{Buf, BufMut, Bytes};
 use pg_storage::Objects;
@@ -21,6 +22,8 @@ use std::sync::Arc;
 
 /// Read of a segment at first: its header, and all of a small one.
 const HEAD: u64 = 64 << 10;
+/// Its last character is the version. Fences keep this one for ever, whatever else gets another: a fence has to stop owners of every
+/// release there was (docs/databases/README.md, "What a release may write"). Their two fields stay as they are too, also in an index.
 const MAGIC: &[u8; 4] = b"TLS1";
 /// Small tenants share a chunk until it holds this much.
 const CHUNK: usize = 64 << 10;
@@ -131,6 +134,9 @@ pub struct Header {
 /// it was written are left out: nothing of theirs is in the log any more.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Index {
+    /// [`crate::manifest::KNOWS`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
     pub entries: Vec<(u64, Entry)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<(u64, Fence)>,
@@ -183,6 +189,17 @@ pub fn unpack(packed: &[u8], limit: u64) -> anyhow::Result<Vec<u8>> {
 
 pub fn pack_json(v: &impl Serialize) -> anyhow::Result<Bytes> {
     Ok(pack(&serde_json::to_vec(v)?)?.into())
+}
+
+impl Versioned for Index {
+    fn version(&self) -> Option<u32> {
+        self.v
+    }
+}
+
+/// An index, whose bytes these are.
+pub fn unpack_index(packed: &[u8]) -> anyhow::Result<Index> {
+    known(|| "an index of the log".into(), &unpack(packed, MAX_JSON)?)
 }
 
 pub fn unpack_json<T: for<'a> Deserialize<'a>>(packed: &[u8]) -> anyhow::Result<T> {
@@ -253,6 +270,9 @@ pub fn encode(batches: &[Batch], notes: &[Note]) -> anyhow::Result<(Bytes, Vec<E
 /// The header at the start of a segment, its offsets made absolute, or how many of the segment's
 /// bytes are needed to read it.
 pub fn decode_header(data: &[u8]) -> anyhow::Result<Result<Header, u64>> {
+    if let [b'T', b'L', b'S', v @ b'2'..=b'9', ..] = data {
+        Newer::check("a segment of the log", Some(u32::from(v - b'0')), 1)?;
+    }
     if data.len() < 8 || &data[..4] != MAGIC {
         bail!("not a segment of the log");
     }

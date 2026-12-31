@@ -243,7 +243,7 @@ impl Session {
         s.take_roles(asleep.roles);
         s.me.database(asleep.database.as_deref());
         s.counts = asleep.counts;
-        s.vars = Vars::from_stored(asleep.variables);
+        s.vars = Vars::from_stored(asleep.variables)?;
         s.database = asleep.database;
         s.user_vars = UserVars::wake(asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect(), s.killer.room(&s.engine));
         for (id, name, text) in asleep.prepared {
@@ -1069,6 +1069,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.programs.nested.is_none() {
             self.engine.processes.leave(&self.me);
+            // (What is left knows the killer itself.)
+            self.killer.left().clear();
         }
     }
 }

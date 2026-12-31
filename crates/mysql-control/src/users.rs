@@ -11,7 +11,7 @@ use code_sql::{OptionalExtension, Row, now_ms, params};
 use mysql_engine::{Directory, LoginRecord, Managed, ROLL, Verifier};
 use mysql_types::Error as SqlError;
 use serde::{Deserialize, Serialize};
-use tenant_control::{Catalog, Database, Error, Result};
+use tenant_control::{Catalog, Error, Result};
 
 /// Of one database, made through the API.
 pub const MAX_USERS: i64 = 100;
@@ -60,7 +60,7 @@ pub struct NewUser {
 
 /// `id` of one made through the API is when it was made. An `inherited` one is a branch's parent's: a view it
 /// made is still read as that user, and nobody logs in as it.
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS logins (
   db_id TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL, id INTEGER NOT NULL, access TEXT,
   inherited INTEGER NOT NULL, verifier TEXT, locked INTEGER NOT NULL, require_tls INTEGER NOT NULL,
@@ -74,7 +74,7 @@ const COLS: &str = "name, host, access, verifier IS NOT NULL AND locked = 0, cre
 
 /// An API's password is 170 random bits: a plain hash of it can't be guessed back. (One given in SQL has to
 /// be worth trying: mysql-engine's `access/password.rs`.)
-fn verifier(password: &str) -> String {
+pub(crate) fn verifier(password: &str) -> String {
     use roll_crypto::sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(Sha256::digest(password.as_bytes())))
 }
@@ -246,15 +246,22 @@ impl Users {
     /// Everything that may let `user` into database `db`, one for each host; [`LoginRecord::choose`] picks by
     /// where the client is. `None`: the database isn't there or is deleted. Asked on every connection, never
     /// remembered.
-    pub fn records(&self, db: &str, user: &str) -> Result<Option<(Database, Vec<LoginRecord>)>> {
-        let Some(database) = self.catalog.find(db)?.filter(|d| d.deleted_ms.is_none()) else { return Ok(None) };
-        let sql = "SELECT id, name, host, verifier, locked, require_tls, max_connections, access FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 0";
-        let records = self.catalog.sql().query(sql, [db, user], |r| {
+    ///
+    /// One question, which looks for both and has a row at least, whatever there is: the time of a refusal is to say little of whether there
+    /// is such a database. (Some 10 µs less where there is none, of 340: mysql-control's `how_long_a_refusal_takes`.)
+    pub fn records(&self, db: &str, user: &str) -> Result<Option<Vec<LoginRecord>>> {
+        let sql = "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access, d.id FROM (SELECT 1 AS one) one
+                   LEFT JOIN databases d ON d.id = ?1 AND d.deleted_ms IS NULL
+                   LEFT JOIN logins l ON l.db_id = ?1 AND l.name = ?2 AND l.inherited = 0";
+        // Each row: whether the database is there, and a login. (One that was deleted still has its logins.)
+        let found = self.catalog.sql().query(sql, [db, user], |r| {
+            let there = r.get::<_, Option<String>>(8)?.is_some();
+            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok((there, None)) };
             // (One that can't be read lets nobody in.)
             let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
-            Ok(LoginRecord { id: r.get::<_, i64>(0)? as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })
+            Ok((there, Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })))
         })?;
-        Ok(Some((database, records)))
+        Ok(found.iter().any(|f| f.0).then(|| found.into_iter().filter_map(|f| f.1).collect()))
     }
 
     /// What access a user of the API has, by when it was made; `None` for any other.

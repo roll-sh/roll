@@ -31,6 +31,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+kept-formats.workspace = true
 thread-heap.workspace = true
 object_store.workspace = true
 pg-storage = { path = "../pg-storage" }

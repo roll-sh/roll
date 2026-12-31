@@ -28,6 +28,7 @@ xxhash-rust.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+kept-formats.workspace = true
 async-trait.workspace = true
 libc.workspace = true
 object_store.workspace = true

@@ -32,6 +32,8 @@ mod error;
 mod exec;
 mod explain;
 mod family;
+#[cfg(test)]
+mod formats;
 mod fulltext;
 mod info;
 mod json;

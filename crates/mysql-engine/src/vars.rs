@@ -358,10 +358,22 @@ pub struct Vars {
     settled: OnceLock<(Env, Mode)>,
 }
 
+/// The names a session may have changed, and the values of those that have a list of them.
+#[cfg(test)]
+pub fn a_session_may_set() -> Vec<String> {
+    let its = |v: &&Var| matches!(v.scope, Both | Session) && !matches!(v.kind, Fixed | Taken);
+    VARS.iter().filter(its).map(|v| match v.kind {
+        One(values) => format!("{}: {}", v.name, values.join(" ")),
+        _ => v.name.into(),
+    }).collect()
+}
+
 impl Vars {
-    /// What went to sleep. Names a later release hasn't got are left out.
-    pub fn from_stored(stored: BTreeMap<String, Option<String>>) -> Vars {
-        Vars { settled: OnceLock::new(), changed: stored.into_iter().filter_map(|(n, v)| Some((if n == RESULTS { RESULTS } else { find(&n).ok()?.name }, v))).collect() }
+    /// What went to sleep. 1193 for a name that this release hasn't got: the session would go on without it.
+    pub fn from_stored(stored: BTreeMap<String, Option<String>>) -> Result<Vars> {
+        let name = |n: &str| if n == RESULTS { Ok(RESULTS) } else { find(n).map(|v| v.name) };
+        let changed = stored.into_iter().map(|(n, v)| Ok((name(&n)?, v))).collect::<Result<_>>()?;
+        Ok(Vars { settled: OnceLock::new(), changed })
     }
 
     /// The memory they take, about.
@@ -726,7 +738,7 @@ mod tests {
         assert_eq!(code(set(&mut v, "sql_auto_is_null", Value::Int(1))), 1235);
         assert_eq!(set(&mut v, "sql_auto_is_null", Value::Int(0)).unwrap().as_deref(), Some("OFF"));
         // What went to sleep comes back.
-        assert_eq!(Vars::from_stored(v.to_stored()).text("autocommit").unwrap().as_deref(), Some("OFF"));
+        assert_eq!(Vars::from_stored(v.to_stored()).unwrap().text("autocommit").unwrap().as_deref(), Some("OFF"));
     }
 
     #[test]

@@ -4,11 +4,11 @@
 //! pass reads an index when it's new, while something in it is needed, and once more before it goes;
 //! and it holds a few at a time.
 
-use crate::manifest::{self, Manifest, Place, Run, TENANTS, child_key, keys_in, made_ms, manifest_key, now_ms, parse_key};
+use crate::manifest::{self, Manifest, Place, Run, TENANTS, Versioned, child_key, keys_in, made_ms, manifest_key, now_ms, parse_key};
 use crate::ranges::Ranges;
 use crate::segment::{self, Entry, Fence, Index, Note, index_key, segment_key};
 use crate::tuning::{HashMap, HashSet, tuning};
-use crate::{Collected, Error, Kept, Result};
+use crate::{Collected, Error, Kept, Result, for_the_log, is_newer};
 use anyhow::Context;
 use futures::{StreamExt, TryStreamExt};
 use pg_storage::{ObjectVersion, Objects};
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// What the passes know. Swapped by each: of two at a time one gives up before it deletes anything.
-const BOOK: &str = "dblog/gc/book.zst";
+pub(crate) const BOOK: &str = "dblog/gc/book.zst";
 /// It may unpack to this much.
 const MAX_BOOK: u64 = 1 << 30;
 const AT_ONCE: usize = 64;
@@ -27,21 +27,24 @@ const FENCES: i64 = 30;
 
 /// Sorted, so that a pass that changes nothing writes nothing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Book {
-    logs: BTreeMap<String, LogBook>,
+pub(crate) struct Book {
+    /// [`manifest::KNOWS`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+    pub logs: BTreeMap<String, LogBook>,
     /// By tenant: the keys it let go of (without its part), and when.
-    dropped: BTreeMap<String, BTreeMap<String, i64>>,
+    pub dropped: BTreeMap<String, BTreeMap<String, i64>>,
     /// Tenants to look at: when, and whether to list what is stored for them.
-    look: BTreeMap<String, (i64, bool)>,
+    pub look: BTreeMap<String, (i64, bool)>,
     /// What the last pass was about to delete, segments and indexes aside. If it died on the way, the next
     /// one judges these again.
-    doomed: BTreeSet<String>,
+    pub doomed: BTreeSet<String>,
     /// Of whom the last pass said who pays, or couldn't. The next one says it again.
     #[serde(default)]
-    told: BTreeSet<String>,
+    pub told: BTreeSet<String>,
     /// Whose history the pass that last looked at them made shorter. The next one that does says what they store.
     #[serde(default)]
-    shorter: BTreeSet<String>,
+    pub shorter: BTreeSet<String>,
 }
 
 /// What a pass deletes.
@@ -53,28 +56,28 @@ struct Doomed {
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct LogBook {
-    segments: Side,
+pub(crate) struct LogBook {
+    pub segments: Side,
     /// By number of their block, from 1.
-    indexes: Side,
+    pub indexes: Side,
     /// Blocks whose index was deleted, and with it or before all segments in them.
-    gone: Ranges,
+    pub gone: Ranges,
     /// Segments with a fence that no index covers, and when a pass first saw them.
     #[serde(default)]
-    fences: BTreeMap<u64, i64>,
+    pub fences: BTreeMap<u64, i64>,
 }
 
 /// Objects of a log that are there.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Side {
+pub(crate) struct Side {
     /// Their notes are in the book.
-    read: Ranges,
+    pub read: Ranges,
     /// Nobody needs them, by when that was first found.
-    unneeded: BTreeMap<i64, Ranges>,
+    pub unneeded: BTreeMap<i64, Ranges>,
     /// Found so again half a quarantine later. A manifest that names a log is stored within a quarter
     /// after it was decided from which segment on, so nobody will need them any more. They are looked at
     /// once more before they go.
-    settled: BTreeMap<i64, Ranges>,
+    pub settled: BTreeMap<i64, Ranges>,
 }
 
 impl Side {
@@ -125,6 +128,12 @@ impl Side {
     }
 }
 
+impl Versioned for Book {
+    fn version(&self) -> Option<u32> {
+        self.v
+    }
+}
+
 impl Book {
     fn look(&mut self, tenant: &str, at: i64, list: bool) {
         let l = self.look.entry(tenant.into()).or_insert((at, list));
@@ -171,23 +180,54 @@ impl Book {
 #[derive(Default)]
 struct Held {
     /// Their objects, and those of whatever they were branched from.
-    tenants: BTreeMap<String, String>,
-    logs: BTreeMap<String, String>,
+    tenants: BTreeMap<String, Why>,
+    logs: BTreeMap<String, Why>,
+}
+
+#[derive(Clone)]
+struct Why {
+    text: String,
+    /// Nothing is wrong: a newer release wrote it, and one that knows it collects its garbage.
+    newer: bool,
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Why {
+        Why { text, newer: false }
+    }
+}
+
+impl From<anyhow::Error> for Why {
+    fn from(e: anyhow::Error) -> Why {
+        if is_newer(&e) { Why { text: for_the_log(&e), newer: true } } else { format!("it is unreadable: {}", for_the_log(&e)).into() }
+    }
 }
 
 impl Held {
-    fn tenant(&mut self, id: &str, why: String) {
-        if !self.tenants.contains_key(id) {
-            tracing::error!(tenant = id, why, "garbage collection leaves a tenant's objects alone until someone has looked");
-            self.tenants.insert(id.into(), why);
-        }
+    fn tenant(&mut self, id: &str, why: impl Into<Why>) {
+        Self::hold(&mut self.tenants, "tenant", id, why.into());
     }
 
-    fn log(&mut self, log: &str, why: String) {
-        if !self.logs.contains_key(log) {
-            tracing::error!(log, why, "garbage collection leaves a log alone until someone has looked");
-            self.logs.insert(log.into(), why);
+    fn log(&mut self, log: &str, why: impl Into<Why>) {
+        Self::hold(&mut self.logs, "log", log, why.into());
+    }
+
+    /// What is wrong counts more than what is only newer.
+    fn hold(all: &mut BTreeMap<String, Why>, what: &str, of: &str, why: Why) {
+        if all.get(of).is_some_and(|w| !w.newer || why.newer) {
+            return;
         }
+        match why.newer {
+            true => tracing::info!(what, of, why = why.text, "garbage collection leaves something alone that a newer release wrote"),
+            false => tracing::error!(what, of, why = why.text, "garbage collection leaves something alone until someone has looked"),
+        }
+        all.insert(of.into(), why);
+    }
+
+    /// What somebody has to look at, and what is only newer.
+    fn say(&self) -> (Vec<String>, Vec<String>) {
+        let say = |newer: bool| self.tenants.iter().chain(&self.logs).filter(|(_, w)| w.newer == newer).map(|(of, w)| format!("{of}: {}", w.text)).take(100).collect();
+        (say(false), say(true))
     }
 }
 
@@ -217,10 +257,10 @@ impl Manifests<'_> {
         let objects = self.objects;
         let read = futures::stream::iter(new).map(|id| async move { Ok::<_, Error>((objects.get_versioned(&manifest_key(&id)).await?, id)) });
         for (found, id) in read.buffer_unordered(AT_ONCE).try_collect::<Vec<_>>().await? {
-            match found.map(|(raw, v)| (serde_json::from_slice(&raw), v)) {
+            match found.map(|(raw, v)| (manifest::parse(&id, &raw), v)) {
                 None => _ = self.read.insert(id, None),
                 Some((Ok(m), v)) => _ = self.read.insert(id, Some((m, v))),
-                Some((Err(e), _)) => self.held.tenant(&id, format!("its manifest is unreadable: {e}")),
+                Some((Err(e), _)) => self.held.tenant(&id, e.context("its manifest")),
             }
         }
         Ok(())
@@ -394,6 +434,11 @@ struct Reader<'a> {
     bytes: usize,
 }
 
+async fn index(objects: &Objects, log: &str, last: u64) -> anyhow::Result<Index> {
+    let key = index_key(log, last);
+    segment::unpack_index(&objects.get(&key).await?.with_context(|| format!("{key} is missing"))?).with_context(|| format!("{key} can't be read"))
+}
+
 impl Reader<'_> {
     /// What tenants need of the segments these entries and fences are of.
     async fn judge(&mut self, log: &str, entries: &[(u64, Entry)], fences: &[(u64, Fence)], needs: &mut Needs) -> Result<()> {
@@ -404,13 +449,13 @@ impl Reader<'_> {
         let mut read = read.buffer_unordered(AT_ONCE);
         while let Some(r) = read.next().await {
             let (raw, id) = r?;
-            let named = match raw.map(|raw| serde_json::from_slice::<Manifest>(&raw)) {
+            let named = match raw.map(|raw| manifest::parse(&id, &raw)) {
                 Some(Ok(m)) => Some(Named {
                     segments: m.pieces.iter().filter_map(|p| if let Place::Segment { log, seq, .. } = &p.place { Some((log.clone(), *seq)) } else { None }).collect(),
                     run: m.run,
                 }),
                 Some(Err(e)) => {
-                    self.held.tenant(&id, format!("its manifest is unreadable: {e}"));
+                    self.held.tenant(&id, e.context("its manifest"));
                     None
                 }
                 None => None,
@@ -418,10 +463,12 @@ impl Reader<'_> {
             self.named.insert(id, named);
         }
         drop(read);
-        if !self.held.tenants.is_empty()
-            && let Some(id) = entries.iter().map(|e| &e.1.tenant).chain(fences.iter().map(|f| &f.1.tenant)).find(|t| self.held.tenants.contains_key(*t))
-        {
-            self.held.log(log, format!("{id} is in it, and can't say what it needs"));
+        if !self.held.tenants.is_empty() {
+            let of = entries.iter().map(|e| &e.1.tenant).chain(fences.iter().map(|f| &f.1.tenant));
+            if let Some((id, why)) = of.filter_map(|t| self.held.tenants.get_key_value(t)).min_by_key(|(_, why)| why.newer) {
+                let why = Why { text: format!("{id} is in it, and can't say what it needs"), newer: why.newer };
+                self.held.log(log, why);
+            }
         }
         let run = |id: &String| self.named[id].as_ref().and_then(|n| n.run.as_ref()).filter(|r| r.log == log);
         for r in entries.iter().map(|e| &e.1.tenant).chain(fences.iter().map(|f| &f.1.tenant)).filter_map(run) {
@@ -475,9 +522,21 @@ impl Reader<'_> {
         let mut needs = Needs::default();
         let touches = |r: &Ranges, b: u64| r.next(of_block(b).0).is_some_and(|s| s <= of_block(b).1);
         let read: Vec<u64> = indexes.iter().filter(|b| !mine.indexes.read.contains(*b) || touches(&open, *b)).collect();
-        let mut read = futures::stream::iter(read).map(|b| async move { anyhow::Ok((b, manifest::get_json::<Index>(objects, &index_key(log, b * block)).await?)) }).buffered(4);
+        let mut read = futures::stream::iter(read).map(|b| async move { anyhow::Ok((b, index(objects, log, b * block).await)) }).buffered(4);
         while let Some(r) = read.next().await {
             let (b, index) = r?;
+            let index = match index {
+                Ok(index) => index,
+                // What it says of this log can't be told here. The others' garbage goes all the same. (Its notes may say that a key was
+                // let go of later than is known here. Whoever let go of it has a newer manifest too, and that keeps the key:
+                // `manifest::KNOWS`.)
+                Err(e) if is_newer(&e) => {
+                    self.held.log(log, e);
+                    book.logs.insert(log.into(), mine);
+                    return Ok(Default::default());
+                }
+                Err(e) => return Err(e.into()),
+            };
             self.judge(log, &index.entries, &index.fences, &mut needs).await?;
             if !mine.indexes.read.contains(b) && self.room() {
                 self.bytes += book.take(index.notes, quarantine);
@@ -491,9 +550,18 @@ impl Reader<'_> {
         }
         drop(read);
         let read: Vec<u64> = bare.iter().collect();
-        let mut read = futures::stream::iter(read).map(|seq| async move { anyhow::Ok((seq, segment::read_header(objects, &segment_key(log, seq)).await?.0)) }).buffer_unordered(AT_ONCE);
+        let mut read = futures::stream::iter(read).map(|seq| async move { anyhow::Ok((seq, segment::read_header(objects, &segment_key(log, seq)).await)) }).buffer_unordered(AT_ONCE);
         while let Some(r) = read.next().await {
             let (seq, header) = r?;
+            let header = match header {
+                Ok(header) => header.0,
+                Err(e) if is_newer(&e) => {
+                    self.held.log(log, e);
+                    book.logs.insert(log.into(), mine);
+                    return Ok(Default::default());
+                }
+                Err(e) => return Err(e.into()),
+            };
             let entries: Vec<_> = header.entries.into_iter().map(|e| (seq, e)).collect();
             let fences: Vec<_> = header.fences.into_iter().map(|f| (seq, f)).collect();
             self.judge(log, &entries, &fences, &mut needs).await?;
@@ -561,7 +629,15 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     let quarantine = quarantine.as_millis() as i64;
     let old = now - quarantine;
     let (before, version) = match objects.get_versioned(BOOK).await? {
-        Some((raw, v)) => (serde_json::from_slice::<Book>(&segment::unpack(&raw, MAX_BOOK)?).context("the book of garbage collection")?, Some(v)),
+        Some((raw, v)) => match manifest::known::<Book>(|| "the book of garbage collection".into(), &segment::unpack(&raw, MAX_BOOK)?) {
+            Ok(book) => (book, Some(v)),
+            // It says what may go and since when. Without it nothing goes, until a node that knows it has the turn.
+            Err(e) if is_newer(&e) => {
+                tracing::info!(why = format!("{e:#}"), "no garbage is collected here");
+                return Ok(Collected { newer: vec![format!("{e:#}")], next_ms: Some(now), blind: true, ..Default::default() });
+            }
+            Err(e) => return Err(e.context("the book of garbage collection").into()),
+        },
         None => Default::default(),
     };
     let mut book = before.clone();
@@ -691,7 +767,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
                 rest.extend(m.parent.as_ref().map(|p| child_key(p, &id)));
                 again.push(id.clone());
                 again.extend(m.parent);
-                removed.push((rest, manifest_key(&id)));
+                removed.push((id.clone(), rest, manifest_key(&id)));
             }
             continue;
         }
@@ -770,13 +846,13 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     }
     let (unsure, paid): (Vec<Kept>, Vec<Kept>) = paid.into_iter().partition(|k| kept.contains(&k.of));
     book.told.extend(unsure.into_iter().map(|k| k.of));
-    removed.retain(|(_, manifest)| !of(manifest));
+    removed.retain(|(_, _, manifest)| !of(manifest));
     shorter.retain(|(id, ..)| !kept.contains(id));
     for id in manifests.held.tenants.keys() {
         book.look(id, now, true);
     }
     let held = manifests.held;
-    let held: Vec<String> = held.tenants.iter().chain(&held.logs).map(|(of, why)| format!("{of}: {why}")).take(100).collect();
+    let (held, newer) = held.say();
 
     // First what is known, then what follows from it.
     book.doomed = doomed.keys.difference(&repeated).cloned().collect();
@@ -795,16 +871,16 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         }
     }
     doomed.delete(objects).await?;
-    for (rest, manifest) in removed {
+    for (id, rest, manifest) in removed {
         // Another pass may have been faster, and the name be in use again.
-        let still = objects.get(&manifest).await?.is_some_and(|raw| serde_json::from_slice::<Manifest>(&raw).is_ok_and(|m| m.deleted_ms.is_some()));
+        let still = objects.get(&manifest).await?.is_some_and(|raw| manifest::parse(&id, &raw).is_ok_and(|m| m.deleted_ms.is_some()));
         if !still {
             continue;
         }
         objects.delete_all(rest.into_iter()).await?;
         objects.delete(&manifest).await?;
     }
-    Ok(Collected { gone, next_ms, held, kept: paid, shorter: stores })
+    Ok(Collected { gone, next_ms, held, newer, blind: false, kept: paid, shorter: stores })
 }
 
 impl Doomed {

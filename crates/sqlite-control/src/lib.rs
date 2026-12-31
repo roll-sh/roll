@@ -6,6 +6,8 @@
 pub mod api;
 pub mod data;
 pub mod engine;
+#[cfg(test)]
+mod formats;
 pub mod tokens;
 
 use engine::Engine;

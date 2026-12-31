@@ -3,7 +3,7 @@
 use crate::room::{self, Counted};
 use crate::split::Splitter;
 use crate::stream::both;
-use crate::{BASE64, Config, Door, Refused, S, out};
+use crate::{BASE64, Config, Door, Refused, S, Server, out};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -13,7 +13,7 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
 use serde_json::value::RawValue;
-use sqlite_worker::{Answer, Bounds, Column, Conn, Db, Error, SqlError, Value};
+use sqlite_worker::{Answer, Bounds, Column, Conn, Db, Error, Hold, SqlError, Value, Who};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -259,6 +259,14 @@ pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, 
         c.settle().await.map_err(Refused::from)?;
     }
     Ok(QueryAnswer { results: answer?, ms: (start.elapsed().as_secs_f64() * 1e6).round() / 1e3 })
+}
+
+impl Server {
+    /// A query's body that came in elsewhere on this node, read. What it becomes is counted until the hold goes.
+    pub fn read_query(&self, who: &Who, body: &[u8]) -> Result<(Query, Option<Hold>), Refused> {
+        let held = self.memory.take(who, body.len())?;
+        room::within(Some(held), || Query::read(body))
+    }
 }
 
 /// Whether SQL is one of the statements that make a transaction or keep what it did. (ROLLBACK keeps nothing.)

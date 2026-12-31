@@ -5,7 +5,7 @@ use crate::plan::{Origin, Output};
 use mysql_parser::print::{self, Style};
 use mysql_parser::ast::{self, ColumnDefault, IndexKey, IntSize, Literal, TableElement, TableOption, TypeKind};
 use mysql_types::types::NOT_FIXED;
-use mysql_types::{Collation, Env, Error, Kind, Result, Type, Value, cast, value};
+use mysql_types::{Collation, Env, Error, Kind, Result, Text, Type, Value, cast, value};
 
 /// Columns and indexes a table may have, as InnoDB does.
 const MAX_COLUMNS: usize = 1017;
@@ -121,6 +121,10 @@ fn answered(o: &Output, id: u32, no_zero_date: bool) -> Column {
     }
     match ty.kind {
         Kind::Null => ty = Type::varchar(0, Collation::BINARY),
+        // (A column's length, not a calculated one's: how its text is written depends on that.)
+        Kind::Float | Kind::Double if ty.scale == NOT_FIXED => ty.length = Type::new(ty.kind).length,
+        // (It takes what its name says, however little the query's own values may have.)
+        Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => ty.length = Type::new(ty.kind).length,
         // What is no longer than an INT is one.
         Kind::BigInt => {
             let most = match o.origin {
@@ -533,9 +537,9 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
                 Some(c) => Collation::default_of(crate::typing::charset(&c.name)?),
                 None => env.collation,
             };
-            (Value::Bytes(value.clone()), Type::varchar(c.charset().chars(value) as u32, c))
+            (Value::Bytes(Text::whole(value.clone())), Type::varchar(c.charset().chars(value) as u32, c))
         }
-        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::Bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
+        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::Bytes(Text::whole(value.clone())), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
         Literal::Temporal { value, .. } => (Value::bytes(value.clone()), Type::varchar(value.len() as u32, Collation::DEFAULT)),
     })
 }
@@ -824,6 +828,7 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
         invisible: d.options.visible == Some(false),
         implicit: false,
         ngram,
+        rules: crate::catalog::rules_now(),
         comment: d.options.comment.as_ref().map_or(String::new(), |c| String::from_utf8_lossy(c).into()),
         using_written: d.options.using.is_some(),
     });
@@ -901,7 +906,7 @@ pub fn cluster(t: &mut Table) {
         Some(at) => t.indexes.remove(at),
         None => {
             t.next_index += 1;
-            Index { id: t.next_index - 1, name: "GEN_CLUST_INDEX".into(), kind: IndexKind::Hidden, parts: vec![], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false }
+            Index { id: t.next_index - 1, name: "GEN_CLUST_INDEX".into(), kind: IndexKind::Hidden, parts: vec![], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false, rules: crate::catalog::rules_now() }
         }
     };
     t.indexes.insert(0, first);
