@@ -842,4 +842,62 @@ mod tests {
         *says.0.lock().unwrap() = Ok(LetIn::No);
         assert!(lasts(open(Method::POST).await).await < Duration::from_secs(66));
     }
+
+    /// What people work in goes on for an hour after it was opened when the token only ran out, and
+    /// for ten minutes while nobody can say; what was taken away ends it as anything else, said
+    /// once. An event stream says why at its end, after whatever was cut in the middle; one that
+    /// ends by itself says nothing more.
+    #[tokio::test(start_paused = true)]
+    async fn what_people_work_in_is_cut_only_for_what_was_taken_away() {
+        struct Works(Mutex<Result<LetIn, String>>, AtomicU32);
+        impl StillIn for Works {
+            fn still_in<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Said<'a>, String>> {
+                let answer = self.0.lock().unwrap().clone();
+                Box::pin(async move { answer.map(Said::Answer) })
+            }
+            fn lasts(&self, q: &Question) -> bool {
+                q.route.ends_with("log")
+            }
+            fn last_words(&self, q: &Question, why: &str) -> Option<String> {
+                self.lasts(q).then(|| format!("\n\ndata: {why}\n\n"))
+            }
+            fn cut(&self, _: &Question) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let works = Arc::new(Works(Mutex::new(Ok(LetIn::Yes)), AtomicU32::new(0)));
+        let follow = || async {
+            let lines = futures::stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Ok::<_, Infallible>("data: a li"), ()))
+            });
+            ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(lines))
+        };
+        let short = || async { ([(header::CONTENT_TYPE, "text/event-stream")], "data: all of it\n\n") };
+        let api = Router::new().route("/v1/{id}/log", any(follow)).route("/v1/{id}/page", any(follow)).route("/v1/short/log", any(short));
+        let api = api.layer(axum::middleware::from_fn_with_state(Stays::new(works.clone(), EVERY), watch));
+        // How many minutes it lasts, and the last it says.
+        let lasts = async |path: &str| {
+            let began = Instant::now();
+            let body = api.clone().oneshot(ask(Method::GET, path, ada())).await.unwrap().into_body();
+            let text = timeout(Duration::from_secs(3 * 3600), axum::body::to_bytes(body, 1 << 20)).await.map_or(String::new(), |b| String::from_utf8(b.unwrap().to_vec()).unwrap());
+            (began.elapsed().as_secs() / 60, text.rsplit("data: a li").next().unwrap().to_string())
+        };
+        let say = |answer: Result<LetIn, String>| *works.0.lock().unwrap() = answer;
+
+        assert_eq!(lasts("/v1/short/log").await.1, "data: all of it\n\n");
+        say(Ok(LetIn::RanOut));
+        assert_eq!(lasts("/v1/x/log").await, (60, format!("\n\ndata: {RAN_OUT}\n\n")));
+        assert!(lasts("/v1/x/page").await.0 <= 1, "a page's news isn't work");
+        say(Err("the database is away".into()));
+        assert_eq!(lasts("/v1/x/log").await, (10, format!("\n\ndata: {UNSURE}\n\n")));
+        assert_eq!(works.1.load(Ordering::Relaxed), 0, "nothing was taken away so far");
+        say(Ok(LetIn::No));
+        let (first, second) = tokio::join!(lasts("/v1/x/log"), lasts("/v1/x/log"));
+        for (minutes, said) in [first, second] {
+            assert!(minutes <= 1 && said == format!("\n\ndata: {NOT_ANY_MORE}\n\n"), "{minutes} {said}");
+        }
+        assert_eq!(works.1.load(Ordering::Relaxed), 1, "the same in two tabs is one thing");
+        assert!(lasts("/v1/x/page").await.1.is_empty());
+    }
 }

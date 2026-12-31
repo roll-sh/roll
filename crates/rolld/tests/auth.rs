@@ -3002,6 +3002,78 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     assert_eq!((s, &again["ended"]["code_tokens"], &again["ended"]["machine_links"]), (200, &serde_json::json!(0), &serde_json::json!(0)), "{again}");
 }
 
+/// What's open in roll apps ends with its reader's access too (docs/permissions.md, "What's open asks
+/// again"): a followed log says why as its last line and that it's over, so nobody takes it for a
+/// drop. Somebody else's goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_log_ends_and_says_why_when_its_reader_is_cut_off() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = async |who: usize, method: reqwest::Method, path: String, project: Option<&str>, body: serde_json::Value| {
+        let (cookie, csrf) = &people[who];
+        let mut req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        let r = req.send().await.unwrap();
+        let (status, said) = (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default());
+        assert!(status.is_success(), "{path}: {status} {said}");
+        said
+    };
+    use reqwest::Method as M;
+    let (ada, bob) = (0, 1);
+    let project = does(ada, M::POST, "/v1/workspace/projects".into(), None, serde_json::json!({ "name": "shop" })).await["id"].as_str().unwrap().to_string();
+    let invite = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), None, serde_json::json!({ "email": "bob@example.com", "role": "developer" })).await;
+    let invite = invite["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    does(bob, M::POST, format!("/v1/workspace/invites/{invite}/accept"), None, serde_json::json!({})).await;
+    let service = does(ada, M::POST, "/v1/apps/services".into(), Some(&project), serde_json::json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    let mut logs = Vec::new();
+    for (cookie, _) in &people {
+        let r = http.get(format!("{api}/v1/apps/services/{service}/environments/production/logs?follow=1")).header("cookie", cookie).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        logs.push(r);
+    }
+    let users: serde_json::Value = http.get(format!("{api}/v1/accounts/users")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    let bobs = users.as_array().unwrap().iter().find(|u| u["handle"] == "bob").unwrap()["id"].as_str().unwrap();
+    let cut = http.post(format!("{api}/v1/access/people/{bobs}/revoke")).bearer_auth(TOKEN).json(&serde_json::json!({ "why": "laptop stolen" })).send().await.unwrap();
+    assert_eq!(cut.status(), 200);
+    let said = async |log: &mut reqwest::Response, within: u64| {
+        let mut said = String::new();
+        let over = tokio::time::timeout(Duration::from_secs(within), async {
+            while let Some(more) = log.chunk().await.unwrap() {
+                said.push_str(&String::from_utf8_lossy(&more));
+            }
+        });
+        let over = over.await.is_ok();
+        (over, said)
+    };
+    let (over, last) = said(&mut logs[bob], 20).await;
+    assert!(over && last.contains("You can't do this here any more.") && last.ends_with("event: end\ndata: end\n\n"), "{over} {last}");
+    assert!(!said(&mut logs[ada], 3).await.0, "Ada's goes on");
+}
+
 /// roll code's search across repos (`GET /v1/code/search`, roll MCP's `search`) with a person's own
 /// token keeps what the gate's filter would: the repos of hers its rules read. Her token that reads
 /// roll code on `*` finds her change, as her session does; her token that reads only another repo
