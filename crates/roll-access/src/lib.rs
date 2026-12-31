@@ -384,6 +384,8 @@ pub struct Config {
     pub sealer: Option<code_review::secret::Sealer>,
     /// Tokens each checkup scan checks at most ([`checkup::SCAN_BATCH`]; tests lower it).
     pub checkup_batch: usize,
+    /// The node's room for requests' bodies; without one the gate has a room of its own (tests).
+    pub room: Option<Arc<budget::room::Room>>,
 }
 
 impl Default for Config {
@@ -407,6 +409,7 @@ impl Default for Config {
             events_key: None,
             sealer: None,
             checkup_batch: checkup::SCAN_BATCH,
+            room: None,
         }
     }
 }
@@ -1142,7 +1145,8 @@ impl Access {
         let store = Store::with_audit_key(db, config.audit_key.clone())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), bodies: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
+        let bodies = config.room.as_ref().map(body::Bodies::of).unwrap_or_default();
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), bodies, sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
     }
 
     /// Learn storage's default account before one of its requests is decided, so that naming it is

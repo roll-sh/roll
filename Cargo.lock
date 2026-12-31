@@ -9451,6 +9451,7 @@ dependencies = [
  "apps-control",
  "axum",
  "base64 0.22.1",
+ "budget",
  "chrono",
  "code-control",
  "code-sql",
