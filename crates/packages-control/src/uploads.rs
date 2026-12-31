@@ -172,6 +172,9 @@ pub(crate) async fn chunk<E: std::fmt::Display + Send + 'static>(pk: &Packages, 
 }
 
 pub(crate) fn db_err(e: code_sql::Error) -> OciError {
+    if let Some(why) = e.callers_mistake() {
+        return OciError::msg(Code::Unsupported, why).with_status(400);
+    }
     tracing::warn!(error = %e, "packages: database");
     OciError::msg(Code::BlobUploadInvalid, "the registry's database didn't answer; try again").with_status(503)
 }

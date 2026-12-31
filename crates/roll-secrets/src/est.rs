@@ -302,6 +302,7 @@ impl From<Error> for Refusal {
             Error::Unauthorized(m) => Refusal::unauthorized(m),
             Error::Forbidden(m) => Refusal::new(403, m),
             Error::Conflict(_, m) | Error::TooMany(m) => Refusal::new(409, m),
+            Error::Db(code_sql::Error::Unfit(why)) => Refusal::new(400, why),
             e => {
                 tracing::error!("roll secrets EST: {e}");
                 Refusal::new(500, "roll couldn't answer this request; try again")
@@ -726,7 +727,7 @@ impl Secrets {
                 [user.as_str(), ca],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?)),
             )
-            .optional()
+            .known()
         })?;
         let wrong = || Refusal::unauthorized("those EST credentials aren't a binding's of this CA");
         // A binding that doesn't exist counts nothing: there's nothing to lock.
