@@ -1,4 +1,4 @@
-import { LayoutGrid, Maximize, Minus, Plus, Search, X } from "lucide-react";
+import { Minus, Plus, X } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
 import { startTransition, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { formatBytes } from "@/lib/roll-api";
@@ -13,7 +13,7 @@ import { cardWidth, saysOf, sizeOf, type Says } from "./facts";
 import { Find } from "./find";
 import { inOrder, neighbor, SMALL, type Edge, type Point, type Positions, type Size, type Sizes } from "./geometry";
 import { Ground } from "./ground";
-import { arrow, keyOf, labelsOf, linesOf, type Line } from "./lines";
+import { keyOf, labelsOf, linesOf, type Line } from "./lines";
 import { LinePanel } from "./line-panel";
 import type { CardMenu, MenuAt } from "./menu";
 import type { Card } from "./cards";
@@ -22,6 +22,8 @@ import { usePlaces } from "./places";
 import { Rest, type RestAt } from "./rest";
 import { arrange } from "./tidy";
 import { useCamera } from "./camera";
+import { FindButton, FitButton, TidyButton } from "./foot";
+import { Wire } from "./wire";
 import { useVars } from "./vars";
 import { onDemand } from "../../on-demand";
 import "./canvas.css";
@@ -748,23 +750,21 @@ export function Canvas({
                     const t = flow.get(pair(...l.edge));
                     const to = say.get(l.edge[1])?.kind;
                     return (
-                      <g
+                      <Wire
                         key={l.key}
-                        style={{ "--kind": to === "service" || !to ? "var(--soft)" : colourOf(to), "--wide": t ? trafficWidth(t.rate) : undefined } as CSSProperties}
-                        className={lit.has(l.key) ? "pc-hot" : dimmed ? "pc-quiet" : ""}
-                        data-loose={(!declared.has(pair(...l.edge)) || say.get(l.edge[1])?.staged) || undefined}
-                        data-bad={!!t?.resets || undefined}
+                        line={l}
+                        to={to}
+                        look={lit.has(l.key) ? "hot" : dimmed ? "quiet" : undefined}
+                        wide={t && trafficWidth(t.rate)}
+                        loose={!declared.has(pair(...l.edge)) || !!say.get(l.edge[1])?.staged}
+                        bad={!!t?.resets}
                         onMouseMove={(e) => pointed !== l.key && moved(e) && !drag.current && !quiet && setPointed(l.key)}
                         onMouseLeave={() => setPointed("")}
                         onClick={(e) => {
                           letGo();
                           setLine({ key: l.key, at: pointer(e) });
                         }}
-                      >
-                        <path className="pc-hit" d={l.d} />
-                        <path d={l.d} />
-                        <path className="pc-arrow" d={arrow(l)} />
-                      </g>
+                      />
                     );
                   })}
                 {drawing && <path d={`M${drawing.from.x},${drawing.from.y}L${drawing.to.x},${drawing.to.y}`} stroke="var(--accent)" strokeWidth="1.5" strokeDasharray="4 3" />}
@@ -847,20 +847,14 @@ export function Canvas({
       </div>
       {!!all.length && !phone && (
         <footer>
-          <button type="button" onClick={() => setFinding(true)}>
-            <Search size={15} strokeWidth={1.5} /> Find <kbd>/</kbd>
-          </button>
+          <FindButton onClick={() => setFinding(true)} />
           <span className="pc-right" />
           {tidied !== undefined ? (
             <span className="pc-tidied" role="status">
               {tidied ? "Tidied" : "Already tidy"} {tidied && <button type="button" onClick={tidied}>Undo</button>}
             </span>
           ) : (
-            moves && !waits && (
-              <button type="button" className="pc-tidy" onClick={tidy}>
-                <LayoutGrid size={14} strokeWidth={1.5} /> Tidy
-              </button>
-            )
+            moves && !waits && <TidyButton onClick={tidy} />
           )}
           <div className="pc-zoom" data-show={zoomTools || undefined} onMouseEnter={() => setZoomTools(true)} onMouseLeave={() => setZoomTools(false)}>
             <div>
@@ -874,9 +868,7 @@ export function Canvas({
                 <Plus size={14} />
               </button>
             </div>
-            <button type="button" aria-label="Fit" title="Show every card (0)" onClick={() => camera.fit()}>
-              <Maximize size={15} strokeWidth={1.5} />
-            </button>
+            <FitButton onClick={() => camera.fit()} />
           </div>
         </footer>
       )}

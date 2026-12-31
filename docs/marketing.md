@@ -15,10 +15,11 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 - One column for every page, its header and its footer: `WRAP` in `components/marketing/layout.ts`
   (90rem wide, gutters of 20, 32 and 48px). `H2` and `EYEBROW` there are the section headline and
   the mono label over it. Don't set a width or a gutter of your own.
-- The home page has six sections. The deployment demo leads into the product grid, bots at
-  work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
-- `/products`: the catalogue. A directory of every product, then a section per family with the
-  same cards (see "The product pages").
+- The home page (`components/marketing/home/`) follows one lamp shop: a bot builds it, another changes it, it
+  breaks at night and is fixed, and a month of it is paid for. The products, the price of CI and a place to
+  ask for something of your own are its other sections.
+- `/products`: every product as a thing on a shelf, then finding one by what you need (see "The All
+  products page").
 - Every product has a page made for it (see "The product pages").
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
@@ -36,7 +37,7 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
 - The menus (`menus/doors.tsx`) are one floating panel under the bar, and the page behind steps back.
   Going between the two only changes the panel's height (220 to 300 ms).
   - Products: five doors named after what somebody needs, with three products each by the marks the
-    dashboard has for them (`menus/mark.tsx`). The door you're at opens wide: it shows the bento's drawing
+    dashboard has for them (`menus/mark.tsx`). The door you're at opens wide: it shows the product's drawing
     of the product you point at, and a line about each. The others make room, so every name stays on screen.
   - Developers (`SETUP`): only what a developer can't get from the bar or from Products, which is three
     lines to copy: the sentence for a coding agent, the install line (Windows' own on Windows) and the
@@ -62,29 +63,28 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
 
 ## The home page's hero
 
-`StageHero` in `components/marketing/stage-hero.tsx` is one headline, one sentence and the real
-dashboard on autopilot. Pip, Nova and Kit, the bots in that dashboard's sidebar, sit on its top
-edge. Each bot is in its own sandbox with its size and hourly price on the front. The boxes come up one
-after another on load. When the shop goes idle, the bots sleep and
-the price drops to free.
-
-The boxes lead with the hourly rate, since a month's price alone reads as rent. On a wide screen they
-add what a month costs if it runs 24/7. The calculator also has presets for a 40-hour workweek
-and a month asleep.
+`Hero` (`home/hero.tsx`) is one headline, one sentence and the real dashboard, where a bot builds what
+somebody picks. Pip, Nova and Kit sit on the dashboard's top edge, each in a sandbox whose front says what
+they would build, its size and what a month of it costs running 24/7, and that it's free asleep. When the
+website is built the bot sleeps, and its price is free. The page never says a price by the hour there.
 
 Don't say all of roll runs on AWS: the sandboxes run on roll's own fleet.
 
-`SCENES` in `deploy-demo.tsx` holds the steps. The pictures are the dashboard rendered by
-`scripts/marketing-shots/deploy.mjs` (`shots.mjs deploy`, or `deploy dark-3` for one), the same shop
-as the product pages'. After rendering, check each step's `cursor` and `focus` (what a phone looks
-at) against its picture. The demo pauses with its button, offscreen or in a
-hidden tab. With reduced motion it shows the live shop.
+`ORDERS` (`home/orders.ts`) are the three things to pick and `live-canvas/story.ts` their steps. A step is first a picture of
+the dashboard (`assets/marketing/orders/`, made by `scripts/marketing-shots/shots.mjs orders`, or
+`orders dark-shop` for one), then the live canvas in `live-canvas/`, whose code has a file of its own and
+goes on from the picture it finds. One pointer moves and clicks, and nothing else jumps around. After rendering,
+check each step's `cursor` and `focus` (what a phone looks at) against its picture. A website opens only when
+somebody asks for it. The scene pauses with its button, offscreen and in a hidden tab, and with reduced motion it
+shows the finished shop.
 
 "Set up with AI" copies `AGENT_PROMPT` (`lib/marketing.ts`), one sentence for a coding agent. The page
 it names, `public/SKILL.md`, has the steps, sign-up included ([accounts.md](accounts.md#signing-up-from-an-agent)).
 
-The calculator, at `#pricing`, uses `SANDBOX_RATE` for roll and the published
-compute rates for E2B and Daytona. Verify those prices before changing their date.
+The receipt, at `#pricing` (`home/price.tsx`), uses `SANDBOX_RATE` for roll and the published
+compute rates for E2B, Daytona and Modal (`other-sandboxes.ts`). Verify those prices before changing
+their date. Another company's price isn't shown in dollars there, since it reads as roll's own: say how
+many times as much it is (`timesOurs`). The CI section is the one place that has them (below).
 Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
 (`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
 the claim, and change both together.
@@ -120,20 +120,10 @@ comes from them. The company's name, number, office, ICO registration and addres
 roll collects, how long it keeps it or who processes it changes the page in the same pull request,
 with its date.
 
-## The bento grid
+## The products' drawings
 
-`Bento` (`components/marketing/bento.tsx`) lays products out four columns wide (two below `xl`). An
-item is a product's slug; `*slug` makes its card two columns wide. `columns={3}` is for a grid that
-shares its row with something else (the catalogue's family rail).
-
-- A card is the icon and name, one sentence (`what` bright, `insteadOf` muted) and the product's
-  drawing. A wide card adds `compat` and its first three features, with the drawing on the right.
-- On a phone the narrow cards sit two to a row without their drawings.
-- A new product needs a drawing in `ART`; without one it still gets its card.
-
-### Drawings
-
-`components/marketing/art/` has one drawing per product, grouped by family, built from `kit.tsx`:
+`components/marketing/art/` has one line drawing per product, grouped by family, built from `kit.tsx`. `ART`
+(`art/all.ts`) has them by slug; the Products menu shows the one you point at. A new product needs one.
 
 - `Art` is a 320×200 SVG (`w` and `h` change the sheet). Strokes don't scale with it, so lines
   stay hairlines at any card size.
@@ -161,18 +151,32 @@ Storage and Tasks are each a place of their own; the other nine are built from t
 - A product customers can't make on roll.sh yet says so on its page. The line is its `status` in
   `lib/marketing.ts`: Postgres, NoSQL, Storage, Streams, Queues and Tasks have one. Delete it when the product opens.
 
-`/products` (`routes/products/index.tsx`, `components/marketing/catalogue.tsx`):
-
-- The hero is centred over `HorizonScape` without its sun, the skyline under the install line.
-- `Directory` overlaps it: one frame, a column per family, every product with its icon, name and
-  `compat`. It's the whole catalogue on one screen, and each family's heading jumps to its section.
-- `Families` is a section per family: a rail that pins on the left (its number, name, `lede` and
-  the four families as a contents list) and the family's cards in a three-column `Bento` on the
-  right. Which cards are wide is `LAYOUT` there.
-- It closes on the install line.
-
-A product in `lib/marketing.ts` has what the cards and the catalogue use (its `features` have an `icon`
+A product in `lib/marketing.ts` has what the home page's cards use (its `features` have an `icon`
 each), `tagline` and `blurb` for its page's description, and `status`.
+
+## The All products page
+
+`/products` (`routes/products/index.tsx`, `components/marketing/all-products/`) shows each product as the
+one thing you remember from its page: the gelato shop, the building, the plug, the cat's photo and its bin.
+
+| Part | What you do | What it says |
+| --- | --- | --- |
+| the shelves (`shelves.tsx`, `things.tsx`) | point at a thing or tap it, or watch the ball | its name, what it's for, and whether it's open yet |
+| "I need" (`needs.tsx`, `need.ts`) | finish the sentence in your own words, or pick a phrase | which product that is |
+| the end (`last.tsx`) | | how to start |
+
+- The headline's full stop is a ball. It rolls down the leaning shelves (`run.ts`), and everything it
+  passes does its trick. At the end the bots head it into the last headline.
+- `things.tsx` has a drawing for each product, made for this page: it never imports a product page's
+  scene, or it would load that page's code. A trick is CSS only (`data-on`), and what it changes stays
+  as long as it's on, so under reduced motion the drawing shows how it ends. Then the ball stays a full stop.
+- Where a thing stands is its place in `ORDER`, worked out for a wide window, a tablet and a phone (three to a shelf).
+- "Not yet" and the count in the first screen come from `status` in `lib/marketing.ts`.
+- A finger's first tap is a look and the second goes to the page (`use-pick.ts`). A mouse and the keyboard go at once.
+- `productFor` finds a product by its words in `need.ts`, by what it replaces (`insteadOf`, `compat`), and with a
+  letter wrong. It answers nothing rather than guess.
+- A new product needs a drawing in `THINGS`, a place in `ORDER` (count the headline's "Fifteen"), its few words in `FOR`, its
+  `WORDS`, and a phrase in `SAID`. Every class starts with `al-`.
 
 ## The agents page
 
@@ -402,11 +406,9 @@ in it, a job in a queue goes to one worker and is gone when it's done.
 
 ## Backdrops
 
-The first two are in theme inks (`inksOf`), both reacting to the pointer like `DotField`, paused
+`DitherScape` is in theme inks (`inksOf`), reacting to the pointer like `DotField`, paused
 offscreen, drawn once under reduced motion, and following the shared mark state:
 
-- `HorizonScape` (`horizon-scape.tsx`): the dotted horizon behind the heroes: the skyline a fraction
-  of the height (`horizon`), and Horizon's three bands in dots as a sun in the middle (`sun`).
 - `DitherScape` (`dither-scape.tsx`) draws the hills behind the demo and the rising Horizon
   below the closing invitation. It compares the brightness of each 2px cell with a 4×4 Bayer
   matrix and draws the result as dots. Horizon uses the brand’s `horizonBands()` geometry.
@@ -415,18 +417,10 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
 
 ## Below the home page’s demo
 
-- `#products` starts with app hosting and shows the full catalogue. The card icons and drawing
-  highlights share family colours from `globals.css`. The first deploy and resume timings are
-  medians from the shared host measurements in `docs/apps/README.md`.
-- `#how` (`crew-sides.tsx`) is one line of text with six bots leaning in from both edges of the
-  screen, each with one bubble: its job title and what it's doing now. No stages, numbers or names: it has
-  to be understood at a glance. Their jobs are code and operations, and only what a bot can do
-  (docs/code/bots.md §5.12). The bots are `BOTS` in `bots.ts`, with heads the hero doesn’t use, and
-  heads only (no laptops).
-- Each section sets its heading its own way: beside the text (`#products`), in the middle of the
-  bots (`#how`), stacked over the windows (`#previews`), beside the panel (`#pricing`).
-- The edges of the screen are the bots': `Peek` leans one in beside a section on a wide screen.
-- `#previews` (`preview-chat.tsx`) is a pull request's preview open in a browser, with the bot that's
+- `#products` (`home/grid.tsx`, `home/cards/`) has a card for every product, with a picture that says what it's
+  for. The cards go out to the screen's edges (`WIDE`), the words stay on the page's column (`WRAP`), and a card's
+  edge lights up near the pointer.
+- `#previews` (`home/preview.tsx`) is a pull request's preview open in a browser, with the bot that's
   changing it beside it. The visitor picks what to ask (`ASKS`), Juno works on the branch, and the
   page changes when it pushes. It asks by itself until someone clicks, then waits for them. The page
   is a picture for each set of asks done, with roll's own toolbar over it until it lands, both taken
@@ -434,11 +428,25 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
   The other bots look over the top of the windows, in front of `DitherShore` (`dither-shore.tsx`):
   a shore in the hills' dots, twice as big and in the accent. It's a band that thins out to nothing,
   never a background for the whole section, and each push sends a ripple over it.
-- `#pricing` starts with a 40-hour workweek. The estimate charges running hours only, since sleep is free for the
-  remainder of a 730-hour month. Plan fees and credits are separate. The bot at its edge works for
-  the share of a month the slider says, and sleeps the rest.
-- The closing section offers the dashboard and the CLI install command above the landscape.
+- `#how` (`home/night.tsx`) is a night in which the shop breaks: six bots asleep at the edges of the screen
+  wake when they have something to do, and the morning waits for a person's yes. What each beat says is how it
+  works (its comment names the docs). The bots are `BOTS` in `bots.ts`, heads only (no laptops).
+- `#pricing` (`home/price.tsx`) is a month of the shop as a till receipt. It starts with a 40-hour workweek. Only
+  running hours are charged, since sleep is free for the rest of a 730-hour month. Plan fees and credits are separate.
+  The bot on the receipt is awake for the share of the month the slider says.
+- `#ci` (`ci-price.tsx`) is what a month of CI costs here and elsewhere, as rows of blocks
+  across the screen (`cost-rows.tsx`). The bills are `ci-bills.ts`: everybody on the plan that's cheapest for
+  that month, free minutes taken off, and what's only for starting jobs outlined. The large price is roll's own
+  checks, which skip jobs: it says "Coming soon" until customers have them, and never stands without the grey one
+  beside it, a GitHub workflow moved to roll as it is, with every job running. A block is what the month costs
+  on roll, or a few times that, so the rows are at true scale for any number of changes. Nobody may take another company's price for roll's: theirs is grey and always beside its name, and
+  roll's is the only one in the accent, and large. Read the list prices again before changing their date.
+  Under it is why (`ci-jobs.tsx`): the jobs of an example shop on a clock, with one's log. Pick what changed,
+  and only the jobs that could break run. It goes from change to change by itself until somebody picks. The 17
+  and 57 minutes are measured (`docs/code/ci-next.md`); the shop is made up. Every class starts with `ck-`.
+- The end (`home/end.tsx`) is a box to write a wish in, which becomes the line to give an agent (`askFor`). Until
+  somebody types, it shows ideas one after another.
+- The edges of the screen are the bots': `Peek` (`peek.tsx`) leans one in beside a section on a wide screen.
 
-`halftone.tsx` is the bento's `Dither` for bars and fills.
 Every grid starts from `grid-cols-[minmax(0,1fr)]`, so a wide child (a canvas, a command line)
 can't push a section past a phone's width.

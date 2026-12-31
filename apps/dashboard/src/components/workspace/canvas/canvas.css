@@ -265,30 +265,32 @@
 /* On white, an app's card is white. */
 @media (prefers-color-scheme: light) { .pc-node:is([data-kind="service"], [data-kind="mcp_upstream"]) .pc-card { --tint: 1%; } }
 
-/* A phone: the cards one after the other, wide enough for a thumb. */
+/* A phone: the cards one after the other, wide enough for a thumb. Not a canvas that keeps its size and is looked at through a window (`data-whole`, the home page). */
 @media (max-width: 639px) {
-  .pc-stage { overflow-y: auto; touch-action: pan-y; padding: 16px 16px 24px; }
-  .pc-inner, .pc-world { position: static; width: auto; height: auto; transform: none !important; }
-  .pc-world { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .pc-node { position: relative; }
-  .pc-node .pc-card { min-height: inherit; height: auto; }
-  .pc-node[data-look~="active"] { z-index: 1; }
-  .pc-links { font-size: 13px; }
-  .pc-node .pc-to { position: relative; max-width: none; margin-left: 14px; overflow: visible; gap: 5px; font-size: 13px; }
-  .pc-links button::after { content: ""; position: absolute; inset: -11px -7px; }
-  .pc-node .pc-more { opacity: 1; pointer-events: auto; right: 4px; bottom: 0; width: 40px; height: 40px; background: none; }
-  .pc-node .pc-cost, .pc-node[data-look~="active"] .pc-cost { opacity: 1; margin-right: 26px; }
-  .pc-port { display: none !important; }
-  /* As high as the line it stands on, with room for a thumb around it. */
-  .pc-node .pc-asked button { position: relative; padding: 0 11px; font-size: 13px; }
-  .pc-node .pc-asked button::after { content: ""; position: absolute; inset: -9px -3px -7px; }
-  .pc-note, .pc-note[data-long] { position: fixed; z-index: 5; inset: auto 16px 16px; width: auto; max-width: none; transform: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 4px 6px 4px 16px; line-height: 19px; border-radius: 12px; background: var(--popover); font-size: 13.5px; text-align: left; }
-  .pc-note[data-long] { justify-content: flex-end; padding: 13px 6px 4px 16px; }
-  .pc .pc-note button { height: 40px; min-width: 48px; font-size: 13.5px; }
-  .pc .pc-rest button { min-height: 44px; font-size: 15px; }
-  .pc-find { left: 0; top: 0; width: 100%; margin: 0; max-height: 100%; border-radius: 0; }
-  .pc-find input { font-size: 16px; }
-  .pc .pc-find button { height: 46px; font-size: 15px; }
+  :where(.pc:not([data-whole])) {
+    .pc-stage { overflow-y: auto; touch-action: pan-y; padding: 16px 16px 24px; }
+    .pc-inner, .pc-world { position: static; width: auto; height: auto; transform: none !important; }
+    .pc-world { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    .pc-node { position: relative; }
+    .pc-node .pc-card { min-height: inherit; height: auto; }
+    .pc-node[data-look~="active"] { z-index: 1; }
+    .pc-links { font-size: 13px; }
+    .pc-node .pc-to { position: relative; max-width: none; margin-left: 14px; overflow: visible; gap: 5px; font-size: 13px; }
+    .pc-links button::after { content: ""; position: absolute; inset: -11px -7px; }
+    .pc-node .pc-more { opacity: 1; pointer-events: auto; right: 4px; bottom: 0; width: 40px; height: 40px; background: none; }
+    .pc-node .pc-cost, .pc-node[data-look~="active"] .pc-cost { opacity: 1; margin-right: 26px; }
+    .pc-port { display: none !important; }
+    /* As high as the line it stands on, with room for a thumb around it. */
+    .pc-node .pc-asked button { position: relative; padding: 0 11px; font-size: 13px; }
+    .pc-node .pc-asked button::after { content: ""; position: absolute; inset: -9px -3px -7px; }
+    .pc-note, .pc-note[data-long] { position: fixed; z-index: 5; inset: auto 16px 16px; width: auto; max-width: none; transform: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 4px 6px 4px 16px; line-height: 19px; border-radius: 12px; background: var(--popover); font-size: 13.5px; text-align: left; }
+    .pc-note[data-long] { justify-content: flex-end; padding: 13px 6px 4px 16px; }
+    &.pc .pc-note button { height: 40px; min-width: 48px; font-size: 13.5px; }
+    &.pc .pc-rest button { min-height: 44px; font-size: 15px; }
+    .pc-find { left: 0; top: 0; width: 100%; margin: 0; max-height: 100%; border-radius: 0; }
+    .pc-find input { font-size: 16px; }
+    &.pc .pc-find button { height: 46px; font-size: 15px; }
+  }
 }
 .pc-calls { padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--raised); }
 .pc-calls h2 { font-size: 13px; font-weight: 520; }

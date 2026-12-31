@@ -11,6 +11,16 @@ const DENSE = 0.7;
 /** The space round everything, when all of it is in view. */
 const MARGIN = 28;
 
+/** Puts the world where `v` looks at it, and says how near that is: a card far away says less (canvas.css). */
+export function drawView(world: HTMLElement, v: View) {
+  world.style.transform = `translate(${Math.round(v.x)}px,${Math.round(v.y)}px) scale(${v.k})`;
+  if (v.k >= DENSE) delete world.dataset.far;
+  else world.dataset.far = v.k < SMALL ? "small" : "dense";
+  // In steps: every card is drawn again when it changes.
+  const step = String(Math.max(0.32, Math.floor(v.k * 20 + 0.001) / 20));
+  if (world.style.getPropertyValue("--k") !== step) world.style.setProperty("--k", step);
+}
+
 /** What the canvas shows of its world. `cover`: what's open on its right takes of it. */
 export function useCamera(project: string, sizes: Sizes, positions: Positions, reduce: boolean, phone: boolean, cover: number) {
   const stage = useRef<HTMLDivElement>(null);
@@ -38,14 +48,7 @@ export function useCamera(project: string, sizes: Sizes, positions: Positions, r
   }, []);
   const saving = useRef<ReturnType<typeof setTimeout>>(undefined);
   const draw = useCallback((v: View) => {
-    const el = world.current;
-    if (!el) return;
-    el.style.transform = `translate(${Math.round(v.x)}px,${Math.round(v.y)}px) scale(${v.k})`;
-    if (v.k >= DENSE) delete el.dataset.far;
-    else el.dataset.far = v.k < SMALL ? "small" : "dense";
-    // In steps: every card is drawn again when it changes.
-    const step = String(Math.max(0.32, Math.floor(v.k * 20 + 0.001) / 20));
-    if (el.style.getPropertyValue("--k") !== step) el.style.setProperty("--k", step);
+    if (world.current) drawView(world.current, v);
   }, []);
   /** Measures with the canvas where it's going, before anybody sees it there. */
   const there = useCallback(

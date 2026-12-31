@@ -1,0 +1,334 @@
+/* The home page's CI section: one change's jobs as they run (ci-jobs.tsx), under what a month costs
+   (cost-rows.css). */
+.ck-picks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+.ck-picks span {
+  margin-left: 0.25rem;
+  color: var(--muted);
+  font-size: 15px;
+}
+.ck-pick {
+  height: 2.75rem;
+  padding-inline: 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color 150ms, background-color 150ms;
+}
+.ck-pick:hover {
+  color: var(--fg);
+}
+.ck-pick[aria-pressed="true"] {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+}
+
+/* ── why: one change's jobs ── */
+.ck-jobs {
+  margin-top: 6rem;
+}
+/* The bot that made the change sits on the board. */
+.ck-bot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  margin: 1.5rem 1.5rem -0.55rem;
+}
+.ck-bot > div {
+  flex: none;
+  width: 4.5rem;
+  height: 4.5rem;
+}
+.ck-bubble {
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  background: var(--panel);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ck-board {
+  --state: 2.75rem;
+  --name: 5.25rem;
+  --time: 4.5rem;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: 18px;
+  background: var(--panel);
+}
+.ck-list {
+  position: relative;
+  min-width: 0;
+  padding: 0 0.5rem 0.5rem;
+}
+.ck-clock {
+  position: relative;
+  height: 2.75rem;
+  margin-inline: calc(var(--state) + var(--name)) var(--time);
+  color: var(--muted);
+  font-size: 13px;
+}
+.ck-clock span {
+  position: absolute;
+  top: 0.8rem;
+  left: calc(var(--at) / var(--clock) * 100%);
+  white-space: nowrap;
+}
+.ck-clock span:nth-child(even) {
+  display: none;
+}
+.ck-job {
+  display: grid;
+  grid-template-columns: var(--state) var(--name) minmax(0, 1fr) var(--time);
+  align-items: center;
+  width: 100%;
+  height: 2.75rem;
+  border-radius: 9px;
+  font-size: 15px;
+  text-align: left;
+}
+.ck-job:hover,
+.ck-job[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.ck-state {
+  display: grid;
+  place-items: center;
+}
+.ck-state svg {
+  width: 1.15rem;
+  height: 1.15rem;
+}
+.ck-state i {
+  width: 0.95rem;
+  height: 0.95rem;
+  border: 2px solid var(--line-2);
+  border-radius: 50%;
+}
+.ck-name {
+  font-weight: 500;
+}
+.ck-time {
+  padding-right: 0.75rem;
+  color: var(--muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.ck-track {
+  position: relative;
+  height: 1.35rem;
+  background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px calc(100% / var(--clock) * 2));
+}
+.ck-track > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--for) / var(--clock) * 100%);
+  overflow: hidden;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--fg) 10%, var(--panel));
+}
+.ck-track i {
+  position: absolute;
+  inset: 0;
+  background: var(--fg);
+  transform: scaleX(var(--part));
+  transform-origin: 0 0;
+}
+.ck-job[data-is="running"] .ck-track i {
+  background: var(--accent);
+}
+.ck-job[data-is="running"] .ck-state i {
+  border-color: color-mix(in oklab, var(--accent) 30%, transparent);
+  border-top-color: var(--accent);
+}
+.ck-job[data-is="done"] .ck-state {
+  color: var(--ok);
+}
+.ck-job[data-is="skipped"] :is(.ck-state, .ck-name, .ck-time) {
+  color: var(--subtle);
+}
+/* What it would have taken. */
+.ck-job[data-is="skipped"] .ck-track > span {
+  border: 1px dashed var(--line-2);
+  background: none;
+}
+/* It ran, and nobody needed it. */
+.ck-job[data-extra] .ck-track i {
+  background: color-mix(in oklab, var(--fg) 40%, var(--panel));
+}
+
+.ck-log {
+  min-height: 17.5rem;
+  padding: 0.9rem 1.1rem 1.1rem;
+  border-top: 1px solid var(--line-2);
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.85;
+}
+.ck-log-top {
+  display: flex;
+  justify-content: space-between;
+  padding-bottom: 0.6rem;
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+.ck-log-top b {
+  color: var(--fg);
+  font-weight: 500;
+}
+.ck-log div p:first-child {
+  color: var(--fg);
+}
+.ck-log div p:first-child span {
+  color: var(--subtle);
+}
+.ck-log div b {
+  color: var(--ok);
+  font-weight: 500;
+}
+.ck-log i {
+  display: inline-block;
+  width: 0.55rem;
+  height: 1rem;
+  vertical-align: -0.15rem;
+  background: var(--muted);
+}
+.ck-log .ck-passed {
+  color: var(--ok);
+}
+
+.ck-count {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 1.5rem;
+  min-height: 4rem;
+  padding: 0.5rem 0.75rem 0.5rem 1.25rem;
+  border-top: 1px solid var(--line-2);
+  font-size: 17px;
+}
+.ck-count b {
+  display: inline-block;
+  min-width: 2.4ch;
+  font-size: 2rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.ck-rest {
+  color: var(--muted);
+  font-size: 15px;
+}
+.ck-all {
+  height: 2.75rem;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 15px;
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 0.3em;
+}
+.ck-all:hover {
+  color: var(--fg);
+}
+.ck-hold {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-left: auto;
+  border-radius: 10px;
+  color: var(--muted);
+}
+.ck-hold:hover {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+@media (min-width: 48rem) {
+  .ck-bot {
+    margin-inline: 2.5rem;
+  }
+  .ck-bot > div {
+    width: 6rem;
+    height: 6rem;
+  }
+  .ck-board {
+    --name: 7rem;
+    --time: 6rem;
+  }
+  .ck-clock span:nth-child(even) {
+    display: inline;
+  }
+  .ck-job {
+    height: 3.1rem;
+    font-size: 17px;
+  }
+  .ck-track {
+    height: 1.75rem;
+  }
+  .ck-time {
+    font-size: 15px;
+  }
+}
+@media (min-width: 64rem) {
+  .ck-board {
+    grid-template-columns: minmax(0, 1fr) clamp(20rem, 27%, 28rem);
+  }
+  .ck-log {
+    border-top: 0;
+    border-left: 1px solid var(--line-2);
+  }
+  .ck-count {
+    grid-column: 1 / -1;
+  }
+}
+
+.ck-note {
+  max-width: 68rem;
+  margin-top: 2.5rem;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ck-track i {
+    transition: transform 130ms linear;
+  }
+  .ck-job[data-is="running"] .ck-state i {
+    animation: ck-turn 0.9s linear infinite;
+  }
+  .ck-log i {
+    animation: ck-blink 1.1s steps(2, jump-none) infinite;
+  }
+}
+@keyframes ck-turn {
+  to {
+    rotate: 1turn;
+  }
+}
+@keyframes ck-blink {
+  to {
+    opacity: 0;
+  }
+}
