@@ -4251,11 +4251,32 @@ s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (WITH q AS MATERIALIZED (S
 s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND hs(o.id)) OR t.id < 0
 s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id > t.k) OR t.id < 0
 
-== a recursion that a recheck starts gives its first rows alone
+== a recursion that a DELETE's recheck starts gives its first rows alone
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; ANALYZE t, onoff
 s1: BEGIN
 s1: UPDATE t SET amount = 7 WHERE id = 3
 s2: DELETE FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 1 RETURNING id
+s1: COMMIT
+
+== a recursion that an UPDATE's first recheck starts runs whole, one that a later one starts doesn't
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = 7 WHERE id IN (3, 4)
+s2: UPDATE t SET note = 'whole' WHERE amount = id * 10 OR id = 3 AND (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 6 OR id = 4 AND (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 1 RETURNING id
+s1: COMMIT
+
+== a recursion that a FOR UPDATE's first recheck starts runs whole
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = 7 WHERE id = 3
+s2: SELECT id FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 6 FOR UPDATE
+s1: COMMIT
+
+== a recursion that a DELETE's recheck starts for a BEFORE trigger runs whole
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN old; END'; CREATE TRIGGER a BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep(); ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = 7 WHERE id = 3
+s2: DELETE FROM t WHERE amount = id * 10 OR (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT count(*) FROM r WHERE t.id > 0) = 6 RETURNING id
 s1: COMMIT
 
 == a recursion begun before the wait goes on
