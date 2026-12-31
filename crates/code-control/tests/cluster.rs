@@ -398,8 +398,11 @@ async fn every_request_for_a_repo_runs_on_its_owner() {
         assert_eq!(net.ok(i, "GET", base, None).await["name"], "api");
         let tree = net.ok(i, "GET", &format!("{base}/tree/main/"), None).await;
         assert!(tree["entries"].as_array().unwrap().len() >= 2, "{tree}");
-        let (s, _) = net.req(i, "GET", &format!("{base}/blob/main/n0.txt"), None).await;
+        let (s, text) = net.req(i, "GET", &format!("{base}/blob/main/n0.txt"), None).await;
         assert_eq!(s, StatusCode::OK);
+        // Its size is known through every node, before any of it is read.
+        let head = net.http.head(format!("{}{base}/blob/main/n0.txt", net.nodes[i].url)).send().await.unwrap();
+        assert!(head.status().is_success() && head.headers()["content-length"].to_str().unwrap() != "0", "{head:?} {text}");
     }
     // Changes, threads and work items by id, each step through another node.
     let c = net.ok(p, "POST", &format!("{base}/changes"), Some(json!({ "title": "c", "message": "c", "files": { "c.txt": { "content": "c\n" } } }))).await;

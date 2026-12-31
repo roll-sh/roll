@@ -67,7 +67,6 @@ CREATE INDEX IF NOT EXISTS mcp_sessions_seen ON mcp_sessions (last_seen);
 const READ_LINES: usize = 2_000;
 /// Most comments one `list_comments` page holds.
 const COMMENTS_PAGE: u64 = 100;
-const MAX_RESPONSE: usize = 64 << 20;
 /// The most messages of one batch, as roll's `/v1/mcp` takes them.
 const MAX_BATCH: usize = 100;
 /// Keep-alive comments on an event stream while a tool call runs.
@@ -486,7 +485,10 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
                     let text = crate::mcp_policy::read_only_refusal(name);
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "read_only" }, "isError": true }))
                 } else {
-                    rpc_result(id, call_tool(m, headers, name, &args, conn).await)
+                    let bound = Bound::new(kept.most(&answers));
+                    let result = call_tool(m, headers, name, &args, conn, &bound).await;
+                    answers.spent(bound.in_vain());
+                    rpc_result(id, result)
                 }
             }
             // No resources or prompts: the lists are empty, and reading one is "not found" (which
@@ -1998,7 +2000,9 @@ fn fail(msg: impl Into<String>) -> Outcome {
 struct Api {
     status: StatusCode,
     body: Value,
-    raw: Vec<u8>,
+    raw: axum::body::Bytes,
+    /// How long the route said that it is (of a HEAD, what a GET would have).
+    size: Option<usize>,
     content_type: String,
     /// The route said its answer is an outsider's (`x-roll-outside`: a file in a fork's change).
     outside: bool,
@@ -2067,6 +2071,38 @@ struct Call<'a> {
     reads: &'a crate::mcp_flow::Reads,
     /// The tool called.
     tool: &'a str,
+    bound: &'a Bound,
+}
+
+/// How much a call reads for its answer, in all the requests that it sends.
+struct Bound {
+    most: usize,
+    read: std::sync::atomic::AtomicUsize,
+    /// One of them was too long: why, and whether it was read for nothing.
+    passed: std::sync::Mutex<Option<(Value, bool)>>,
+}
+
+impl Bound {
+    fn new(most: usize) -> Bound {
+        Bound { most, read: Default::default(), passed: Default::default() }
+    }
+
+    fn left(&self) -> usize {
+        self.most.saturating_sub(self.read.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn reads(&self, n: usize) {
+        self.read.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn passed(&self) -> Option<(Value, bool)> {
+        self.passed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// So much was read for an answer that was too long.
+    fn in_vain(&self) -> usize {
+        self.passed().filter(|p| p.1).map_or(0, |_| self.most)
+    }
 }
 
 /// What holds a call's requests on `/v1/code/mcp`: the flow guard (`crate::mcp_flow`), and the
@@ -2079,7 +2115,7 @@ struct Held<'a> {
 
 impl Call<'_> {
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Api {
-        let refused = |body: Value| Api { status: StatusCode::FORBIDDEN, body, raw: Vec::new(), content_type: "application/json".into(), outside: false };
+        let refused = |body: Value| Api { status: StatusCode::FORBIDDEN, body, raw: Default::default(), size: None, content_type: "application/json".into(), outside: false };
         if let Some(h) = self.held {
             if h.agents_ask
                 && let Some(msg) = crate::mcp_policy::asks(h.code, self.tool, &method, path, body.as_ref())
@@ -2104,7 +2140,7 @@ impl Call<'_> {
         };
         let mut req = match req {
             Ok(r) => r,
-            Err(e) => return Api { status: StatusCode::BAD_REQUEST, body: json!({ "error": e.to_string() }), raw: Vec::new(), content_type: String::new(), outside: false },
+            Err(e) => return Api { status: StatusCode::BAD_REQUEST, body: json!({ "error": e.to_string() }), raw: Default::default(), size: None, content_type: String::new(), outside: false },
         };
         if let Some(ext) = self.extensions {
             req.extensions_mut().extend(ext.clone());
@@ -2113,9 +2149,22 @@ impl Call<'_> {
         let status = resp.status();
         let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let outside = resp.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER);
-        let raw = axum::body::to_bytes(resp.into_body(), MAX_RESPONSE).await.map(|b| b.to_vec()).unwrap_or_default();
+        let size = resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+        let Ok(raw) = axum::body::to_bytes(resp.into_body(), self.bound.left()).await else { return self.too_long(None) };
+        self.bound.reads(raw.len());
         let body = if content_type.starts_with("application/json") { serde_json::from_slice(&raw).unwrap_or(Value::Null) } else { Value::Null };
-        Api { status, body, raw, content_type, outside }
+        Api { status, body, raw, size, content_type, outside }
+    }
+
+    /// An answer of `size` is more than this call may have. (Not known: it's more, or it broke off.)
+    fn too_long(&self, size: Option<usize>) -> Api {
+        let mib = |n: usize| format!("{:.1} MiB", n as f64 / (1 << 20) as f64);
+        let has = size.map_or("the answer is too long, or broke off".to_string(), |n| format!("the answer has {}", mib(n)));
+        let how = if self.bound.most < crate::mcp_room::ANSWER { "without a valid token, for all the calls of a request together. Send a token, ask for less at a time" } else { "for one call. Ask for less at a time" };
+        let error = format!("{has}, and it may have {} here {how}, or clone the repository with git", mib(self.bound.left()));
+        let body = json!({ "error": error, "code": "answer_too_long" });
+        self.bound.passed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert((body.clone(), size.is_none()));
+        Api { status: StatusCode::PAYLOAD_TOO_LARGE, body, raw: Default::default(), size: None, content_type: "application/json".into(), outside: false }
     }
 
     async fn get(&self, path: &str) -> Api {
@@ -2233,8 +2282,8 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
     b
 }
 
-async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn) -> Value {
-    let result = answer(m, headers, name, args, conn).await;
+async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn, bound: &Bound) -> Value {
+    let result = answer(m, headers, name, args, conn, bound).await;
     audit_call(&m.code, conn, name, &result);
     result
 }
@@ -2343,7 +2392,7 @@ impl Code {
 }
 
 /// The answer of one tool call on `/v1/code/mcp`.
-async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn) -> Value {
+async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn, bound: &Bound) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
     let definition = definition(name);
@@ -2371,7 +2420,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     // approval, here or on the repo's owner, where a forward carries the mark signed.
     let mut marked = axum::http::Extensions::new();
     marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
-    let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, &m.code.config.web_url, name, args).await;
+    let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, &m.code.config.web_url, bound, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer)
         && !crate::bots::lower::active(&m.code)
@@ -2471,7 +2520,7 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 /// private either; roll-mcp takes it out before the answer leaves roll.
 pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let reads = crate::mcp_flow::Reads::default();
-    let mut result = guarded(api, headers, extensions, None, &reads, &code.config.web_url, name, args).await;
+    let mut result = guarded(api, headers, extensions, None, &reads, &code.config.web_url, &Bound::new(crate::mcp_room::ANSWER), name, args).await;
     if result["isError"] != true && read_only(name) && !reads.private(code, name, args, &result["structuredContent"]) {
         result["_meta"][roll_auth::mcp::PUBLIC_READ] = Value::Bool(true);
     }
@@ -2479,17 +2528,22 @@ pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Op
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, web: &str, name: &str, args: &Value) -> Value {
-    let c = Call { api, headers, extensions, held, reads, tool: name };
+async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, web: &str, bound: &Bound, name: &str, args: &Value) -> Value {
+    let c = Call { api, headers, extensions, held, reads, tool: name, bound };
     // An argument the tool doesn't take is refused, not dropped, and a value of the wrong type says
     // so, rather than "is required" (roll_auth::mcp, as roll's own /v1/mcp does).
     let product = if name.contains("agent") { "agents" } else { "code" };
     let mistyped = definition(name).and_then(|t| roll_auth::mcp::check_unknown(name, &t["inputSchema"], args).or_else(|| roll_auth::mcp::check_types(&t["inputSchema"], args, product)));
     let outcome = match mistyped {
         Some(e) => Outcome { ok: false, data: json!({ "error": e, "code": "invalid_arguments" }), text: Some(e) },
-        None => match run(&c, name, args).await {
-            Ok(o) | Err(o) => o,
-        },
+        None => {
+            let (Ok(o) | Err(o)) = run(&c, name, args).await;
+            match bound.passed().filter(|_| o.ok && read_only(name)) {
+                // (A part of it that was left out for that isn't none. What a write did stays its answer.)
+                Some((why, _)) => Outcome { ok: false, text: why["error"].as_str().map(str::to_string), data: why },
+                None => o,
+            }
+        }
     };
     let mut outcome = outcome;
     if outcome.ok {
@@ -2498,7 +2552,7 @@ async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::ht
     // At most what a client takes in one answer (roll_auth::lockdown::cut, as roll's /v1/mcp does:
     // Claude Code moves a longer one to a file); the structured content stays whole.
     // Compact JSON: indentation costs a model tokens and reads no better to it.
-    let text = roll_auth::lockdown::cut(outcome.text.clone().unwrap_or_else(|| serde_json::to_string(&outcome.data).unwrap_or_default()), true);
+    let text = roll_auth::lockdown::cut(outcome.text.take().unwrap_or_else(|| serde_json::to_string(&outcome.data).unwrap_or_default()), true);
     let structured = if outcome.data.is_object() { outcome.data } else { json!({ "result": outcome.data }) };
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -2597,7 +2651,15 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let base = c.repo(args)?;
             let path = str_arg(args, "path").ok_or_else(|| fail("path is required"))?;
             let rev = c.default_rev(&base, args).await?;
-            let r = c.get(&format!("{base}/blob/{}/{}", seg(&rev), path_segs(path))).await;
+            let file = format!("{base}/blob/{}/{}", seg(&rev), path_segs(path));
+            // Its size first, where that may be too much: a long file isn't read to say so.
+            if c.bound.most < crate::mcp_room::ANSWER {
+                let is = c.api(Method::HEAD, &file, None).await;
+                if let Some(size) = is.size.filter(|n| is.ok() && *n > c.bound.left()) {
+                    return Err(c.too_long(Some(size)).error());
+                }
+            }
+            let r = c.get(&file).await;
             if !r.ok() {
                 return Err(r.error());
             }
@@ -3517,12 +3579,11 @@ fn read_file_outcome(r: &Api, path: &str, rev: &str, args: &Value) -> Outcome {
         return ok(json!({ "path": path, "rev": rev, "binary": true, "content_type": r.content_type, "size": r.raw.len(), "content": null }));
     }
     let text = String::from_utf8_lossy(&r.raw);
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
+    let total = text.lines().count();
     let start = args.get("start_line").and_then(Value::as_u64).map(|v| v.max(1) as usize).unwrap_or(1);
     let asked_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
     let end = asked_end.unwrap_or(start + READ_LINES - 1).min(total).min(start + 20 * READ_LINES - 1);
-    let content = if start == 1 && end >= total { text.to_string() } else { lines.get(start.saturating_sub(1)..end.max(start - 1)).map(|l| l.join("\n")).unwrap_or_default() };
+    let content = if start == 1 && end >= total { text.to_string() } else { text.lines().skip(start - 1).take((end + 1).saturating_sub(start)).collect::<Vec<_>>().join("\n") };
     let truncated = end < total;
     let mut data = json!({
         "path": path,
