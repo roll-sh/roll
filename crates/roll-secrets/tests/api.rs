@@ -8833,6 +8833,9 @@ async fn a_renewed_root_keeps_its_old_leaves_verifying() {
         let (_, root) = parse_x509_certificate(&root.contents).unwrap();
         crl.verify_signature(root.public_key()).expect("signed by the key whose leaves it lists");
     }
+    // A number that's no key's is the current key's list, not one more.
+    let current = api.secrets.crl(&id, Some(2)).unwrap();
+    assert!((3..20).all(|g| std::sync::Arc::ptr_eq(&api.secrets.crl(&id, Some(g)).unwrap(), &current)));
     let audit = api.ok(Method::GET, "/audit", None).await.to_string();
     assert!(audit.contains("renewed root CA mesh on the same key") && audit.contains("renewed root CA mesh with a new key (its key 2)"), "{audit}");
 
