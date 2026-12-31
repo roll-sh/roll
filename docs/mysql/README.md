@@ -556,6 +556,10 @@ up, so it ends without a word, whoever it is. And a customer in the same network
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
   sets 315 aside; a pair of numbers takes about 1,100 in the plan and an operator with a constant about 700. The rows of
   an `INSERT` aren't bound by this: they are read some at a time.
+  While such a long statement is planned, others of the same database can be refused with 1041. Nothing of them is stored, and they can be
+  sent again. With 192 MB for the database, which only a node of 24 GB or more gives, that began between 90,000 and 100,000 conditions
+  (`n <> 1 AND n <> 2 …`; 31 December 2026). With less memory, 96 MB
+  on smaller nodes and down to 32 MB on small plans, it takes fewer; that wasn't measured.
 - What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
   goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
   37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
