@@ -1752,6 +1752,11 @@ async fn a_changed_client_holds_its_connection_for_its_person() {
             async move { axum::Json(json!({ "client_id": id, "client_name": "Agent", "redirect_uris": ["http://127.0.0.1:43120/cb"], "software_id": "agent", "software_version": v })) }
         }),
     );
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let docs = docs.fallback({
+        let read = read.clone();
+        move || async move { read.store(true, std::sync::atomic::Ordering::SeqCst) }
+    });
     tokio::spawn(async move { axum::serve(listener, docs).await.unwrap() });
     let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
     let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
@@ -1775,6 +1780,9 @@ async fn a_changed_client_holds_its_connection_for_its_person() {
         let d = &d;
         async move { d.call(&token, Method::GET, "/v1/workspace/projects", None).await }
     };
+    // A client that nobody connected has nothing to refresh, and its document isn't read for that.
+    let (s, e) = refresh(format!("{base}/other.json"), "rlor_none".into()).await;
+    assert_eq!((s, read.load(std::sync::atomic::Ordering::SeqCst)), (StatusCode::BAD_REQUEST, false), "{e}");
     let tokens = connect(id.clone(), "http://127.0.0.1:43120/cb").await;
     let grant = tokens["grant_id"].as_str().unwrap().to_string();
 
