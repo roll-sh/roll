@@ -13,7 +13,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::warn;
 
 /// How many places a listener has. When a node leaves, its clients come back over some seconds, and then some hundred wait at once
-/// even if thousands do (measured).
+/// even if thousands do (measured). When one dies, all come back in one moment.
 pub const PLACES: usize = 1_000;
 /// For products whose clients are many behind one address: poolers and large applications.
 pub const MANY: usize = 2_000;
@@ -68,7 +68,12 @@ impl SignIns {
 
     /// A place for a connection from `ip`, with `time` to sign in. When all are taken, a connection
     /// of the address that holds the most makes room: a crowd from a few addresses only pushes out
-    /// its own. Which one is chance.
+    /// its own.
+    ///
+    /// Which one is chance, the only rule of five with which everybody got in, in twelve cases (simulated, an address each):
+    /// - the oldest: it's nearly signed in. Nobody got in while more came in a login's time than there are places.
+    /// - the oldest (or any) once it had 1 s, else the newcomer: the same as soon as handshakes were slow.
+    /// - the oldest once it had 5 s, else the newcomer: a crowd that never signs in has them too, and kept others out.
     pub fn enter(self: &Arc<Self>, ip: IpAddr, time: Duration) -> SigningIn {
         let who = who(ip);
         let mut w = self.lock();
@@ -289,6 +294,49 @@ mod tests {
         drop((crowd, honest, newcomer));
         let w = at.lock();
         assert_eq!((w.all, w.by.len()), (0, 0), "every place is given back, once");
+    }
+
+    /// `clients` come over three seconds, beside `crowd` that never sign in; each has an address of its own, needs 200 ms, and tries again
+    /// after a second. Whether all clients get in.
+    async fn all_get_in(clients: u32, crowd: u32) -> bool {
+        let at = SignIns::new("test", 100);
+        let mut never = tokio::task::JoinSet::new();
+        for i in 0..crowd {
+            let at = at.clone();
+            never.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1).mul_f64(i as f64 / crowd as f64)).await;
+                loop {
+                    Place::from(at.enter(IpAddr::V4((0x0b00_0000 + i).into()), Duration::from_secs(30))).lost().await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut all = tokio::task::JoinSet::new();
+        for i in 0..clients {
+            let at = at.clone();
+            all.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3).mul_f64(i as f64 / clients as f64)).await;
+                let signs_in = || tokio::time::sleep(Duration::from_millis(200));
+                while at.enter(IpAddr::V4((0x0a00_0000 + i).into()), Duration::from_secs(30)).during(signs_in()).await.is_none() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(120), all.join_all()).await.is_ok()
+    }
+
+    /// If the oldest made room, nobody would get in: twice as many come in the time of a sign-in as there are places, and the first try
+    /// again before the last have come.
+    #[tokio::test(start_paused = true)]
+    async fn a_rush_that_goes_on_lets_everybody_in() {
+        assert!(all_get_in(3_000, 0).await);
+    }
+
+    /// If those that came first had some seconds for sure, a crowd would have them.
+    #[tokio::test(start_paused = true)]
+    async fn a_crowd_with_many_addresses_keeps_nobody_out() {
+        assert!(all_get_in(50, 1_000).await);
     }
 
     #[tokio::test(start_paused = true)]
