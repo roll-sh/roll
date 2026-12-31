@@ -855,8 +855,10 @@ in both.
   none; in the ON of a LEFT JOIN it finds 0.3333; a text, `(g, '0.3333')`, is found here and not there; and over a derived table with DISTINCT 1 / 3 is found there and not here.
 - **A text looked for by its bytes in a UNION, EXCEPT or INTERSECT of a column without case**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')`: MySQL looks for `b` in each branch, here the
   set is made first, by the collation of its column, and of 'a' and 'A' one is left. With EXCEPT and INTERSECT one such column in both branches is enough; a UNION differs only if its branches
-  have two collations. **A DELETE with NOT IN takes other rows:** 20 for MySQL's 16 with EXCEPT, 11 for 4 with INTERSECT. To avoid it, give the column the other's collation,
-  `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference.
+  have two collations. A SELECT can show other rows for it. **INSERT, UPDATE, DELETE and CREATE TABLE … SELECT refuse it** (1235), as they would change or store other rows than MySQL's.
+  Give the column the other's collation, `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference. (With one collation, and with
+  numbers, MySQL can still answer otherwise: with EXCEPT ALL it doesn't count how often a value comes, and with NULLs it takes other rows under NOT IN over EXCEPT and INTERSECT.
+  There the answers here are the right ones.)
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`

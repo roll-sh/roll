@@ -11,6 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
+use mysql_types::compare::As;
 use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
@@ -775,6 +776,7 @@ impl Binder<'_> {
     /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
     /// index, and always for `NOT IN`.
     fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool, stands: Stands) -> Bound<Expr> {
+        let takes_away = super::query::takes_away(&query.body);
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
@@ -885,7 +887,18 @@ impl Binder<'_> {
             _ if is_member => plan::Words::Never,
             _ => plan::Words::Compared,
         };
-        Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
+        let found = self.types.quantified(op, all, left, &right, (query, indexed), words)?;
+        // MySQL looks for a text in each branch by a collation of its own there, and here the set is made first, by its columns'. Where those
+        // are two, rows would be changed or stored that MySQL leaves (docs/mysql/README.md, "A text looked for by its bytes"): a set that takes
+        // rows away by another than the comparison's, or branches of two of which the value has the other one.
+        if is_found && is_union && (self.changes.is_some() || self.makes_columns) && let ExprKind::Quantified { left, .. } = &found.kind {
+            let mixed = self.block().subqueries[query].query.mixed;
+            let is_other = |k, e: &Expr, c: &plan::Output| takes_away && k != c.ty.collation || mixed && e.ty.is_string() && k != e.ty.collation;
+            if left.iter().zip(&columns).any(|((e, by), c)| matches!(by.0.by, As::Str(k) if is_other(k, e, c))) {
+                return Err(Error::unsupported("a change of rows by texts that are looked for in a UNION, EXCEPT or INTERSECT by another collation: write the same COLLATE in each of its branches").into());
+            }
+        }
+        Ok(found)
     }
 
     /// A condition of WHERE that is bound now asks its subquery anew for each row of the change.

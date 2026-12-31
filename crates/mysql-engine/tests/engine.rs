@@ -2649,3 +2649,33 @@ async fn a_list_is_the_same_for_everybody_who_reads_it() {
     assert_eq!(c.run("SELECT GROUP_CONCAT(a.x, b.x, a.y, b.y ORDER BY a.id) FROM v a JOIN v b ON b.id = a.id + 1").await, "1101,1110,1001,0111");
     assert_eq!(c.run("SELECT GROUP_CONCAT(id ORDER BY id) FROM v WHERE x AND y").await, "2,5");
 }
+
+/// Where MySQL looks for a text in each branch by one collation, and here the set is made first by another: nothing is changed or stored.
+#[tokio::test]
+async fn a_change_refuses_a_set_of_texts_with_another_collation() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9), b VARCHAR(9) COLLATE utf8mb4_bin, i INT); INSERT INTO t VALUES (1, 'a', 'a', 1), (2, 'A', 'A', 2); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    let asks = |c: &str| [format!("DELETE FROM t WHERE {c}"), format!("UPDATE t SET i = 3 WHERE {c}"), format!("INSERT INTO r SELECT id + 5, s, b, i FROM t WHERE {c}"), format!("CREATE TABLE n AS SELECT id FROM t WHERE {c}")];
+    for refused in [
+        "b NOT IN (SELECT s FROM r INTERSECT SELECT s FROM r)", "b IN (SELECT s FROM r EXCEPT SELECT 'b')", "b = ANY (SELECT s FROM r EXCEPT ALL SELECT s FROM r)",
+        "s <> ALL (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT b FROM r UNION SELECT s FROM r)", "(i, b) IN (SELECT i, s FROM r INTERSECT SELECT i, s FROM r)",
+        "b IN ((SELECT s FROM r INTERSECT SELECT s FROM r) UNION SELECT 'x')",
+    ] {
+        for sql in asks(refused) {
+            let said = c.run(&sql).await;
+            assert!(said.starts_with("1235 ") && said.contains("COLLATE"), "{sql}: {said}");
+        }
+        assert!(!c.run(&format!("SELECT id FROM t WHERE {refused}")).await.starts_with("1235 "), "{refused}");
+    }
+    assert_eq!(c.run("SELECT GROUP_CONCAT(id, i) FROM t").await, "11,22");
+    for done in [
+        "b NOT IN (SELECT s COLLATE utf8mb4_bin FROM r INTERSECT SELECT s COLLATE utf8mb4_bin FROM r)", "b IN (SELECT s FROM r UNION SELECT 'none')", "b NOT IN (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT s FROM r EXCEPT SELECT s FROM r)",
+        "b IN (SELECT b FROM r INTERSECT SELECT b FROM r)", "i IN (SELECT i FROM r EXCEPT SELECT i FROM r)", "b IN (SELECT DISTINCT s FROM r)", "b IN (SELECT x.s FROM (SELECT s FROM r EXCEPT SELECT 'b') x)",
+    ] {
+        for sql in asks(done) {
+            let said = c.run(&format!("START TRANSACTION; {sql}; ROLLBACK; DROP TABLE IF EXISTS n")).await;
+            assert!(!said.contains("1235 "), "{sql}: {said}");
+        }
+    }
+}
