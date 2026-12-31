@@ -4,6 +4,7 @@
 
 mod disk;
 
+use super::aggregate::ROW;
 use super::sort::{Sorter, compare};
 use super::spill::{Kept, List, Reader};
 use super::work::{Charge, in_blocks};
@@ -174,7 +175,7 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
     let mut peers = 0..0;
     let mut groups = 0u64;
     let mut edges = [0; 2];
-    // An aggregate goes on from the frame before when that only grew at its end.
+    // An aggregate goes on from the frame before when that only grew at its end, or what left at its start can be taken off.
     let mut running: Option<(Range<usize>, State)> = None;
     for at in 0..rows.len() {
         cx.step().await?;
@@ -187,11 +188,20 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
             WindowKind::Aggregate(a) => {
                 let frame = frame(rows, by, n, f, at, &peers, &mut edges, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
-                let (seen, mut state) = match running.take() {
-                    Some((r, s)) if r.start == frame.start && r.end <= frame.end => (r.end, s),
-                    _ => (frame.start, func.state()),
-                };
                 cx.turn().await?;
+                let mut goes_on = None;
+                if let Some((r, mut s)) = running.take() && goes_on_from(&r, &frame, func) {
+                    let mut gone = rows[r.start..frame.start].iter();
+                    let all = loop {
+                        cx.env.work.step(ROW)?;
+                        match gone.next() {
+                            None => break true,
+                            Some(g) => if !s.take_off(func, &g.args[n].0, cx.env)? { break false },
+                        }
+                    };
+                    goes_on = all.then_some((r.end, s));
+                }
+                let (seen, mut state) = goes_on.unwrap_or_else(|| (frame.start, func.state()));
                 for r in &rows[seen..frame.end] {
                     state.add(func, &r.args[n].0, cx.env)?;
                 }
@@ -215,6 +225,11 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
         out.push(value);
     }
     Ok(out)
+}
+
+/// Whether what an aggregate made of one frame can become that of the next.
+fn goes_on_from(before: &Range<usize>, frame: &Range<usize>, f: &mysql_types::agg::Aggregate) -> bool {
+    before.end <= frame.end && (before.start == frame.start || f.gives_back() && before.start < frame.start && frame.start <= before.end)
 }
 
 fn positive(v: &Value, name: &str) -> Result<u64> {

@@ -1,0 +1,364 @@
+>>> a52f580b s1 CREATE TABLE f (id INT PRIMARY KEY, p INT, g INT, n INT, u BIGINT UNSIGNED, d DECIMAL(20,4), w DECIM
+  ok 0
+>>> 10fbfcbd s1 INSERT INTO f WITH RECURSIVE q AS (SELECT 0 k UNION ALL SELECT k + 1 FROM q WHERE k < 299) SELECT k,
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> cb77fb16 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3089732273
+  rows 1
+>>> d24d52ba s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2056494279
+  rows 1
+>>> f66cb69c s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1354324748
+  rows 1
+>>> 5f42bb22 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2629986549
+  rows 1
+>>> a1964901 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3083072610
+  rows 1
+>>> 6ec41f52 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2201004472
+  rows 1
+>>> df8b75f4 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 750016577
+  rows 1
+>>> 32f1ac61 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1753487353
+  rows 1
+>>> 5c5d92dc s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 764526657
+  rows 1
+>>> 302a141f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2969693605
+  rows 1
+>>> 0e351caf s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1008223604
+  rows 1
+>>> dd2f448f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2275855171
+  rows 1
+>>> 9bc10e05 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 353837209
+  rows 1
+>>> e055c4b6 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1917344256
+  rows 1
+>>> ac5b53b7 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 183446543
+  rows 1
+>>> eef181ba s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3485710125
+  rows 1
+>>> fddc2d82 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 95746898
+  rows 1
+>>> dd8999e7 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 750721080
+  rows 1
+>>> 27fff73d s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1350420437
+  rows 1
+>>> e4a383dd s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 690415955
+  rows 1
+>>> 9068b2ba s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1001514903
+  rows 1
+>>> 585add10 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1673613313
+  rows 1
+>>> 1ea556b6 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2450148468
+  rows 1
+>>> ee05b1c9 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1403350366
+  rows 1
+>>> 58542f61 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2275855171
+  rows 1
+>>> d386754d s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2130435412
+  rows 1
+>>> e181d85f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2365533720
+  rows 1
+>>> c4e3169f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 4266905744
+  rows 1
+>>> aa9ee15e s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3828889477
+  rows 1
+>>> 91a0183a s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3668292835
+  rows 1
+>>> 57ddb845 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2720967839
+  rows 1
+>>> a48b1b9f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2773484480
+  rows 1
+>>> dda2c3c9 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2417528062
+  rows 1
+>>> d52ef7fb s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2169408890
+  rows 1
+>>> 36e1e39f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 488844197
+  rows 1
+>>> 0e5817cf s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1560608133
+  rows 1
+>>> 0d9340f9 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2517996179
+  rows 1
+>>> b9393066 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3127706392
+  rows 1
+>>> 2ed0cf5f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1356270086
+  rows 1
+>>> 69ea2c6e s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3844378852
+  rows 1
+>>> 452ca46f s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2275855171
+  rows 1
+>>> 6ec8df03 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3073218716
+  rows 1
+>>> c08665dd s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1186402287
+  rows 1
+>>> 764934bb s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3233733465
+  rows 1
+>>> 92c3f1be s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2126150600
+  rows 1
+>>> 054bf378 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3852159623
+  rows 1
+>>> 2329685e s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 4199572663
+  rows 1
+>>> 211f5f97 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2023143525
+  rows 1
+>>> 23152ddf s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1076088551
+  rows 1
+>>> 67f6a17a s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 3389284081
+  rows 1
+>>> cfdee857 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 437811580
+  rows 1
+>>> 49ba529e s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1418345182
+  rows 1
+>>> ce0245d8 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 536696750
+  rows 1
+>>> 559bbc20 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1726399466
+  rows 1
+>>> 4f93f5d7 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1826225224
+  rows 1
+>>> bb2883f6 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 1567707688
+  rows 1
+>>> 7d283f2c s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2169849431
+  rows 1
+>>> ad59290e s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2477213366
+  rows 1
+>>> 1dd3a9c5 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 135440160
+  rows 1
+>>> 9a8c7211 s1 SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('|', id, IFNULL(a, 'none'), IFNULL(b, 'none'), IFNULL(c, 'n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# x longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | x
+  170 | 2737431466
+  rows 1

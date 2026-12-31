@@ -1114,9 +1114,45 @@ async fn distinct_values_and_windows_need_no_more_memory_than_there_is() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     // A long frame that moves is much work for each row. It ends when its time is over.
     let began = std::time::Instant::now();
-    let moves = "SELECT MAX(a) FROM (SELECT SUM(n) OVER (ORDER BY id ROWS 3000 PRECEDING) a FROM t) x";
+    let moves = "SELECT MAX(a) FROM (SELECT MIN(s) OVER (ORDER BY id ROWS 3000 PRECEDING) a FROM t) x";
     assert!(a.run(&format!("SET max_execution_time = 200; {moves}")).await.starts_with("ok 0\n3024 "));
     assert!(began.elapsed() < std::time::Duration::from_secs(5) && small.work.used() == (0, 0));
+}
+
+/// Sums, counts and averages of frames that move are those that a subquery makes of the same rows, in memory and on disk.
+#[tokio::test]
+async fn a_frame_that_moves_has_the_sum_of_its_rows() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (32 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, u BIGINT UNSIGNED, d DECIMAL(40,9), KEY (g))").await;
+        // (Runs of NULLs, so that a frame has nothing else.)
+        let rows = "WITH RECURSIVE q AS (SELECT 0 k UNION ALL SELECT k + 1 FROM q WHERE k < 799) SELECT k, k DIV 3 * 2, IF(k DIV 20 % 4 = 0, NULL, k * 7919 % 1000 - 500), 18446744073709551615 - k, \
+                    IF(k % 2, 1, -1) * (k * 104729 % 1000003) * 1000000007 / 1024 FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 800");
+    }
+    let edge = |n: i32| match n {
+        0 => "CURRENT ROW".to_string(),
+        n if n < 0 => format!("{} PRECEDING", -n),
+        n => format!("{n} FOLLOWING"),
+    };
+    let what = |over: &str| ["COUNT(*)", "COUNT(n)", "SUM(n)", "AVG(n)", "SUM(u)", "SUM(d)", "AVG(d)"].map(|f| format!("{f} {over}")).join(", ");
+    for (from, to) in [(-3, 0), (-1, 1), (0, 5), (2, 4), (-9, -7), (3, 1), (-1, -4), (-300, 200), (0, 100_000)] {
+        for (unit, by) in [("ROWS", "id"), ("RANGE", "g")] {
+            if unit == "RANGE" && from > to {
+                continue;
+            }
+            let windows = format!("SELECT id, {} FROM t WINDOW w AS (ORDER BY {by} {unit} BETWEEN {} AND {}) ORDER BY id", what("OVER w"), edge(from), edge(to));
+            let sums = format!("SELECT t.id, s.* FROM t, LATERAL (SELECT {} FROM t x WHERE x.{by} BETWEEN t.{by} + {from} AND t.{by} + {to}) s ORDER BY t.id", what(""));
+            let is = b.run(&sums).await;
+            assert_eq!(is.lines().count(), 800, "{sums}: {is}");
+            for c in [&mut a, &mut b] {
+                let said = c.run(&windows).await;
+                let other = said.lines().zip(is.lines()).find(|(x, y)| x != y);
+                assert!(said.lines().count() == 800 && other.is_none(), "{windows}: {other:?}");
+            }
+        }
+    }
 }
 
 /// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
