@@ -991,7 +991,7 @@ struct Ctx {
     /// the gate (`roll_auth::EnvelopeRow`): the call's own rows stand for it, or [`envelope_row`].
     envelope: Option<roll_auth::EnvelopeRow>,
     /// The room that the request's messages have.
-    _place: Option<roll_access::body::Place>,
+    _place: Option<budget::room::Place>,
 }
 
 impl Ctx {
