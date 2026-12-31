@@ -4242,7 +4242,7 @@ impl Ddl<'_, '_> {
             ret,
             returns_set,
             language,
-            body,
+            body: body.into(),
             volatility,
             strict,
             defaults,
@@ -4414,7 +4414,7 @@ impl Ddl<'_, '_> {
                         .to_string();
                     let own = if written { Some(ast::parse_written_stmt(&text)?) } else { None };
                     let one = Function {
-                        body: text,
+                        body: text.into(),
                         config: Vec::new(),
                         security_definer: false,
                         ..f.clone()
