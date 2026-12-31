@@ -776,3 +776,119 @@ async fn aws_sdk_dynamodbstreams_shards(addr: SocketAddr, arn: &str) -> Vec<Valu
     let v: Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
     v["StreamDescription"]["Shards"].as_array().cloned().unwrap_or_default()
 }
+
+/// Who a request's headers don't let in hears so before its body is here, and a body that is still arriving keeps no database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_is_read_once_its_headers_let_it_in() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (node, addr) = two_databases(None).await;
+    let now = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let ask = |auth: String, date: String| async move {
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST / HTTP/1.1\r\nHost: n1.alternator.test\r\nX-Amz-Target: DynamoDB_20120810.ListTables\r\n{auth}X-Amz-Date: {date}\r\nContent-Length: 1000000\r\n\r\n{{");
+        c.write_all(head.as_bytes()).await.unwrap();
+        c
+    };
+    let answer = |mut c: tokio::net::TcpStream| async move {
+        let (mut got, mut buf) = (String::new(), [0; 4096]);
+        while !got.contains("__type") {
+            let n = tokio::time::timeout(Duration::from_secs(10), c.read(&mut buf)).await.expect("an answer").unwrap();
+            assert!(n > 0, "{got}");
+            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        got
+    };
+    let signed = |role: &str| format!("Authorization: AWS4-HMAC-SHA256 Credential={role}/20200101/r/dynamodb/aws4_request, SignedHeaders=host, Signature=00\r\n");
+    for (auth, date, want) in [
+        (String::new(), now.clone(), "MissingAuthenticationTokenException"),
+        ("Authorization: Bearer x\r\n".into(), now.clone(), "InvalidSignatureException"),
+        (signed("cassandra@n1"), "20170101T010101Z".into(), "InvalidSignatureException"),
+        (signed("nobody@n1"), now.clone(), "UnrecognizedClientException"),
+    ] {
+        let got = answer(ask(auth, date).await).await;
+        assert!(got.contains(want), "{want}: {got}");
+    }
+    assert_eq!(node.node.metrics("n1").unwrap().alternator_errors, 4);
+    // A client that is still sending a small body has its answer, and goes on with the same connection.
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    for _ in 0..2 {
+        let head = format!("POST / HTTP/1.1\r\nHost: n1.alternator.test\r\nX-Amz-Target: DynamoDB_20120810.ListTables\r\n{}X-Amz-Date: {now}\r\nContent-Length: 1024\r\n\r\n", signed("nobody@n1"));
+        c.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.write_all(&[b' '; 1024]).await.unwrap();
+        let mut buf = [0; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(10), c.read(&mut buf)).await.expect("an answer").unwrap();
+        let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(got.starts_with("HTTP/1.1 400") && got.contains("UnrecognizedClientException"), "{got}");
+    }
+    // Let in so far, and its body doesn't come: the database goes all the same.
+    let c = ask(signed("cassandra@n1"), now).await;
+    let loaded = node.node.get_loaded("n1").unwrap();
+    while loaded.users() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), node.node.release("n1")).await.expect("it goes");
+    let got = answer(c).await;
+    assert!(got.contains("ThrottlingException"), "{got}");
+}
+
+/// A request that would take more than its share is told to come in parts, and one below that is answered beside others like it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_has_a_largest_size_once_it_is_read() {
+    let (node, addr) = two_databases(None).await;
+    // (The room is the process's, and other tests run beside this one.)
+    node.catalog.insert(DbSpec::new("large", Dialect::Scylla));
+    let http = reqwest::Client::new();
+    let ask = |lists: usize| {
+        let text = format!("{{\"x\":[{}]}}", vec!["[1]"; lists].join(","));
+        let r = http.post(format!("http://{addr}/")).header("Host", "large.alternator.test").header("X-Amz-Target", "DynamoDB_20120810.ListTables").body(text);
+        async move {
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let (status, said) = ask(1_000_000).await;
+    assert!(status == 400 && said.contains("ValidationException") && said.contains("smaller batches"), "{status} {said}");
+    let (status, said) = ask(400_000).await;
+    assert_eq!(status, 200, "{said}");
+    // Several at once go one after the other; on a slow machine one may hear that it's to try again.
+    let all = futures::future::join_all((0..3).map(|_| ask(400_000))).await;
+    assert!(all.iter().any(|(status, _)| *status == 200));
+    for (status, said) in all {
+        assert!(status == 200 || said.contains("RequestLimitExceeded"), "{status} {said}");
+    }
+}
+
+/// Large bodies of one database that arrive together are all answered, and those that never end keep no request of another's out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bodies_that_arrive_have_a_room_of_their_own() {
+    use tokio::io::AsyncWriteExt;
+    let (node, addr) = two_databases(None).await;
+    for db in ["arrive2", "arrive3", "arrive4"] {
+        node.catalog.insert(DbSpec::new(db, Dialect::Scylla));
+    }
+    let ask = |host: &'static str, text: String| async move {
+        let r = reqwest::Client::new().post(format!("http://{addr}/")).header("Host", host).header("X-Amz-Target", "DynamoDB_20120810.ListTables").body(text).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let large = format!("{{\"x\":\"{}\"}}", "x".repeat(10_000_000));
+    for (status, said) in futures::future::join_all((0..8).map(|_| ask("arrive2.alternator.test", large.clone()))).await {
+        assert_eq!(status, 200, "{said}");
+    }
+    // Two databases' that say they're large and send next to nothing.
+    let mut held = Vec::new();
+    for host in ["arrive2", "arrive3"] {
+        for _ in 0..2 {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(format!("POST / HTTP/1.1\r\nHost: {host}.alternator.test\r\nX-Amz-Target: DynamoDB_20120810.ListTables\r\nContent-Length: 16000000\r\n\r\n{{").as_bytes()).await.unwrap();
+            held.push(c);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A small one isn't in their way, and a large one gets in once they had their time.
+    let began = std::time::Instant::now();
+    let (status, said) = ask("arrive2.alternator.test", "{}".into()).await;
+    assert!(status == 200 && began.elapsed() < Duration::from_secs(3), "{status} {said} {:?}", began.elapsed());
+    let (status, said) = ask("arrive4.alternator.test", large).await;
+    assert!(status == 200 && began.elapsed() < Duration::from_secs(16), "{status} {said} {:?}", began.elapsed());
+}
