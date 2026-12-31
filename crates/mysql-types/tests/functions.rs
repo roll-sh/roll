@@ -38,7 +38,7 @@ fn values() -> Vec<Given> {
         (Type::temporal(Kind::DateTime, 6), Value::DateTime(day().with_time(45_296_123_456))),
         text("a"),
         decimal(19_995, 3),
-        real(4208670871.23828125),
+        real(4208670871.0 + 0.23828125),
         text("2024-02-29 12:34:56.789"),
         text("{\"a\": [1, 2.5, \"x\"]}"),
         text("$.a"),
