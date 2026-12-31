@@ -248,6 +248,11 @@ impl Binder<'_, '_> {
                 {
                     return Ok(Expr::IsNull(Box::new(arg), not));
                 }
+                if !self.deparse && null_const(&arg) {
+                    arg = Expr::Const(Value::Null, arg.ty());
+                } else if !self.deparse && let Expr::Const(..) = unmarked_body(&arg) {
+                    arg = unmarked_body(&arg).clone();
+                }
                 Ok(null_test(arg, not))
             }
             NodeEnum::BooleanTest(t) => {
@@ -305,7 +310,10 @@ impl Binder<'_, '_> {
                 // domain: it stays one beside an untyped NULL.)
                 let whole = Expr::Coalesce(args, ty.clone());
                 let domain = self.declared_domain(&whole);
+                // (And of the collation they all derive, assign_collations having come first.)
+                let coll = if ty.collatable() { self.collation_of(&whole)? } else { super::Coll::None };
                 let Expr::Coalesce(args, _) = whole else { unreachable!() };
+                let all = args.len();
                 let of_all = |b: &Self, e: Expr| match b.declared_domain(&e) {
                     d if d == domain || d.and_then(|d| b.cat.domain_type(d)).is_some_and(|x| x.1) => e,
                     _ => Expr::Relabel(Box::new(e), ty.clone()),
@@ -316,8 +324,10 @@ impl Binder<'_, '_> {
                 for a in args {
                     match &a {
                         Expr::Const(v, _) if v.is_null() => {}
+                        _ if marked_null(&a).is_some() => {}
                         Expr::Const(..) => {
                             if kept.is_empty() {
+                                let a = self.const_under(a, coll);
                                 return Ok(of_all(self, a));
                             }
                             kept.push(a);
@@ -326,11 +336,12 @@ impl Binder<'_, '_> {
                         _ => kept.push(a),
                     }
                 }
-                Ok(if kept.is_empty() {
-                    Expr::Const(Value::Null, ty)
-                } else {
-                    of_all(self, Expr::Coalesce(kept, ty.clone()))
-                })
+                if kept.is_empty() {
+                    return Ok(self.const_under(Expr::Const(Value::Null, ty), coll));
+                }
+                let went = kept.len() < all;
+                let e = of_all(self, Expr::Coalesce(kept, ty.clone()));
+                Ok(if went { self.under_whole(e, coll) } else { e })
             }
             NodeEnum::MinMaxExpr(m) => {
                 let greatest = m.op == pb::MinMaxOp::IsGreatest as i32;
@@ -404,8 +415,11 @@ impl Binder<'_, '_> {
             }
             NodeEnum::AIndirection(ind) => self.bind_indirection(ind, origin),
             NodeEnum::CollateClause(c) => {
-                let arg = self.bind_expr(c.arg.as_deref().unwrap())?;
+                let mut arg = self.bind_expr(c.arg.as_deref().unwrap())?;
                 let name = self.written_collation(c, &arg.ty())?;
+                if !self.deparse && let Some((x, _)) = marked(&arg) {
+                    arg = x.clone();
+                }
                 Ok(Expr::Collate(Box::new(arg), name, c.location))
             }
             NodeEnum::FuncCall(f) => {
@@ -820,40 +834,89 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// The NULL of a PL/pgSQL variable that is under its collation (`inlined_arg`), and that collation.
-    fn pl_null<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e str)> {
-        match e {
-            Expr::Collate(x, c, super::IMPLICIT_COLLATE)
-                if matches!(&**x, Expr::Const(Value::Null, _))
-                    && conflict_of(c).is_none()
-                    && body_of(c).is_none()
-                    && self.levels.iter().any(|l| l.var_conflict.is_some()) =>
-            {
-                Some((&**x, c.as_str()))
-            }
-            _ => None,
+    /// `e`, a NULL, under collation `c` where that isn't its type's own: no address says it (`const_colls`), so it is marked.
+    pub(super) fn null_under(ty: &DataType, c: String) -> Expr {
+        let null = Expr::Const(Value::Null, ty.clone());
+        match ty.default_collation() {
+            Some(own) if own == c => null,
+            _ => Expr::Collate(Box::new(null), c, super::IMPLICIT_COLLATE),
         }
     }
 
-    /// `inline_arg`; a PL/pgSQL variable's value is a constant that knows its collation (`const_colls`: a Param's Const), so that what
-    /// is over it folds as over any other. (A NULL has no address to know it by: it stays marked.)
+    /// evaluate_function: what a strict function that returns `ret` gives for `args` when one is a marked NULL, a NULL of the collation
+    /// they derive together. None: there is none.
+    fn strict_null(&mut self, args: &[Expr], ret: &DataType) -> Option<Expr> {
+        if !ret.collatable() {
+            return args.iter().any(null_const).then(|| Expr::Const(Value::Null, ret.clone()));
+        }
+        if !args.iter().any(|a| marked_null(a).is_some()) {
+            return None;
+        }
+        let mut coll = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+            coll = self.collation_of(a).and_then(|c| coll.merge(c)).ok()?;
+        }
+        Some(self.const_under(Expr::Const(Value::Null, ret.clone()), coll))
+    }
+
+    /// `e`, what is left of an expression some of whose parts folded away, under the collation `coll` that the whole derived.
+    fn under_whole(&mut self, e: Expr, coll: super::Coll) -> Expr {
+        let ty = e.ty();
+        if !ty.collatable() || matches!(self.collation_of(&e), Ok(c) if c == coll) {
+            return e;
+        }
+        if e.is_const() || marked(&e).is_some() {
+            return self.const_under(e, coll);
+        }
+        let own = ty.default_collation().unwrap_or_default();
+        match coll {
+            super::Coll::None => e,
+            super::Coll::Implicit(c) => Expr::Collate(Box::new(e), c, super::IMPLICIT_COLLATE),
+            super::Coll::Conflict(a, b) => Expr::Collate(Box::new(e), conflicting(&a, &b, own), super::IMPLICIT_COLLATE),
+            super::Coll::Explicit(c, at) => super::from_within(Expr::Collate(Box::new(e), c, at)),
+        }
+    }
+
+    /// `e`, a constant that stands for a whole expression, under the collation `coll` which that derives (evaluate_expr's Const has it;
+    /// its own, if it says one, is of what it was).
+    fn const_under(&mut self, e: Expr, coll: super::Coll) -> Expr {
+        let mut e = e;
+        while let Expr::Collate(x, ..) = e {
+            e = *x;
+        }
+        let ty = e.ty();
+        if !ty.collatable() {
+            return e;
+        }
+        let own = ty.default_collation().unwrap_or_default();
+        match coll {
+            super::Coll::None => e,
+            super::Coll::Implicit(c) if matches!(e, Expr::Const(Value::Null, _)) => Self::null_under(&ty, c),
+            super::Coll::Implicit(c) => self.known_const(Expr::Collate(Box::new(e), c, super::IMPLICIT_COLLATE)),
+            super::Coll::Conflict(a, b) => Expr::Collate(Box::new(e), conflicting(&a, &b, own), super::IMPLICIT_COLLATE),
+            super::Coll::Explicit(c, at) => super::from_within(Expr::Collate(Box::new(e), c, at)),
+        }
+    }
+
+    /// `inline_arg`; a PL/pgSQL variable's value is a constant that knows its collation (a Param's Const).
     fn inlined_arg(&mut self, lvl: usize, e: &Expr) -> Option<Expr> {
         let v = self.inline_arg(lvl, e)?;
-        Some(match v {
-            Expr::Collate(x, c, super::IMPLICIT_COLLATE)
-                if self.levels[lvl].var_conflict.is_some() && matches!(*x, Expr::Const(Value::Text(_) | Value::Array(_), _)) =>
-            {
-                // (Its own copy: another variable may hold the same value under another collation.)
-                let own = match *x {
-                    Expr::Const(Value::Text(t), ty) => Expr::Const(Value::Text(Arc::from(&*t)), ty),
-                    Expr::Const(Value::Array(a), ty) => Expr::Const(Value::Array(Arc::new((*a).clone())), ty),
-                    x => x,
-                };
-                self.note_coll_of(&own, super::Coll::Implicit(c));
-                own
-            }
-            v => v,
-        })
+        Some(if self.levels[lvl].var_conflict.is_some() { self.known_const(v) } else { v })
+    }
+
+    /// A constant under a collation (`marked`) as one that knows it (`const_colls`): so what is over it folds as over any other. (A NULL
+    /// has no address to know it by: it stays marked.)
+    fn known_const(&mut self, e: Expr) -> Expr {
+        // (Its own copy: the same value may be somewhere else under another collation.)
+        let own = match marked(&e) {
+            Some((Expr::Const(Value::Text(t), ty), _)) => Expr::Const(Value::Text(Arc::from(&**t)), ty.clone()),
+            Some((Expr::Const(Value::Array(a), ty), _)) => Expr::Const(Value::Array(Arc::new((**a).clone())), ty.clone()),
+            _ => return e,
+        };
+        if let Expr::Collate(_, c, _) = e {
+            self.note_coll_of(&own, super::Coll::Implicit(c));
+        }
+        own
     }
 
     /// Argument reference `e` of the SQL function body at level `lvl`, as the constant
@@ -2428,12 +2491,25 @@ impl Binder<'_, '_> {
                 let r = self.coerce_implicit(r, &types[1])?;
                 let ty = l.ty();
                 let def = self.collated(def, &[&l, &r]);
-                let consts = l.is_const() && r.is_const() && def.volatility == 'i';
+                // (A NULL is what it is, whatever it is compared with.)
+                let args = [l, r];
+                let coll = match !self.deparse && ty.collatable() && args.iter().all(|a| a.is_const() || marked(a).is_some()) {
+                    true => Some(self.collation_of(&Expr::Coalesce(args.to_vec(), ty.clone()))?),
+                    false => None,
+                };
+                let [l, r] = args;
+                let consts = (l.is_const() && r.is_const() || coll.is_some()) && def.volatility == 'i';
                 let e = Expr::NullIf(Box::new(l), Box::new(r), def, ty.clone());
                 // eval_const_expressions evaluates a NULLIF over constants.
                 if consts && !self.deparse {
                     match eval_now(&e, &[], self.ctx) {
-                        Ok(v) => return Ok(Expr::Const(v, ty)),
+                        Ok(v) => {
+                            let v = Expr::Const(v, ty);
+                            return Ok(match coll {
+                                Some(c) => self.const_under(v, c),
+                                None => v,
+                            });
+                        }
                         Err(err) => self.fold_failed(&e, err)?,
                     }
                 }
@@ -3206,31 +3282,34 @@ impl Binder<'_, '_> {
         {
             return Ok(Expr::Const(crate::types::Value::Null, ty.clone()));
         }
-        // (Over a PL/pgSQL variable's NULL: one of the collation that the call derives.)
+        // (Over a NULL that is under a collation: one of the collation that the call derives.)
         if let Expr::Call(def, args, ty) = &e
             && !self.deparse
             && !self.unplanned
             && def.strict
             && !def.is_srf()
             && ty.collatable()
-            && args.iter().any(|a| self.pl_null(a).is_some())
+            && args.iter().any(|a| marked_null(a).is_some())
             && !self.folds_failed()
             && let Ok(super::Coll::Implicit(c)) = self.collation_of(&e)
         {
-            return Ok(Expr::Collate(Box::new(Expr::Const(Value::Null, ty.clone())), c, super::IMPLICIT_COLLATE));
+            return Ok(Self::null_under(ty, c));
         }
         if let Expr::Call(def, args, ty) = &e
             && !self.deparse
             && def.volatility == 'i'
             && !def.is_srf()
             // (A constant under a COLLATE is one: eval_const_expressions makes the
-            // CollateExpr a Const of that collation. Only for a result without a collation,
-            // which a folded value couldn't carry on: `'a' = 'a' COLLATE "x"`.)
+            // CollateExpr a Const of that collation. For a result with a collation only what a merged call or a variable gives.)
             && args.iter().all(|a| match a {
-                Expr::Collate(x, ..) => matches!(**x, Expr::Const(..)) && !ty.collatable(),
+                Expr::Collate(x, ..) => matches!(**x, Expr::Const(..)) && (!ty.collatable() || marked(a).is_some()),
                 a => matches!(a, Expr::Const(..)),
             })
         {
+            let coll = match args.iter().any(|a| matches!(a, Expr::Collate(..))) && ty.collatable() {
+                true => Some(self.collation_of(&e)?),
+                false => None,
+            };
             // (Explicit collations that conflict fail first, as assign_collations does.)
             if args.iter().any(|a| matches!(a, Expr::Collate(..))) {
                 self.collation_of(&e)?;
@@ -3244,11 +3323,38 @@ impl Binder<'_, '_> {
                     return Ok(e);
                 }
             };
+            if let Some(c) = coll {
+                return Ok(self.const_under(Expr::Const(v, ty.clone()), c));
+            }
             let folded = Expr::Const(v, ty.clone());
             self.note_const_coll(&e, &folded);
             return Ok(folded);
         }
-        Ok(e)
+        Ok(self.shown_consts(e))
+    }
+
+    /// A call that stays, its arguments that merged calls gave under their collations: EXPLAIN shows those.
+    fn shown_consts(&self, e: Expr) -> Expr {
+        let shown = |a: &Expr| match a {
+            Expr::Const(v, _) if !self.merged_consts.is_empty() => {
+                let key = super::const_key(v).filter(|k| self.merged_consts.contains(k))?;
+                match &self.const_colls.get(&key)?.1 {
+                    super::Coll::Implicit(c) => Some(c.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match e {
+            Expr::Call(def, args, ty) if args.iter().any(|a| shown(a).is_some()) => {
+                let args = args.into_iter().map(|a| match shown(&a) {
+                    Some(c) => Expr::Collate(Box::new(a), c, super::IMPLICIT_COLLATE),
+                    None => a,
+                });
+                Expr::Call(def, args.collect(), ty)
+            }
+            e => e,
+        }
     }
 
     /// Case mapping and ILIKE under the collation their arguments derive: one whose ctype is
@@ -3885,7 +3991,7 @@ impl Binder<'_, '_> {
                 && matches!(ty, DataType::Varchar(_))
                 && items.len() > 1
                 && items.iter().all(|i| i.columns().is_empty())
-                && !items.iter().all(|i| matches!(i, Expr::Const(..)) || self.pl_null(i).is_some())
+                && !items.iter().all(|i| matches!(i, Expr::Const(..)) || marked_null(i).is_some())
             {
                 return self.in_list_parsed(l, items, not, loc);
             }
@@ -3895,7 +4001,7 @@ impl Binder<'_, '_> {
             let rights: Result<Vec<Expr>> = items
                 .iter()
                 .map(|i| {
-                    if let Some((null, c)) = self.pl_null(i) {
+                    if let Some((null, c)) = marked_null(i) {
                         let null = self.coerce_implicit(null.clone(), &res.arg_types[1])?;
                         return Ok(Expr::Collate(Box::new(null), c.to_string(), super::IMPLICIT_COLLATE));
                     }
@@ -3917,9 +4023,13 @@ impl Binder<'_, '_> {
                     args.extend(rights.iter().filter(|r| plain(r)).cloned());
                     (self.input_collation_def(res.def.clone(), &args), args)
                 });
-                // (A variable's NULL has said its collation now.)
+                // (A NULL has said its collation now.)
+                let left = match shared.is_some() && !self.deparse && null_const(&left) {
+                    true => Expr::Const(Value::Null, left.ty()),
+                    false => left,
+                };
                 let rights: Vec<Expr> = match &shared {
-                    Some(_) => rights.into_iter().map(|r| self.pl_null(&r).map(|n| n.0.clone()).unwrap_or(r)).collect(),
+                    Some(_) => rights.into_iter().map(|r| marked_null(&r).map(|n| n.0.clone()).unwrap_or(r)).collect(),
                     None => rights,
                 };
                 // All constants: one array probe.
@@ -4739,6 +4849,7 @@ impl Binder<'_, '_> {
             }
             _ => None,
         };
+        let whens_all = conds.len();
         let mut whens = Vec::new();
         let mut default = None;
         for (cond, res) in conds.into_iter().zip(results) {
@@ -4776,16 +4887,17 @@ impl Binder<'_, '_> {
                 Some(d) if Some(d) != case_dom && default.ty() == ty => Expr::Relabel(Box::new(default), ty.clone()),
                 _ => typed(default),
             };
-            if let Some(Ok(c)) = case_coll {
-                self.note_coll_of(&folded, c);
-            }
-            return Ok(folded);
+            return Ok(match case_coll {
+                Some(Ok(c)) => self.under_whole(folded, c),
+                _ => folded,
+            });
         }
+        let whens_kept = whens.len();
         let else_ = match default {
             Expr::Const(Value::Null, _) if c.defresult.is_none() => None,
             d => Some(Box::new(d)),
         };
-        Ok(Expr::Case {
+        let e = Expr::Case {
             operand: if const_operand.is_some() {
                 None
             } else {
@@ -4794,6 +4906,10 @@ impl Binder<'_, '_> {
             whens,
             else_,
             ty,
+        };
+        Ok(match case_coll {
+            Some(Ok(c)) if whens_all != whens_kept => self.under_whole(e, c),
+            _ => e,
         })
     }
 
@@ -10049,6 +10165,10 @@ impl Binder<'_, '_> {
             v => v,
         };
         let folded = Expr::Const(v, ret);
+        // (What has no address, and what the arguments conflict over, is marked.)
+        if matches!((&folded, &call), (Expr::Const(Value::Null, _), super::Coll::Implicit(_)) | (_, super::Coll::Conflict(..))) {
+            return self.const_under(folded, call);
+        }
         if let super::Coll::Implicit(_) | super::Coll::Explicit(..) = call {
             self.note_coll_of(&folded, call);
         }
@@ -10103,6 +10223,15 @@ impl Binder<'_, '_> {
                 return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
             }
             return Ok(Expr::Const(Value::Null, ret));
+        }
+        if fdef.strict
+            && !self.unplanned
+            && !self.deparse
+            && fdef.ret_domain.is_none()
+            && !self.folds_failed()
+            && let Some(null) = self.strict_null(&coerced, &ret)
+        {
+            return Ok(null);
         }
         let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
         let a_call = |c: SqlFnCall| SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c };
@@ -10180,6 +10309,10 @@ impl Binder<'_, '_> {
                 };
                 return Ok(Expr::Relabel(e, ty));
             }
+            let e = self.known_const(e);
+            if let Expr::Const(v, _) = &e {
+                self.merged_consts.extend(super::const_key(v));
+            }
             return Ok(e);
         }
         // A call that isn't inlined plans its body on its own: the body's relations aren't
@@ -10255,7 +10388,7 @@ impl Binder<'_, '_> {
             && at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)))
             && fdef.ret_domain.is_none()
             && let Expr::Subquery(s) = &sub
-            && s.params.iter().all(|p| matches!(p, Expr::Const(..)))
+            && s.params.iter().all(|p| const_argument(p, &fdef.ret))
         {
             if fdef.strict && s.params.iter().any(|p| matches!(p, Expr::Const(Value::Null, _))) {
                 return Ok(Expr::Const(Value::Null, ret));
@@ -10650,7 +10783,7 @@ impl Binder<'_, '_> {
             return None;
         }
         let body = stmts.first().and_then(|s| s.stmt.as_deref());
-        let consts = args.iter().all(|a| matches!(a, Expr::Const(..)));
+        let consts = args.iter().all(|a| const_argument(a, &f.ret));
         // evaluate_function: an immutable call over constants runs while planning.
         let evaluated = place == FnPlace::Scalar
             && consts
@@ -11864,6 +11997,29 @@ fn unmarked_body(e: &Expr) -> &Expr {
         Expr::Relabel(x, t) if x.ty() == *t => unmarked_body(x),
         e => e,
     }
+}
+
+/// The constant that a merged call or a PL/pgSQL variable gives, under a collation, and that collation.
+fn marked(e: &Expr) -> Option<(&Expr, &str)> {
+    match e {
+        Expr::Collate(x, c, super::IMPLICIT_COLLATE) if x.is_const() && conflict_of(c).is_none() && body_of(c).is_none() => Some((&**x, c.as_str())),
+        _ => None,
+    }
+}
+
+/// Whether argument `a` of a function that returns `ret` is a constant to evaluate_function, under a collation or not. (One of two that
+/// conflict only for a result without a collation: a constant couldn't say that it has none.)
+fn const_argument(a: &Expr, ret: &DataType) -> bool {
+    match a {
+        Expr::Const(..) => true,
+        Expr::Collate(x, c, super::IMPLICIT_COLLATE) => x.is_const() && (marked(a).is_some() || conflict_of(c).is_some() && !ret.collatable()),
+        _ => false,
+    }
+}
+
+/// `marked`, of a NULL.
+pub(super) fn marked_null(e: &Expr) -> Option<(&Expr, &str)> {
+    marked(e).filter(|m| matches!(m.0, Expr::Const(Value::Null, _)))
 }
 
 /// Whether `e` is a constant NULL, or one that a merged call gives back (under the call's collation, never a written one).

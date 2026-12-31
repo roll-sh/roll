@@ -1,0 +1,72 @@
+> CREATE DATABASE locale_igc TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_igc
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE t (k int, n text, c text COLLATE "C", i text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 'a', 'a', 'a'), (2, 'B', 'B', 'B'), (3, NULL, NULL, NULL)
+-- INSERT 0 3
+
+> CREATE FUNCTION nu(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT NULL::text'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION one(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''a'''
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fs(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1 || ''x'''
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fp(text) RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON fs(nu(t.c)) < s.n
+count:int8 | count:int8
+6 | 3
+-- SELECT 1
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON fp(nu(t.i)) = 'a'
+count:int8 | count:int8
+6 | 3
+-- SELECT 1
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON coalesce(nu(t.i), 'a') = 'A'
+count:int8 | count:int8
+9 | 9
+-- SELECT 1
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON upper(one(t.i)) = 'a'
+count:int8 | count:int8
+9 | 9
+-- SELECT 1
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON one(t.c) IS NULL
+count:int8 | count:int8
+6 | 3
+-- SELECT 1
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON nullif(nu(t.c), 'b')::varchar(3) IN ('a', 'b')
+count:int8 | count:int8
+6 | 3
+-- SELECT 1
+
+> SELECT count(*), count(s.k) FROM t FULL JOIN t s ON one(t.c) COLLATE ci = 'A'
+count:int8 | count:int8
+9 | 9
+-- SELECT 1
+
+> SELECT upper(one(i)) = 'a', one(i) || 'b' = 'AB', one(c) || 'b' < 'B', one(n) || 'b' < 'B', coalesce(nu(c), 'a') < 'B', fs(one(i)) IN ('b', 'AX') FROM t WHERE k = 1
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | f | t | f | t
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT k FROM t WHERE fs(nu(c)) < n
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+-- EXPLAIN
+

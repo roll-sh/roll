@@ -1139,7 +1139,8 @@ impl Expr {
     /// made of it: the two are held together here.)
     pub fn same_as(&self, other: &Expr) -> bool {
         let same = crate::stack::grow(|| same(self, other));
-        debug_assert_eq!(same, self.same_text(other), "same({self:?}, {other:?})");
+        // (Not the other way: the text doesn't say what function runs.)
+        debug_assert!(!same || self.same_text(other), "same({self:?}, {other:?})");
         same
     }
 
@@ -1390,9 +1391,16 @@ fn cuts(t: &DataType, explicit: bool) -> bool {
     }
 }
 
-/// The function: of the engine's own without an oid, by its name.
+/// The function, of the engine's own without an oid by its name, and the collation it is called under (inputcollid): what runs says the
+/// "C" collation, and that there is none.
 fn same_fn(f: &FuncDef, g: &FuncDef) -> bool {
-    f.oid == g.oid && f.name == g.name
+    f.oid == g.oid
+        && f.name == g.name
+        && std::ptr::fn_addr_eq(f.imp, g.imp)
+        && match (&f.coll, &g.coll) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.oid == b.oid && a.name == b.name,
+            (a, b) => a.is_none() && b.is_none(),
+        }
 }
 
 /// The function called the same way for the same result type (funcresulttype, funcvariadic;

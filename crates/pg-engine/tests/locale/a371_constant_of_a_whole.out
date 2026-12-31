@@ -1,0 +1,108 @@
+> CREATE DATABASE locale_cow TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_cow
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE t (k int, n text, c text COLLATE "C", i text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, x, x, x FROM unnest(ARRAY['a', 'A', 'b', 'B', '_', 'zz']) WITH ORDINALITY z(x, g)
+-- INSERT 0 6
+
+> CREATE INDEX t_p ON t (k) WHERE n < 'a'
+-- CREATE INDEX
+
+> CREATE INDEX t_n ON t (n)
+-- CREATE INDEX
+
+> CREATE FUNCTION nu(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT NULL::text'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION b1(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''b''::text'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s3(text, text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $2'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM t WHERE n = coalesce('a', i)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n < coalesce(NULL, 'b', c)
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n = CASE WHEN true THEN 'b' ELSE i END
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n = CASE WHEN k > 0 THEN 'b' WHEN true THEN 'a' ELSE i END
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n > nullif('b', 'q' COLLATE "C")
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE c = coalesce('b', i)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t WHERE c = 'b' OR c = coalesce('b', i)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t WHERE n = coalesce('b' COLLATE "C", i) COLLATE "de-x-icu"
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n IN ('b', b1(i))
+count:int8
+2
+-- SELECT 1
+
+> SELECT s3(nu(c), b1(i)) IS NULL FROM t WHERE k = 1
+?column?:bool
+t
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SET LOCAL enable_seqscan = off
+-- SET
+
+> SELECT count(*) FROM t WHERE n < lower('A' COLLATE "C")
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n = coalesce('a', i)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE n < 'a'
+count:int8
+1
+-- SELECT 1
+
+> CREATE INDEX t_c ON t (c)
+-- CREATE INDEX
+
+> SELECT count(*) FROM t WHERE c = 'b' OR c = coalesce('b', i)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> ROLLBACK
+-- ROLLBACK
+

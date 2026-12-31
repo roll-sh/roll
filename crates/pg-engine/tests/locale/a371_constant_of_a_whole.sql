@@ -1,0 +1,30 @@
+-- A constant that wins over the other arguments of a COALESCE, a CASE, a NULLIF or a strict call has the collation they derive together;
+-- and two comparisons are the same only under one collation (OR's arms, a partial index's predicate).
+CREATE DATABASE locale_cow TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C';
+\c locale_cow
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE t (k int, n text, c text COLLATE "C", i text COLLATE ci);
+INSERT INTO t SELECT g, x, x, x FROM unnest(ARRAY['a', 'A', 'b', 'B', '_', 'zz']) WITH ORDINALITY z(x, g);
+CREATE INDEX t_p ON t (k) WHERE n < 'a';
+CREATE INDEX t_n ON t (n);
+CREATE FUNCTION nu(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT NULL::text';
+CREATE FUNCTION b1(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''b''::text';
+CREATE FUNCTION s3(text, text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $2';
+SELECT count(*) FROM t WHERE n = coalesce('a', i);
+SELECT count(*) FROM t WHERE n < coalesce(NULL, 'b', c);
+SELECT count(*) FROM t WHERE n = CASE WHEN true THEN 'b' ELSE i END;
+SELECT count(*) FROM t WHERE n = CASE WHEN k > 0 THEN 'b' WHEN true THEN 'a' ELSE i END;
+SELECT count(*) FROM t WHERE n > nullif('b', 'q' COLLATE "C");
+SELECT count(*) FROM t WHERE c = coalesce('b', i);
+SELECT count(*) FROM t WHERE c = 'b' OR c = coalesce('b', i);
+SELECT count(*) FROM t WHERE n = coalesce('b' COLLATE "C", i) COLLATE "de-x-icu";
+SELECT count(*) FROM t WHERE n IN ('b', b1(i));
+SELECT s3(nu(c), b1(i)) IS NULL FROM t WHERE k = 1;
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SELECT count(*) FROM t WHERE n < lower('A' COLLATE "C");
+SELECT count(*) FROM t WHERE n = coalesce('a', i);
+SELECT count(*) FROM t WHERE n < 'a';
+CREATE INDEX t_c ON t (c);
+SELECT count(*) FROM t WHERE c = 'b' OR c = coalesce('b', i);
+ROLLBACK;

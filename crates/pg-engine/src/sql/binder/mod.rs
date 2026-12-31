@@ -1035,6 +1035,8 @@ pub struct Binder<'b, 'a> {
     /// text's or array's address; the value keeps it alive): Postgres's folded Const keeps the
     /// collation its expression derived.
     pub(crate) const_colls: HashMap<usize, (Value, Coll)>,
+    /// Those of `const_colls` that a merged call gave.
+    pub(crate) merged_consts: std::collections::HashSet<usize>,
     /// Scalar subqueries (by id) whose column is a table column with a collation other
     /// than its type's default: the collation the subquery derives.
     pub(crate) sub_colls: HashMap<usize, Coll>,
@@ -1499,6 +1501,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             lit_locs: HashMap::new(),
             unmatched: None,
             const_colls: HashMap::new(),
+            merged_consts: Default::default(),
             sub_colls: HashMap::new(),
             sub_field_colls: HashMap::new(),
             case_test_coll: None,
@@ -2901,6 +2904,14 @@ impl<'b, 'a> Binder<'b, 'a> {
             return Ok(e);
         }
         let from = e.ty();
+        // (A NULL under a collation: one of the other type, under it still.)
+        if !self.deparse
+            && from != *to
+            && let Some((null, c)) = expr::marked_null(&e)
+            && let null @ Expr::Const(Value::Null, _) = self.coerce_unchecked(null.clone(), to, cc, err)?
+        {
+            return Ok(if to.collatable() { Self::null_under(to, c.to_string()) } else { null });
+        }
         if let Some(deps) = &mut self.deps
             && from != *to
         {

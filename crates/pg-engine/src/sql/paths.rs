@@ -1482,6 +1482,10 @@ fn or_to_saop(ii: &IndexInfo, col: usize, qn: usize, arms: &[Expr]) -> Option<IC
         if args.len() != 2 || !btree_op(def.name) || !key_order_op(ii, col, def) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
             return None;
         }
+        // (An arm without a collation raises, whatever the index would find.)
+        if crate::sql::binder::no_collation(def) {
+            return None;
+        }
         let (k, v, op) = if matches_key(&args[0], key) && !args[1].is_volatile_call() {
             (&args[0], &args[1], def.name)
         } else if matches_key(&args[1], key) && !args[0].is_volatile_call() {
