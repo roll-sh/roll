@@ -26,6 +26,9 @@ roll without stopping it.
   the database keeps what it has, and `INFO replication` says why (`master_sync_refused:…`). Raise the
   database's memory, or make room on the old server. It asks again after a minute, then less and less often,
   up to an hour apart; the same `REPLICAOF` once more asks at once.
+- **What comes later has to fit, too.** If your server grows more than an eighth over the memory your database
+  may have, the link ends in the same way, and what the database has by then can still be read. A replica
+  removes no keys to make room, whatever its eviction policy: that begins with `REPLICAOF NO ONE`.
 - **Following ends when the database moves to another node**, as with each release of roll. It
   keeps all it had by then, but it's a primary of its own and gets nothing more from your server. So look
   at `ROLE` before you switch. If it says `master`, start again at step 1. That takes a new copy.
