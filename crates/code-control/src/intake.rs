@@ -85,8 +85,8 @@ impl Intake {
             }
             // (By what is here: who only says that much is coming takes nobody's room.)
             if all > place.size() {
-                let size = all.max(2 * place.size()).min(most);
-                self.0.more(&mut place, size - place.size(), until).await.map_err(no_room)?;
+                let (size, had) = (all.max(2 * place.size()).min(most), place.size());
+                self.0.more(&mut place, size - had, until).await.map_err(no_room)?;
                 bytes.reserve_exact(size - bytes.len());
             }
             bytes.extend_from_slice(&data);

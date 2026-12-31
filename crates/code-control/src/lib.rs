@@ -895,6 +895,7 @@ impl Code {
         let ci_hosted = ci_runners::hosted::Hosted::new(config.ci_hosted.as_ref())?;
         let ci_actions = ci_runners::actions::Actions::new(config.ci_actions.as_ref())?;
         let mcp_audit = mcp::audit_writer(db.sql().clone())?;
+        let intake = intake::Intake::new(config.room.as_ref());
         let code = Arc::new_cyclic(|me| Code {
             config,
             store,
@@ -922,7 +923,7 @@ impl Code {
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),
             github_listener: std::sync::OnceLock::new(),
-            intake: intake::Intake::new(config.room.as_ref()),
+            intake,
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
