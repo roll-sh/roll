@@ -518,7 +518,10 @@ impl<E: Engine> Conn<E> {
             _ = closed.cancelled() => return Err(Stop::Close(None)),
             _ = self.node.stopping.cancelled(), if !self.entry.of.elsewhere() => return Err(Stop::Close(Some(shutdown()))),
             // (Whoever left while they stood in line isn't looked up.)
-            () = left(&self.wire.output.link) => return Err(Stop::Close(None)),
+            () = left(&self.wire.output.link) => {
+                tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a statement that waited isn't run: its client has left");
+                return Err(Stop::Close(None));
+            }
             known = asked => known.map_err(|_| {
                 tracing::warn!(db = self.db, "mysql: no turn to read the users, others wait for the catalog");
                 try_again("'s users couldn't be read", login)
@@ -578,7 +581,14 @@ impl<E: Engine> Conn<E> {
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin. The same if its client left: nobody
         // would hear that the statement was run. (Once one runs, `listen` hears that.)
-        if closed.is_cancelled() || self.wire.output.link.has_closed() { Err(Stop::Close(None)) } else { Ok(()) }
+        if closed.is_cancelled() {
+            return Err(Stop::Close(None));
+        }
+        if self.wire.output.link.has_closed() {
+            tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a statement that waited isn't run: its client has left");
+            return Err(Stop::Close(None));
+        }
+        Ok(())
     }
 
     fn obey(&mut self, settings: Settings) {
