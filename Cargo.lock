@@ -6138,6 +6138,7 @@ name = "mq-shovel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-rs",
  "axum",
  "bytes",
  "futures-util",

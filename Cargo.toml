@@ -129,6 +129,8 @@ hex = "0.4"
 rustls-native-certs = "0.8"
 tokio-postgres-rustls = "0.13"
 lapin = "4"
+# lapin's way to its runtime and streams: the version it uses itself.
+async-rs = { version = "0.8", default-features = false, features = ["tokio"] }
 parking_lot = "0.12"
 regex = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
