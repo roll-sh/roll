@@ -643,6 +643,44 @@ mod tests {
     }
 
     #[test]
+    fn a_body_stays_as_it_came() {
+        let list = Value::List(vec![Value::str("a"), Value::Map(vec![(Value::sym("k"), Value::List(vec![Value::Null, Value::Bool(true)]))])]);
+        for (body, data) in [
+            (vec![Value::described(code::AMQP_VALUE, list.clone())], None),
+            (vec![Value::described(code::AMQP_SEQUENCE, list.clone()), Value::described(code::AMQP_SEQUENCE, Value::List(vec![]))], None),
+            (vec![Value::described(code::DATA, Value::Binary("one".into())), Value::described(code::DATA, Value::Binary("two".into()))], Some("onetwo")),
+            (vec![], Some("")),
+        ] {
+            let mut sent = BytesMut::new();
+            body.iter().for_each(|v| v.encode(&mut sent));
+            let sent = sent.freeze();
+            let m = Amqp1Message::decode(sent.clone()).unwrap();
+            assert_eq!((&m.body_raw, m.data.as_deref(), &m.value), (&sent, data.map(str::as_bytes), &None));
+            // It's looked at all the same: one that ends too early isn't a message.
+            if !sent.is_empty() {
+                assert!(Amqp1Message::decode(sent.slice(..sent.len() - 1)).is_err());
+            }
+        }
+        // Only a request's is read.
+        let mut sent = BytesMut::new();
+        Value::described(code::AMQP_VALUE, list.clone()).encode(&mut sent);
+        assert_eq!(Amqp1Message::decode_request(sent.freeze()).unwrap().value, Some(list));
+    }
+
+    #[test]
+    fn properties_have_a_limit_and_stored_ones_are_read() {
+        let of = |n: usize| {
+            let mut b = BytesMut::new();
+            let all = (0..n).map(|i| (Value::str(&format!("k{i:06}")), Value::str("v"))).collect();
+            Value::described(code::APPLICATION_PROPERTIES, Value::Map(all)).encode(&mut b);
+            b.freeze()
+        };
+        assert_eq!(Amqp1Message::decode(of(10_000)).unwrap().application_properties.len(), 10_000);
+        assert!(Amqp1Message::decode(of(30_000)).is_err());
+        assert_eq!(Amqp1Message::decode_stored(of(30_000)).unwrap().application_properties.len(), 30_000);
+    }
+
+    #[test]
     fn from_091_message() {
         let mut h = FieldTable::new();
         h.insert("app", FieldValue::I32(3));
