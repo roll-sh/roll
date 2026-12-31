@@ -41,6 +41,20 @@ impl OutCol {
         }
     }
 
+    /// The collation, by name, its values have, where that isn't its type's own.
+    pub(crate) fn own_collation(&self, cat: &crate::catalog::Catalog) -> Option<String> {
+        use crate::sql::binder::Coll;
+        if !self.ty.collatable() {
+            return None;
+        }
+        let c = match &self.collation {
+            Some(Coll::Implicit(c) | Coll::Explicit(c, _)) => Some(c.clone()),
+            Some(Coll::None | Coll::Conflict(..)) => None,
+            None => crate::sql::binder::declared_collation(cat, self.table, self.attnum),
+        };
+        c.or_else(|| cat.typcollation(self.domain?)).filter(|c| self.ty.default_collation() != Some(c.as_str()))
+    }
+
     /// Its collation's oid (0: a type without one, or none derived).
     pub fn collation_oid(&self, cat: &crate::catalog::Catalog) -> u32 {
         use crate::sql::binder::Coll;
