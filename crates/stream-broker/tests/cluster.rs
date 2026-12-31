@@ -131,6 +131,8 @@ struct Fleet {
     linger: Duration,
     /// How long a transaction's end waits for its markers.
     markers_timeout: Duration,
+    /// How long a handoff waits for what still uses the stream, if not as long as the timings say.
+    handoff_timeout: Option<Duration>,
 }
 
 struct TestNode {
@@ -161,7 +163,7 @@ impl Fleet {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("catalog.db")), "streams").unwrap();
         // One object store for every node (S3 under one prefix with ROLL_E2E_S3_BUCKET).
         let storage = test_config(&dir).storage;
-        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200, linger: Duration::from_millis(5), markers_timeout: T })
+        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200, linger: Duration::from_millis(5), markers_timeout: T, handoff_timeout: None })
     }
 
     fn timings(&self, id: &str, url: &str) -> ClusterConfig {
@@ -170,7 +172,7 @@ impl Fleet {
             *d *= self.scale;
         }
         // Handoffs flush and upload before letting go.
-        c.handoff_timeout *= 2;
+        c.handoff_timeout = self.handoff_timeout.unwrap_or(c.handoff_timeout * 2);
         c
     }
 
@@ -803,6 +805,28 @@ async fn what_is_open_when_the_clients_side_ends_is_answered() {
         assert_eq!(answered, asked, "{topic}");
         assert_eq!(http_read(&at.http, topic).await, ["0", "1", "2", "3", "4", "5", "6"], "{topic}");
     }
+}
+
+/// A client whose side ended and that still waits for an answer (a fetch that waits long) doesn't hold up its stream's move for longer than
+/// one that is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_client_whose_side_ended_doesnt_hold_up_a_move() {
+    let mut f = Fleet::new(Kind::Memory, "ended").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "quiet", serde_json::json!({})).await;
+    let next = fetch_request::FetchPartition::default().with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+    let next = fetch_request::FetchTopic::default().with_topic(TopicName(StrBytes::from_static_str("quiet"))).with_partitions(vec![next]);
+    let next = FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(12_000).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![next]);
+    let mut c = Conn::connect(&a.kafka).await;
+    c.send(12, &next).await;
+    c.end().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    next_tenure(&a, &id).await;
+    // (It leaves within a second, and stays two for its answers.)
+    assert!(began.elapsed() < Duration::from_secs(8), "the move took {:?}", began.elapsed());
 }
 
 async fn a_producer_goes_on_after_a_kill_without_an_answer(kind: Kind) {

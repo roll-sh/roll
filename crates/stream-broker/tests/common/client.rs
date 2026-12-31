@@ -85,12 +85,17 @@ impl Conn {
         id
     }
 
+    /// The end of what this side sends. It still reads.
+    pub async fn end(&mut self) {
+        self.io.shutdown().await.unwrap();
+    }
+
     /// The first half of a request, and then the end of what this side sends. It still reads.
     pub async fn send_half_and_end<R: Request>(&mut self, version: i16, req: &R) {
         let (_, buf) = self.encoded(version, req);
         self.io.write_u32(buf.len() as u32).await.unwrap();
         self.io.write_all(&buf[..buf.len() / 2]).await.unwrap();
-        self.io.shutdown().await.unwrap();
+        self.end().await;
     }
 
     pub async fn recv<R: Request>(&mut self, version: i16) -> (i32, R::Response) {

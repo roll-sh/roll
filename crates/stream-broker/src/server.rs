@@ -415,6 +415,10 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     // since, which nobody reads any more: it asks the next owner. A produce is waited for as long as the
     // stream is here: a producer that isn't idempotent writes twice if it isn't answered.
     let waited = async {
+        if !moving {
+            // Its client's side ended before, and the stream may move yet.
+            (&mut leaving).await;
+        }
         tokio::time::sleep(LEAVES_WITHIN).await;
         while Arc::strong_count(&produces) > 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -423,7 +427,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     let answered = tokio::select! {
         r = cut.or(in_time(&signing_in, &mut writer)) => matches!(r, Some(Some(_))),
         () = &mut over => false,
-        () = waited, if moving => false,
+        () = waited => false,
     };
     if !answered {
         writer.abort();
