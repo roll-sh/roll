@@ -74,7 +74,9 @@ and a month asleep.
 Don't say all of roll runs on AWS: the sandboxes run on roll's own fleet.
 
 `SCENES` in `deploy-demo.tsx` holds the steps. The pictures are the dashboard rendered by
-`scripts/marketing-shots/deploy.mjs`. The demo pauses with its button, offscreen or in a
+`scripts/marketing-shots/deploy.mjs` (`shots.mjs deploy`, or `deploy dark-3` for one), the same shop
+as the product pages'. After rendering, check each step's `cursor` and `focus` (what a phone looks
+at) against its picture. The demo pauses with its button, offscreen or in a
 hidden tab. With reduced motion it shows the live shop.
 
 "Set up with AI" copies `AGENT_PROMPT` (`lib/marketing.ts`), one sentence for a coding agent. The page
@@ -239,8 +241,14 @@ floor is one thing roll does with agents, and you do it there:
   `src/assets/marketing/dash-<name>.webp`, imported through Vite (never `public/`: every file there
   is a reserved owner name). Never draw a mock of a dashboard page. Run it again after a page it
   covers changes, and stop its server afterwards.
-- `components/marketing/shots.ts` lists them. Each has its tab label and its `beats`: the stops of
-  the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
+- They show one account (`account.mjs`): Ada in the org Acme, its people and bots, and what its
+  things did and cost. It should look like a month of a real, healthy shop, so numbers that show in
+  two places agree. The browser's clock stands still at `NOW` and motion is reduced: no picture
+  catches a count between two digits.
+- `shots.mjs probe <path>` renders any page and lists what it asked for that nothing answers. An
+  "unmatched" line after a render is a part of the page that may say it couldn't be read: look.
+- `components/marketing/shots.ts` lists them, one for each product page that shows its page of the
+  dashboard. Each has its label and its `beats`: the stops of the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
   in the render's own pixels (`[x, y, width, height]` of 1360×850). The first beat has no focus:
   the whole page. After re-rendering a page whose layout moved, measure its rectangles again.
 - `Tour` (`components/marketing/shot.tsx`) shows a page at a time and points at each beat's part:
@@ -253,8 +261,7 @@ floor is one thing roll does with agents, and you do it there:
   - `pin()` puts the callout beside the part (right, left, above, below: the first with room), and
     where nothing has room, where it covers the least of the part. Below 560px it sits under the
     picture.
-  - A beat's `focus` holds everything its sentence names (Postgres' "beside the connection string"
-    rings the editor and the connection string).
+  - A beat's `focus` holds everything its sentence names.
   - It goes on by itself while on screen and while the callout isn't hovered or focused. The tabs
     pick a page, the callout's bars a stop. Under reduced motion nothing moves by itself and the
     camera cuts.

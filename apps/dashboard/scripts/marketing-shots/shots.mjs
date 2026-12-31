@@ -7,15 +7,16 @@
 //
 // It needs playwright-core (`npm i --prefix /tmp/roll-pw playwright-core`, or run it with
 // `npx -p playwright-core node …`) and Google Chrome. PNGs go to /tmp/roll-dash-shots, WebPs to
-// src/assets/marketing/dash-<name>.webp (cwebp). `probe <path>` renders one page and lists what it
-// asked for that the fixtures don't answer.
+// src/assets/marketing/dash-<name>.webp (cwebp). `deploy [dark-3…]` renders the home page's hero.
+// `probe <path>` renders one page and lists what it asked for that the fixtures don't answer.
 
 import { execFileSync } from "node:child_process";
 import { mkdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ORDERS_SQL, SHOP, answer, setScene } from "./fixtures.mjs";
+import { NOW, standInAcme } from "./account.mjs";
+import { SHOP, answerAda, setScene } from "./fixtures.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright-core");
 
@@ -29,56 +30,40 @@ const WEBP_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src/assets
 
 /** Each shot: the page, the scheme, and what to do before the picture. */
 const SHOTS = {
-  canvas: { path: `/dashboard/projects/${SHOP}` },
-  // en-GB: the tail's times fit their column without an AM/PM.
-  streams: { path: "/dashboard/open/stream/st_orders", wait: 6000, locale: "en-GB" },
+  streams: { path: "/dashboard/open/stream/st_orders", locale: "en-GB" },
   service: { path: "/dashboard/open/service/svc_web" },
-  secrets: { path: `/dashboard/projects/${SHOP}?card=secrets` },
-  search: { path: "/dashboard/search/sc_catalog#discover?view=search-log&tf=%40timestamp&range=24h&col=query&col=results&col=latency_ms&col=country&col=device", wait: 3000, scene: { loaded: true } },
+  secrets: { path: `/dashboard/projects/${SHOP}?card=secrets&item=%2FDATABASE_URL` },
+  // What people typed stays hidden until somebody asks for it.
+  search: {
+    path: "/dashboard/open/search/sc_catalog",
+    scene: { loaded: true },
+    before: async (page) => {
+      await page.getByRole("button", { name: "Show the words" }).click();
+      await page.waitForTimeout(500);
+    },
+  },
   // The repo's pages load on the server when opened directly, out of the fixtures' reach: open
   // the code page and follow the link, so they load in the browser.
   code: {
     path: "/dashboard/code",
     before: async (page) => {
-      await page.getByText("The storefront, its API and the fulfilment worker.").click();
+      await page.getByTitle("acme/shop").click();
       await page.waitForURL("**/acme/shop");
-      await page.getByRole("navigation", { name: "Repository sections" }).getByRole("button", { name: /^queue/ }).click();
+      await page.getByRole("link", { name: /^Queue/ }).click();
       await page.waitForTimeout(2500);
     },
   },
-  // The agents surface's own demo owner (lib/agents-demo.ts, "for screenshots and the marketing
-  // page"): simulated in memory, no API involved.
-  agents: {
-    path: "/dashboard/agents?demo",
-    wait: 3000,
-    before: async (page) => {
-      // Fit twice: everything on the canvas in view.
-      const fit = page.getByRole("button", { name: /^Fit/ });
-      await fit.click();
-      await page.waitForTimeout(500);
-      await fit.click();
-      await page.mouse.move(800, 600);
-      await page.waitForTimeout(1500);
-    },
-  },
-  postgres: {
-    path: "/dashboard/open/postgres/proj_main?place=sql",
-    before: async (page) => {
-      await page.locator("textarea").first().fill(ORDERS_SQL);
-      await page.getByRole("button", { name: /^Run/ }).click();
-      await page.waitForTimeout(2500);
-    },
-  },
+  postgres: { path: "/dashboard/open/postgres/proj_main" },
 };
 
 async function open(browser, shot, unmatched) {
   const { path, scheme = "dark" } = shot;
   setScene(shot.scene);
-  const ctx = await browser.newContext({ viewport: shot.viewport ?? { width: 1360, height: 850 }, deviceScaleFactor: shot.scale ?? SCALE, colorScheme: scheme, locale: shot.locale ?? "en-US", timezoneId: "Europe/Berlin" });
-  await ctx.addInitScript(shot.init ?? (() => {
-    localStorage.setItem("roll.code.token", "roll_admin_demo");
-    localStorage.setItem("roll.operator", "1");
-  }));
+  const ctx = await browser.newContext({ viewport: shot.viewport ?? { width: 1360, height: 850 }, deviceScaleFactor: shot.scale ?? SCALE, colorScheme: scheme, reducedMotion: "reduce", locale: shot.locale ?? "en-US", timezoneId: "Europe/Berlin" });
+  // The day stands still, so no clock or count is caught between two digits.
+  await ctx.clock.setFixedTime(NOW * 1000);
+  await ctx.addInitScript(standInAcme);
+  if (shot.init) await ctx.addInitScript(shot.init);
   await ctx.route(`${API}/**`, (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -88,7 +73,7 @@ async function open(browser, shot, unmatched) {
     try {
       sent = req.postDataJSON();
     } catch {}
-    const hit = (shot.answer ?? answer)(req.method(), url, req.headers(), sent);
+    const hit = (shot.answer ?? answerAda)(req.method(), url, req.headers(), sent);
     if (!hit) unmatched.add(`${req.method()} ${url.pathname}${url.search}`);
     const { status, body, sse } = hit ?? { status: 404, body: { error: "not_found" } };
     if (sse !== undefined) return route.fulfill({ status, headers, contentType: "text/event-stream", body: sse });
@@ -97,7 +82,9 @@ async function open(browser, shot, unmatched) {
   const page = await ctx.newPage();
   page.on("pageerror", (e) => unmatched.add(`PAGE ERROR ${e.message}`));
   page.on("console", (m) => m.type() === "error" && !m.text().includes("404") && unmatched.add(`CONSOLE ${m.text().slice(0, 400)}`));
-  await page.goto(BASE + path, { waitUntil: "networkidle" });
+  await page.goto(BASE + path);
+  // A page that asks again and again (a followed log) never goes quiet.
+  await page.waitForLoadState("networkidle", { timeout: 12_000 }).catch(() => {});
   await page.waitForTimeout(shot.wait ?? 1500);
   return { ctx, page };
 }
@@ -113,8 +100,14 @@ const cors = (req) => ({
 async function shoot(browser, name, shot) {
   const unmatched = new Set();
   const { ctx, page } = await open(browser, shot, unmatched);
-  if (shot.before) await shot.before(page);
   const png = join(PNG_DIR, `${name}.png`);
+  try {
+    await shot.before?.(page);
+  } catch (e) {
+    // What it looked like where it stopped.
+    await page.screenshot({ path: png });
+    throw new Error(`${name} stopped at ${page.url()} (${png}): ${e.message.split("\n")[0]}; ${[...unmatched].join("; ")}`);
+  }
   await page.screenshot({ path: png, animations: "disabled" });
   await ctx.close();
   const webp = join(WEBP_DIR, shot.name ? `${name}.webp` : `dash-${name}.webp`);
@@ -131,13 +124,13 @@ try {
   const [first, ...rest] = process.argv.slice(2);
   if (first === "probe") {
     const unmatched = new Set();
-    const { ctx, page } = await open(browser, { path: rest[0] ?? "/dashboard", scheme: rest[1] }, unmatched);
+    const { ctx, page } = await open(browser, { path: rest[0] ?? "/dashboard", scheme: rest[1], scale: 1 }, unmatched);
     await page.screenshot({ path: join(PNG_DIR, "probe.png") });
     await ctx.close();
     for (const u of unmatched) console.log(u);
   } else if (first === "deploy") {
     const { deploymentShots } = await import("./deploy.mjs");
-    for (const shot of deploymentShots) await shoot(browser, shot.name, shot);
+    for (const shot of deploymentShots.filter((s) => !rest.length || rest.some((r) => s.name.includes(r)))) await shoot(browser, shot.name, shot);
   } else {
     const names = first ? [first, ...rest] : Object.keys(SHOTS);
     for (const name of names) await shoot(browser, name, SHOTS[name]);
