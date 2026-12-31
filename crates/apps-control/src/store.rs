@@ -1584,6 +1584,14 @@ pub struct MinuteRow {
     pub over_capacity: i64,
 }
 
+impl MinuteRow {
+    /// Whether its `cpu` and `memory_bytes` were measured: instances that ran hold some memory, so
+    /// none is a runtime that can't say (Fargate).
+    pub fn measured(&self) -> bool {
+        self.memory_bytes > 0 || self.instances == 0
+    }
+}
+
 /// What a deployments list is narrowed to (`…/deploys?status=&actor=&q=`).
 #[derive(Clone, Debug, Default)]
 pub struct DeployFilter {

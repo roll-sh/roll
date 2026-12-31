@@ -1187,8 +1187,8 @@ type Metrics = {
   minutes: number[];         // unix minute of each point, oldest first
   requests: number[]; errors: number[]; // 5xx
   p50_ms: number[]; p95_ms: number[]; p99_ms: number[];
-  cpu: number[];             // cores used, average over the minute
-  memory_bytes: number[];    // resident, max over the minute
+  cpu: (number | null)[];    // cores used, average over the minute; null, as memory_bytes: instances ran and nothing could measure them (Fargate): they're metered by their size
+  memory_bytes: (number | null)[]; // resident, max over the minute
   instances: number[];
   cold_starts: number[];
   cold_start_ms: number[];   // average of the minute's cold starts (0 when none)
