@@ -179,8 +179,9 @@ type Query = (Statement | { statements: Statement[] /* 1–100 */ }) & {
   schema?: string;                   // the current database (USE); default "app"
   read_only?: boolean;               // the engine refuses to write
 };
-interface Statement { sql: string; params?: Value[] /* for its "?"s */ }
+interface Statement { sql: string; params?: Value[] /* for its "?"s: 65,535 at most */ }
 
+// An answer over 64 KB breaks off when nothing of it is read for 30 s, or after 30 s and 4 s for each megabyte in all.
 interface QueryAnswer { results: Result[]; ms: number }
 interface Result {
   columns: { name: string; type: string /* "bigint unsigned", "varchar(255)", "json" */ }[];

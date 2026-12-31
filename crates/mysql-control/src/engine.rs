@@ -2,7 +2,7 @@
 //! mysql-engine. A database is opened by its first use and let go a few seconds after its last.
 
 use crate::users::{self, Login, Users};
-use crate::{PRODUCT, SCHEMA, console};
+use crate::{PRODUCT, SCHEMA, console, held};
 use crate::sql::{Answer, Query};
 use budget::Who;
 use budget::cores::Tells;
@@ -107,6 +107,11 @@ impl Engine {
     /// So many queries over HTTP at a time for each database that is opened from now on, instead of the usual 500: a test fills them all.
     pub fn queries_at_a_time(&self, most: usize) {
         self.queries.store(most, Ordering::Relaxed);
+    }
+
+    /// Whose part of the node a database takes.
+    fn who(&self, id: &str) -> Who {
+        self.pays.get().map(|f| f(id)).map_or_else(|| Who::new(id, id), |p| Who::new(&p.account, id).with_percent(p.percent))
     }
 
     /// What whoever runs roll hears of (docs/databases/README.md, "What to watch").
@@ -441,15 +446,18 @@ impl tenant_control::Engine for Engine {
 }
 
 impl crate::Engine for Engine {
-    fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>> {
+    fn room_for(&self, id: &str) -> held::Room {
+        held::Room::new(self.node.cfg.memory.nothing(&self.who(id)))
+    }
+
+    fn run_in<'a>(&'a self, d: &'a Database, q: Query, room: held::Room) -> Fut<'a, Result<(Answer, held::Room)>> {
         Box::pin(async move {
             let opening = tokio::time::timeout(console::TIME, self.node.open(&d.id));
             let db = opening.await.map_err(|_| Error::Busy("opening the database takes longer than usual; try again".into()))?.map_err(unopened)?;
             let places = if q.own { &db.own_queries } else { &db.queries };
             let place = places.clone().try_acquire_owned().map_err(|_| Error::Busy("as many queries of this database are at work as it may have at a time; try again".into()))?;
             db.usage.add(&d.id, Used { queries: q.statements.len() as i64, ..Default::default() });
-            let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
-            let runs = self.node.cfg.cores.runs(&who);
+            let runs = self.node.cfg.cores.runs(&self.who(&d.id));
             runs.tell(&db.works);
             // Should its database move, it has as long as clients' statements do.
             let db = Arc::new(db);
@@ -457,7 +465,7 @@ impl crate::Engine for Engine {
                 let db = db.clone();
                 async move { db.over().await }
             };
-            console::run(db.served.0.clone(), runs, q, (db, place), over).await
+            console::run(db.served.0.clone(), runs, q, room, (db, place), over).await
         })
     }
 

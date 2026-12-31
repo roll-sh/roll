@@ -56,7 +56,8 @@ pub fn within<T>(hold: Option<Hold>, read: impl FnOnce() -> Result<T, String>) -
     match (r, full) {
         (_, Some(full)) => Err(full.into()),
         (Err(e), _) if left == 0 => Err(Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e)),
-        (Err(e), _) => Err(Refused::invalid(format!("the request can't be read: {e}"))),
+        // (What serde says may repeat all that was sent.)
+        (Err(e), _) => Err(Refused::invalid(format!("the request can't be read: {e:.500}"))),
         (Ok(t), _) => Ok((
             t,
             hold.map(|mut h| {
