@@ -156,6 +156,8 @@ pub(crate) struct Held {
     pub person: bool,
     /// A token of an admin's (the guardrails pass it under `exempt_admins`).
     pub admin: bool,
+    /// A token's or a connection's rules, whoever's: not a person's own session.
+    pub token: bool,
     /// A person's session: its standing rules and elevations, joined per route ([`judge`]).
     pub session: Option<crate::elevation::Session>,
 }
@@ -263,6 +265,14 @@ impl Access {
             Ok(l) => l,
             Err(d) => return Ok(d),
         };
+        // What only a person does themselves, whatever a token's rules allow.
+        let no = |code, why| Ok(Decision { code: Some(code), route: Some(format!("{} {}", loc.row.method, loc.row.route)), ..Decision::deny(why) });
+        if let Some(only) = loc.row.session_only.filter(|_| held.token || req.agent) {
+            return no("needs_session", format!("{} needs a person's signed-in session", only.what));
+        }
+        if let Some(why) = loc.row.refuses_without_person.filter(|_| held.token && held.user.is_none()) {
+            return no(roll_auth::person_only::CODE, why.to_string());
+        }
         let d = self.judge(held, &loc, req.agent, at, with).await?;
         // As the gate: what couldn't be read about it is no reason to refuse, or to ask.
         if d.outcome != Outcome::Allow && crate::evaluate::unread(&loc.target) {
@@ -275,6 +285,7 @@ impl Access {
     pub(crate) async fn held(self: &Arc<Self>, subject: Subject, now: i64, with: &With<'_>) -> Result<std::result::Result<Held, Decision>> {
         let policy = with.policy;
         let past_end = matches!(subject, Subject::PastEnd(_));
+        let token = !matches!(subject, Subject::Operator { .. } | Subject::Session(_));
         let (scope, ask_otherwise, user, named, session) = match subject {
             Subject::Operator { admin: false } => return Ok(Err(Decision::said(Outcome::Allow, "the operator may do everything"))),
             // An admin signed in acts as the operator, held by the guardrails all the same:
@@ -336,7 +347,7 @@ impl Access {
             }
         };
         let session_person = session.is_some();
-        let held = Held { scope, ask_otherwise, user, named, person: session_person, admin: false, session };
+        let held = Held { scope, ask_otherwise, user, named, person: session_person, admin: false, token, session };
         if session_person {
             return Ok(Ok(held));
         }
