@@ -596,6 +596,93 @@ async fn eventually<T: std::fmt::Debug>(secs: u64, mut check: impl AsyncFnMut() 
     }
 }
 
+/// An answer that is still being streamed when the cluster's owner stops, to a client of the other
+/// node's REST port and to the console: the cluster moves at once, so everybody else is answered,
+/// and the owner leaves only once the answer is sent. Its tokens are metered all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_stops_stays_for_the_answers_it_streams() {
+    use futures::StreamExt;
+    // The model: half of its answer, and the other half when it's told to.
+    let rest = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let told = rest.clone();
+    let router = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || async move {
+            let said = |s: &str| format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"content": s}}]}));
+            let usage = format!("data: {}\n\n", json!({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}}));
+            let (first, last) = (said("first"), said("last") + &usage + "data: [DONE]\n\n");
+            let pieces = futures::stream::once(async move { first }).chain(futures::stream::once(async move {
+                told.notified().await;
+                last
+            }));
+            ([("content-type", "text/event-stream")], axum::body::Body::from_stream(pieces.map(Ok::<_, std::convert::Infallible>)))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let http = reqwest::Client::new();
+    for console in [false, true] {
+        let (a, b) = two_nodes(if console { "fleet-stays-console" } else { "fleet-stays" }, |c| {
+            sealed(c);
+            c.node_settings.push((search_control::INFERENCE_ALLOW_PRIVATE.into(), "true".into()));
+            c.node_settings.push(("xpack.inference.skip_validate_and_start".into(), "true".into()));
+        })
+        .await;
+        let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "chatty"}))).await;
+        assert_eq!(s, 200, "{c}");
+        let (id, pw) = (c["id"].as_str().unwrap().to_string(), c["password"].as_str().unwrap().to_string());
+        let endpoint = json!({"service": "openai", "service_settings": {"api_key": "sk-1", "model_id": "gpt", "url": model}});
+        let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/_inference/completion/chat", a.rest), Some(("chatty", pw.as_str())), Some(endpoint)).await;
+        assert_eq!(s, 200, "{v}");
+        let key = search_control::cluster::key("chatty");
+        let (owner, other) = if a.cluster.owns(&key) { (&a, &b) } else { (&b, &a) };
+        let asked = if console {
+            let ask = json!({"method": "POST", "path": "/_inference/completion/chat/_stream", "body": {"input": "hi"}});
+            http.post(format!("{}/v1/search/clusters/{id}/request", other.api)).json(&ask)
+        } else {
+            http.post(format!("{}/_inference/completion/chat/_stream", other.rest)).basic_auth("chatty", Some(&pw)).json(&json!({"input": "hi"}))
+        };
+        let r = asked.send().await.unwrap();
+        assert_eq!(r.status(), 200, "console {console}");
+        let mut pieces = r.bytes_stream();
+        let mut got = String::new();
+        while !got.contains("first") {
+            let piece = tokio::time::timeout(Duration::from_secs(20), pieces.next()).await.expect("the first half").expect(&got).unwrap();
+            got += &String::from_utf8_lossy(&piece);
+        }
+
+        let mut drain = tokio::spawn({
+            let cluster = owner.cluster.clone();
+            async move { cluster.drain(Duration::from_secs(20)).await }
+        });
+        let began = std::time::Instant::now();
+        while owner.cluster.owns(&key) && began.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Somebody else, who asks until there's an answer.
+        let (mut refused, mut last) = (0, 0);
+        while last != 200 && began.elapsed() < Duration::from_secs(30) {
+            last = call(&http, reqwest::Method::GET, format!("{}/_cluster/health", other.rest), Some(("chatty", pw.as_str())), None).await.0;
+            refused += usize::from(last != 200);
+        }
+        let waited = began.elapsed();
+        println!("console {console}: another request was answered after {waited:?}, {refused} refused before");
+        assert!(last == 200 && waited < Duration::from_secs(5), "another request got {last} after {waited:?} ({refused} refused before)");
+        assert!(!owner.cluster.owns(&key) && other.cluster.owns(&key));
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut drain).await.is_err(), "it left with half an answer sent (console {console})");
+        rest.notify_one();
+        while let Some(piece) = pieces.next().await {
+            got += &String::from_utf8_lossy(&piece.unwrap());
+        }
+        assert!(got.contains("last") && got.ends_with("data: [DONE]\n\n"), "console {console}: {got}");
+        tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves once the answer is sent").unwrap();
+        owner.control.sample().await.unwrap();
+        let (_, usage) = call(&http, reqwest::Method::GET, format!("{}/v1/search/clusters/{id}/usage", other.api), None, None).await;
+        assert_eq!((&usage["input_tokens"], &usage["output_tokens"]), (&json!(11), &json!(7)), "console {console}: {usage}");
+    }
+}
+
 /// A cluster's due jobs move with it: after its owner drains, a watch on a one-second schedule
 /// runs on the next owner with no request waking the cluster, and no scheduled run runs twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
