@@ -200,6 +200,23 @@ pub struct Alternator {
     in_flight: std::sync::atomic::AtomicU64,
 }
 
+/// Where what requests hold is counted.
+#[async_trait::async_trait]
+pub trait Room: Send {
+    /// The request holds `bytes` from now on, more than before or less. An error is its answer.
+    async fn holds(&mut self, bytes: usize) -> Result<()>;
+}
+
+/// Nothing is counted (tests, embedding).
+pub struct Unbounded;
+
+#[async_trait::async_trait]
+impl Room for Unbounded {
+    async fn holds(&mut self, _: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl Alternator {
     pub fn new(backend: Arc<dyn Backend>, config: Config) -> Alternator {
         backend.set_streams_increased_compatibility(config.streams_increased_compatibility);
@@ -360,9 +377,14 @@ impl Alternator {
 
     /// Handles one HTTP request.
     pub async fn handle(&self, req: HttpRequest) -> HttpResponse {
+        self.handle_in(req, &mut Unbounded).await
+    }
+
+    /// [`Alternator::handle`] with `room` for what the request holds.
+    pub async fn handle_in(&self, req: HttpRequest, room: &mut dyn Room) -> HttpResponse {
         let mut resp = match http::route(&req.method, &req.path) {
             Route::Api => {
-                let mut r = self.api(&req).await;
+                let mut r = self.api(&req, room).await;
                 http::add_cors(&req, &mut r, false);
                 r
             }
@@ -407,10 +429,15 @@ impl Alternator {
             .err()?;
         self.metrics
             .add("scylla_alternator_authentication_failures", &[], 1.0);
-        let mut resp = HttpResponse::error(&e);
+        Some(self.error(req, &e))
+    }
+
+    /// The answer to an API request that isn't handled.
+    pub fn error(&self, req: &HttpRequest, e: &Error) -> HttpResponse {
+        let mut resp = HttpResponse::error(e);
         http::add_cors(req, &mut resp, false);
         self.dress(&mut resp);
-        Some(resp)
+        resp
     }
 
     /// The headers every answer has.
@@ -428,7 +455,7 @@ impl Alternator {
         }
     }
 
-    async fn api(&self, req: &HttpRequest) -> HttpResponse {
+    async fn api(&self, req: &HttpRequest, room: &mut dyn Room) -> HttpResponse {
         use std::sync::atomic::Ordering;
         // `max_concurrent_requests_per_shard`: shed (the body is already read, so the
         // connection stays usable).
@@ -442,16 +469,16 @@ impl Alternator {
             ));
         }
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let resp = self.api_counted(req).await;
+        let resp = self.api_counted(req, room).await;
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
         resp
     }
 
-    async fn api_counted(&self, req: &HttpRequest) -> HttpResponse {
+    async fn api_counted(&self, req: &HttpRequest, room: &mut dyn Room) -> HttpResponse {
         let started = std::time::Instant::now();
         let op = http::operation(req.header("x-amz-target").as_deref());
         let stats = crate::metrics::RequestStats::default();
-        let mut resp = self.api_inner(req, &op, &stats).await;
+        let mut resp = self.api_inner(req, &op, &stats, room).await;
         let known = OPERATIONS.contains(&op.as_str());
         const FAILED: &[u8] = b"ConditionalCheckFailedException";
         let condition_failed =
@@ -490,6 +517,7 @@ impl Alternator {
         req: &HttpRequest,
         op: &str,
         stats: &crate::metrics::RequestStats,
+        room: &mut dyn Room,
     ) -> HttpResponse {
         if req.body.len() > http::MAX_REQUEST_BYTES {
             return HttpResponse::error(&http::payload_too_large());
@@ -522,11 +550,10 @@ impl Alternator {
             None
         };
         // (The signature is of the bytes as sent.)
-        let body =
-            match http::decompress(req.header("content-encoding").as_deref(), req.body.clone()) {
-                Ok(b) => b,
-                Err(e) => return HttpResponse::error(&e),
-            };
+        let body = match self.unpacked(req, room).await {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::error(&e),
+        };
         let result = self
             .call_with(
                 op,
@@ -543,6 +570,20 @@ impl Alternator {
             Ok(j) => HttpResponse::json(200, &j),
             Err(e) => HttpResponse::error(&e),
         }
+    }
+
+    /// The body as text, once there is room for it and for what it's parsed to.
+    async fn unpacked(&self, req: &HttpRequest, room: &mut dyn Room) -> Result<bytes::Bytes> {
+        let (encoding, sent) = (req.header("content-encoding"), req.body.len());
+        let packed = encoding.as_deref().is_some_and(|e| !e.trim().is_empty());
+        if packed {
+            let most = sent.saturating_mul(http::UNPACKS).min(http::MAX_REQUEST_BYTES);
+            room.holds(sent + most).await?;
+        }
+        let body = http::decompress(encoding.as_deref(), req.body.clone())?;
+        let texts = if packed { sent + body.len() } else { sent };
+        room.holds(texts + json::takes(&body)).await?;
+        Ok(body)
     }
 
     /// Runs an operation on a (decompressed, authenticated) body.

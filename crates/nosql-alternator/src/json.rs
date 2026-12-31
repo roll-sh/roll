@@ -380,6 +380,41 @@ const MISS_EXPONENT: &str = "Miss exponent in number.";
 /// Deepest nesting of objects and arrays ScyllaDB accepts in a request.
 pub const MAX_DEPTH: usize = 78;
 
+/// How much room [`parse`] needs for `json`, by its bytes alone and never too little (measured, with what an allocator adds): a
+/// list or an object has room for four from its first on, and doubles beside its old room; a string and a number are pieces of their
+/// own. What stands inside a string is text, which grows as it's read if it has escapes.
+pub fn takes(json: &[u8]) -> usize {
+    // (The parser's own stack, first.)
+    let (mut takes, mut at) = ((16 << 10) + json.len(), 0);
+    if std::str::from_utf8(json).is_err() {
+        // (What isn't UTF-8 becomes U+FFFD, three bytes for one.)
+        takes += 8 * json.len();
+    }
+    while at < json.len() {
+        match json[at] {
+            b'"' => {
+                takes += 32;
+                at += 1;
+                let (from, mut escapes) = (at, false);
+                while at < json.len() && json[at] != b'"' {
+                    let escape = json[at] == b'\\';
+                    escapes |= escape;
+                    at += 1 + usize::from(escape);
+                }
+                if escapes {
+                    takes += 3 * at.min(json.len()).saturating_sub(from);
+                }
+            }
+            b'{' => takes += 256,
+            b'[' => takes += 176,
+            b',' | b':' => takes += 120,
+            _ => {}
+        }
+        at += 1;
+    }
+    takes
+}
+
 /// Parses a request body as RapidJSON's `Parse<kParseDefaultFlags>` does.
 ///
 /// RapidJSON reads a NUL byte as the end of input, so a body with an embedded NUL fails exactly

@@ -201,10 +201,13 @@ async fn cql(
 ) -> Response {
     let spec = match named(&st, &headers, q._token.as_deref()).await {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(r) => {
+            body::read_off(body).await;
+            return r;
+        }
     };
     // (The database may move meanwhile: it's opened once the body is here.)
-    let mut place = body::place(&spec.id);
+    let mut place = body::place(&spec.id, &body);
     let body = match body::read(body, MAX_BODY, &mut place).await {
         Ok(b) => b,
         Err(why) => {

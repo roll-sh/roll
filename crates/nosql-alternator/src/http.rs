@@ -103,6 +103,9 @@ pub const JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
 /// Maximum request body, before and after decompression.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
+/// What a byte of a compressed body can become at most (deflate's).
+pub const UNPACKS: usize = 1032;
+
 /// What a request is for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
