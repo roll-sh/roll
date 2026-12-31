@@ -958,7 +958,8 @@ pub async fn run(api: &Api, as_json: bool, cmd: Storage) -> anyhow::Result<()> {
             if with_access_points {
                 // Those there are now, by name: one that's added meanwhile keeps the bucket.
                 let b = api.get(&bucket_path(&bucket, "")).await?;
-                let points = b["access_points"].as_array().cloned().unwrap_or_default();
+                // (A server from before this doesn't list them, and would delete the bucket and leave them.)
+                let Some(points) = b["access_points"].as_array().cloned() else { anyhow::bail!("this server can't delete a bucket's access points with it yet, so nothing was deleted") };
                 let names = |all: Vec<&Value>| all.into_iter().filter_map(Value::as_str).map(enc).collect::<Vec<_>>().join(",");
                 q += &format!("&access_points={}", names(points.iter().map(|p| &p["name"]).collect()));
                 q += &format!("&object_lambda={}", names(points.iter().flat_map(|p| p["object_lambda"].as_array().into_iter().flatten()).collect()));
