@@ -1,9 +1,10 @@
 //! What the functions answer that an index or a generated column may have. Both keep the answers: if one is another in a later release,
 //! an index doesn't find its rows any more, or takes the same value twice (docs/databases/README.md, "What a release may write").
 //!
-//! `tests/functions/answers.txt` has a sum of each function's answers to the values below, which never change either: new ones go to
-//! a new list with sums of its own. `ROLL_ANSWERS=add` adds the functions that aren't there; `ROLL_ANSWERS=<file>` writes all answers
-//! into a file, to compare those of two builds.
+//! `tests/functions/every.txt` has a sum of each function's answers to the values below, which never change either: new ones go to
+//! a new list with sums of its own. `few.txt` has those of a part, which every pull request asks; the rest is in `pnpm test:mysql`.
+//! `ROLL_ANSWERS=add` adds the functions that aren't there; `ROLL_ANSWERS=<file>` writes all answers into a file, to compare those of
+//! two builds.
 
 use mysql_types::codec::encode;
 use mysql_types::func::{self, Arg, Call, Volatility};
@@ -27,7 +28,7 @@ fn json(s: &str) -> Given {
     (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(s).unwrap().try_into().unwrap())))
 }
 
-/// The first nine are also asked in threes, and the first four where a function takes more.
+/// All are asked by themselves; how many of the first also in pairs, in threes and in fours is [`EVERY`] or [`FEW`].
 fn values() -> Vec<Given> {
     let int = |n| (Type::int(Kind::Int, false), Value::Int(n));
     let decimal = |n, scale| (Type::decimal(12, scale), Value::Decimal(Decimal::from_i128(n, scale)));
@@ -70,8 +71,9 @@ fn values() -> Vec<Given> {
     ]
 }
 
-/// What functions are asked besides that take a word where the values above have none: a unit of time, or how much of a document to search.
-fn asked_besides() -> Vec<(&'static str, Vec<Given>)> {
+/// What functions are asked besides: those that take a word where the values above have none, a unit of time or how much of a document to
+/// search; and those that hand on a number, as its text depends on where it's from.
+fn asked_besides() -> Vec<(&'static str, As, Vec<Given>)> {
     let int = |n| (Type::int(Kind::Int, false), Value::Int(n));
     let units = "MICROSECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR SECOND_MICROSECOND MINUTE_MICROSECOND MINUTE_SECOND HOUR_MICROSECOND \
         HOUR_SECOND HOUR_MINUTE DAY_MICROSECOND DAY_SECOND DAY_MINUTE DAY_HOUR YEAR_MONTH";
@@ -83,22 +85,34 @@ fn asked_besides() -> Vec<(&'static str, Vec<Given>)> {
     let mut out = Vec::new();
     for unit in units.split_whitespace().map(text) {
         for at in &times {
-            out.push(("extract", vec![unit.clone(), at.clone()]));
-            out.extend(times.iter().map(|to| ("timestampdiff", vec![unit.clone(), at.clone(), to.clone()])));
+            out.push(("extract", As::Constants, vec![unit.clone(), at.clone()]));
+            out.extend(times.iter().map(|to| ("timestampdiff", As::Constants, vec![unit.clone(), at.clone(), to.clone()])));
             for n in &amounts {
-                out.push(("date_add", vec![at.clone(), n.clone(), unit.clone()]));
-                out.push(("date_sub", vec![at.clone(), n.clone(), unit.clone()]));
-                out.push(("timestampadd", vec![unit.clone(), n.clone(), at.clone()]));
+                out.push(("date_add", As::Constants, vec![at.clone(), n.clone(), unit.clone()]));
+                out.push(("date_sub", As::Constants, vec![at.clone(), n.clone(), unit.clone()]));
+                out.push(("timestampadd", As::Constants, vec![unit.clone(), n.clone(), at.clone()]));
             }
         }
     }
     let documents = [json("{\"b\": 1, \"a\": [1.5, \"é\", null]}"), text("{\"a\": [\"x\", {\"b\": \"x\"}]}")];
     for d in &documents {
         for how in ["one", "all"].map(text) {
-            out.extend(["x", "é", "%"].map(|w| ("json_search", vec![d.clone(), how.clone(), text(w)])));
-            out.push(("json_contains_path", vec![d.clone(), how.clone(), text("$.a"), text("$.c")]));
+            out.extend(["x", "é", "%"].map(|w| ("json_search", As::Constants, vec![d.clone(), how.clone(), text(w)])));
+            out.push(("json_contains_path", As::Constants, vec![d.clone(), how.clone(), text("$.a"), text("$.c")]));
         }
-        out.extend(["$.a[0]", "$.a[9]", "$.b[0]"].map(|at| ("json_array_insert", vec![d.clone(), text(at), int(5)])));
+        out.extend(["$.a[0]", "$.a[9]", "$.b[0]"].map(|at| ("json_array_insert", As::Constants, vec![d.clone(), text(at), int(5)])));
+    }
+    let (yes, no, null) = (int(1), int(0), (Type::int(Kind::Int, false), Value::Null));
+    for number in [(Type::new(Kind::Float), Value::Real(19.99f32 as f64)), (Type::double(), Value::Real(-1.2345678901234567e-100))] {
+        for beside in [&yes, &number, &null] {
+            for name in ["if", "case"] {
+                out.push((name, As::Columns, vec![yes.clone(), number.clone(), beside.clone()]));
+                out.push((name, As::Columns, vec![no.clone(), beside.clone(), number.clone()]));
+            }
+            for name in ["ifnull", "coalesce", "greatest", "least", "nullif"] {
+                out.push((name, As::Columns, vec![number.clone(), beside.clone()]));
+            }
+        }
     }
     out
 }
@@ -152,8 +166,11 @@ fn taken(all: &[Given], of: usize, n: usize) -> Vec<Vec<&Given>> {
     (0..n).fold(vec![vec![]], |done, _| done.into_iter().flat_map(|d| all[..of].iter().map(move |v| { let mut d = d.clone(); d.push(v); d })).collect())
 }
 
+const EVERY: [usize; 3] = [34, 9, 4];
+const FEW: [usize; 3] = [9, 3, 2];
+
 /// Every function that a definition takes, and every CAST, with a line for each answer.
-fn answers(all: &[Given]) -> BTreeMap<String, String> {
+fn answers(all: &[Given], [pairs, threes, fours]: [usize; 3]) -> BTreeMap<String, String> {
     let mut names: Vec<_> = func::all().filter(|(n, ..)| func::volatility(n) == Some(Volatility::Immutable) && !matches!(*n, "cast" | "convert using")).collect();
     names.sort();
     let besides = asked_besides();
@@ -161,15 +178,16 @@ fn answers(all: &[Given]) -> BTreeMap<String, String> {
         let mut out = String::new();
         let bound = |args| func::resolve(name, args, &env());
         for n in min..=max.min(3.max(min)) {
-            for given in taken(all, match n { 0..=2 => all.len(), 3 => 9, _ => 4 }, n) {
+            for given in taken(all, match n { 0 | 1 => all.len(), 2 => pairs, 3 => threes, _ => fours }, n) {
                 ask(&mut out, name, &given, As::ConstantsBeside, &bound);
                 if n == 2 {
                     ask(&mut out, name, &given, As::Columns, &bound);
                 }
             }
         }
-        for (_, given) in besides.iter().filter(|(n, _)| *n == name) {
-            ask(&mut out, name, &given.iter().collect::<Vec<_>>(), As::Constants, &bound);
+        let its_own: Vec<_> = besides.iter().filter(|(n, ..)| *n == name).collect();
+        for (_, how, given) in its_own.iter().step_by(if pairs < all.len() { its_own.len().div_ceil(12).max(1) } else { 1 }) {
+            ask(&mut out, name, &given.iter().collect::<Vec<_>>(), *how, &bound);
         }
         (name.to_string(), out)
     };
@@ -208,13 +226,22 @@ fn md5(s: &str) -> String {
 }
 
 #[test]
-fn no_answer_that_an_index_keeps_changes_once_it_is_out() {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/functions/answers.txt");
+fn a_few_answers_that_an_index_keeps_are_as_they_were() {
+    are_as_they_were("few.txt", FEW);
+}
+
+#[test]
+fn every_answer_that_an_index_keeps_is_as_it_was() {
+    are_as_they_were("every.txt", EVERY);
+}
+
+fn are_as_they_were(sums: &str, many: [usize; 3]) {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/functions").join(sums);
     let mode = std::env::var("ROLL_ANSWERS").unwrap_or_default();
     let mut kept = std::fs::read_to_string(&file).unwrap_or_default();
     let mut known: BTreeMap<String, String> = kept.lines().map(|l| l.rsplit_once(' ').unwrap()).map(|(n, k)| (n.into(), k.into())).collect();
-    let all = answers(&values());
-    if !matches!(&mode[..], "" | "add") {
+    let all = answers(&values(), many);
+    if many == EVERY && !matches!(&mode[..], "" | "add") {
         std::fs::write(&mode, all.iter().fold(String::new(), |out, (name, its)| its.lines().fold(out, |out, l| out + name + l + "\n"))).unwrap();
     }
     let silent: Vec<&String> = all.iter().filter(|(_, its)| its.lines().all(|l| l.ends_with("= error"))).map(|(name, _)| name).collect();
@@ -231,11 +258,12 @@ fn no_answer_that_an_index_keeps_changes_once_it_is_out() {
     }
     assert!(changed.is_empty(), "\nThese functions answer something else than when their sums were taken:\n\n    {changed:?}\n\n\
         Indexes and generated columns that customers have keep the old answers: a changed one finds no row there, or takes the same value twice.\n\
-        1. Look at what has changed: run this test with ROLL_ANSWERS=/tmp/before on the commit before and with ROLL_ANSWERS=/tmp/after here, and diff the two.\n\
+        1. Look at what has changed: run `cargo test -p mysql-types --test functions` with ROLL_ANSWERS=/tmp/before on the commit before and with ROLL_ANSWERS=/tmp/after here, and diff the two.\n\
         2. If it wasn't meant, repair the function.\n\
         3. If it was, indexes and stored columns with the function need a new version, and those of the old one have to be made anew before anything reads them\n   \
-           (docs/databases/README.md, \"What a release may write\"). Only then change the sum in tests/functions/answers.txt.\n\
-        Only if nothing but errors has become an answer, or the other way round, the sum alone may change: nobody has kept an error.\n");
+           (docs/databases/README.md, \"What a release may write\"). Only then change the sum in tests/functions/{sums}.\n\
+        Only if nothing has changed but that errors have become answers, the sum alone may change: no row was kept with an error. An answer that\n   \
+           becomes an error isn't harmless: its row can't be changed or deleted any more, as its old entry has to be worked out for that.\n");
     assert!(new.is_empty(), "{new:?}: new here, ROLL_ANSWERS=add writes their sums");
     assert!(known.is_empty(), "{:?}: indexes may have them, and they are gone", known.keys());
     if mode == "add" {

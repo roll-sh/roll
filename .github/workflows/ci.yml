@@ -136,8 +136,11 @@ jobs:
           cargo test --locked --lib -p code-git -p code-review -p redis-proto -p s3-proto -p roll-secrets
           -p roll-debug-scan -p roll-tls -p search-codec -p roll-auth
       # What roll sqlite and roll mysql store is written as it was, and every version there was can be read
-      # (docs/databases/README.md, "What a release may write"). The larger crates' are in their local gates.
-      - run: cargo test --locked --lib --test formats -p kept-formats -p tenant-log -p kv-store -p sqlite-store -p mysql-types
+      # (docs/databases/README.md, "What a release may write"). The larger crates' are in their local gates, and so is every answer
+      # of roll mysql's functions that an index keeps: here are a few of each.
+      - run: >-
+          cargo test --locked --lib --test formats --test functions -p kept-formats -p tenant-log -p kv-store -p sqlite-store -p mysql-types
+          -- --skip every_answer_that_an_index_keeps
 
   # The server, which the smoke tests above don't build: code-control, rolld and the crates
   # around them, so a change there lands with no local compile. Three runners, each one cargo
