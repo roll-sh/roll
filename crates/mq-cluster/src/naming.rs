@@ -177,7 +177,7 @@ impl Cluster {
     /// A queue's row was changed: if the queue runs here, it goes on naming the log it runs on.
     pub(crate) async fn keep_log(&self, row: &str) {
         let parts = meta::split_key(row);
-        let [vhost, name] = parts[..] else { return };
+        let [vhost, name] = &parts[..] else { return };
         // Of a queue in parts only the first one's node: two that disagree would write it over in turn.
         let Some(served) = self.owned.read().get(&queue_key(vhost, name, 0)).map(|o| o.generation.clone()) else { return };
         let kept = async {

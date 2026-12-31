@@ -327,6 +327,14 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
 - **Version skew.** Old and new nodes run side by side during a deploy. Schema migrations are
   expand-then-contract (add now, remove a release later), internal routes accept the previous
   version's shapes, and a node refuses to start against a schema newer than it understands.
+  **Before going back past the version that gives roll queues' vhosts ids:** older nodes don't know the mark
+  of a vhost that's being deleted. One whose deletion was cut short is used on as if nothing were, and the
+  next upgrade deletes it, with its messages, after five minutes. So look for them first, and after a
+  rollback that came by itself: `SELECT key FROM mq.mq_meta WHERE kind = 'vhost' AND value->>'deleting' IS NOT NULL`
+  in the system database. One that's to go: delete it once more on the older version. One that's to stay,
+  because people have used it since: take the mark off before the upgrade, with
+  `UPDATE mq.mq_meta SET value = value - 'deleting' WHERE kind = 'vhost' AND key = '<vhost>'`. (Older nodes
+  don't read it, so they needn't hear of that.)
 - **Stopping a node** (deploy, scale-in, Spot interruption): it fails its health check, waits for
   the NLB to deregister it, hands every lease it holds to the others (each product drains:
   requests in flight finish, connections are closed gradually so clients reconnect through

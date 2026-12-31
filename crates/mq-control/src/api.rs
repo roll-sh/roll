@@ -503,8 +503,12 @@ async fn issue_credentials(
     capable: Option<axum::Extension<roll_auth::Capable>>,
     body: Option<Json<CredentialsBody>>,
 ) -> ApiResult {
-    if !c.broker.vhost_exists(&name) {
+    let Some((vhost, _)) = c.broker.vhost_infos().into_iter().find(|(vh, _)| vh.name == name) else {
         return Err(ApiError::not_found(format!("no vhost '{name}'")));
+    };
+    // (Whoever sets one up again would have it for a few minutes.)
+    if vhost.deleting.is_some() {
+        return Err(ApiError::new(StatusCode::CONFLICT, format!("vhost '{name}' is being deleted")));
     }
     let user = body.and_then(|b| b.0.user).unwrap_or_else(|| name.clone());
     if grant.is_some() {
@@ -519,13 +523,19 @@ async fn issue_credentials(
     Ok(Json(provision_user(&c, &name, &user).await?))
 }
 
-async fn create_vhost(State(c): State<AppState>, Json(body): Json<CreateVHost>) -> ApiResult<(StatusCode, Json<Value>)> {
+async fn create_vhost(
+    State(c): State<AppState>,
+    operator: Option<axum::Extension<roll_auth::Operator>>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    Json(body): Json<CreateVHost>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let name = body.name.trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad("vhost name is required"));
     }
+    let there = || ApiError::new(StatusCode::CONFLICT, format!("vhost '{name}' already exists"));
     if c.broker.vhost_exists(&name) {
-        return Err(ApiError::new(StatusCode::CONFLICT, format!("vhost '{name}' already exists")));
+        return Err(there());
     }
     if let Some(t) = &body.default_queue_type
         && mq_core::queue::QueueType::parse(t).is_none()
@@ -539,7 +549,11 @@ async fn create_vhost(State(c): State<AppState>, Json(body): Json<CreateVHost>) 
         return Err(ApiError::new(StatusCode::CONFLICT, format!("user '{}' already exists", u.trim())));
     }
     let info = VHostInfo { name: name.clone(), description: body.description, default_queue_type: body.default_queue_type, ..Default::default() };
-    c.broker.create_vhost(info).await?;
+    // (A request with a grant is the operator's too, narrowed: it isn't roll's own token.)
+    let by = (operator.is_some() && grant.is_none()).then_some(mq_core::vhost::OPERATOR);
+    if !c.broker.make_vhost(info, by).await?.1 {
+        return Err(there());
+    }
     let user = c.broker.config.default_user.clone();
     if c.broker.user(&user).is_some() {
         c.broker.set_permission(&name, &user, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
@@ -560,7 +574,13 @@ async fn delete_vhost(State(c): State<AppState>, Path(name): Path<String>) -> Ap
     if !c.broker.vhost_exists(&name) {
         return Err(ApiError::not_found(format!("no vhost '{name}'")));
     }
+    // Its own user (`credentials`) goes with it, or its password would be good for the next vhost of this name.
+    let rights: Vec<_> = c.broker.permissions().into_iter().filter(|(_, u, _)| *u == name).map(|(vh, _, _)| vh).collect();
+    let own = rights == [name.clone()] && c.broker.user(&name).is_some_and(|u| u.tags == ["management"]);
     c.broker.delete_vhost(&name).await?;
+    if own {
+        c.broker.delete_user(&name).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
