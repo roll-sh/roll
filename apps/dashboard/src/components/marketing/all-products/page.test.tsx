@@ -27,7 +27,7 @@ test("every product is on a shelf, the ones customers can't have yet say so, and
 
 test("a need finds its product in anybody's words", async () => {
   const needs: Record<string, string> = {
-    "somewhere to keep files": "storage", "run my code": "apps", "do this every morning": "tasks", "a databse": "postgres", "kafka": "streams",
+    "somewhere to keep files": "storage", "run my code": "apps", "do this every morning": "tasks", "a databse for my shop": "postgres", "kafka": "streams",
     "elasticsearch": "search", "my agents while I sleep": "agents", "stop sending passwords around": "secrets", "try it before it goes live": "previews",
   };
   for (const [need, slug] of Object.entries(needs)) expect([need, productFor(need)]).toEqual([need, slug]);

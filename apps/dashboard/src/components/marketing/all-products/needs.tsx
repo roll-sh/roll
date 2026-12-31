@@ -82,7 +82,7 @@ export function Needs() {
           </div>
         </div>
         <div className="al-answer-side">
-          {p ? <Answer key={p.slug} slug={p.slug} tapped={tapped === p.slug} /> : (
+          {p ? <Answer key={p.slug} slug={p.slug} tapped={tapped === p.slug} asked={said !== ""} /> : (
             <p className="al-nothing" role="status">roll has nothing for that, or we call it something else. Try other words.</p>
           )}
         </div>
@@ -91,7 +91,8 @@ export function Needs() {
   );
 }
 
-function Answer({ slug, tapped }: { slug: string; tapped: boolean }) {
+/** Read out only when somebody `asked`: the examples go on by themselves. */
+function Answer({ slug, tapped, asked }: { slug: string; tapped: boolean; asked: boolean }) {
   const p = productBySlug(slug)!;
   const [on, setOn] = useState(false);
   useEffect(() => {
@@ -101,7 +102,7 @@ function Answer({ slug, tapped }: { slug: string; tapped: boolean }) {
   return (
     <Link href={productHref(slug)} data-pick className="al-found" onPointerEnter={() => setOn(true)}>
       <span className="al-stand"><Thing slug={slug} on={on} /></span>
-      <span className="al-about" role="status" data-tapped={tapped || undefined}>
+      <span className="al-about" role={asked ? "status" : undefined} data-tapped={tapped || undefined}>
         <b>{p.name}{p.status && <span className="al-notyet"> not yet</span>}</b>
         <span>{p.what}</span>
         {p.status && <small>{p.status}</small>}

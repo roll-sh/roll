@@ -71,13 +71,15 @@ function fits(typed: string, words: Set<string>): number {
   return best;
 }
 
-/** The product for a need said in anybody's words, or null where roll has nothing for it. A word few products share counts for more. */
+/** The product for a need said in anybody's words, or null where roll has nothing for it. A word few products share counts for more, and what comes after "for" for less: a database for a shop is a database. */
 export function productFor(need: string): string | null {
   const score = new Map<string, number>();
+  let weight = 1;
   for (const typed of wordsOf(need)) {
+    if (typed === "for") weight = 0.25;
     if (SMALL.has(typed)) continue;
     const hits = KNOWN.map(({ slug, own, called, names }) => [slug, Math.max(fits(typed, own), names.has(typed) ? 4 : 0, called.has(typed) ? 8 : 0)] as const).filter(([, s]) => s);
-    for (const [slug, s] of hits) score.set(slug, (score.get(slug) ?? 0) + s / hits.length);
+    for (const [slug, s] of hits) score.set(slug, (score.get(slug) ?? 0) + (weight * s) / hits.length);
   }
   const best = [...score].sort((a, b) => b[1] - a[1])[0];
   return best ? best[0] : null;
