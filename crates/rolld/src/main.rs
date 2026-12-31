@@ -32,7 +32,6 @@ mod cache;
 mod logs;
 mod nosql;
 mod notify;
-mod nul;
 mod intercept;
 mod previews;
 mod packages;
@@ -54,6 +53,7 @@ mod secrets;
 mod served_names;
 mod stay;
 mod workspace;
+mod zero_bytes;
 
 use products::{Product, Products};
 
@@ -1559,7 +1559,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .merge(on.off_routes())
         .merge(auth.counted(roll_access::oauth::public_router(access.clone())))
         .merge(auth.gate("api", router))
-        .layer(axum::middleware::from_fn(nul::front));
+        .layer(axum::middleware::from_fn(zero_bytes::front));
     // The home of several regions: each write's answer, roll secrets' and those of the products a
     // read region's reads rest on (a new token, a session, a member), carries the beacon `seq` of
     // the beat after it, so the caller's reads in a read region wait for it
