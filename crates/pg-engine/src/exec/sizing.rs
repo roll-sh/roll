@@ -128,8 +128,16 @@ pub struct Models {
     /// The pages updates past the model changed, for all tables (`estpages`).
     /// When both locks are needed, always take the shard first.
     pages: parking_lot::RwLock<estpages::Record>,
+    /// Bytes of the models `kept::build_in_background` laid out for this database.
+    laid_out_ahead: std::sync::atomic::AtomicUsize,
     /// The tables kept and not laid out yet, or being laid out (`RelFiles::kept`, `building`): what `Database::models` asks.
     saved: std::sync::Arc<Saved>,
+}
+
+impl Drop for Models {
+    fn drop(&mut self) {
+        kept::gone(*self.laid_out_ahead.get_mut());
+    }
 }
 
 /// (A power of two: hot tables' oids are usually close together, and land in shards of
@@ -186,6 +194,7 @@ impl Default for Models {
             locks_maybe: Default::default(),
             vm_maybe: Default::default(),
             pages: Default::default(),
+            laid_out_ahead: Default::default(),
             saved,
         }
     }
@@ -199,6 +208,15 @@ impl crate::txn::Database {
             kept::load(self, table);
         }
         self.relfiles.of(table)
+    }
+}
+
+impl RelFiles {
+    /// About the memory table `t`'s models take: its heap's, its out-of-line values' and its btrees'.
+    fn model_bytes(&self, t: &Table) -> usize {
+        let toast = self.toast.get(&t.oid).map_or(0, |x| x.rows.iter().map(|(k, v)| k.len() + v.len() * size_of::<Ext>() + 48).sum());
+        let btrees: usize = t.indexes.iter().chain(&t.pkey_index).filter_map(|i| self.btrees.get(i)).map(Btree::bytes).sum();
+        self.heaps.get(&t.oid).map_or(0, Heap::bytes) + toast + btrees
     }
 }
 
