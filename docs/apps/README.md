@@ -290,8 +290,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     tenant's steps run in its network namespace or read its cache. Each builder runs on a
     network of its own, named as the builder, made as a closed build's is ("Egress":
     `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
-    rolld refuses to build on one whose IPAM still has a gateway, IPv4's or IPv6's (an older
-    Docker ignores the option). The builder's BuildKit is pinned by digest, as roll previews'
+    rolld refuses to build on one that isn't all of that, or on a Docker before 28 (it asks the
+    server's version): remove a network made on an older one after the upgrade. The builder's BuildKit is pinned by digest, as roll previews'
     builder's is (#2860), and a builder made with another is made again. It's a /28 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks' addresses"), made with
     the builder and removed with it. Nothing else is on it but the rolld's build proxy relay
     (and the layer cache's), one container connected to every builder's network with
@@ -7328,7 +7328,8 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
 - **A network with no route out.** From its next deploy its instances run on
   `roll-apps-closed-<project>.<env>`, made `--internal` (the `.` is in no environment's name, so
   it's never another environment's open network, and a network already there with the wrong
-  kind is refused, not joined), with Docker 28's isolated gateway: the network has no address of
+  kind is refused, not joined), with Docker 28's isolated gateway (needs Docker 28 or later, and it's checked: on an older one no
+  such network is made, and what needs one is refused, saying so): the network has no address of
   the host's, so its code reaches none of the host's services (nothing the node serves on every
   interface), and no `host.docker.internal`. Docker publishes no port from such a network, and
   the host can't reach its addresses either, so a web instance's network sandbox runs `socat`
@@ -7345,6 +7346,12 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   (a network left behind holds a block of `ROLL_APPS_NETWORKS`).
   Its links' relays are on the same network, so roll's databases are reached as before; the
   project's other closed services there by name.
+- **A network from an older Docker.** An environment that runs on a network made with a Docker before
+  28 goes on running there, and its `notices` say that it isn't fully closed. Updating Docker doesn't
+  change a network that's there, nor does a deployment: what runs is still on it. So after the update,
+  remove what's on it and the network, then deploy each of its services again (roll makes it anew; they're down in between):
+  `docker rm -fv $(docker ps -aq --filter network=<network>)`, `docker network rm <network>`. The notice
+  names the network.
 - **Listed hosts through a proxy** (`runtime/egress.rs`). `hosts` (`api.stripe.com`, or
   `*.sentry.io` for its subdomains; names only, at most 20) go through a CONNECT and plain-HTTP
   proxy in rolld on a unix socket, reached from the network through a relay
