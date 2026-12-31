@@ -115,3 +115,44 @@ async fn a_preview_runs_on_its_leases_holder_and_moves_when_it_dies() {
     assert!(moved, "the survivor never took the preview over");
     assert_eq!(survivor.store.row(&p.id).unwrap().state, State::Ready);
 }
+
+/// In a cluster too, what names no preview is a 404, and the trace intake says the same whatever is wrong with an address; a real
+/// one is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_preview_is_looked_for_at_its_holder() {
+    use tower::ServiceExt as _;
+    struct NoSpans;
+    impl roll_previews::ports::SpanReader for NoSpans {
+        fn spans(&self, _: &[u8], _: bool, _: bool) -> anyhow::Result<Vec<roll_previews::engine::traces::Span>> {
+            Ok(Vec::new())
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let _ = e.engine.span_reader.set(Arc::new(NoSpans));
+    let n = node(&MemoryStore::new(), "a");
+    assert!(eventually(Duration::from_secs(10), || n.nodes().len() == 1));
+    let _ = e.engine.cluster.set(n.clone());
+    e.code.open(change("chg_r", 4));
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_r").unwrap().unwrap().id;
+    let token = e.engine.store.trace_token(&id).unwrap();
+    let router = roll_previews::api::router(e.engine.clone());
+    let call = |method: &'static str, path: String| {
+        let router = router.clone();
+        async move {
+            let r = router.oneshot(axum::http::Request::builder().method(method).uri(format!("/v1/previews/{path}")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            let status = r.status().as_u16();
+            (status, String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+        }
+    };
+    let traces = |id: &str, token: &str| call("POST", format!("{id}/otlp/{token}/v1/traces"));
+    let wrong = traces(&id, "0123456789abcdef0123456789abcdef").await;
+    assert_eq!(wrong.0, 404);
+    for other in ["pv_aaaaaaaaaaaa", "pv%5Faaaaaaaaaaaa", "pv_a%00", "nothing"] {
+        assert_eq!(traces(other, &token).await, wrong, "{other}");
+        assert_eq!(call("GET", format!("{other}/errors/count")).await.0, 404, "{other}");
+    }
+    assert_eq!(traces(&id, &token).await.0, 200);
+    assert_eq!(traces(&id.replace('_', "%5F"), &token).await.0, 200);
+    assert_eq!(call("GET", format!("{id}/errors/count")).await.0, 200);
+}

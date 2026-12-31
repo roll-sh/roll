@@ -230,20 +230,29 @@ fn segments(path: &str) -> Vec<String> {
 
 /// Run on the preview's holder (`preview:<id>`), which runs its services, forwarding if need be.
 async fn on_leader(AxState(e): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let Some(cluster) = e.cluster.get().cloned() else { return next.run(req).await };
     // Decoded as the handler's `Path` is, so the lease named is the preview the handler serves.
-    let id = segments(req.uri().path()).into_iter().nth(2).unwrap_or_default();
-    match e.cluster.get().cloned() {
-        Some(cluster) => {
-            cluster
-                .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
-                    let resp = next.run(req).await;
-                    drop(guard);
-                    resp
-                })
-                .await
+    let mut segs = segments(req.uri().path()).into_iter().skip(2);
+    let id = segs.next().unwrap_or_default();
+    // Only a preview has a holder. (The node that sent this one on has looked already.)
+    if req.extensions().get::<roll_cluster::Forwarded>().is_none() {
+        let token = (segs.next().as_deref() == Some("otlp")).then(|| segs.next().unwrap_or_default());
+        let of = id.clone();
+        let known = blocking(e, move |e| match token {
+            Some(token) => e.check_trace_token(&of, &token),
+            None => check_id(&of).and_then(|()| e.store.row(&of).map(drop)),
+        });
+        if let Err(e) = known.await {
+            return e.into_response();
         }
-        None => next.run(req).await,
     }
+    cluster
+        .dispatch(&crate::engine::preview_key(&id), req, move |req, guard| async move {
+            let resp = next.run(req).await;
+            drop(guard);
+            resp
+        })
+        .await
 }
 
 impl IntoResponse for Error {
@@ -299,7 +308,7 @@ fn body<T: DeserializeOwned>(b: &Bytes) -> crate::Result<T> {
     serde_json::from_slice(b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))
 }
 
-fn check_id(id: &str) -> crate::Result<()> {
+pub(crate) fn check_id(id: &str) -> crate::Result<()> {
     match id.strip_prefix("pv_") {
         Some(rest) if !rest.is_empty() && rest.len() <= 32 && rest.bytes().all(|b| b.is_ascii_alphanumeric()) => Ok(()),
         _ => Err(Error::NotFound(format!("no preview {id}"))),
@@ -1964,7 +1973,6 @@ static OTLP_PARSES: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::Laz
 /// OTLP/HTTP `…/v1/traces` from a preview's service: protobuf or JSON (its `Content-Type`), gzip
 /// or not (its `Content-Encoding`). OTLP's success answer: an empty partial success.
 async fn otlp_traces(AxState(e): S, Path((id, token)): Path<(String, String)>, headers: axum::http::HeaderMap, body: axum::body::Body) -> crate::Result<Json<Value>> {
-    check_id(&id)?;
     let Some(reader) = e.span_reader.get().cloned() else { return Err(Error::NotFound("no such trace address".into())) };
     let h = |k: axum::http::HeaderName| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let json = h(axum::http::header::CONTENT_TYPE).contains("json");

@@ -342,12 +342,15 @@ impl Engine {
     /// Whether `token` is a live preview's intake token (else a 404, as nothing is there): checked
     /// before a request's body is read.
     pub fn check_trace_token(&self, id: &str, token: &str) -> Result<()> {
+        // (Why there's none isn't said, but that it couldn't be asked is.)
+        let none = || Error::NotFound("no such trace address".into());
+        crate::api::check_id(id).map_err(|_| none())?;
         let r = self.store.row(id).map_err(|e| match e {
-            e @ Error::Unavailable(_) => e,
-            _ => Error::NotFound("no such trace address".into()),
+            Error::NotFound(_) => none(),
+            e => e,
         })?;
         if r.desired != crate::Desired::Active || !crate::runtime::same(&self.store.trace_token(id)?, token) {
-            return Err(Error::NotFound("no such trace address".into()));
+            return Err(none());
         }
         Ok(())
     }
