@@ -1190,6 +1190,15 @@ fn followed(dies: bool) -> Vec<Fate> {
         for ch in [acks, gets] {
             ch.close(200, "done".into()).await.unwrap();
         }
+        // Whatever was confirmed and nobody took is in the storage, however its owner went.
+        let mut kept = those(&book.lock(), |m| m.confirmed && m.acked == 0 && !m.refused);
+        println!("{} confirmed and not taken", kept.len());
+        for _ in 0..5 {
+            // (One look can miss what moves from one object to another just then.)
+            let (held, _) = in_storage(&*env.objects).await;
+            kept.retain(|i| !held.contains(i));
+        }
+        assert_eq!(kept, Vec::<usize>::new(), "confirmed and not stored");
         // What's there now, until nothing comes any more and the queue says that it's empty. (A machine that stands still is
         // silent as well.)
         let rest = conn.create_channel().await.unwrap();
@@ -1211,8 +1220,34 @@ fn followed(dies: bool) -> Vec<Fate> {
                 }
             }
         }
-        book.into_inner()
+        let fates = book.into_inner();
+        let lost = those(&fates, |m| m.confirmed && m.acked + m.left == 0);
+        if !lost.is_empty() {
+            let (held, objects) = in_storage(&*env.objects).await;
+            let ready = c.broker.vhost("/").unwrap().queue(&q).unwrap().shared.ready.load(Ordering::SeqCst);
+            println!("{} were never seen, {} of them are in the storage ({objects} objects), and {ready} ready on c", lost.len(), lost.iter().filter(|i| held.contains(i)).count());
+        }
+        fates
     })
+}
+
+/// The messages that some object holds, whatever the nodes say, and how many objects there are. (Their bodies are numbers of up to
+/// four digits, each stored behind its length.)
+async fn in_storage(objects: &dyn object_store::ObjectStore) -> (HashSet<usize>, usize) {
+    use futures::TryStreamExt;
+    let (mut held, all) = (HashSet::new(), objects.list(None).try_collect::<Vec<_>>().await.unwrap());
+    for o in &all {
+        // (It may be deleted meanwhile.)
+        let Ok(got) = objects.get_opts(&o.location, Default::default()).await else { continue };
+        let b = got.bytes().await.unwrap();
+        for at in 0..b.len().saturating_sub(4) {
+            let n = b[at + 3] as usize;
+            if b[at..at + 3] == [0; 3] && (1..=4).contains(&n) && at + 4 + n <= b.len() && b[at + 4..at + 4 + n].iter().all(u8::is_ascii_digit) {
+                held.insert(std::str::from_utf8(&b[at + 4..at + 4 + n]).unwrap().parse().unwrap());
+            }
+        }
+    }
+    (held, all.len())
 }
 
 /// [`publish_confirmed`], but they're all on their way at once.
