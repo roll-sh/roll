@@ -4412,11 +4412,14 @@ impl Apps {
                 let key = crate::env_key(&l.service, &l.env);
                 let tpl = l.template();
                 // No live placeholder (they ended: their two days, a revoke) while it still has
-                // keys bound to hosts: made again, never taken for "nothing bound". A template that
+                // keys bound to hosts: made again, never taken for "nothing bound". One that only
+                // trusts the CA of another service's keys is moved too, once: until a template is
+                // made without it, the network's proxy goes on with the CA that ended and refuses
+                // the hosts it names. With no CA at all there's nothing to move. A template that
                 // doesn't trust the CA roll secrets has now, or instances that may not trust the
                 // one served: moved.
                 let moved = match &current {
-                    None => true,
+                    None => tpl.as_ref().is_some_and(|t| has_ca(t)),
                     Some(pem) => !tpl.as_ref().is_some_and(|t| trusts(t, pem)) || stale.contains(&key),
                 };
                 if moved {
@@ -5049,6 +5052,12 @@ pub(crate) struct Serving {
 fn ca_digest(pem: &str) -> String {
     use roll_crypto::sha2::Digest;
     hex::encode(&roll_crypto::sha2::Sha256::digest(pem.as_bytes())[..12])
+}
+
+/// Whether an interception CA concerns a template: for keys of its own, whose placeholders may
+/// have ended since, or for another service's on its network, which its instances trust.
+pub(crate) fn has_ca(t: &Template) -> bool {
+    !t.intercept_hosts.is_empty() || t.spec.files.iter().any(|(p, _)| p == INTERCEPT_CA)
 }
 
 /// The host's roots (the instance's own may be older or missing) and the interception CA.

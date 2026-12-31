@@ -4332,13 +4332,26 @@ impl Store {
         id.map(|id| self.deployment(&id)).transpose()
     }
 
-    /// What's live in an environment: its deployment, and the `Idempotency-Key` it was deployed
-    /// with (none without one); `None` when nothing is (roll's MCP gateway checks its own is).
+    /// What somebody deployed that is live in an environment: its deployment, and the
+    /// `Idempotency-Key` it was deployed with (none without one); `None` when nothing is (roll's
+    /// MCP gateway checks its own is). Where roll moved the instances to a deployment of the same
+    /// image by itself (another interception CA, a takeover), that's the one it moved them from:
+    /// no request's actor is `roll` (`api.rs`, `actor`).
     pub fn live_deployment(&self, service: &str, env: &str) -> Result<Option<(String, Option<String>)>> {
         let active: Option<String> = self.db.query_row("SELECT active FROM environments WHERE service = ? AND name = ?", params![service, env], |r| r.get(0)).optional()?.flatten();
         let Some(active) = active else { return Ok(None) };
-        let key = self.db.query_row("SELECT key FROM deploy_keys WHERE service = ? AND env = ? AND deployment = ? LIMIT 1", params![service, env, active], |r| r.get(0)).optional()?;
-        Ok(Some((active, key)))
+        let made: String = self.db.query_row(
+            "WITH RECURSIVE moved (id, n) AS (
+                SELECT CAST(? AS TEXT), 0
+                UNION ALL
+                SELECT d.rollback_of, moved.n + 1 FROM moved JOIN deployments d ON d.id = moved.id
+                WHERE d.cause = 'rollback' AND d.actor = 'roll' AND d.rollback_of IS NOT NULL AND moved.n < 10000
+            ) SELECT id FROM moved ORDER BY n DESC LIMIT 1",
+            params![active],
+            |r| r.get(0),
+        )?;
+        let key = self.db.query_row("SELECT key FROM deploy_keys WHERE service = ? AND env = ? AND deployment = ? LIMIT 1", params![service, env, made], |r| r.get(0)).optional()?;
+        Ok(Some((made, key)))
     }
 
     /// Queue a deployment (superseding queued ones). With `key`, a second call with the same
@@ -9730,6 +9743,35 @@ mod tests {
         assert_eq!(queue("landing:6", "y"), (y.clone(), false));
         let newest: String = s.db.query_row("SELECT id FROM deployments WHERE status = 'queued'", params![], |r| r.get(0)).unwrap();
         assert_eq!(newest, y);
+    }
+
+    /// What roll moves to another deployment of the same image by itself is still what somebody
+    /// deployed, however often; what a person rolls back to is theirs.
+    #[test]
+    fn what_roll_moved_by_itself_is_still_what_was_deployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'mcp', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
+        let live = std::cell::RefCell::new(None::<String>);
+        let goes_live = |trigger: Trigger, of: Option<&str>, actor: &str, key: Option<&str>| {
+            let d = NewDeployment { trigger, revision: None, message: String::new(), image: Some("img".into()), plan: None, rollback_of: of.map(str::to_string), run: Default::default(), upload: None, status: DeployStatus::Queued, actor: Some(actor.into()), no_traffic: false, no_cache: false, git: None, expect_vars: None };
+            let id = s.create_deployment("svc_a", "mcp", d, "", key).unwrap().id;
+            let from = live.replace(Some(id.clone()));
+            assert!(s.switch_active(&Switch { service: "svc_a", env: "mcp", from: from.as_deref(), to: &id, ready_ms: None, epoch: None, vars_hash: None, snapshot: None, seed: None }).unwrap());
+            id
+        };
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), None);
+        let made = goes_live(Trigger::Upload, None, "operator", Some("mcp-1"));
+        let ours = Some((made.clone(), Some("mcp-1".to_string())));
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), ours);
+        let once = goes_live(Trigger::Rollback, Some(&made), "roll", None);
+        let twice = goes_live(Trigger::Rollback, Some(&once), "roll", None);
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), ours);
+        let back = goes_live(Trigger::Rollback, Some(&twice), "operator", None);
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back.clone(), None)));
+        goes_live(Trigger::Rollback, Some(&back), "roll", None);
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back, None)));
     }
 
     #[test]
