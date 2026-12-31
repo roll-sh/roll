@@ -7,7 +7,7 @@
 //! those literals as parameters (the generic binding), and its later queries run that plan
 //! with their values, skipping binding and planning.
 //!
-//! The literals made parameters are only (`candidates`): in WHERE or a join's ON, a value
+//! The literals made parameters are only (`candidates`; a string only as a value of a column of type text, `text_literals`): in WHERE or a join's ON, a value
 //! compared by `=` with a column whose estimate is the same for every value
 //! (`value_free_column`), and so for each column the conditions make equal to it, every
 //! conjunct being such a comparison, `column = column` or `column IS [NOT] NULL` (which read
@@ -151,6 +151,14 @@ impl LitStmt {
                 }
             }
             LitKind::Str => None,
+        }
+    }
+
+    /// `value`, a string's as the text a column of type text takes it for (`text_literals`).
+    fn param_value(&self, k: u32, neg: bool) -> Option<(Value, DataType)> {
+        match crate::sql::literals::lit_val(&self.text, &self.scan.lits[k as usize], neg) {
+            pb::a_const::Val::Sval(s) => Some((Value::Text(s.sval.into()), DataType::Text)),
+            _ => self.value(k, neg),
         }
     }
 }
@@ -380,7 +388,7 @@ impl Session {
         let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
         let mut vals = Vec::with_capacity(k.params.len());
         for (i, neg, ty) in &k.params {
-            let (v, t) = l.value(*i, *neg)?;
+            let (v, t) = l.param_value(*i, *neg)?;
             if t != *ty {
                 return None;
             }
@@ -568,6 +576,14 @@ impl Session {
     fn lit_make(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery) -> Option<Kept> {
         let (cat, tables) = planned_tables(self, planned)?;
         let cands = candidates(stmt, &cat, &tables)?;
+        let texts = text_literals(stmt, &tables);
+        // (Without them where a string matters to the plan after all.)
+        let with = if texts.is_empty() { None } else { self.lit_make_with(l, stmt, planned, &cands, &texts) };
+        with.or_else(|| self.lit_make_with(l, stmt, planned, &cands, &[]))
+    }
+
+    /// `lit_make` with the literals `cands` as parameters, a string only where `texts` has it too.
+    fn lit_make_with(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery, cands: &[Slot], texts: &[i32]) -> Option<Kept> {
         // The statement with the candidate literals' A_Consts made parameters.
         let mut generic = stmt.clone();
         let (mut j, mut ok) = (0, true);
@@ -581,7 +597,7 @@ impl Session {
                 let slot = l.tpl.consts.get(j).copied().flatten();
                 j += 1;
                 let Some((k, neg)) = slot else { return };
-                let value = cands.contains(&Slot::Const(c.location)).then(|| l.value(k, neg)).flatten();
+                let value = cands.contains(&Slot::Const(c.location)).then(|| if texts.contains(&c.location) { l.param_value(k, neg) } else { l.value(k, neg) }).flatten();
                 let Some((v, ty)) = value else {
                     kept_const[k as usize] = true;
                     return;
@@ -1477,6 +1493,53 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, tables: &[Arc<Table>]) -> Optio
     Some(out)
 }
 
+/// The strings (their A_Consts' locations) a statement of one table stores in a column of type text or compares with one: the
+/// column takes them as they are, whatever they say.
+fn text_literals(stmt: &Node, tables: &[Arc<Table>]) -> Vec<i32> {
+    let [t] = tables else { return Vec::new() };
+    let string = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+        Some(NodeEnum::AConst(c)) if matches!(c.val, Some(pb::a_const::Val::Sval(_))) => Some(c.location),
+        _ => None,
+    };
+    let text = |name: &str| t.columns.iter().any(|c| !c.dropped && c.name == name && c.ty == DataType::Text);
+    let column = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+        Some(NodeEnum::ColumnRef(r)) => r.fields.last().and_then(crate::sql::binder::ast::sval).is_some_and(text),
+        _ => false,
+    };
+    let mut out = Vec::new();
+    match &stmt.node {
+        Some(NodeEnum::InsertStmt(i)) => {
+            let Some(NodeEnum::SelectStmt(s)) = i.select_stmt.as_deref().and_then(|n| n.node.as_ref()) else { return out };
+            let [Some(NodeEnum::List(row))] = &s.values_lists.iter().map(|r| r.node.as_ref()).collect::<Vec<_>>()[..] else { return out };
+            let all: Vec<&str> = match &i.cols[..] {
+                [] => t.columns.iter().filter(|c| !c.dropped).map(|c| c.name.as_str()).collect(),
+                cols => cols.iter().map(|c| if let Some(NodeEnum::ResTarget(r)) = &c.node { r.name.as_str() } else { "" }).collect(),
+            };
+            out.extend(row.items.iter().zip(all).filter(|(_, c)| text(c)).filter_map(|(v, _)| string(Some(v))));
+        }
+        Some(NodeEnum::UpdateStmt(u)) => {
+            for r in &u.target_list {
+                if let Some(NodeEnum::ResTarget(r)) = &r.node
+                    && text(&r.name)
+                {
+                    out.extend(string(r.val.as_deref()));
+                }
+            }
+        }
+        _ => {}
+    }
+    crate::sql::nodewalk::any(stmt, &mut |n| {
+        if let Some(NodeEnum::AExpr(e)) = &n.node
+            && op_name(e) == Some("=")
+        {
+            let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
+            out.extend(string(r).filter(|_| column(l)).or_else(|| string(l).filter(|_| column(r))));
+        }
+        false
+    });
+    out
+}
+
 /// The FROM of a statement `candidates` reads: its relations, each one of `tables`, and what
 /// its conditions compare.
 struct Joined<'a> {
@@ -1684,6 +1747,8 @@ fn op_name(e: &pb::AExpr) -> Option<&str> {
 /// (var_eq_const's estimate is then the same for every value: the fraction not null over the
 /// distinct values); and no partial index's predicate reads it, which some values would imply
 /// (predicate_implied_by) and others not, except its being not null, which every value does.
+/// (A trigram index's cost depends on the string in PostgreSQL, which has more trigrams the longer it is; the planner here doesn't
+/// cost it so. If it ever does, a column with one isn't free of the value.)
 fn value_free_column(cat: &Cat, table: &Table, col: usize) -> bool {
     let name = &table.columns[col].name;
     let implied = |ix: &Arc<crate::catalog::Index>| {
