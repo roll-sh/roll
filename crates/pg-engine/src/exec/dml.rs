@@ -1559,13 +1559,11 @@ const RETRY_INSERT: &str = "XXRTY";
 /// (`session::copy`; nothing of the insert's state changes on it).
 pub const NEED_COPY_ROWS: &str = "XXCPY";
 
-/// A row COPY FROM hands its insert: its values, or a plain COPY's stored values
+/// A row COPY FROM hands its insert: its values, or a plain COPY's rows as stored
 /// (`CopyRow::Stored`, for `StoredInsert`).
 enum Copied {
     Values(Row),
-    Stored(Vec<u8>),
-    /// A stored row `StoredInsert` didn't take: decoded and inserted as its values.
-    Decoded(Vec<u8>),
+    Stored(crate::sql::plan::StoredLines),
 }
 
 /// COPY FROM's next row (its values, line number and text); None: the data has all been
@@ -1587,8 +1585,8 @@ fn next_copied(
             Some((crate::sql::plan::CopyRow::Values(row), line, raw)) => {
                 return Ok(Some((Copied::Values(row), (line, raw))));
             }
-            Some((crate::sql::plan::CopyRow::Stored(data), line, raw)) => {
-                return Ok(Some((Copied::Stored(data), (line, raw))));
+            Some((crate::sql::plan::CopyRow::Stored(rows), line, raw)) => {
+                return Ok(Some((Copied::Stored(rows), (line, raw))));
             }
             // (The values read are constants, taken as they are; defaults are evaluated.)
             Some((crate::sql::plan::CopyRow::Exprs(exprs), line, raw)) => {
@@ -5437,6 +5435,9 @@ pub struct InsertNode {
     /// A plain COPY's `StoredInsert` for its stored rows (`CopyRow::Stored`), once decided;
     /// Some(None): not this one.
     copy_stored: Option<Option<StoredInsert>>,
+    /// The CHECKs its stored rows are asked for.
+    copy_test: RowTest,
+    copy_staged: Staged,
     /// Its source handed out all its rows that way (`Node::each_stored`).
     source_done: bool,
     /// A plain multi-insert COPY's unique checks of indexes empty as it started.
@@ -5476,11 +5477,11 @@ pub fn stored_copy_rows() -> u64 {
 
 /// Whether rows of table `t` (its `rules`; the columns an insert gives, `target`) may go in
 /// as stored values (`StoredInsert`): a table keyed by row ids, not temporary, without
-/// indexes, CHECK constraints, domains, generated, dropped or virtual columns, every column
-/// given in order, in a transaction not tracked for serializability, no change stream
+/// indexes, domains, generated, dropped or virtual columns, its CHECK constraints asked of the
+/// row alone, every column given in order, in a transaction not tracked for serializability, no change stream
 /// logging its inserts. (`session::copy` asks it before a COPY's lines are read.)
 pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx: &ExecCtx) -> bool {
-    rules.checks.is_empty() && takes_stored(t, rules, target, ctx)
+    !rules.asks_anew() && rules.checks.iter().all(|(_, e)| pure(e, &[])) && takes_stored(t, rules, target, ctx)
 }
 
 /// `copies_stored`, whatever the table's CHECKs.
@@ -5637,7 +5638,11 @@ impl StoredInsert {
         if crate::storage::toast::has_external(bytes) {
             return Ok(false);
         }
-        let data = super::scan::row_data(bytes)?;
+        self.stage_data(t, super::scan::row_data(bytes)?, staged, ctx)
+    }
+
+    /// `stage` of a row's stored values, none of them out of line.
+    fn stage_data(&self, t: &Table, data: &[u8], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         let Some(len) = self.stored_len(data)? else {
             return Ok(false);
         };
@@ -6139,6 +6144,8 @@ impl InsertNode {
             plain_counts: Default::default(),
             held_counts: Default::default(),
             copy_stored: None,
+            copy_test: RowTest::default(),
+            copy_staged: Staged::default(),
             source_done: false,
             heap_scratch: None,
             fresh,
@@ -6299,22 +6306,7 @@ impl InsertNode {
         // so stored with their TIDs: nothing stamps them then. A held load's from its first
         // row: its runs then hold all its keys, a run a table or index, none overlapping
         // another (`txn::sink`); a small load's go to the buffer as it closes.)
-        match self.sink {
-            Some(false) if self.copy_load.as_ref().is_some_and(|l| l.rows_wait()) => {
-                let mut txn = ctx.txn.borrow_mut();
-                self.sink = txn.open_sink().then_some(true);
-                if self.sink.is_some() && self.copy_load.as_ref().is_some_and(|l| l.held()) {
-                    txn.sink_runs_ok();
-                }
-            }
-            Some(true)
-                if ctx.processed.get().is_multiple_of(1024)
-                    && super::sizing::is_estimated(self.plan.rules.table.oid, &ctx.sess.db) =>
-            {
-                ctx.txn.borrow_mut().sink_runs_ok();
-            }
-            _ => {}
-        }
+        self.copy_sink(ctx.processed.get().is_multiple_of(1024), ctx);
         let (line, raw) = std::mem::take(&mut self.copy_line);
         let raw_len = raw.len();
         let frames = &ctx.sess.frames;
@@ -6322,26 +6314,6 @@ impl InsertNode {
         // (no default, domain, trigger or index): its line's frame is pushed only for an error
         // of it, and for a row it won't take, which goes in decoded.)
         let mut raw = Some(raw);
-        let src = match src {
-            Copied::Stored(data) if self.plain => match self.insert_stored_copy(&data, ctx) {
-                Ok(true) => None,
-                Ok(false) => Some(Copied::Decoded(data)),
-                Err(e) => {
-                    let e = {
-                        let mut f = frames.borrow_mut();
-                        f.push(Self::copy_frame(&self.plan, line, raw.take(), binary));
-                        let e = e.in_frames(&f);
-                        f.pop();
-                        e
-                    };
-                    return self.copied_row_done(raw_len, Err(e), ctx);
-                }
-            },
-            src => Some(src),
-        };
-        let Some(src) = src else {
-            return self.copied_row_done(raw_len, Ok(Some((Vec::new(), Vec::new(), None))), ctx);
-        };
         let n = {
             let mut f = frames.borrow_mut();
             f.push(Self::copy_frame(&self.plan, line, raw.take(), binary));
@@ -6354,11 +6326,7 @@ impl InsertNode {
             super::pgstat::hold_inserts(ctx);
         }
         let r = match src {
-            Copied::Stored(data) | Copied::Decoded(data) => match crate::storage::row::decode_row(&data) {
-                Ok(row) if self.plain => self.insert_plain(row, ctx),
-                Ok(row) => self.insert(row, ctx),
-                Err(e) => Err(e),
-            },
+            Copied::Stored(_) => unreachable!("they go in by `insert_stored_lines`"),
             Copied::Values(src) if self.plain => self.insert_plain(src, ctx),
             Copied::Values(src) => self.insert(src, ctx),
         };
@@ -6414,16 +6382,28 @@ impl InsertNode {
         r: Result<Option<(Row, Vec<u8>, Option<Row>)>>,
         ctx: &ExecCtx,
     ) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
-        let multi = self.plan.copy.as_ref().is_some_and(|c| c.multi);
-        if let Some(l) = &self.copy_load {
-            let done = l.row_done(raw_len, ctx);
-            if r.is_ok() && done? {
-                // (The next rows are the next multi-insert's.)
-                crate::repl::log::multi_insert(ctx);
+        match r {
+            Ok(_) => self.copied_rows_done(1, raw_len, ctx)?,
+            Err(_) => {
+                // (The row's own error is the statement's.)
+                if let Some(l) = &self.copy_load {
+                    let _ = l.row_done(raw_len, ctx);
+                }
             }
         }
-        if multi && r.is_ok() {
-            self.copy_buf = (self.copy_buf.0 + 1, self.copy_buf.1 + raw_len);
+        r
+    }
+
+    /// `rows` rows of a COPY in, their lines `bytes` long: they fill its buffer at most.
+    fn copied_rows_done(&mut self, rows: usize, bytes: usize, ctx: &ExecCtx) -> Result<()> {
+        if let Some(l) = &self.copy_load
+            && l.row_done(bytes, ctx)?
+        {
+            // (The next rows are the next multi-insert's.)
+            crate::repl::log::multi_insert(ctx);
+        }
+        if self.plan.copy.as_ref().is_some_and(|c| c.multi) {
+            self.copy_buf = (self.copy_buf.0 + rows, self.copy_buf.1 + bytes);
             if self.copy_buf.0 >= super::sizing::COPY_TUPLES || self.copy_buf.1 >= super::sizing::COPY_BYTES {
                 self.copy_buf = (0, 0);
                 // (heap_multi_insert counts the buffer's rows as it is flushed.)
@@ -6436,7 +6416,7 @@ impl InsertNode {
                 }
             }
         }
-        r
+        Ok(())
     }
 
     fn open_select_sink(sink: &mut Option<bool>, ctx: &ExecCtx) {
@@ -6459,17 +6439,76 @@ impl InsertNode {
         Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_mut(), scratch, src, open.then_some(&mut self.sink), ctx)
     }
 
-    /// A plain COPY's stored row (`CopyRow::Stored`): whether the COPY's `StoredInsert` took
-    /// it, copied as it is (else the caller decodes it and inserts its values).
-    fn insert_stored_copy(&mut self, data: &[u8], ctx: &ExecCtx) -> Result<bool> {
-        let InsertNode { plan, plain_counts, copy_stored, .. } = &mut *self;
-        if let Some(si) = copy_stored.get_or_insert_with(|| StoredInsert::of_copy(plan, ctx))
-            && si.insert_data(plan, data, plain_counts, ctx)?
-        {
-            STORED_COPY_ROWS.with(|n| n.set(n.get() + 1));
-            return Ok(true);
+    /// The sink of a COPY: opened once its rows may go to it; `ask`: whether they may go to runs by now.
+    fn copy_sink(&mut self, ask: bool, ctx: &ExecCtx) {
+        match self.sink {
+            Some(false) if self.copy_load.as_ref().is_some_and(|l| l.rows_wait()) => {
+                let mut txn = ctx.txn.borrow_mut();
+                self.sink = txn.open_sink().then_some(true);
+                if self.sink.is_some() && self.copy_load.as_ref().is_some_and(|l| l.held()) {
+                    txn.sink_runs_ok();
+                }
+            }
+            Some(true) if ask && super::sizing::is_estimated(self.plan.rules.table.oid, &ctx.sess.db) => {
+                ctx.txn.borrow_mut().sink_runs_ok();
+            }
+            _ => {}
         }
-        Ok(false)
+    }
+
+    /// A plain COPY's rows as stored (`CopyRow::Stored`), the first of line `line`: those its
+    /// `StoredInsert` takes staged and put in together, up to where its multi-insert buffer is
+    /// full; any other decoded, and inserted as its values would be (`insert_copied`).
+    #[inline(never)]
+    fn insert_stored_lines(&mut self, lines: &crate::sql::plan::StoredLines, line: usize, ctx: &ExecCtx) -> Result<()> {
+        let n = lines.rows.len();
+        let mut staged = std::mem::take(&mut self.copy_staged);
+        let mut i = 0;
+        while i < n {
+            ctx.check().inspect_err(|_| self.counts_on_error(ctx))?;
+            self.copy_sink(true, ctx);
+            let from = i;
+            let mut bytes = 0;
+            if self.plain && self.copy_stored.get_or_insert_with(|| StoredInsert::of_copy(&self.plan, ctx)).is_some() {
+                let InsertNode { plan, plain_counts, copy_stored, copy_test, copy_buf, .. } = &mut *self;
+                let si = copy_stored.as_ref().and_then(Option::as_ref).expect("asked for");
+                let room = STAGED_ROWS.min(super::sizing::COPY_TUPLES - copy_buf.0);
+                let r = (|| {
+                    while i < n && i - from < room && copy_buf.1 + bytes < super::sizing::COPY_BYTES {
+                        let data = lines.row(i);
+                        if !copy_test.passes_stored(&plan.rules, data, si, ctx)? || !si.stage_data(&plan.rules.table, data, &mut staged, ctx)? {
+                            break;
+                        }
+                        bytes += lines.raw_len(i);
+                        i += 1;
+                    }
+                    si.flush(plan, &mut staged, plain_counts, ctx)
+                })();
+                if let Err(e) = r {
+                    let mut f = ctx.sess.frames.borrow_mut();
+                    f.push(Self::copy_frame(&self.plan, line + i, (i < n).then(|| lines.raw(i)), false));
+                    let e = e.in_frames(&f);
+                    f.pop();
+                    drop(f);
+                    self.counts_on_error(ctx);
+                    return Err(e);
+                }
+            }
+            if i > from {
+                STORED_COPY_ROWS.with(|c| c.set(c.get() + (i - from) as u64));
+                ctx.processed.set(ctx.processed.get() + (i - from) as u64);
+                self.copied_rows_done(i - from, bytes, ctx).inspect_err(|_| self.counts_on_error(ctx))?;
+                continue;
+            }
+            self.copy_line = (line + i, lines.raw(i));
+            let row = Copied::Values(crate::storage::row::decode_row(lines.row(i))?);
+            if self.insert_copied(row, ctx).inspect_err(|_| self.counts_on_error(ctx))?.is_some() {
+                ctx.processed.set(ctx.processed.get() + 1);
+            }
+            i += 1;
+        }
+        self.copy_staged = staged;
+        Ok(())
     }
 
     /// A plain INSERT … SELECT's rows from its source as stored (`StoredInsert`), each one
@@ -7047,8 +7086,13 @@ impl Node for InsertNode {
                 return Ok(None);
             };
             let inserted = match (&self.plan.copy, src) {
+                (Some(_), Copied::Stored(lines)) => {
+                    let line = std::mem::take(&mut self.copy_line).0;
+                    self.insert_stored_lines(&lines, line, ctx)?;
+                    continue;
+                }
                 (Some(_), src) => self.insert_copied(src, ctx).inspect_err(|_| self.counts_on_error(ctx))?,
-                (None, Copied::Stored(_) | Copied::Decoded(_)) => unreachable!("only COPY's rows come stored"),
+                (None, Copied::Stored(_)) => unreachable!("only COPY's rows come stored"),
                 (None, Copied::Values(src)) => {
                     let r = if self.plain { self.insert_plain(src, ctx) } else { self.insert(src, ctx) };
                     r.inspect_err(|_| self.flush_plain_counts(ctx))?
