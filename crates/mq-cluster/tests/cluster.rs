@@ -188,7 +188,7 @@ impl Env {
 }
 
 fn logs_on() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=info,mq_core=warn".into());
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "mq_cluster=info,roll_cluster=info,mq_core=warn,mq_storage=info".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
 }
 
@@ -1199,12 +1199,12 @@ fn followed(dies: bool) -> Vec<Fate> {
             kept.retain(|i| !held.contains(i));
         }
         assert_eq!(kept, Vec::<usize>::new(), "confirmed and not stored");
-        // What's there now, until nothing comes any more and the queue says that it's empty. (A machine that stands still is
-        // silent as well.)
+        // What's there now, until nothing comes any more and c has none that isn't acknowledged. (A machine that stands still is
+        // silent as well. And a letter may be on its way, which counts nowhere.)
         let rest = conn.create_channel().await.unwrap();
         let mut rest = rest.basic_consume(q.as_str().into(), "rest".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
         let (mut silent, until) = (0, Instant::now() + Duration::from_secs(120));
-        while silent < 2 && Instant::now() < until {
+        while silent < 2 {
             match tokio::time::timeout(Duration::from_secs(2), rest.next()).await {
                 Ok(d) => {
                     let d = d.expect("the consumer goes on").unwrap();
@@ -1213,10 +1213,10 @@ fn followed(dies: bool) -> Vec<Fate> {
                     silent = 0;
                 }
                 Err(_) => {
-                    let there = QueueDeclareOptions { passive: true, ..Default::default() };
-                    let ready = ch.queue_declare(q.as_str().into(), there, FieldTable::default()).await.unwrap().message_count();
-                    println!("silent for 2 s, {ready} there");
-                    silent = if ready == 0 { silent + 1 } else { 0 };
+                    let there = c.broker.vhost("/").unwrap().queue(&q).unwrap().shared.messages();
+                    println!("silent for 2 s, {there} there");
+                    assert!(Instant::now() < until, "after 120 s {there} are still there");
+                    silent = if there == 0 { silent + 1 } else { 0 };
                 }
             }
         }
