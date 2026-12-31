@@ -824,7 +824,7 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - Past the storage, the account's databases **don't grow**: roll sqlite answers `SQLITE_FULL`, "the database may not
   grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
   open database learns it within a minute. A statement that is running goes on to its end, so one long one can go
-  past the limit.
+  past the limit. (At full speed that was about 0.6 GB in roll mysql: four connections with rows of 1 MB, an unoptimised build, 31 December 2026.)
 
 ## Bills and the spend cap
 
