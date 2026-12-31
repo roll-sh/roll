@@ -360,6 +360,12 @@ pub trait Owners: Send + Sync {
         let _ = kind;
         Some(r#ref.to_string())
     }
+    /// Every ref that canvases, homes and links may have for what `kind ref` names now, while a kind goes over from names to ids.
+    /// None: that ref isn't good for what has the name by now. Default: the ref as given.
+    fn refs(&self, kind: Kind, r#ref: &str) -> Vec<String> {
+        let _ = kind;
+        vec![r#ref.to_string()]
+    }
     /// Whether `kind ref` (by its id) belongs to a person, not to a project: a home that holds one
     /// is still being settled (from before members, or a hand-over not done yet), so only that
     /// person or the operator moves it. Default: nothing is.
@@ -603,7 +609,16 @@ impl Workspace {
 
     /// The projects a resource is in (`kind` as stored: `postgres`, `repo`, …).
     pub fn projects_of(&self, kind: &str, r#ref: &str) -> Result<Vec<String>> {
-        Ok(self.db.read(|c| c.query("SELECT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [kind, r#ref], |r| r.get(0)))?)
+        let refs = Kind::parse(kind).map_or_else(|_| vec![r#ref.to_string()], |k| self.kept_as(k, r#ref));
+        let mut on: Vec<String> = Vec::new();
+        for r in &refs {
+            on.extend(self.db.read(|c| c.query("SELECT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [kind, r.as_str()], |r| r.get(0)))?);
+        }
+        if refs.len() > 1 {
+            on.sort();
+            on.dedup();
+        }
+        Ok(on)
     }
 
     /// [`Workspace::projects_of`] for a repo by its name (`owner/name`), however the request or a
@@ -843,6 +858,11 @@ impl Workspace {
         }
     }
 
+    /// Every ref that what `kind ref` names may be kept by ([`Owners::refs`]).
+    pub fn kept_as(&self, kind: Kind, r#ref: &str) -> Vec<String> {
+        self.owners.get().map_or_else(|| vec![r#ref.to_string()], |o| o.refs(kind, r#ref))
+    }
+
     /// Whether [`Owners`] says `kind ref` is `user`'s own (their repo, their search cluster): what a
     /// person may put on a canvas, or make a project the home of.
     pub fn owned_by(&self, user: &str, kind: Kind, r#ref: &str) -> bool {
@@ -984,12 +1004,19 @@ impl Workspace {
     pub fn remove_unless(&self, scope: Scope<'_>, id: &str, kind: Kind, r#ref: &str, fixed: &roll_auth::Fixed) -> Result<()> {
         // By its id where it's known; a ref that no longer resolves is taken off as it's kept.
         let canonical = self.canonical(kind, r#ref).unwrap_or_else(|_| r#ref.to_string());
+        let mut refs = self.kept_as(kind, r#ref);
+        if !refs.contains(&canonical) {
+            refs.push(canonical.clone());
+        }
         let r#ref = canonical.as_str();
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             owner_of(c, scope, id)?;
             leaving::held(c, fixed, Way::Off { project: id, kind, r#ref })?;
-            let n = c.execute("DELETE FROM resources WHERE project_id = ? AND kind = ? AND ref = ?", [id, kind.as_str(), r#ref])?;
+            let mut n = 0;
+            for r in &refs {
+                n += c.execute("DELETE FROM resources WHERE project_id = ? AND kind = ? AND ref = ?", [id, kind.as_str(), r.as_str()])?;
+            }
             if n == 0 {
                 return Err(Error::NotFound(format!("{} {ref:?} isn't in project {id}", kind.as_str())));
             }

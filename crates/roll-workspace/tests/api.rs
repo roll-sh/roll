@@ -2263,3 +2263,48 @@ async fn a_move_is_decided_again_where_its_written() {
     let p = ws.get(Scope::All, &shop).unwrap();
     assert_eq!((p.resources.len(), ws.home_of(Kind::Postgres, "pa").unwrap()), (1, Some(shop)), "nothing moved");
 }
+
+/// Queues go over from names to ids: `shop` has the id `vh_shop`; `taken` is a name that means another one by now.
+struct TwoNames;
+
+impl roll_workspace::Owners for TwoNames {
+    fn trusts(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn canonical(&self, kind: roll_workspace::Kind, r#ref: &str) -> Option<String> {
+        self.refs(kind, r#ref).into_iter().next()
+    }
+    fn refs(&self, _: roll_workspace::Kind, r#ref: &str) -> Vec<String> {
+        let all: &[&str] = match r#ref {
+            "shop" | "vh_shop" => &["shop", "vh_shop"],
+            "taken" => &[],
+            other => &[other],
+        };
+        all.iter().map(|r| r.to_string()).collect()
+    }
+}
+
+/// A card is found by the name and by the id, whichever of the two it has, and by no name that isn't good for it any more.
+#[tokio::test]
+async fn a_card_is_found_by_either_of_its_names() {
+    use roll_workspace::{Kind, Scope};
+    let api = Api::new();
+    let [a, b, c] = ["a", "b", "c"].map(|n| api.ws.create("", n, "", None).unwrap().id);
+    // As a node of the next version has it.
+    api.ws.place(Scope::All, &b, Kind::Queue, "vh_shop", 0.0, 0.0).unwrap();
+    api.ws.place(Scope::All, &c, Kind::Queue, "taken", 0.0, 0.0).unwrap();
+    api.ws.set_owners(std::sync::Arc::new(TwoNames));
+    for r in ["shop", "vh_shop"] {
+        assert_eq!(api.ws.projects_of("queue", r).unwrap(), [b.clone()], "{r}");
+    }
+    assert!(api.ws.projects_of("queue", "taken").unwrap().is_empty());
+    assert!(api.ws.place(Scope::All, &a, Kind::Queue, "taken", 0.0, 0.0).is_err());
+    // Taken off by its name.
+    api.ws.remove(Scope::All, &b, Kind::Queue, "shop").unwrap();
+    assert!(api.ws.projects_of("queue", "vh_shop").unwrap().is_empty());
+    // Put there by its id, it's kept by its name.
+    assert_eq!(api.ws.place(Scope::All, &a, Kind::Queue, "vh_shop", 0.0, 0.0).unwrap().r#ref, "shop");
+}

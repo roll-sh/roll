@@ -890,7 +890,13 @@ impl Workspace {
 
     /// The project `kind ref` was made through, or set to (its home).
     pub fn home_of(&self, kind: Kind, r#ref: &str) -> Result<Option<String>> {
-        Ok(self.db.read(|c| c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional())?)
+        for r in self.kept_as(kind, r#ref) {
+            let home = self.db.read(|c| c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r.as_str()], |r| r.get(0)).optional())?;
+            if home.is_some() {
+                return Ok(home);
+            }
+        }
+        Ok(None)
     }
 
     /// Make `project` the home of `kind ref`. `only_if_none`: a create's placement, which never

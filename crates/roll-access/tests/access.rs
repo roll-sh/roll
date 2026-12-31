@@ -3510,6 +3510,35 @@ async fn the_cdn_workers_keys_ask_the_guardrails_about_every_bucket() {
     }
 }
 
+/// A vhost is one thing under its id and its name. A rule with a name isn't good for one that somebody else may have made since
+/// (`theirs`); a project's is for what's on its canvas by either.
+#[tokio::test]
+async fn a_rule_with_a_vhosts_name_is_not_for_a_strangers() {
+    let d = Daemon::with_resolvers(0, |_| {}, |r| {
+        r.named_fn("vhost", |given| match given {
+            "shop" | "vh_shop" => Some(("vh_shop".into(), Some("shop".into()))),
+            "theirs" | "vh_theirs" => Some(("vh_theirs".into(), None)),
+            _ => None,
+        })
+    });
+    let ok = |token: String, vhost: &'static str| {
+        let d = &d;
+        async move { d.call(&token, Method::POST, &format!("/v1/queues/vhosts/{vhost}/credentials"), Some(json!({}))).await.0 == StatusCode::OK }
+    };
+    for (rule, shop, theirs) in [("shop", true, false), ("vh_shop", true, false), ("theirs", false, false), ("vh_theirs", false, true)] {
+        let (token, _) = d.token(json!([{ "product": "queues", "resources": [{ "id": rule }], "actions": { "reveal": "allow" } }]), json!({})).await;
+        for (vhost, may) in [("shop", shop), ("vh_shop", shop), ("theirs", theirs), ("vh_theirs", theirs), ("nowhere", false)] {
+            assert_eq!(ok(token.clone(), vhost).await, may, "a rule for {rule}, asked for {vhost}");
+        }
+    }
+    // A guardrail with the name holds the id as well.
+    let never = json!({ "never": [{ "product": "queues", "actions": ["reveal"], "resources": [{ "id": "shop" }] }] });
+    let (s, out) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let (all, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "reveal": "allow" } }]), json!({})).await;
+    assert!(!ok(all.clone(), "vh_shop").await && !ok(all.clone(), "shop").await && ok(all, "vh_theirs").await);
+}
+
 /// What the policy says about seeing a password holds however it's asked for (docs/permissions.md,
 /// "Guardrails"): a new one for a user the body names is `admin`, and shown still.
 #[tokio::test]

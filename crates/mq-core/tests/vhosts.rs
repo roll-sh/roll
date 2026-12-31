@@ -473,3 +473,32 @@ async fn an_id_is_no_name_and_definitions_have_none() {
     assert!(a.vhost("vh_2").is_none() && a.permission("vh_2", "ann").is_none());
     assert_eq!(a.import_definitions(&json!({}), Some("vh_2")).await.unwrap_err().code, PRECONDITION_FAILED);
 }
+
+/// A vhost is found by its id and by its name. What was kept under a name is meant for whoever has it now only if nobody but the operator
+/// could make one so far, or if the operator made this one.
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_by_name_is_not_for_a_strangers_vhost() {
+    let meta = MemMeta::new();
+    let (a, mut b) = (Node::start(&meta).await, Node::start_with(&meta, 300_000).await);
+    a.make_vhost(named("before"), None).await.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    meta.put(kind::VHOST_IDS, "opened", &json!({ "at": mq_core::now_ms() })).await.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    a.make_vhost(named("theirs"), None).await.unwrap();
+    a.make_vhost(named("ours"), Some(OPERATOR)).await.unwrap();
+    let ids = ["before", "theirs", "ours"].map(|n| a.id(n).unwrap());
+    let kept = |n: &Node| ["before", "theirs", "ours"].map(|name| n.kept_vhost(name).is_some());
+    b.follow().await;
+    // (It has them asleep.)
+    let c = Node::start(&meta).await;
+    for (n, heard) in [(&a, false), (&b, true), (&c, true)] {
+        assert_eq!(kept(n), [true, !heard, true]);
+        for (id, name) in ids.iter().zip(["before", "theirs", "ours"]) {
+            for given in [id.as_str(), name] {
+                assert_eq!(n.find_vhost(given).map(|v| v.name).as_deref(), Some(name));
+            }
+            assert_eq!(n.kept_vhost(id).map(|v| v.name).as_deref(), Some(name));
+        }
+        assert!(n.find_vhost("vh_00000000000000000000").is_none() && n.kept_vhost("nowhere").is_none());
+    }
+}

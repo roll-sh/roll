@@ -90,8 +90,9 @@ const STILL_AT_IT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long whoever asks for a vhost waits until it's made, or until this node has caught up with it: it may have to go through the end
 /// of the last one of that name first.
 const IN_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
-/// The key of the one row of [`kind::VHOST_IDS`].
+/// The keys of [`kind::VHOST_IDS`]: `{ "at": ms }` each.
 const GIVEN: &str = "given";
+const OPENED: &str = "opened";
 
 /// After that long in vain the other changes are left for the next time.
 const IN_VAIN: std::time::Duration = std::time::Duration::from_secs(10);
@@ -351,6 +352,8 @@ pub struct Broker {
     vhosts: RwLock<HashMap<String, Arc<VHost>>>,
     /// Known vhosts that are currently unloaded (scaled to zero); loaded on first use.
     asleep: RwLock<HashMap<String, VHostInfo>>,
+    /// Since when, in ms, others than the operator make vhosts. 0: they don't yet.
+    opened: AtomicU64,
     /// Vhosts that are waking up, with the changes that came in meanwhile (kind, key).
     waking: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// What this node knows of the changes other nodes make.
@@ -452,6 +455,7 @@ impl Broker {
             logs,
             vhosts: RwLock::default(),
             asleep: RwLock::default(),
+            opened: AtomicU64::default(),
             waking: Mutex::default(),
             picture: Arc::default(),
             delayed_turns: Mutex::default(),
@@ -546,6 +550,7 @@ impl Broker {
 
     async fn load(self: &Arc<Self>) -> anyhow::Result<()> {
         let m = &self.meta;
+        self.learn_opened().await?;
         for (_, v) in m.list(kind::USER).await? {
             let u: User = serde_json::from_value(v)?;
             self.users.write().insert(u.name.clone(), u);
@@ -901,6 +906,35 @@ impl Broker {
     /// A vhost as this node has it, loaded or not.
     pub fn vhost_info(&self, name: &str) -> Option<VHostInfo> {
         self.vhost(name).map(|vh| vh.info.read().clone()).or_else(|| self.asleep.read().get(name).cloned())
+    }
+
+    /// The vhost that `given` names now: by its id, or by its name. For what somebody asks for; what was written down earlier
+    /// goes by [`Broker::kept_vhost`].
+    pub fn find_vhost(&self, given: &str) -> Option<VHostInfo> {
+        let is = |i: &VHostInfo| i.id.as_deref() == Some(given);
+        let by_id = || {
+            let awake = self.vhosts.read().values().find_map(|vh| Some(vh.info.read().clone()).filter(is));
+            awake.or_else(|| self.asleep.read().values().find(|i| is(i)).cloned())
+        };
+        vhost::reads_like_an_id(given).then(by_id).flatten().or_else(|| self.vhost_info(given))
+    }
+
+    /// The vhost that `kept` stands for in a rule, on a canvas, in a link or a bucket's notifications.
+    pub fn kept_vhost(&self, kept: &str) -> Option<VHostInfo> {
+        self.find_vhost(kept).filter(|i| i.id.as_deref() == Some(kept) || self.goes_by_name(i))
+    }
+
+    /// Whether what was kept under this vhost's name is meant for it. Not if somebody else could have had the name before: only the
+    /// operator's is sure to be that, and one from before others could make any.
+    pub fn goes_by_name(&self, vhost: &VHostInfo) -> bool {
+        let opened = self.opened.load(Ordering::Acquire);
+        opened == 0 || vhost.made_by.as_deref() == Some(vhost::OPERATOR) || vhost.made_at.is_some_and(|at| at < opened)
+    }
+
+    async fn learn_opened(&self) -> anyhow::Result<()> {
+        let at = self.meta.get(kind::VHOST_IDS, OPENED).await?.map_or(0, |row| row["at"].as_u64().unwrap_or(1));
+        self.opened.store(at, Ordering::Release);
+        Ok(())
     }
 
     /// Change a vhost that's there, from what its row says now. It never makes one.
@@ -2154,6 +2188,7 @@ impl Broker {
                     None => vh.forget_binding_local(&b),
                 }
             }
+            kind::VHOST_IDS => self.learn_opened().await?,
             _ => self.emit(Event::MetaChanged { kind: kind_name.to_string(), key: key.to_string() }),
         }
         Ok(())

@@ -81,7 +81,8 @@ Use `mq_core::AmqpError` codes and RabbitMQ's exact texts where clients or tests
 
 The operator token (`Authorization: Bearer $ROLL_ADMIN_TOKEN`) when rolld has one; open on a
 loopback daemon without one (docs/cloud/README.md "Security"). JSON. Errors: `{"error": "..."}` with 4xx/5xx.
-`{vhost}` is URL-encoded (`%2F` for `/`).
+`{vhost}` is a vhost's name, URL-encoded (`%2F` for `/`), or its id: `vh_` and 20 hex digits, `id` in the list. A vhost that's deleted and
+made again under the same name has another id, and a write by the old one is a 404. Clients and the management API know the name only.
 
 ```
 GET    /v1/queues/health
@@ -90,12 +91,13 @@ GET    /v1/queues/rates?seconds=300             → { step_s, points: RatePoint[
 GET    /v1/queues/usage?days=30                 → Usage                                  (metering + cost + comparison)
 
 GET    /v1/queues/vhosts                        → VHost[]
-POST   /v1/queues/vhosts                        { name, description?, default_queue_type?, credentials?, user? } → VHost & { credentials? }
+POST   /v1/queues/vhosts                        { name, description?, default_queue_type?, credentials?, user?, preview? } → VHost & { credentials? }
        (credentials: true or user: also creates a user with rights on this vhost only, and returns
         { user, password, urls: { amqp, amqps, stream, stomp, mqtt, http, management } }; null for disabled listeners;
         behind roll cloud's edge they name the vhost's host, `<label>.mq.<region>.<domain>`, over TLS
         (amqps, mqtts, stomp+ssl, rabbitmq-stream+tls, https) and amqp and management are null)
-       (409 if there is one of this name, also one that's being deleted; 400 for a name that begins with `vh_`)
+       (409 if there is one of this name, also one that's being deleted; 400 for a name that begins with `vh_`;
+        preview: roll previews' copy for a change, which isn't counted as made by the operator, nor is one made with `X-Roll-Project`)
 POST   /v1/queues/vhosts/{vhost}/credentials    { user? } → { user, password, urls }   (issue or rotate; 409 while the vhost is being deleted, for a user with other vhosts, or one roll secrets made for a link: `roll-` and 12 letters or digits, no tags;
                                                  a scoped token: reveal, and admin too with `user` or when the user exists)
 DELETE /v1/queues/vhosts/{vhost}                (all that's in it, its webhooks and its tokens; and the user of the same name, if it has
@@ -171,7 +173,7 @@ interface Overview {
   storage: { backend: string; metadata: string };
 }
 interface RatePoint { t: number; publish: number; deliver: number; ack: number; ready: number; unacked: number; connections: number }
-interface VHost { name: string; description: string; default_queue_type: string; state: "running" | "sleeping";
+interface VHost { id: string; name: string; description: string; default_queue_type: string; state: "running" | "sleeping";
   sleeping: boolean;    // scaled to zero: queues, messages and bytes are its last-known totals (kept on disk)
   connections: number; queues: number; messages_ready: number; messages_unacked: number; stored_bytes: number;
   rates: { publish: number; deliver: number }; limits: Record<string, number>;

@@ -10421,6 +10421,22 @@ async fn a_worker_follows_its_streams_backlog() {
     assert_eq!((s["backlog"].as_u64(), s["wanted"].as_u64()), (Some(35), Some(4)), "two series of it: the largest, 35, wants 4: {s}");
 }
 
+/// A vhost `x` has the id `vh_x`.
+struct VhostIds;
+
+impl roll_workspace::Owners for VhostIds {
+    fn trusts(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn refs(&self, _: roll_workspace::Kind, r#ref: &str) -> Vec<String> {
+        let name = r#ref.trim_start_matches("vh_");
+        vec![name.to_string(), format!("vh_{name}")]
+    }
+}
+
 /// A worker follows a roll queue's depth as it follows a stream's lag: out while it fills, in
 /// and down to zero once it's drained, and only for a queue on its own project's canvas (another
 /// tenant's is never read).
@@ -10429,7 +10445,9 @@ async fn a_worker_follows_its_queues_depth() {
     let w = world_with(|c| c.live.scale_down_after = Duration::ZERO).await;
     let ws = w.apps.deps.workspace.clone().unwrap();
     ws.place(roll_workspace::Scope::All, &w.project, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
-    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"vhost": "orders", "queue": "jobs", "per_instance": 10}});
+    // The card has the vhost's name, the service its id.
+    ws.set_owners(Arc::new(VhostIds));
+    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"vhost": "vh_orders", "queue": "jobs", "per_instance": 10}});
     let (svc, d) = image_service(&w, "mailer", run).await;
     assert_eq!(d["status"], "active", "{d}");
     let id = svc["id"].as_str().unwrap().to_string();

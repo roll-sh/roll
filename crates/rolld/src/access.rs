@@ -23,6 +23,7 @@ pub struct Products<'a> {
     pub nosql: Option<Arc<nosql_control::Control>>,
     pub databases: Option<&'a crate::databases::Databases>,
     pub streams: Option<Arc<stream_broker::Broker>>,
+    pub queues: Option<Arc<mq_core::Broker>>,
     pub code: Option<&'a Arc<code_control::Code>>,
     pub secrets: SecretsEnvs,
     pub apps: Option<Arc<apps_control::Apps>>,
@@ -135,6 +136,14 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     }
     if let Some(broker) = p.streams {
         r.look_fn("stream", move |id: &str| Ok(broker.look_up_stream(id).map_err(|e| e.to_string())?.map(|s| s.id.clone())));
+    }
+    if let Some(broker) = p.queues {
+        // By its id. A rule or a token that has its name is good for it only if nobody else could have had that name.
+        r.named_fn("vhost", move |given: &str| {
+            let v = broker.find_vhost(given)?;
+            let name = broker.goes_by_name(&v).then(|| v.name.clone());
+            Some((v.id.unwrap_or(v.name), name))
+        });
     }
     if let Some(search) = p.search {
         // A cluster by its id, also when a path names it.
