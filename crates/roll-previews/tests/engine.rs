@@ -1881,13 +1881,13 @@ async fn files_go_in_and_out_of_a_previews_service_and_are_said() {
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_cp").unwrap().unwrap();
     let web = e.engine.store.services(&p.id).unwrap().into_iter().next().unwrap().name;
-    assert_eq!(e.engine.write_files(&p.id, None, "/tmp", bytes::Bytes::from_static(b"a tar"), "ana").await.unwrap(), web);
+    assert_eq!(e.engine.write_files(&p.id, None, "/tmp", roll_uploads::Sent::new("a tar".into()), "ana").await.unwrap(), web);
     let (svc, mut got) = e.engine.read_files(&p.id, Some(&web), "/tmp", "ana").await.unwrap();
     let mut read = Vec::new();
     got.read_to_end(&mut read).await.unwrap();
     assert_eq!((svc.as_str(), read.as_slice()), (web.as_str(), &b"a tar"[..]));
     assert!(matches!(e.engine.read_files(&p.id, None, "/nothing/here", "ana").await, Err(roll_previews::Error::NotFound(_))));
-    assert!(matches!(e.engine.write_files(&p.id, None, "tmp", bytes::Bytes::new(), "ana").await, Err(roll_previews::Error::BadRequest(_))));
+    assert!(matches!(e.engine.write_files(&p.id, None, "tmp", roll_uploads::Sent::new("a tar".into()), "ana").await, Err(roll_previews::Error::BadRequest(_))));
     assert!(matches!(e.engine.read_files(&p.id, Some("nope"), "/tmp", "ana").await, Err(roll_previews::Error::NotFound(_))));
     let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.contains(&format!("ana copied files into {web} at /tmp")) && said.contains(&format!("ana copied /tmp out of {web}")), "{said:?}");

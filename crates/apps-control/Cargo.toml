@@ -43,6 +43,7 @@ crc32fast.workspace = true
 hex.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+roll-uploads = { path = "../roll-uploads" }
 object_store.workspace = true
 hyper = { workspace = true, features = ["server", "client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio", "server"] }

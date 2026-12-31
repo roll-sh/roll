@@ -73,6 +73,11 @@ pub enum Error {
     /// Something this needs couldn't be read just now, and nothing was changed: a 503.
     #[error("{0}")]
     Unavailable(String),
+    /// The same, and it may be asked again in so many seconds.
+    #[error("{1}")]
+    Full(u64, String),
+    #[error("{0}")]
+    TooLarge(String),
     /// 403 with roll secrets' code (and a lasting approval's registration): what a person asks
     /// for before saving again (docs/previews.md, "Secrets"). Boxed: the error stays small.
     #[error("{}", .0.why)]
@@ -90,6 +95,18 @@ pub enum Error {
 
 /// What a preview says while its project's rules can't be read ([`Error::RulesUnread`]).
 pub const RULES_UNREAD: &str = "The preview's rules can't be read, so no data was copied.";
+
+impl From<roll_uploads::Error> for Error {
+    fn from(e: roll_uploads::Error) -> Error {
+        let said = e.to_string();
+        match e {
+            roll_uploads::Error::TooLarge(_) => Error::TooLarge(said),
+            roll_uploads::Error::Broken(_) => Error::BadRequest(said),
+            roll_uploads::Error::Full(_) => Error::Full(roll_uploads::AGAIN, said),
+            roll_uploads::Error::Failed(_) => Error::Internal(said),
+        }
+    }
+}
 
 impl From<roll_workspace::Error> for Error {
     fn from(e: roll_workspace::Error) -> Error {
