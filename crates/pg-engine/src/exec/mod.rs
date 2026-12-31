@@ -155,6 +155,61 @@ pub struct TopWish {
     pub heap: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What is known of a plan in `ExecCtx::kept_calls`.
+#[derive(Clone)]
+enum CallPlan {
+    /// Nobody has looked yet.
+    New,
+    /// It isn't one expression: it is run.
+    Run,
+    Is(Rc<KeptCall>),
+}
+
+/// The statement of a SQL function that computes one row from its arguments alone (`ExecCtx::kept_call`).
+struct KeptCall {
+    /// The catalog and the user its constant calls were computed over and as.
+    over: (u64, u32),
+    /// Over the arguments (`Expr::Outer(1, i)`).
+    value: Expr,
+    /// What the function returns of it, over `value` as column 0; None: `value`.
+    result: Option<Expr>,
+}
+
+impl KeptCall {
+    /// Of a scalar call's statement: `Project [result] <- Limit 1 <- Project [value] <- One`.
+    fn of(plan: &crate::sql::plan::Plan) -> Option<KeptCall> {
+        use crate::sql::plan::Plan as P;
+        let P::Project { input, exprs } = plan else { return None };
+        let P::Limit { input: body, limit: Some(Expr::Const(Value::Int8(1), _)), offset: None, with_ties: None, .. } = &**input else { return None };
+        let P::Project { input: one, exprs: values } = &**body else { return None };
+        let ([result], [value], P::One) = (&exprs[..], &values[..], &**one) else { return None };
+        // (No sub-select but calls: what those keep for the statement is by its number in this plan.)
+        let mut plain = true;
+        for e in [result, value] {
+            e.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(s) if s.call.is_none()));
+        }
+        plain.then(|| KeptCall { over: (0, 0), value: value.clone(), result: (!matches!(result, Expr::Col(0, _))).then(|| result.clone()) })
+    }
+
+    /// With the values of its constant calls, which making the generic plan computes. (One that fails is left to who comes to it.)
+    fn folded(&self, ctx: &ExecCtx) -> KeptCall {
+        let fold = |e: &Expr| {
+            e.clone().transform(&mut |x| {
+                let call = matches!(&x, Expr::Subquery(s) if crate::sql::binder::fold::proc_call(s).is_some());
+                Ok(match call.then(|| crate::sql::expr::eval_now(&x, &[], ctx)) {
+                    Some(Ok(v)) => Expr::Const(v, x.ty()),
+                    _ => x,
+                })
+            })
+        };
+        KeptCall {
+            over: ctx.kept_over(),
+            value: fold(&self.value).unwrap_or_else(|_| self.value.clone()),
+            result: self.result.as_ref().map(|r| fold(r).unwrap_or_else(|_| r.clone())),
+        }
+    }
+}
+
 /// A row as `Node::each_stored` hands it out.
 pub enum Stored<'a> {
     /// As stored (header and values, `storage::row`).
@@ -809,6 +864,9 @@ pub struct ExecCtx<'a> {
     /// Initplans reading the enclosing queries' rows: the rows of each with the outer rows
     /// they were made for (`outer`'s, kept alive so they are told apart by address).
     enclosing_cache: RefCell<HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>>,
+    /// The generic plans that calls of SQL functions run by now, by where they are in memory (`kept_call`). A plan may be gone
+    /// before the statement is, one made for a call of the function around it: its `Weak` keeps the place from being another's.
+    kept_calls: RefCell<HashMap<usize, (std::sync::Weak<crate::sql::plan::Plan>, CallPlan)>>,
     /// Likewise the calls in conditions that no row changes (`FnShow::gates`).
     gate_cache: RefCell<Gates>,
     /// What correlated SubPlans keep between their runs in the statement (`Subplans`),
@@ -1543,6 +1601,7 @@ impl<'a> ExecCtx<'a> {
             kept_level: Default::default(),
             est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
+            kept_calls: RefCell::new(HashMap::default()),
             gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
             rechecks: RefCell::new(None),
@@ -1906,6 +1965,7 @@ impl<'a> ExecCtx<'a> {
             kept_level: Default::default(),
             est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
+            kept_calls: RefCell::new(HashMap::default()),
             gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
             rechecks: RefCell::new(None),
@@ -2915,9 +2975,90 @@ impl<'a> ExecCtx<'a> {
         crate::stack::guard(|| self.eval_subquery_here(s, row))
     }
 
+    /// The SQL function's statement `plan` runs as its generic plan.
+    pub(crate) fn keeps_generic(&self, plan: &Arc<crate::sql::plan::Plan>) {
+        let mut kept = self.kept_calls.borrow_mut();
+        if kept.len() >= 64 && kept.len().is_power_of_two() {
+            kept.retain(|_, k| k.0.strong_count() > 0);
+        }
+        kept.entry(Arc::as_ptr(plan) as usize).or_insert_with(|| (Arc::downgrade(plan), CallPlan::New));
+    }
+
+    fn kept_over(&self) -> (u64, u32) {
+        (self.catalog_version(), self.current_user())
+    }
+
+    /// The value of a call of a SQL function that isn't inlined, whose generic plan is chosen and is one expression over its
+    /// arguments: computed as it is, in the frame and with the rights it runs with, no plan opened for it. None: run its plan.
+    fn kept_call(&self, s: &Subquery, row: &[Value]) -> Result<Option<Value>> {
+        use crate::sql::plan::Plan;
+        let Plan::Context { input, frame, perms, volatile: false, scan: false, definer: None, custom: Some(_), .. } = &*s.plan else {
+            return Ok(None);
+        };
+        let key = Arc::as_ptr(input) as usize;
+        let known = match self.kept_calls.borrow().get(&key) {
+            None | Some((_, CallPlan::Run)) => return Ok(None),
+            Some((_, CallPlan::Is(k))) => Some(k.clone()).filter(|k| k.over == self.kept_over()),
+            Some((_, CallPlan::New)) => None,
+        };
+        if self.instrumented() || crate::log::logs_nested() || s.call.as_ref().is_some_and(|c| c.pgss.is_some() || c.gates.get().is_some()) {
+            return Ok(None);
+        }
+        let new = known.is_none();
+        let Some(k) = known.or_else(|| KeptCall::of(input).map(Rc::new)) else {
+            self.keep_call(key, CallPlan::Run);
+            return Ok(None);
+        };
+        crate::sql::binder::may_compute_now()?;
+        widths::passed_as_named(&s.plan, &s.params, self);
+        let args = s.params.iter().map(|p| eval(p, row, self)).collect::<Result<Row>>()?;
+        // (As `run_with_params`: a STRICT function isn't called with a NULL among them.)
+        if s.call.as_ref().is_some_and(|c| c.def.strict && args.iter().take(c.nargs).any(Value::is_null)) {
+            return Ok(Some(Value::Null));
+        }
+        self.with_outer_again(Rc::new(args), self.passed_to(s).as_ref(), || {
+            let _caller = self.sess.still_uses();
+            self.sess.framed(frame.clone(), |_| {
+                let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
+                if let Some(p) = perms {
+                    crate::sql::binder::perms::check(p, self)?;
+                    crate::sql::binder::perms::check_row_security(p, self)?;
+                }
+                // (What it keeps by a sub-select's number is its own, as an opened plan's.)
+                self.in_run(&mut None, || {
+                    let k = if new {
+                        let k = Rc::new(k.folded(self));
+                        self.keep_call(key, CallPlan::Is(k.clone()));
+                        k
+                    } else {
+                        k
+                    };
+                    let v = eval(&k.value, &[], self)?;
+                    match &k.result {
+                        Some(r) => eval(r, &[v], self),
+                        None => Ok(v),
+                    }
+                })
+            })
+        })
+        .map(Some)
+    }
+
+    fn keep_call(&self, key: usize, is: CallPlan) {
+        if let Some(k) = self.kept_calls.borrow_mut().get_mut(&key) {
+            k.1 = is;
+        }
+    }
+
     fn eval_subquery_here(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
         match s.kind {
             SubqueryKind::Scalar => {
+                if s.call.is_some()
+                    && !self.kept_calls.borrow().is_empty()
+                    && let Some(v) = self.kept_call(s, row)?
+                {
+                    return Ok(v);
+                }
                 let hashed = if !s.params.is_empty() && !self.instrumented() {
                     self.scalar_hashed(s)?
                 } else {
