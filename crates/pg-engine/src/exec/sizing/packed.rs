@@ -477,7 +477,7 @@ pub(super) fn room_for(db: &Database, oid: u32) -> Room {
     }
     let bytes = db.relfiles.of(oid).read().packed.get(&oid).map(|p| p.laid).unwrap_or_else(|| {
         let cat = db.catalog();
-        cat.tables.get(&oid).map_or(0, |t| kept::guessed_bytes(&cat, t))
+        cat.index_table(oid).map_or(0, |t| kept::guessed_bytes(&cat, &t))
     });
     let full = || own_memory() + COMING.load(Relaxed) + bytes > share(START);
     let mut one = None;
@@ -529,9 +529,9 @@ fn look(idle: u32, mine: Option<(u64, u32)>, more: usize) {
             // (A shard a writer has for longer is looked at next time.)
             let Some(rf) = shard.try_read_for(std::time::Duration::from_millis(5)) else { continue };
             for (o, h) in &rf.heaps {
-                if let Some(t) = cat.tables.get(o) {
+                if let Some(t) = cat.index_table(*o) {
                     let mine = mine == Some((db.instance, *o));
-                    all.push(Laid { turn: if mine { u32::MAX } else { h.sizes.last_turn() }, bytes: rf.model_bytes(t), table: (d, t.clone()) });
+                    all.push(Laid { turn: if mine { u32::MAX } else { h.sizes.last_turn() }, bytes: rf.model_bytes(&t), table: (d, t) });
                 }
             }
         }
@@ -647,7 +647,7 @@ pub(super) fn damaged(db: &Database, oid: u32) -> bool {
     if !db.relfiles.saved.damaged.lock().remove(&oid) {
         return true;
     }
-    if let Some(t) = cat.tables.get(&oid) {
+    if let Some(t) = &cat.index_table(oid) {
         super::forget(&mut rf, t);
     }
     kept::forget(&mut rf, oid);
@@ -679,7 +679,7 @@ fn leaves_all(db: &Database) -> usize {
 fn pack_all(db: &Database) -> usize {
     let cat = db.catalog();
     let all: Vec<u32> = db.relfiles.all().flat_map(|s| s.read().heaps.keys().copied().collect::<Vec<_>>()).collect();
-    all.iter().filter_map(|o| cat.tables.get(o)).filter(|t| pack(db, t)).count()
+    all.iter().filter_map(|o| cat.index_table(*o)).filter(|t| pack(db, t)).count()
 }
 
 #[cfg(test)]

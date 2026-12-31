@@ -51853,3 +51853,5 @@ the same limit, on four CPU threads of a shared server, an ordinary optimised bu
 - Where memory isn't short it costs no measurable CPU (`ins.py`).
 Tests: `packed.rs` (`what_goes_first`, `packed_models_answer_as_models_do`, `leaves_lost_fail_one_statement`, `models_packed_under_the_sessions_using_them`, `packed_models_files`), `cell.rs`, `modelmem.rs`. In builds with assertions `ROLL_PACK_MODELS=1` packs
 every table after each statement and `ROLL_PACK_MODELS=leaves` puts every leaf out: golden, wire, twophase and models_kept pass with them.
+- A materialized view's rows are a table outside `Catalog::tables` (`ViewDef::storage`): what keeps models and lets them go looks tables up by `Catalog::index_table`. Until then a view lost its empty last pages and its visibility map over a
+  clean restart (128 pages became 85); no row moved. Test `a_materialized_views_pages_are_kept`.

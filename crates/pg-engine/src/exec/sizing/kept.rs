@@ -274,13 +274,13 @@ pub fn catalog_changes(db: &Database, new: &Catalog) {
     }
     let old = db.catalog();
     let same = |t: &Arc<Table>| {
-        new.tables.get(&t.oid).is_none_or(|n| {
-            Arc::ptr_eq(n, t) && index_oids(t).iter().all(|i| matches!((old.indexes.get(i), new.indexes.get(i)), (Some(a), Some(b)) if Arc::ptr_eq(a, b)))
+        new.index_table(t.oid).is_none_or(|n| {
+            Arc::ptr_eq(&n, t) && index_oids(t).iter().all(|i| matches!((old.indexes.get(i), new.indexes.get(i)), (Some(a), Some(b)) if Arc::ptr_eq(a, b)))
         })
     };
     let kept: Vec<u32> = db.relfiles.all().flat_map(|s| { let rf = s.read(); rf.kept.iter().chain(&rf.building).copied().collect::<Vec<_>>() }).collect();
     for oid in kept {
-        if old.tables.get(&oid).is_some_and(|t| !same(t)) {
+        if old.index_table(oid).is_some_and(|t| !same(&t)) {
             load(db, oid);
         }
     }
@@ -355,7 +355,7 @@ pub(super) fn pages_of(table: u32, rel: u32, ctx: &ExecCtx) -> Result<Option<[u3
         return Ok(p);
     }
     let cat = db.catalog();
-    let Some(t) = cat.tables.get(&table) else { return Ok(None) };
+    let Some(t) = &cat.index_table(table) else { return Ok(None) };
     let Some((r, _)) = record(db, &cat, t) else { return Ok(None) };
     let mut here = RelFiles::default();
     here.heaps.insert(table, *r.heap);
@@ -414,7 +414,7 @@ pub(super) fn guessed_bytes(cat: &Catalog, t: &Table) -> usize {
 fn in_order(db: &Database, cat: &Catalog, oids: &mut [u32]) {
     let scans = crate::exec::pgstat::last_scans(db);
     let last = |t: &Table| index_oids(t).iter().chain([&t.oid]).filter_map(|o| scans.get(o)).max().copied();
-    oids.sort_by_cached_key(|o| cat.tables.get(o).map(|t| (std::cmp::Reverse(last(t)), guessed_bytes(cat, t), *o)));
+    oids.sort_by_cached_key(|o| cat.index_table(*o).map(|t| (std::cmp::Reverse(last(&t)), guessed_bytes(cat, &t), *o)));
 }
 
 /// Lay the kept tables' models out in the background as the database opens, up to a bound (`set_ahead_bytes`), so a
@@ -438,7 +438,7 @@ fn build(db: &Database, fits: &dyn Fn(usize) -> bool) {
     let cat = db.catalog();
     in_order(db, &cat, &mut oids);
     for oid in oids {
-        let Some(t) = cat.tables.get(&oid) else { continue };
+        let Some(t) = &cat.index_table(oid) else { continue };
         // (One that doesn't fit is passed over: a smaller one after it may.)
         if !fits(guessed_bytes(&cat, t)) {
             continue;
@@ -456,7 +456,7 @@ fn build(db: &Database, fits: &dyn Fn(usize) -> bool) {
 /// catalog; no prepared transaction has written to it, or it wouldn't have been kept).
 fn lay_out(db: &Database, oid: u32, building: Building<'_>) {
     let cat = db.catalog();
-    let Some(t) = cat.tables.get(&oid) else { return };
+    let Some(t) = &cat.index_table(oid) else { return };
     let Some((r, h)) = record(db, &cat, t) else { return };
     let mut heap = *r.heap;
     let Ok(xmaxes) = kept_xmaxes(db, oid) else { return };
@@ -533,7 +533,7 @@ fn persist_inner(db: &Database) -> Result<()> {
         let oids: Vec<u32> = {
             let rf = shard.read();
             // (Those still being laid out keep their records too.)
-            keep.extend(rf.kept.iter().chain(&rf.building).copied().filter(|o| cat.tables.contains_key(o)));
+            keep.extend(rf.kept.iter().chain(&rf.building).copied().filter(|o| cat.index_table(*o).is_some()));
             stored.extend(rf.kept_stored.iter().copied());
             rf.heaps.keys().chain(rf.packed.keys()).copied().collect()
         };
@@ -548,7 +548,7 @@ fn persist_inner(db: &Database) -> Result<()> {
             let _done = Done { db, oid, gone: &gone };
             let rf = shard.read();
             let Some(h) = rf.heaps.get(&oid) else { continue };
-            let Some(t) = cat.tables.get(&oid) else { continue };
+            let Some(t) = &cat.index_table(oid) else { continue };
             let Some(node) = cat.relfilenode(oid).filter(|n| *n != 0) else { continue };
             if t.temporary || rf.untracked.contains(&oid) {
                 continue;

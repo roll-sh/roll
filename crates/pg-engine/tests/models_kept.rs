@@ -667,3 +667,42 @@ fn any_first_use_after_a_restart_finds_the_pages_kept() {
         assert_eq!(*w, g);
     }
 }
+
+/// A materialized view's pages (the empty ones a bulk write leaves at the end, its visibility map, its indexes') are kept over a
+/// clean restart as a table's are, also after a REFRESH and a concurrent one.
+#[test]
+fn a_materialized_views_pages_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let look = |s: &mut Session| -> Vec<Vec<String>> {
+        ["mv", "mvr", "mvc", "mvv"]
+            .iter()
+            .flat_map(|m| {
+                [
+                    format!("SELECT pg_relation_size('{m}'), pg_relation_size('{m}', 'fsm'), pg_relation_size('{m}', 'vm'), pg_indexes_size('{m}')"),
+                    format!("SELECT count(*), max(ctid), sum(id) FROM {m}"),
+                    format!("SELECT blkno, all_visible FROM pg_visibility_map('{m}') WHERE NOT all_visible"),
+                ]
+            })
+            .map(|q| rows(s, &q))
+            .collect()
+    };
+    let before = {
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        exec(&mut s, "CREATE EXTENSION pg_visibility; CREATE TABLE src (id int PRIMARY KEY, k int, p text); INSERT INTO src SELECT g, g % 50, repeat('p', g % 90) FROM generate_series(1, 9000) g; DELETE FROM src WHERE id % 4 = 1");
+        for m in ["mv", "mvr", "mvc", "mvv"] {
+            exec(&mut s, &format!("CREATE MATERIALIZED VIEW {m} AS SELECT * FROM src; CREATE UNIQUE INDEX {m}_id ON {m} (id); CREATE INDEX {m}_k ON {m} (k)"));
+        }
+        exec(&mut s, "UPDATE src SET k = k + 1 WHERE id % 3 = 0; REFRESH MATERIALIZED VIEW mvr; REFRESH MATERIALIZED VIEW CONCURRENTLY mvc");
+        s.query("VACUUM mvv").unwrap();
+        let before = look(&mut s);
+        drop(s);
+        eng.shutdown();
+        before
+    };
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(look(&mut s), before);
+    // (128 pages, as in PostgreSQL 18.6, 57 of them empty.)
+    assert!(before[0][0].starts_with("[Int8(1048576), "), "{:?}", before[0]);
+}
