@@ -82,8 +82,9 @@ impl std::ops::Deref for SearchPath {
 
 /// (The same schemas: a plan bound by one asker is another's too, as plancache's SearchPathMatcher has it.)
 impl PartialEq for SearchPath {
+    #[inline]
     fn eq(&self, o: &SearchPath) -> bool {
-        self.schemas == o.schemas
+        self.is(&o.schemas)
     }
 }
 
@@ -124,6 +125,12 @@ impl std::ops::Deref for LivePath {
 }
 
 impl SearchPath {
+    /// Whether its schemas are `path`'s. (Mostly the same list: each statement of a loop asks.)
+    #[inline]
+    pub fn is(&self, path: &RawPath) -> bool {
+        Arc::ptr_eq(&self.schemas, path) || self.schemas == *path
+    }
+
     /// A path for names the engine wrote itself: nobody's rights are asked.
     pub fn engine(schemas: impl Into<RawPath>) -> SearchPath {
         SearchPath { schemas: schemas.into(), asker: Asker::Engine }

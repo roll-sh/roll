@@ -10,9 +10,10 @@
 //! any change of one is a reason to analyze anew. Nor yet the casts that were made since.)
 
 use super::plandeps::Deps;
-use crate::catalog::names::SearchPath;
+use crate::catalog::names::{RawPath, SearchPath};
 use crate::catalog::{Catalog, FIRST_USER_OID, Function, Relation};
 use crate::error::Result;
+use crate::exec::fasthash;
 use crate::sql::binder::perms::Perms;
 use crate::types::DataType;
 use parking_lot::Mutex;
@@ -115,7 +116,7 @@ impl Meant {
 
 /// What the names of one statement meant as it was analyzed.
 pub(crate) struct Analysis {
-    path: Vec<String>,
+    path: SearchPath,
     names: HashMap<Name, Meant>,
     /// None: of declarations.
     deps: Option<Deps>,
@@ -146,7 +147,7 @@ impl Analysis {
 
 /// The names of a kept statement (at 0), or of a function's statements and declarations.
 #[derive(Default)]
-pub struct KeptNames(Mutex<HashMap<usize, Arc<Analysis>>>);
+pub struct KeptNames(Mutex<fasthash::HashMap<usize, Arc<Analysis>>>);
 
 /// A statement that is being bound.
 pub(crate) struct Binding {
@@ -374,7 +375,7 @@ impl Binding {
         let deps = perms.map(|p| Deps::of_perms_and(cat, p, [], named));
         // (All looked up just now: it is no other than one made now.)
         let print = Mutex::new(first.then_some((cat.version, 0)));
-        Some(Arc::new(Analysis { path: self.path.to_vec(), names, deps, stood: AtomicU64::new(cat.version), print }))
+        Some(Arc::new(Analysis { path: self.path.clone(), names, deps, stood: AtomicU64::new(cat.version), print }))
     }
 }
 
@@ -387,7 +388,7 @@ impl KeptNames {
     /// `begin`, for a plan of it.
     pub(crate) fn begin_plan(self: &Arc<Self>, at: usize, cat: &Catalog, path: &SearchPath, bodies: Bodies) -> Rc<Binding> {
         let mut known = self.0.lock().get(&at).cloned();
-        if at != DECLARED && known.as_ref().is_some_and(|k| k.path[..] != path[..] || !k.stands(cat)) {
+        if at != DECLARED && known.as_ref().is_some_and(|k| k.path != *path || !k.stands(cat)) {
             self.0.lock().remove(&at);
             known = None;
         }
@@ -402,7 +403,10 @@ impl KeptNames {
     /// Statement `at` runs by a plan that was bound with `a`, as binding it now would be: its names are kept from now on.
     pub(crate) fn adopt(&self, at: usize, a: &Option<Arc<Analysis>>) {
         if let Some(a) = a {
-            self.0.lock().entry(at).or_insert_with(|| a.clone());
+            let mut l = self.0.lock();
+            if !l.contains_key(&at) {
+                l.insert(at, a.clone());
+            }
         }
     }
 
@@ -430,15 +434,25 @@ impl KeptNames {
     }
 
     /// Whether statement `at` is known to mean over the catalog of `version` by `path` what one made now would.
-    pub(crate) fn as_now(&self, at: usize, version: u64, path: &[String]) -> bool {
-        self.0.lock().get(&at).is_none_or(|a| a.path[..] == *path && *a.print.lock() == Some((version, 0)))
+    pub(crate) fn as_now(&self, at: usize, version: u64, path: &RawPath) -> bool {
+        self.0.lock().get(&at).is_none_or(|a| a.path.is(path) && *a.print.lock() == Some((version, 0)))
     }
 
     /// What sets a plan of statement `at` made with these names over `cat` by `path` apart from one made now (0: nothing): plans of
     /// PL/pgSQL are the thread's, any session's.
     pub(crate) fn fingerprint(&self, at: usize, cat: &Catalog, path: &SearchPath) -> u64 {
-        let a = self.0.lock().get(&at).cloned();
-        a.map_or(0, |a| a.apart(cat, path))
+        let l = self.0.lock();
+        let Some(a) = l.get(&at) else { return 0 };
+        // (Asked for each run of each statement: mostly the same answer over the same catalog.)
+        if let Some((version, print)) = *a.print.lock()
+            && version == cat.version
+            && a.path == *path
+        {
+            return print;
+        }
+        let a = a.clone();
+        drop(l);
+        a.apart(cat, path)
     }
 }
 
@@ -446,7 +460,7 @@ impl Analysis {
     /// `KeptNames::fingerprint`.
     fn apart(&self, cat: &Catalog, path: &SearchPath) -> u64 {
         // (By another path, or once it doesn't stand, the statement is analyzed anew.)
-        if self.path[..] != path[..] {
+        if self.path != *path {
             return 0;
         }
         if let Some((version, print)) = *self.print.lock()
