@@ -40,6 +40,31 @@ pub struct VHostInfo {
     /// `max-publish-bytes-rate` (negative or absent: unlimited, or the broker's default budget).
     #[serde(default)]
     pub limits: HashMap<String, i64>,
+    /// `vh_` and 20 hex digits. This and the next two are written once and never change: whoever makes a vhost of the same name
+    /// later makes another one. (None: from before there were any, for as long as it takes to give it one.)
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Who made it: [`OPERATOR`], or nobody knows.
+    #[serde(default)]
+    pub made_by: Option<String>,
+    /// In ms since 1970, if that's known.
+    #[serde(default)]
+    pub made_at: Option<u64>,
+    /// Since when it's being deleted.
+    #[serde(default)]
+    pub deleting: Option<u64>,
+}
+
+/// [`VHostInfo::made_by`]: a request with roll's own operator token.
+pub const OPERATOR: &str = "operator";
+
+pub(crate) fn new_id() -> String {
+    format!("vh_{:016x}{:04x}", crate::rand_u64(), crate::rand_u64() as u16)
+}
+
+/// Whether a name could be taken for an id. No vhost gets such a name.
+pub fn reads_like_an_id(name: &str) -> bool {
+    name.starts_with("vh_")
 }
 
 #[derive(Default, Debug)]

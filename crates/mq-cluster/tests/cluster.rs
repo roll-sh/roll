@@ -2501,6 +2501,69 @@ fn a_queues_numbers_are_right_on_every_node() {
     });
 }
 
+/// A vhost is deleted and made again, with some of its queues, before another node has heard of either. That node lets go of the first
+/// one and all that it ran of it, and takes part in the second.
+#[test]
+fn a_vhost_made_again_between_two_looks_is_another_one() {
+    let env = Env::memory();
+    let feed = Arc::new(Behind { all: env.meta.clone(), behind: AtomicBool::new(false) });
+    let a = Node::start(&env, "a");
+    let b = Node::start(&Env { meta: feed.clone(), leases: Leases::Memory(memory_of(&env)), objects: env.objects.clone(), logs: None, handoff: None, lease: None }, "b");
+    let url = |n: &Node| n.url.replace("/%2f", "/shop");
+    let id = |n: &Node| n.broker.vhost("shop").and_then(|vh| vh.info.read().id.clone());
+    let key = |q: &str| mq_cluster::queue_key("shop", q, 0);
+    let names: Vec<String> = (0..12).map(|i| format!("q{i}")).collect();
+    let make = async |queues: &[String]| {
+        a.broker.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
+        a.broker.set_permission("shop", "guest", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+        let (_c, ch) = channel(&url(&a)).await;
+        for q in queues {
+            declare(&ch, q).await;
+        }
+    };
+    let settled = async |queues: &[String]| {
+        wait_until("both know it, and each queue is on its node", Duration::from_secs(10), async || {
+            let on = |n: &Node, q: &str| n.cluster.owned_keys().contains(&key(q));
+            id(&a) == id(&b) && b.broker.permission("shop", "guest").is_some() && queues.iter().all(|q| {
+                let at = a.nodes.preferred(&key(q)).unwrap().id;
+                b.broker.vhost("shop").is_some_and(|vh| vh.queue(q).is_some()) && on(&a, q) == (at == "a") && on(&b, q) == (at == "b")
+            })
+        })
+        .await
+    };
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        all_see_each_other(&[&a, &b]).await;
+        make(&names).await;
+        settled(&names).await;
+        let first = id(&a);
+        let (_a, ch) = channel(&url(&a)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in &names {
+            assert_eq!(publish_confirmed(&ch, q, 0..3).await.len(), 3);
+        }
+        let (stays, _ch) = channel(&url(&b)).await;
+        feed.behind.store(true, Ordering::SeqCst);
+        a.broker.delete_vhost("shop").await.unwrap();
+        let (again, gone) = names.split_at(8);
+        make(again).await;
+        assert!(id(&b) == first && id(&a) != first, "b hasn't heard of it");
+        feed.behind.store(false, Ordering::SeqCst);
+        settled(again).await;
+        wait_until("whoever was connected to the first one isn't any more", Duration::from_secs(5), async || !stays.status().connected()).await;
+        let (_a, ch) = channel(&url(&a)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in again {
+            assert_eq!(publish_confirmed(&ch, q, 100..103).await.len(), 3, "{q}");
+            assert_eq!(consume_ids(&url(&b), q, 3, Duration::from_secs(5)).await, (100..103).collect(), "{q} has the second one's messages, and only those");
+        }
+        let vh = b.broker.vhost("shop").unwrap();
+        let looked_for = |q: &str| b.cluster.placement().locate("shop", q).is_some();
+        assert!(again.iter().all(|q| looked_for(q)));
+        assert!(gone.iter().all(|q| vh.queue(q).is_none() && !looked_for(q)), "b asks nobody for those that are gone");
+    });
+}
+
 // ── delayed exchanges ──
 
 /// The metadata as a node sees it that hears of no change while it's `behind`.

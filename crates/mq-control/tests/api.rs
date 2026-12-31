@@ -293,3 +293,30 @@ async fn quiet_brokers_still_put_idle_vhosts_to_sleep_on_time() {
     }
     bg.abort();
 }
+
+/// Who made a vhost is known when it was a request with roll's own token. The user that was made with it goes when it's deleted, unless
+/// it has rights elsewhere or is somebody's who does more.
+#[tokio::test]
+async fn a_vhost_knows_its_maker_and_takes_its_own_user_with_it() {
+    let mut api = Api::start().await;
+    let made_by = |api: &Api, name: &str| api.control.broker.vhost(name).unwrap().info.read().made_by.clone();
+    for name in ["one", "two"] {
+        let v = api.post("/v1/queues/vhosts", json!({ "name": name, "credentials": true })).await;
+        assert_eq!((v["credentials"]["user"].as_str(), made_by(&api, name)), (Some(name), None));
+    }
+    let may = json!({ "configure": "", "write": "", "read": ".*" });
+    assert_eq!(api.send(reqwest::Method::PUT, "/v1/queues/permissions/%2F/two", may).await.0, 200);
+    for name in ["one", "two"] {
+        assert_eq!(api.send(reqwest::Method::DELETE, &format!("/v1/queues/vhosts/{name}"), json!({})).await.0, 204);
+    }
+    assert_eq!((api.control.broker.user("one").is_some(), api.control.broker.user("two").is_some()), (false, true));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    api.base = format!("http://{}", listener.local_addr().unwrap());
+    let router = mq_control::api::router(api.control.clone()).layer(axum::Extension(roll_auth::Operator));
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    api.post("/v1/queues/vhosts", json!({ "name": "three" })).await;
+    assert_eq!(made_by(&api, "three").as_deref(), Some("operator"));
+    let (status, e) = api.send(reqwest::Method::POST, "/v1/queues/vhosts", json!({ "name": "vh_3" })).await;
+    assert_eq!(status, 400, "{e}");
+}

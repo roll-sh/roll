@@ -26,6 +26,8 @@ pub mod kind {
     pub const TOKEN: &str = "token";
     pub const WEBHOOK: &str = "webhook";
     pub const DELAYED: &str = "delayed";
+    /// One row: when every vhost there was had been given an id.
+    pub const VHOST_IDS: &str = "vhost_ids";
     /// A shovel or federation link that stopped until somebody starts it again (mq-shovel's).
     pub const HELD_LINK: &str = "held_link";
 }
