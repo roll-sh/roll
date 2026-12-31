@@ -1558,3 +1558,21 @@ async fn a_slow_handoff_answers_every_produce() {
     eventually("another owner", T, || serving(other, &id)).await;
     assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
 }
+
+/// Who shows no good key has no stream opened: nobody takes it over for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_key_opens_no_stream() {
+    let f = Fleet::new(Kind::Memory, "wrong-key").unwrap();
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (stream, key, secret) = nodes[0].broker.create_stream("idle", Settings::default()).unwrap();
+    let ask = async |n: &TestNode, secret: &str| {
+        let url = format!("{}/v1/streams/{}/topics/none/records", n.http, stream.id);
+        reqwest::Client::new().get(url).basic_auth(&key.username, Some(secret)).send().await.unwrap().status().as_u16()
+    };
+    for n in &nodes {
+        assert_eq!(ask(n, "wrong").await, 401);
+    }
+    assert!(!nodes.iter().any(|n| serving(n, &stream.id)));
+    assert_eq!(ask(&nodes[0], &secret).await, 404, "no such topic");
+    assert!(nodes.iter().any(|n| serving(n, &stream.id)));
+}
