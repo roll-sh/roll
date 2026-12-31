@@ -209,7 +209,7 @@ function Form({ rule, list, kept, close }: { rule?: Policy; list: readonly Polic
           </div>
           <div className="fl-switch">
             <span>Tries, on a quorum queue</span>
-            <Amount label="Tries" value={tries} unit={tries === 1 ? "time" : "times"} none="As it is" onChange={(v) => count(v && Math.round(v))} />
+            <Amount label="Tries" value={tries && tries < 0 ? null : tries} unit={tries === 1 ? "time" : "times"} none={tries && tries < 0 ? "No limit" : "As it is"} onChange={(v) => count(v && Math.round(v))} />
           </div>
           <div className="fl-switch">
             <span>Messages at most</span>
