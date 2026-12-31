@@ -47,11 +47,11 @@ fn status_of(e: &AmqpError, default: &'static str) -> Fail {
 }
 
 /// Handle one request message, returning the response message.
-pub async fn handle(ctx: &Ctx<'_>, req: &Amqp1Message) -> Amqp1Message {
+pub async fn handle(ctx: &Ctx<'_>, req: &mut Amqp1Message) -> Amqp1Message {
     let message_id = req.prop(prop::MESSAGE_ID).clone();
     let method = req.prop_str(prop::SUBJECT).unwrap_or_default().to_string();
     let target = req.prop_str(prop::TO).unwrap_or_default().to_string();
-    let body = req.value.clone().unwrap_or(Value::Null);
+    let body = req.value.take().unwrap_or(Value::Null);
     let (status, body) = match route(ctx, &method, &target, body).await {
         Ok(r) => r,
         Err(Fail(s, text)) => {
