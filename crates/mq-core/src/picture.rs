@@ -268,6 +268,13 @@ mod tests {
     }
 
     #[test]
+    fn a_vhosts_own_row_goes_with_all_that_is_in_it() {
+        for vhost in ["jobs", "jobs\u{1f}2"] {
+            assert_eq!([whose(kind::VHOST, vhost), whose(kind::QUEUE, &crate::meta::key(&[vhost, "q"]))], [Some(vhost.to_string()), Some(vhost.to_string())]);
+        }
+    }
+
+    #[test]
     fn only_a_change_from_before_is_waited_for() {
         let (p, of, key) = (Picture::default(), Some("jobs".to_string()), crate::meta::key(&["jobs", "q"]));
         p.note(kind::QUEUE, &key, 5, false);
