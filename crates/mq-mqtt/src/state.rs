@@ -111,7 +111,7 @@ impl BrokerState {
 
     async fn retained_for(&self, vhost: &str) -> anyhow::Result<Arc<VhostRetained>> {
         let broker = self.broker().ok_or_else(|| anyhow::anyhow!("broker stopped"))?;
-        let id = broker.vhost(vhost).and_then(|vh| vh.info.read().id.clone());
+        let id = broker.vhost_info(vhost).and_then(|vh| vh.id);
         let vr = {
             let mut all = self.retained.lock();
             let (of, vr) = all.entry(vhost.to_string()).or_default();

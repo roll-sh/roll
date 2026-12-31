@@ -83,8 +83,9 @@ const RECOVER_PARALLEL: usize = 32;
 const FINISHED_WITHIN: std::time::Duration = std::time::Duration::from_secs(300);
 /// How often whoever deletes a vhost says that it's still at it.
 const STILL_AT_IT: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long whoever asks for a vhost waits until it's made, or until this node has caught up with it.
-const IN_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long whoever asks for a vhost waits until it's made, or until this node has caught up with it: it may have to go through the end
+/// of the last one of that name first.
+const IN_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// The key of the one row of [`kind::VHOST_IDS`].
 const GIVEN: &str = "given";
 
@@ -867,7 +868,7 @@ impl Broker {
                 return Ok(vh);
             }
             if tokio::time::Instant::now() > until {
-                return Err(AmqpError::internal(format!("this node hasn't caught up with vhost '{name}' yet: try again")));
+                return Err(AmqpError::internal(format!("vhost '{name}' is there, but this node hasn't caught up with it yet")));
             }
             if !self.catch_up_with(name).await {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
