@@ -3355,6 +3355,7 @@ mod tests {
 
     /// A cluster nobody uses still sleeps at its idle timeout while a `roll_stream` connector reads
     /// a topic that never runs dry: the sync isn't a use of it, so it stops after its page.
+    /// (It has a timeout only once the sync is under way: how many pages fit into one is the machine's.)
     #[tokio::test]
     async fn a_stream_sync_never_keeps_an_idle_cluster_awake() {
         use search_es::xpack::entsearch::sync::stream::{Batch, Failure, LINK_HEADER, Link, Read, Record, RollStreams, Streams};
@@ -3376,7 +3377,7 @@ mod tests {
         }
         let endless = Arc::new(Endless(Default::default()));
         // In memory only here: the node may let what it indexed go when the cluster sleeps.
-        let cfg = NodeConfig { idle_unload: Some(Duration::from_millis(300)), streams: Some(Streams(endless.clone())), unload_memory_only: true, ..NodeConfig::default() };
+        let cfg = NodeConfig { idle_unload: None, streams: Some(Streams(endless.clone())), unload_memory_only: true, ..NodeConfig::default() };
         let (n, _) = node(cfg);
         let call = |method: &str, uri: &str, body: &str, link: bool| {
             let mut r = EsRequest::json(method, uri, body.to_string());
@@ -3389,17 +3390,36 @@ mod tests {
         assert!(n.handle(call("PUT", "/_connector/feed", r#"{"index_name":"content-feed","is_native":true,"service_type":"roll_stream"}"#, true)).await.status < 300);
         assert!(n.handle(call("PUT", "/_connector/feed/_configuration", r#"{"values":{"stream":"st","topic":"t"}}"#, false)).await.status < 300);
         assert!(n.handle(call("POST", "/_connector/_sync_job", r#"{"id":"feed"}"#, false)).await.status < 300);
-        // It reads, and the cluster goes to sleep all the same.
-        let slept = tokio::time::timeout(Duration::from_secs(10), async {
-            while endless.0.load(Ordering::SeqCst) < 3 || !n.loaded().is_empty() {
+        // (Longer than any of it takes: only a hang gets there.)
+        let hangs = Duration::from_secs(60);
+        let reads = || endless.0.load(Ordering::SeqCst);
+        tokio::time::timeout(hangs, async {
+            while reads() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("it reads: {} pages", reads()));
+        let c1 = n.get_loaded("c1").expect("nothing lets it go yet");
+        assert!(c1.cluster.xpack.connector_syncs.only_streams(), "the sync is under way");
+        // Nobody uses the cluster from here on, and it goes to sleep all the same.
+        let mut spec = ClusterSpec::new("c1").with_password("pw1");
+        spec.idle_unload = Some(Duration::from_millis(300));
+        n.update_spec(spec);
+        n.ensure_reaper();
+        let slept = tokio::time::timeout(hangs, async {
+            while !n.loaded().is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
         if slept.is_err() {
+            // (Looked at before the request below, which would wake it.)
+            let (loaded, reads) = (n.loaded(), reads());
             let jobs = n.handle(call("GET", "/_connector/_sync_job", "", false)).await;
-            panic!("still loaded {:?} after {} reads: {}", n.loaded(), endless.0.load(Ordering::SeqCst), String::from_utf8_lossy(&jobs.body));
+            panic!("still loaded {loaded:?} after {reads} reads: {}", String::from_utf8_lossy(&jobs.body));
         }
+        assert!(!c1.cluster.xpack.connector_syncs.busy(), "its sync stopped first");
     }
 
     #[tokio::test]

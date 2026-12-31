@@ -103,9 +103,19 @@ impl Syncs {
         self.closing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn begin(&self, connector: &str) -> bool {
+    /// `connector`'s sync takes a slot, if there is one and it isn't running. `stream`: a `roll_stream` connector's, which is no use of
+    /// the cluster from its first moment on.
+    fn begin(&self, connector: &str, stream: bool) -> bool {
         let mut r = self.running.lock();
-        r.len() < MAX_RUNNING && r.insert(connector.to_string())
+        if r.len() >= MAX_RUNNING || !r.insert(connector.to_string()) {
+            return false;
+        }
+        if stream {
+            self.streams.lock().insert(connector.to_string());
+            // (An ask from before was another sync's.)
+            self.yielding.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        true
     }
 
     /// Whether this cluster has a slot free.
@@ -374,7 +384,8 @@ async fn settle(cluster: &Cluster, orphans: Vec<String>, drafts: Vec<(String, Va
 /// node's.
 async fn start_pending(cluster: &Cluster, handle: &Arc<Cluster>) {
     let syncs = &cluster.xpack.connector_syncs;
-    let pending = pending_jobs(cluster, &cluster.state(), syncs);
+    let st = cluster.state();
+    let pending = pending_jobs(cluster, &st, syncs);
     // A slot of the node's, in turn with every other cluster ([`crate::slots`]).
     let key = cluster.name.clone();
     let owner = crate::slots::owner_of(cluster.config.owner.as_deref(), &key);
@@ -399,7 +410,8 @@ async fn start_pending(cluster: &Cluster, handle: &Arc<Cluster>) {
             }
         });
         let Some(permit) = pool.take(&key, &owner, alive, wake) else { break };
-        if !syncs.begin(&cid) {
+        let stream = st.metadata.xpack.get(CONNECTORS, &cid).is_some_and(|c| str_of(c, "service_type") == stream::SERVICE);
+        if !syncs.begin(&cid, stream) {
             continue;
         }
         let c = handle.clone();
@@ -1242,13 +1254,35 @@ mod tests {
         let c = Arc::new(Cluster::open(ClusterConfig::new("c"), Arc::new(MemoryStore::new())).await.unwrap());
         call(&c, "PUT", "/_connector/x", r#"{"index_name":"content-x","is_native":true,"service_type":"s3"}"#).await;
         let job = call(&c, "POST", "/_connector/_sync_job", r#"{"id":"x"}"#).await.get("id").and_then(Value::as_str).unwrap().to_string();
-        assert!(c.xpack.connector_syncs.begin("x"));
+        assert!(c.xpack.connector_syncs.begin("x", false));
         supervise(c.clone(), job.clone(), "x".into(), None, async { panic!("a bug in a source") }).await;
         assert!(!c.xpack.connector_syncs.busy(), "the slot is free");
         let j = call(&c, "GET", &format!("/_connector/_sync_job/{job}"), "").await;
         assert_eq!(j.get("status").and_then(Value::as_str), Some("error"), "{j:?}");
         let conn = call(&c, "GET", "/_connector/x", "").await;
         assert_eq!(conn.get("last_sync_status").and_then(Value::as_str), Some("error"));
+    }
+
+    /// A stream's sync is no use of the cluster from the moment it starts, before it has read anything. Another connector's is, also
+    /// beside it.
+    #[tokio::test]
+    async fn a_stream_sync_is_told_apart_from_its_start() {
+        for (service, stream) in [(stream::SERVICE, true), ("s3", false)] {
+            let mut cfg = ClusterConfig::new("c");
+            cfg.connector_slots = Some(Slots::new(SLOTS));
+            let c = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
+            // (Nothing else starts syncs, and one that's started waits here until this test waits for something.)
+            c.jobs.hold(&c, true);
+            call(&c, "PUT", "/_connector/x", &format!(r#"{{"index_name":"content-x","is_native":true,"service_type":"{service}"}}"#)).await;
+            call(&c, "POST", "/_connector/_sync_job", r#"{"id":"x"}"#).await;
+            let syncs = &c.xpack.connector_syncs;
+            assert!(!syncs.busy() && !syncs.only_streams(), "{service}");
+            start_pending(&c, &c).await;
+            assert_eq!((syncs.is_running("x"), syncs.only_streams()), (true, stream), "{service}");
+            assert!(syncs.begin("another", !stream) && !syncs.only_streams(), "{service}");
+            syncs.end("another");
+            assert_eq!(syncs.only_streams(), stream, "{service}");
+        }
     }
 
     /// The native connectors a cluster held before roll ran syncs wait to be made its own (their
@@ -1452,7 +1486,7 @@ mod tests {
         .await
         .unwrap();
         assert!(next_due(&c, &c.state(), None).is_some_and(|t| t <= crate::time::now_millis()), "a dead node's job");
-        assert!(c.xpack.connector_syncs.begin("x"));
+        assert!(c.xpack.connector_syncs.begin("x", false));
         assert_eq!(next_due(&c, &c.state(), Some(&c.xpack.connector_syncs)), None);
     }
 }
