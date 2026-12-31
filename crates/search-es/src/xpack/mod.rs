@@ -62,6 +62,8 @@ pub struct Runtime {
     /// Verified credentials (SHA-256 of user, password and stored hash), so a password is
     /// hashed once per cluster load, not per request.
     pub verified: parking_lot::Mutex<HashSet<[u8; 32]>>,
+    /// The node's line for hashing passwords ([`security::turns`]).
+    pub password_turns: std::sync::OnceLock<Box<dyn security::turns::Turns>>,
     /// The `jwt` realms' fetched public keys ([`security::jwt`]).
     pub jwks: security::jwt::KeyCache,
     /// Which stored role mappings are valid, per cluster state ([`security::mapping`]).
