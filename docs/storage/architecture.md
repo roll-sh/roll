@@ -1860,7 +1860,8 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
 - **Local files.** Each copy of the metadata lives in `<home>/storage/meta-<n>/`; a new copy
   removes the others. The spool and the cache directories are unchanged.
 - Tested by `crates/s3-server/tests/cluster.rs` (several nodes in one process, on the memory
-  backend and on DynamoDB Local), the real tools (`tests/tools.rs`, through a node that doesn't
+  backend and on DynamoDB Local), `tests/uploads.rs` (uploads that are still arriving when the
+  metadata moves), the real tools (`tests/tools.rs`, through a node that doesn't
   own the metadata, the AWS CLI uploading across a drain) and `s3-store/tests/durability.rs`
   (`a_standby_follows_the_log_and_takes_over_from_its_copy`).
 

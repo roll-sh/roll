@@ -6968,6 +6968,26 @@ async fn a_function_on_a_schedule_is_a_cron_and_takes_no_image() {
     assert_eq!(call(&w.api, "GET", &format!("{base}/deploys"), None).await.1.as_array().unwrap().len(), 1, "nothing queued");
 }
 
+/// A deploy that brings no archive has at most 64 KiB, and one that's longer is told so before all of it is read. An archive is read
+/// whole, up to the upload limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_without_an_archive_has_a_limit_of_its_own() {
+    let w = world().await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
+    let deploys = format!("/v1/apps/services/{}/environments/production/deploys", svc["id"].as_str().unwrap());
+    for (kind, archive) in [("application/json", false), ("text/plain", false), ("application/gzip", true)] {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (piece, counts) = (bytes::Bytes::from(vec![b' '; 64 << 10]), read.clone());
+        let pieces = futures::stream::iter((0..64).map(move |_| {
+            counts.fetch_add(piece.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(piece.clone())
+        }));
+        let req = Request::post(&deploys).header("content-type", kind).body(Body::from_stream(pieces)).unwrap();
+        let (status, read) = (w.api.clone().oneshot(req).await.unwrap().status(), read.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!((status == StatusCode::PAYLOAD_TOO_LARGE, read == 4 << 20), (!archive, archive), "{kind}: {status}, {read} bytes read");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roll_up_deploys_an_uploaded_tree() {
     let w = world().await;

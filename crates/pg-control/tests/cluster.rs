@@ -8,21 +8,43 @@
 
 use pg_control::control::ControlError;
 use pg_control::{Config, Control, SqlAs, api, reconciler};
+use pg_control::cluster::Reached;
 use pg_control::store::{Endpoint, EndpointState, Project};
 use pg_proxy::{Proxy, ProxyConfig};
 use pg_storage::StorageConfig;
 use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 
 const SECRET: &str = "postgres cluster test secret, 32 bytes";
 
+/// What becomes of a node's next connections to others, first to last; then they get there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    /// The other node is gone before it says anything, or while its compute starts.
+    Lost,
+    LostStarting,
+    /// It's gone with its compute, which had the client's start.
+    LostAfter,
+    /// The two are of two versions: neither hears or says anything first.
+    Old,
+}
+
+/// A node's connections to others: who was called, and for what.
+#[derive(Default)]
+struct Hops {
+    fates: Mutex<VecDeque<Fate>>,
+    made: Mutex<Vec<(String, String)>>,
+}
+
 struct Node {
+    hops: Arc<Hops>,
     control: Arc<Control>,
     cluster: Arc<Cluster>,
     api: String,
@@ -83,15 +105,36 @@ impl Fleet {
         let control = Control::new(config).await.unwrap();
         let signer = roll_edge::splice::Signer::new(SECRET).unwrap();
         let s = signer.clone();
+        let hops = Arc::new(Hops::default());
+        let h = hops.clone();
         control
             .join(
                 cluster.clone(),
                 Arc::new(move |to: pg_control::cluster::HopTo| {
                     let s = s.clone();
+                    let fate = h.fates.lock().unwrap().pop_front();
+                    h.made.lock().unwrap().push((to.node.clone(), to.host.clone()));
                     Box::pin(async move {
+                        let says: Option<&[u8]> = match fate {
+                            Some(Fate::Lost) => Some(b""),
+                            Some(Fate::LostStarting) => Some(b"H"),
+                            Some(Fate::LostAfter) => Some(b"HG"),
+                            Some(Fate::Old) | None => None,
+                        };
+                        if let Some(says) = says {
+                            let (near, mut far) = tokio::io::duplex(1 << 12);
+                            tokio::spawn(async move {
+                                pg_proxy::protocol::read_startup(&mut far).await.unwrap();
+                                pg_proxy::protocol::write_all(&mut far, says).await.unwrap();
+                            });
+                            return Ok(Reached { io: Box::new(near), says: true });
+                        }
                         let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
-                        let io = roll_edge::splice::connect(&to.node, &s, &hop).await?;
-                        Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                        if fate == Some(Fate::Old) {
+                            return Ok(Reached { io: Box::new(roll_edge::splice::connect(&to.node, &s, &hop).await?), says: false });
+                        }
+                        let (io, says) = roll_edge::splice::connect_asking(&to.node, &s, &hop).await?;
+                        Ok(Reached { io: Box::new(io), says })
                     })
                 }),
             )
@@ -101,12 +144,12 @@ impl Fleet {
         let proxy = Arc::new(Proxy::new(api::proxy_router(control.clone()), ProxyConfig { listen: addr, default_endpoint: None }));
         let handlers = roll_edge::splice::Handlers::default();
         let p = proxy.clone();
-        handlers.register(
+        handlers.register_saying(
             pg_control::cluster::PRODUCT,
-            Arc::new(move |io, hop| {
+            Arc::new(move |io, hop, asks| {
                 let p = p.clone();
                 Box::pin(async move {
-                    let _ = p.serve_spliced(io, hop.tenant, hop.client).await;
+                    let _ = p.serve_spliced(io, hop.tenant, hop.client, asks).await;
                 })
             }),
         );
@@ -122,7 +165,7 @@ impl Fleet {
                 let _ = proxy.serve_listener(listener).await;
             }),
         ];
-        Node { control, cluster, api, proxy: addr, tasks }
+        Node { hops, control, cluster, api, proxy: addr, tasks }
     }
 
     async fn project(&self, at: usize) -> (Project, Endpoint) {
@@ -225,6 +268,40 @@ async fn a_drained_node_hands_its_projects_over() {
         assert_eq!(count(&n.connect(&project, &ep).await).await, 500);
     }
     assert_eq!(f.owner(&project.id), Some(1));
+}
+
+/// A start whose node is gone before a compute had it goes to the owner after all. Not one that a compute may have had. And a cancel request
+/// is passed on once to each node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_passed_on_again_only_while_no_compute_had_it() {
+    let Some(f) = Fleet::new("again", 3).await else { return };
+    let (project, ep) = f.project(1).await;
+    let (first, owner) = (&f.nodes[0], &f.nodes[1]);
+    let made = || std::mem::take(&mut *first.hops.made.lock().unwrap());
+    let to_owner = |n| vec![(owner.api.clone(), ep.id.clone()); n];
+    for (fates, hops) in [(vec![], 1), (vec![Fate::Lost, Fate::LostStarting], 3), (vec![Fate::Old], 1)] {
+        first.hops.fates.lock().unwrap().extend(fates.iter().copied());
+        first.connect(&project, &ep).await.batch_execute("SELECT 1").await.unwrap();
+        assert_eq!(made(), to_owner(hops), "{fates:?}");
+    }
+    first.hops.fates.lock().unwrap().push_back(Fate::LostAfter);
+    let e = first.try_connect(&project, &ep).await.expect_err("its compute is gone");
+    assert!(e.is_closed() || e.code().is_none(), "{e:?}");
+    assert_eq!(made(), to_owner(1), "a compute had it");
+
+    let c = first.connect(&project, &ep).await;
+    let token = c.cancel_token();
+    let sleeper = tokio::spawn(async move { c.batch_execute("SELECT pg_sleep(30)").await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    made();
+    token.cancel_query_raw(tokio::net::TcpStream::connect(first.proxy).await.unwrap(), NoTls).await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), sleeper).await.expect("the cancel took effect").unwrap().unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::QUERY_CANCELED));
+    let mut cancels = made();
+    cancels.sort();
+    let mut others = vec![(owner.api.clone(), String::new()), (f.nodes[2].api.clone(), String::new())];
+    others.sort();
+    assert_eq!(cancels, others);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

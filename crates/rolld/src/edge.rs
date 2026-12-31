@@ -467,12 +467,12 @@ pub fn splice_routes(cluster: &roll_cluster::Cluster, p: &Products<'_>) -> anyho
     let handlers = roll_edge::splice::Handlers::default();
     // A connection another node read the startup packet of: the proxy, as if it came here.
     if let Some(pg) = p.pg.clone() {
-        handlers.register(
+        handlers.register_saying(
             "pg",
-            Arc::new(move |io, hop| {
+            Arc::new(move |io, hop, asks| {
                 let pg = pg.clone();
                 Box::pin(async move {
-                    if let Err(e) = pg.serve_spliced(io, hop.tenant, hop.client).await {
+                    if let Err(e) = pg.serve_spliced(io, hop.tenant, hop.client, asks).await {
                         tracing::debug!(error = %e, "edge: spliced postgres connection ended with an error");
                     }
                 })
