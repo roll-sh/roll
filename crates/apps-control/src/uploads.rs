@@ -1,102 +1,128 @@
-//! What a request uploads (a tree, an image, files for an instance), counted while it arrives.
+//! What a request uploads: a tree or an image to deploy, files for an instance.
 //!
-//! An upload is in this node's memory until it's stored. So all of them together have a bound, and one project's less, that they
-//! are counted against byte by byte as they come, for as long as the bytes are there. One that finds no room is asked to come
-//! again, and nothing of it is kept.
+//! None of it is held whole (`roll_uploads`): an archive to deploy goes to where builds read it (object storage, or this node's
+//! disk where there is none) while it arrives, and files for an instance to this node's disk, as an instance gets all of them or
+//! nothing.
 
 use crate::{Apps, Error, Result};
-use axum::body::{Body, HttpBody as _};
-use budget::{Budget, Hold, Share, Who};
-use bytes::{Bytes, BytesMut};
-use http_body_util::BodyExt;
+use budget::Hold;
+use futures::StreamExt;
+use roll_uploads::Sent;
+use std::io::{Read, Seek};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::Instant;
+use tokio_util::io::{StreamReader, SyncIoBridge};
 
-/// So long an upload waits for room.
-const WAITS: Duration = Duration::from_secs(20);
-/// When one that found no room may come again, in seconds.
-const AGAIN: u64 = 5;
-/// It has arrived so long after it began, and a second later for each [`SLOWLY`] of it: a slow line takes its time, one that only
-/// drips doesn't keep its place.
-const ARRIVES: Duration = Duration::from_secs(60);
-const SLOWLY: usize = 32 << 10;
-/// And it never stops for so long.
-const QUIET: Duration = Duration::from_secs(20);
-/// Whoever holds no more than this may fill the node: about one upload.
-const ONE: usize = 128 << 20;
-
-pub(crate) fn budget(room: Share) -> Arc<Budget> {
-    Budget::of_parts(room, ONE)
-}
-
-/// An upload's bytes, and their place for as long as anybody has them.
-struct Held(Bytes, #[allow(dead_code)] Hold);
-
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
+impl From<roll_uploads::Error> for Error {
+    fn from(e: roll_uploads::Error) -> Error {
+        let said = e.to_string();
+        match e {
+            roll_uploads::Error::TooLarge(_) => Error::TooLarge(said),
+            roll_uploads::Error::Broken(_) => Error::BadRequest(said),
+            roll_uploads::Error::Full(_) => Error::Full(roll_uploads::AGAIN, said),
+            roll_uploads::Error::Failed(_) => Error::Internal(said),
+        }
     }
 }
 
-/// The body of an upload that nothing was read of yet. Whoever is refused first may still be sending: they get their answer.
-pub(crate) struct Sent(Body);
+/// An archive that is stored. Unless a deployment takes it, it goes again.
+pub struct Stored {
+    apps: Arc<Apps>,
+    key: Option<String>,
+}
 
-impl Sent {
-    pub(crate) fn new(body: Body) -> Self {
-        Sent(body)
+impl Stored {
+    pub(crate) fn key(&self) -> &str {
+        self.key.as_deref().unwrap_or_default()
+    }
+
+    /// Its key, for the deployment that has it from now on.
+    pub(crate) fn take(mut self) -> String {
+        self.key.take().unwrap_or_default()
     }
 }
 
-impl Drop for Sent {
+impl Drop for Stored {
     fn drop(&mut self) {
-        roll_cluster::read_off(std::mem::take(&mut self.0));
+        let (Some(key), Ok(runtime)) = (self.key.take(), tokio::runtime::Handle::try_current()) else { return };
+        let apps = self.apps.clone();
+        runtime.spawn(async move { apps.delete_upload(&key).await });
     }
-}
-
-fn busy() -> Error {
-    Error::Full(AGAIN, "too much is being uploaded at once: try again in a moment".into())
 }
 
 impl Apps {
-    /// The bytes of `body`, `most` at most, that somebody uploads to `service`. They count for its project, and with whoever owns
-    /// that, until the last copy of them is dropped. Whoever calls this has asked before whether they may.
-    pub(crate) async fn upload(self: &Arc<Self>, service: &str, mut sent: Sent, most: usize) -> Result<Bytes> {
+    async fn upload_place(self: &Arc<Self>, service: &str, size: http_body::SizeHint, most: u64) -> Result<Hold> {
         let sid = service.to_string();
         let project = self.db(move |s| s.service(&sid)).await?.project;
         let owner = self.project_owner(&project).await;
-        let body = &mut sent.0;
-        let too_large = || Error::TooLarge(format!("an upload here is at most {} MiB", most >> 20));
-        // What it says it has. (It may say nothing.)
-        let says = body.size_hint().lower() as usize;
-        if says > most {
-            return Err(too_large());
-        }
-        // Room for all of that at once: uploads that each had some of theirs would wait for one another.
-        let who = Who::new(owner.as_deref().unwrap_or(&project), &project);
-        let mut place = self.uploads.wait(&who, says, Instant::now() + WAITS).await.map_err(|_| busy())?;
-        let mut read = BytesMut::with_capacity(says);
-        let mut began = Instant::now();
-        loop {
-            let slowest = began + ARRIVES + Duration::from_secs((read.len() / SLOWLY) as u64);
-            let frame = tokio::time::timeout_at(slowest.min(Instant::now() + QUIET), body.frame()).await.map_err(|_| Error::BadRequest("the upload took too long to arrive".into()))?;
-            let Some(frame) = frame else { break };
-            let Ok(data) = frame.map_err(|_| Error::BadRequest("the upload didn't arrive whole".into()))?.into_data() else { continue };
-            let all = read.len() + data.len();
-            if all > most {
-                return Err(too_large());
+        Ok(self.cfg.uploads.place(owner.as_deref(), &project, size, most).await?)
+    }
+
+    /// Store the archive somebody deploys to `service` (`docker save`'s if it's an `image`, else a packed tree). Whoever calls
+    /// this has asked before whether they may.
+    pub(crate) async fn store_upload(self: &Arc<Self>, service: &str, mut sent: Sent, image: bool) -> Result<Stored> {
+        let most = self.cfg.upload_max as u64;
+        let _place = self.upload_place(service, sent.size(), most).await?;
+        let key = format!("apps/uploads/{}.{}", crate::model::random(16), if image { "image.tar" } else { "tgz" });
+        // (From here it goes if this fails or nobody waits for it any more.)
+        let stored = Stored { apps: self.clone(), key: Some(key) };
+        match &self.deps.objects {
+            Some(o) => {
+                o.upload(stored.key(), sent.arriving(most)).await.map_err(roll_uploads::Error::from)?;
             }
-            // One that didn't say has more as it needs it.
-            if all > place.size() {
-                let room = all.next_power_of_two().max(64 << 10).min(most);
-                let waits = Instant::now();
-                place.join(place.wait_more(room - place.size(), waits + WAITS).await.map_err(|_| busy())?);
-                // (That isn't the line's fault.)
-                began += waits.elapsed();
-                read.reserve(room - read.len());
+            None => {
+                let file = sent.into_file(&self.arriving_file(), most).await?;
+                tokio::fs::create_dir_all(self.cfg.home.join("apps/uploads")).await.map_err(anyhow::Error::from)?;
+                file.persist(self.cfg.home.join(stored.key())).map_err(|e| Error::Internal(e.to_string()))?;
             }
-            read.extend_from_slice(&data);
         }
-        Ok(Bytes::from_owner(Held(read.freeze(), place)))
+        Ok(stored)
+    }
+
+    /// The files somebody sends to an instance of `service`, in a file that goes with what is returned.
+    pub(crate) async fn upload_file(self: &Arc<Self>, service: &str, sent: Sent, most: usize) -> Result<tempfile::TempPath> {
+        let _place = self.upload_place(service, sent.size(), most as u64).await?;
+        Ok(sent.into_file(&self.arriving_file(), most as u64).await?)
+    }
+
+    /// Where a file is until all of it is there. What a process left goes when the next starts ([`Apps::start`]).
+    fn arriving_file(&self) -> PathBuf {
+        self.cfg.home.join("apps/files").join(crate::model::random(16))
+    }
+
+    /// A stored archive in a file of its own, which goes with it, and its size. `None` if it's gone. For whoever takes their time
+    /// to read it (a build that unpacks it): storage doesn't wait for them.
+    pub(crate) async fn fetch_upload(&self, key: &str) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+        let Some(o) = &self.deps.objects else { return self.stored_file(key) };
+        let Some(size) = o.size(key).await? else { return Ok(None) };
+        let dir = self.cfg.home.join("apps/files");
+        tokio::fs::create_dir_all(&dir).await?;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(&dir)?);
+        o.download(key, &mut file).await?;
+        let mut file = file.into_std().await;
+        file.rewind()?;
+        Ok(Some((file, size)))
+    }
+
+    fn stored_file(&self, key: &str) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+        match std::fs::File::open(self.cfg.home.join(key)) {
+            Ok(f) => {
+                let size = f.metadata()?.len();
+                Ok(Some((f, size)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A small one, read as it comes from storage (where blocking is fine), and its size, which is known before anything is read.
+    pub(crate) async fn read_upload(&self, key: &str) -> anyhow::Result<Option<(Box<dyn Read + Send>, u64)>> {
+        Ok(match &self.deps.objects {
+            Some(o) => o.get_stream(key, None).await?.map(|(bytes, size)| {
+                let bytes = StreamReader::new(bytes.map(|r| r.map_err(std::io::Error::other)));
+                (Box::new(SyncIoBridge::new(bytes)) as Box<dyn Read + Send>, size)
+            }),
+            None => self.stored_file(key)?.map(|(f, size)| (Box::new(f) as Box<dyn Read + Send>, size)),
+        })
     }
 }

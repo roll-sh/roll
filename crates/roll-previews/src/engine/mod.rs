@@ -148,6 +148,9 @@ pub struct Config {
     /// How many flows' runs go at once, every preview's (`None`: `ROLL_PREVIEWS_FLOW_SLOTS`, else
     /// by this node's cores).
     pub flow_slots: Option<usize>,
+    /// What uploads (files for a service) take of this node at once, roll apps' too, and where they are until a service has them.
+    pub uploads: roll_uploads::Room,
+    pub files: std::path::PathBuf,
 }
 
 impl Default for Config {
@@ -170,6 +173,8 @@ impl Default for Config {
             screenshot_slots: None,
             browser_tasks: None,
             flow_slots: None,
+            uploads: roll_uploads::Room::new(512 << 20),
+            files: std::env::temp_dir().join("roll-previews-files"),
         }
     }
 }

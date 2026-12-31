@@ -1,0 +1,25 @@
+[package]
+name = "roll-uploads"
+description = "What a request uploads, read while it arrives and never held whole: its place in the node's memory, its time and the disk's room (roll apps, roll previews)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+budget = { path = "../budget" }
+bytes.workspace = true
+futures.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+libc.workspace = true
+roll-cluster.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
