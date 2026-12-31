@@ -55,6 +55,7 @@ fn as_path(p: &JP) -> Path {
                 cmp: 0,
                 coll: 0,
                 ident: None,
+                op: k.op,
             })
             .collect(),
         disabled: p.disabled,

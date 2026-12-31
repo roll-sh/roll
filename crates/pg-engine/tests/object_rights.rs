@@ -345,3 +345,117 @@ fn a_barrier_condition_without_columns_hides_every_row() {
         assert!(run(w).is_err_and(|e| e.contains("a row seen")), "shown rows weren't read by {w}: it says nothing of hidden ones");
     }
 }
+
+/// DETACH of a partition that a row refers to is refused whoever asks, and the row's key is shown only to who may read it. (Not a golden:
+/// 18.6 says 42501 without SELECT. A row that row security hides keeps the partition here.)
+#[test]
+fn the_key_of_a_row_that_keeps_a_partition_is_shown_to_who_may_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        cache_bytes: 4 << 20,
+        memtable_bytes: 1 << 20,
+        sync: false,
+        idle_close: std::time::Duration::from_secs(60),
+        superuser: "postgres".into(),
+        password: None,
+        server_files: None,
+        server_programs: false,
+        shared_preload_libraries: Vec::new(),
+        locale: Default::default(),
+        outbound: Vec::new(),
+        max_prepared_transactions: 2,
+        auth_files: Default::default(),
+        settings: Vec::new(),
+    })
+    .unwrap();
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE EXTENSION btree_gist; CREATE ROLE o; CREATE TABLE p (a int, b int, PRIMARY KEY (a, b)) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (77); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+         CREATE TABLE f (a int, b int, c int, FOREIGN KEY (a, b) REFERENCES p) PARTITION BY LIST (c); CREATE TABLE f1 PARTITION OF f DEFAULT; INSERT INTO p VALUES (77, 88), (2, 2); INSERT INTO f VALUES (77, 88, 1);
+         CREATE FUNCTION yes(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 = 77'; CREATE TABLE sub (a int); GRANT SELECT ON sub TO PUBLIC; INSERT INTO sub VALUES (77);
+         CREATE TABLE q (a int, d daterange, PRIMARY KEY (a, d WITHOUT OVERLAPS)) PARTITION BY LIST (a); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (77); CREATE TABLE g (a int, d daterange, FOREIGN KEY (a, PERIOD d) REFERENCES q (a, PERIOD d));
+         INSERT INTO q VALUES (77, '[2026-01-01,2026-02-01)'); INSERT INTO g VALUES (77, '[2026-01-05,2026-01-08)');
+         ALTER TABLE p OWNER TO o; ALTER TABLE p1 OWNER TO o; ALTER TABLE p2 OWNER TO o; ALTER TABLE q OWNER TO o; ALTER TABLE q1 OWNER TO o",
+    )
+    .unwrap();
+    let rls = "GRANT SELECT ON f, g TO o; ALTER TABLE f ENABLE ROW LEVEL SECURITY; CREATE POLICY z ON f USING (false); ALTER TABLE g ENABLE ROW LEVEL SECURITY; CREATE POLICY z ON g USING (false)";
+    for (rights, shown) in [
+        ("SELECT 1", false),
+        ("GRANT SELECT (a) ON f, g TO o; GRANT SELECT (c) ON f TO o; GRANT INSERT, UPDATE, DELETE, REFERENCES ON f, g TO o", false),
+        ("GRANT SELECT (b) ON f TO o; GRANT SELECT (d) ON g TO o", true),
+        (rls, false),
+        ("DROP POLICY z ON f; DROP POLICY z ON g; CREATE POLICY z ON f USING (c = 1); CREATE POLICY z ON g USING (a = 77)", true),
+        ("CREATE POLICY y ON f AS RESTRICTIVE USING (c = 2); CREATE POLICY y ON g AS RESTRICTIVE USING (a / 0 = 1)", false),
+        // (A function they may not run ends their own SELECT; the same one that they may shows the row.)
+        ("DROP POLICY y ON f; DROP POLICY y ON g; ALTER POLICY z ON f USING (yes(a)); ALTER POLICY z ON g USING (yes(a))", true),
+        ("REVOKE EXECUTE ON FUNCTION yes(int) FROM PUBLIC", false),
+        ("GRANT EXECUTE ON FUNCTION yes(int) TO o", true),
+        // (A row of a partition has the partition's tableoid, not that of the table that the key is of.)
+        ("ALTER POLICY z ON f USING (tableoid = 'f'::regclass); ALTER POLICY z ON g USING (tableoid <> 'g'::regclass)", false),
+        ("ALTER TABLE f ADD w oid GENERATED ALWAYS AS (tableoid) VIRTUAL; ALTER POLICY z ON f USING (w = 'f'::regclass::oid); ALTER POLICY z ON g USING (ctid IS NULL)", false),
+        ("ALTER POLICY z ON f USING (EXISTS (SELECT FROM sub WHERE sub.a = f.b)); ALTER TABLE f DROP w; ALTER POLICY z ON g USING (a IN (SELECT a + 1 FROM sub))", false),
+        ("ALTER POLICY z ON f USING (true); ALTER POLICY z ON g USING (true)", true),
+        ("SET row_security = off", false),
+        ("RESET row_security", true),
+        ("REVOKE SELECT ON f, g FROM o; REVOKE SELECT (b) ON f FROM o; REVOKE SELECT (d) ON g FROM o", false),
+    ] {
+        s.query(&format!("RESET ROLE; {rights}; SET ROLE o")).unwrap();
+        for how in ["", " CONCURRENTLY"] {
+            for (table, key, from) in [("p", "Key (a, b)=(77, 88)", "f"), ("q", "Key (a, d)=(77, [2026-01-05,2026-01-08))", "g")] {
+                let err = s.query(&format!("ALTER TABLE {table} DETACH PARTITION {table}1{how}")).unwrap_err();
+                let want = format!("{} is still referenced from table \"{from}\".", if shown { key } else { "Key" });
+                assert_eq!((err.code, err.detail.as_deref()), ("23503", Some(want.as_str())), "{rights}{how}");
+            }
+        }
+        // (No row stands against this one: it is let go, whatever may be read.)
+        s.query("BEGIN; ALTER TABLE p DETACH PARTITION p2; ROLLBACK").unwrap();
+    }
+    drop(s);
+    e.shutdown();
+}
+
+/// What the key's row may be shown by is what holds once DETACH has the lock on its table: whoever had it may have turned row security on,
+/// taken the right away or changed the columns.
+#[test]
+fn the_key_is_shown_by_the_rights_of_when_detach_has_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        sync: false,
+        superuser: "postgres".into(),
+        password: Some("pw".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let auth = pg_engine::server::AuthMethod::ScramSha256;
+    let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", pg_engine::server::ServerOptions { auth }).unwrap().to_string();
+    let (mut a, mut b) = (connect(&addr, "postgres", "postgres"), connect(&addr, "postgres", "postgres"));
+    a.simple_query("CREATE ROLE o").unwrap();
+    for (meanwhile, shown) in [
+        ("ALTER TABLE f ENABLE ROW LEVEL SECURITY", false),
+        ("REVOKE SELECT ON f FROM o", false),
+        ("ALTER TABLE f DROP note, ADD z int DEFAULT 7", true),
+        ("SELECT 1", true),
+    ] {
+        for how in ["", " CONCURRENTLY"] {
+            for sql in [
+                "RESET ROLE; DROP TABLE IF EXISTS p, p1, f CASCADE; CREATE TABLE p (a int, b int, PRIMARY KEY (a, b)) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (77)",
+                "CREATE TABLE f (note text, a int, b int, FOREIGN KEY (a, b) REFERENCES p); INSERT INTO p VALUES (77, 88); INSERT INTO f VALUES ('n', 77, 88); GRANT SELECT ON f TO o; ALTER TABLE p OWNER TO o; ALTER TABLE p1 OWNER TO o",
+                "BEGIN; UPDATE f SET b = b",
+            ] {
+                a.simple_query(sql).unwrap();
+            }
+            a.simple_query(meanwhile).unwrap();
+            b.simple_query("SET ROLE o").unwrap();
+            b.send_query(&format!("ALTER TABLE p DETACH PARTITION p1{how}")).unwrap();
+            assert!(!b.readable_within(std::time::Duration::from_millis(400)).unwrap(), "{meanwhile}{how}: it waits for the lock");
+            a.simple_query("COMMIT").unwrap();
+            let said = format!("{:?}", b.results().unwrap());
+            assert!(said.contains("23503") && said.contains("is still referenced from table"), "{meanwhile}{how}: {said}");
+            assert_eq!(said.contains("88"), shown, "{meanwhile}{how}: {said}");
+        }
+    }
+    drop((a, b));
+    engine.shutdown();
+}

@@ -868,6 +868,154 @@ fn restarted_trees_follow_another_sessions_ddl() {
     assert_eq!(one(&mut a, "SELECT bal FROM acc WHERE id = 5"), Some(Value::Int8(5)));
 }
 
+/// A prepared statement keeps its plan when others' DDL changes nothing it reads, a temporary table of
+/// another session say, and is planned again after everything else. (Debug builds bind it again each
+/// time it stays and compare.)
+#[test]
+fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4245));
+    b.query("CREATE TABLE t (id int PRIMARY KEY, v int, c text); INSERT INTO t SELECT g, g, 'c' FROM generate_series(1, 20) g;
+        CREATE TABLE other (i int, j text); CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE SEQUENCE sq; CREATE ROLE r").unwrap();
+    a.query("PREPARE s AS SELECT v FROM t WHERE id = 7; PREPARE q AS SELECT nextval('sq') > 0").unwrap();
+    // (Whether the plan stays; `mine`: the session's own change.)
+    let mut after = |mine: bool, ddl: &str, stays: bool| {
+        a.query("EXECUTE s; EXECUTE q").unwrap();
+        if mine { a.query(ddl) } else { b.query(ddl) }.unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        let was = a.passed_over_uses();
+        assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(7)), "{ddl}");
+        assert_eq!(a.passed_over_uses() > was, stays, "{ddl}");
+        assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(true)), "{ddl}");
+    };
+    for (ddl, stays) in [
+        ("CREATE TABLE n (a int PRIMARY KEY, b text UNIQUE)", true),
+        ("ALTER TABLE n ALTER b SET DEFAULT 'x'", true),
+        ("CREATE INDEX ni ON n (b)", true),
+        ("ANALYZE n", true),
+        ("COMMENT ON TABLE t IS 'x'", true),
+        ("DROP TABLE n", true),
+        ("CREATE VIEW w AS SELECT 1 AS a", true),
+        ("CREATE SEQUENCE sq2", true),
+        // Something of the statement's.
+        ("CREATE INDEX ti ON t (v)", false),
+        ("ALTER INDEX ti RENAME TO tj", false),
+        ("ALTER INDEX tj SET (fillfactor = 50)", false),
+        ("ANALYZE t", false),
+        ("ALTER TABLE t ALTER c SET DEFAULT 'x'", false),
+        ("CREATE TABLE k (t int REFERENCES t)", false),
+        ("CREATE TABLE kid () INHERITS (t)", false),
+        ("DROP TABLE kid", false),
+        ("CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()", false),
+        // Rights and whom they are of, on whatever.
+        ("GRANT SELECT ON t TO r", false),
+        ("REVOKE SELECT ON t FROM r", false),
+        ("GRANT SELECT ON other TO r", false),
+        ("CREATE ROLE m; GRANT r TO m", false),
+        ("ALTER ROLE r BYPASSRLS", false),
+        ("REVOKE r FROM m", false),
+        ("ALTER TABLE other OWNER TO r", false),
+        ("CREATE POLICY p ON other USING (true)", false),
+        ("ALTER TABLE other ENABLE ROW LEVEL SECURITY", false),
+        ("ALTER TABLE other FORCE ROW LEVEL SECURITY", false),
+        ("ALTER TABLE other NO FORCE ROW LEVEL SECURITY; ALTER TABLE other DISABLE ROW LEVEL SECURITY; DROP POLICY p ON other", false),
+        ("CREATE POLICY p ON t USING (true); DROP POLICY p ON t", false),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t DISABLE ROW LEVEL SECURITY", false),
+        // Something any statement may read.
+        ("CREATE TABLE par1 PARTITION OF par FOR VALUES FROM (0) TO (9)", false),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", false),
+        ("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", false),
+        ("ALTER FUNCTION f() SECURITY DEFINER", false),
+        ("CREATE TYPE e AS ENUM ('a')", false),
+        ("ALTER TABLE other ADD k int", false),
+        // A name something else has.
+        ("ALTER TABLE other RENAME TO int4", false),
+        ("CREATE SCHEMA ns", false),
+        ("CREATE TABLE ns.t (id int)", false),
+        ("DROP TABLE ns.t", false),
+    ] {
+        after(false, ddl, stays);
+    }
+    after(true, "SET search_path = ns, public", false);
+    after(true, "RESET search_path", false);
+    after(true, "SET ROLE postgres", false);
+    // Two sessions' temporary tables of one name; one with a table's name is found before that.
+    after(false, "CREATE TEMP TABLE tmp (a int)", false);
+    after(false, "CREATE TEMP TABLE tmp2 (a int)", true);
+    after(true, "CREATE TEMP TABLE tmp2 (a int)", false);
+    after(true, "CREATE TEMP TABLE tmp (a int)", true);
+    // (Over changes of the transaction's own, which may be undone, it is bound: `perms::Bound`. Published as they are, theirs is
+    // the plan's catalog.)
+    after(true, "BEGIN; CREATE TEMP TABLE own (a int)", false);
+    after(true, "COMMIT", false);
+    a.query("CREATE TEMP TABLE t AS SELECT 7 AS id, 70 AS v").unwrap();
+    assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(70)));
+    // A table whose row type it names, which is none of its relations.
+    b.query("CREATE TABLE rt (i int); CREATE TABLE rt2 (i int)").unwrap();
+    a.query("PREPARE w AS SELECT NULL::rt; EXECUTE w").unwrap();
+    b.query("DROP TABLE rt").unwrap();
+    assert!(a.query("EXECUTE w").is_err());
+    // An index that a statement only fills.
+    a.query("PREPARE i AS INSERT INTO public.t VALUES (0, 0, 'i') ON CONFLICT DO NOTHING; EXECUTE i").unwrap();
+    let was = a.passed_over_uses();
+    b.query("ALTER INDEX tj SET (fillfactor = 60)").unwrap();
+    a.query("EXECUTE i").unwrap();
+    assert_eq!(a.passed_over_uses(), was);
+    b.query("ALTER TABLE rt2 ADD j int").unwrap();
+    a.query("EXECUTE i").unwrap();
+    b.query("ANALYZE rt2").unwrap();
+    a.query("EXECUTE i").unwrap();
+    assert_eq!(a.passed_over_uses(), was + 1);
+    // The sequence of a constant, made again.
+    a.query("DROP TABLE t; EXECUTE q; DROP SEQUENCE sq; CREATE SEQUENCE sq MINVALUE -9").unwrap();
+    assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(false)));
+}
+
+/// So do the bindings kept for a text sent again (an unnamed statement) and the plans kept for a simple
+/// query's template: another session's temporary table costs neither a new plan, and what does change
+/// their table is seen. (Debug builds plan each kept template's query again and compare.)
+#[test]
+fn kept_bindings_and_templates_stay_beside_ddl_that_is_not_theirs() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4246));
+    b.query("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t SELECT g, g FROM generate_series(1, 50) g; CREATE TABLE other (i int)").unwrap();
+    // (A session's first one makes its schema, which any plan may rest on.)
+    b.query("CREATE TEMP TABLE tmp (i int); DROP TABLE tmp").unwrap();
+    let (sel, upd) = ("SELECT v FROM t WHERE id = $1", "UPDATE t SET v = v + 1 WHERE id = $1");
+    let round = |a: &mut Session, i: i32| {
+        let id = i.to_string();
+        let v = ext(a, "", sel, &[Some(&id)]).unwrap();
+        ext(a, "", upd, &[Some(&id)]).unwrap();
+        ext(a, "", &upd.replace("+ 1", "- 1"), &[Some(&id)]).unwrap();
+        assert_eq!(v, format!("{:?}", Value::Int4(i)));
+        assert_eq!(one(a, &format!("SELECT v FROM t WHERE id = {i}")), Some(Value::Int4(i)));
+    };
+    for i in 1..=12 {
+        round(&mut a, i);
+    }
+    let was = (a.passed_over_uses(), a.kept_plan_uses(), a.generic_custom_uses());
+    for i in 13..=22 {
+        b.query(if i % 2 == 0 { "DROP TABLE pg_temp.tmp" } else { "CREATE TEMP TABLE tmp (i int)" }).unwrap();
+        b.query(&format!("ALTER TABLE other ALTER i SET DEFAULT {i}")).unwrap();
+        round(&mut a, i);
+    }
+    let now = (a.passed_over_uses(), a.kept_plan_uses(), a.generic_custom_uses());
+    // (Three texts and a template a round.)
+    assert!(now.0 - was.0 >= 30 && now.1 - was.1 >= 10 && now.2 - was.2 >= 30, "{was:?} {now:?}");
+    // Its own table: a column's type, a new column before the row's end, the key gone.
+    b.query("ALTER TABLE t ALTER v TYPE bigint").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap(), format!("{:?}", Value::Int8(7)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(7)));
+    b.query("ALTER TABLE t DROP CONSTRAINT t_pkey; INSERT INTO t VALUES (7, 70); DELETE FROM t WHERE v = 7").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap(), format!("{:?}", Value::Int8(70)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(70)));
+    b.query("DROP TABLE t").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap_err(), "relation \"t\" does not exist");
+}
+
 /// An execution bound again counts its plan once (`Session::planned_again`), as PostgreSQL's
 /// GetCachedPlan does: a prepared statement that waits for its table's lock while another
 /// transaction changes the table is bound under the catalog it finds when it has the lock.
@@ -1041,6 +1189,220 @@ fn executions_beside_ddl_without_a_pause_count_one_plan_each() {
     });
 }
 
+/// A statement kept, run in a transaction with DDL of its own that is none of the statement's, then once more after that
+/// was undone, or committed: it ends, with the right answer. (Kept as bound over a catalog that is no more, it was bound
+/// again without an end, and no cancel was seen.)
+#[test]
+fn a_kept_statement_ends_after_ddl_that_was_undone() {
+    const MID: [(&str, &str); 9] = [
+        ("CREATE TABLE q (i int)", "ROLLBACK"),
+        ("CREATE TEMP TABLE q (i int)", "ROLLBACK"),
+        ("CREATE INDEX ui ON u (i)", "ROLLBACK"),
+        ("ANALYZE u", "ROLLBACK"),
+        ("CREATE INDEX ti ON t (b)", "ROLLBACK"),
+        ("SAVEPOINT s; CREATE TABLE q (i int)", "ROLLBACK TO s"),
+        ("CREATE TABLE q0 (i int); SAVEPOINT s; CREATE INDEX ui ON u (i)", "ROLLBACK TO s"),
+        ("CREATE TABLE q (i int); SAVEPOINT s; DROP TABLE q", "RELEASE s"),
+        ("CREATE TABLE q (i int)", "COMMIT"),
+    ];
+    let (done, ended) = std::sync::mpsc::channel();
+    let at = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let now = at.clone();
+    std::thread::spawn(move || {
+        for (mid, undo) in MID {
+            for write in [false, true] {
+                for how in ["EXECUTE", "named", "unnamed", "simple"] {
+                    *now.lock().unwrap() = format!("{mid}; {undo}; {how}, a write: {write}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut s = engine_session(open_store(dir.path()), "kept");
+                    s.query("CREATE TABLE t (a int PRIMARY KEY, b int); INSERT INTO t VALUES (1, 0); CREATE TABLE u (i int); INSERT INTO u VALUES (1)").unwrap();
+                    let sql = if write { "UPDATE t SET b = b + 1 WHERE a = 1 RETURNING b" } else { "SELECT b FROM t WHERE a = 1" };
+                    s.query(&format!("PREPARE k AS {sql}")).unwrap();
+                    let run = |s: &mut Session, n: i32| {
+                        let want = Value::Int4(if write { n } else { 0 });
+                        match how {
+                            "EXECUTE" => assert_eq!(one(s, "EXECUTE k"), Some(want), "{}", now.lock().unwrap()),
+                            "simple" => assert_eq!(one(s, sql), Some(want), "{}", now.lock().unwrap()),
+                            how => assert_eq!(ext(s, if how == "named" { "n" } else { "" }, sql, &[]).unwrap(), format!("{want:?}"), "{}", now.lock().unwrap()),
+                        }
+                    };
+                    for n in 1..=3 {
+                        run(&mut s, n);
+                    }
+                    s.query(&format!("BEGIN; {mid}")).unwrap();
+                    run(&mut s, 4);
+                    s.query(undo).unwrap();
+                    let kept = if undo == "ROLLBACK" || undo.contains("TO s") { 3 } else { 4 };
+                    run(&mut s, kept + 1);
+                    run(&mut s, kept + 2);
+                }
+            }
+        }
+        done.send(()).unwrap();
+    });
+    if let Err(e) = ended.recv_timeout(std::time::Duration::from_secs(120)) {
+        panic!("{e:?} at {}", at.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// Writers in transactions of many statements, whose locks are held already, while other sessions make and drop tables
+/// that are none of theirs: a plan several sessions share is moved on to a newer catalog by one while another is still in
+/// the older; and a transaction with changes of its own follows theirs, its catalog getting a new version. No statement is
+/// refused for that, nor (a debug build) taken for one bound before its locks.
+#[test]
+fn others_ddl_refuses_no_write() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE t (k int PRIMARY KEY, n int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 40) g; CREATE TABLE grows (i int)").unwrap();
+    // What each transaction does first: nothing; a temporary table; a change of a table of its own; one undone; both.
+    const FIRST: [&str; 5] = [
+        "",
+        "CREATE TEMP TABLE mine (i int) ON COMMIT DROP",
+        "ALTER TABLE ownJ ADD c int; ALTER TABLE ownJ DROP c",
+        "SAVEPOINT s; CREATE TABLE goneJ (i int); ROLLBACK TO s",
+        "CREATE TEMP TABLE mine (i int) ON COMMIT DROP; SAVEPOINT s; ALTER TABLE ownJ ADD c int; ROLLBACK TO s",
+    ];
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let going = || std::time::Instant::now() < end;
+    let ran = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for (j, first) in (1..).zip(FIRST) {
+            let (db, cluster, ran) = (a.state.db.clone(), a.state.cluster.clone(), &ran);
+            scope.spawn(move || {
+                let mut s = Session::new(SessionState::new(db, cluster, "postgres", 4270 + j));
+                s.query(&format!("CREATE TABLE own{j} (i int); PREPARE u(int) AS UPDATE t SET n = n + 1 WHERE k = $1")).unwrap();
+                let first = first.replace('J', &j.to_string());
+                let mut n = 0;
+                while going() {
+                    s.query(&format!("BEGIN; {first}")).unwrap();
+                    for i in 0..20 {
+                        let sql = match i % 4 {
+                            0 => format!("EXECUTE u({j})"),
+                            1 => format!("INSERT INTO grows VALUES ({j})"),
+                            2 => format!("SELECT n FROM t WHERE k = {j} FOR UPDATE"),
+                            _ => format!("UPDATE t SET n = n + 1 WHERE k = {j}"),
+                        };
+                        s.query(&sql).unwrap_or_else(|e| panic!("{first}; {sql}: {} {}", e.code, e.message));
+                        ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    s.query("COMMIT").unwrap();
+                    n += 10;
+                }
+                assert_eq!(one(&mut s, &format!("SELECT n FROM t WHERE k = {j}")), Some(Value::Int4(n)), "{first}");
+            });
+        }
+        for j in 0..3 {
+            let (db, cluster) = (a.state.db.clone(), a.state.cluster.clone());
+            scope.spawn(move || {
+                let mut s = Session::new(SessionState::new(db, cluster, "postgres", 4280 + j));
+                while going() {
+                    s.query(&format!("CREATE TABLE z{j} (i int)")).unwrap();
+                    s.query(&format!("BEGIN; ALTER TABLE z{j} ADD x int; ROLLBACK")).unwrap();
+                    s.query(&format!("DROP TABLE z{j}")).unwrap();
+                }
+            });
+        }
+    });
+    assert!(ran.into_inner() > 100);
+}
+
+/// Transactions with DDL of their own again and again, kept, undone and released in any order, with kept statements of every
+/// kind between, beside sessions whose DDL commits all the time: each statement ends, with the right answer.
+#[test]
+fn kept_statements_among_own_ddl_undone_and_not() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE a (w int, k int, n int DEFAULT 0, PRIMARY KEY (w, k)); INSERT INTO a SELECT w, k, 0 FROM generate_series(1, 4) w, generate_series(1, 5) k; CREATE TABLE o (i int); INSERT INTO o VALUES (1), (2), (3);
+        CREATE FUNCTION f(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + count(*)::int FROM o'; CREATE FUNCTION pl(int, int) RETURNS int LANGUAGE plpgsql AS 'BEGIN UPDATE a SET n = n + 1 WHERE w = $1 AND k = $2; RETURN f(0); END';
+        CREATE FUNCTION pd(int) RETURNS int LANGUAGE plpgsql AS 'DECLARE r int; BEGIN BEGIN CREATE TABLE pdt (i int); PERFORM count(*) FROM a WHERE w = $1; RAISE EXCEPTION ''x''; EXCEPTION WHEN raise_exception THEN NULL; END; SELECT count(*) INTO r FROM a WHERE w = $1; RETURN r; END'").unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let going = move || std::time::Instant::now() < end;
+    let (done, ended) = std::sync::mpsc::channel();
+    let start = |n: i32| (a.state.db.clone(), a.state.cluster.clone(), 4290 + n);
+    for w in 1..=4 {
+        let ((db, cluster, pid), done) = (start(w), done.clone());
+        std::thread::spawn(move || {
+            let mut s = Session::new(SessionState::new(db, cluster, "postgres", pid));
+            let mut seed = (w as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut r = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            s.query(&format!("PREPARE u(int) AS UPDATE a SET n = n + 1 WHERE w = {w} AND k = $1; PREPARE s AS SELECT count(*)::int FROM a WHERE w = {w}")).unwrap();
+            let (mut want, mut made) = (0, 0);
+            while going() {
+                s.query("BEGIN").unwrap();
+                let (mut add, mut points, mut said) = (0, Vec::new(), Vec::new());
+                for _ in 0..2 + r(12) {
+                    made += 1;
+                    let k = 1 + r(5);
+                    let (sql, answer, more) = match r(20) {
+                        0 => (format!("CREATE TABLE m{w}_{made} (i int)"), None, 0),
+                        1 => (format!("CREATE TEMP TABLE tm{w}_{made} (i int)"), None, 0),
+                        2 => (format!("CREATE TABLE m{w}_{made} (i int); DROP TABLE m{w}_{made}"), None, 0),
+                        3 => (format!("CREATE VIEW v{w}_{made} AS SELECT 1"), None, 0),
+                        4 | 5 => {
+                            points.push(add);
+                            (format!("SAVEPOINT s{}", points.len() - 1), None, 0)
+                        }
+                        6 | 7 if !points.is_empty() => {
+                            let to = r(points.len() as u64) as usize;
+                            add = points[to];
+                            points.truncate(to + 1);
+                            (format!("ROLLBACK TO s{to}"), None, 0)
+                        }
+                        8 if !points.is_empty() => {
+                            points.pop();
+                            (format!("RELEASE s{}", points.len()), None, 0)
+                        }
+                        9..=11 => (format!("EXECUTE u({k})"), None, 1),
+                        12 | 13 => (format!("UPDATE a SET n = n + 1 WHERE w = {w} AND k = {k}"), None, 1),
+                        14 => (format!("SELECT pl({w}, {k})"), Some(3), 1),
+                        15 => (format!("SELECT pd({w})"), Some(5), 0),
+                        16 => (format!("SELECT count(*)::int FROM a WHERE w = {w}"), Some(5), 0),
+                        17 => (format!("CREATE TEMP TABLE ct{made} AS EXECUTE s; SELECT count FROM ct{made}"), Some(5), 0),
+                        _ => ("EXECUTE s".to_string(), Some(5), 0),
+                    };
+                    said.push(sql.clone());
+                    let got = s.query(&sql).unwrap_or_else(|e| panic!("{said:?}: {} {}", e.code, e.message));
+                    if let Some(answer) = answer {
+                        assert_eq!(got.last().unwrap().rows[0][0], Value::Int4(answer), "{said:?}");
+                    }
+                    add += more;
+                }
+                assert_eq!(one(&mut s, &format!("SELECT sum(n)::int FROM a WHERE w = {w}")), Some(Value::Int4(want + add)), "{said:?}");
+                match r(10) {
+                    0..=6 => {
+                        s.query("COMMIT").unwrap();
+                        want += add;
+                    }
+                    _ => drop(s.query("ROLLBACK").unwrap()),
+                }
+            }
+            assert!(want > 0);
+            done.send(w).unwrap();
+        });
+    }
+    for j in 0..2 {
+        let (db, cluster, pid) = start(10 + j);
+        std::thread::spawn(move || {
+            let mut s = Session::new(SessionState::new(db, cluster, "postgres", pid));
+            while going() {
+                s.query(&format!("CREATE TABLE z{j} (i int); DROP TABLE z{j}")).unwrap();
+                s.query(&format!("CREATE OR REPLACE FUNCTION h{j}() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMENT ON TABLE o IS '{j}'")).unwrap();
+                s.query(&format!("BEGIN; CREATE TABLE y{j} (i int); ROLLBACK")).unwrap();
+            }
+        });
+    }
+    drop(done);
+    let all: std::collections::BTreeSet<i32> = (0..4).filter_map(|_| ended.recv_timeout(std::time::Duration::from_secs(90)).ok()).collect();
+    assert_eq!(all, (1..=4).collect(), "the writers that ended well");
+}
+
 /// A subquery's row descriptor survives both custom and cached plans.
 /// A base value cannot fill a domain field, even when it meets the check.
 #[test]
@@ -1203,4 +1565,134 @@ fn a_sub_select_asks_its_plan_once() {
         }
     }
     assert!(per_row.is_empty(), "{}", per_row.join("\n"));
+}
+
+/// `bodies_of_functions_forget_what_was_undone` of plans that are made in the transaction that is undone: those before were there,
+/// and only followed it. The body of a function in such a plan is planned over the undone catalog, whose version is the higher one.
+/// (Two things prevent that, and either is enough: `planepoch::note_sql_body` and `perms::Undone`. This is red without both.)
+#[test]
+fn plans_made_over_what_was_undone_are_gone_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "made");
+    s.query("CREATE TABLE o (i int); INSERT INTO o VALUES (1);
+        CREATE FUNCTION n(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + count(*)::int FROM o';
+        CREATE FUNCTION many(int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT count(*) < 2 FROM o';
+        CREATE FUNCTION step(int, int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + $2 + count(*)::int FROM o';
+        CREATE FUNCTION rows() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT count(*)::int FROM o';
+        CREATE TYPE c AS (a int); CREATE FUNCTION f(c) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1.a + count(*)::int FROM o';
+        CREATE OPERATOR ### (RIGHTARG = int, FUNCTION = n); CREATE CAST (c AS int) WITH FUNCTION f(c);
+        CREATE AGGREGATE g(int) (SFUNC = step, STYPE = int, INITCOND = '0');
+        CREATE TABLE def (a int, b int DEFAULT n(0));
+        CREATE TABLE trg (a int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := -1; RETURN NEW; END';
+        CREATE TRIGGER t BEFORE INSERT ON trg FOR EACH ROW WHEN (NOT many(NEW.a)) EXECUTE FUNCTION tf();
+        CREATE VIEW v AS SELECT ### 1 AS a").unwrap();
+    // (`@`: a statement of its own each time.)
+    let cases = [
+        ("INSERT INTO def(a) VALUES (1) RETURNING b AS x@", 1, 3),
+        ("INSERT INTO trg VALUES (1) RETURNING a AS x@", 1, -1),
+        ("SELECT ### 1 AS x@", 2, 4),
+        ("SELECT a AS x@ FROM v", 2, 4),
+        ("SELECT ROW(1)::c::int AS x@", 2, 4),
+        ("SELECT g(v) AS x@ FROM (VALUES (1)) q(v)", 2, 4),
+        ("SELECT n(1) AS x@", 2, 4),
+        ("SELECT r AS x@ FROM rows() r", 1, 3),
+    ];
+    let other = "DROP TABLE o; CREATE TABLE o (i int); INSERT INTO o VALUES (1), (2), (3)";
+    let ends = [("BEGIN", "ROLLBACK"), ("BEGIN; SAVEPOINT y", "ROLLBACK TO y; COMMIT"), ("BEGIN; SAVEPOINT y", "ROLLBACK TO y")];
+    for (n, (begin, end)) in ends.iter().enumerate() {
+        let sql = |c: &str| c.replace('@', &n.to_string());
+        for (k, c) in cases.iter().enumerate() {
+            s.query(&format!("PREPARE m{n}_{k} AS {}", sql(c.0))).unwrap();
+        }
+        let round = |s: &mut pg_engine::session::Session, undone: bool| {
+            for (k, (c, now, then)) in cases.iter().enumerate() {
+                let want = Value::Int4(if undone { *now } else { *then });
+                for how in [format!("EXECUTE m{n}_{k}"), sql(c)] {
+                    assert_eq!(one(s, &how), Some(want.clone()), "{how}: {c}, {begin} .. {end}, undone {undone}");
+                }
+                assert_eq!(ext(s, "", &sql(c), &[]).unwrap(), format!("{want:?}"), "{c}, {begin} .. {end}, undone {undone}");
+            }
+        };
+        s.query(&format!("{begin}; {other}")).unwrap();
+        for _ in 0..3 {
+            round(&mut s, false);
+        }
+        s.query(end).unwrap();
+        for _ in 0..2 {
+            round(&mut s, true);
+        }
+        s.query("ROLLBACK").unwrap();
+    }
+}
+
+/// An SQL function's body is a plan within the statement's, wherever the call stands, and what the session undid of its
+/// own DDL is gone from it: a function hidden in a default, a check, a domain, an operator, a cast, an aggregate, a
+/// trigger's WHEN or a policy read the undone table on, and a row of what it said was stored. And a sequence read as a
+/// table is read when the statement runs.
+#[test]
+fn bodies_of_functions_forget_what_was_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE o (i int); INSERT INTO o VALUES (1);
+        CREATE FUNCTION n(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + count(*)::int FROM o';
+        CREATE FUNCTION many(int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT count(*) < 2 FROM o';
+        CREATE FUNCTION step(int, int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + $2 + count(*)::int FROM o';
+        CREATE TYPE c AS (a int); CREATE FUNCTION f(c) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1.a + count(*)::int FROM o';
+        CREATE OPERATOR ### (RIGHTARG = int, FUNCTION = n); CREATE CAST (c AS int) WITH FUNCTION f(c);
+        CREATE AGGREGATE g(int) (SFUNC = step, STYPE = int, INITCOND = '0'); CREATE DOMAIN d AS int CHECK (many(VALUE));
+        CREATE TABLE def (a int, b int DEFAULT n(0)); CREATE TABLE chk (a int CHECK (many(a)));
+        CREATE TABLE trg (a int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := -1; RETURN NEW; END';
+        CREATE TRIGGER t BEFORE INSERT ON trg FOR EACH ROW WHEN (NOT many(NEW.a)) EXECUTE FUNCTION tf();
+        CREATE TABLE sec (a int); INSERT INTO sec VALUES (1); CREATE POLICY p ON sec USING (many(a)); ALTER TABLE sec ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE sec FORCE ROW LEVEL SECURITY; CREATE ROLE reads; GRANT SELECT ON sec, o TO reads; CREATE VIEW v AS SELECT ### 1 AS a").unwrap();
+    let cases = [
+        ("INSERT INTO def(a) VALUES (1) RETURNING b", 1),
+        ("INSERT INTO chk(a) VALUES (1) RETURNING a", 1),
+        ("INSERT INTO trg VALUES (1) RETURNING a", 1),
+        ("SELECT 1::d::int", 1),
+        ("SELECT ### 1", 2),
+        ("SELECT a FROM v", 2),
+        ("SELECT ROW(1)::c::int", 2),
+        ("SELECT g(v) FROM (VALUES (1)) q(v)", 2),
+        ("SELECT n(1)", 2),
+        ("SELECT count(*)::int FROM sec", 1),
+    ];
+    for (k, (sql, _)) in cases.iter().enumerate() {
+        s.query(&format!("PREPARE k{k} AS {sql}")).unwrap();
+    }
+    let round = |s: &mut pg_engine::session::Session, when: &str| {
+        for (k, (sql, want)) in cases.iter().enumerate() {
+            let (before, after) = if sql.contains("sec") { ("SET ROLE reads", "RESET ROLE") } else { ("", "") };
+            for how in [format!("EXECUTE k{k}"), sql.to_string()] {
+                s.query(before).unwrap();
+                let got = one(s, &how);
+                s.query(after).unwrap();
+                assert_eq!(got, Some(Value::Int4(*want)), "{how}: {sql} {when}");
+            }
+            let got = if before.is_empty() { ext(s, "", sql, &[]).unwrap() } else { continue };
+            assert_eq!(got, format!("{:?}", Value::Int4(*want)), "{sql} {when}");
+        }
+    };
+    for _ in 0..6 {
+        round(&mut s, "at first");
+    }
+    let other = "DROP TABLE o; CREATE TABLE o (i int); INSERT INTO o VALUES (1), (2), (3)";
+    // (Each run while the DDL stands, too: that is where the plans within were made.)
+    let all: String = cases.iter().enumerate().filter(|(_, c)| !c.0.contains("chk") && !c.0.contains("::d")).map(|(k, _)| format!("EXECUTE k{k}; ")).collect();
+    s.query(&format!("BEGIN; {other}; {all} ROLLBACK")).unwrap();
+    round(&mut s, "after ROLLBACK");
+    s.query(&format!("BEGIN; SAVEPOINT y; {other}; {all} ROLLBACK TO y; COMMIT")).unwrap();
+    round(&mut s, "after ROLLBACK TO");
+    s.query(&format!("BEGIN; SAVEPOINT y; {other}; {all} ROLLBACK TO y")).unwrap();
+    round(&mut s, "in the transaction");
+    s.query("ROLLBACK").unwrap();
+
+    s.query("CREATE SEQUENCE sq; PREPARE sq AS SELECT last_value::int FROM sq WHERE is_called").unwrap();
+    for i in 1..=8 {
+        s.query("SELECT nextval('sq')").unwrap();
+        for how in ["EXECUTE sq", "SELECT last_value::int FROM sq", "SELECT (SELECT last_value::int FROM sq WHERE log_cnt > 0)"] {
+            assert_eq!(one(&mut s, how), Some(Value::Int4(i)), "{how}");
+        }
+        assert_eq!(ext(&mut s, "", "SELECT last_value::int FROM sq", &[]).unwrap(), format!("{:?}", Value::Int4(i)));
+    }
 }

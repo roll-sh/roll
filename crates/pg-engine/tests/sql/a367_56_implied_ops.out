@@ -1,0 +1,192 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create schema i56
+-- CREATE SCHEMA
+
+> create table i56.t(id int primary key, c citext, d citext, check (c in ('ann', 'bob', 'cid')), check (c is distinct from 'zed'))
+-- CREATE TABLE
+
+> create view i56.v as select id, c in ('ANN', 'x') i, c between 'a' and 'B' b, c is distinct from 'ANN' ds, nullif(c, 'ANN') nu,
+>   case c when 'ANN' then 1 else 2 end cs, c like 'A%' li, c = any (array['ANN'::citext]) an, (c, id) = ('ANN'::citext, 1) r, c in (select d from i56.t) sub from i56.t
+-- CREATE VIEW
+
+> create view i56.j as select a.id, b.id bid from i56.t a join (select id, d as c from i56.t) b using (c)
+-- CREATE VIEW
+
+> insert into i56.t values (1, 'Ann', 'BOB'), (2, 'Bob', 'ann')
+-- INSERT 0 2
+
+> create schema h56
+-- CREATE SCHEMA
+
+> create function h56.no(citext, citext) returns bool language sql immutable as 'select false'
+-- CREATE FUNCTION
+
+> create function h56.no(text, text) returns bool language sql immutable as 'select false'
+-- CREATE FUNCTION
+
+> create operator h56.= (function = h56.no, leftarg = citext, rightarg = citext)
+-- CREATE OPERATOR
+
+> create operator h56.= (function = h56.no, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator h56.~~ (function = h56.no, leftarg = citext, rightarg = citext)
+-- CREATE OPERATOR
+
+> create operator h56.>= (function = h56.no, leftarg = citext, rightarg = citext)
+-- CREATE OPERATOR
+
+> set search_path = ''
+-- SET
+
+> select * from i56.v order by id
+id:int4 | i:bool | b:bool | ds:bool | nu:user | cs:int4 | li:bool | an:bool | r:bool | sub:bool
+1 | t | t | f | NULL | 1 | t | t | t | t
+2 | f | f | t | Bob | 2 | f | f | f | t
+-- SELECT 2
+
+> select * from i56.j order by id
+id:int4 | bid:int4
+1 | 2
+2 | 1
+-- SELECT 2
+
+> insert into i56.t values (3, 'CID', 'x')
+-- INSERT 0 1
+
+> insert into i56.t values (4, 'dora', 'x')
+ERROR 23514: new row for relation "t" violates check constraint "t_c_check"
+DETAIL: Failing row contains (4, dora, x).
+OBJECTS: schema=i56 table=t constraint=t_c_check
+
+> set search_path = h56, pg_catalog, public
+-- SET
+
+> select * from i56.v order by id
+id:int4 | i:bool | b:bool | ds:bool | nu:user | cs:int4 | li:bool | an:bool | r:bool | sub:bool
+1 | t | t | f | NULL | 1 | t | t | t | t
+2 | f | f | t | Bob | 2 | f | f | f | t
+3 | f | f | t | CID | 2 | f | f | f | f
+-- SELECT 3
+
+> select * from i56.j order by id
+id:int4 | bid:int4
+1 | 2
+2 | 1
+-- SELECT 2
+
+> insert into i56.t values (5, 'Cid', 'y')
+-- INSERT 0 1
+
+> insert into i56.t values (6, 'dora', 'x')
+ERROR 23514: new row for relation "t" violates check constraint "t_c_check"
+DETAIL: Failing row contains (6, dora, x).
+OBJECTS: schema=i56 table=t constraint=t_c_check
+
+> reset search_path
+-- RESET
+
+> select pg_get_viewdef('i56.v')
+pg_get_viewdef:text
+ SELECT id,
+    (c = ANY (ARRAY['ANN'::citext, 'x'::citext])) AS i,
+    ((c >= 'a'::citext) AND (c <= 'B'::citext)) AS b,
+    (c IS DISTINCT FROM 'ANN'::citext) AS ds,
+    NULLIF(c, 'ANN'::citext) AS nu,
+        CASE c
+            WHEN 'ANN'::citext THEN 1
+            ELSE 2
+        END AS cs,
+    (c ~~ 'A%'::citext) AS li,
+    (c = ANY (ARRAY['ANN'::citext])) AS an,
+    ((c = 'ANN'::citext) AND (id = 1)) AS r,
+    (c IN ( SELECT t_1.d
+           FROM i56.t t_1)) AS sub
+   FROM i56.t;
+-- SELECT 1
+
+> set search_path = ''
+-- SET
+
+> select pg_get_viewdef('i56.v')
+pg_get_viewdef:text
+ SELECT id,
+    (c OPERATOR(public.=) ANY (ARRAY['ANN'::public.citext, 'x'::public.citext])) AS i,
+    ((c OPERATOR(public.>=) 'a'::public.citext) AND (c OPERATOR(public.<=) 'B'::public.citext)) AS b,
+    (c IS DISTINCT FROM 'ANN'::public.citext) AS ds,
+    NULLIF(c, 'ANN'::public.citext) AS nu,
+        CASE c
+            WHEN 'ANN'::public.citext THEN 1
+            ELSE 2
+        END AS cs,
+    (c OPERATOR(public.~~) 'A%'::public.citext) AS li,
+    (c OPERATOR(public.=) ANY (ARRAY['ANN'::public.citext])) AS an,
+    ((c OPERATOR(public.=) 'ANN'::public.citext) AND (id = 1)) AS r,
+    (c OPERATOR(public.=) ANY ( SELECT t_1.d
+           FROM i56.t t_1)) AS sub
+   FROM i56.t;
+-- SELECT 1
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'i56.t'::regclass and contype = 'c' order by 1
+pg_get_constraintdef:text
+CHECK ((c IS DISTINCT FROM 'zed'::public.citext))
+CHECK ((c OPERATOR(public.=) ANY (ARRAY['ann'::public.citext, 'bob'::public.citext, 'cid'::public.citext])))
+-- SELECT 2
+
+> set search_path = h56, public
+-- SET
+
+> select pg_get_viewdef('i56.v')
+pg_get_viewdef:text
+ SELECT id,
+    (c OPERATOR(public.=) ANY (ARRAY['ANN'::citext, 'x'::citext])) AS i,
+    ((c OPERATOR(public.>=) 'a'::citext) AND (c <= 'B'::citext)) AS b,
+    (c IS DISTINCT FROM 'ANN'::citext) AS ds,
+    NULLIF(c, 'ANN'::citext) AS nu,
+        CASE c
+            WHEN 'ANN'::citext THEN 1
+            ELSE 2
+        END AS cs,
+    (c OPERATOR(public.~~) 'A%'::citext) AS li,
+    (c OPERATOR(public.=) ANY (ARRAY['ANN'::citext])) AS an,
+    ((c OPERATOR(public.=) 'ANN'::citext) AND (id = 1)) AS r,
+    (c OPERATOR(public.=) ANY ( SELECT t_1.d
+           FROM i56.t t_1)) AS sub
+   FROM i56.t;
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> select 1 operator(pg_catalog.=) any (array[1, 2]), 'a'::citext operator(public.=) any (array['A'::citext]), 'a'::citext operator(h56.=) any (array['A'::citext])
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+-- SELECT 1
+
+> select 'a'::citext operator(public.=) any (select 'A'::citext), 'a'::citext operator(h56.=) any (select 'A'::citext)
+?column?:bool | ?column?:bool
+t | f
+-- SELECT 1
+
+> select 1 operator(h56.=) any (array[1, 2])
+ERROR 42883: operator does not exist: integer h56.= integer (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> drop schema h56, i56 cascade
+NOTICE 00000: drop cascades to 9 other objects
+DETAIL: drop cascades to table i56.t
+DETAIL: drop cascades to view i56.v
+DETAIL: drop cascades to view i56.j
+DETAIL: drop cascades to function h56.no(citext,citext)
+DETAIL: drop cascades to function h56.no(text,text)
+DETAIL: drop cascades to operator h56.=(citext,citext)
+DETAIL: drop cascades to operator h56.=(text,text)
+DETAIL: drop cascades to operator h56.~~(citext,citext)
+DETAIL: drop cascades to operator h56.>=(citext,citext)
+-- DROP SCHEMA
+
+> drop extension citext
+-- DROP EXTENSION
+

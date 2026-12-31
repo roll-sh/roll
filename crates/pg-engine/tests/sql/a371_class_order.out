@@ -1,0 +1,285 @@
+> CREATE FUNCTION rcmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE AS $$SELECT -bttextcmp($1 COLLATE "C", $2 COLLATE "C")$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rlt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT ($1 COLLATE "C") > ($2 COLLATE "C")$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<< (LEFTARG = text, RIGHTARG = text, FUNCTION = rlt)
+-- CREATE OPERATOR
+
+> CREATE FUNCTION rle(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT ($1 COLLATE "C") >= ($2 COLLATE "C")$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<= (LEFTARG = text, RIGHTARG = text, FUNCTION = rle)
+-- CREATE OPERATOR
+
+> CREATE FUNCTION req(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT ($1 COLLATE "C") = ($2 COLLATE "C")$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text, FUNCTION = req)
+-- CREATE OPERATOR
+
+> CREATE FUNCTION rge(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT ($1 COLLATE "C") <= ($2 COLLATE "C")$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR >>= (LEFTARG = text, RIGHTARG = text, FUNCTION = rge)
+-- CREATE OPERATOR
+
+> CREATE FUNCTION rgt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT ($1 COLLATE "C") < ($2 COLLATE "C")$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR >>> (LEFTARG = text, RIGHTARG = text, FUNCTION = rgt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR CLASS rops FOR TYPE text USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<=, OPERATOR 3 ===, OPERATOR 4 >>=, OPERATOR 5 >>>, FUNCTION 1 rcmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE b(d text, id int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT 'k' || x % 90, x FROM generate_series(1, 180) x
+-- INSERT 0 180
+
+> INSERT INTO b VALUES (NULL, 0)
+-- INSERT 0 1
+
+> CREATE INDEX b_d ON b(d)
+-- CREATE INDEX
+
+> CREATE INDEX b_r ON b(d rops)
+-- CREATE INDEX
+
+> CREATE TABLE x AS SELECT * FROM b
+-- SELECT 181
+
+> CREATE INDEX x_d ON x(d)
+-- CREATE INDEX
+
+> VACUUM ANALYZE b
+-- VACUUM
+
+> VACUUM ANALYZE x
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> WITH c AS MATERIALIZED (SELECT d FROM b ORDER BY d USING <<<) SELECT d FROM c ORDER BY d LIMIT 3
+d:text
+k0
+k0
+k1
+-- SELECT 3
+
+> WITH c AS MATERIALIZED (SELECT d FROM b ORDER BY d USING <<<) SELECT count(*) FROM (SELECT d FROM b EXCEPT SELECT d FROM c) z
+count:int8
+0
+-- SELECT 1
+
+> WITH c AS MATERIALIZED (SELECT d FROM b ORDER BY d USING <<<) SELECT count(*) FROM (SELECT d FROM b INTERSECT ALL SELECT d FROM c) z
+count:int8
+181
+-- SELECT 1
+
+> SELECT q.d FROM (SELECT d FROM b ORDER BY d USING <<< OFFSET 0) q JOIN x ON q.d = x.d ORDER BY q.d LIMIT 3
+d:text
+k0
+k0
+k0
+-- SELECT 3
+
+> SELECT q.d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 40) q ORDER BY q.d LIMIT 3
+d:text
+k72
+k72
+k73
+-- SELECT 3
+
+> SELECT q.d FROM (SELECT d FROM b ORDER BY d USING >>> OFFSET 0) q JOIN x ON q.d = x.d ORDER BY x.d DESC LIMIT 3
+d:text
+k9
+k9
+k9
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING <<< LIMIT 3
+d:text
+k9
+k9
+k89
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING >>> LIMIT 3
+d:text
+NULL
+k0
+k0
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING <<< NULLS FIRST LIMIT 3
+d:text
+NULL
+k9
+k9
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING >>> NULLS LAST LIMIT 3
+d:text
+k0
+k0
+k1
+-- SELECT 3
+
+> SELECT d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 200) q ORDER BY d USING <<< NULLS FIRST LIMIT 3
+d:text
+NULL
+k9
+k9
+-- SELECT 3
+
+> SELECT d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 200) q ORDER BY d USING >>> LIMIT 3
+d:text
+NULL
+k0
+k0
+-- SELECT 3
+
+> SET enable_hashagg = off
+-- SET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> WITH c AS MATERIALIZED (SELECT d FROM b ORDER BY d USING <<<) SELECT d FROM c ORDER BY d LIMIT 3
+d:text
+k0
+k0
+k1
+-- SELECT 3
+
+> WITH c AS MATERIALIZED (SELECT d FROM b ORDER BY d USING <<<) SELECT count(*) FROM (SELECT d FROM b EXCEPT SELECT d FROM c) z
+count:int8
+0
+-- SELECT 1
+
+> WITH c AS MATERIALIZED (SELECT d FROM b ORDER BY d USING <<<) SELECT count(*) FROM (SELECT d FROM b INTERSECT ALL SELECT d FROM c) z
+count:int8
+181
+-- SELECT 1
+
+> SELECT q.d FROM (SELECT d FROM b ORDER BY d USING <<< OFFSET 0) q JOIN x ON q.d = x.d ORDER BY q.d LIMIT 3
+d:text
+k0
+k0
+k0
+-- SELECT 3
+
+> SELECT q.d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 40) q ORDER BY q.d LIMIT 3
+d:text
+k72
+k72
+k73
+-- SELECT 3
+
+> SELECT q.d FROM (SELECT d FROM b ORDER BY d USING >>> OFFSET 0) q JOIN x ON q.d = x.d ORDER BY x.d DESC LIMIT 3
+d:text
+k9
+k9
+k9
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING <<< LIMIT 3
+d:text
+k9
+k9
+k89
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING >>> LIMIT 3
+d:text
+NULL
+k0
+k0
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING <<< NULLS FIRST LIMIT 3
+d:text
+NULL
+k9
+k9
+-- SELECT 3
+
+> SELECT d FROM b ORDER BY d USING >>> NULLS LAST LIMIT 3
+d:text
+k0
+k0
+k1
+-- SELECT 3
+
+> SELECT d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 200) q ORDER BY d USING <<< NULLS FIRST LIMIT 3
+d:text
+NULL
+k9
+k9
+-- SELECT 3
+
+> SELECT d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 200) q ORDER BY d USING >>> LIMIT 3
+d:text
+NULL
+k0
+k0
+-- SELECT 3
+
+> RESET enable_hashagg
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT d FROM (SELECT d FROM b ORDER BY d USING <<< OFFSET 0) q
+QUERY PLAN:text
+HashAggregate
+  Group Key: b.d
+  ->  Index Only Scan using b_r on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 40) q ORDER BY d
+QUERY PLAN:text
+Sort
+  Sort Key: b.d
+  ->  Limit
+        ->  Index Only Scan using b_r on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d FROM b ORDER BY d USING <<< LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using b_r on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d FROM b ORDER BY d USING >>> LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan Backward using b_r on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d FROM b ORDER BY d USING <<< NULLS FIRST LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: d USING <<< NULLS FIRST
+        ->  Index Only Scan using b_r on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d FROM (SELECT d FROM b ORDER BY d USING <<< LIMIT 200) q ORDER BY d USING <<< NULLS FIRST LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: b.d USING <<< NULLS FIRST
+        ->  Limit
+              ->  Index Only Scan using b_r on b
+-- EXPLAIN
+

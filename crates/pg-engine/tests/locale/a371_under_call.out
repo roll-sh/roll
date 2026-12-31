@@ -1,0 +1,366 @@
+> CREATE DATABASE locale_uc LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_uc
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dci AS text COLLATE ci
+-- CREATE DOMAIN
+
+> CREATE TABLE t(id int, d text, c text COLLATE "C", z text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT x, w, w, w FROM (SELECT x, (ARRAY['a','A','b','B','_x','e','z','Z'])[1+x%8] w FROM generate_series(1, 16) x) q
+-- INSERT 0 16
+
+> CREATE FUNCTION cc(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT $1 COLLATE "C"$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION cci(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT $1 COLLATE ci$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tc(text) RETURNS dc LANGUAGE sql IMMUTABLE AS $$SELECT $1::dc$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tci(text) RETURNS dci LANGUAGE sql IMMUTABLE AS $$SELECT $1::dci$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ci1(dci) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT $1::text$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION up(text) RETURNS dci LANGUAGE sql IMMUTABLE AS $$SELECT $1 || ''$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nostr(int) RETURNS dc LANGUAGE sql IMMUTABLE AS $$SELECT (ARRAY['a','A','b','B','_x','e','z','Z'])[1+$1%8]$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT coalesce($1, $2) COLLATE "C"$$
+-- CREATE FUNCTION
+
+> SELECT pg_collation_for(cc(d)), count(*) FILTER (WHERE cc(d) = 'A') eq, count(*) FILTER (WHERE cc(d) < 'b') lt, count(DISTINCT cc(d)) dis, max(cc(d)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"default" | 2 | 6 | 8 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cc(d)::text x FROM t ORDER BY cc(d), id) z
+string_agg:text
+_x_xaaAAbbBBeezzZZ
+-- SELECT 1
+
+> SELECT pg_collation_for(cc(c)), count(*) FILTER (WHERE cc(c) = 'A') eq, count(*) FILTER (WHERE cc(c) < 'b') lt, count(DISTINCT cc(c)) dis, max(cc(c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cc(c)::text x FROM t ORDER BY cc(c), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(cc(z)), count(*) FILTER (WHERE cc(z) = 'A') eq, count(*) FILTER (WHERE cc(z) < 'b') lt, count(DISTINCT cc(z)) dis, max(cc(z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cc(z)::text x FROM t ORDER BY cc(z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(cci(d)), count(*) FILTER (WHERE cci(d) = 'A') eq, count(*) FILTER (WHERE cci(d) < 'b') lt, count(DISTINCT cci(d)) dis, max(cci(d)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"default" | 2 | 6 | 8 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cci(d)::text x FROM t ORDER BY cci(d), id) z
+string_agg:text
+_x_xaaAAbbBBeezzZZ
+-- SELECT 1
+
+> SELECT pg_collation_for(cci(c)), count(*) FILTER (WHERE cci(c) = 'A') eq, count(*) FILTER (WHERE cci(c) < 'b') lt, count(DISTINCT cci(c)) dis, max(cci(c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cci(c)::text x FROM t ORDER BY cci(c), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(cci(z)), count(*) FILTER (WHERE cci(z) = 'A') eq, count(*) FILTER (WHERE cci(z) < 'b') lt, count(DISTINCT cci(z)) dis, max(cci(z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cci(z)::text x FROM t ORDER BY cci(z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(tc(d)), count(*) FILTER (WHERE tc(d) = 'A') eq, count(*) FILTER (WHERE tc(d) < 'b') lt, count(DISTINCT tc(d)) dis, max(tc(d)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"default" | 2 | 6 | 8 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tc(d)::text x FROM t ORDER BY tc(d), id) z
+string_agg:text
+_x_xaaAAbbBBeezzZZ
+-- SELECT 1
+
+> SELECT pg_collation_for(tc(c)), count(*) FILTER (WHERE tc(c) = 'A') eq, count(*) FILTER (WHERE tc(c) < 'b') lt, count(DISTINCT tc(c)) dis, max(tc(c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tc(c)::text x FROM t ORDER BY tc(c), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(tc(z)), count(*) FILTER (WHERE tc(z) = 'A') eq, count(*) FILTER (WHERE tc(z) < 'b') lt, count(DISTINCT tc(z)) dis, max(tc(z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tc(z)::text x FROM t ORDER BY tc(z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(tci(d)), count(*) FILTER (WHERE tci(d) = 'A') eq, count(*) FILTER (WHERE tci(d) < 'b') lt, count(DISTINCT tci(d)) dis, max(tci(d)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"default" | 2 | 6 | 8 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tci(d)::text x FROM t ORDER BY tci(d), id) z
+string_agg:text
+_x_xaaAAbbBBeezzZZ
+-- SELECT 1
+
+> SELECT pg_collation_for(tci(c)), count(*) FILTER (WHERE tci(c) = 'A') eq, count(*) FILTER (WHERE tci(c) < 'b') lt, count(DISTINCT tci(c)) dis, max(tci(c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tci(c)::text x FROM t ORDER BY tci(c), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(tci(z)), count(*) FILTER (WHERE tci(z) = 'A') eq, count(*) FILTER (WHERE tci(z) < 'b') lt, count(DISTINCT tci(z)) dis, max(tci(z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tci(z)::text x FROM t ORDER BY tci(z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(ci1(d)), count(*) FILTER (WHERE ci1(d) = 'A') eq, count(*) FILTER (WHERE ci1(d) < 'b') lt, count(DISTINCT ci1(d)) dis, max(ci1(d)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT ci1(d)::text x FROM t ORDER BY ci1(d), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(ci1(c)), count(*) FILTER (WHERE ci1(c) = 'A') eq, count(*) FILTER (WHERE ci1(c) < 'b') lt, count(DISTINCT ci1(c)) dis, max(ci1(c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT ci1(c)::text x FROM t ORDER BY ci1(c), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(ci1(z)), count(*) FILTER (WHERE ci1(z) = 'A') eq, count(*) FILTER (WHERE ci1(z) < 'b') lt, count(DISTINCT ci1(z)) dis, max(ci1(z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT ci1(z)::text x FROM t ORDER BY ci1(z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(up(d)), count(*) FILTER (WHERE up(d) = 'A') eq, count(*) FILTER (WHERE up(d) < 'b') lt, count(DISTINCT up(d)) dis, max(up(d)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"default" | 2 | 6 | 8 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT up(d)::text x FROM t ORDER BY up(d), id) z
+string_agg:text
+_x_xaaAAbbBBeezzZZ
+-- SELECT 1
+
+> SELECT pg_collation_for(up(c)), count(*) FILTER (WHERE up(c) = 'A') eq, count(*) FILTER (WHERE up(c) < 'b') lt, count(DISTINCT up(c)) dis, max(up(c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT up(c)::text x FROM t ORDER BY up(c), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(up(z)), count(*) FILTER (WHERE up(z) = 'A') eq, count(*) FILTER (WHERE up(z) < 'b') lt, count(DISTINCT up(z)) dis, max(up(z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT up(z)::text x FROM t ORDER BY up(z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(nostr(id)), count(*) FILTER (WHERE nostr(id) = 'A') eq, count(*) FILTER (WHERE nostr(id) < 'b') lt, count(DISTINCT nostr(id)) dis, max(nostr(id)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT nostr(id)::text x FROM t ORDER BY nostr(id), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(two(d, c)), count(*) FILTER (WHERE two(d, c) = 'A') eq, count(*) FILTER (WHERE two(d, c) < 'b') lt, count(DISTINCT two(d, c)) dis, max(two(d, c)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT two(d, c)::text x FROM t ORDER BY two(d, c), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT pg_collation_for(two(d, z)), count(*) FILTER (WHERE two(d, z) = 'A') eq, count(*) FILTER (WHERE two(d, z) < 'b') lt, count(DISTINCT two(d, z)) dis, max(two(d, z)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT two(d, z)::text x FROM t ORDER BY two(d, z), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(cc(d COLLATE ci)), count(*) FILTER (WHERE cc(d COLLATE ci) = 'A') eq, count(*) FILTER (WHERE cc(d COLLATE ci) < 'b') lt, count(DISTINCT cc(d COLLATE ci)) dis, max(cc(d COLLATE ci)::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+ci | 4 | 6 | 5 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cc(d COLLATE ci)::text x FROM t ORDER BY cc(d COLLATE ci), id) z
+string_agg:text
+_x_xAaAabBbBeezZzZ
+-- SELECT 1
+
+> SELECT pg_collation_for(cc(cci(d))), count(*) FILTER (WHERE cc(cci(d)) = 'A') eq, count(*) FILTER (WHERE cc(cci(d)) < 'b') lt, count(DISTINCT cc(cci(d))) dis, max(cc(cci(d))::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"default" | 2 | 6 | 8 | Z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT cc(cci(d))::text x FROM t ORDER BY cc(cci(d)), id) z
+string_agg:text
+_x_xaaAAbbBBeezzZZ
+-- SELECT 1
+
+> SELECT pg_collation_for(tci(d COLLATE "C")), count(*) FILTER (WHERE tci(d COLLATE "C") = 'A') eq, count(*) FILTER (WHERE tci(d COLLATE "C") < 'b') lt, count(DISTINCT tci(d COLLATE "C")) dis, max(tci(d COLLATE "C")::text) FROM t GROUP BY 1
+pg_collation_for:text | eq:int8 | lt:int8 | dis:int8 | max:text
+"C" | 2 | 10 | 8 | z
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tci(d COLLATE "C")::text x FROM t ORDER BY tci(d COLLATE "C"), id) z
+string_agg:text
+AABBZZ_x_xaabbeezz
+-- SELECT 1
+
+> SELECT two(c, z) = 'a' FROM t LIMIT 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT two(c, z) IS NULL, length(two(c, z)) FROM t LIMIT 1
+?column?:bool | length:int4
+f | 1
+-- SELECT 1
+
+> SELECT pg_typeof(tc(d)), pg_typeof(tci(d)), pg_typeof(nostr(id)) FROM t LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+dc | dci | dc
+-- SELECT 1
+
+> CREATE INDEX t_p ON t(id) WHERE tci(d) = 'A'
+ERROR 42704: type "dci" does not exist
+QUERY: SELECT $1::dci (at 12)
+CONTEXT: SQL function "tci" during inlining
+
+> CREATE INDEX t_k ON t(tc(d))
+ERROR 42704: type "dc" does not exist
+QUERY: SELECT $1::dc (at 12)
+CONTEXT: SQL function "tc" during inlining
+
+> CREATE TABLE u(d text)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX ON u(tci(d))
+ERROR 42704: type "dci" does not exist
+QUERY: SELECT $1::dci (at 12)
+CONTEXT: SQL function "tci" during inlining
+
+> INSERT INTO u VALUES ('a'), ('A')
+-- INSERT 0 2
+
+> SELECT count(*) FROM u
+count:int8
+2
+-- SELECT 1
+
+> CREATE UNIQUE INDEX u_c ON u(cci(d))
+ERROR 42704: collation "ci" for encoding "UTF8" does not exist
+QUERY: SELECT $1 COLLATE ci (at 11)
+CONTEXT: SQL function "cci" during inlining
+
+> CREATE INDEX t_ci ON t(tci(d))
+ERROR 42704: type "dci" does not exist
+QUERY: SELECT $1::dci (at 12)
+CONTEXT: SQL function "tci" during inlining
+
+> SELECT indexrelid::regclass, indcollation[0]::regcollation FROM pg_index WHERE indrelid IN ('t'::regclass, 'u'::regclass) ORDER BY 1::text
+indexrelid:regclass | indcollation:4191
+-- SELECT 0
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*), sum(id) FROM t WHERE tci(d) = 'A' AND id > 0
+count:int8 | sum:int8
+2 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE tc(d) < 'b'
+count:int8
+6
+-- SELECT 1
+
+> SELECT string_agg(x, '') FROM (SELECT tc(d)::text x FROM t ORDER BY tc(d) LIMIT 6) z
+string_agg:text
+_x_xaaAA
+-- SELECT 1
+
+> SELECT string_agg(x, ' ') FROM (SELECT DISTINCT tci(d)::text x FROM t ORDER BY 1) z
+string_agg:text
+_x a A b B e z Z
+-- SELECT 1
+
+> SELECT string_agg(x, ' ') FROM (SELECT tci(d)::text x FROM t ORDER BY tci(d) LIMIT 6) z
+string_agg:text
+_x _x a a A A
+-- SELECT 1
+

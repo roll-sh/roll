@@ -1,0 +1,272 @@
+> CREATE FUNCTION rcmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$SELECT btint4cmp($2, $1)$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS rint FOR TYPE int USING btree AS OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 rcmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE r(a int, b int) PARTITION BY RANGE (a rint)
+-- CREATE TABLE
+
+> CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (100) TO (50)
+-- CREATE TABLE
+
+> CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (50) TO (10)
+-- CREATE TABLE
+
+> CREATE TABLE r3 PARTITION OF r FOR VALUES FROM (10) TO (0)
+-- CREATE TABLE
+
+> CREATE TABLE r4 PARTITION OF r FOR VALUES FROM (0) TO (MAXVALUE)
+-- CREATE TABLE
+
+> CREATE TABLE rd PARTITION OF r DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO r SELECT x, x FROM generate_series(-5, 110) x
+-- INSERT 0 116
+
+> INSERT INTO r VALUES (NULL, -99)
+-- INSERT 0 1
+
+> CREATE TABLE l(a int, b int) PARTITION BY LIST (a rint)
+-- CREATE TABLE
+
+> CREATE TABLE l1 PARTITION OF l FOR VALUES IN (1, 9, 5)
+-- CREATE TABLE
+
+> CREATE TABLE l2 PARTITION OF l FOR VALUES IN (7, 3)
+-- CREATE TABLE
+
+> CREATE TABLE ld PARTITION OF l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO l SELECT x, x FROM generate_series(0, 12) x
+-- INSERT 0 13
+
+> CREATE TABLE m(a int, b int) PARTITION BY RANGE (b, a rint)
+-- CREATE TABLE
+
+> CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0, 100) TO (1, 50)
+-- CREATE TABLE
+
+> CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1, 50) TO (1, 5)
+-- CREATE TABLE
+
+> CREATE TABLE m3 PARTITION OF m FOR VALUES FROM (1, 5) TO (3, 0)
+-- CREATE TABLE
+
+> CREATE TABLE md PARTITION OF m DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO m SELECT x, y FROM generate_series(-3, 104, 3) x, generate_series(0, 3) y
+-- INSERT 0 144
+
+> CREATE TABLE p(t text COLLATE "en-US-x-icu") PARTITION BY RANGE (t text_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('A') TO ('Z')
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM ('a') TO ('z')
+-- CREATE TABLE
+
+> CREATE TABLE pd PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p SELECT unnest(ARRAY['a', 'A', 'b', 'B', 'z', 'Z', '_x', 'Y', 'y'])
+-- INSERT 0 9
+
+> ANALYZE r
+-- ANALYZE
+
+> ANALYZE l
+-- ANALYZE
+
+> ANALYZE m
+-- ANALYZE
+
+> ANALYZE p
+-- ANALYZE
+
+> SELECT count(*), sum(a) FROM r WHERE a > 7
+count:int8 | sum:int8
+103 | 6077
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a >= 10
+count:int8 | sum:int8
+101 | 6060
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a < 7
+count:int8 | sum:int8
+12 | 6
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a <= 50
+count:int8 | sum:int8
+56 | 1260
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a = 50
+count:int8 | sum:int8
+1 | 50
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a > 7 AND a < 60
+count:int8 | sum:int8
+52 | 1742
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a > 60 AND a < 7
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a IN (7, 60)
+count:int8 | sum:int8
+2 | 67
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a BETWEEN 5 AND 60
+count:int8 | sum:int8
+56 | 1820
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a > ANY (ARRAY[3, 55])
+count:int8 | sum:int8
+107 | 6099
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a > (SELECT 7)
+count:int8 | sum:int8
+103 | 6077
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE 7 < a
+count:int8 | sum:int8
+103 | 6077
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a > 7::bigint
+count:int8 | sum:int8
+103 | 6077
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE NOT a > 7
+count:int8 | sum:int8
+13 | 13
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM r WHERE a IS NULL
+count:int8 | sum:int8
+1 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM l WHERE a > 7
+count:int8 | sum:int8
+5 | 50
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM l WHERE a <> 5
+count:int8 | sum:int8
+12 | 73
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM l WHERE a < 4
+count:int8 | sum:int8
+4 | 6
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM l WHERE a = 9
+count:int8 | sum:int8
+1 | 9
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM l WHERE a NOT IN (1, 9, 5)
+count:int8 | sum:int8
+10 | 63
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM m WHERE b = 1 AND a > 40
+count:int8 | sum:int8
+21 | 1512
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM m WHERE b = 1 AND a < 6
+count:int8 | sum:int8
+3 | 0
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM m WHERE b >= 1 AND a <= 5
+count:int8 | sum:int8
+9 | 0
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM m WHERE b < 2 AND a > 60
+count:int8 | sum:int8
+28 | 2310
+-- SELECT 1
+
+> SELECT string_agg(t, ' ' ORDER BY t COLLATE "C") FROM p WHERE t < 'b'
+string_agg:text
+A _x a
+-- SELECT 1
+
+> SELECT string_agg(t, ' ' ORDER BY t COLLATE "C") FROM p WHERE t > 'B'
+string_agg:text
+Y Z y z
+-- SELECT 1
+
+> SELECT string_agg(t, ' ' ORDER BY t COLLATE "C") FROM p WHERE t = 'a'
+string_agg:text
+a
+-- SELECT 1
+
+> SELECT string_agg(t, ' ' ORDER BY t COLLATE "C") FROM p WHERE t >= 'y' AND t <= 'Z'
+string_agg:text
+Y Z y z
+-- SELECT 1
+
+> SELECT count(*) FROM r x JOIN r y ON x.a = y.a WHERE x.a > 90
+count:int8
+20
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM r WHERE a > 7 AND a < 60
+QUERY PLAN:text
+Append
+  ->  Seq Scan on r1 r_1
+        Filter: ((a > 7) AND (a < 60))
+  ->  Seq Scan on r2 r_2
+        Filter: ((a > 7) AND (a < 60))
+  ->  Seq Scan on r3 r_3
+        Filter: ((a > 7) AND (a < 60))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM r WHERE a < 7
+QUERY PLAN:text
+Append
+  ->  Seq Scan on r3 r_1
+        Filter: (a < 7)
+  ->  Seq Scan on r4 r_2
+        Filter: (a < 7)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM l WHERE a = 9
+QUERY PLAN:text
+Seq Scan on l1 l
+  Filter: (a = 9)
+-- EXPLAIN
+
+> UPDATE r SET b = 0 WHERE a > 105
+-- UPDATE 5
+
+> DELETE FROM r WHERE a < 0
+-- DELETE 5
+
+> SELECT count(*), sum(b) FROM r
+count:int8 | sum:int8
+112 | 5466
+-- SELECT 1
+

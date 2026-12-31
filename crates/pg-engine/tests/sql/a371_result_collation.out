@@ -1,0 +1,254 @@
+> create table rc(a int, b text, n name, v varchar(9))
+-- CREATE TABLE
+
+> insert into rc values (1, 'x', 'n', 'v')
+-- INSERT 0 1
+
+> create type rcc as (x int, y text)
+-- CREATE TYPE
+
+> create table rch(c rcc)
+-- CREATE TABLE
+
+> insert into rch values (row(1, 'q'))
+-- INSERT 0 1
+
+> prepare p1 as select * from rc
+-- PREPARE
+
+> prepare p2 as select b from rc
+-- PREPARE
+
+> prepare p3 as select b || 'z' from rc
+-- PREPARE
+
+> prepare p4 as select b = 'x' from rc
+-- PREPARE
+
+> prepare p5 as select max(b) from rc
+-- PREPARE
+
+> prepare p6 as select array[b] from rc
+-- PREPARE
+
+> prepare p7 as select b collate "C" from rc
+-- PREPARE
+
+> prepare p8 as select n::text from rc
+-- PREPARE
+
+> prepare p9 as select case when a = 1 then b end from rc
+-- PREPARE
+
+> prepare p10 as select a from rc
+-- PREPARE
+
+> prepare p11 as select rc from rc
+-- PREPARE
+
+> prepare p13 as insert into rc(a, b) values (2, 'y') returning b
+-- PREPARE
+
+> prepare p14 as select b from rc union all select 'k'
+-- PREPARE
+
+> prepare p15 as select (select b from rc limit 1)
+-- PREPARE
+
+> prepare p17 as select v from rc
+-- PREPARE
+
+> prepare p18 as select (c).y from rch
+-- PREPARE
+
+> prepare p19 as select b || v from rc
+-- PREPARE
+
+> prepare p20 as values ((select b from rc limit 1))
+-- PREPARE
+
+> execute p1
+a:int4 | b:text | n:name | v:varchar
+1 | x | n | v
+-- SELECT 1
+
+> execute p2
+b:text
+x
+-- SELECT 1
+
+> execute p3
+?column?:text
+xz
+-- SELECT 1
+
+> execute p4
+?column?:bool
+t
+-- SELECT 1
+
+> execute p13
+b:text
+y
+-- INSERT 0 1
+
+> alter table rc alter b type text collate "C"
+-- ALTER TABLE
+
+> execute p1
+ERROR 0A000: cached plan must not change result type
+
+> execute p2
+ERROR 0A000: cached plan must not change result type
+
+> execute p3
+ERROR 0A000: cached plan must not change result type
+
+> execute p4
+?column?:bool
+f
+t
+-- SELECT 2
+
+> execute p5
+ERROR 0A000: cached plan must not change result type
+
+> execute p6
+ERROR 0A000: cached plan must not change result type
+
+> execute p7
+b:text
+x
+y
+-- SELECT 2
+
+> execute p8
+n:text
+NULL
+n
+-- SELECT 2
+
+> execute p9
+ERROR 0A000: cached plan must not change result type
+
+> execute p10
+a:int4
+1
+2
+-- SELECT 2
+
+> execute p11
+rc:user
+(1,x,n,v)
+(2,y,,)
+-- SELECT 2
+
+> execute p13
+ERROR 0A000: cached plan must not change result type
+
+> execute p14
+ERROR 0A000: cached plan must not change result type
+
+> execute p15
+ERROR 0A000: cached plan must not change result type
+
+> execute p17
+v:varchar
+NULL
+v
+-- SELECT 2
+
+> execute p18
+y:text
+q
+-- SELECT 1
+
+> execute p19
+ERROR 0A000: cached plan must not change result type
+
+> execute p20
+ERROR 0A000: cached plan must not change result type
+
+> alter table rc alter b type text collate "default"
+-- ALTER TABLE
+
+> execute p1
+a:int4 | b:text | n:name | v:varchar
+1 | x | n | v
+2 | y | NULL | NULL
+-- SELECT 2
+
+> execute p2
+b:text
+x
+y
+-- SELECT 2
+
+> execute p3
+?column?:text
+xz
+yz
+-- SELECT 2
+
+> execute p4
+?column?:bool
+f
+t
+-- SELECT 2
+
+> execute p5
+max:text
+y
+-- SELECT 1
+
+> execute p6
+array:text[]
+{x}
+{y}
+-- SELECT 2
+
+> execute p9
+case:text
+NULL
+x
+-- SELECT 2
+
+> execute p13
+b:text
+y
+-- INSERT 0 1
+
+> execute p14
+b:text
+k
+x
+y
+y
+-- SELECT 4
+
+> execute p15
+b:text
+x
+-- SELECT 1
+
+> execute p19
+?column?:text
+NULL
+NULL
+xv
+-- SELECT 3
+
+> execute p20
+column1:text
+x
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop table rc, rch
+-- DROP TABLE
+
+> drop type rcc
+-- DROP TYPE
+

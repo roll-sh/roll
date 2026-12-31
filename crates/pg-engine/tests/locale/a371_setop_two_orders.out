@@ -1,0 +1,393 @@
+> CREATE COLLATION up (provider = icu, locale = 'und-u-kf-upper')
+-- CREATE COLLATION
+
+> CREATE COLLATION num (provider = icu, locale = 'und-u-kn')
+-- CREATE COLLATION
+
+> CREATE DOMAIN dsv AS text COLLATE "sv-x-icu"
+-- CREATE DOMAIN
+
+> CREATE TABLE b(d text, de text COLLATE "de-x-icu", sv text COLLATE "sv-x-icu", up text COLLATE up, num text COLLATE num, id int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT w, w, w, w, w, x FROM (SELECT (ARRAY['a','A','b','B','_x','e','z','ä','10','9','Z'])[1+x%11] || x/11 w, x FROM generate_series(1,2000) x) z
+-- INSERT 0 2000
+
+> CREATE INDEX ON b(d, id)
+-- CREATE INDEX
+
+> CREATE INDEX ON b(d)
+-- CREATE INDEX
+
+> CREATE INDEX ON b(sv)
+-- CREATE INDEX
+
+> CREATE INDEX ON b(de)
+-- CREATE INDEX
+
+> CREATE INDEX ON b(up)
+-- CREATE INDEX
+
+> CREATE INDEX ON b(num)
+-- CREATE INDEX
+
+> CREATE FUNCTION fsv(text) RETURNS dsv LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> VACUUM ANALYZE b
+-- VACUUM
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT 'distinct' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'distinct with id' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k, id FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct with id | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping, counted' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping, counted | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'window' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+window | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'ordered' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+ordered | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'set operation' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+set operation | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'join' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+join | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'relabelled' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT k COLLATE "sv-x-icu" k FROM (SELECT DISTINCT d k FROM b) q) l) z) i
+arm:text | i:int8
+relabelled | 2000
+-- SELECT 1
+
+> SELECT 'the other of two' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k::text COLLATE "sv-x-icu" FROM (SELECT DISTINCT d COLLATE up k FROM b) l) z) i
+arm:text | i:int8
+the other of two | 2000
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT 'distinct' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'distinct with id' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k, id FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct with id | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping, counted' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping, counted | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'window' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+window | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'ordered' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+ordered | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'set operation' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+set operation | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'join' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+join | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'relabelled' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT k COLLATE "sv-x-icu" k FROM (SELECT DISTINCT d k FROM b) q) l) z) i
+arm:text | i:int8
+relabelled | 2000
+-- SELECT 1
+
+> SELECT 'the other of two' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k::text COLLATE "sv-x-icu" FROM (SELECT DISTINCT d COLLATE up k FROM b) l) z) i
+arm:text | i:int8
+the other of two | 2000
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT 'distinct' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'distinct with id' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k, id FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct with id | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping, counted' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping, counted | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'window' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+window | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'ordered' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+ordered | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'set operation' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+set operation | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'join' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+join | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'relabelled' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT k COLLATE "sv-x-icu" k FROM (SELECT DISTINCT d k FROM b) q) l) z) i
+arm:text | i:int8
+relabelled | 2000
+-- SELECT 1
+
+> SELECT 'the other of two' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k::text COLLATE "sv-x-icu" FROM (SELECT DISTINCT d COLLATE up k FROM b) l) z) i
+arm:text | i:int8
+the other of two | 2000
+-- SELECT 1
+
+> SET enable_sort = off
+-- SET
+
+> SELECT 'distinct' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'distinct with id' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT d k, id FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k, id FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+distinct with id | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'grouping, counted' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, count(*) FROM b GROUP BY d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+grouping, counted | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'window' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+window | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'ordered' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b ORDER BY d OFFSET 0) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+ordered | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'set operation' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT d k FROM b INTERSECT SELECT d FROM b) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+set operation | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'join' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) i, (SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) e, (SELECT count(*) FROM (SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l EXCEPT ALL SELECT num FROM b) z) r, (SELECT count(*) FROM (SELECT de FROM b UNION SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) u, (SELECT count(*) FROM (SELECT fsv(de) FROM b EXCEPT SELECT k FROM (SELECT DISTINCT x.d k FROM b x JOIN b y ON x.d = y.d) l) z) f
+arm:text | i:int8 | e:int8 | r:int8 | u:int8 | f:int8
+join | 2000 | 0 | 0 | 2000 | 0
+-- SELECT 1
+
+> SELECT 'relabelled' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k FROM (SELECT k COLLATE "sv-x-icu" k FROM (SELECT DISTINCT d k FROM b) q) l) z) i
+arm:text | i:int8
+relabelled | 2000
+-- SELECT 1
+
+> SELECT 'the other of two' arm, (SELECT count(*) FROM (SELECT sv FROM b INTERSECT SELECT k::text COLLATE "sv-x-icu" FROM (SELECT DISTINCT d COLLATE up k FROM b) l) z) i
+arm:text | i:int8
+the other of two | 2000
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT count(*) FROM (SELECT sv, num FROM b EXCEPT SELECT d, d FROM (SELECT DISTINCT d FROM b) l) z
+count:int8
+0
+-- SELECT 1
+
+> WITH l AS MATERIALIZED (SELECT DISTINCT d k FROM b) SELECT count(*) FROM (SELECT sv FROM b EXCEPT SELECT k FROM l) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT * FROM (SELECT sv FROM b WHERE id < 40 EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b WHERE id > 25) l) z ORDER BY 1
+sv:text
+_x0
+_x1
+100
+101
+90
+91
+A0
+a1
+A1
+a2
+A2
+b0
+B0
+b1
+B1
+b2
+B2
+e0
+e1
+z0
+Z0
+z1
+Z1
+ä0
+ä1
+-- SELECT 25
+
+> SELECT k COLLATE "sv-x-icu" k FROM (SELECT DISTINCT d k FROM b WHERE id < 40) l ORDER BY 1
+k:text
+_x0
+_x1
+_x2
+_x3
+100
+101
+102
+90
+91
+92
+A0
+a1
+A1
+a2
+A2
+a3
+A3
+b0
+B0
+b1
+B1
+b2
+B2
+b3
+B3
+e0
+e1
+e2
+e3
+z0
+Z0
+z1
+Z1
+z2
+Z2
+z3
+ä0
+ä1
+ä2
+-- SELECT 39
+
+> SELECT sv FROM b WHERE id < 40 UNION SELECT k FROM (SELECT DISTINCT d k FROM b WHERE id < 40) l ORDER BY 1
+sv:text
+_x0
+_x1
+_x2
+_x3
+100
+101
+102
+90
+91
+92
+A0
+a1
+A1
+a2
+A2
+a3
+A3
+b0
+B0
+b1
+B1
+b2
+B2
+b3
+B3
+e0
+e1
+e2
+e3
+z0
+Z0
+z1
+Z1
+z2
+Z2
+z3
+ä0
+ä1
+ä2
+-- SELECT 39
+
+> CREATE FUNCTION sorts(q text) RETURNS bigint LANGUAGE plpgsql AS $$DECLARE l text; n bigint := 0; BEGIN FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP n := n + (l LIKE '%Sort Key%')::int; END LOOP; RETURN n; END$$
+-- CREATE FUNCTION
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT sorts('SELECT de FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l'), sorts('SELECT de FROM b EXCEPT SELECT k FROM (SELECT d k, id FROM b GROUP BY d, id) l'), sorts('SELECT de FROM b EXCEPT SELECT d FROM b'), sorts('SELECT de FROM b INTERSECT SELECT k FROM (SELECT d k, rank() OVER (ORDER BY d) FROM b) l'), sorts('SELECT de FROM b EXCEPT SELECT k FROM (SELECT DISTINCT de k FROM b) l'), sorts('SELECT d FROM b EXCEPT SELECT k FROM (SELECT DISTINCT d k FROM b) l')
+sorts:int8 | sorts:int8 | sorts:int8 | sorts:int8 | sorts:int8 | sorts:int8
+1 | 1 | 1 | 1 | 0 | 0
+-- SELECT 1
+

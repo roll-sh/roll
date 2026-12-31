@@ -178,7 +178,7 @@ fn call(
     new: Option<Row>,
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
-    call_with(bt, t, before, row, event, old, new, None, ctx)
+    call_with(bt, t, before, row, event, old, new, None, None, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,6 +191,7 @@ fn call_with(
     old: Option<Row>,
     new: Option<Row>,
     trans: Option<&Transition>,
+    as_given: Option<&std::cell::Cell<bool>>,
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
     let schema = ctx.catalog().schema_name(t.schema).to_string();
@@ -217,14 +218,10 @@ fn call_with(
         }
     }
     let saved = std::mem::replace(&mut *ctx.enrs.borrow_mut(), enrs);
-    let depth = {
-        let mut u = ctx.sess.in_use.borrow_mut();
-        u.push(t.oid);
-        u.len() - 1
-    };
+    let in_use = ctx.sess.in_trigger(t.oid, before, row);
     crate::scoped::checkpoint("session::in_use");
-    let r = call_trigger_fn(bt, t, before, row, event, old, new, &schema, ctx);
-    ctx.sess.in_use.borrow_mut().truncate(depth);
+    let r = call_trigger_fn(bt, t, before, row, event, old, new, &schema, as_given, ctx);
+    drop(in_use);
     *ctx.enrs.borrow_mut() = saved;
     r
 }
@@ -239,6 +236,7 @@ fn call_trigger_fn(
     old: Option<Row>,
     new: Option<Row>,
     schema: &str,
+    as_given: Option<&std::cell::Cell<bool>>,
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
     // Triggers don't see virtual generated columns' values (BEFORE row triggers get the new
@@ -317,6 +315,7 @@ fn call_trigger_fn(
             args: &bt.trig.args,
             new,
             old,
+            as_given,
         },
     )
 }
@@ -410,16 +409,22 @@ pub fn before_row_in(
         if !when_ok(bt, t, old, Some(&new), ctx)? {
             continue;
         }
+        // (A row the function gives back as it got it isn't checked here: ExecBRInsertTriggers'
+        // newtuple == oldtuple. A built-in one's or an extension's: by its values.)
+        let fits = fits.filter(|_| bt.trig.parent != 0);
+        let as_given = std::cell::Cell::new(false);
+        let given = (fits.is_some() && matches!(&*bt.func.language, "internal" | "c")).then(|| new.clone());
         let r = {
             let _g = crate::scoped::set_ref(&UPDATED_COLS, set_cols.to_vec(), "trigger::UPDATED_COLS");
-            call(bt, t, true, true, event, old.cloned(), Some(new), ctx)
+            call_with(bt, t, true, true, event, old.cloned(), Some(new), None, fits.map(|_| &as_given), ctx)
         };
         match r? {
             Some(r) => new = r,
             None => return Ok(None),
         }
         if let Some(fits) = fits
-            && bt.trig.parent != 0
+            && !as_given.get()
+            && given.is_none_or(|g| g != new)
             && !fits(&new)?
         {
             let schema = ctx.catalog().schema_name(t.schema).to_string();
@@ -826,7 +831,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                         .is_deferred(ri.0, (x.deferrable, x.initdeferred))
                 {
                     let d = crate::txn::DeferredTrigger {
-                        trigger: x.oid,
+                        trigger: crate::txn::QueuedTrigger::Key(x.function),
                         table: t.oid,
                         constraint: ri.0,
                         key: ev.key.clone(),
@@ -859,7 +864,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                     ));
                 }
                 let d = crate::txn::DeferredTrigger {
-                    trigger: x.oid,
+                    trigger: crate::txn::QueuedTrigger::Made(x.oid),
                     table: t.oid,
                     constraint: x.oid,
                     key: Vec::new(),
@@ -885,6 +890,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                     ev.old.clone(),
                     ev.new.clone(),
                     trans_of(event, bt).as_ref(),
+                    None,
                     ctx,
                 )
             };
@@ -897,7 +903,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
             .iter()
             .filter(|b| applies(b, false, false, e, ctx) && columns_hit(b, e, set_cols))
         {
-            call_with(bt, t, false, false, e, None, None, trans_of(e, bt).as_ref(), ctx)?;
+            call_with(bt, t, false, false, e, None, None, trans_of(e, bt).as_ref(), None, ctx)?;
         }
     }
     Ok(())
@@ -926,7 +932,12 @@ pub fn fire_deferred(ctx: &ExecCtx, only: Option<&std::collections::HashSet<u32>
                 e.insert((t, Rc::new(trigs)));
             }
             let (t, trigs) = &bound[&d.table];
-            let Some(bt) = trigs.iter().find(|b| b.trig.oid == d.trigger) else {
+            use crate::txn::QueuedTrigger;
+            let queued = |b: &&BoundTrigger| match d.trigger {
+                QueuedTrigger::Made(oid) => b.trig.oid == oid,
+                QueuedTrigger::Key(function) => b.trig.function == function && b.ri.is_some_and(|ri| ri.0 == d.constraint),
+            };
+            let Some(bt) = trigs.iter().find(queued) else {
                 continue;
             };
             // (It runs as the role that queued it.)
@@ -1244,17 +1255,13 @@ fn ri_triggers_from<'a>(
                 add(con.oid + 2, *ref_table, upd, tt::UPDATE, parent(2), u);
             }
             if !derived && only.is_none_or(|o| o == t.oid) {
-                // A clone's check triggers follow it; a key's, its action triggers (or, for
-                // one referencing a partitioned table, its derived constraints).
-                let at = |c: u32, clone: bool| {
-                    if clone {
-                        c
-                    } else {
-                        match check_base(c) {
-                            0 => c + 2,
-                            b => b,
-                        }
-                    }
+                // A clone's check triggers follow it; a key's, its action triggers. Or they are
+                // where `ri_check` says: of one referencing a partitioned table, after its derived
+                // constraints; of a clone that was a key of its own, or the other way round.
+                let at = |c: u32, clone: bool| match (check_base(c), clone) {
+                    (0, true) => c,
+                    (0, false) => c + 2,
+                    (b, _) => b,
                 };
                 let parent = |k: u32| {
                     if clone {
@@ -1437,7 +1444,7 @@ pub fn statement(
         .filter(|b| applies(b, false, before, event, ctx) && columns_hit(b, event, set_cols))
     {
         let empty = empty.get_or_insert_with(Transition::default);
-        call_with(bt, t, before, false, event, None, None, Some(&*empty), ctx)?;
+        call_with(bt, t, before, false, event, None, None, Some(&*empty), None, ctx)?;
     }
     Ok(())
 }

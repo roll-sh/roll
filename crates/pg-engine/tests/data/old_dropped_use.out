@@ -1,0 +1,106 @@
+> set search_path = od
+
+> insert into ck values (5, 'x') returning *
+5|x
+> insert into ck values (1, 'x')
+ERROR: new row for relation "ck" violates check constraint "c1"
+> insert into ix values (5, 'x'), (6, 'y') returning *
+5|x
+6|y
+> insert into ix values (5, 'z')
+ERROR: duplicate key value violates unique constraint "ix2"
+> select a from ix where ch(a) = 7
+6
+> insert into ge values (5, 'x') returning *
+5|x|6|6
+> insert into ex values (5, 'x') returning *
+5|x
+> insert into ex values (5, 'y')
+ERROR: conflicting key value violates exclusion constraint "e1"
+> insert into pa values (5, 'x'), (15, 'y') returning tableoid::regclass::text, *
+pa1|5|x
+pa2|15|y
+> set role od_u
+
+> select * from po
+5|five
+> insert into po values (0, 'no')
+ERROR: new row violates row-level security policy for table "po"
+> reset role
+
+> insert into wh values (5, 'x'), (1, 'y') returning *
+5|x!
+1|y
+> update wh set a = 7 where a = 1 returning *
+7|y!
+> analyze st
+
+> insert into tw values (5, 'x', 6, 'y') returning *
+5|x|6|y
+> insert into tw values (5, 'x', 1, 'y')
+ERROR: new row for relation "tw" violates check constraint "c1"
+> insert into su values (5, '2026-01-01') returning a, d::text
+5|2026-01-01
+> insert into su values (1, '2026-01-01')
+ERROR: new row for relation "su" violates check constraint "c1"
+> insert into su values (5, '2026-01-02')
+ERROR: duplicate key value violates unique constraint "su1"
+> insert into mck values (5, 'x') returning *
+5|x
+> insert into mck values (1, 'x')
+ERROR: new row for relation "mck" violates check constraint "c1"
+> insert into mck values (5, 'y')
+ERROR: duplicate key value violates unique constraint "mck1"
+> insert into mge values (5, 'x') returning *
+5|x|6
+> insert into mge values (5, 'y')
+ERROR: conflicting key value violates exclusion constraint "me1"
+> insert into mpa values (5, 'x') returning tableoid::regclass::text, *
+mpa1|5|x
+> set role od_u
+
+> select * from mpo
+5|five
+> reset role
+
+> insert into mwh values (5, 'x'), (1, 'y') returning *
+5|x!
+1|y
+> analyze mwh
+
+> insert into lck values (5, 'x') returning *
+5|x
+> insert into lck values (1, 'x')
+ERROR: new row for relation "lck" violates check constraint "c1"
+> insert into lck values (5, 'y')
+ERROR: duplicate key value violates unique constraint "lck1"
+> insert into lge values (5, 'x') returning *
+5|x|6
+> insert into lge values (5, 'y')
+ERROR: conflicting key value violates exclusion constraint "le1"
+> insert into lpa values (5, 'x') returning tableoid::regclass::text, *
+lpa1|5|x
+> set role od_u
+
+> select * from lpo
+5|five
+> reset role
+
+> insert into lwh values (5, 'x'), (1, 'y') returning *
+5|x!
+1|y
+> analyze lwh
+
+> alter table tw drop constraint c1
+
+> drop function ov(text)
+ERROR: cannot drop function ov(text) because other objects depend on it
+> drop function ov(int)
+ERROR: cannot drop function ov(integer) because other objects depend on it
+> select conrelid::regclass::text, conname, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and connamespace = 'od'::regnamespace order by 1, 2
+ck|c1|CHECK ((ch(a) > 2))
+ck|c2|CHECK ((pl(a) > 2))
+ck|c3|CHECK ((ov(a) > 2))
+lck|c1|CHECK (((ch(a) > 2) AND (ov(b) < 0)))
+mck|c1|CHECK (((ch(a) > 2) AND (ov(b) < 0)))
+su|c1|CHECK ((ch((a + 0)) > 2))

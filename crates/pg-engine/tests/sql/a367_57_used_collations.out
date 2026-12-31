@@ -1,0 +1,495 @@
+> create schema s
+-- CREATE SCHEMA
+
+> create collation s.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create collation s.num (provider = icu, locale = 'und-u-kn')
+-- CREATE COLLATION
+
+> set search_path = s, public
+-- SET
+
+> create table t(id int, a text collate ci, b text collate num, c text)
+-- CREATE TABLE
+
+> insert into t values (1, 'A', 'a10', 'x'), (2, 'a', 'a9', 'X'), (3, 'b', 'a100', 'y')
+-- INSERT 0 3
+
+> create type ct as (x text collate ci, y text collate num)
+-- CREATE TYPE
+
+> create domain dm as text collate ci
+-- CREATE DOMAIN
+
+> create domain dm2 as text collate ci check (value <> 'BAD')
+-- CREATE DOMAIN
+
+> do $$ declare v text[] collate ci := array['A']; x text collate ci; begin foreach x in array v loop raise notice '% %', x = 'a', v = array['a']; end loop; end $$
+NOTICE 00000: t t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cursor (p text) for select count(*) from t where a = p; n int; begin open c('a'); fetch c into n; raise notice '%', n; end $$
+NOTICE 00000: 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function g1(p text) returns bool language plpgsql as $$ begin return p = 'a'; end $$
+-- CREATE FUNCTION
+
+> select g1(a), g1(c collate ci) from t order by id
+g1:bool | g1:bool
+t | f
+t | f
+f | f
+-- SELECT 3
+
+> create function g2(p text, out q text) language plpgsql as $$ begin q := p; if q = 'a' then q := 'same'; end if; end $$
+-- CREATE FUNCTION
+
+> select g2(a) from t order by id
+g2:text
+same
+same
+b
+-- SELECT 3
+
+> create function g3(p text) returns bool language sql as 'select $1 = ''a'''
+-- CREATE FUNCTION
+
+> select g3(a) from t order by id
+g3:bool
+t
+t
+f
+-- SELECT 3
+
+> create function g4(p text) returns bool language sql begin atomic select p collate ci = 'a'; end
+-- CREATE FUNCTION
+
+> select g4('A')
+g4:bool
+t
+-- SELECT 1
+
+> do $$ declare x text collate ci := 'A'; begin case x when 'a' then raise notice 'case same'; else raise notice 'case other'; end case; end $$
+NOTICE 00000: case other
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare x text collate num := 'a10'; begin raise notice '% %', greatest(x, 'a9'), (select max(v) from unnest(array[x, 'a9']) v); end $$
+NOTICE 00000: a10 a10
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select a, count(*) from t group by a order by a
+a:text | count:int8
+A | 2
+b | 1
+-- SELECT 2
+
+> select distinct c collate ci from t order by 1
+c:text
+x
+y
+-- SELECT 2
+
+> select min(b), max(b) from t
+min:text | max:text
+a9 | a100
+-- SELECT 1
+
+> select id from t order by b
+id:int4
+2
+1
+3
+-- SELECT 3
+
+> select id from t order by c collate num desc, id
+id:int4
+3
+2
+1
+-- SELECT 3
+
+> select a in ('B', 'q') from t order by id
+?column?:bool
+f
+f
+t
+-- SELECT 3
+
+> select array_agg(b order by b) from t
+array_agg:text[]
+{a9,a10,a100}
+-- SELECT 1
+
+> select count(*) from t x join t y on x.a = y.a
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from t x join t y on x.c = y.c collate ci
+count:int8
+5
+-- SELECT 1
+
+> select a from t union select 'B' order by 1
+a:text
+A
+b
+-- SELECT 2
+
+> select a from t intersect select 'B' collate ci
+a:text
+B
+-- SELECT 1
+
+> select a from t except select 'B' order by 1
+a:text
+A
+-- SELECT 1
+
+> select id, rank() over (order by b), count(*) over (partition by a) from t order by id
+id:int4 | rank:int8 | count:int8
+1 | 2 | 2
+2 | 1 | 2
+3 | 3 | 1
+-- SELECT 3
+
+> select row(a, b) = row('a'::text, b) from t order by id
+?column?:bool
+t
+t
+f
+-- SELECT 3
+
+> select (a, b) < ('B', 'a9') from t order by id
+?column?:bool
+t
+t
+f
+-- SELECT 3
+
+> select row('A', 'x')::ct = row('a', 'x')::ct
+?column?:bool
+t
+-- SELECT 1
+
+> select array['A' collate ci] = array['a']
+?column?:bool
+t
+-- SELECT 1
+
+> select 'A'::dm = 'a', 'bad'::dm2
+?column?:bool | dm2:text
+t | bad
+-- SELECT 1
+
+> select nullif(a, 'A') from t order by id
+nullif:text
+NULL
+NULL
+b
+-- SELECT 3
+
+> select a between 'B' and 'C' from t order by id
+?column?:bool
+f
+f
+t
+-- SELECT 3
+
+> select a = any (array['B']) from t order by id
+?column?:bool
+f
+f
+t
+-- SELECT 3
+
+> select a = all (select 'B') from t order by id
+?column?:bool
+f
+f
+t
+-- SELECT 3
+
+> select a in (select 'B') from t order by id
+?column?:bool
+f
+f
+t
+-- SELECT 3
+
+> select a is distinct from 'A' from t order by id
+?column?:bool
+f
+f
+t
+-- SELECT 3
+
+> select position('B' in a), a like 'B' from t where id = 3
+position:int4 | ?column?:bool
+1 | t
+-- SELECT 1
+
+> with recursive r(a, n) as (select a, 1 from t where id = 3 union select 'B', n from r) select * from r
+a:text | n:int4
+b | 1
+-- SELECT 1
+
+> select mode() within group (order by a) from t
+mode:text
+A
+-- SELECT 1
+
+> select percentile_disc(0.5) within group (order by b) from t
+percentile_disc:text
+a10
+-- SELECT 1
+
+> select * from xmltable('/r/x' passing '<r><x>A</x></r>' columns v text path '.') x where v collate ci = 'a'
+v:text
+A
+-- SELECT 1
+
+> create table u(a text collate ci primary key, b text generated always as (case when a = 'a' then 'same' else 'other' end) stored, c text collate ci unique check (c <> 'BAD'))
+-- CREATE TABLE
+
+> insert into u(a, c) values ('A', 'z')
+-- INSERT 0 1
+
+> insert into u(a) values ('a')
+ERROR 23505: duplicate key value violates unique constraint "u_pkey"
+DETAIL: Key (a)=(a) already exists.
+OBJECTS: schema=s table=u constraint=u_pkey
+
+> insert into u(a, c) values ('b', 'Z')
+ERROR 23505: duplicate key value violates unique constraint "u_c_key"
+DETAIL: Key (c)=(Z) already exists.
+OBJECTS: schema=s table=u constraint=u_c_key
+
+> insert into u(a, c) values ('c', 'bad')
+ERROR 23514: new row for relation "u" violates check constraint "u_c_check"
+DETAIL: Failing row contains (c, other, bad).
+OBJECTS: schema=s table=u constraint=u_c_check
+
+> insert into u(a, c) values ('A', 'q') on conflict (a) do update set c = 'upd'
+-- INSERT 0 1
+
+> select * from u order by a, b, c
+a:text | b:text | c:text
+A | same | upd
+-- SELECT 1
+
+> create table f(a text collate ci references u)
+-- CREATE TABLE
+
+> insert into f values ('A')
+-- INSERT 0 1
+
+> insert into f values ('zz')
+ERROR 23503: insert or update on table "f" violates foreign key constraint "f_a_fkey"
+DETAIL: Key (a)=(zz) is not present in table "u".
+OBJECTS: schema=s table=f constraint=f_a_fkey
+
+> delete from u where a = 'a'
+ERROR 23503: update or delete on table "u" violates foreign key constraint "f_a_fkey" on table "f"
+DETAIL: Key (a)=(A) is still referenced from table "f".
+OBJECTS: schema=s table=f constraint=f_a_fkey
+
+> merge into u using (values ('A')) v(x) on u.a = v.x when matched then update set c = 'm' when not matched then insert (a) values ('no')
+-- MERGE 1
+
+> select * from u order by a, b, c
+a:text | b:text | c:text
+A | same | m
+-- SELECT 1
+
+> create type rg as range (subtype = text, collation = num)
+-- CREATE TYPE
+
+> select 'a10'::text <@ rg('a9', 'a11'), rg('a9', 'a11') @> 'a100'::text
+?column?:bool | ?column?:bool
+t | f
+-- SELECT 1
+
+> create table p(a text collate num) partition by range (a)
+-- CREATE TABLE
+
+> create table p1 partition of p for values from ('a1') to ('a10')
+-- CREATE TABLE
+
+> create table p2 partition of p for values from ('a10') to ('a99')
+-- CREATE TABLE
+
+> insert into p values ('a9'), ('a10')
+-- INSERT 0 2
+
+> select tableoid::regclass, a from p order by a
+tableoid:regclass | a:text
+p1 | a9
+p2 | a10
+-- SELECT 2
+
+> create table l(a text collate ci) partition by list (a)
+-- CREATE TABLE
+
+> create table l1 partition of l for values in ('A')
+-- CREATE TABLE
+
+> insert into l values ('a')
+-- INSERT 0 1
+
+> select count(*) from l where a = 'A'
+count:int8
+1
+-- SELECT 1
+
+> create view v as select a, a = 'a' as same, c collate ci as d from t
+-- CREATE VIEW
+
+> select * from v order by a, d
+a:text | same:bool | d:text
+A | t | x
+a | t | X
+b | f | y
+-- SELECT 3
+
+> create materialized view mv as select a, count(*) from t group by a
+-- SELECT 2
+
+> table mv order by 1
+a:text | count:int8
+A | 2
+b | 1
+-- SELECT 2
+
+> create table ctas as select a, c collate num as n from t
+-- SELECT 3
+
+> select a = 'a' from ctas order by n
+?column?:bool
+t
+t
+f
+-- SELECT 3
+
+> create index on t (c collate ci)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> select id from t where c collate ci = 'x' order by id
+id:int4
+1
+2
+-- SELECT 2
+
+> reset enable_seqscan
+-- RESET
+
+> prepare q(text) as select count(*) from t where a = $1
+-- PREPARE
+
+> execute q('a')
+count:int8
+2
+-- SELECT 1
+
+> select pg_collation_for(a), pg_collation_for(b), pg_collation_for(c collate ci) from t limit 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+ci | num | ci
+-- SELECT 1
+
+> create policy pp on t using (a = 'A')
+-- CREATE POLICY
+
+> alter table t enable row level security
+-- ALTER TABLE
+
+> create role a367_vc_r
+-- CREATE ROLE
+
+> grant usage on schema s to a367_vc_r
+-- GRANT
+
+> grant select on t to a367_vc_r
+-- GRANT
+
+> set role a367_vc_r
+-- SET
+
+> select count(*) from s.t
+count:int8
+2
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create function tr() returns trigger language plpgsql as $$ begin if new.a = 'a' then new.c := 'trigger'; end if; return new; end $$
+-- CREATE FUNCTION
+
+> create trigger tg before insert on t for each row when (new.a = 'A') execute function tr()
+-- CREATE TRIGGER
+
+> insert into t values (9, 'a', '', '')
+-- INSERT 0 1
+
+> select c from t where id = 9
+c:text
+trigger
+-- SELECT 1
+
+> select string_agg(distinct a, ',' order by a) from t
+string_agg:text
+A,b
+-- SELECT 1
+
+> set search_path = public
+-- SET
+
+> select pg_collation_for('x' collate s.ci), pg_collation_for('x' collate "C"), pg_collation_for('x'::text)
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+s.ci | "C" | "default"
+-- SELECT 1
+
+> create function s.pv() returns text language plpgsql as $$ declare x text collate s.ci := 'A'; begin return (x = 'a') || ' ' || pg_collation_for(x); end $$
+-- CREATE FUNCTION
+
+> select s.pv()
+pv:text
+true s.ci
+-- SELECT 1
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 20 other objects
+DETAIL: drop cascades to collation s.ci
+DETAIL: drop cascades to collation s.num
+DETAIL: drop cascades to table s.t
+DETAIL: drop cascades to type s.ct
+DETAIL: drop cascades to type s.dm
+DETAIL: drop cascades to type s.dm2
+DETAIL: drop cascades to function s.g1(text)
+DETAIL: drop cascades to function s.g2(text)
+DETAIL: drop cascades to function s.g3(text)
+DETAIL: drop cascades to function s.g4(text)
+DETAIL: drop cascades to table s.u
+DETAIL: drop cascades to table s.f
+DETAIL: drop cascades to type s.rg
+DETAIL: drop cascades to table s.p
+DETAIL: drop cascades to table s.l
+DETAIL: drop cascades to view s.v
+DETAIL: drop cascades to materialized view s.mv
+DETAIL: drop cascades to table s.ctas
+DETAIL: drop cascades to function s.tr()
+DETAIL: drop cascades to function s.pv()
+-- DROP SCHEMA
+
+> drop role a367_vc_r
+-- DROP ROLE
+

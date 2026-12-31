@@ -3,13 +3,15 @@
 //! check_new_partition_bound do), and ATTACH / DETACH PARTITION.
 
 use super::Ddl;
+use super::table::CheckExpr;
+use crate::sql::binder::place::Place;
 use crate::catalog::partition::{Datum, compared, const_text, fits};
 use crate::catalog::{
     Catalog, Constraint, ConstraintKind, PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum,
     Relation, Table,
 };
 use crate::error::{Error, Result, code};
-use crate::sql::binder::Clause;
+use crate::sql::binder::{Clause, KeyCollation};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
 use crate::sql::expr::{Expr, eval};
 use crate::types::{DataType, Value};
@@ -108,6 +110,27 @@ pub(super) fn partkey_columns(columns: &[crate::catalog::IndexColumn]) -> Vec<(u
     columns.iter().filter_map(of).collect()
 }
 
+/// Whether an index column over column `i` of `t` and `t`'s partition key, each with the COLLATE it was given, compare it
+/// under one collation.
+fn same_collation(t: &Table, i: usize, key: &Option<String>, index: &Option<String>) -> bool {
+    let of = |given: &Option<String>| given.clone().or_else(|| t.columns[i].collation.clone()).unwrap_or_else(|| "default".into());
+    !t.columns[i].ty.collatable() || of(key) == of(index)
+}
+
+/// What DefineIndex calls a constraint of operators (`Constraint::period`).
+pub(super) fn exclusion_kind(period: Option<char>) -> &'static str {
+    match period {
+        Some('p') => "PRIMARY KEY",
+        Some(_) => "UNIQUE",
+        None => "EXCLUDE",
+    }
+}
+
+fn partkey_missing(t: &Table, i: usize, what: &str) -> Error {
+    Error::new(code::FEATURE_NOT_SUPPORTED, "unique constraint on partitioned table must include all partitioning columns")
+        .detail(format!("{what} constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.", t.name, t.columns[i].name))
+}
+
 impl Ddl<'_, '_> {
     /// PARTITION BY: the key of a new partitioned table (ComputePartitionAttrs).
     pub(super) fn partition_spec(
@@ -132,9 +155,8 @@ impl Ddl<'_, '_> {
             let Some(NodeEnum::PartitionElem(pe)) = inner(p) else {
                 continue;
             };
-            let collation = names(&pe.collation);
-            self.search_path().may_name(&self.cat, &collation)?;
-            let collation = collation.last().cloned();
+            let written = names(&pe.collation);
+            let collation = crate::types::collation::named(&self.cat, self.search_path(), &written)?.or_else(|| written.last().cloned());
             let opclass = names(&pe.opclass).last().cloned();
             let key = if !pe.name.is_empty() {
                 let Some(i) = t.column_index(&pe.name) else {
@@ -175,8 +197,8 @@ impl Ddl<'_, '_> {
                 let node = pe.expr.as_deref().unwrap();
                 let mut b = self.binder();
                 // transformPartitionSpec's parse state has no query text: no positions.
-                let e = b
-                    .bind_over_table(&ta, node, Clause::PartitionKey)
+                let (e, derived) = b
+                    .bind_key(&ta, node, Clause::PartitionKey)
                     .map_err(|e| e.without_position())?;
                 // CheckAttributeType (CHKATYPE_IS_PARTKEY), before anything else.
                 let ety = e.ty();
@@ -196,15 +218,33 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                match e {
-                    Expr::Col(i, ty) => PartKeyCol {
+                if derived == KeyCollation::Conflict {
+                    return Err(Error::new(
+                        code::INVALID_TABLE_DEFINITION,
+                        format!("no collation was derived for partition key column {} with collatable type {}", cols.len() + 1, ety.without_typmod().display()),
+                    )
+                    .hint("Use the COLLATE clause to set the collation explicitly."));
+                }
+                // (`(x COLLATE c)` is `x COLLATE c`: the key's collation, unless it has one.)
+                let (mut x, mut collation) = (node, collation);
+                while let Some(NodeEnum::CollateClause(c)) = inner(x)
+                    && let Some(arg) = c.arg.as_deref()
+                {
+                    if collation.is_none() {
+                        let cn = names(&c.collname);
+                        collation = crate::types::collation::named(&self.cat, self.search_path(), &cn)?.or_else(|| cn.last().cloned());
+                    }
+                    x = arg;
+                }
+                match self.key_column(&ta, x).map_err(|e| e.without_position())? {
+                    Some(i) => PartKeyCol {
                         col: Some(i),
                         expr: None,
-                        ty,
+                        ty: t.columns[i].ty.clone(),
                         collation,
                         opclass,
                     },
-                    e => {
+                    None => {
                         // Generated columns are computed after rows are routed.
                         let mut used = e.columns();
                         used.sort_unstable();
@@ -238,9 +278,14 @@ impl Ddl<'_, '_> {
                         }
                         PartKeyCol {
                             col: None,
-                            expr: Some(ast::deparse_expr(node)?),
+                            expr: Some(self.store_at(Place::Key(&ta), x)?),
                             ty: e.ty(),
-                            collation,
+                            // (What the expression derives goes with the key, as partcollation: rows are placed by it.
+                            // None in a table from before that: the default's, its rows were placed so.)
+                            collation: collation.or(match derived {
+                                KeyCollation::Of(c) => Some(c),
+                                _ => None,
+                            }),
                             opclass,
                         }
                     }
@@ -498,7 +543,10 @@ impl Ddl<'_, '_> {
     fn bound_value(&mut self, parent: &Table, key: &PartKeyCol, n: &pb::Node) -> Result<Value> {
         let colname = match key.col {
             Some(i) => parent.columns[i].name.clone(),
-            None => key.expr.clone().unwrap_or_default(),
+            None => {
+                let t = Arc::new(parent.clone());
+                key.expr.as_ref().map(|e| crate::sql::ruleutils::def_shown(self.ctx, Place::Key(&t), e, false)).unwrap_or_default()
+            }
         };
         let mut b = self.binder();
         let e = b.bind_scalar(n, Clause::PartitionBound).map_err(|err| {
@@ -749,7 +797,7 @@ impl Ddl<'_, '_> {
         bound: &PartBound,
         siblings: &[PartBound],
     ) -> Result<Option<Arc<Table>>> {
-        let types = self.binder().partition_types(parent);
+        let types = self.looking(|b| b.partition_types(parent));
         let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(
             &self.cat, parent,
         ));
@@ -817,6 +865,18 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// No statement of this session goes on to change `oid` or what is below it, by the indexes and constraints they had as it began.
+    fn not_being_written(&self, oid: u32, stmt: &str) -> Result<()> {
+        self.cat.inheritors(oid).into_iter().filter_map(|o| self.cat.table(o)).try_for_each(|x| self.ctx.sess.check_no_use(crate::session::state::Use::goes_on, x.oid, stmt, &x.name))
+    }
+
+    /// `not_being_written` of `parent`'s default partition, which takes fewer rows once there is another one: a statement that writes
+    /// it directly went on to put rows there that belong in the new one, where a search by the key looks for them. (18.6 finds the new
+    /// constraint at the next row, 23514, but only if the default partition had no sibling before; else it puts the rows there too.)
+    pub(super) fn default_not_being_written(&self, parent: u32, stmt: &str) -> Result<()> {
+        self.cat.default_partition(parent).map_or(Ok(()), |d| self.not_being_written(d, stmt))
+    }
+
     /// ALTER TABLE parent ATTACH PARTITION t FOR VALUES ...
     pub(super) fn attach_partition(
         &mut self,
@@ -853,6 +913,10 @@ impl Ddl<'_, '_> {
             &t.name,
         )?;
         self.lock_inheritors(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        // (18.6 doesn't ask, and its executor mostly finds what the table got meanwhile. Here a statement that is changing it goes on
+        // without: its rows weren't in the new indexes, nor asked whether they belong in the partition.)
+        self.not_being_written(t.oid, "ALTER TABLE")?;
+        self.default_not_being_written(parent.oid, "ALTER TABLE")?;
         // (Its indexes are attached to the parent's.)
         for i in parent.indexes.iter().chain(&parent.pkey_index) {
             self.note_lock(*i, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
@@ -902,6 +966,9 @@ impl Ddl<'_, '_> {
                     parent.name
                 ),
             ));
+        }
+        if self.ctx.sess.others_temp(&self.cat, t.schema) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot attach temporary relation of another session as partition"));
         }
         if t.of_type != 0 {
             return Err(Error::new(
@@ -953,7 +1020,10 @@ impl Ddl<'_, '_> {
         self.attaching = false;
         let mut nt = nt?;
         self.clone_triggers(&parent, &nt)?;
-        self.partition_fks(&parent, &mut nt, true)?;
+        self.attaching_rows = true;
+        let cloned = self.partition_fks(&parent, &mut nt, true);
+        self.attaching_rows = false;
+        cloned?;
         let parent = Arc::new(parent);
         // Existing rows must belong in the partition.
         let siblings: Vec<PartBound> = self
@@ -1117,7 +1187,8 @@ impl Ddl<'_, '_> {
             .partkey
             .as_ref()
             .is_some_and(|k| k.strategy != PartStrategy::Hash)
-            .then(|| crate::catalog::partition::constraint_sql_folded(&self.cat, t.oid))
+            .then(|| crate::sql::ruleutils::partition_constraint(self.ctx, &Arc::new(self.cat.clone()), &t, true))
+            .transpose()?
             .flatten();
         let mut marked = (*t).clone();
         marked.detach_pending = true;
@@ -1125,10 +1196,10 @@ impl Ddl<'_, '_> {
         // ATDetachCheckNoForeignKeyRefs.
         self.fk_ref_detach_check(&parent, &t)?;
         let mut marked = (*self.cat.tables[&t.oid]).clone();
-        if let Some(sql) = replace_qual
-            && !qual_implied(&marked, &sql)
+        if let Some(qual) = replace_qual
+            && !qual_implied(&marked, &qual.sql)
         {
-            self.add_detach_check(&mut marked, sql);
+            self.add_detach_check(&mut marked, qual);
         }
         self.cat.put_table(marked);
         self.cat.put_table(parent.clone());
@@ -1143,10 +1214,10 @@ impl Ddl<'_, '_> {
                 db.detach_marks.lock().insert(part_oid, ts);
             }
             Ok(None) => {
-                db.detach_marks.lock().remove(&part_oid);
+                db.unmark_detach(part_oid);
             }
             Err(e) => {
-                db.detach_marks.lock().remove(&part_oid);
+                db.unmark_detach(part_oid);
                 return Err(e);
             }
         }
@@ -1219,8 +1290,8 @@ impl Ddl<'_, '_> {
     }
 
     /// The CHECK constraint DETACH CONCURRENTLY puts in the partition constraint's place.
-    fn add_detach_check(&mut self, nt: &mut Table, sql: String) {
-        let vars = conjunct_vars(&sql);
+    fn add_detach_check(&mut self, nt: &mut Table, expr: crate::catalog::Def) {
+        let vars = conjunct_vars(&expr.sql);
         let refs: Vec<&str> = match vars.as_slice() {
             [v] => vec![v.as_str()],
             _ => Vec::new(),
@@ -1230,7 +1301,7 @@ impl Ddl<'_, '_> {
             self.cat.alloc_oid(),
             name,
             ConstraintKind::Check {
-                expr: sql,
+                expr,
                 no_inherit: false,
             },
             true,
@@ -1278,12 +1349,23 @@ impl Ddl<'_, '_> {
             c.seq = None;
         }
         let mut own_fks = Vec::new();
-        for c in nt.constraints.iter_mut() {
+        // (What a key of its own has for the partitions of the table it refers to stays that key's.)
+        let derived: Vec<u32> = nt.constraints.iter().filter(|c| Catalog::fk_is_derived(&nt, c)).map(|c| c.oid).collect();
+        for c in nt.constraints.iter_mut().filter(|c| !derived.contains(&c.oid)) {
             c.islocal = true;
             if c.parent != 0 {
                 c.parent = 0;
                 c.inhcount = 0;
                 if matches!(c.kind, ConstraintKind::ForeignKey { .. }) {
+                    keep_checks_enabled(c);
+                    // The oids that follow the copy's are its action triggers' now, made here: its check triggers, which had
+                    // them, get two of their own, and stay disabled if they were.
+                    if c.ri_check == 0 {
+                        c.ri_check = self.cat.alloc_oids(2) - 1;
+                        for e in &mut c.ri_enabled {
+                            e.0 = c.ri_check + (e.0 - c.oid);
+                        }
+                    }
                     own_fks.push(c.clone());
                 }
             }
@@ -1322,6 +1404,24 @@ impl Ddl<'_, '_> {
     }
 }
 
+/// Of partition's key `c`, what is said of triggers (`ri_enabled`) that aren't its two check triggers goes. (Stored ones can
+/// have the parent key's too, which its copies had taken along: once taken for its own, one of them turned off the check that
+/// keeps a referenced row.)
+fn keep_checks_enabled(c: &mut Constraint) {
+    let before = if c.ri_check == 0 { c.oid } else { c.ri_check };
+    c.ri_enabled.retain(|e| (before + 1..=before + 2).contains(&e.0));
+}
+
+/// Whether a constraint is its table's primary key, of either kind: one WITHOUT OVERLAPS is kept as an exclusion constraint.
+pub(super) fn is_primary(c: &Constraint) -> bool {
+    matches!(c.kind, ConstraintKind::PrimaryKey { .. }) || c.period == Some('p')
+}
+
+/// Whether an index of `t` is unique for the catalogs (indisunique): so is one of a key WITHOUT OVERLAPS.
+fn is_unique(t: &Table, ix: &crate::catalog::Index) -> bool {
+    ix.unique || ix.primary || t.constraints.iter().any(|c| c.kind.index() == Some(ix.oid) && c.without_overlaps())
+}
+
 /// An error about a partition pending detach, with Postgres's hint.
 pub(super) fn pending_detach_error(msg: String, detail: Option<&str>) -> Error {
     let e = Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, msg);
@@ -1330,18 +1430,6 @@ pub(super) fn pending_detach_error(msg: String, detail: Option<&str>) -> Error {
         None => e,
     };
     e.hint("Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.")
-}
-
-/// An AND list's items (`a AND (b AND c)` gives a, b, c).
-fn conjuncts(n: &pb::Node, out: &mut Vec<pb::Node>) {
-    match inner(n) {
-        Some(NodeEnum::BoolExpr(b)) if b.boolop == pb::BoolExprType::AndExpr as i32 => {
-            for a in &b.args {
-                conjuncts(a, out);
-            }
-        }
-        _ => out.push(n.clone()),
-    }
 }
 
 /// The distinct columns an expression names.
@@ -1401,15 +1489,15 @@ fn qual_implied(t: &Table, qual: &str) -> bool {
         return false;
     };
     let mut need = Vec::new();
-    conjuncts(&q, &mut need);
+    ast::conjuncts(&q, &mut need);
     let mut have = Vec::new();
     for c in &t.constraints {
         if let ConstraintKind::Check { expr, .. } = &c.kind
             && c.enforced
             && c.validated
-            && let Ok(n) = ast::parse_expr(expr)
+            && let Ok(n) = expr.look_expr()
         {
-            conjuncts(&n, &mut have);
+            have.extend(n.conjuncts());
         }
     }
     let have: Vec<_> = have.iter().filter_map(simple_conjunct).collect();
@@ -1493,11 +1581,16 @@ impl Ddl<'_, '_> {
                     }
                     let e = c.raw_expr.as_deref().unwrap();
                     let ty = t.columns[idx].ty.clone();
-                    match &mut self.defer_defaults {
-                        Some(v) => v.push((cd.colname.clone(), e.clone(), ty)),
-                        None => self.check_default(e, &ty, t.columns[idx].domain, &cd.colname)?,
-                    }
-                    t.columns[idx].default = Some(ast::deparse_expr(e)?);
+                    t.columns[idx].default = Some(match &mut self.defer_defaults {
+                        Some(v) => {
+                            v.push((cd.colname.clone(), e.clone(), ty));
+                            crate::catalog::Def::default()
+                        }
+                        None => {
+                            self.check_default(e, &ty, t.columns[idx].domain, &cd.colname)?;
+                            self.store_at(Place::Default(&ty, &cd.colname), e)?
+                        }
+                    });
                     t.columns[idx].def_oid = 0;
                 }
                 C::ConstrNotnull => {
@@ -1512,8 +1605,7 @@ impl Ddl<'_, '_> {
                 }
                 C::ConstrCheck => pending.push(Pending::Check {
                     name: conname,
-                    expr: ast::deparse_expr(c.raw_expr.as_deref().unwrap())?,
-                    raw: c.raw_expr.clone(),
+                    expr: CheckExpr::written(c),
                     col: Some(idx),
                     not_valid: c.skip_validation || !c.is_enforced,
                     no_inherit: c.is_no_inherit,
@@ -1561,8 +1653,14 @@ impl Ddl<'_, '_> {
                         .detail(super::inherit::kind_detail(&t.columns[idx], &local)));
                     }
                     // The partition computes it its own way.
-                    t.columns[idx].generated =
-                        Some(ast::deparse_expr(c.raw_expr.as_deref().unwrap())?);
+                    let e = c.raw_expr.as_deref().unwrap();
+                    t.columns[idx].generated = Some(match &mut self.defer_generated {
+                        Some(v) => {
+                            v.push((cd.colname.clone(), e.clone()));
+                            crate::catalog::Def::default()
+                        }
+                        None => self.store_generated(t, idx, e)?,
+                    });
                 }
                 C::ConstrIdentity => {
                     return Err(Error::new(
@@ -1596,20 +1694,13 @@ fn map_index_columns(
         .collect()
 }
 
-/// The ChooseIndexColumnNames parts of an index: column names, or the function name (or
-/// "expr") of an expression.
+/// The ChooseIndexColumnNames parts of an index: column names, or the name FigureIndexColname gives an
+/// expression (`a::text` is `a`).
 pub(super) fn index_name_parts(t: &Table, ix: &crate::catalog::Index) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let keys = ix.columns.iter().map(|c| match &c.key {
         crate::catalog::IndexKey::Column(i) => t.columns[*i].name.clone(),
-        crate::catalog::IndexKey::Expr(e) => match ast::parse_expr(e).ok().as_ref().and_then(inner)
-        {
-            Some(NodeEnum::FuncCall(f)) => names(&f.funcname)
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "expr".into()),
-            _ => "expr".into(),
-        },
+        crate::catalog::IndexKey::Expr(e) => e.look_expr().ok().and_then(|l| l.index_colname()).unwrap_or_else(|| "expr".into()),
     });
     for n in keys.chain(ix.include.iter().map(|i| t.columns[*i].name.clone())) {
         let mut cur = n.clone();
@@ -1638,15 +1729,15 @@ impl Ddl<'_, '_> {
 
     /// What DefineIndex asks of an index that table `t` gets from another one (its parent's, LIKE's) with constraint `con` behind
     /// it or none: a unique or exclusion one covers `t`'s own partition key.
-    fn check_copied_partkey(&self, t: &Table, unique: bool, con: Option<&crate::catalog::Constraint>, columns: &[crate::catalog::IndexColumn]) -> Result<()> {
+    fn check_copied_partkey(&self, t: &Table, ix: &crate::catalog::Index, con: Option<&crate::catalog::Constraint>, columns: &[crate::catalog::IndexColumn]) -> Result<()> {
         use crate::catalog::ConstraintKind as K;
-        if t.partkey.is_none() || con.is_some_and(|c| c.period.is_some()) {
+        if t.partkey.is_none() {
             return Ok(());
         }
         match con.map(|c| &c.kind) {
             Some(K::PrimaryKey { .. }) => self.check_unique_partkey(t, &partkey_columns(columns), "PRIMARY KEY"),
-            Some(K::Exclusion { ops, .. }) => self.check_exclusion_partkey(t, columns, ops),
-            _ if unique => self.check_unique_partkey(t, &partkey_columns(columns), "UNIQUE"),
+            Some(K::Exclusion { ops, .. }) => self.check_exclusion_partkey(t, columns, ops, con.map_or("EXCLUDE", |c| exclusion_kind(c.period))),
+            _ if ix.unique => self.check_unique_partkey(t, &partkey_columns(columns), "UNIQUE"),
             _ => Ok(()),
         }
     }
@@ -1661,7 +1752,9 @@ impl Ddl<'_, '_> {
     ) -> Result<Table> {
         use crate::catalog::{Constraint, ConstraintKind, Index};
         for six in self.table_index_list(src) {
-            if six.primary && t.pkey.is_some() {
+            self.copyable_index(src, &six)?;
+            let copies = six.primary || src.constraints.iter().any(|c| c.kind.index() == Some(six.oid) && is_primary(c));
+            if copies && (t.pkey.is_some() || t.constraints.iter().any(is_primary)) {
                 return Err(Error::new(
                     code::INVALID_TABLE_DEFINITION,
                     format!("multiple primary keys for table \"{}\" are not allowed", t.name),
@@ -1673,7 +1766,7 @@ impl Ddl<'_, '_> {
                 .find(|c| c.kind.index() == Some(six.oid))
                 .cloned();
             let columns = map_index_columns(src, &t, &six.columns);
-            self.check_copied_partkey(&t, six.unique, scon.as_ref(), &columns)?;
+            self.check_copied_partkey(&t, &six, scon.as_ref(), &columns)?;
             let include: Vec<usize> = six
                 .include
                 .iter()
@@ -1695,9 +1788,8 @@ impl Ddl<'_, '_> {
                 {
                     crate::catalog::Catalog::object_name(&t.name, &[], "pkey")
                 }
-                Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
-                {
+                // (A UNIQUE .. WITHOUT OVERLAPS too: ChooseIndexName looks for operators first.)
+                Some(c) if matches!(c.kind, ConstraintKind::Exclusion { .. }) => {
                     crate::catalog::Catalog::object_name(&t.name, &refs, "excl")
                 }
                 Some(_) => crate::catalog::Catalog::object_name(&t.name, &refs, "key"),
@@ -1786,7 +1878,7 @@ impl Ddl<'_, '_> {
             if self
                 .table_index_list(parent)
                 .iter()
-                .any(|ix| ix.unique || ix.primary)
+                .any(|ix| is_unique(parent, ix))
             {
                 return Err(if attach {
                     Error::new(
@@ -1833,7 +1925,7 @@ impl Ddl<'_, '_> {
         use crate::catalog::{Constraint, ConstraintKind, Index};
         // DefineIndex skips foreign partitions, which can't have a unique one.
         if part.is_foreign() {
-            if pix.unique || pix.primary {
+            if is_unique(parent, pix) {
                 return Err(Error::new(
                     code::WRONG_OBJECT_TYPE,
                     format!(
@@ -1848,6 +1940,7 @@ impl Ddl<'_, '_> {
             }
             return Ok(part);
         }
+        self.copyable_index(parent, pix)?;
         let pcon = parent
             .constraints
             .iter()
@@ -1864,16 +1957,21 @@ impl Ddl<'_, '_> {
                 && ix.method == pix.method
                 && ix.unique == pix.unique
                 && ix.nulls_not_distinct == pix.nulls_not_distinct
-                && ix.predicate == pix.predicate
+                && crate::catalog::same_defs(&ix.predicate, &pix.predicate)
                 && ix.include == include
                 && ix.columns.len() == columns.len()
                 && ix.columns.iter().zip(&columns).all(|(a, b)| {
-                    a.key == b.key
+                    a.key.same_as(&b.key)
                         && a.desc == b.desc
                         && a.nulls_first == b.nulls_first
                         && a.opclass == b.opclass
                         && a.collation == b.collation
                 })
+        };
+        // (CompareIndexInfo: an exclusion constraint's index goes under one with the same operators only.)
+        let ops = |c: Option<&Constraint>| match c.map(|c| &c.kind) {
+            Some(ConstraintKind::Exclusion { ops, .. }) => Some(ops.clone()),
+            _ => None,
         };
         let attaching = self.attaching;
         let existing = if attach {
@@ -1884,9 +1982,12 @@ impl Ddl<'_, '_> {
                     .find(|c| c.kind.index() == Some(ix.oid));
                 (ix.valid || !attaching)
                     && same(ix)
+                    && ops(con) == ops(pcon.as_ref())
                     && match (&pcon, con) {
+                        // (DefineIndex takes any constraint's, a UNIQUE one below a PRIMARY KEY too; ATTACH its own kind's.)
                         (Some(p), Some(c)) => {
-                            std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind)
+                            p.period.is_some() == c.period.is_some()
+                                && (!attaching || std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind) && p.period == c.period)
                         }
                         // (A plain index takes a constraint's one: DefineIndex only wants
                         // a constraint below a constraint.)
@@ -1931,19 +2032,16 @@ impl Ddl<'_, '_> {
             // (Of a partition made or attached, the parent's owner has the say.)
             if attach && !attaching {
                 self.require_schema_create(part.schema)?;
+                // (DefineIndex' check_not_in_use, which ALTER TABLE .. ADD CONSTRAINT turns off.)
+                if pcon.is_none() {
+                    self.not_in_use(part.oid, "CREATE INDEX", &part.name)?;
+                }
             }
             let primary = pix.primary;
             // DefineIndex on the partition: one primary key, and on a partitioned
             // partition, a unique or exclusion key covering its own partition key.
             if let Some(c) = &pcon {
-                let is_pk = matches!(c.kind, ConstraintKind::PrimaryKey { .. });
-                if is_pk
-                    && (part.pkey.is_some()
-                        || part
-                            .constraints
-                            .iter()
-                            .any(|k| matches!(k.kind, ConstraintKind::PrimaryKey { .. })))
-                {
+                if is_primary(c) && (part.pkey.is_some() || part.constraints.iter().any(is_primary)) {
                     return Err(Error::new(
                         code::INVALID_TABLE_DEFINITION,
                         format!(
@@ -1953,7 +2051,7 @@ impl Ddl<'_, '_> {
                     ));
                 }
             }
-            self.check_copied_partkey(&part, pix.unique, pcon.as_ref(), &columns)?;
+            self.check_copied_partkey(&part, &pix, pcon.as_ref(), &columns)?;
             let refs = index_name_parts(
                 &part,
                 &Index {
@@ -1970,9 +2068,8 @@ impl Ddl<'_, '_> {
                 {
                     crate::catalog::Catalog::object_name(&part.name, &[], "pkey")
                 }
-                Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
-                {
+                // (A UNIQUE .. WITHOUT OVERLAPS too: ChooseIndexName looks for operators first.)
+                Some(c) if matches!(c.kind, ConstraintKind::Exclusion { .. }) => {
                     crate::catalog::Catalog::object_name(&part.name, &refs, "excl")
                 }
                 Some(_) => crate::catalog::Catalog::object_name(&part.name, &refs, "key"),
@@ -2089,17 +2186,10 @@ impl Ddl<'_, '_> {
     /// operator class and collation) compared as the partition key compares it: else equal keys lie in two partitions.
     pub(super) fn check_unique_partkey(&self, t: &Table, cols: &[(usize, u32, Option<String>)], what: &str) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
-        let am = if key.strategy == PartStrategy::Hash { 405 } else { 403 };
-        let coll = |given: &Option<String>, i: usize| given.clone().or_else(|| t.columns[i].collation.clone()).unwrap_or_else(|| "default".into());
         let covers = |k: &crate::catalog::partition::PartKeyCol, i: usize, (c, class, given): &(usize, u32, Option<String>)| {
             let ty = &t.columns[i].ty;
-            // (By its name alone the oldest made class is meant: `btree_support_function`.)
-            let by = k.opclass.as_ref().map_or(0, |n| {
-                let made = self.cat.opclasses.values().find(|c| c.method == am && &c.name == n).map(|c| c.oid);
-                made.or_else(|| crate::catalog::system::OPCLASSES.iter().find(|c| c.1 == am && c.2 == n).map(|c| c.0)).unwrap_or(0)
-            });
-            let eq = self.class_equality(am, by, ty);
-            *c == i && (eq == 0 || eq == self.class_equality(403, *class, ty)) && (!ty.collatable() || coll(&k.collation, i) == coll(given, i))
+            let eq = self.partkey_equality(key, k, ty);
+            *c == i && (eq == 0 || eq == self.class_equality(403, *class, ty)) && same_collation(t, i, &k.collation, given)
         };
         for k in &key.cols {
             match k.col {
@@ -2113,8 +2203,7 @@ impl Ddl<'_, '_> {
                     )));
                 }
                 Some(i) if !cols.iter().any(|c| covers(k, i, c)) => {
-                    return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "unique constraint on partitioned table must include all partitioning columns")
-                        .detail(format!("{what} constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.", t.name, t.columns[i].name)));
+                    return Err(partkey_missing(t, i, what));
                 }
                 _ => {}
             }
@@ -2122,46 +2211,56 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// DefineIndex: an exclusion constraint on a partitioned table compares each partition
-    /// key column by its equality operator.
+    /// The operator the partition key column `k`, of type `ty`, is compared by for equality (0: none known).
+    fn partkey_equality(&self, key: &PartKey, k: &crate::catalog::partition::PartKeyCol, ty: &DataType) -> u32 {
+        let am = if key.strategy == PartStrategy::Hash { 405 } else { 403 };
+        // (By its name alone the oldest made class is meant: `btree_support_function`.)
+        let by = k.opclass.as_ref().map_or(0, |n| {
+            let made = self.cat.opclasses.values().find(|c| c.method == am && &c.name == n).map(|c| c.oid);
+            made.or_else(|| crate::catalog::system::OPCLASSES.iter().find(|c| c.1 == am && c.2 == n).map(|c| c.0)).unwrap_or(0)
+        });
+        self.class_equality(am, by, ty)
+    }
+
+    /// DefineIndex: an exclusion constraint (`what`: or a key WITHOUT OVERLAPS) on a partitioned table compares each
+    /// partition key column by the operator and under the collation that key has: a row and one it is in conflict with
+    /// lie in one partition. `ops`: each column's operator.
     pub(super) fn check_exclusion_partkey(
         &self,
         t: &Table,
         columns: &[crate::catalog::IndexColumn],
-        ops: &[String],
+        ops: &[crate::catalog::Def],
+        what: &str,
     ) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
         for k in &key.cols {
             let Some(i) = k.col else {
-                return self.check_unique_partkey(t, &[], "EXCLUDE");
+                return self.check_unique_partkey(t, &[], what);
             };
+            let ty = &t.columns[i].ty;
+            let eq = self.partkey_equality(key, k, ty);
             let mut found = false;
-            for (j, c) in columns.iter().enumerate() {
-                if !matches!(c.key, crate::catalog::IndexKey::Column(ci) if ci == i) {
+            for (c, op) in columns.iter().zip(ops) {
+                if !matches!(c.key, crate::catalog::IndexKey::Column(ci) if ci == i) || !same_collation(t, i, &k.collation, &c.collation) {
                     continue;
                 }
-                let op = ops.get(j).map_or("", String::as_str);
-                if op == "=" {
+                let name = op.operator();
+                // (Its own: the stored definition's, a user's or pg_catalog's.)
+                let by = match op.uses.operator().flatten() {
+                    Some(o) => o,
+                    None => crate::sql::func::oper_row(&name, &crate::sql::func::resolve_binop(&name, ty, ty)?.def).oid,
+                };
+                if by == eq || eq == 0 && name == "=" {
                     found = true;
                     break;
                 }
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "cannot match partition key to index on column \"{}\" using non-equal operator \"{op}\"",
-                        t.columns[i].name
-                    ),
+                    format!("cannot match partition key to index on column \"{}\" using non-equal operator \"{name}\"", t.columns[i].name),
                 ));
             }
             if !found {
-                return Err(Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    "unique constraint on partitioned table must include all partitioning columns",
-                )
-                .detail(format!(
-                    "EXCLUDE constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.",
-                    t.name, t.columns[i].name
-                )));
+                return Err(partkey_missing(t, i, what));
             }
         }
         Ok(())
@@ -2173,6 +2272,11 @@ impl Ddl<'_, '_> {
         parent: &crate::catalog::Index,
         cmd: &pb::PartitionCmd,
     ) -> Result<()> {
+        // (ATSimplePermissions: a partitioned table's index only.)
+        if self.cat.index_table(parent.table).is_none_or(|t| t.partkey.is_none()) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{}\"", parent.name))
+                .detail("This operation is not supported for indexes."));
+        }
         let rv = cmd.name.as_ref().unwrap();
         let child = match self.lookup(rv)? {
             Some(Relation::Index(child)) => child,
@@ -2211,14 +2315,20 @@ impl Ddl<'_, '_> {
             )
             .detail(detail)
         };
+        // (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE where it can't be a partition of it, not where it doesn't look like one.)
+        let unfit = |detail: String| {
+            let mut e = fail(detail);
+            e.code = code::OBJECT_NOT_IN_PREREQUISITE_STATE;
+            e
+        };
         if ct.partbound.is_none() || ct.inherits.first() != Some(&pt.oid) {
-            return Err(fail(format!(
+            return Err(unfit(format!(
                 "Index \"{}\" is not an index on any partition of table \"{}\".",
                 child.name, pt.name
             )));
         }
         if child.parent != 0 {
-            return Err(fail(format!(
+            return Err(unfit(format!(
                 "Index \"{}\" is already attached to another index.",
                 child.name
             )));
@@ -2231,24 +2341,28 @@ impl Ddl<'_, '_> {
             .collect();
         let same = child.method == parent.method
             && child.unique == parent.unique
-            && child.predicate == parent.predicate
+            && crate::catalog::same_defs(&child.predicate, &parent.predicate)
             && child.include == include
             && child.columns.len() == columns.len()
             && child.columns.iter().zip(&columns).all(|(a, b)| {
-                a.key == b.key
+                a.key.same_as(&b.key)
                     && a.desc == b.desc
                     && a.nulls_first == b.nulls_first
                     && a.opclass == b.opclass
                     && a.collation == b.collation
             });
-        // (CompareIndexInfo compares exclusion operators too.)
+        // (CompareIndexInfo compares exclusion operators too, and WITHOUT OVERLAPS, which refuses an empty range.)
         let excl = |t: &Table, ix: u32| {
             t.constraints.iter().find_map(|c| match &c.kind {
-                ConstraintKind::Exclusion { index, ops } if *index == ix => Some(ops.clone()),
+                ConstraintKind::Exclusion { index, ops } if *index == ix => Some((ops.clone(), c.period.is_some())),
                 _ => None,
             })
         };
-        let same = same && excl(&pt, parent.oid) == excl(&ct, child.oid);
+        let same = same
+            && match (excl(&pt, parent.oid), excl(&ct, child.oid)) {
+                (Some((a, p)), Some((b, q))) => p == q && a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_as(b)),
+                (a, b) => a.is_none() && b.is_none(),
+            };
         if !same {
             return Err(fail("The index definitions do not match.".into()));
         }
@@ -2267,7 +2381,7 @@ impl Ddl<'_, '_> {
             .find(|i| i.table == ct.oid && i.parent == parent.oid)
         {
             let _ = other;
-            return Err(fail(format!(
+            return Err(unfit(format!(
                 "Another index is already attached for partition \"{}\".",
                 ct.name
             )));
@@ -2356,6 +2470,9 @@ impl Ddl<'_, '_> {
         else {
             return Ok(());
         };
+        if part.is_foreign() {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, "foreign key constraints are not supported on foreign tables"));
+        }
         let ref_rel = |d: &Self, part: &Table| -> Result<Arc<Table>> {
             if *ref_table == part.oid {
                 Ok(Arc::new(part.clone()))
@@ -2459,25 +2576,30 @@ impl Ddl<'_, '_> {
                 c.parent = con.oid;
                 c.islocal = false;
                 c.inhcount = 1;
+                // Its action triggers go, the parent's key acts for it. Its check triggers stay the ones they were.
+                // (A key that isn't enforced has none.)
+                if c.enforced {
+                    if c.ri_check == 0 {
+                        c.ri_check = c.oid + 2;
+                    }
+                    keep_checks_enabled(c);
+                } else {
+                    c.ri_enabled.clear();
+                }
                 c.clone()
             }
             None => {
                 // (addFkConstraint: ChooseConstraintName(conname, NULL, ""), unique in the
                 // schema.)
                 let name = if part.constraints.iter().any(|c| c.name == con.name) {
-                    let schema = part.schema;
-                    crate::catalog::ObjectName::new(&con.name, None, "").choose(|n| {
-                        part.constraints.iter().any(|c| c.name == n)
-                            || self.cat.tables.values().any(|t| {
-                                t.schema == schema && t.constraints.iter().any(|c| c.name == n)
-                            })
-                    })
+                    crate::catalog::ObjectName::new(&con.name, None, "").choose(|n| self.constraint_named(part.schema, Some(part), n))
                 } else {
                     con.name.clone()
                 };
                 let mut c = con.clone();
                 c.oid = self.alloc_fk_oid(2);
                 c.ri_check = 0;
+                c.ri_enabled.clear();
                 c.name = name;
                 if let ConstraintKind::ForeignKey { columns, .. } = &mut c.kind {
                     // (The SET columns, as the partition numbers them.)
@@ -2492,7 +2614,8 @@ impl Ddl<'_, '_> {
                 c.islocal = false;
                 c.inhcount = 1;
                 c.from_parent = true;
-                if attach && part.partkey.is_none() && con.validated {
+                // (An attached table's rows are checked below a NOT VALID key too.)
+                if attach && part.partkey.is_none() && (con.validated || self.attaching_rows && con.enforced) {
                     let rt = if *ref_table == part.oid {
                         Arc::new(part.clone())
                     } else {
@@ -2665,6 +2788,7 @@ impl Ddl<'_, '_> {
         let mut d = con.clone();
         d.oid = self.alloc_fk_oid(2);
         d.ri_check = 0;
+        d.ri_enabled.clear();
         d.name = name;
         if let ConstraintKind::ForeignKey {
             ref_table,
@@ -2711,8 +2835,13 @@ impl Ddl<'_, '_> {
             {
                 continue;
             }
+            let mut ft = ft;
             if ft.oid != parent.oid {
                 self.note_lock(ft.oid, super::table::lockmode::SHARE)?;
+                // (As it is now: who held it may have changed its columns or turned row security on.)
+                if let Some(now) = self.ctx.catalog().tables.get(&ft.oid) {
+                    ft = now.clone();
+                }
             }
             self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
             self.fk_ref_detach_one(part, &ft, &con)?;
@@ -2750,77 +2879,43 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// One referencing foreign key's check for `fk_ref_detach_check`.
+    /// One referencing foreign key's check for `fk_ref_detach_check` (RI_PartitionRemove_Check): it compares as the key does.
     fn fk_ref_detach_one(&mut self, part: &Table, ft: &Arc<Table>, con: &Constraint) -> Result<()> {
-        {
-            let ConstraintKind::ForeignKey {
-                columns,
-                ref_columns,
-                ..
-            } = &con.kind
-            else {
-                return Ok(());
-            };
-            let referenced: Vec<Vec<Value>> = self
-                .tree_rows(part)?
-                .into_iter()
-                .map(|r| ref_columns.iter().map(|c| r[*c].clone()).collect())
-                .collect();
-            if !referenced.is_empty() {
-                let refs: Vec<Vec<Value>> = self
-                    .tree_rows(ft)?
-                    .into_iter()
-                    .map(|r| columns.iter().map(|c| r[*c].clone()).collect())
-                    .collect();
-                for key in &referenced {
-                    if key.iter().any(Value::is_null) {
-                        continue;
-                    }
-                    if refs.iter().any(|r| {
-                        r.iter()
-                            .zip(key)
-                            .all(|(a, b)| !a.is_null() && a.cmp_total(b) == Ordering::Equal)
-                    }) {
-                        let names: Vec<&str> = ref_columns
-                            .iter()
-                            .map(|c| part.columns[*c].name.as_str())
-                            .collect();
-                        let shown: Vec<String> = key
-                            .iter()
-                            .zip(ref_columns)
-                            .map(|(v, c)| {
-                                crate::types::text::format_value(
-                                    v,
-                                    &part.columns[*c].ty,
-                                    self.ctx.fmt(),
-                                )
-                            })
-                            .collect();
-                        return Err(Error::new(
-                            code::FOREIGN_KEY_VIOLATION,
-                            format!(
-                                "removing partition \"{}\" violates foreign key constraint \"{}\"",
-                                part.name, con.name
-                            ),
-                        )
-                        .detail(format!(
-                            "Key ({})=({}) is still referenced from table \"{}\".",
-                            names.join(", "),
-                            shown.join(", "),
-                            ft.name
-                        ))
-                        .table(self.cat.schema_name(ft.schema), &ft.name)
-                        .constraint(&con.name));
-                    }
+        let ConstraintKind::ForeignKey { columns, .. } = &con.kind else { return Ok(()) };
+        let Some(part) = self.cat.tables.get(&part.oid).cloned() else { return Ok(()) };
+        // The newest committed rows, whatever the transaction's snapshot sees.
+        let refs = self.tree_rows_at(ft, true)?;
+        let mut found = None;
+        if con.is_period() {
+            found = crate::exec::dml::refers_to_period(&part, &self.tree_rows_at(&part, true)?, ft, &refs, con, self.ctx)?;
+        } else {
+            for r in &refs {
+                self.ctx.txn.borrow().check_cancel()?;
+                let vals: Vec<Value> = columns.iter().map(|c| r[*c].clone()).collect();
+                if crate::exec::dml::refers_into(&part, ft, con, &vals, self.ctx)? {
+                    found = Some(r.clone());
+                    break;
                 }
             }
         }
-        Ok(())
+        let Some(row) = found else { return Ok(()) };
+        let names: Vec<&str> = columns.iter().map(|c| ft.columns[*c].name.as_str()).collect();
+        let shown: Vec<String> = columns.iter().map(|c| crate::types::text::format_value(&row[*c], &ft.columns[*c].ty, self.ctx.fmt())).collect();
+        Err(Error::new(
+            code::FOREIGN_KEY_VIOLATION,
+            format!("removing partition \"{}\" violates foreign key constraint \"{}\"", part.name, con.name),
+        )
+        .detail(match crate::exec::dml::ri_row_visible(ft, columns, &row, self.ctx) {
+            true => format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), shown.join(", "), ft.name),
+            false => format!("Key is still referenced from table \"{}\".", ft.name),
+        })
+        .table(self.cat.schema_name(ft.schema), &ft.name)
+        .constraint(&con.name))
     }
 }
 
 /// `<name>_<i>`, cut to fit a name.
-fn derived_name(base: &str, i: usize) -> String {
+pub(super) fn derived_name(base: &str, i: usize) -> String {
     let suffix = format!("_{i}");
     let mut b = base.to_string();
     while b.len() + suffix.len() > 63 {
@@ -2830,7 +2925,7 @@ fn derived_name(base: &str, i: usize) -> String {
 }
 
 /// Remove the constraints derived (on the same table) from constraint `oid`, transitively.
-fn drop_constraint_family(t: &mut Table, oid: u32) {
+pub(super) fn drop_constraint_family(t: &mut Table, oid: u32) {
     let mut gone = vec![oid];
     loop {
         let more: Vec<u32> = t

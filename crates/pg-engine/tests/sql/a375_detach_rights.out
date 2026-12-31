@@ -1,0 +1,127 @@
+> create role a375dq_o
+-- CREATE ROLE
+
+> create role a375dq_x
+-- CREATE ROLE
+
+> create table a375dq (a int, b int, primary key (a, b)) partition by list (a)
+-- CREATE TABLE
+
+> create table a375dq1 partition of a375dq for values in (1)
+-- CREATE TABLE
+
+> create table a375dq2 partition of a375dq for values in (2)
+-- CREATE TABLE
+
+> create table a375dq3 partition of a375dq for values in (3)
+-- CREATE TABLE
+
+> create table a375dq_f (id int, a int, b int, note text, foreign key (a, b) references a375dq) partition by list (id)
+-- CREATE TABLE
+
+> create table a375dq_f1 partition of a375dq_f default
+-- CREATE TABLE
+
+> insert into a375dq values (1, 10), (2, 20), (3, 30)
+-- INSERT 0 3
+
+> insert into a375dq_f values (1, 1, 10, 'secret')
+-- INSERT 0 1
+
+> alter table a375dq owner to a375dq_o
+-- ALTER TABLE
+
+> alter table a375dq1 owner to a375dq_o
+-- ALTER TABLE
+
+> alter table a375dq2 owner to a375dq_o
+-- ALTER TABLE
+
+> alter table a375dq3 owner to a375dq_o
+-- ALTER TABLE
+
+> create function a375dq_d(p text) returns text language plpgsql as $$ declare d text; begin execute 'alter table a375dq detach partition ' || p; return 'detached'; exception when others then get stacked diagnostics d = pg_exception_detail; return concat_ws(' | ', sqlstate, sqlerrm, d); end $$
+-- CREATE FUNCTION
+
+> grant select (a) on a375dq_f to a375dq_o
+-- GRANT
+
+> grant select (b) on a375dq_f to a375dq_o
+-- GRANT
+
+> set role a375dq_o
+-- SET
+
+> select a375dq_d('a375dq1')
+a375dq_d:text
+23503 | removing partition "a375dq1" violates foreign key constraint "a375dq_f_a_b_fkey_1" | Key (a, b)=(1, 10) is still referenced from table "a375dq_f".
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> select a375dq_d('a375dq2')
+a375dq_d:text
+detached
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> reset role
+-- RESET
+
+> revoke all on a375dq_f from a375dq_o
+-- REVOKE
+
+> revoke select (a, b, note) on a375dq_f from a375dq_o
+-- REVOKE
+
+> grant select on a375dq_f to a375dq_x
+-- GRANT
+
+> grant a375dq_x to a375dq_o
+-- GRANT ROLE
+
+> set role a375dq_o
+-- SET
+
+> select a375dq_d('a375dq1')
+a375dq_d:text
+23503 | removing partition "a375dq1" violates foreign key constraint "a375dq_f_a_b_fkey_1" | Key (a, b)=(1, 10) is still referenced from table "a375dq_f".
+-- SELECT 1
+
+> select a375dq_d('a375dq2')
+a375dq_d:text
+detached
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create policy a375dq_y on a375dq_f using (note = 'secret')
+-- CREATE POLICY
+
+> alter table a375dq_f enable row level security
+-- ALTER TABLE
+
+> set role a375dq_o
+-- SET
+
+> select a375dq_d('a375dq1')
+a375dq_d:text
+23503 | removing partition "a375dq1" violates foreign key constraint "a375dq_f_a_b_fkey_1" | Key (a, b)=(1, 10) is still referenced from table "a375dq_f".
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> drop table a375dq, a375dq_f, a375dq2 cascade
+-- DROP TABLE
+
+> drop function a375dq_d
+-- DROP FUNCTION
+
+> drop role a375dq_o, a375dq_x
+-- DROP ROLE
+

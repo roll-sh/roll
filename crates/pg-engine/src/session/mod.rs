@@ -32,6 +32,7 @@ use ddl::temp::TempDrop;
 use crate::error::{Error, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
 use crate::sql::binder::ast::inner;
+use crate::sql::binder::perms::Rounds;
 use crate::sql::binder::{Binder, BoundQuery};
 use crate::sql::plan::{OutCol, Plan};
 use crate::txn::{Isolation, Txn};
@@ -159,8 +160,8 @@ struct PlanUses {
     /// domain (named by the Parse message, or the type a cast gave it).
     param_oids: Vec<(usize, u32)>,
     /// The result row a Parse described (CompleteCachedPlan's fixed_result): a later binding
-    /// (after DDL) must give the same names and types.
-    fixed_result: Option<Vec<(String, u32, i32)>>,
+    /// (after DDL) must give the same names, types and collations.
+    fixed_result: Option<ResultRow>,
     /// A query made by a Parse message: the types it gave (`litplan::ParamPlans`' key).
     parse_oids: Option<Box<[u32]>>,
     /// Its binding, as the Parse found it (sizes read then), is its custom plan
@@ -234,15 +235,36 @@ pub(crate) fn result_types(cols: &[OutCol]) -> Vec<ResultType> {
     cols.iter().map(|c| (c.ty.clone(), c.domain)).collect()
 }
 
-fn result_row(cols: &[OutCol]) -> Vec<(String, u32, i32)> {
-    cols.iter()
-        .map(|c| (c.name.clone(), c.type_oid(), c.ty.typmod()))
-        .collect()
+/// The row a prepared statement was found to return, as a tuple descriptor has it (equalRowTypes).
+#[derive(Clone)]
+pub(crate) struct ResultRow {
+    cols: Vec<ResultCol>,
+    /// The catalog's version it was found under.
+    version: u64,
 }
 
-/// Whether `cols` are the result row `fixed` (`result_row`) describes.
-fn is_result_row(fixed: &[(String, u32, i32)], cols: &[OutCol]) -> bool {
-    fixed.len() == cols.len() && fixed.iter().zip(cols).all(|((n, t, m), c)| *n == c.name && *t == c.type_oid() && *m == c.ty.typmod())
+#[derive(Clone)]
+struct ResultCol {
+    name: String,
+    ty: u32,
+    typmod: i32,
+    /// The table the column is one of (0: of none), and its collation (0: a type without).
+    table: u32,
+    collation: u32,
+}
+
+impl ResultRow {
+    fn of(cat: &crate::catalog::Catalog, cols: &[OutCol]) -> ResultRow {
+        let col = |c: &OutCol| ResultCol { name: c.name.clone(), ty: c.type_oid(), typmod: c.ty.typmod(), table: c.table, collation: c.collation_oid(cat) };
+        ResultRow { cols: cols.iter().map(col).collect(), version: cat.version }
+    }
+
+    /// Whether `cols`, bound over `cat`, are this row. (The same column's collation is only another by DDL.)
+    fn is(&self, cat: &crate::catalog::Catalog, cols: &[OutCol]) -> bool {
+        let collation = |a: &ResultCol, c: &OutCol| (cat.version == self.version && a.table == c.table) || a.collation == c.collation_oid(cat);
+        self.cols.len() == cols.len()
+            && self.cols.iter().zip(cols).all(|(a, c)| a.name == c.name && a.ty == c.type_oid() && a.typmod == c.ty.typmod() && collation(a, c))
+    }
 }
 
 impl Drop for Prepared {
@@ -548,6 +570,8 @@ pub struct Session {
     /// The statement's generic binding failed the last `describe` (an error planning would
     /// raise, which analysis doesn't): a Bind plans it then (`bind_inner`).
     generic_failed: bool,
+    /// How often a prepared statement's binding stayed over a change of the catalog.
+    passed_over: u64,
     /// The plan a portal's Bind made, for the `run_query` of its Execute.
     portal_plan: Option<Arc<BoundQuery>>,
     /// What a chain gave the block's transaction (isolation, read-only, deferrable), set
@@ -587,6 +611,8 @@ pub struct Session {
     /// (`Store::pin_slot`, `Xids::xmin_slot`), made once.
     pin_slot: Option<Arc<crate::storage::PinSlot>>,
     xmin_slot: Option<Arc<crate::txn::xids::XminSlot>>,
+    /// The catalog versions its transactions took back.
+    undone: Arc<crate::sql::binder::perms::Undone>,
     /// Time the tracked statement spent that pg_stat_statements doesn't count
     /// (`finish_txn_untimed`).
     pgss_untimed: std::time::Duration,
@@ -744,6 +770,7 @@ impl Session {
             exec_ended_txn: false,
             extended: false,
             generic_failed: false,
+            passed_over: 0,
             portal_plan: None,
             chain_base: None,
             top_aborted: false,
@@ -758,6 +785,7 @@ impl Session {
             fast_slot: None,
             pin_slot: None,
             xmin_slot: None,
+            undone: Default::default(),
             pgss_untimed: Default::default(),
             pgss_workers: 0,
             pgss_copy: None,
@@ -1020,6 +1048,7 @@ impl Session {
         let pins = self.pin_slot.get_or_insert_with(|| self.state.db.store.pin_slot()).clone();
         let xmins = self.xmin_slot.get_or_insert_with(|| self.state.db.xids().xmin_slot()).clone();
         let mut txn = self.state.db.begin_in(iso, ro, self.cancel.clone(), Some(pins), Some(xmins));
+        txn.undone = self.undone.clone();
         txn.lock_peer = Some(self.state.lock_owner);
         let (db, owner) = (&self.state.db, self.state.lock_owner);
         txn.use_fast_slot(self.fast_slot.get_or_insert_with(|| db.locks.fast_slot(owner)).clone());
@@ -1046,8 +1075,16 @@ impl Session {
         r
     }
 
+    /// Whether the client of this thread's connection was sent all there was for it, asked before its transaction commits or is
+    /// prepared: if not, it can't know what became of that, and the session is over.
+    fn all_was_sent() -> Result<()> {
+        crate::exec::client_end().filter(|e| e.unsent).map_or(Ok(()), |e| Err(e.error))
+    }
+
     /// End the current transaction.
     fn finish_txn(&mut self, commit: bool) -> Result<()> {
+        // (The last statement is over as deferred triggers run.)
+        self.state.uses([]);
         // (The rows a CLUSTER held for the commit, `Txn::RewriteView`.)
         if commit
             && self.txn.as_ref().is_some_and(|t| t.borrow().has_rewrite_views())
@@ -1107,10 +1144,10 @@ impl Session {
         // (What it raised couldn't be sent, and nothing looked since: the interrupt PostgreSQL takes at the send.)
         if commit
             && self.txn.is_some()
-            && let Some(end) = crate::exec::client_end().filter(|e| e.unsent)
+            && let Err(e) = Self::all_was_sent()
         {
             let _ = self.finish_txn(false);
-            return Err(end.error);
+            return Err(e);
         }
         // XACT_EVENT_PRE_COMMIT: postgres_fdw's remote transactions commit first (a failure
         // aborts the local one).
@@ -1349,6 +1386,14 @@ impl Session {
         f: impl FnOnce(&ExecCtx) -> Result<T>,
     ) -> Result<T> {
         self.with_ctx_path(params, None, f)
+    }
+
+    /// Run `f` as a statement in a transaction of its own (a walsender's row filters).
+    pub(crate) fn own_step<T>(&mut self, f: impl FnOnce(&ExecCtx) -> Result<T>) -> Result<T> {
+        self.ensure_txn();
+        let r = crate::stack::grow(|| self.with_ctx(&[], |ctx| ctx.statement(|| f(ctx))));
+        let end = self.finish_txn(r.is_ok());
+        r.and_then(|v| end.map(|_| v))
     }
 
     /// One change of a logical replication apply worker in its open transaction
@@ -1625,6 +1670,7 @@ impl Session {
     /// `execute`, timed by the call or message it is part of.
     pub(crate) fn execute_here(&mut self, p: &Arc<Prepared>) -> Result<Outcome> {
         self.waits_armed = false;
+        self.state.uses([]);
         self.execute_with(p, &[], 0)
     }
 
@@ -1901,6 +1947,10 @@ impl Session {
                 let Some(NodeEnum::ExecuteStmt(es)) = c.query.as_deref().and_then(inner) else {
                     unreachable!()
                 };
+                // (CreateTableAsRelExists comes before anything of the EXECUTE.)
+                if self.with_ctx(&[], |ctx| ddl::ctas_rel_exists(ctx, c))? {
+                    return done(QueryResult::command("CREATE TABLE AS"));
+                }
                 let (prep, values) = self.prepared_args(es)?;
                 if !prep.is_query()
                     || !matches!(prep.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_)))
@@ -2142,6 +2192,7 @@ impl Session {
             && *sp == path
             && *w == who
             && (!(b.procs.deferred || b.procs.ends) || self.defer_procs)
+            && !b.perms.bind_again()
         {
             return Ok(b.clone());
         }
@@ -2160,13 +2211,20 @@ impl Session {
         // (Planning ran PL/pgSQL calls and only objects its plan doesn't depend on changed
         // since, the search path resolving to the same schemas (SearchPathMatcher): PostgreSQL's
         // plan is still valid, its calls don't run again.)
+        if version != UNKEPT
+            && let Some(b) = self.passed_over(p, version, &path, who)
+        {
+            #[cfg(debug_assertions)]
+            self.check_passed_over(p, stmt, params, &b);
+            return Ok(b);
+        }
         let memo = if cursor {
             None
         } else {
             p.bound
                 .lock()
                 .as_ref()
-                .filter(|(.., w, _)| *w == who)
+                .filter(|(.., w, b)| *w == who && !b.perms.bind_again())
                 .and_then(|(_, sp, _, b)| Some((sp.clone(), b.procs.calls.clone()?)))
         };
         let memo = memo.and_then(|(sp, c)| {
@@ -2194,7 +2252,7 @@ impl Session {
         });
         let keep_unplanned = self.infer_params && !cursor;
         let defer_procs = self.defer_procs;
-        let (b, unplanned) = self.with_ctx_path(params, Some(path.clone()), |ctx| {
+        let (bound, named) = crate::catalog::planepoch::naming(|| self.with_ctx_path(params, Some(path.clone()), |ctx| {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
@@ -2225,7 +2283,8 @@ impl Session {
                 bq.procs.ends |= waited.end;
                 (bq, u)
             })
-        })?;
+        }));
+        let (b, unplanned) = bound?;
         // (An analysis only, its calls left for planning: the values still valid go with it
         // to the planning that follows.)
         let mut b = b;
@@ -2235,7 +2294,7 @@ impl Session {
         // (A Parse's binding: `litplan::ParamPlans` may plan its analysis again.)
         self.last_unplanned = unplanned;
         if let Some(fixed) = &p.plans.lock().fixed_result
-            && !is_result_row(fixed, &b.cols)
+            && !fixed.is(&self.visible_catalog(), &b.cols)
         {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -2256,9 +2315,73 @@ impl Session {
             });
         }
         if version != UNKEPT {
+            // (A simple query's names are looked up each time: its plan is kept by the version.)
+            if p.lit.is_none()
+                && let Some(r) = self.txn.as_ref().unwrap().borrow().with_catalog(|cat| {
+                    (cat.version == version).then(|| plandeps::Reads::of(cat, &b, named)).flatten()
+                })
+            {
+                let _ = b.reads.set(Arc::new(r));
+            }
             *p.bound.lock() = Some((version, path, who, b.clone()));
         }
         Ok(b)
+    }
+
+    /// The binding of `p`, if what others changed in the catalog since is none of what it reads
+    /// (`plandeps::Reads`): it is the catalog's of `version` then.
+    #[inline(never)]
+    fn passed_over(&mut self, p: &Prepared, version: u64, path: &crate::catalog::names::RawPath, who: (u32, bool)) -> Option<Arc<BoundQuery>> {
+        let mut slot = p.bound.lock();
+        let (v, .., b) = slot.as_mut().filter(|(_, sp, w, b)| sp == path && *w == who && !b.procs.deferred && !b.procs.ends)?;
+        let reads = b.reads.get()?.downcast_ref::<plandeps::Reads>()?;
+        let txn = self.txn.as_ref()?.borrow();
+        // (`env_stands`: not over changes of its own.)
+        let bound = txn.bound(version);
+        if bound.own || !txn.with_catalog(|cat| cat.version == version && reads.hold(cat)) {
+            return None;
+        }
+        *v = version;
+        b.perms.bound_over(bound);
+        drop(txn);
+        let b = b.clone();
+        drop(slot);
+        self.passed_over += 1;
+        Some(b)
+    }
+
+    /// How often a prepared statement's binding stayed over a change of the catalog.
+    pub fn passed_over_uses(&self) -> u64 {
+        self.passed_over
+    }
+
+    /// Debug builds: binding `p` again reads what `b`, passed over, does.
+    #[cfg(debug_assertions)]
+    fn check_passed_over(&mut self, p: &Prepared, stmt: &Node, params: &[Value], b: &BoundQuery) {
+        let (types, path) = (p.param_types.clone(), self.state.shared_search_path());
+        let (no_params, domains) = (!self.infer_params && params.is_empty() && types.is_empty(), p.plans.lock().param_oids.clone());
+        let version = self.txn.as_ref().unwrap().borrow().catalog_version();
+        let notices = self.notices.len();
+        let own = crate::exec::collected_notices(|| {
+            crate::sql::literals::uncounted(|| {
+                self.with_ctx_path(params, Some(path), |ctx| {
+                    let mut b = Binder::new(ctx, types);
+                    (b.no_params, b.param_domains) = (no_params, domains);
+                    b.bind_statement(stmt)
+                })
+            })
+        });
+        self.notices.truncate(notices);
+        if self.txn.as_ref().unwrap().borrow().catalog_version() != version {
+            return;
+        }
+        let of = |b: &BoundQuery| {
+            let mut l: Vec<_> = b.perms.locks[..b.perms.named_locks].iter().map(|l| (l.0, l.1.name())).collect();
+            l.sort_unstable();
+            (l, b.perms.funcs.clone(), format!("{:?}", b.cols))
+        };
+        let own = own.unwrap_or_else(|e| panic!("a plan of {:?} passed over DDL that breaks it: {e:?}", p.sql));
+        assert_eq!(of(&own), of(b), "a plan of {:?} passed over DDL that changes it", p.sql);
     }
 
     /// A statement being prepared (PREPARE, a Parse message) whose planned binding failed
@@ -2306,7 +2429,7 @@ impl Session {
             None => Arc::new(self.bound_custom_afresh(p, stmt, params)?),
         };
         if let Some(fixed) = &p.plans.lock().fixed_result
-            && !is_result_row(fixed, &b.cols)
+            && !fixed.is(&self.visible_catalog(), &b.cols)
         {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -2509,9 +2632,21 @@ impl Session {
     /// in the total, five plans' average was six plans' costs over five, a fifth more, and a
     /// generic plan up to that much dearer than the custom ones was taken from the sixth
     /// execution on, where PostgreSQL goes on making custom plans (agent 361).
-    fn planned_again(&mut self, p: &Prepared, stmt: &Node, params: &[Value]) -> Result<Arc<BoundQuery>> {
+    /// (`rounds`: how often it was, `Rounds::again`.)
+    fn planned_again(&mut self, p: &Prepared, stmt: &Node, params: &[Value], rounds: &mut Rounds) -> Result<Arc<BoundQuery>> {
         Self::uncounted_plan(p);
+        self.bound_round(p, params, rounds)?;
         Ok(self.planned(p, stmt, params)?.0)
+    }
+
+    /// Statement `p` is bound once more, the same execution's: from its text, if what is kept for it didn't fit this
+    /// catalog before.
+    fn bound_round(&mut self, p: &Prepared, params: &[Value], rounds: &mut Rounds) -> Result<()> {
+        if self.with_ctx(params, |ctx| rounds.again(ctx))? {
+            *p.bound.lock() = None;
+            self.forget_plans(p);
+        }
+        Ok(())
     }
 
     /// The execution's latest plan isn't counted after all (`planned_again`).
@@ -2543,7 +2678,7 @@ impl Session {
             custom = c;
             Ok(bq)
         };
-        let bq = self.locked_plan(params, bind, |_, _| Ok(()))?;
+        let bq = self.locked_plan(p, params, bind, |_, _| Ok(()))?;
         Ok((bq, custom))
     }
 
@@ -2554,10 +2689,12 @@ impl Session {
     /// `named`: what is refused once that is locked, not after a wait for the rest.
     pub(super) fn locked_plan(
         &mut self,
+        p: &Prepared,
         params: &[Value],
         mut bind: impl FnMut(&mut Self) -> Result<Arc<BoundQuery>>,
         named: impl Fn(&Self, &BoundQuery) -> Result<()>,
     ) -> Result<Arc<BoundQuery>> {
+        let mut rounds = Rounds::default();
         loop {
             let bq = bind(self)?;
             if self.utility_snapshot.is_none() {
@@ -2568,6 +2705,7 @@ impl Session {
             if self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
                 return Ok(bq);
             }
+            self.bound_round(p, params, &mut rounds)?;
         }
     }
 
@@ -2664,7 +2802,10 @@ impl Session {
                     #[cfg(debug_assertions)]
                     {
                         let own = crate::sql::literals::uncounted(|| self.planned(p, own(p)?, params))?.0;
-                        assert!(litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1) || self.lit_env() != env, "kept plan of {:?}", p.sql);
+                        // (Nor its tables' sizes, which another session's VACUUM or INSERT changes: it is kept still.)
+                        let same = litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1) || self.lit_env() != env;
+                        let stays = |s: &mut Self| s.lit_plan_for(p, params).is_some_and(|k| Arc::ptr_eq(&k.0, &kept.0));
+                        assert!(same || !stays(self), "kept plan of {:?}: {:?}, planned now: {:?}", p.sql, kept.0.plan, own.plan);
                     }
                     kept
                 }
@@ -2703,10 +2844,11 @@ impl Session {
         let mut locked_at = None;
         let given = params;
         let mut fused = true;
+        let mut rounds = Rounds::default();
         let (r, streams, sink, suspended, made, sent, parallel, workers, ae, ae_plan, ran, keyed) = loop {
             if !fused {
                 while !self.with_ctx(given, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
-                    bq = self.planned_again(p, own(p)?, given)?;
+                    bq = self.planned_again(p, own(p)?, given, &mut rounds)?;
                     lit_vals.clear();
                 }
                 if timed {
@@ -2849,7 +2991,7 @@ impl Session {
                 if streams {
                     self.row_sink = sink;
                 }
-                bq = self.planned_again(p, own(p)?, given)?;
+                bq = self.planned_again(p, own(p)?, given, &mut rounds)?;
                 lit_vals.clear();
                 fused = false;
                 continue;
@@ -3036,7 +3178,7 @@ impl Session {
             p.param_types = self.with_ctx(&[], |ctx| {
                 Binder::new(ctx, types).bind_statement(&q).map(|b| b.params)
             })?;
-            p.plans.lock().fixed_result = Some(result_row(&[]));
+            p.plans.lock().fixed_result = Some(ResultRow::of(&self.visible_catalog(), &[]));
         } else if p.is_query()
             && let Some((parsed, version, path, who, custom)) = self.param_parsed(sql, param_oids)
         {
@@ -3049,9 +3191,13 @@ impl Session {
                 self.infer_params = false;
                 *p.bound.lock() = None;
                 let own = own.expect("a kept Parse binding binds again");
+                // (A call that planning ran, or left to run, is in it as the value it gave or as it stands.)
+                let ran = |b: &BoundQuery| b.procs.calls.is_some() || b.procs.deferred || b.procs.folded || b.procs.ends;
                 assert!(
-                    litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_reads_same(sql, param_oids),
-                    "kept Parse binding of {sql:?}"
+                    ran(&own) || ran(&parsed.bq) || litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_reads_same(sql, param_oids),
+                    "kept Parse binding of {sql:?}: {:?}, bound now: {:?}",
+                    parsed.bq.plan,
+                    own.plan
                 );
                 assert_eq!(own.params, parsed.param_types, "parameter types of {sql:?}");
             }
@@ -3103,14 +3249,14 @@ impl Session {
                     plans.param_oids = oids;
                     plans.proc_deferred = b.procs.deferred || b.procs.ends;
                     plans.procs = b.procs.deferred || b.procs.folded;
-                    plans.fixed_result = Some(result_row(&b.cols));
+                    plans.fixed_result = Some(ResultRow::of(&self.visible_catalog(), &b.cols));
                     drop(plans);
                     b.params.clone()
                 }
                 Err(e) => {
                     let (params, cols) = self.analyzed_params(&stmt, &p.param_types, e)?;
                     if !cols.is_empty() {
-                        p.plans.lock().fixed_result = Some(result_row(&cols));
+                        p.plans.lock().fixed_result = Some(ResultRow::of(&self.visible_catalog(), &cols));
                     }
                     params
                 }
@@ -3661,6 +3807,7 @@ impl Session {
         let api = self.api_starts();
         self.waits_armed = false;
         self.extended = true;
+        self.state.uses([]);
         let r = crate::stack::grow(|| self.execute_portal_here(portal, max_rows));
         self.api_ends(api);
         r
@@ -4732,6 +4879,7 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
             format!("cannot {what} while a subtransaction is active"),
         ));
     }
+    ctx.sess.uses_nothing();
     if commit {
         crate::session::ddl::apply_rewrite_views(ctx, None)?;
     }

@@ -277,6 +277,26 @@ pub struct ClassInfo {
     pub keytype: u32,
 }
 
+/// What an index's keys are made of (`Catalog::class_keys`): the values as their type compares them, under the column's collation; their
+/// bytes, whatever the collation; or a bpchar's without its trailing spaces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassKeys {
+    Type,
+    Bytes,
+    Trimmed,
+}
+
+/// Whether built-in function `f` is what a type's own btree class compares by (`bttextcmp`, `btnamecmp`, `btarraycmp` ..): FUNCTION 1 of a built-in
+/// family other than the pattern classes' and record_image_ops'.
+fn compares_a_type(f: u32) -> bool {
+    static OWN: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    let own = || {
+        let btree = |m: &&MemberInfo| m.number == 1 && m.left == m.right && super::system::OPCLASSES.iter().any(|c| c.1 == 403 && c.3 == m.family) && !matches!(m.family, 2095 | 2097 | 3194);
+        builtin_members(true).0.iter().filter(btree).map(|m| m.object).collect()
+    };
+    OWN.get_or_init(own).contains(&f)
+}
+
 /// A member of an operator family as pg_amop / pg_amproc have it.
 #[derive(Clone, Debug)]
 pub struct MemberInfo {
@@ -619,6 +639,17 @@ impl Catalog {
             .map_or(0, |m| m.1)
     }
 
+    /// Whether an index of operator family `family` is searched by operator `op`: a pg_amop row of it for search, not for ordering.
+    pub fn opfamily_searches(&self, family: u32, op: u32) -> bool {
+        // (oid, amopfamily, amopopr)
+        static BUILTIN: std::sync::OnceLock<Vec<(u32, u32, u32)>> = std::sync::OnceLock::new();
+        let builtin = BUILTIN.get_or_init(|| {
+            rows(SysTable::PgAmop).iter().filter(|r| oid_at(r, 8) == 0).map(|r| (oid_at(r, 0), oid_at(r, 1), oid_at(r, 6))).collect()
+        });
+        self.opmembers.values().any(|m| (m.family, m.object, m.func, m.sortfamily) == (family, op, false, 0))
+            || builtin.iter().any(|(oid, f, o)| (*f, *o) == (family, op) && !self.opmembers_removed.contains(oid))
+    }
+
     /// A member by its pg_amop (`func` false) or pg_amproc oid.
     pub fn opmember_info(&self, func: bool, oid: u32) -> Option<MemberInfo> {
         if let Some(m) = self.opmembers.get(&oid).filter(|m| m.func == func) {
@@ -679,6 +710,7 @@ impl Catalog {
         parts: &[String],
         search_path: &super::names::SearchPath,
     ) -> Result<Option<ClassInfo>> {
+        super::seal::by_name("operator class", parts.last().map_or("", String::as_str));
         let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.opclasses_all();
         let find = |s: u32| {
@@ -726,6 +758,65 @@ impl Catalog {
                 .values()
                 .any(|c| c.method == 405 && c.default && c.intype == oid)
         })
+    }
+
+    /// Whether `op` is the "<" or ">" of `ty`'s default btree operator class: what ORDER BY takes by itself.
+    pub fn is_default_order(&self, op: u32, ty: &crate::types::DataType) -> bool {
+        let Some(class) = self.opclass_info(self.default_opclass(403, ty)) else { return false };
+        (self.opmembers_all(false).iter())
+            .any(|m| (m.object, m.family, m.left, m.right) == (op, class.family, class.intype, class.intype) && matches!(m.number, 1 | 5))
+    }
+
+    /// The operator `op` an exclusion constraint has on an index column of type `ty` and operator class
+    /// `opclass` (0: the type's default) of access method `method`, where it is an extension's or a
+    /// user's: of the class's family, else the one over an extension's type itself (a constraint
+    /// made before its class was asked for the operator). None: pg_catalog's.
+    pub fn exclusion_operator(&self, method: &str, opclass: u32, ty: &crate::types::DataType, op: &str) -> Option<std::sync::Arc<super::Operator>> {
+        let named = |o: &&std::sync::Arc<super::Operator>| o.name == op && o.left.as_ref().is_some_and(|l| l.same_base(&o.right));
+        let class = self.key_opclass(method, opclass, ty);
+        let ops = || {
+            self.opmembers
+                .values()
+                .filter(|m| class.is_some_and(|c| m.family == c.family) && !m.func)
+                .filter_map(|m| self.operators.get(&m.object))
+                .filter(named)
+        };
+        ops()
+            .find(|o| o.right.same_base(ty))
+            .or_else(|| ops().find(|o| class.is_some_and(|c| o.right.oid() == c.intype)))
+            .or_else(|| self.type_operator(ty, op))
+            .cloned()
+    }
+
+    /// Whether an operator class for type `intype` takes a key of type `ty` (IsBinaryCoercible): the type itself, or
+    /// one that is cast to it without a function (citext to text).
+    pub fn class_accepts(&self, intype: u32, ty: &crate::types::DataType) -> bool {
+        let oid = super::system::type_oid(self, ty);
+        super::system::opclass_accepts(intype, ty)
+            || oid == intype
+            || matches!(ty, crate::types::DataType::Base(_))
+                && self.casts_all().iter().any(|k| k.source == oid && k.target == intype && k.method == 'b' && k.context == 'i')
+    }
+
+    /// Whether an index's keys are one for two values its exclusion constraint's `=` (`exclusion_operator`) finds equal, as
+    /// far as the operator goes: it is pg_catalog's or the type's own, not one a made operator class brings (`5 = -5`).
+    pub fn equal_has_key(&self, method: &str, opclass: u32, ty: &crate::types::DataType) -> bool {
+        let own = self.type_operator(ty, "=").map(|o| o.oid);
+        self.exclusion_operator(method, opclass, ty, "=").is_none_or(|o| Some(o.oid) == own)
+    }
+
+    /// The operator class of an index column (0: its type's default) that an extension or a user made.
+    pub fn key_opclass(&self, method: &str, opclass: u32, ty: &crate::types::DataType) -> Option<&std::sync::Arc<OpClass>> {
+        let am = self.access_method_by_name(method).map_or_else(|| super::system::access_method_oid(method), |a| a.oid);
+        let class = if opclass != 0 { opclass } else { self.default_opclass(am, ty) };
+        self.opclasses.values().find(|c| c.oid == class)
+    }
+
+    /// The operator `op` over two of an extension's (or a user's) base type `ty` itself: the first made.
+    pub fn type_operator(&self, ty: &crate::types::DataType, op: &str) -> Option<&std::sync::Arc<super::Operator>> {
+        matches!(ty, crate::types::DataType::Base(_))
+            .then(|| self.operators.values().find(|o| o.name == op && o.right.same_base(ty) && o.left.as_ref().is_some_and(|l| l.same_base(ty))))
+            .flatten()
     }
 
     /// GetDefaultOpClass: the default operator class of access method `am` for a key of
@@ -811,6 +902,46 @@ impl Catalog {
         self.functions.contains_key(&m.object).then_some(m.object)
     }
 
+    /// Whether btree operator class `class` orders strings by their bytes, whatever its collation: a built-in pattern class, or a made one
+    /// whose comparison function is theirs. (What a made one is called says nothing: `my_pattern_ops`.)
+    pub fn class_is_bytewise(&self, class: u32) -> bool {
+        // (text_pattern_ops, varchar_pattern_ops, bpchar_pattern_ops; bttext_pattern_cmp, btbpchar_pattern_cmp.)
+        matches!(class, 4217..=4219)
+            || self.opclasses.get(&class).filter(|c| c.method == 403).is_some_and(|c| {
+                self.opmembers.values().any(|m| {
+                    m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype && matches!(m.object, 2166 | 2180)
+                })
+            })
+    }
+
+    /// `class_is_bytewise` of the operator class of range or list partition key column `k`.
+    pub fn partition_class_is_bytewise(&self, k: &super::partition::PartKeyCol) -> bool {
+        let Some(name) = &k.opclass else { return false };
+        match self.opclasses.values().find(|c| c.method == 403 && &c.name == name) {
+            Some(c) => self.class_is_bytewise(c.oid),
+            None => matches!(name.as_str(), "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops"),
+        }
+    }
+
+    /// The type's own operators that the operator class of range or list partition key column `k` has, by name, each with its
+    /// strategy there: in a class in reversed order `>` is the first. None: the type's default class, where a name says it. (A made
+    /// operator isn't among them.)
+    pub fn partition_class_operators(&self, t: &super::Table, k: usize) -> Option<Vec<(String, i16)>> {
+        let key = t.partkey.as_ref().filter(|p| p.strategy != super::PartStrategy::Hash)?;
+        let name = key.cols.get(k)?.opclass.as_ref()?;
+        if let Some(c) = self.opclasses.values().find(|c| c.method == 403 && &c.name == name) {
+            let of = |m: &MemberInfo| m.family == c.family && m.left == c.intype && m.right == c.intype && m.purpose == 's';
+            let shown = |m: &MemberInfo| Some((crate::session::ddl::operator::builtin_operator_name(m.object)?, m.number));
+            return Some(self.opmembers_all(false).into_iter().filter(of).filter_map(|m| shown(&m)).collect());
+        }
+        match name.as_str() {
+            // (Equality is the type's own; the rest are `~<~` and its kin.)
+            n if n.ends_with("_pattern_ops") => Some(vec![("=".into(), 3)]),
+            "record_image_ops" => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
     /// The comparison function (FUNCTION 1 for its input type) of made btree operator class `class`, when it is
     /// a made one in a language of users: values it finds equal needn't have the same index key. (An extension's in C
     /// is its type's order, or has keys of its own; one that names an internal function, as isn's do, is Postgres's.)
@@ -820,6 +951,35 @@ impl Catalog {
             m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
         })?;
         self.functions.get(&m.object).filter(|f| !matches!(f.language.as_str(), "c" | "internal")).map(|_| m.object)
+    }
+
+    /// The built-in comparison function behind made btree operator class `class`: one it names, or that of a user's LANGUAGE internal one.
+    pub fn builtin_order(&self, class: u32) -> Option<u32> {
+        let c = self.opclasses.get(&class).filter(|c| c.method == 403)?;
+        let m = self.opmembers.values().find(|m| {
+            m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
+        })?;
+        match self.functions.get(&m.object) {
+            Some(f) if f.language == "internal" => super::system::builtin_by_prosrc(f.body.trim()),
+            Some(_) => None,
+            None => Some(m.object),
+        }
+    }
+
+    /// How a btree index keys a column by operator class `class` (`binder::key_colls`). A made class is known by its comparison function.
+    pub fn class_keys(&self, class: u32) -> ClassKeys {
+        match class {
+            0 => ClassKeys::Type,
+            4217 | 4218 => ClassKeys::Bytes,
+            4219 => ClassKeys::Trimmed,
+            _ if !self.opclasses.values().any(|o| o.oid == class && !o.default) => ClassKeys::Type,
+            _ => match self.builtin_order(class) {
+                // (btbpchar_pattern_cmp.)
+                Some(2180) => ClassKeys::Trimmed,
+                Some(f) if compares_a_type(f) => ClassKeys::Type,
+                _ => ClassKeys::Bytes,
+            },
+        }
     }
 
     /// `made_order` of an index column of type `ty`. (A key made before its class was written down, on a type

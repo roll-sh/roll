@@ -25,10 +25,81 @@ impl Drop for Reset {
 
 /// `RETURN expr` (printed without indentation, as Postgres does) or `BEGIN ATOMIC … END`.
 pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> Option<String> {
+    let _looking = crate::sql::binder::look();
+    let stmts = crate::sql::parse::parse_body(f).ok()?;
+    let mut b = Binder::new(ctx, vec![]);
+    b.with_mode(crate::sql::binder::decisions::Mode::of_body(f), |b| Ok(body_text(b, ctx, f, &stmts))).0.ok()?
+}
+
+/// Bind each statement of a SQL-standard body.
+pub(crate) fn bind_body(b: &mut Binder, f: &Function) -> crate::Result<()> {
+    let args: Vec<Expr> = f.args.iter().map(|(_, t)| Expr::Const(crate::types::Value::Null, t.clone())).collect();
+    for raw in &crate::sql::parse::parse_body(f)? {
+        let Some(n) = raw.stmt.as_deref() else { continue };
+        let one = Function { body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(), body_at: crate::sql::parse::stmt_offset(&f.body, raw), config: Vec::new(), ..f.clone() };
+        // (As one that is running: a SECURITY DEFINER one isn't looked into where it is called.)
+        (b.body_here, b.sql_fn_statement) = (true, true);
+        match b.bind_written_body(&one, n, &args) {
+            // (What can't be done is an error of each call, not of what the names mean: ON CONFLICT on a table with rules.)
+            Err(e) if e.code == crate::error::code::FEATURE_NOT_SUPPORTED => {}
+            r => _ = r?,
+        }
+    }
+    Ok(())
+}
+
+/// `bind_every_way` of a SQL-standard body.
+pub(crate) fn body_every_way<'b, 'a>(
+    ctx: &'b ExecCtx<'a>,
+    cat: &Arc<crate::catalog::Catalog>,
+    f: &Function,
+    mode: crate::sql::binder::decisions::Mode,
+) -> crate::Result<crate::sql::binder::decisions::Mode> {
+    let stmts = crate::sql::parse::parse_body(f)?;
+    let args: Vec<Expr> = f.args.iter().map(|(_, t)| Expr::Const(crate::types::Value::Null, t.clone())).collect();
+    // (A statement alone, as `bind_user_body` binds it; its SET clauses don't hold while it is made.)
+    let alone = |raw: &pb::RawStmt| Function {
+        body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(),
+        body_at: crate::sql::parse::stmt_offset(&f.body, raw),
+        config: Vec::new(),
+        ..f.clone()
+    };
+    let each = |b: &mut Binder<'b, 'a>, set: &dyn Fn(&mut Binder<'b, 'a>)| -> crate::Result<()> {
+        let mut trouble = None;
+        for raw in &stmts {
+            let Some(n) = raw.stmt.as_deref() else { continue };
+            set(b);
+            b.body_here = true;
+            // (What only a call gets wrong is its own: a table's missing answer isn't.)
+            match b.bind_written_body(&alone(raw), n, &args) {
+                Err(e) if e.code == crate::error::code::INTERNAL_ERROR => return Err(e),
+                Err(e) => trouble = Some(e),
+                Ok(_) => {}
+            }
+        }
+        trouble.map_or(Ok(()), Err)
+    };
+    let ways: [&dyn Fn(&mut Binder<'b, 'a>) -> crate::Result<()>; 6] = [
+        &|b| each(b, &|_| {}),
+        &|b| each(b, &|b| b.sql_fn_statement = true),
+        &|b| each(b, &|b| b.unplanned = true),
+        &|b| each(b, &|b| (b.deparse, b.deps) = (true, Some(Vec::new()))),
+        &|b| {
+            body_text(b, ctx, f, &stmts);
+            Ok(())
+        },
+        &|b| {
+            crate::sql::nodetree::body_tree(b, f, &stmts);
+            Ok(())
+        },
+    ];
+    super::super::run_ways(ctx, cat, &ways, mode)
+}
+
+fn body_text<'b, 'a>(b: &mut Binder<'b, 'a>, ctx: &ExecCtx<'a>, f: &Function, stmts: &[pb::RawStmt]) -> Option<String> {
     let kind = f.sql_body?;
-    let stmts = crate::sql::parse::parse(&f.body).ok()?;
-    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
+    b.want_sys = stmts.iter().filter_map(|s| s.stmt.as_deref()).any(|n| crate::sql::binder::mentions_sys_column(n, Some(f.body.len())));
     b.level().barrier = true;
     // The body's level: its arguments are parameters, printed by name.
     let mut lvl = Level::new();
@@ -41,6 +112,7 @@ pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> O
         .map(|(i, (_, t))| Expr::Param(i, t.clone()))
         .collect();
     lvl.fn_args = Some(f.args.clone());
+    lvl.pl_vars = crate::sql::binder::param_domains(f);
     b.levels.push(lvl);
     b.fn_levels.push(1);
     let _reset = Reset;
@@ -50,7 +122,8 @@ pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> O
     )));
     RTABLES.set(0);
     let mut v = Views {
-        b: &mut b,
+        sys: b.want_sys,
+        b,
         ctx,
         pretty: false,
         wrap: 0,
@@ -60,7 +133,7 @@ pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> O
     if kind == 'r' {
         NO_INDENT.set(true);
         v.wrap = usize::MAX;
-        let [stmt] = stmts.as_slice() else {
+        let [stmt] = stmts else {
             return None;
         };
         let mut buf = String::new();
@@ -121,6 +194,14 @@ enum Source<'n> {
     Select(&'n pb::Node),
 }
 
+/// The joins of a FROM item, outside of its sub-selects.
+fn joins_in<'n>(n: &'n pb::Node, out: &mut Vec<&'n pb::JoinExpr>) {
+    if let Some(NodeEnum::JoinExpr(j)) = n.node.as_ref() {
+        out.push(j);
+        j.larg.iter().chain(&j.rarg).for_each(|n| joins_in(n, out));
+    }
+}
+
 impl Views<'_, '_, '_> {
     /// `RETURN expr` (kept as `SELECT expr`) at `indent`.
     fn return_stmt(&mut self, n: &pb::Node, buf: &mut String, indent: i32) -> Option<()> {
@@ -137,7 +218,7 @@ impl Views<'_, '_, '_> {
         let lvl = self.b.level();
         let saved = std::mem::take(&mut lvl.st);
         let e = self.b.in_clause(Clause::Select, |b| b.bind_expr(val)).ok();
-        let aggs = std::mem::replace(&mut self.b.level().st, saved).aggs;
+        let st = std::mem::replace(&mut self.b.level().st, saved);
         let e = e?;
         let e = if matches!(e.ty(), DataType::Unknown) {
             self.b.coerce_implicit(e, &DataType::Text).ok()?
@@ -146,9 +227,10 @@ impl Views<'_, '_, '_> {
         };
         let level = ViewLevel {
             outer: self.outer_names(),
+            srfs: st.srfs,
             ..ViewLevel::default()
         };
-        self.print(&level, indent, buf, &aggs, |d| {
+        self.print(&level, indent, buf, &st.aggs, |d| {
             if !NO_INDENT.get() {
                 d.buf.push(' ');
                 d.indent += STD;
@@ -168,6 +250,7 @@ impl Views<'_, '_, '_> {
             NodeEnum::MergeStmt(s) => s.with_clause.as_ref(),
             _ => return None,
         };
+        self.b.want_sys = self.sys;
         let lvl = self.b.level();
         let saved = (std::mem::take(&mut lvl.scope), std::mem::take(&mut lvl.st));
         let used = self.used.len();
@@ -227,8 +310,8 @@ impl Views<'_, '_, '_> {
     }
 
     /// The table a statement writes.
-    fn target_table(&self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
-        let oid = super::bound_relation(self.ctx, rv)?;
+    fn target_table(&mut self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
+        let oid = super::Nested::rel_named(self, rv)?;
         // (A view: a rule's action may write one.)
         (self.b.cat.tables.get(&oid).cloned())
             .or_else(|| self.b.cat.views.get(&oid).map(|v| v.as_table()))
@@ -308,13 +391,27 @@ impl Views<'_, '_, '_> {
                             continue;
                         }
                         NodeEnum::RowExpr(r) => {
-                            for k in 0..n {
+                            // (`ROW(x.*)` is as many values as it has columns. None: DEFAULT.)
+                            let mut values: Vec<Option<Expr>> = Vec::new();
+                            for v in &r.args {
+                                match v.node.as_ref()? {
+                                    NodeEnum::SetToDefault(_) => values.push(None),
+                                    _ => values.extend(self.b.in_clause(Clause::Other, |b| b.bind_values_item(v)).ok()?.into_iter().map(Some)),
+                                }
+                            }
+                            if values.len() != n {
+                                return None;
+                            }
+                            for (k, v) in values.into_iter().enumerate() {
                                 let Some(NodeEnum::ResTarget(rt)) = list.get(i + k)?.node.as_ref()
                                 else {
                                     return None;
                                 };
                                 let (name, indir, ty) = self.set_target(rt, t)?;
-                                let e = self.set_value(r.args.get(k)?, &ty, &name)?;
+                                let e = match v {
+                                    None => Expr::Default(ty),
+                                    Some(e) => self.b.coerce_assign(e, &ty, &name).ok()?,
+                                };
                                 out.push(SetItem::One(name, indir, e));
                             }
                             i += n;
@@ -342,12 +439,13 @@ impl Views<'_, '_, '_> {
         for n in &rt.indirection {
             match n.node.as_ref()? {
                 NodeEnum::AIndices(ix) => {
+                    let json = ty == DataType::Jsonb;
                     let mut bind = |n: Option<&pb::Node>| -> Option<Option<Expr>> {
                         match n {
                             None => Some(None),
                             Some(n) => {
                                 let e = self.b.bind_expr(n).ok()?;
-                                Some(Some(self.b.coerce_implicit(e, &DataType::Int4).ok()?))
+                                Some(Some(if json { self.b.jsonb_subscript(e, n).ok()? } else { self.b.coerce_implicit(e, &DataType::Int4).ok()? }))
                             }
                         }
                     };
@@ -362,8 +460,9 @@ impl Views<'_, '_, '_> {
                     let DataType::Row(fields) = &ty else {
                         return None;
                     };
-                    ty = fields.iter().find(|(n, _)| *n == f.sval)?.1.clone();
-                    out.push(Indir::Field(f.sval.clone()));
+                    let (name, t) = fields.fields.get(self.b.field_at(fields, &f.sval).ok()??)?.clone();
+                    ty = t;
+                    out.push(Indir::Field(name));
                 }
                 _ => return None,
             }
@@ -377,28 +476,9 @@ impl Views<'_, '_, '_> {
         self.b.coerce_assign(e, ty, name).ok()
     }
 
-    /// RETURNING's select list, bound over `scope`.
-    fn returning(
-        &mut self,
-        rc: &Option<pb::ReturningClause>,
-        scope: &Scope,
-    ) -> Option<Vec<(Expr, String, Option<String>)>> {
-        if rc.as_ref().is_some_and(|r| !r.options.is_empty()) {
-            return None;
-        }
-        let items = ast::returning(rc);
-        if items.is_empty() {
-            return Some(Vec::new());
-        }
-        let s = pb::SelectStmt {
-            target_list: items.to_vec(),
-            ..Default::default()
-        };
-        Some(self.bind_select(&s, scope, &Nest::Body)?.targets)
-    }
-
-    /// RETURNING of an UPDATE, DELETE or MERGE (`merge`): its items over `scope` plus the
-    /// target's old and new rows (as WITH names them), and MERGE_ACTION(); with how those
+    /// RETURNING of a statement (`merge`: a MERGE): its items over `scope` plus the
+    /// target's old and new rows (as WITH names them), and MERGE_ACTION(), which stand at `width`
+    /// and on, after all columns the statement has; with how those
     /// read (row position, shown name) and the WITH clause to show.
     /// The last item is the scope RETURNING was bound over, which its sublinks are bound
     /// over again when printed.
@@ -408,16 +488,18 @@ impl Views<'_, '_, '_> {
         rc: &Option<pb::ReturningClause>,
         scope: &Scope,
         t: &Arc<Table>,
-        merge: bool,
+        width: usize,
+        of: Returns,
     ) -> Option<(Vec<(Expr, String, Option<String>)>, Vec<(usize, String)>, String, Scope)> {
         let items = ast::returning(rc);
         if items.is_empty() {
             return Some((Vec::new(), Vec::new(), String::new(), self.b.scope().clone()));
         }
         let (mut old, mut new) = ("old".to_string(), "new".to_string());
-        // A default name taken already (a rule action's OLD / NEW) isn't RETURNING's.
+        // A default name taken already (a rule action's OLD / NEW) isn't RETURNING's. (An INSERT's sees neither.)
+        let merge = matches!(of, Returns::Merge);
         let taken = |b: &Binder, n: &str| {
-            b.levels
+            !matches!(of, Returns::Insert) && b.levels
                 .iter()
                 .any(|l| l.scope.rels.iter().any(|r| !r.anonymous && r.alias == n))
         };
@@ -441,17 +523,9 @@ impl Views<'_, '_, '_> {
         if new != "new" {
             with.push(format!("NEW AS {}", quote_ident(&new)));
         }
-        let width = scope
-            .rels
-            .iter()
-            .flat_map(|r| r.cols.iter())
-            .filter_map(|c| match c.expr {
-                Expr::Col(i, _) => Some(i + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let n = t.columns.len();
+        // (Each row with its system columns.)
+        let sys = crate::exec::scan::SYS_COLS;
+        let n = t.columns.len() + sys.len();
         let mut extra = Vec::new();
         // MERGE: the source's columns come first in `*` (its range table's order).
         let mut rels: Vec<crate::sql::binder::ScopeRel> = if merge {
@@ -482,6 +556,8 @@ impl Views<'_, '_, '_> {
                     ));
                 }
             }
+            r.sys_col = Some(at + t.columns.len());
+            extra.extend(sys.iter().enumerate().map(|(i, (c, _))| (at + t.columns.len() + i, format!("{}.{c}", quote_ident(&name)))));
             // (Not part of `*`, nor read unqualified.)
             r.qualified_only = true;
             rels.push(r);
@@ -562,22 +638,26 @@ impl Views<'_, '_, '_> {
                         let Some(NodeEnum::List(l)) = row.node.as_ref() else {
                             return None;
                         };
+                        // (`x.*` and `(e).*` are as many values as they have columns: transformExpressionList. None: DEFAULT.)
+                        let mut values: Vec<Option<Expr>> = Vec::new();
+                        for item in &l.items {
+                            match item.node {
+                                Some(NodeEnum::SetToDefault(_)) => values.push(None),
+                                _ => values.extend(self.b.in_clause(Clause::Values, |b| b.bind_values_item(item)).ok()?.into_iter().map(Some)),
+                            }
+                        }
                         let mut out = Vec::new();
-                        for (k, item) in l.items.iter().enumerate() {
+                        for (k, e) in values.into_iter().enumerate() {
                             let c =
                                 &t.columns[if listed { *cols.get(k)? } else { *live.get(k)? }];
                             let c = &crate::catalog::Column {
                                 ty: indirs.get(k).map_or_else(|| c.ty.clone(), |x| x.1.clone()),
                                 ..c.clone()
                             };
-                            if matches!(item.node, Some(NodeEnum::SetToDefault(_))) {
+                            let Some(e) = e else {
                                 out.push(Expr::Default(c.ty.clone()));
                                 continue;
-                            }
-                            let e = self
-                                .b
-                                .in_clause(Clause::Values, |b| b.bind_expr(item))
-                                .ok()?;
+                            };
                             // One row's items print without their implicit coercion to the
                             // column (a typed constant stays as written).
                             if sel.values_lists.len() == 1
@@ -612,9 +692,12 @@ impl Views<'_, '_, '_> {
         };
         // ON CONFLICT: the arbiter, and DO UPDATE's assignments over the target and EXCLUDED.
         let width = t.columns.len();
-        let rel = table_rel(&t, &refname, None);
+        // (Read by the name it was written with; shown by one of its own: set_rtable_names.)
+        let mut rel = table_rel(&t, crate::sql::binder::ast::rv_refname(rv), None);
+        // (Its system columns stand past EXCLUDED's columns.)
+        rel.sys_col = Some(2 * width);
         let excluded = Scope {
-            rels: vec![table_rel(&t, "excluded", None)],
+            rels: vec![table_rel(&t, "excluded", None).as_excluded()],
         }
         .shifted(width)
         .rels
@@ -623,17 +706,31 @@ impl Views<'_, '_, '_> {
             None => None,
             Some(oc) => {
                 let arbiter = match oc.infer.as_deref() {
-                    None => String::new(),
+                    None => (String::new(), None),
                     Some(inf) if !inf.conname.is_empty() => {
-                        format!(" ON CONSTRAINT {}", quote_ident(&inf.conname))
+                        (format!(" ON CONSTRAINT {}", quote_ident(&self.b.arbiter_constraint(&t, &inf.conname).ok()?.name)), None)
                     }
                     Some(inf) => {
+                        let cols: Vec<String> = t.columns.iter().map(|c| quote_ident(&c.name)).collect();
+                        self.b.level().scope = Scope { rels: vec![rel.clone()] };
                         let names: Option<Vec<String>> = inf
                             .index_elems
                             .iter()
                             .map(|e| match e.node.as_ref() {
-                                Some(NodeEnum::IndexElem(ie)) if !ie.name.is_empty() => {
-                                    let mut s = quote_ident(&ie.name);
+                                Some(NodeEnum::IndexElem(ie)) => {
+                                    // (T_InferenceElem: an expression in parentheses but for a column or a
+                                    // function's call.)
+                                    let mut s = match ie.expr.as_deref() {
+                                        None => quote_ident(&ie.name),
+                                        Some(x) => {
+                                            let e = self.b.in_clause(Clause::IndexExpr, |b| b.bind_expr(x)).ok()?;
+                                            let text = super::super::deparse(&e, &cols, self.ctx, self.pretty)?;
+                                            match ast::inner(x) {
+                                                Some(NodeEnum::ColumnRef(_) | NodeEnum::FuncCall(_)) => text,
+                                                _ => format!("({text})"),
+                                            }
+                                        }
+                                    };
                                     let coll = ast::names(&ie.collation);
                                     if let Some(c) = coll.last() {
                                         s.push_str(" COLLATE ");
@@ -653,20 +750,16 @@ impl Views<'_, '_, '_> {
                                 _ => None,
                             })
                             .collect();
-                        let mut s = format!("({})", names?.join(", "));
+                        let mut predicate = None;
                         // A partial index's predicate: the target's columns, unprefixed.
                         if let Some(w) = inf.where_clause.as_deref() {
                             self.b.level().scope = Scope {
                                 rels: vec![rel.clone()],
                             };
                             let e = self.condition(Some(w))??;
-                            let cols: Vec<String> =
-                                t.columns.iter().map(|c| quote_ident(&c.name)).collect();
-                            let text = super::super::deparse(&e, &cols, self.ctx, self.pretty)?;
-                            s.push_str("\n  WHERE ");
-                            s.push_str(&text);
+                            predicate = Some(super::super::deparse(&e, &cols, self.ctx, self.pretty)?);
                         }
-                        s
+                        (format!("({})", names?.join(", ")), predicate)
                     }
                 };
                 let update = oc.action == pb::OnConflictAction::OnconflictUpdate as i32;
@@ -689,13 +782,15 @@ impl Views<'_, '_, '_> {
             rels: vec![rel.clone()],
         };
         self.b.level().scope = scope.clone();
-        let returning = self.returning(&s.returning_clause, &scope)?;
         let both = Scope {
             rels: vec![rel, excluded],
         };
-        let names = [refname.clone(), "excluded".into()];
+        let (returning, extra, with, ext) = self.returning_old_new(&s.returning_clause, &scope, &t, width_of(&both), Returns::Insert)?;
+        // (set_rtable_names: a table can have the name.)
+        let other = if refname == "excluded" { "excluded_1" } else { "excluded" };
+        let names = [refname.clone(), other.into()];
         let (cols_shown, qual) = column_names(&both, &names, true);
-        let level = ViewLevel {
+        let mut level = ViewLevel {
             cols: cols_shown,
             qual,
             outer: self.outer_names(),
@@ -703,13 +798,14 @@ impl Views<'_, '_, '_> {
             rows: super::whole_rows(&both, &names),
             ..ViewLevel::default()
         };
+        extend_cols(&mut level, extra);
         let overriding = match pb::OverridingKind::try_from(s.r#override).ok()? {
             pb::OverridingKind::OverridingSystemValue => "OVERRIDING SYSTEM VALUE ",
             pb::OverridingKind::OverridingUserValue => "OVERRIDING USER VALUE ",
             _ => "",
         };
         let wrap = self.wrap;
-        self.print(&level, indent, buf, &[], |d| {
+        self.print_returning(ext, &level, indent, buf, |d| {
             d.buf.push(' ');
             d.indent += STD;
             d.buf.push_str("INSERT INTO ");
@@ -781,21 +877,33 @@ impl Views<'_, '_, '_> {
                     )?;
                 }
             }
-            if let Some((arbiter, update, sets, filter)) = &conflict {
+            if let Some(((arbiter, predicate), update, sets, filter)) = &conflict {
                 d.buf.push_str(" ON CONFLICT");
                 d.buf.push_str(arbiter);
+                if let Some(p) = predicate {
+                    d.keyword(" WHERE ", -STD, STD, 1);
+                    d.buf.push_str(p);
+                }
                 if *update {
                     d.buf.push_str(" DO UPDATE SET ");
+                    // (Its sub-selects are bound over the row there is and EXCLUDED again, RETURNING's over the row.)
+                    let mut over = both.clone();
+                    if let Some(v) = d.nested.as_deref_mut() {
+                        v.binder(&mut |b| std::mem::swap(&mut b.level().scope, &mut over));
+                    }
                     d.assignments(sets)?;
                     if let Some(w) = filter {
                         d.keyword(" WHERE ", -STD, STD, 1);
                         d.expr(w, false)?;
                     }
+                    if let Some(v) = d.nested.as_deref_mut() {
+                        v.binder(&mut |b| std::mem::swap(&mut b.level().scope, &mut over));
+                    }
                 } else {
                     d.buf.push_str(" DO NOTHING");
                 }
             }
-            d.returning_list(&returning, wrap)
+            d.returning_list_with(&returning, &with, wrap)
         })
     }
 
@@ -812,6 +920,17 @@ impl Views<'_, '_, '_> {
         }];
         items.extend(from.iter().cloned());
         self.b.bind_from(&items, None).ok()?;
+        // (What a NATURAL join joins on is noted by the join's address: these are copies of what is printed.)
+        let mut copies = Vec::new();
+        items[1..].iter().for_each(|n| joins_in(n, &mut copies));
+        let mut written = Vec::new();
+        from.iter().for_each(|n| joins_in(n, &mut written));
+        for (j, copy) in written.into_iter().zip(copies) {
+            if let Some(on) = self.b.natural_using.get(&(copy as *const pb::JoinExpr as usize)).cloned() {
+                self.b.natural_using.insert(j as *const pb::JoinExpr as usize, on);
+            }
+        }
+        self.b.first_is_target();
         let scope = self.b.scope().clone();
         let mut slots = Vec::new();
         for item in &items {
@@ -841,7 +960,7 @@ impl Views<'_, '_, '_> {
         let sets = self.set_list(&s.target_list, &t)?;
         let where_ = self.condition(s.where_clause.as_deref())?;
         let (returning, extra, with, ext) =
-            self.returning_old_new(&s.returning_clause, &scope, &t, false)?;
+            self.returning_old_new(&s.returning_clause, &scope, &t, width_of(&scope), Returns::Other)?;
         extend_cols(&mut level, extra);
         // (Outer references bound since: a rule action's OLD / NEW.)
         level.outer = self.outer_names();
@@ -881,9 +1000,17 @@ impl Views<'_, '_, '_> {
             let cond = self.condition(w.condition.as_deref())?;
             let cmd = match C::try_from(w.command_type).ok()? {
                 C::CmdInsert => {
+                    // (`m.*` is as many values as it has columns. None: DEFAULT.)
+                    let mut values: Vec<Option<Expr>> = Vec::new();
+                    for v in &w.values {
+                        match v.node.as_ref()? {
+                            NodeEnum::SetToDefault(_) => values.push(None),
+                            _ => values.extend(self.b.in_clause(Clause::Other, |b| b.bind_values_item(v)).ok()?.into_iter().map(Some)),
+                        }
+                    }
                     let mut targets = Vec::new();
                     if w.target_list.is_empty() {
-                        for (_, c) in t.live_columns().take(w.values.len()) {
+                        for (_, c) in t.live_columns().take(values.len()) {
                             targets.push((c.name.clone(), Vec::new(), c.ty.clone()));
                         }
                     } else {
@@ -898,10 +1025,10 @@ impl Views<'_, '_, '_> {
                         None
                     } else {
                         let mut out = Vec::new();
-                        for (v, (name, _, ty)) in w.values.iter().zip(&targets) {
-                            out.push(match v.node.as_ref()? {
-                                NodeEnum::SetToDefault(_) => Expr::Default(ty.clone()),
-                                _ => self.set_value(v, ty, name)?,
+                        for (v, (name, _, ty)) in values.into_iter().zip(&targets) {
+                            out.push(match v {
+                                None => Expr::Default(ty.clone()),
+                                Some(e) => self.b.coerce_assign(e, ty, name).ok()?,
                             });
                         }
                         Some(out)
@@ -922,7 +1049,7 @@ impl Views<'_, '_, '_> {
             actions.push((kind, cond, cmd));
         }
         let (returning, extra, with, ext) =
-            self.returning_old_new(&s.returning_clause, &scope, &t, true)?;
+            self.returning_old_new(&s.returning_clause, &scope, &t, width_of(&scope), Returns::Merge)?;
         extend_cols(&mut level, extra);
         level.outer = self.outer_names();
         let wrap = self.wrap;
@@ -994,7 +1121,7 @@ impl Views<'_, '_, '_> {
         let (t, scope, mut level) = self.dml_from(rv, &s.using_clause)?;
         let where_ = self.condition(s.where_clause.as_deref())?;
         let (returning, extra, with, ext) =
-            self.returning_old_new(&s.returning_clause, &scope, &t, false)?;
+            self.returning_old_new(&s.returning_clause, &scope, &t, width_of(&scope), Returns::Other)?;
         extend_cols(&mut level, extra);
         level.outer = self.outer_names();
         let wrap = self.wrap;
@@ -1074,19 +1201,6 @@ impl super::super::Deparser<'_, '_> {
         Some(())
     }
 
-    /// `get_returning_clause`.
-    fn returning_list(
-        &mut self,
-        targets: &[(Expr, String, Option<String>)],
-        wrap: usize,
-    ) -> Option<()> {
-        if targets.is_empty() {
-            return Some(());
-        }
-        self.keyword(" RETURNING", -STD, STD, 1);
-        self.target_list(targets, wrap)
-    }
-
     /// `get_returning_clause` with its WITH (OLD AS …, NEW AS …).
     fn returning_list_with(
         &mut self,
@@ -1101,6 +1215,21 @@ impl super::super::Deparser<'_, '_> {
         self.buf.push_str(with);
         self.target_list(targets, wrap)
     }
+}
+
+/// Whose RETURNING it is.
+#[derive(Clone, Copy)]
+enum Returns {
+    Insert,
+    Other,
+    Merge,
+}
+
+/// How many row positions the columns of `scope` take, its relations' system columns too.
+fn width_of(scope: &Scope) -> usize {
+    let at = |c: &crate::sql::binder::ScopeCol| if let Expr::Col(i, _) = c.expr { i + 1 } else { 0 };
+    let sys = |r: &crate::sql::binder::ScopeRel| r.sys_col.map_or(0, |at| at + crate::exec::scan::SYS_COLS.len());
+    scope.rels.iter().map(|r| r.cols.iter().map(at).max().unwrap_or(0).max(sys(r))).max().unwrap_or(0)
 }
 
 /// Names for row positions past a level's own (RETURNING's old / new rows, MERGE_ACTION()).

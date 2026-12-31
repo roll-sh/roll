@@ -943,10 +943,11 @@ fn run_windows(
                     let keys: Vec<SortKey> = need.iter().map(|k| k.key.clone()).collect();
                     // (Partition keys under a nondeterministic collation compare by it.)
                     if need.iter().any(|k| k.coll.is_some()) {
-                        return None;
+                        return Ok(None);
                     }
-                    super::fastsort::order(n, &keys, |i, k| val(order[i], k), |i| &rows[order[i]], None)
+                    super::fastsort::order(&|| ctx.check_now(), n, &keys, |i, k| val(order[i], k), |i| &rows[order[i]], None)
                 })
+                .transpose()?
                 .flatten()
             {
                 order = p.into_iter().map(|j| order[j]).collect();

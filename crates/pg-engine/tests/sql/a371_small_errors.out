@@ -1,0 +1,160 @@
+> select '0/10'::pg_lsn + 'NaN'::numeric
+ERROR 0A000: cannot add NaN to pg_lsn
+
+> select '0/10'::pg_lsn - 'NaN'::numeric
+ERROR 0A000: cannot subtract NaN from pg_lsn
+
+> select '0/10'::pg_lsn + '-inf'::numeric
+ERROR 0A000: cannot convert infinity to pg_lsn
+
+> select '0/10'::pg_lsn - 1e30
+ERROR 22023: pg_lsn out of range
+
+> select '0/10'::pg_lsn + 1e30
+ERROR 22023: pg_lsn out of range
+
+> select overlay(b'1010', b'1', 2147483647, 10)
+ERROR 22003: integer out of range
+
+> select overlay(b'1010', b'1', 2147483640, 10)
+ERROR 22003: integer out of range
+
+> select overlay(b'1010', b'1', 2147483647, 0)
+overlay:bit
+10101
+-- SELECT 1
+
+> select overlay(b'1010', b'11', 2147483647)
+ERROR 22003: integer out of range
+
+> select overlay(b'1010', b'1', -5, 2)
+ERROR 22011: negative substring length not allowed
+
+> select overlay(b'1010', b'1', 0, 2)
+ERROR 22011: negative substring length not allowed
+
+> select overlay(b'1010', b'1', 2, -3)
+overlay:bit
+111010
+-- SELECT 1
+
+> select overlay(b'1010', b'1', 2, 2147483647)
+ERROR 22003: integer out of range
+
+> select overlay(b'1010',b'1',1, -2147483648)
+overlay:bit
+11010
+-- SELECT 1
+
+> select overlay('abc'::text, 'x', 2147483647, 10)
+ERROR 22003: integer out of range
+
+> select overlay('abc'::text, 'x', 0, 10)
+ERROR 22011: negative substring length not allowed
+
+> select overlay('abc'::text, 'x', 2, -5)
+overlay:text
+axabc
+-- SELECT 1
+
+> select overlay('\x0102'::bytea, '\x03', 2147483647, 10)
+ERROR 22003: integer out of range
+
+> select overlay('\x0102'::bytea, '\x03', 0, 1)
+ERROR 22011: negative substring length not allowed
+
+> select overlay('\x0102'::bytea, '\x03', 1, -7)
+overlay:bytea
+\x030102
+-- SELECT 1
+
+> select jsonb_to_tsvector('{"a": 1}', '[{"a": 1}, {"a": 2}]')
+ERROR XX000: unexpected end of flag array
+
+> select jsonb_to_tsvector('{"a": 1}', '{}')
+ERROR 22023: wrong flag type, only arrays and scalars are allowed
+
+> select json_to_tsvector('1', '{}')
+ERROR 22023: wrong flag type, only arrays and scalars are allowed
+
+> select json_to_tsvector('1', '{"a":1}')
+ERROR 22023: wrong flag type, only arrays and scalars are allowed
+
+> select json_to_tsvector('1', '"key"')
+json_to_tsvector:3614
+
+-- SELECT 1
+
+> select json_to_tsvector('1', '"bad"')
+ERROR 22023: wrong flag in flag array: "bad"
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '1')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', 'null')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '[]')
+json_to_tsvector:3614
+
+-- SELECT 1
+
+> select json_to_tsvector('1', '[1]')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '["bad"]')
+ERROR 22023: wrong flag in flag array: "bad"
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '["all", ["all"]]')
+ERROR XX000: unexpected end of flag array
+
+> select json_to_tsvector('1', '[["all"], "all"]')
+ERROR XX000: unexpected end of flag array
+
+> select json_to_tsvector('1', '["all", {}]')
+ERROR XX000: unexpected end of flag array
+
+> select json_to_tsvector('1', '[true]')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '[null, "all"]')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '["numeric", 1]')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '[[]]')
+ERROR XX000: unexpected end of flag array
+
+> select json_to_tsvector('1', '[{}]')
+ERROR XX000: unexpected end of flag array
+
+> select json_to_tsvector(null, '{}')
+json_to_tsvector:3614
+NULL
+-- SELECT 1
+
+> select json_to_tsvector('1', 'true')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '["bad", {}]')
+ERROR 22023: wrong flag in flag array: "bad"
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> select json_to_tsvector('1', '[{}, "bad"]')
+ERROR XX000: unexpected end of flag array
+
+> select json_to_tsvector('1','["KEY"]')
+json_to_tsvector:3614
+
+-- SELECT 1
+

@@ -1,0 +1,233 @@
+> CREATE TABLE a367_75_t(a int, b text)
+-- CREATE TABLE
+
+> INSERT INTO a367_75_t VALUES (1, 'x'), (2, 'y')
+-- INSERT 0 2
+
+> CREATE FUNCTION a367_75_r(int) RETURNS SETOF record LANGUAGE sql AS 'SELECT a, b FROM a367_75_t'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a367_75_one() RETURNS record LANGUAGE sql AS 'SELECT a, b FROM a367_75_t ORDER BY a LIMIT 1'
+-- CREATE FUNCTION
+
+> CREATE VIEW a367_75_v1 AS SELECT * FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v2 AS SELECT * FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY AS x(p, q, o)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v3 AS SELECT x.b, y.o FROM a367_75_t x, LATERAL ROWS FROM (a367_75_r(x.a) AS (a int, b text)) WITH ORDINALITY y(m, n, o) WHERE y.o > 1
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v4 AS SELECT ordinality FROM ROWS FROM (a367_75_one() AS (c int, d text)) WITH ORDINALITY
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v5 AS SELECT z.* FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY z(a, b)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v6 AS SELECT * FROM ROWS FROM (a367_75_r(1) AS (a int, b text))
+-- CREATE VIEW
+
+> CREATE FUNCTION a367_75_two() RETURNS SETOF record LANGUAGE sql AS 'SELECT 1, 2'
+-- CREATE FUNCTION
+
+> CREATE VIEW a367_75_v8 AS SELECT f.a, f.b FROM ROWS FROM (a367_75_two() AS (a int, b int)) f(b, a)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v9 AS SELECT * FROM ROWS FROM (a367_75_two() AS (a int, b int)) f(k)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_va AS SELECT f.x, f.y FROM ROWS FROM (json_to_recordset('[{"a":1,"b":"j"}]') AS (a int, b text)) f(x, y)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_vb AS SELECT f.x IS NOT NULL AS r, f.y FROM CURRENT_DATE WITH ORDINALITY f(x, y)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_vc AS SELECT * FROM ROWS FROM (COALESCE(3, 4), generate_series(1, 2)) f(x, y)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_vd AS SELECT f.y FROM ROWS FROM (CURRENT_DATE, generate_series(1, 2)) f(x, y)
+-- CREATE VIEW
+
+> CREATE TABLE a367_75_p(x int)
+-- CREATE TABLE
+
+> CREATE POLICY p ON a367_75_p USING (EXISTS (SELECT FROM ROWS FROM (a367_75_two() AS (a int, b int)) f(b, a) WHERE f.a = a367_75_p.x))
+-- CREATE POLICY
+
+> SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = 'a367_75_p'::regclass
+pg_get_expr:text
+(EXISTS ( SELECT
+   FROM a367_75_two() f(b integer, a integer)
+  WHERE (f.a = a367_75_p.x)))
+-- SELECT 1
+
+> CREATE FUNCTION a367_75_b() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY; END
+-- CREATE FUNCTION
+
+> SELECT viewname, definition FROM pg_views WHERE viewname LIKE 'a367_75_v%' ORDER BY 1
+viewname:name | definition:text
+a367_75_v1 |  SELECT a,
+    b,
+    ordinality
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY a367_75_r(a, b, ordinality);
+a367_75_v2 |  SELECT p,
+    q,
+    o
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY x(p, q, o);
+a367_75_v3 |  SELECT x.b,
+    y.o
+   FROM a367_75_t x,
+    LATERAL ROWS FROM(a367_75_r(x.a) AS (a integer, b text)) WITH ORDINALITY y(m, n, o)
+  WHERE (y.o > 1);
+a367_75_v4 |  SELECT ordinality
+   FROM ROWS FROM(a367_75_one() AS (c integer, d text)) WITH ORDINALITY a367_75_one(c, d, ordinality);
+a367_75_v5 |  SELECT a,
+    b,
+    ordinality
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY z(a, b, ordinality);
+a367_75_v6 |  SELECT a,
+    b
+   FROM a367_75_r(1) a367_75_r(a integer, b text);
+a367_75_v8 |  SELECT a,
+    b
+   FROM a367_75_two() f(b integer, a integer);
+a367_75_v9 |  SELECT k,
+    b
+   FROM a367_75_two() f(k integer, b integer);
+a367_75_va |  SELECT x,
+    y
+   FROM json_to_recordset('[{"a":1,"b":"j"}]'::json) f(x integer, y text);
+a367_75_vb |  SELECT (x IS NOT NULL) AS r,
+    y
+   FROM CURRENT_DATE WITH ORDINALITY f(x, y);
+a367_75_vc |  SELECT x,
+    y
+   FROM ROWS FROM(COALESCE(3, 4), generate_series(1, 2)) f(x, y);
+a367_75_vd |  SELECT y
+   FROM ROWS FROM(CURRENT_DATE, generate_series(1, 2)) f(x, y);
+-- SELECT 12
+
+> SELECT count(ev_action) > 0 AS rules, (SELECT count(definition) > 0 FROM pg_views) AS views FROM pg_rewrite
+rules:bool | views:bool
+t | t
+-- SELECT 1
+
+> SELECT pg_get_viewdef('a367_75_v3'::regclass, true)
+pg_get_viewdef:text
+ SELECT x.b,
+    y.o
+   FROM a367_75_t x,
+    LATERAL ROWS FROM(a367_75_r(x.a) AS (a integer, b text)) WITH ORDINALITY y(m, n, o)
+  WHERE y.o > 1;
+-- SELECT 1
+
+> SELECT pg_get_function_sqlbody('a367_75_b'::regproc)
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ SELECT count(*) AS count
+    FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY a367_75_r(a, b, ordinality);
+END
+-- SELECT 1
+
+> SELECT * FROM a367_75_v2 ORDER BY o
+p:int4 | q:text | o:int8
+1 | x | 1
+2 | y | 2
+-- SELECT 2
+
+> DO $$ BEGIN EXECUTE format('CREATE VIEW a367_75_v7 AS SELECT * FROM %I.public.a367_75_one() AS (c int, d text)', current_database()); END $$
+-- DO
+
+> SELECT pg_get_viewdef('a367_75_v7'::regclass)
+pg_get_viewdef:text
+ SELECT c,
+    d
+   FROM a367_75_one() a367_75_one(c integer, d text);
+-- SELECT 1
+
+> DO $$ DECLARE v text; BEGIN
+>   FOR v IN SELECT viewname FROM pg_views WHERE viewname LIKE 'a367_75_v%' ORDER BY 1 LOOP
+>     EXECUTE format('CREATE VIEW %I AS %s', 'again_' || v, pg_get_viewdef(v::regclass));
+>   END LOOP;
+>   EXECUTE replace(pg_get_functiondef('a367_75_b'::regproc), 'a367_75_b', 'a367_75_b2');
+> END $$
+-- DO
+
+> SELECT v.viewname, v.definition = a.definition AS same FROM pg_views v JOIN pg_views a ON a.viewname = 'again_' || v.viewname ORDER BY 1
+viewname:name | same:bool
+a367_75_v1 | t
+a367_75_v2 | t
+a367_75_v3 | t
+a367_75_v4 | t
+a367_75_v5 | t
+a367_75_v6 | t
+a367_75_v7 | t
+a367_75_v8 | t
+a367_75_v9 | t
+a367_75_va | t
+a367_75_vb | t
+a367_75_vc | t
+a367_75_vd | t
+-- SELECT 13
+
+> DO $$ DECLARE v text; same bool; BEGIN
+>   FOR v IN SELECT viewname FROM pg_views WHERE viewname LIKE 'a367_75_v%' ORDER BY 1 LOOP
+>     EXECUTE format('SELECT (SELECT string_agg(x::text, %L ORDER BY x::text) FROM %I x) IS NOT DISTINCT FROM (SELECT string_agg(x::text, %L ORDER BY x::text) FROM %I x)', ';', v, ';', 'again_' || v) INTO same;
+>     IF NOT same THEN RAISE WARNING '% has other rows when it is made again', v; END IF;
+>   END LOOP;
+> END $$
+WARNING 01000: a367_75_va has other rows when it is made again
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+-- DO
+
+> SELECT * FROM a367_75_v8
+a:int4 | b:int4
+2 | 1
+-- SELECT 1
+
+> SELECT * FROM again_a367_75_v8
+a:int4 | b:int4
+2 | 1
+-- SELECT 1
+
+> SELECT pg_get_function_sqlbody('a367_75_b'::regproc) = pg_get_function_sqlbody('a367_75_b2'::regproc) AS same, a367_75_b(), a367_75_b2()
+same:bool | a367_75_b:int8 | a367_75_b2:int8
+t | 2 | 2
+-- SELECT 1
+
+> ALTER VIEW a367_75_v1 RENAME ordinality TO n
+-- ALTER VIEW
+
+> SELECT pg_get_viewdef('a367_75_v1'::regclass)
+pg_get_viewdef:text
+ SELECT a,
+    b,
+    ordinality AS n
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY a367_75_r(a, b, ordinality);
+-- SELECT 1
+
+> DROP FUNCTION a367_75_b(), a367_75_b2()
+-- DROP FUNCTION
+
+> DROP TABLE a367_75_p
+-- DROP TABLE
+
+> DROP VIEW again_a367_75_v8, again_a367_75_v9, again_a367_75_va, again_a367_75_vb, again_a367_75_vc, again_a367_75_vd, a367_75_v8, a367_75_v9, a367_75_va, a367_75_vb, a367_75_vc, a367_75_vd
+-- DROP VIEW
+
+> DROP FUNCTION a367_75_two()
+-- DROP FUNCTION
+
+> DROP VIEW again_a367_75_v1, again_a367_75_v2, again_a367_75_v3, again_a367_75_v4, again_a367_75_v5, again_a367_75_v6, again_a367_75_v7
+-- DROP VIEW
+
+> DROP VIEW a367_75_v1, a367_75_v2, a367_75_v3, a367_75_v4, a367_75_v5, a367_75_v6, a367_75_v7
+-- DROP VIEW
+
+> DROP FUNCTION a367_75_r(int), a367_75_one()
+-- DROP FUNCTION
+
+> DROP TABLE a367_75_t
+-- DROP TABLE
+

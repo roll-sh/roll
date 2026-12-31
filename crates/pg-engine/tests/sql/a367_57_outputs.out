@@ -1,0 +1,219 @@
+> create table u1(a int)
+-- CREATE TABLE
+
+> create table t(a int primary key, b text)
+-- CREATE TABLE
+
+> create table u(a int, c text)
+-- CREATE TABLE
+
+> create function n1() returns bool language sql begin atomic select exists (select * from u natural join t); end
+-- CREATE FUNCTION
+
+> create function n2() returns text language sql begin atomic select c from (select * from u) q where q.a = 1; end
+-- CREATE FUNCTION
+
+> create function n3() returns bool language sql begin atomic insert into t values (1, 'z') on conflict (a) do update set b = 'x' where exists (select * from u natural join t) returning true; end
+-- CREATE FUNCTION
+
+> create function n4() returns bool language sql begin atomic merge into t using u s on t.a = s.a and exists (select * from u natural join t) when matched then delete returning true; end
+-- CREATE FUNCTION
+
+> create function n5() returns bool language sql begin atomic merge into t using (select * from u) s on t.a = s.a when matched then delete returning true; end
+-- CREATE FUNCTION
+
+> create function n6() returns bool language sql begin atomic update t set b = (select c from (select * from u) q where q.a = t.a) where exists (select * from u natural join t) returning true; end
+-- CREATE FUNCTION
+
+> create table own(a int)
+-- CREATE TABLE
+
+> create policy s on own using (a in (select * from u1))
+-- CREATE POLICY
+
+> create table pt(a int)
+-- CREATE TABLE
+
+> create policy p on pt using (exists (select * from u natural join t x) and a in (select u.a from u))
+-- CREATE POLICY
+
+> create view w as select (select max(q.a) from (select u.a from u) q) m, array(select u.a from u) l, a from t where a in (select u.a from u)
+-- CREATE VIEW
+
+> alter table u rename c to cc
+-- ALTER TABLE
+
+> select 'c done'
+?column?:text
+c done
+-- SELECT 1
+
+> alter table u add b text
+-- ALTER TABLE
+
+> alter table u rename a to aa
+-- ALTER TABLE
+
+> select 'u done'
+?column?:text
+u done
+-- SELECT 1
+
+> alter table t rename a to ta
+-- ALTER TABLE
+
+> select 't done'
+?column?:text
+t done
+-- SELECT 1
+
+> select proname, pg_get_function_sqlbody(oid) from pg_proc where proname ~ '^n[1-6]$' order by 1
+proname:name | pg_get_function_sqlbody:text
+n1 | BEGIN ATOMIC
+ SELECT (EXISTS ( SELECT u.a,
+             u.cc AS c,
+             t.b
+            FROM (u u(a, cc, b)
+              JOIN t t(a, b) USING (a)))) AS "exists";
+END
+n2 | BEGIN ATOMIC
+ SELECT q.c
+    FROM ( SELECT u.aa AS a,
+             u.cc AS c
+            FROM u) q
+   WHERE (q.a = 1);
+END
+n3 | BEGIN ATOMIC
+ INSERT INTO t (ta, b)
+   VALUES (1, 'z'::text) ON CONFLICT(ta) DO UPDATE SET b = 'x'::text
+   WHERE (EXISTS ( SELECT u.a,
+             u.cc AS c,
+             t_1.b
+            FROM (u u(a, cc, b)
+              JOIN t t_1(a, b) USING (a))))
+   RETURNING true;
+END
+n4 | BEGIN ATOMIC
+ MERGE INTO t
+    USING u s
+    ON ((t.ta = s.aa) AND (EXISTS ( SELECT u.a,
+             u.cc AS c,
+             t_1.b
+            FROM (u u(a, cc, b)
+              JOIN t t_1(a, b) USING (a)))))
+    WHEN MATCHED
+     THEN DELETE
+   RETURNING true;
+END
+n5 | BEGIN ATOMIC
+ MERGE INTO t
+    USING ( SELECT u.aa AS a,
+             u.cc AS c
+            FROM u) s
+    ON (t.ta = s.a)
+    WHEN MATCHED
+     THEN DELETE
+   RETURNING true;
+END
+n6 | BEGIN ATOMIC
+ UPDATE t SET b = ( SELECT q.c
+            FROM ( SELECT u.aa AS a,
+                     u.cc AS c
+                    FROM u) q
+           WHERE (q.a = t.ta))
+   WHERE (EXISTS ( SELECT u.a,
+             u.cc AS c,
+             t_1.b
+            FROM (u u(a, cc, b)
+              JOIN t t_1(a, b) USING (a))))
+   RETURNING true;
+END
+-- SELECT 6
+
+> select pg_get_expr(polqual, polrelid) from pg_policy
+pg_get_expr:text
+((EXISTS ( SELECT u.a,
+    u.cc AS c,
+    x.b
+   FROM (u u(a, cc, b)
+     JOIN t x(a, b) USING (a)))) AND (a IN ( SELECT u.aa AS a
+   FROM u)))
+(a IN ( SELECT u1.a
+   FROM u1))
+-- SELECT 2
+
+> select pg_get_viewdef('w')
+pg_get_viewdef:text
+ SELECT ( SELECT max(q.a) AS max
+           FROM ( SELECT u.aa AS a
+                   FROM u) q) AS m,
+    ARRAY( SELECT u.aa AS a
+           FROM u) AS l,
+    ta AS a
+   FROM t
+  WHERE (ta IN ( SELECT u.aa AS a
+           FROM u));
+-- SELECT 1
+
+> alter table u1 add z int
+-- ALTER TABLE
+
+> insert into own values (1), (2)
+-- INSERT 0 2
+
+> insert into u1 values (1, 5)
+-- INSERT 0 1
+
+> create role a367_57_o
+-- CREATE ROLE
+
+> insert into pt values (1), (2)
+-- INSERT 0 2
+
+> grant select on own, u1, u, t, pt to a367_57_o
+-- GRANT
+
+> alter table own enable row level security
+-- ALTER TABLE
+
+> alter table pt enable row level security
+-- ALTER TABLE
+
+> insert into u values (1, 'c', 'other')
+-- INSERT 0 1
+
+> insert into t values (1, 'x'), (2, 'y')
+-- INSERT 0 2
+
+> set role a367_57_o
+-- SET
+
+> select * from own
+a:int4
+1
+-- SELECT 1
+
+> select * from pt
+a:int4
+1
+-- SELECT 1
+
+> select n1(), n2()
+n1:bool | n2:text
+t | c
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select * from w
+m:int4 | l:int4[] | a:int4
+1 | {1} | 1
+-- SELECT 1
+
+> drop owned by a367_57_o
+-- DROP OWNED
+
+> drop role a367_57_o
+-- DROP ROLE
+

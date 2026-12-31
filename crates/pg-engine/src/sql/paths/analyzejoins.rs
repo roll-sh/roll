@@ -86,7 +86,9 @@ fn equality(e: &Expr) -> Option<(&Expr, &Expr)> {
             if d.name == "="
                 && args.len() == 2
                 && !e.is_volatile()
-                && !d.coll.as_ref().is_some_and(|c| !c.deterministic) =>
+                && !d.coll.as_ref().is_some_and(|c| !c.deterministic)
+                // (`t::bpchar = ..` over a text column isn't the comparison an index on it is unique by.)
+                && !args.iter().any(|a| !a.columns().is_empty() && crate::sql::binder::optimize::blank_trims(a)) =>
         {
             Some((&args[0], &args[1]))
         }
@@ -396,6 +398,10 @@ impl Planner<'_, '_> {
                 {
                     continue;
                 }
+                // (`t.b::bpchar = ..` of a text column: several of its values.)
+                if crate::sql::binder::optimize::blank_trims(k) {
+                    continue;
+                }
                 keys.push((k.clone(), None));
             }
         }
@@ -477,7 +483,7 @@ fn replace_selfjoin_qual(q: Expr) -> Expr {
         // which ruleutils shows as IS DISTINCT FROM NULL.)
         let ty = a.ty();
         if matches!(ty, DataType::Row(_) | DataType::Record)
-            && let Ok(eq) = crate::sql::func::resolve_binop("=", &ty, &ty)
+            && let Ok(eq) = crate::sql::func::family_op("=", &ty)
         {
             return Expr::IsDistinct(Box::new(a.clone()), Box::new(Expr::Const(Value::Null, ty)), false, eq.def);
         }
@@ -691,7 +697,7 @@ impl Planner<'_, '_> {
             joined = true;
             let x = (*x).clone().shift_cols(-(ro as isize));
             let y = (*y).clone().shift_cols(-(ko as isize));
-            if x.same_as(&y) {
+            if x.same_as(&y) && !crate::sql::binder::optimize::blank_trims(&y) {
                 cands.push((y, None));
             }
         }

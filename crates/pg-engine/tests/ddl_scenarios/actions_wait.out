@@ -3143,3 +3143,200 @@ F218
 F180
 F181
 F15
+== key: MERGE changes the key a new row refers to
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET a = v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F219= c|1|1|NULL
+F15
+F206
+F15
+F220= 1|1|1|2
+== key: MERGE changes another column than the key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET id = id
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F219
+F15
+F206
+F15
+F220
+== key: MERGE deletes the row a new row refers to
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN DELETE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F219
+F15
+F206
+F15
+F220
+== key: MERGE changes the key, the new row taken back
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET a = v
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F16
+F15
+F15
+F15
+F15
+F221= 1|5|1|2
+== key: UPDATE changes a generated key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,NULL,2)
+  s1 <- ok
+s2: UPDATE k SET x = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_amount_fkey" on table "c"
+F16
+F222= c|1|NULL|2
+F223= 2
+F15
+F15
+F220
+== key: MERGE changes a generated key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,NULL,2)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET x = v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_amount_fkey" on table "c"
+F16
+F222
+F223
+F15
+F15
+F220
+== key: ON CONFLICT changes a generated key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,NULL,2)
+  s1 <- ok
+s2: INSERT INTO k(id, x) VALUES (1,9) ON CONFLICT (id) DO UPDATE SET x = 9
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_amount_fkey" on table "c"
+F16
+F222
+F223
+F15
+F15
+F220
+== key: ON CONFLICT whose trigger changes the key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5); CREATE FUNCTION kf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 7; RETURN NEW; END'; CREATE TRIGGER kt BEFORE UPDATE ON k FOR EACH ROW EXECUTE FUNCTION kf()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: INSERT INTO k(id, x) VALUES (1,9) ON CONFLICT (id) DO UPDATE SET x = 9
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F219
+F15
+F206
+F15
+F220
+== key: MERGE whose trigger changes the key
+s0: CREATE TABLE k(id int PRIMARY KEY, a int UNIQUE, x int, g int GENERATED ALWAYS AS (x * 2) STORED UNIQUE); INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int REFERENCES k (a), amount int REFERENCES k (g)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5); CREATE FUNCTION kf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 7; RETURN NEW; END'; CREATE TRIGGER kt BEFORE UPDATE ON k FOR EACH ROW EXECUTE FUNCTION kf()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET x = v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F219
+F15
+F206
+F15
+F220
+== key: MERGE changes a partition's key
+s0: CREATE TABLE k(id int, a int, x int, UNIQUE (id, a)) PARTITION BY LIST (id); CREATE TABLE k1 PARTITION OF k FOR VALUES IN (1); CREATE TABLE k2 PARTITION OF k DEFAULT; INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int, amount int, FOREIGN KEY (id, r) REFERENCES k (id, a)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET a = v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k1" violates foreign key constraint "c_id_r_fkey_1" on table "c"
+F16
+F219
+F15
+F206
+F15
+F224= 1|1|1
+== key: MERGE moves the row to another partition
+s0: CREATE TABLE k(id int, a int, x int, UNIQUE (id, a)) PARTITION BY LIST (id); CREATE TABLE k1 PARTITION OF k FOR VALUES IN (1); CREATE TABLE k2 PARTITION OF k DEFAULT; INSERT INTO k VALUES (1,1,1); CREATE TABLE c(id int, r int, amount int, FOREIGN KEY (id, r) REFERENCES k (id, a)); CREATE TABLE n(i int, v int); INSERT INTO n VALUES (1,5)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO c VALUES (1,1,NULL)
+  s1 <- ok
+s2: MERGE INTO k USING n ON k.id = n.i WHEN MATCHED THEN UPDATE SET id = 2
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "k" violates foreign key constraint "c_id_r_fkey" on table "c"
+F16
+F219
+F15
+F206
+F15
+F224

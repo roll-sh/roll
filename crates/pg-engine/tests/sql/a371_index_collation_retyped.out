@@ -1,0 +1,268 @@
+> create table ic_c(k text collate "C", v text collate "C", w text)
+-- CREATE TABLE
+
+> create unique index ic_ck on ic_c (k)
+-- CREATE INDEX
+
+> create index ic_cv on ic_c (v collate "C")
+-- CREATE INDEX
+
+> create index ic_cw on ic_c ((w || v))
+-- CREATE INDEX
+
+> alter table ic_c alter k type int using 1
+-- ALTER TABLE
+
+> alter table ic_c alter v type int using 1
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_ck'::regclass), pg_get_indexdef('ic_cv'::regclass)
+pg_get_indexdef:text | pg_get_indexdef:text
+CREATE UNIQUE INDEX ic_ck ON public.ic_c USING btree (k) | CREATE INDEX ic_cv ON public.ic_c USING btree (v)
+-- SELECT 1
+
+> select indexrelid::regclass, indcollation from pg_index where indrelid = 'ic_c'::regclass order by 1
+indexrelid:regclass | indcollation:30
+ic_ck | 0
+ic_cv | 0
+ic_cw | 100
+-- SELECT 3
+
+> alter table ic_c alter k type text
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_ck'::regclass)
+pg_get_indexdef:text
+CREATE UNIQUE INDEX ic_ck ON public.ic_c USING btree (k)
+-- SELECT 1
+
+> alter table ic_c alter k type text collate "C"
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_ck'::regclass)
+pg_get_indexdef:text
+CREATE UNIQUE INDEX ic_ck ON public.ic_c USING btree (k)
+-- SELECT 1
+
+> create table ic_g(k text)
+-- CREATE TABLE
+
+> create index ic_gk on ic_g (k collate "C")
+-- CREATE INDEX
+
+> alter table ic_g alter k type text collate "C"
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_gk'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ic_gk ON public.ic_g USING btree (k)
+-- SELECT 1
+
+> alter table ic_g alter k type int using 1
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_gk'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ic_gk ON public.ic_g USING btree (k)
+-- SELECT 1
+
+> alter table ic_g alter k type text
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_gk'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ic_gk ON public.ic_g USING btree (k)
+-- SELECT 1
+
+> create collation ic_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table ic_d(k text collate "C", v text collate "C", n int)
+-- CREATE TABLE
+
+> create unique index ic_dk on ic_d (k)
+-- CREATE INDEX
+
+> create unique index ic_dv on ic_d (v collate "C")
+-- CREATE INDEX
+
+> insert into ic_d values ('a', 'a', 1)
+-- INSERT 0 1
+
+> alter table ic_d alter k type text collate ic_ci, alter v type text collate ic_ci
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_dk'::regclass), pg_get_indexdef('ic_dv'::regclass)
+pg_get_indexdef:text | pg_get_indexdef:text
+CREATE UNIQUE INDEX ic_dk ON public.ic_d USING btree (k) | CREATE UNIQUE INDEX ic_dv ON public.ic_d USING btree (v)
+-- SELECT 1
+
+> insert into ic_d values ('A', 'b', 2)
+ERROR 23505: duplicate key value violates unique constraint "ic_dk"
+DETAIL: Key (k)=(A) already exists.
+OBJECTS: schema=public table=ic_d constraint=ic_dk
+
+> insert into ic_d values ('b', 'A', 2)
+ERROR 23505: duplicate key value violates unique constraint "ic_dv"
+DETAIL: Key (v)=(A) already exists.
+OBJECTS: schema=public table=ic_d constraint=ic_dv
+
+> insert into ic_d values ('c', 'c', 3) on conflict (v) do nothing
+-- INSERT 0 1
+
+> insert into ic_d values ('d', 'C', 4) on conflict (v) do update set n = 9 returning *
+k:text | v:text | n:int4
+c | c | 9
+-- INSERT 0 1
+
+> select count(*) from ic_d where v = 'A'
+count:int8
+1
+-- SELECT 1
+
+> create table ic_e(v text collate "C", exclude using btree (v collate "C" with =))
+-- CREATE TABLE
+
+> insert into ic_e values ('a')
+-- INSERT 0 1
+
+> alter table ic_e alter v type text collate ic_ci
+-- ALTER TABLE
+
+> insert into ic_e values ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "ic_e_v_excl"
+DETAIL: Key (v)=(A) conflicts with existing key (v)=(a).
+OBJECTS: schema=public table=ic_e constraint=ic_e_v_excl
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'ic_e'::regclass
+pg_get_constraintdef:text
+EXCLUDE USING btree (v WITH =)
+-- SELECT 1
+
+> create table ic_p(v text collate "C", i int) partition by list (i)
+-- CREATE TABLE
+
+> create table ic_p1 partition of ic_p for values in (1)
+-- CREATE TABLE
+
+> create unique index ic_pv on ic_p (v collate "C", i)
+-- CREATE INDEX
+
+> insert into ic_p values ('a', 1)
+-- INSERT 0 1
+
+> alter table ic_p alter v type text collate ic_ci
+-- ALTER TABLE
+
+> insert into ic_p values ('A', 1)
+ERROR 23505: duplicate key value violates unique constraint "ic_p1_v_i_idx"
+DETAIL: Key (v, i)=(A, 1) already exists.
+OBJECTS: schema=public table=ic_p1 constraint=ic_p1_v_i_idx
+
+> select pg_get_indexdef('ic_pv'::regclass)
+pg_get_indexdef:text
+CREATE UNIQUE INDEX ic_pv ON ONLY public.ic_p USING btree (v, i)
+-- SELECT 1
+
+> create table ic_x(v text collate "C")
+-- CREATE TABLE
+
+> create unique index ic_xe on ic_x ((v || 'x') collate "C")
+-- CREATE INDEX
+
+> insert into ic_x values ('a')
+-- INSERT 0 1
+
+> alter table ic_x alter v type text collate ic_ci
+-- ALTER TABLE
+
+> insert into ic_x values ('A')
+ERROR 23505: duplicate key value violates unique constraint "ic_xe"
+DETAIL: Key ((v || 'x'::text))=(Ax) already exists.
+OBJECTS: schema=public table=ic_x constraint=ic_xe
+
+> select pg_get_indexdef('ic_xe'::regclass)
+pg_get_indexdef:text
+CREATE UNIQUE INDEX ic_xe ON public.ic_x USING btree (((v || 'x'::text)))
+-- SELECT 1
+
+> create table ic_a(t text, u text)
+-- CREATE TABLE
+
+> create index ic_a1 on ic_a (t collate "C")
+-- CREATE INDEX
+
+> create index ic_a2 on ic_a ((u || 'x') collate "C")
+-- CREATE INDEX
+
+> alter table ic_a alter t type int using t::int
+ERROR 42804: collations are not supported by type integer
+
+> alter table ic_a alter t type bytea using t::bytea
+ERROR 42804: collations are not supported by type bytea
+
+> alter table ic_a alter t type varchar(9)
+-- ALTER TABLE
+
+> alter table ic_a alter t type name
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_a1'::regclass), pg_get_indexdef('ic_a2'::regclass)
+pg_get_indexdef:text | pg_get_indexdef:text
+CREATE INDEX ic_a1 ON public.ic_a USING btree (t) | CREATE INDEX ic_a2 ON public.ic_a USING btree (((u || 'x'::text)) COLLATE "C")
+-- SELECT 1
+
+> alter table ic_a alter u type bytea using u::bytea
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_a2'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ic_a2 ON public.ic_a USING btree (((u || 'x'::text)) COLLATE "C")
+-- SELECT 1
+
+> alter table ic_a alter u type int using 1
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_a2'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ic_a2 ON public.ic_a USING btree (((u || 'x'::text)) COLLATE "C")
+-- SELECT 1
+
+> drop index ic_a1
+-- DROP INDEX
+
+> alter table ic_a alter t type int using t::int
+-- ALTER TABLE
+
+> create table ic_o(t text)
+-- CREATE TABLE
+
+> create index ic_o1 on ic_o (t collate "C" text_pattern_ops)
+-- CREATE INDEX
+
+> alter table ic_o alter t type int using 1
+ERROR 42804: collations are not supported by type integer
+
+> drop index ic_o1
+-- DROP INDEX
+
+> create index ic_o2 on ic_o (t text_pattern_ops)
+-- CREATE INDEX
+
+> alter table ic_o alter t type int using 1
+ERROR 42804: operator class "text_pattern_ops" does not accept data type integer
+
+> alter table ic_o alter t type varchar
+-- ALTER TABLE
+
+> select pg_get_indexdef('ic_o2'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ic_o2 ON public.ic_o USING btree (t text_pattern_ops)
+-- SELECT 1
+
+> drop table ic_a, ic_c, ic_d, ic_e, ic_g, ic_o, ic_p, ic_x
+-- DROP TABLE
+
+> drop collation ic_ci
+-- DROP COLLATION
+

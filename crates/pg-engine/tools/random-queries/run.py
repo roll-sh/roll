@@ -14,12 +14,12 @@ One query in twenty also runs inside a function (functions.py).
 server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
 import collections, json, os, random, re, sys, time
-import counted, ctes, deep, equal, everyday, functions, gen, items, leaks, outer, passed, placed, pulled, selfjoins, wider
+import collated, counted, ctes, deep, equal, everyday, functions, gen, items, leaks, outer, passed, placed, pulled, selfjoins, wider
 from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
-KINDS = {"counted": counted, "selfjoins": selfjoins, "pulled": pulled, "everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "equal": equal, "deep": deep, "outer": outer, "items": items, "placed": placed, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
+KINDS = {"collated": collated, "counted": counted, "selfjoins": selfjoins, "pulled": pulled, "everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "equal": equal, "deep": deep, "outer": outer, "items": items, "placed": placed, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_memoize = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
@@ -138,12 +138,12 @@ class Dead(Exception):
 class Side:
     """A server's connection to one seed's database."""
 
-    def __init__(s, port, db, tz, fresh=None):
+    def __init__(s, port, db, tz, fresh=None, locale=""):
         s.port, s.db, s.tz = port, db, tz
         if fresh is not None:
             a = s.connect()
             a.simple(f"DROP DATABASE IF EXISTS {db}")
-            r = a.simple(f"CREATE DATABASE {db}")
+            r = a.simple(f"CREATE DATABASE {db}{locale}")
             assert not r[0][2], r
             a.close()
         s.open()
@@ -220,7 +220,8 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
         r = random.Random(f"{area}-{seed}")
         sc = kind.Schema(r)
         db = f"rv_{area}_{seed}"
-        pg, en = Side(PG, db, sc.tz, 1), Side(port, db + "e", sc.tz, 1)
+        lc = getattr(sc, "locale", "")
+        pg, en = Side(PG, db, sc.tz, 1, lc), Side(port, db + "e", sc.tz, 1, lc)
         pg.c.simple("SET statement_timeout = 0")
         en.c.simple("SET statement_timeout = 0")
         ddl = sc.ddl()

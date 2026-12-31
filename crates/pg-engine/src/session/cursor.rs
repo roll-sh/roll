@@ -414,15 +414,18 @@ fn split_target(plan: &Plan) -> Option<(Plan, Vec<Expr>)> {
 fn split_qual(
     plan: &Plan,
     under_limit: bool,
-    #[cfg_attr(not(debug_assertions), allow(unused))] ctx: &ExecCtx,
+    ctx: &ExecCtx,
 ) -> Option<(Plan, Expr, Option<(Option<Expr>, Option<Expr>)>)> {
+    // (Another session's temporary table passes no rows: its conditions say whether its scan begins, `exec::others`.)
+    let barred = |s: &crate::sql::plan::ScanPlan| crate::exec::others::barred(&s.table, ctx);
     let leaf = |p: &Plan| {
         matches!(p, Plan::FunctionScan { .. } | Plan::Values { .. })
-            || matches!(p, Plan::Scan(s) if s.mark.is_none() && s.limit.is_none() && s.sample.is_none())
+            || matches!(p, Plan::Scan(s) if s.mark.is_none() && s.limit.is_none() && s.sample.is_none() && !barred(s))
     };
     match plan {
         Plan::Scan(s)
-            if s.filter.as_ref().is_some_and(|f| !replayable_expr(f))
+            if !barred(s)
+                && s.filter.as_ref().is_some_and(|f| !replayable_expr(f))
                 && s.mark.is_none()
                 && s.sample.is_none()
                 && (s.limit.is_none() || under_limit) =>
@@ -527,6 +530,7 @@ pub fn fetch(
             format!("portal \"{name}\" cannot be run"),
         ))
     } else {
+        ctx.sess.uses(c.rels.iter().map(|o| (*o, crate::session::state::Use::Reads)));
         let r = c.with_executor(ctx, |c, mut ex, ctx| {
             // A query that writes runs to completion first.
             if let Some(ex) = ex.as_deref_mut().filter(|e| e.fill) {

@@ -1,0 +1,149 @@
+> CREATE SCHEMA a365_sm
+-- CREATE SCHEMA
+
+> SET search_path = a365_sm
+-- SET
+
+> CREATE TABLE t (id int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1), (2), (NULL)
+-- INSERT 0 3
+
+> CREATE FUNCTION pls(int) RETURNS int LANGUAGE plpgsql STRICT AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pln(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION plv(int) RETURNS void LANGUAGE plpgsql STRICT AS 'BEGIN PERFORM 1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pl2(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN $1 + $2; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m1(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT pls($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m2(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT pls($1 + 1) * 2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m3(int, int) RETURNS int LANGUAGE sql STRICT AS 'SELECT pls(pls($1)) - $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m4(int) RETURNS void LANGUAGE sql STRICT AS 'SELECT plv($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m5(int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT pl2($1, 3)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m6(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT m1($1) + m5($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION m7(int) RETURNS bigint LANGUAGE sql STRICT AS 'SELECT pls($1)::bigint'
+-- CREATE FUNCTION
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT m1(id), m2(id), m3(id, 2), m5(id), m6(id), m7(id) FROM t
+QUERY PLAN:text
+Seq Scan on a365_sm.t
+  Output: pls(id), (pls((id + 1)) * 2), (pls(pls(id)) - 2), pl2(id, 3), (pls(id) + pl2(id, 3)), (pls(id))::bigint
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM t WHERE m4(id) IS NULL
+QUERY PLAN:text
+Seq Scan on a365_sm.t
+  Output: id
+  Filter: (plv(t.id) IS NULL)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM t WHERE m1(id) > 0 ORDER BY m2(id)
+QUERY PLAN:text
+Sort
+  Output: id, ((pls((id + 1)) * 2))
+  Sort Key: ((pls((t.id + 1)) * 2))
+  ->  Seq Scan on a365_sm.t
+        Output: id, (pls((id + 1)) * 2)
+        Filter: (pls(t.id) > 0)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM t WHERE m6(id) IS NOT NULL
+QUERY PLAN:text
+Seq Scan on a365_sm.t
+  Output: id
+  Filter: ((pls(t.id) + pl2(t.id, 3)) IS NOT NULL)
+-- EXPLAIN
+
+> SELECT id, m1(id), m2(id), m3(id, 2), m3(1, id), m5(id), m6(id), m7(id), m4(id) IS NULL FROM t ORDER BY id
+id:int4 | m1:int4 | m2:int4 | m3:int4 | m3:int4 | m5:int4 | m6:int4 | m7:int8 | ?column?:bool
+1 | 1 | 4 | -1 | 0 | 4 | 5 | 1 | f
+2 | 2 | 6 | 0 | -1 | 5 | 7 | 2 | f
+NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | t
+-- SELECT 3
+
+> SELECT m1(NULL), m2(NULL), m3(NULL, 1), m3(1, NULL), m5(NULL), m6(NULL), m7(NULL), m4(NULL) IS NULL, m4(1) IS NULL
+m1:int4 | m2:int4 | m3:int4 | m3:int4 | m5:int4 | m6:int4 | m7:int8 | ?column?:bool | ?column?:bool
+NULL | NULL | NULL | NULL | NULL | NULL | NULL | t | f
+-- SELECT 1
+
+> CREATE FUNCTION n1(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT pls(coalesce($1, 1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n2(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT CASE WHEN $1 IS NULL THEN 5 ELSE pls($1) END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n3(int) RETURNS bool LANGUAGE sql STRICT AS 'SELECT pls($1) > 0 OR $1 = 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n4(int) RETURNS bool LANGUAGE sql STRICT AS 'SELECT pls($1) IS NULL'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n5(int) RETURNS int[] LANGUAGE sql STRICT AS 'SELECT ARRAY[pls($1)]'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n6(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT CASE WHEN $1 IS NULL THEN NULL ELSE pls($1) END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n7(int, int) RETURNS int LANGUAGE sql STRICT AS 'SELECT CASE WHEN $1 IS NULL OR $2 IS NULL THEN NULL ELSE pln($1) END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n8(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT pln($1)'
+-- CREATE FUNCTION
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT n1(id), n2(id), n3(id), n4(id), n5(id), n6(id), n7(id, 1), n8(id) FROM t
+QUERY PLAN:text
+Seq Scan on a365_sm.t
+  Output: n1(id), n2(id), n3(id), n4(id), n5(id), n6(id), n7(id, 1), n8(id)
+-- EXPLAIN
+
+> SELECT id, n1(id), n2(id), n3(id), n4(id), n5(id), n6(id), n7(id, 1), n8(id) FROM t ORDER BY id
+id:int4 | n1:int4 | n2:int4 | n3:bool | n4:bool | n5:int4[] | n6:int4 | n7:int4 | n8:int4
+1 | 1 | 1 | t | f | {1} | 1 | 1 | 1
+2 | 2 | 2 | t | f | {2} | 2 | 1 | 1
+NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+-- SELECT 3
+
+> CREATE FUNCTION o1(int) RETURNS int LANGUAGE sql AS 'SELECT pls(coalesce($1, 1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o2(int) RETURNS int LANGUAGE sql AS 'SELECT pls($1)'
+-- CREATE FUNCTION
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT o1(id), o2(id) FROM t
+QUERY PLAN:text
+Seq Scan on a365_sm.t
+  Output: pls(COALESCE(id, 1)), pls(id)
+-- EXPLAIN
+
+> SELECT id, o1(id), o2(id) FROM t ORDER BY id
+id:int4 | o1:int4 | o2:int4
+1 | 1 | 1
+2 | 2 | 2
+NULL | 1 | NULL
+-- SELECT 3
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA a365_sm CASCADE
+-- DROP SCHEMA
+

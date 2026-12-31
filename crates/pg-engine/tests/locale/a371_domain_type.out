@@ -1,0 +1,166 @@
+> CREATE DATABASE locale_dt LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_dt
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dch AS text COLLATE "C" CHECK (value <> 'qq')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dn AS int CHECK (value > 0)
+-- CREATE DOMAIN
+
+> CREATE FUNCTION a1(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT $1 COLLATE public.ci$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a2(dc) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT $1$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a3(text) RETURNS dch LANGUAGE sql IMMUTABLE AS $$SELECT $1$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a4(text) RETURNS dch LANGUAGE sql IMMUTABLE AS $$SELECT $1 COLLATE public.ci$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a5(dn) RETURNS int LANGUAGE sql IMMUTABLE AS $$SELECT $1$$
+-- CREATE FUNCTION
+
+> CREATE TABLE t(id int, d text, k dc, z text COLLATE ci, n dn)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 'a', 'a', 'a', 1), (2, 'B', 'B', 'B', 2)
+-- INSERT 0 2
+
+> SELECT pg_typeof(k COLLATE "C"), pg_typeof(k COLLATE ci), pg_typeof(d::dch COLLATE ci), pg_typeof((SELECT k COLLATE ci)), pg_typeof(k::text COLLATE ci), pg_typeof(ARRAY[k COLLATE ci]) FROM t WHERE id = 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+dc | dc | dch | dc | text | dc[]
+-- SELECT 1
+
+> SELECT pg_typeof(a1(k)), pg_typeof(a2(d)), pg_typeof(a2(k)), pg_typeof(a3(d COLLATE "C")), pg_typeof(a4(z)), pg_typeof(a5(id)), pg_typeof(a5(n)), pg_typeof(ARRAY[a2(k)]) FROM t WHERE id = 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+text | text | text | dch | dch | integer | integer | text[]
+-- SELECT 1
+
+> CREATE TABLE n1 AS SELECT k k0, k COLLATE "C" k1, k COLLATE ci k2, d::dch COLLATE ci d1, d::dch d2, (SELECT k) s, k || '' e FROM t
+-- SELECT 2
+
+> CREATE TABLE n2 AS SELECT a1(k) a1k, a1(d) a1d, a2(d) a2d, a3(d) a3d, a3(d COLLATE "C") a3c, a3(z) a3z, a4(d) a4d, a4(d COLLATE "C") a4c, a5(id) a5i, a1(a3(d)) aa FROM t
+-- SELECT 2
+
+> CREATE VIEW v2 AS SELECT a1(k) a1k, a1(d) a1d, a2(d) a2d, a3(d) a3d, a3(d COLLATE "C") a3c, a3(z) a3z, a4(d) a4d, a4(d COLLATE "C") a4c, a5(id) a5i, a1(a3(d)) aa FROM t
+-- CREATE VIEW
+
+> CREATE MATERIALIZED VIEW m2 AS SELECT * FROM v2
+-- SELECT 2
+
+> SELECT d::dch COLLATE ci x, a3(d) y INTO n3 FROM t
+-- SELECT 2
+
+> SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod), collname FROM pg_attribute LEFT JOIN pg_collation c ON c.oid = attcollation WHERE attrelid::regclass::text IN ('n1', 'n2', 'v2', 'm2', 'n3') AND attnum > 0 ORDER BY attrelid::regclass::text COLLATE "C", attnum
+attrelid:text | attname:name | format_type:text | collname:name
+m2 | a1k | text | C
+m2 | a1d | text | default
+m2 | a2d | text | C
+m2 | a3d | dch | default
+m2 | a3c | dch | C
+m2 | a3z | dch | ci
+m2 | a4d | dch | default
+m2 | a4c | dch | C
+m2 | a5i | integer | NULL
+m2 | aa | text | default
+n1 | k0 | dc | C
+n1 | k1 | dc | C
+n1 | k2 | dc | ci
+n1 | d1 | dch | ci
+n1 | d2 | dch | C
+n1 | s | dc | C
+n1 | e | text | C
+n2 | a1k | text | C
+n2 | a1d | text | default
+n2 | a2d | text | C
+n2 | a3d | dch | default
+n2 | a3c | dch | C
+n2 | a3z | dch | ci
+n2 | a4d | dch | default
+n2 | a4c | dch | C
+n2 | a5i | integer | NULL
+n2 | aa | text | default
+n3 | x | dch | ci
+n3 | y | dch | default
+v2 | a1k | text | C
+v2 | a1d | text | default
+v2 | a2d | text | C
+v2 | a3d | dch | default
+v2 | a3c | dch | C
+v2 | a3z | dch | ci
+v2 | a4d | dch | default
+v2 | a4c | dch | C
+v2 | a5i | integer | NULL
+v2 | aa | text | default
+-- SELECT 39
+
+> INSERT INTO n1(d1) VALUES ('qq')
+ERROR 23514: value for domain dch violates check constraint "dch_check"
+OBJECTS: schema=public datatype=dch constraint=dch_check
+
+> INSERT INTO n2(a3c) VALUES ('qq')
+ERROR 23514: value for domain dch violates check constraint "dch_check"
+OBJECTS: schema=public datatype=dch constraint=dch_check
+
+> INSERT INTO n2(a3d) VALUES ('qq')
+ERROR 23514: value for domain dch violates check constraint "dch_check"
+OBJECTS: schema=public datatype=dch constraint=dch_check
+
+> INSERT INTO n2(a2d, a5i) VALUES ('qq', -1)
+-- INSERT 0 1
+
+> SELECT string_agg(a3d, ' ' ORDER BY a3d), string_agg(a3c, ' ' ORDER BY a3c), string_agg(a4d, ' ' ORDER BY a4d), count(*) FILTER (WHERE a3z = 'A'), count(*) FILTER (WHERE a3d < 'B'), count(*) FILTER (WHERE a3c < 'B') FROM n2
+string_agg:text | string_agg:text | string_agg:text | count:int8 | count:int8 | count:int8
+a B | B a | a B | 1 | 1 | 0
+-- SELECT 1
+
+> CREATE INDEX ON n2(a3d)
+-- CREATE INDEX
+
+> CREATE INDEX ON t(a2(d))
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*) FROM n2 WHERE a3d < 'B'
+count:int8
+1
+-- SELECT 1
+
+> SELECT a3d FROM n2 ORDER BY a3d
+a3d:text
+a
+B
+NULL
+-- SELECT 3
+
+> SELECT count(*) FROM t WHERE a2(d) < 'B'
+count:int8
+0
+-- SELECT 1
+
+> SELECT id FROM t WHERE a2(d) = 'B'
+id:int4
+2
+-- SELECT 1
+
+> CREATE TABLE n4(x dc COLLATE "default", y dc)
+-- CREATE TABLE
+
+> SELECT attname, collname FROM pg_attribute JOIN pg_collation c ON c.oid = attcollation WHERE attrelid = 'n4'::regclass ORDER BY attnum
+attname:name | collname:name
+x | default
+y | C
+-- SELECT 2
+

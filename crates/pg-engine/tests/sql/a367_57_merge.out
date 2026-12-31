@@ -1,0 +1,472 @@
+> create table t(a int primary key, b text)
+-- CREATE TABLE
+
+> create table u(a int, c text)
+-- CREATE TABLE
+
+> insert into t values (1, 'x')
+-- INSERT 0 1
+
+> insert into u values (1, 'u1'), (2, 'u2')
+-- INSERT 0 2
+
+> create function m1() returns setof record language sql begin atomic merge into t using (select * from u) s on t.a = s.a and exists (select * from u natural join t) when matched and (select count(*) from u) > 0 then update set b = (select c from (select * from u) q where q.a = t.a) when not matched then insert values (s.a, (select max(x.c) from (select * from u) x)) returning *; end
+-- CREATE FUNCTION
+
+> create function i1() returns setof record language sql begin atomic insert into t values (1, 'z') on conflict (a) do update set b = (select c from (select * from u) q where q.a = excluded.a) where exists (select * from u natural join t) returning *; end
+-- CREATE FUNCTION
+
+> select pg_get_function_sqlbody(oid) from pg_proc where proname in ('m1', 'i1') order by proname
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ INSERT INTO t (a, b)
+   VALUES (1, 'z'::text) ON CONFLICT(a) DO UPDATE SET b = ( SELECT q.c
+            FROM ( SELECT u.a,
+                     u.c
+                    FROM u) q
+           WHERE (q.a = excluded.a))
+   WHERE (EXISTS ( SELECT u.a,
+             u.c,
+             t_1.b
+            FROM (u
+              JOIN t t_1 USING (a))))
+   RETURNING t.a,
+     t.b;
+END
+BEGIN ATOMIC
+ MERGE INTO t
+    USING ( SELECT u.a,
+             u.c
+            FROM u) s
+    ON ((t.a = s.a) AND (EXISTS ( SELECT u.a,
+             u.c,
+             t_1.b
+            FROM (u
+              JOIN t t_1 USING (a)))))
+    WHEN MATCHED
+     AND (( SELECT count(*) AS count
+            FROM u) > 0)
+     THEN UPDATE SET b = ( SELECT q.c
+            FROM ( SELECT u.a,
+                     u.c
+                    FROM u) q
+           WHERE (q.a = t.a))
+    WHEN NOT MATCHED
+     THEN INSERT (a, b)
+      VALUES (s.a, ( SELECT max(x.c) AS max
+            FROM ( SELECT u.a,
+                     u.c
+                    FROM u) x))
+   RETURNING s.a,
+     s.c,
+     t.a,
+     t.b;
+END
+-- SELECT 2
+
+> alter table u add b text
+-- ALTER TABLE
+
+> alter table t add z int
+-- ALTER TABLE
+
+> alter table u rename a to aa
+-- ALTER TABLE
+
+> alter table t rename a to ta
+-- ALTER TABLE
+
+> select pg_get_function_sqlbody(oid) from pg_proc where proname in ('m1', 'i1') order by proname
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ INSERT INTO t (ta, b)
+   VALUES (1, 'z'::text) ON CONFLICT(ta) DO UPDATE SET b = ( SELECT q.c
+            FROM ( SELECT u.aa AS a,
+                     u.c
+                    FROM u) q
+           WHERE (q.a = excluded.ta))
+   WHERE (EXISTS ( SELECT u.a,
+             u.c,
+             t_1.b
+            FROM (u u(a, c, b)
+              JOIN t t_1(a, b, z) USING (a))))
+   RETURNING t.ta AS a,
+     t.b;
+END
+BEGIN ATOMIC
+ MERGE INTO t
+    USING ( SELECT u.aa AS a,
+             u.c
+            FROM u) s
+    ON ((t.ta = s.a) AND (EXISTS ( SELECT u.a,
+             u.c,
+             t_1.b
+            FROM (u u(a, c, b)
+              JOIN t t_1(a, b, z) USING (a)))))
+    WHEN MATCHED
+     AND (( SELECT count(*) AS count
+            FROM u) > 0)
+     THEN UPDATE SET b = ( SELECT q.c
+            FROM ( SELECT u.aa AS a,
+                     u.c
+                    FROM u) q
+           WHERE (q.a = t.ta))
+    WHEN NOT MATCHED
+     THEN INSERT (ta, b)
+      VALUES (s.a, ( SELECT max(x.c) AS max
+            FROM ( SELECT u.aa AS a,
+                     u.c
+                    FROM u) x))
+   RETURNING s.a,
+     s.c,
+     t.ta AS a,
+     t.b;
+END
+-- SELECT 2
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'
+pg_get_ruledef:text
+-- SELECT 0
+
+> select * from m1() x(s int, c text, a int, b text) order by 1
+s:int4 | c:text | a:int4 | b:text
+1 | u1 | 1 | u1
+2 | u2 | 2 | u2
+-- SELECT 2
+
+> select * from i1() x(a int, b text)
+a:int4 | b:text
+1 | u1
+-- SELECT 1
+
+> select * from t order by 1
+ta:int4 | b:text | z:int4
+1 | u1 | NULL
+2 | u2 | NULL
+-- SELECT 2
+
+> drop table t, u cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function m1()
+DETAIL: drop cascades to function i1()
+-- DROP TABLE
+
+> create table s(id int, o text, n int, z int)
+-- CREATE TABLE
+
+> create function a1() returns int language sql begin atomic insert into s(id) values (1) on conflict (id) do nothing returning id; end
+-- CREATE FUNCTION
+
+> create function a2() returns int language sql begin atomic insert into s(id) values (1) on conflict (id) do update set o = 'x' returning id; end
+-- CREATE FUNCTION
+
+> create function a3() returns int language sql begin atomic insert into s(id) values (1) on conflict (id) where n > 0 do nothing returning id; end
+-- CREATE FUNCTION
+
+> do 'begin perform a1(); exception when others then raise notice ''% %'', sqlstate, sqlerrm; end'
+NOTICE 00000: 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create table src(i int)
+-- CREATE TABLE
+
+> create rule r1 as on insert to src do also insert into s(id) values (new.i) on conflict (id) do update set o = excluded.o
+-- CREATE RULE
+
+> create rule r2 as on delete to src do also insert into s(id) values (old.i) on conflict (id) do nothing
+-- CREATE RULE
+
+> prepare p as insert into s(id) values (1) on conflict (id) do nothing
+-- PREPARE
+
+> execute p
+ERROR 42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> insert into src values (1)
+ERROR 42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> create unique index si on s(id)
+-- CREATE INDEX
+
+> select a1(), a2()
+a1:int4 | a2:int4
+1 | 1
+-- SELECT 1
+
+> execute p
+-- INSERT 0 0
+
+> insert into src values (1)
+-- INSERT 0 1
+
+> alter table s drop column z
+ERROR 2BP01: cannot drop column z of table s because other objects depend on it
+DETAIL: function a2() depends on column z of table s
+DETAIL: rule r1 on table src depends on column z of table s
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table s drop column n
+ERROR 2BP01: cannot drop column n of table s because other objects depend on it
+DETAIL: function a2() depends on column n of table s
+DETAIL: function a3() depends on column n of table s
+DETAIL: rule r1 on table src depends on column n of table s
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table s drop column id
+ERROR 2BP01: cannot drop column id of table s because other objects depend on it
+DETAIL: function a1() depends on column id of table s
+DETAIL: function a2() depends on column id of table s
+DETAIL: function a3() depends on column id of table s
+DETAIL: rule r1 on table src depends on column id of table s
+DETAIL: rule r2 on table src depends on column id of table s
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop index si
+-- DROP INDEX
+
+> do 'begin perform a1(); exception when others then raise notice ''% %'', sqlstate, sqlerrm; end'
+NOTICE 00000: 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> alter table s drop column o
+ERROR 2BP01: cannot drop column o of table s because other objects depend on it
+DETAIL: function a2() depends on column o of table s
+DETAIL: rule r1 on table src depends on column o of table s
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table s rename id to idd
+-- ALTER TABLE
+
+> select pg_get_function_sqlbody(oid) from pg_proc where proname ~ '^a[123]$' order by proname
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ INSERT INTO s (idd)
+   VALUES (1) ON CONFLICT(idd) DO NOTHING
+   RETURNING s.idd AS id;
+END
+BEGIN ATOMIC
+ INSERT INTO s (idd)
+   VALUES (1) ON CONFLICT(idd) DO UPDATE SET o = 'x'::text
+   RETURNING s.idd AS id;
+END
+BEGIN ATOMIC
+ INSERT INTO s (idd)
+   VALUES (1) ON CONFLICT(idd)
+   WHERE (n > 0) DO NOTHING
+   RETURNING s.idd AS id;
+END
+-- SELECT 3
+
+> drop table s, src cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to function a1()
+DETAIL: drop cascades to function a2()
+DETAIL: drop cascades to function a3()
+-- DROP TABLE
+
+> create table t(a int primary key, b text default 'd')
+-- CREATE TABLE
+
+> create table lg(a int, b text)
+-- CREATE TABLE
+
+> create function fm(int) returns int language sql begin atomic merge into t using (select $1 k) s on t.a = s.k when matched then update set b = t.b || 'fm' when not matched then insert values (s.k, 'new') returning t.a; end
+-- CREATE FUNCTION
+
+> create function fj(int) returns text language sql begin atomic update t set b = lg.b from lg where lg.a = t.a and t.a = $1 returning t.b; end
+-- CREATE FUNCTION
+
+> create rule rs as on delete to t do also insert into lg values (old.a, 'gone')
+-- CREATE RULE
+
+> create function fc(int) returns text language sql begin atomic insert into t values ($1, 'c') on conflict (a) do update set b = t.b || excluded.b returning t.b; end
+-- CREATE FUNCTION
+
+> alter table t rename to t_old
+-- ALTER TABLE
+
+> alter table lg rename to lg_old
+-- ALTER TABLE
+
+> alter table t_old rename a to aa
+-- ALTER TABLE
+
+> select fc(1), fc(1), fc(2)
+fc:text | fc:text | fc:text
+c | cc | c
+-- SELECT 1
+
+> insert into lg_old values (2, 'lg')
+-- INSERT 0 1
+
+> select fj(2)
+fj:text
+lg
+-- SELECT 1
+
+> delete from t_old where aa = 1
+-- DELETE 1
+
+> table lg_old
+a:int4 | b:text
+1 | gone
+2 | lg
+-- SELECT 2
+
+> select fm(3)
+ERROR 0A000: cannot execute MERGE on relation "t_old"
+DETAIL: MERGE is not supported for relations with rules.
+CONTEXT: SQL function "fm" statement 1
+
+> drop rule rs on t_old
+-- DROP RULE
+
+> select fm(3), fm(3), fm(2)
+fm:int4 | fm:int4 | fm:int4
+3 | 3 | 2
+-- SELECT 1
+
+> table t_old order by 1
+aa:int4 | b:text
+2 | lgfm
+3 | newfm
+-- SELECT 2
+
+> select pg_get_function_sqlbody(oid) from pg_proc where proname in ('fm', 'fj', 'fc') order by proname
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ INSERT INTO t_old (aa, b)
+   VALUES ($1, 'c'::text) ON CONFLICT(aa) DO UPDATE SET b = (t_old.b || excluded.b)
+   RETURNING t_old.b;
+END
+BEGIN ATOMIC
+ UPDATE t_old SET b = lg_old.b
+    FROM lg_old
+   WHERE ((lg_old.a = t_old.aa) AND (t_old.aa = $1))
+   RETURNING t_old.b;
+END
+BEGIN ATOMIC
+ MERGE INTO t_old
+    USING ( SELECT $1 AS k) s
+    ON (t_old.aa = s.k)
+    WHEN MATCHED
+     THEN UPDATE SET b = (t_old.b || 'fm'::text)
+    WHEN NOT MATCHED
+     THEN INSERT (aa, b)
+      VALUES (s.k, 'new'::text)
+   RETURNING t_old.aa AS a;
+END
+-- SELECT 3
+
+> create table ni(a int, b varchar(9))
+-- CREATE TABLE
+
+> create function nf(int) returns text language sql begin atomic insert into ni values ($1, 'N') on conflict (a) do update set b = upper(excluded.b) || lower(ni.b) returning lower(b) || ni.a; end
+-- CREATE FUNCTION
+
+> create rule nr as on insert to lg_old where new.b = 'ni' do also insert into ni values (new.a, 'R') on conflict (a) do update set b = lower(ni.b) || initcap(excluded.b)
+-- CREATE RULE
+
+> create unique index nx on ni (a)
+-- CREATE INDEX
+
+> select nf(1), nf(1)
+nf:text | nf:text
+n1 | nn1
+-- SELECT 1
+
+> insert into lg_old values (1, 'ni')
+-- INSERT 0 1
+
+> select * from ni
+a:int4 | b:varchar
+1 | nnR
+-- SELECT 1
+
+> select pg_get_functiondef('nf'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.nf(integer)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO ni (a, b)
+   VALUES ($1, 'N'::character varying) ON CONFLICT(a) DO UPDATE SET b = (upper((excluded.b)::text) || lower((ni.b)::text))
+   RETURNING (lower((ni.b)::text) || ni.a);
+END
+
+-- SELECT 1
+
+> drop table t_old, lg_old, ni cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to function nf(integer)
+DETAIL: drop cascades to function fm(integer)
+DETAIL: drop cascades to function fj(integer)
+DETAIL: drop cascades to function fc(integer)
+-- DROP TABLE
+
+> create table t(a int primary key, b text)
+-- CREATE TABLE
+
+> create table l(a int)
+-- CREATE TABLE
+
+> create rule r as on insert to t do also insert into l values (new.a)
+-- CREATE RULE
+
+> create function i1(int) returns int language sql begin atomic insert into t values ($1, 'x') returning a;
+> end
+-- CREATE FUNCTION
+
+> create function i2(int) returns int language sql as 'insert into t values ($1, ''x'') returning a'
+-- CREATE FUNCTION
+
+> create function i3(int) returns setof int language sql as 'insert into t values ($1, ''x'') returning a'
+-- CREATE FUNCTION
+
+> select i1(1)
+i1:int4
+1
+-- SELECT 1
+
+> select i1(1)
+ERROR 23505: duplicate key value violates unique constraint "t_pkey"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL function "i1" statement 1
+OBJECTS: schema=public table=t constraint=t_pkey
+
+> select i2(1)
+ERROR 23505: duplicate key value violates unique constraint "t_pkey"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL function "i2" statement 1
+OBJECTS: schema=public table=t constraint=t_pkey
+
+> select * from i3(1)
+ERROR 23505: duplicate key value violates unique constraint "t_pkey"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL function "i3" statement 1
+OBJECTS: schema=public table=t constraint=t_pkey
+
+> select i3(1)
+ERROR 23505: duplicate key value violates unique constraint "t_pkey"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL function "i3" statement 1
+OBJECTS: schema=public table=t constraint=t_pkey
+
+> drop rule r on t
+-- DROP RULE
+
+> create rule r as on insert to t do instead insert into l values (new.a)
+-- CREATE RULE
+
+> select i1(5)
+ERROR 0A000: cannot perform INSERT RETURNING on relation "t"
+HINT: You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.
+CONTEXT: SQL function "i1" statement 1
+
+> select i2(5)
+ERROR 0A000: cannot perform INSERT RETURNING on relation "t"
+HINT: You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.
+CONTEXT: SQL function "i2" statement 1
+

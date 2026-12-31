@@ -1070,7 +1070,7 @@ fn lsn_of_numeric(n: &Numeric) -> Result<Value> {
 fn pg_lsn_pli(a: &[Value], _: &FnCtx) -> Result<Value> {
     let n = lsn_num(&a[1]);
     if n.is_nan() {
-        return Err(err!(NUMERIC_VALUE_OUT_OF_RANGE, "cannot add NaN to pg_lsn"));
+        return Err(err!(FEATURE_NOT_SUPPORTED, "cannot add NaN to pg_lsn"));
     }
     lsn_of_numeric(&Numeric::from_i128(lsn(&a[0]) as i128).add(&n))
 }
@@ -1081,7 +1081,7 @@ fn pg_lsn_mii(a: &[Value], _: &FnCtx) -> Result<Value> {
     let n = lsn_num(&a[1]);
     if n.is_nan() {
         return Err(err!(
-            NUMERIC_VALUE_OUT_OF_RANGE,
+            FEATURE_NOT_SUPPORTED,
             "cannot subtract NaN from pg_lsn"
         ));
     }
@@ -1441,6 +1441,8 @@ pub fn tz_bound(key: &T, v: &crate::sql::expr::Expr, upper: bool) -> Option<crat
             arg_names: Vec::new(),
             defaults: Vec::new(),
             coll: None,
+            ret_coll: None,
+            ret_domain: None,
         })
     }
     static INSTANT: Def = LazyLock::new(|| def(tz_probe, T::Any, T::Timestamptz(-1)));

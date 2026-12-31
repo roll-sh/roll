@@ -1,0 +1,137 @@
+> create table vt(a int)
+-- CREATE TABLE
+
+> create function v1() returns void language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create function v3() returns void language sql as 'insert into vt values (1)'
+-- CREATE FUNCTION
+
+> create function v4() returns void language sql as 'insert into vt values (1); select 2'
+-- CREATE FUNCTION
+
+> create function vp() returns void language plpgsql as 'begin insert into vt values (7); end'
+-- CREATE FUNCTION
+
+> create function vs() returns setof void language sql as 'insert into vt values (3)'
+-- CREATE FUNCTION
+
+> select v is null, o from v1() with ordinality v(v, o)
+?column?:bool | o:int8
+t | 1
+-- SELECT 1
+
+> select v is null, o from v3() with ordinality v(v, o)
+?column?:bool | o:int8
+t | 1
+-- SELECT 1
+
+> select v is null, o from v4() with ordinality v(v, o)
+?column?:bool | o:int8
+t | 1
+-- SELECT 1
+
+> select v is null, v::text = '', o from vp() with ordinality v(v, o)
+?column?:bool | ?column?:bool | o:int8
+f | t | 1
+-- SELECT 1
+
+> select * from vs() with ordinality v(v, o)
+v:void | o:int8
+-- SELECT 0
+
+> select v is null, w from rows from (vp(), generate_series(1, 2)) x(v, w)
+?column?:bool | w:int4
+f | 1
+t | 2
+-- SELECT 2
+
+> select v is null, w from rows from (v3(), generate_series(1, 2)) x(v, w)
+?column?:bool | w:int4
+t | 1
+t | 2
+-- SELECT 2
+
+> select v is null, v::text = '' from vp() v
+?column?:bool | ?column?:bool
+f | t
+-- SELECT 1
+
+> select v is null, v::text = '' from pg_sleep(0) v
+?column?:bool | ?column?:bool
+f | t
+-- SELECT 1
+
+> select v is null, o from pg_sleep(0) with ordinality v(v, o)
+?column?:bool | o:int8
+f | 1
+-- SELECT 1
+
+> select vp() is null, v1() is null, pg_sleep(0) is null
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | f
+-- SELECT 1
+
+> select v is null from generate_series(1, 1) g left join vp() v on g = 2
+?column?:bool
+t
+-- SELECT 1
+
+> select a, count(*) from vt group by a order by a
+a:int4 | count:int8
+1 | 3
+3 | 1
+7 | 5
+-- SELECT 3
+
+> create collation smc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table sm(z text collate smc, y text collate "de-x-icu", n int)
+-- CREATE TABLE
+
+> insert into sm values ('a', 'b', 1), ('A', 'b', 2), ('b', 'c', 3)
+-- INSERT 0 3
+
+> select count(*) over (partition by z || y) from sm
+ERROR 42P21: collation mismatch between implicit collations "smc" and "de-x-icu" (at 41)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select count(*) over (order by z || y) from sm
+ERROR 42P21: collation mismatch between implicit collations "smc" and "de-x-icu" (at 37)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select count(*) over w from sm window w as (partition by n, y || z)
+ERROR 42P21: collation mismatch between implicit collations "de-x-icu" and "smc" (at 66)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select n, count(*) over (partition by z || y collate "C") from sm order by n
+n:int4 | count:int8
+1 | 1
+2 | 1
+3 | 1
+-- SELECT 3
+
+> select distinct on (max(n) over ()) n from sm order by max(n) over (), n
+n:int4
+1
+-- SELECT 1
+
+> select distinct on (max(n) over (partition by z)) n from sm order by max(n) over (partition by z) desc, n desc
+n:int4
+3
+2
+-- SELECT 2
+
+> select distinct on (max(n) over ()) n from sm order by min(n) over (), n
+ERROR 42P10: SELECT DISTINCT ON expressions must match initial ORDER BY expressions (at 21)
+
+> drop table vt, sm
+-- DROP TABLE
+
+> drop function v1, v3, v4, vp, vs
+-- DROP FUNCTION
+
+> drop collation smc
+-- DROP COLLATION
+

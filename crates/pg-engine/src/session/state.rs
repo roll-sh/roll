@@ -420,6 +420,8 @@ pub struct SessionState {
     pub temp: Arc<crate::exec::spill::TempUsage>,
     /// The current transaction used temporary objects (XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
     pub temp_used: std::cell::Cell<bool>,
+    /// A statement of this session named another one's temporary table (`exec::others`).
+    pub others_named: std::cell::Cell<bool>,
     /// The session has made or used its temporary schema (myTempNamespace): until then a
     /// `pg_temp_N` in the catalog is a former backend's, and asking for the path makes it
     /// again (`current_schema`).
@@ -490,13 +492,17 @@ pub struct SessionState {
     /// Security-restricted operations running (REFRESH MATERIALIZED VIEW's query, ...):
     /// InSecurityRestrictedOperation.
     pub sro: Cell<u32>,
+    /// This is the engine's own session, a superuser's, for an upgrade at the first login (`Engine::upgrade_session`).
+    pub upkeep: Cell<bool>,
     /// What is running, outermost first: errors and notices raised in it get CONTEXT lines.
     pub frames: RefCell<Vec<crate::error::Frame>>,
     /// SYSTEM_USER: `auth_method:identity` when the client authenticated (None: trusted).
     pub system_user: Option<String>,
-    /// Tables whose triggers are running (the statement firing them has them open):
-    /// CheckTableNotInUse refuses DDL on them.
-    pub in_use: RefCell<Vec<u32>>,
+    /// The relations of the statements that are running, outermost first, and the tables whose triggers are:
+    /// CheckTableNotInUse refuses DDL on them (`uses`).
+    pub in_use: RefCell<Vec<(u32, Use)>>,
+    /// Where in `in_use` the statement of the routine that is running begins, which isn't in its own way.
+    pub in_use_from: Cell<usize>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -544,6 +550,24 @@ pub struct SqlFnPlans {
 }
 
 impl SessionState {
+    /// The search_path a session of `role`'s has in this database.
+    pub fn path_of(&self, role: u32) -> String {
+        let cat = self.db.catalog();
+        let here = self.db.name.as_str();
+        // (process_settings' order, the most specific first.)
+        let set = [(role, Some(here)), (role, None), (0, Some(here)), (0, None)].into_iter().find_map(|(role, database)| {
+            let of = cat.role_settings.iter().filter(|e| e.role == role && e.database.as_deref() == database);
+            of.flat_map(|e| &e.settings).find(|(name, _)| name.eq_ignore_ascii_case("search_path")).map(|(_, value)| value.clone())
+        });
+        set.unwrap_or_else(|| self.settings.borrow().get_str("search_path").unwrap_or("\"$user\", public").to_string())
+    }
+
+    /// Whether nothing of a role's may run now: the engine sees to a database of its own accord, and nobody's operation is
+    /// entered (`maintain::as_owner`). A function of any role's would have a superuser's rights.
+    pub fn nobodys(&self) -> bool {
+        self.upkeep.get() && self.definer.borrow().is_empty()
+    }
+
     pub fn new(db: Arc<Database>, cluster: Arc<dyn Cluster>, user: &str, pid: i32) -> SessionState {
         let mut seed = [0u8; 8];
         let _ = getrandom::fill(&mut seed);
@@ -630,6 +654,7 @@ impl SessionState {
             pgstat: RefCell::new(crate::exec::pgstat::Pending::new_session()),
             temp: Arc::default(),
             temp_used: std::cell::Cell::new(false),
+            others_named: std::cell::Cell::new(false),
             temp_ns: std::cell::Cell::new(false),
             usable_path_memo: Default::default(),
             row_copies: Default::default(),
@@ -657,9 +682,11 @@ impl SessionState {
             keys_allowed: RefCell::default(),
             path_memo: RefCell::new(None),
             sro: Cell::new(0),
+            upkeep: Cell::new(false),
             frames: RefCell::new(Vec::new()),
             system_user: None,
             in_use: RefCell::new(Vec::new()),
+            in_use_from: Cell::new(0),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),
@@ -694,15 +721,72 @@ impl SessionState {
             .cursors
             .try_borrow()
             .is_ok_and(|c| c.values().any(|c| c.lazy.is_some() && c.rels.contains(&oid)));
-        if cursor || self.in_use.borrow().contains(&oid) {
-            return Err(crate::error::Error::new(
-                crate::error::code::OBJECT_IN_USE,
-                format!(
-                    "cannot {stmt} \"{name}\" because it is being used by active queries in this session"
-                ),
-            ));
+        if cursor || self.in_use.borrow()[..self.in_use_from.get()].iter().any(|u| u.0 == oid) {
+            return Err(in_use_error(stmt, name));
         }
         Ok(())
+    }
+
+    /// `check_not_in_use`, for what is only in the way of a statement that uses the table in a way `that` says.
+    pub fn check_no_use(&self, that: impl Fn(Use) -> bool, oid: u32, stmt: &str, name: &str) -> Result<()> {
+        match self.in_use.borrow()[..self.in_use_from.get()].iter().any(|u| u.0 == oid && that(u.1)) {
+            true => Err(in_use_error(stmt, name)),
+            false => Ok(()),
+        }
+    }
+
+    /// A trigger on `t` is called, until this drops. An AFTER one comes when the rows of its statement are all written, and has only the
+    /// table open (AfterTriggerExecute): its statement may be over by COMMIT. A BEFORE one of a statement comes before the first row.
+    pub fn in_trigger(&self, t: u32, before: bool, row: bool) -> InTrigger<'_> {
+        let mut u = self.in_use.borrow_mut();
+        let len = u.len();
+        let mut writing = Vec::new();
+        if !(before && row) {
+            for (i, x) in u.iter_mut().enumerate().skip(self.in_use_from.get()).filter(|(_, x)| x.1 == Use::Writes) {
+                x.1 = if before { Use::WillWrite } else { Use::Wrote };
+                writing.push(i);
+            }
+        }
+        u.push((t, if before && row { Use::Writes } else { Use::Reads }));
+        InTrigger(self, len, writing)
+    }
+
+    /// A statement that reads or changes `rels` begins to run (or one of none, `[]`), and the one before it in the same
+    /// routine is over.
+    #[inline]
+    pub fn uses(&self, rels: impl IntoIterator<Item = (u32, Use)>) {
+        let mut u = self.in_use.borrow_mut();
+        u.truncate(self.in_use_from.get());
+        u.extend(rels);
+    }
+
+    /// The running statement goes on to change `oid`, a partition that a row went to.
+    pub fn uses_too(&self, oid: u32) {
+        let mut u = self.in_use.borrow_mut();
+        if !u[self.in_use_from.get().min(u.len())..].contains(&(oid, Use::Writes)) {
+            u.push((oid, Use::Writes));
+        }
+    }
+
+    /// The query of a loop or a cursor has run. One that changes anything has run to its end and has nothing open: its rows are kept
+    /// (PORTAL_ONE_RETURNING, PORTAL_ONE_MOD_WITH). Another's portal is open until the loop ends.
+    pub fn portal_ran(&self) {
+        let (mut u, from) = (self.in_use.borrow_mut(), self.in_use_from.get());
+        if u.get(from..).is_some_and(|u| u.iter().any(|x| x.1 != Use::Reads)) {
+            u.truncate(from);
+        }
+    }
+
+    /// The transaction ends in the middle of what runs: a loop's portal has its rows by now, and nothing is open any more
+    /// (HoldPinnedPortals).
+    pub fn uses_nothing(&self) {
+        self.in_use.borrow_mut().fill((0, Use::Reads));
+    }
+
+    /// Until this drops, what runs is run by the current statement, whose relations are in use: a function it calls, the body
+    /// of a loop over its rows.
+    pub fn still_uses(&self) -> StillUses<'_> {
+        StillUses(self, self.in_use_from.replace(self.in_use.borrow().len()))
     }
 
     /// Run `f` inside `frame`: an error leaving it gets the CONTEXT lines of every frame
@@ -741,6 +825,7 @@ impl SessionState {
         self.settings.borrow_mut().clear_restricted();
         self.frames.borrow_mut().clear();
         self.in_use.borrow_mut().clear();
+        self.in_use_from.set(0);
         *self.copy_progress.borrow_mut() = None;
         self.in_vacuum.set(false);
         self.index_progress.set(1);
@@ -756,7 +841,7 @@ impl SessionState {
             ("rls_unforced", self.rls_unforced.get()),
             ("sro", self.sro.get() != 0),
             ("frames", !self.frames.borrow().is_empty()),
-            ("in_use", !self.in_use.borrow().is_empty()),
+            ("in_use", self.in_use_from.get() != 0),
             ("copy_progress", self.copy_progress.borrow().is_some()),
             ("in_vacuum", self.in_vacuum.get()),
             ("index_progress", self.index_progress.get() != 1),
@@ -1021,6 +1106,11 @@ impl SessionState {
         format!("pg_temp_{}", self.proc.number())
     }
 
+    /// Whether schema `schema` is another session's for temporary objects (`RELATION_IS_OTHER_TEMP`, of a relation in it).
+    pub fn others_temp(&self, cat: &crate::catalog::Catalog, schema: u32) -> bool {
+        cat.schemas.get(&schema).is_some_and(|s| s.name.starts_with("pg_temp_") && s.name != self.temp_schema())
+    }
+
     /// Release session-level advisory locks (pg_advisory_unlock_all, disconnect).
     pub fn release_advisory(&self) {
         // The map's keys end in the lock mode (0 exclusive, 1 shared).
@@ -1110,5 +1200,67 @@ fn prng_seeded(mut seed: u64) -> (u64, u64) {
         (0x5851_F42D_4C95_7F2D, 0x1405_7B7E_F767_814F)
     } else {
         (s0, s1)
+    }
+}
+
+fn in_use_error(stmt: &str, name: &str) -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::code::OBJECT_IN_USE,
+        format!("cannot {stmt} \"{name}\" because it is being used by active queries in this session"),
+    )
+}
+
+/// What a running statement does with a relation (`SessionState::in_use`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    Reads,
+    /// It is to change rows, and hasn't yet.
+    WillWrite,
+    Writes,
+    /// It has changed all that it does.
+    Wrote,
+}
+
+impl Use {
+    /// It goes on to change rows, by the indexes and the constraints that the relation had as it began.
+    pub fn goes_on(self) -> bool {
+        matches!(self, Use::WillWrite | Use::Writes)
+    }
+
+    /// It has the relation's indexes open (ExecOpenIndices).
+    pub fn has_indexes(self) -> bool {
+        matches!(self, Use::Writes | Use::Wrote)
+    }
+}
+
+/// `SessionState::in_trigger`.
+pub struct InTrigger<'a>(&'a SessionState, usize, Vec<usize>);
+
+impl Drop for InTrigger<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut u) = self.0.in_use.try_borrow_mut() {
+            u.truncate(self.1);
+            for i in &self.2 {
+                if let Some(x) = u.get_mut(*i).filter(|x| matches!(x.1, Use::WillWrite | Use::Wrote)) {
+                    x.1 = Use::Writes;
+                }
+            }
+        }
+    }
+}
+
+/// `SessionState::still_uses`.
+pub struct StillUses<'a>(&'a SessionState, usize);
+
+impl Drop for StillUses<'_> {
+    fn drop(&mut self) {
+        // (Not when what ran in it was thrown away, `clear_running`.)
+        let from = self.0.in_use_from.get();
+        if from >= self.1 {
+            if let Ok(mut u) = self.0.in_use.try_borrow_mut() {
+                u.truncate(from);
+            }
+            self.0.in_use_from.set(self.1);
+        }
     }
 }

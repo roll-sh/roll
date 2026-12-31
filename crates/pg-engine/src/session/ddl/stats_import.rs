@@ -436,7 +436,7 @@ impl Ddl<'_, '_> {
                     (Some(c), Some(t)) => match &c.key {
                         IndexKey::Column(i) => col_type(t, *i),
                         IndexKey::Expr(_) => {
-                            let bix = self.binder().bound_indexes(t)?;
+                            let bix = self.looking(|b| b.bound_indexes(t))?;
                             let b = bix.iter().find(|b| b.index.oid == ix.oid);
                             b.and_then(|b| b.keys.get(pos)).map(|k| {
                                 let ty = k.ty();

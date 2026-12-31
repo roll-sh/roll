@@ -1,0 +1,42 @@
+-- A cast to a domain with a COLLATE, over a call that is merged and whose argument has an explicit one: the domain's collation, as over a
+-- call that isn't merged. Over a COLLATE that is written there: that one.
+CREATE DATABASE locale_doc TEMPLATE template0 LOCALE 'C';
+\c locale_doc
+CREATE DOMAIN dc AS text COLLATE "C";
+CREATE DOMAIN dn AS text;
+CREATE FUNCTION s1(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+CREATE FUNCTION s2(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::varchar::text';
+CREATE FUNCTION s3(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT s1($1) || $$$$';
+CREATE FUNCTION s4(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::dc::text';
+CREATE FUNCTION one(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+CREATE FUNCTION two(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $2';
+CREATE FUNCTION pl(a text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a; END';
+CREATE FUNCTION od(a text, b text) RETURNS dc LANGUAGE sql IMMUTABLE AS 'SELECT $1::dc';
+CREATE FUNCTION fx(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1 COLLATE "C"';
+CREATE TABLE t(k int, c text COLLATE "C", u text COLLATE "en-US-x-icu", n text);
+INSERT INTO t VALUES (1, 'b', 'b', 'b'), (2, 'A', 'A', 'A'), (3, 'a', 'a', 'a'), (4, 'B', 'B', 'B'), (5, '_', '_', '_');
+SELECT string_agg(k::text, '' ORDER BY (s1(c COLLATE "en-US-x-icu"))::dc::text) s1, string_agg(k::text, '' ORDER BY (s2(c COLLATE "en-US-x-icu"))::dc) s2, string_agg(k::text, '' ORDER BY (s3(c COLLATE "en-US-x-icu"))::dc::text) s3, string_agg(k::text, '' ORDER BY (s4(c COLLATE "en-US-x-icu"))::text) s4 FROM t;
+SELECT string_agg(k::text, '' ORDER BY (one(c, c COLLATE "en-US-x-icu"))::dc::text) one, string_agg(k::text, '' ORDER BY (pl(c COLLATE "en-US-x-icu"))::dc::text) pl, string_agg(k::text, '' ORDER BY (s1(c COLLATE "en-US-x-icu"))::varchar::dc::varchar) v FROM t;
+SELECT string_agg(k::text, '' ORDER BY (c COLLATE "en-US-x-icu")::dc::text) c, string_agg(k::text, '' ORDER BY (s1(c) COLLATE "en-US-x-icu")::dc::text) s1, string_agg(k::text, '' ORDER BY (s1(c COLLATE "en-US-x-icu"))::dn::text) dn, string_agg(k::text, '' ORDER BY s1(c COLLATE "en-US-x-icu")::varchar) v FROM t;
+SELECT count(*) FILTER (WHERE (s1(c COLLATE "en-US-x-icu"))::dc::text < 'a'), count(*) FILTER (WHERE (c COLLATE "en-US-x-icu")::dc::text < 'a'), max((s1(c COLLATE "en-US-x-icu"))::dc::text), min((s1(c COLLATE "en-US-x-icu"))::dc::text) FROM t;
+SELECT pg_collation_for((s1(c COLLATE "en-US-x-icu"))::dc::text), pg_collation_for((c COLLATE "en-US-x-icu")::dc::text), pg_collation_for(s1(c COLLATE "en-US-x-icu")) FROM t LIMIT 1;
+SELECT k FROM t WHERE (s1(c COLLATE "en-US-x-icu"))::dc::text < 'a' ORDER BY (s1(c COLLATE "en-US-x-icu"))::dc::text;
+SELECT greatest((s1(u) COLLATE "en-US-x-icu"), (one(c, u COLLATE "C"))::dc::text) FROM t ORDER BY k LIMIT 1;
+SELECT greatest((u COLLATE "en-US-x-icu"), (c COLLATE "C")::dc::text) FROM t;
+SELECT greatest(s1(u COLLATE "en-US-x-icu"), s1(c COLLATE "C")) FROM t;
+SELECT count(*) FILTER (WHERE (c COLLATE "en-US-x-icu")::dc::text < 'a') a, count(*) FILTER (WHERE (s1(c COLLATE "en-US-x-icu"))::dc::text < 'a') b FROM t;
+SELECT k, row_number() OVER (ORDER BY (s1(c COLLATE "en-US-x-icu"))::dc::text) a, row_number() OVER (ORDER BY (c COLLATE "en-US-x-icu")::dc::text) b FROM t ORDER BY k;
+SELECT string_agg(k::text, '' ORDER BY (CASE WHEN true THEN c COLLATE "en-US-x-icu" END)::dc::text) a, string_agg(k::text, '' ORDER BY (CASE k WHEN 0 THEN u ELSE c COLLATE "en-US-x-icu" END)::dc::text) b, string_agg(k::text, '' ORDER BY (coalesce(NULL, c COLLATE "en-US-x-icu"))::dc::text) c, string_agg(k::text, '' ORDER BY (ROW(c COLLATE "en-US-x-icu")).f1::dc::text) d FROM t;
+SELECT string_agg(k::text, '' ORDER BY (CASE WHEN true THEN (c COLLATE "en-US-x-icu")::dc END)::text) a, string_agg(k::text, '' ORDER BY s1((c COLLATE "en-US-x-icu")::dc)) b, string_agg(k::text, '' ORDER BY s1((c COLLATE "en-US-x-icu")::dc)::dc::text) c, string_agg(k::text, '' ORDER BY (s1((CASE WHEN true THEN c END) COLLATE "en-US-x-icu"))) d FROM t;
+SELECT string_agg(z::dc::text, '' ORDER BY z::dc::text) a, string_agg(z, '' ORDER BY z) b FROM (SELECT c COLLATE "en-US-x-icu" z FROM t) s;
+CREATE TABLE q1 AS SELECT (s1(c COLLATE "en-US-x-icu"))::dc::text z FROM t;
+CREATE TABLE q2 AS SELECT (c COLLATE "en-US-x-icu")::dc::text z FROM t;
+CREATE TABLE q3 AS SELECT two(c, fx(od(u, c), c)) z FROM t ORDER BY k;
+CREATE TABLE q4 AS SELECT two(c, fx(od(u, u), c)) z FROM t;
+CREATE TABLE q5 AS SELECT one(fx(od(u, c), c), c) z FROM t;
+SELECT attrelid::regclass, attcollation::regcollation FROM pg_attribute WHERE attname = 'z' AND attrelid::regclass::text ~ '^q[0-9]$' ORDER BY attrelid::regclass::text;
+CREATE INDEX i ON t (((s1(c COLLATE "en-US-x-icu"))::dc::text));
+SET enable_seqscan = off;
+SELECT k FROM t WHERE (s1(c COLLATE "en-US-x-icu"))::dc::text < 'a' ORDER BY (s1(c COLLATE "en-US-x-icu"))::dc::text;
+SELECT k FROM t ORDER BY (c COLLATE "en-US-x-icu")::dc::text;
+SELECT k FROM t WHERE (c COLLATE "en-US-x-icu")::dc::text < 'a';

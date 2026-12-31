@@ -234,12 +234,25 @@ fn with_param_junk<T>(sql: &str, standard: bool, r: Result<T>) -> Result<T> {
     .position(pos as u32))
 }
 
+/// `cached_parse`'s tag of SQL-standard bodies.
+const STORED_BODY: c_int = -5;
+
 /// A routine's body for binding: a `BEGIN ATOMIC` / `RETURN` body is text the engine stored
 /// (standard strings); any other is read under the current settings, its warnings left for
 /// `scs::take_warnings`.
 pub fn parse_body(f: &crate::catalog::Function) -> Result<Vec<RawStmt>> {
     if f.sql_body.is_some() {
-        parse(&f.body)
+        f.uses.usable()?;
+    }
+    if f.sql_body.is_some() && f.uses.is_made() {
+        crate::sql::binder::ast::parse_written_body(&f.body)
+    } else if f.sql_body.is_some() {
+        cached_parse(STORED_BODY, &f.body, || {
+            // (The upgrade writes a NATURAL JOIN out before the body has its answers: `old_defs::joined`.)
+            let mut stmts = crate::sql::binder::ast::parse_written_body(&f.body)?;
+            crate::stack::with_headroom(crate::stack::tree_headroom(f.body.len()), || crate::sql::binder::pin::pin(&mut stmts));
+            Ok(stmts)
+        })
     } else {
         parse_live(&f.body).map(|(_, s)| s)
     }
@@ -277,6 +290,35 @@ pub fn body_runs_by_statement(f: &crate::catalog::Function) -> bool {
     })
 }
 
+/// Whether SQL function `f` returns nothing and its one statement is a query that may have several rows (one that calls a
+/// set-returning function in its select list too), or it has none: it isn't bound into the calling query, which would read
+/// one row, but runs to its end (fmgr_sql), for every row's effects: `SELECT pg_notify('c', x) FROM t`. So does a SETOF void
+/// function's, whatever it is, which returns no rows.
+pub fn void_query(f: &crate::catalog::Function, cat: &crate::catalog::Catalog) -> bool {
+    // (Whether a function of the name returns a set, not what the name means: any one's word is taken for it.)
+    let _open = crate::catalog::seal::seal(false);
+    use pg_query::NodeEnum as N;
+    let srf = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+        Some(N::FuncCall(c)) => match c.funcname.last().and_then(|n| n.node.as_ref()) {
+            Some(N::String(s)) => {
+                super::func::registry().funcs.get(s.sval.as_str()).into_iter().flatten().any(|d| d.is_srf())
+                    || cat.functions_named(&s.sval).any(|f| f.returns_set)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    f.ret == crate::types::DataType::Void
+        && f.language == "sql"
+        && parse_body_quiet(f).is_ok_and(|s| {
+            let one = s.first().filter(|_| s.len() == 1).and_then(|r| r.stmt.as_deref()).and_then(|n| n.node.as_ref());
+            s.is_empty()
+                || f.returns_set && one.is_some()
+                || matches!(one, Some(N::SelectStmt(s)) if !s.from_clause.is_empty() || s.values_lists.len() > 1 || s.larg.is_some()
+                    || crate::stack::with_tree_headroom(|| s.target_list.iter().any(|t| super::nodewalk::any(t, &mut |n| srf(n)))))
+        })
+}
+
 /// Whether 1-based character position `pos` of `sql` is inside a `U&'...'` literal.
 fn in_unicode_literal(sql: &str, pos: c_int) -> bool {
     let at = char_to_byte(sql, pos.max(1) as usize);
@@ -308,7 +350,7 @@ const PARSE_CACHE_MAX_TEXT: usize = 16 << 10;
 
 /// A cached parse and the length of its text: whichever session drops it last drops it with
 /// the stack its depth needs.
-struct Trees(Result<Vec<RawStmt>>, usize);
+pub(crate) struct Trees(Result<Vec<RawStmt>>, usize);
 
 impl Drop for Trees {
     fn drop(&mut self) {
@@ -359,27 +401,50 @@ pub fn cached_parse(
     if sql.len() > PARSE_CACHE_MAX_TEXT {
         return parse();
     }
-    // (Copying a tree recurses as deep as it goes.)
-    let copy = |r: &Result<Vec<RawStmt>>| {
-        crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || r.clone())
-    };
-    let key = (tag, Box::<str>::from(sql));
-    if let Some(t) = PARSED.get(&key) {
-        return copy(&t.0);
+    if let Some(t) = PARSED.get(&(tag, Box::<str>::from(sql))) {
+        return t.copy();
     }
     let r = parse();
-    if let Ok(stmts) = &r
+    keep(tag, sql, &r);
+    r
+}
+
+/// `cached_parse` without the copy.
+pub(crate) fn kept_parse(tag: c_int, sql: &str, parse: impl FnOnce() -> Result<Vec<RawStmt>>) -> Result<std::sync::Arc<Trees>> {
+    if sql.len() > PARSE_CACHE_MAX_TEXT {
+        return Ok(std::sync::Arc::new(Trees(Ok(parse()?), sql.len())));
+    }
+    if let Some(t) = PARSED.get(&(tag, Box::<str>::from(sql))) {
+        return Ok(t);
+    }
+    let r = parse();
+    Ok(keep(tag, sql, &r).unwrap_or_else(|| std::sync::Arc::new(Trees(r, sql.len()))))
+}
+
+/// Put parse `r` of `sql` into the cache, unless it isn't one to keep: a copy of it, which is what `tree_bytes` counts.
+/// (The parser's own tree has room left in its lists: twice the bytes.)
+fn keep(tag: c_int, sql: &str, r: &Result<Vec<RawStmt>>) -> Option<std::sync::Arc<Trees>> {
+    if let Ok(stmts) = r
         && !admit_tree(sql, stmts)
     {
-        return r;
+        return None;
     }
-    // (Measuring recurses as deep as copying.)
-    let bytes = crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || tree_bytes(&r))
-        + 2 * sql.len()
-        + 128;
-    let trees = std::sync::Arc::new(Trees(copy(&r), sql.len()));
-    drop(PARSED.insert(key, trees, bytes));
-    r
+    // (Copying a tree recurses as deep as it goes, and so does measuring it.)
+    let (copy, bytes) = crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || (r.clone(), tree_bytes(r)));
+    let trees = std::sync::Arc::new(Trees(copy, sql.len()));
+    drop(PARSED.insert((tag, sql.into()), trees.clone(), bytes + 2 * sql.len() + 128));
+    Some(trees)
+}
+
+impl Trees {
+    pub(crate) fn stmts(&self) -> &[RawStmt] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    /// (Copying a tree recurses as deep as it goes.)
+    fn copy(&self) -> Result<Vec<RawStmt>> {
+        crate::stack::with_headroom(crate::stack::tree_headroom(self.1), || self.0.clone())
+    }
 }
 
 /// What a parse's trees hold on the heap, about: their protobuf encoding's length times the

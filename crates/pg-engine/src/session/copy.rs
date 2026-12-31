@@ -570,6 +570,34 @@ pub struct CopyOut {
 }
 
 impl Session {
+    /// An error if a dump's restore would refuse the rows of `t`, by a definition that an upgrade left (`old_defs::not_restored`), or
+    /// for a generated column fails for one now (`Catalog::unsaved`: tried again, for it may be mended).
+    pub(crate) fn refuse_lost(&mut self, cat: &crate::catalog::Catalog, t: &Arc<crate::catalog::Table>, may: impl FnOnce(&ExecCtx) -> Result<()>) -> Result<()> {
+        use crate::catalog::old_defs;
+        let mut lost = old_defs::not_restored(cat, t);
+        if lost.is_none() && let Some((what, mend)) = self.with_ctx(&[], |ctx| Ok(old_defs::by_a_setting(cat, t, ctx)))? {
+            let why = format!("A restore refuses {what}: it converts a constant by a setting (DateStyle, TimeZone), so it isn't immutable.");
+            lost = Some(old_defs::lost_in_a_dump(cat, t, why, &format!("Before the dump, {mend}.")));
+        }
+        if lost.is_none() && !cat.unsaved.contains(&t.oid) {
+            return Ok(());
+        }
+        self.with_ctx(&[], |ctx| may(ctx))?;
+        if let Some(e) = lost {
+            return Err(e);
+        }
+        let found = self.with_ctx(&[], |ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::restored(t, &[], ctx)))?;
+        match found.lost {
+            None => Ok(()),
+            Some((column, e)) => Err(old_defs::lost_in_a_dump(
+                cat,
+                t,
+                format!("Its generated column \"{column}\" is computed anew by a restore, and that fails for a row: {}", crate::engine::Engine::without_values(&e)),
+                &format!("Mend the row or the function, or ALTER TABLE .. ALTER COLUMN {} DROP EXPRESSION, which keeps the values.", crate::catalog::quote_ident(&column)),
+            )),
+        }
+    }
+
     /// DoCopy's table_openrv: the relation is locked before anything is read of it, and its name
     /// looked up again once the lock is held (`Ddl::open_locked`).
     fn copy_lock(&mut self, s: &pb::CopyStmt, params: &[Value]) -> Result<()> {
@@ -580,8 +608,9 @@ impl Session {
         self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
         self.with_ctx(params, |ctx| {
             let mut last = None;
+            let mut path = ctx.live_path();
             // (One that isn't there, or can't be read, is refused by what looks at it next.)
-            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &ctx.search_path) {
+            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &path) {
                 if last == Some(r.oid()) {
                     break;
                 }
@@ -590,7 +619,8 @@ impl Session {
                 txn.lock_relation(r.oid(), mode, crate::txn::locks::WaitPolicy::Block, &|| rv.relname.clone())?;
                 last = Some(r.oid());
                 drop(txn);
-                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &ctx.search_path), Ok(Some(n)) if n.oid() == r.oid()) {
+                path = path.over(&ctx.catalog());
+                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &path), Ok(Some(n)) if n.oid() == r.oid()) {
                     ctx.txn.borrow_mut().release_locks_since(mark);
                 }
             }
@@ -737,7 +767,7 @@ impl Session {
                 }],
                 locks: vec![(t.oid, crate::txn::locks::LockMode::RowExclusive)],
                 named_locks: 1,
-                ..crate::sql::binder::perms::Perms::new(cat.version)
+                ..crate::sql::binder::perms::Perms::new(self.txn.as_ref().unwrap().borrow().bound(cat.version))
             };
             let filter = self.with_ctx(params, |ctx| {
                 crate::sql::binder::perms::check(&perms, ctx)?;
@@ -954,8 +984,10 @@ impl Session {
                     }],
                     locks: vec![(t.oid, crate::txn::locks::LockMode::AccessShare)],
                     named_locks: 1,
-                    ..crate::sql::binder::perms::Perms::new(cat.version)
+                    ..crate::sql::binder::perms::Perms::new(self.txn.as_ref().unwrap().borrow().bound(cat.version))
                 };
+                // (What pg_dump asks for: it would end well, and its dump restore without these rows.)
+                self.refuse_lost(&cat, &t, |ctx| crate::sql::binder::perms::check(&perms, ctx))?;
                 rel_perms = Some(perms);
                 let rel = if rv.schemaname.is_empty() {
                     crate::catalog::quote_ident(&rv.relname)
@@ -1239,6 +1271,7 @@ impl Session {
                     && (f.default.is_some() || !target.contains(&i))
                     && t.columns[i].generated.is_none()
                 {
+                    rules.needs(i)?;
                     crate::sql::binder::check_folds(d, ctx)?;
                 }
             }
@@ -1595,11 +1628,18 @@ impl CopyReader<'_> {
                     else {
                         continue;
                     };
-                    if let Err(err) = d.check(v, ctx) {
+                    // (domain_check_input: only what the domain itself refuses is skipped, not what its CHECK raises.)
+                    let found = d.refusal(v, ctx);
+                    let refused = found.is_ok();
+                    if let Some(err) = found.unwrap_or_else(Some) {
+                        let within = |err: Error, line: String| match err.context.as_deref().map(|c| format!("{c}\n{line}")) {
+                            Some(both) => err.context(both),
+                            None => err.context(line),
+                        };
                         let colname = &t.columns[col].name;
                         let mut context = format!("COPY {}, line {}, column {colname}", t.name, line.0);
                         if f.binary {
-                            return Ok((kept, kept_lines, Some(err.context(context))));
+                            return Ok((kept, kept_lines, Some(within(err, context))));
                         }
                         let shown = if v.is_null() {
                             "null input".to_string()
@@ -1610,8 +1650,8 @@ impl CopyReader<'_> {
                         };
                         context.push_str(": ");
                         context.push_str(&shown);
-                        if !f.on_error_ignore {
-                            return Ok((kept, kept_lines, Some(err.context(context))));
+                        if !f.on_error_ignore || !refused {
+                            return Ok((kept, kept_lines, Some(within(err, context))));
                         }
                         self.st.skipped += 1;
                         if let Some(limit) = f.reject_limit

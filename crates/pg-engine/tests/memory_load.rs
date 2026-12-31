@@ -473,3 +473,272 @@ fn plain_cursor_restarts_after_own_current_writes() {
         s.query("ROLLBACK").unwrap();
     }
 }
+
+/// What an index's page model takes (`ginsim::MODEL_BYTES`) has a limit whatever the values are: elements longer than a page, compressible and not, more keys than
+/// fit, and rows much longer decompressed than stored. The index is built all the same, or refused as in PostgreSQL.
+#[test]
+fn index_models_keep_to_their_limit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "models");
+    s.query("SET max_parallel_maintenance_workers = 0; CREATE FUNCTION rnd(int, int) RETURNS text LANGUAGE sql AS 'SELECT string_agg(md5(($1 * 1000 + g)::text), '''') FROM generate_series(1, $2 / 32) g'").unwrap();
+    // (Values of the rows, the index, what the build and a plan may take in MB, what refuses the build, a search and what it counts.)
+    let cases = [
+        ("ARRAY[g || repeat('lorem ipsum ', 1666), 'k' || g % 4] v FROM generate_series(1, 400) g", "gin (v)", 100.0, None, "v @> ARRAY['k1']", "100"),
+        ("ARRAY[rnd(g, 20000)] v FROM generate_series(1, 300) g", "gin (v)", 100.0, Some("54000"), "", ""),
+        ("(SELECT array_agg(g * 100000 + x) FROM generate_series(1, 25000) x) v FROM generate_series(1, 160) g", "gin (v)", 640.0, None, "v @> ARRAY[700007]", "1"),
+        ("g || repeat('lorem ipsum ', 1666) v FROM generate_series(1, 5000) g", "brin (v)", 60.0, None, "v = 7 || repeat('lorem ipsum ', 1666)", "1"),
+    ];
+    let mut wrong = Vec::new();
+    for (rows, index, bound, refused, find, found) in cases {
+        s.query(&format!("CREATE TABLE m AS SELECT {rows}")).unwrap();
+        let before = CUR.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let built = s.query(&format!("CREATE INDEX i ON m USING {index}"));
+        assert_eq!(built.as_ref().err().map(|e| &*e.code), refused, "{index}: {:?}", built.err());
+        if refused.is_none() {
+            // (Its size is told all the same: 4 million keys take more than 40 MB.)
+            let pages = format!("{:?}", s.query("SELECT (pg_relation_size('i') / 8192 > 5000)::text").unwrap().pop().unwrap().rows);
+            assert_eq!(pages.contains("true"), rows.contains("25000"), "{index} over {rows}: {pages}");
+            s.query(&format!("EXPLAIN SELECT 1 FROM m WHERE {find}")).unwrap();
+        }
+        let peak = PEAK.load(Relaxed).saturating_sub(before) as f64 / MB;
+        if refused.is_none() {
+            // (And the size follows the table: half as many rows again, no other index than its build's before a VACUUM. What that takes is
+            // told apart: the rows alone, the same into a table without an index, are 80 arrays of 25,000.)
+            if rows.contains("25000") {
+                let took = |s: &mut pg_engine::session::Session, what: &str| {
+                    let before = CUR.load(Relaxed);
+                    PEAK.store(before, Relaxed);
+                    s.query(what).unwrap();
+                    let mb = PEAK.load(Relaxed).saturating_sub(before) as f64 / MB;
+                    eprintln!("  {}: {mb:.0} MB, {:.0} kept", &what[..what.len().min(40)], (CUR.load(Relaxed) as f64 - before as f64) / MB);
+                    mb
+                };
+                s.query("SELECT pg_relation_size('i') AS was, 0::float8 AS now INTO sizes; CREATE TABLE bare(v int[])").unwrap();
+                let more = "SELECT (SELECT array_agg(x + 100000000) FROM unnest(v) x) FROM m LIMIT 80";
+                took(&mut s, &format!("INSERT INTO bare {more}"));
+                took(&mut s, &format!("INSERT INTO m {more}"));
+                took(&mut s, "UPDATE sizes SET now = pg_relation_size('i') / was::float8");
+                let vacuum = took(&mut s, "VACUUM m");
+                if vacuum > bound {
+                    wrong.push(format!("VACUUM of {rows}: {vacuum:.0} MB of {bound:.0}"));
+                }
+                let grown = s.query("SELECT (now BETWEEN 1.3 AND 1.7)::text || (SELECT relpages = pg_relation_size('i') / 8192 FROM pg_class WHERE relname = 'i')::text, now FROM sizes").unwrap().pop().unwrap().rows;
+                assert!(format!("{grown:?}").contains("truetrue"), "{grown:?}");
+                s.query("DROP TABLE sizes, bare").unwrap();
+            }
+        }
+        eprintln!("{index} over {rows}: {peak:.0} MB");
+        if peak > bound {
+            wrong.push(format!("{index} over {rows}: {peak:.0} MB of {bound:.0}"));
+        }
+        if refused.is_none() {
+            let n = s.query(&format!("SELECT count(*)::text FROM m WHERE {find}")).unwrap().pop().unwrap().rows;
+            assert_eq!(format!("{n:?}").matches(&format!("\"{found}\"")).count(), 1, "{index}: {n:?}");
+        }
+        s.query("DROP TABLE m").unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A search by an index whose structure is past its limit reads the rows, and one by many key ranges or candidates reads those: a few at a time, not a
+/// list of them all.
+#[test]
+fn a_search_holds_a_few_rows_at_a_time() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "rows");
+    // (6,000 rows of 12 kB that don't compress: 72 MB. A search wants none of them, a few, or all with a condition beside it that leaves a few.)
+    s.query("CREATE EXTENSION pg_trgm; CREATE FUNCTION rnd(int, int) RETURNS text LANGUAGE sql AS 'SELECT string_agg(md5(($1 * 1000 + g)::text), '''') FROM generate_series(1, $2 / 32) g'").unwrap();
+    s.query("CREATE TABLE r AS SELECT g id, ARRAY[rnd(g, 2000), rnd(g + 10000, 2000), rnd(g + 20000, 2000), 'k' || g % 1000, 'all'] a, 'all ' || rnd(g + 100000, 6000) t FROM generate_series(1, 6000) g").unwrap();
+    s.query("CREATE INDEX r_a ON r USING gin (a); CREATE INDEX r_t ON r USING gin (t gin_trgm_ops); CREATE INDEX r_b ON r USING brin (id); ANALYZE r; SET enable_seqscan = off").unwrap();
+    let mut wrong = Vec::new();
+    for limit in [4 << 20, 0] {
+        pg_engine::exec::search::BUDGET_FOR_TEST.store(limit, Relaxed);
+        for (find, found) in [("a @> ARRAY['k7']", "6"), ("a @> ARRAY['none']", "0"), ("t LIKE '%all %' AND id < 5", "4"), ("id > 0 AND t = 'none'", "0"), ("a && ARRAY['all'] AND id < 9", "8")] {
+            // (The first search makes the structure, or gives it up.)
+            for turn in 0..2 {
+                let before = CUR.load(Relaxed);
+                PEAK.store(before, Relaxed);
+                let n = s.query(&format!("SELECT count(*)::text FROM r WHERE {find}")).unwrap().pop().unwrap().rows;
+                let peak = PEAK.load(Relaxed).saturating_sub(before) as f64 / MB;
+                assert_eq!(format!("{n:?}").matches(&format!("\"{found}\"")).count(), 1, "{find}: {n:?}");
+                eprintln!("limit {limit}, {find}, search {turn}: {peak:.0} MB");
+                if turn == 1 && peak > 32.0 {
+                    wrong.push(format!("limit {limit}, {find}: {peak:.0} MB"));
+                }
+            }
+        }
+    }
+    pg_engine::exec::search::BUDGET_FOR_TEST.store(0, Relaxed);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Many searches that come upon a structure to be given up or made again wait for the one that does it, and use what it made: each built its own once,
+/// and twenty at a time took the server down. One that is cancelled at it leaves it to the next, who doesn't get its error.
+#[test]
+fn searches_wait_for_one_builder() {
+    use pg_engine::exec::search::{BUDGET_FOR_TEST, BUILT_FOR_TEST};
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(options(dir.path())).unwrap();
+    let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let client = || PgClient::connect(&addr, "postgres", "", "postgres").unwrap();
+    let mut c = client();
+    let mut run = |sql: &str| format!("{:?}", c.simple_query(sql).unwrap());
+    run("CREATE TABLE h (id int, a text[]); CREATE INDEX h_a ON h USING gin (a)");
+    let rows = |from: usize, to: usize| {
+        format!("INSERT INTO h SELECT g, ARRAY['k' || g % 10, repeat(md5(g::text), 30), repeat(md5((-g)::text), 30)] FROM generate_series({from}, {to}) g")
+    };
+    // N searches at once: their answers, how many built, and the heap they took at the most.
+    let find = "SELECT 'found', count(*) FROM h WHERE a @> ARRAY['k3']";
+    let mut others: Vec<PgClient> = (0..N).map(|_| client()).collect();
+    for o in &mut others {
+        o.simple_query("SET enable_seqscan = off").unwrap();
+    }
+    let mut at_once = |first: Option<&str>| {
+        let (built, before) = (BUILT_FOR_TEST.load(Relaxed), CUR.load(Relaxed));
+        PEAK.store(before, Relaxed);
+        let go = Barrier::new(N);
+        let each = |(i, o): (usize, &mut PgClient)| {
+            // (The one that is to be cancelled goes first.)
+            if let Some(sql) = first.filter(|_| i == 0) {
+                o.simple_query(sql).unwrap();
+            }
+            go.wait();
+            if first.is_some() && i > 0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            format!("{:?}", o.simple_query(find).unwrap())
+        };
+        let each = &each;
+        let said: Vec<String> = std::thread::scope(|sc| {
+            let all: Vec<_> = others.iter_mut().enumerate().map(|x| sc.spawn(move || each(x))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        (said, BUILT_FOR_TEST.load(Relaxed) - built, PEAK.load(Relaxed).saturating_sub(before) as f64 / MB)
+    };
+    let right = |said: &[String], n: usize| said.iter().all(|s| s.contains(&format!("\"{n}\"")) || s.contains(&format!("{:?}", n.to_string().as_bytes())));
+    // Missing: one builds.
+    run(&rows(1, 4000));
+    let (said, built, _) = at_once(None);
+    assert!(right(&said, 400) && built == 1, "missing: {built} built, {said:?}");
+    // Piled up: one builds it again. (Twice as many rows and 4,096 more than it was built of.)
+    run(&rows(4001, 17000));
+    let (said, built, _) = at_once(None);
+    assert!(right(&said, 1700) && built == 1, "stale: {built} built, {said:?}");
+    // Past its limit by what was added: nobody builds.
+    BUDGET_FOR_TEST.store(24 << 20, Relaxed);
+    run("INSERT INTO h SELECT g, ARRAY['x' || g] FROM generate_series(1, 10) g");
+    let (said, built, peak) = at_once(None);
+    assert!(right(&said, 1700) && built == 0, "given up: {built} built, {said:?}");
+    eprintln!("{N} searches as it is given up: {peak:.0} MB");
+    // (16 at a time read a few rows each.)
+    assert!(peak < 200.0, "{N} searches took {peak:.0} MB");
+    BUDGET_FOR_TEST.store(0, Relaxed);
+    // Cancelled as it builds: the next one does, and only the first has the error.
+    for ms in [5, 20, 60] {
+        run("DROP INDEX h_a; CREATE INDEX h_a ON h USING gin (a)");
+        let (said, built, _) = at_once(Some(&format!("SET statement_timeout = {ms}")));
+        let timeout = said[0].contains("57014");
+        assert!(right(&said[1..], 1700) && (timeout || right(&said[..1], 1700)), "cancelled after {ms} ms: {said:?}");
+        assert!(built <= 1 + timeout as usize, "cancelled after {ms} ms: {built} built");
+        eprintln!("cancelled after {ms} ms: {timeout}, {built} built");
+        at_once(Some("RESET statement_timeout"));
+    }
+}
+
+/// What a table's writes take in the log its structures follow has a limit, and a structure that was given up keeps nothing in it.
+#[test]
+fn a_structures_log_is_bounded() {
+    use pg_engine::exec::search::BUDGET_FOR_TEST;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "log");
+    s.query("CREATE TABLE l (id int, a text[]); CREATE INDEX l_a ON l USING gin (a); SET enable_seqscan = off; INSERT INTO l SELECT g, ARRAY['k' || g % 10] FROM generate_series(1, 1000) g").unwrap();
+    let find = "SELECT count(*)::text FROM l WHERE a @> ARRAY['k3']";
+    // (Rows of 1.8 kB that don't compress: a longer value is stored beside its row, and the log has what points at it.)
+    let more = "INSERT INTO l SELECT g, ARRAY['k' || g % 10, (SELECT string_agg(md5((g * 100 + x)::text), '') FROM generate_series(1, 56) x)] FROM generate_series(1, 1000) g";
+    let db = s.state.db.clone();
+    let mut held = |limit: usize, turns: usize| {
+        BUDGET_FOR_TEST.store(limit, Relaxed);
+        s.query(find).unwrap();
+        let mut most = 0;
+        for _ in 0..turns {
+            s.query(more).unwrap();
+            most = most.max(db.watch.log_bytes());
+        }
+        let n = s.query(find).unwrap().pop().unwrap().rows;
+        (most as f64 / MB, db.watch.log_bytes() as f64 / MB, format!("{n:?}"))
+    };
+    let (most, _, n) = held(0, 90);
+    eprintln!("a structure's log: {most:.0} MB");
+    assert!(most > 50.0 && most < 160.0, "{most:.0} MB of log");
+    assert!(n.contains("9100"), "{n}");
+    held(1 << 20, 1);
+    // (The index's size model reads the log as well, as a query is planned: nothing is left then.)
+    let (_, left, n) = held(1 << 20, 10);
+    BUDGET_FOR_TEST.store(0, Relaxed);
+    eprintln!("one given up: {left:.0} MB left");
+    assert!(left < 1.0 && n.contains("10200"), "{left:.0} MB of log, {n}");
+}
+
+/// A build, and the model of what it built, end at a timeout and a cancel wherever they are.
+#[test]
+fn an_index_builds_model_ends_at_a_cancel() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(options(dir.path())).unwrap();
+    let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut c = PgClient::connect(&addr, "postgres", "", "postgres").unwrap();
+    c.simple_query("CREATE TABLE m (id int, v int[]); INSERT INTO m SELECT g, (SELECT array_agg(g * 100000 + x) FROM generate_series(1, 25000) x) FROM generate_series(1, 100) g").unwrap();
+    // (How long a build takes: the fastest so far, the first reads the table from the disk.)
+    let build = |c: &mut PgClient| {
+        let start = std::time::Instant::now();
+        let failed = c.simple_query("CREATE INDEX i ON m USING gin (v)").unwrap().into_iter().find_map(|e| if let common::Event::Error(f) = e { Some(f) } else { None });
+        let took = start.elapsed();
+        match &failed {
+            Some(f) => assert_eq!(f.code, "57014", "{}", f.message),
+            None => _ = c.simple_query("DROP INDEX i").unwrap(),
+        }
+        (took, failed.is_some())
+    };
+    let mut whole = (0..3).map(|_| build(&mut c).0).min().unwrap();
+    let (mut late, mut ended) = (Vec::new(), 0);
+    // (`at`: when the build was told to end, known when it has.)
+    let mut one = |c: &mut PgClient, whole: &mut Duration, at: &mut dyn FnMut() -> Duration, what: &str| {
+        let (took, failed) = build(c);
+        let at = at();
+        ended += failed as usize;
+        // (Freeing millions of keys takes its time too. Without the looks every one takes the whole build.)
+        if took > at + *whole / 3 + Duration::from_millis(200) {
+            late.push(format!("{what} at {at:?}: {took:?}, {} (all of it {whole:?})", if failed { "ended" } else { "built" }));
+        }
+        if !failed {
+            *whole = took.min(*whole);
+        }
+    };
+    for i in 1..=12u32 {
+        let at = whole * i / 13;
+        c.simple_query(&format!("SET statement_timeout = {}", at.as_millis().max(1))).unwrap();
+        one(&mut c, &mut whole, &mut || at, "a timeout");
+    }
+    c.simple_query("SET statement_timeout = 0; SET application_name = 'builder'").unwrap();
+    for i in [3u32, 6, 8, 10] {
+        let at = whole * i / 13;
+        let addr = addr.clone();
+        let start = std::time::Instant::now();
+        let other = std::thread::spawn(move || {
+            let mut c = PgClient::connect(&addr, "postgres", "", "postgres").unwrap();
+            std::thread::sleep(at);
+            let now = start.elapsed();
+            c.simple_query("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'builder' AND state = 'active'").unwrap();
+            now
+        });
+        let mut other = Some(other);
+        one(&mut c, &mut whole, &mut || other.take().unwrap().join().unwrap(), "a cancel");
+    }
+    assert!(late.is_empty() && ended >= 8, "{ended} ended of 16, all of it {whole:?}; {late:#?}");
+}

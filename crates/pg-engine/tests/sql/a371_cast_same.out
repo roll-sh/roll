@@ -1,0 +1,371 @@
+> create table ca(k text[], n numeric[], t timestamp[], i int)
+-- CREATE TABLE
+
+> insert into ca values ('{ab}', '{1.42}', '{2020-01-01 10:00:00.4}', 0), ('{a}', '{1.4}', '{2020-01-01 10:00:00}', 1)
+-- INSERT 0 2
+
+> select k::varchar(1)[], k::varchar[], k::varchar(2)[] from ca order by i
+k:varchar[] | k:varchar[] | k:varchar[]
+{a} | {ab} | {ab}
+{a} | {a} | {a}
+-- SELECT 2
+
+> select min((k::varchar(1)[])[1]), max((k::varchar[])[1]) from ca
+min:text | max:text
+a | ab
+-- SELECT 1
+
+> select k::varchar[] from ca group by k::varchar[], k::varchar(1)[] order by 1
+k:varchar[]
+{a}
+{ab}
+-- SELECT 2
+
+> select i from ca where k::varchar(1)[] = '{a}' and k::varchar[] = '{ab}'
+i:int4
+0
+-- SELECT 1
+
+> select i from ca where k::varchar(1)[] = '{a}' and k::varchar(2)[] = '{ab}'
+i:int4
+0
+-- SELECT 1
+
+> select i from ca where n::numeric(5,1)[] = '{1.4}' and n::numeric[] = '{1.42}'
+i:int4
+0
+-- SELECT 1
+
+> select i from ca where t::timestamp(0)[] = '{2020-01-01 10:00:00}' and t::timestamp[] = '{2020-01-01 10:00:00.4}'
+i:int4
+0
+-- SELECT 1
+
+> select i from ca where k::varchar(1)[] <> k::varchar[]
+i:int4
+0
+-- SELECT 1
+
+> create index ca_k on ca((k::varchar(1)[]))
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select i from ca where k::varchar[] = '{ab}'
+QUERY PLAN:text
+Seq Scan on ca
+  Disabled: true
+  Filter: ((k)::character varying[] = '{ab}'::character varying[])
+-- EXPLAIN
+
+> select i from ca where k::varchar[] = '{ab}'
+i:int4
+0
+-- SELECT 1
+
+> select i from ca where k::varchar(1)[] = '{a}' order by i
+i:int4
+0
+1
+-- SELECT 2
+
+> reset enable_seqscan
+-- RESET
+
+> create table cu(k text[])
+-- CREATE TABLE
+
+> create unique index on cu((k::varchar(1)[]))
+-- CREATE INDEX
+
+> insert into cu values ('{ab}') on conflict ((k::varchar[])) do nothing
+ERROR 42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> insert into cu values ('{ab}'), ('{ac}') on conflict ((k::varchar(1)[])) do nothing returning k
+k:text[]
+{ab}
+-- INSERT 0 1
+
+> create table cp(k text[], i int) partition by list ((k::varchar(1)[]))
+-- CREATE TABLE
+
+> create table cp1 partition of cp for values in ('{a}')
+-- CREATE TABLE
+
+> create table cpd partition of cp default
+-- CREATE TABLE
+
+> insert into cp values ('{ab}', 0), ('{a}', 1), ('{b}', 2)
+-- INSERT 0 3
+
+> select i from cp where k::varchar[] = '{ab}'
+i:int4
+0
+-- SELECT 1
+
+> explain (costs off) select i from cp where k::varchar(1)[] = '{a}'
+QUERY PLAN:text
+Seq Scan on cp1 cp
+  Filter: ((k)::character varying(1)[] = '{a}'::character varying[])
+-- EXPLAIN
+
+> select i from cp where k::varchar(1)[] = '{a}' order by i
+i:int4
+0
+1
+-- SELECT 2
+
+> create table cc(k text[] check (k::varchar(1)[] = '{a}'))
+-- CREATE TABLE
+
+> insert into cc values ('{ab}'), ('{a}')
+-- INSERT 0 2
+
+> set constraint_exclusion = on
+-- SET
+
+> select k from cc where k::varchar[] = '{ab}'
+k:text[]
+{ab}
+-- SELECT 1
+
+> reset constraint_exclusion
+-- RESET
+
+> create table cg(b box, c circle, s lseg, p path)
+-- CREATE TABLE
+
+> insert into cg values ('(0,0),(1,1)', '<(0,0),1>', '[(0,0),(1,1)]', '[(0,0),(1,1)]')
+-- INSERT 0 1
+
+> select b from cg where b = '(0,0),(1,1)'::box and b = '(0,0),(2,0.5)'::box
+b:603
+(1,1),(0,0)
+-- SELECT 1
+
+> select c from cg where c = '<(5,5),1>'::circle and c = '<(0,0),1>'::circle
+c:718
+<(0,0),1>
+-- SELECT 1
+
+> select p from cg where p = '[(0,0),(1,1)]'::path and p = '[(5,5),(6,7)]'::path
+p:602
+[(0,0),(1,1)]
+-- SELECT 1
+
+> update cg set b = b where b = '(0,0),(1,1)'::box and b = '(0,0),(2,0.5)'::box returning b
+b:603
+(1,1),(0,0)
+-- UPDATE 1
+
+> create table cf(k float4, n numeric, i int)
+-- CREATE TABLE
+
+> insert into cf values (1.1, 1.1, 0), (2, 2, 1)
+-- INSERT 0 2
+
+> select i from cf where k::numeric in ('1.1'::float4, '2'::float4) order by i
+i:int4
+1
+-- SELECT 1
+
+> select i from cf where n in ('1.1'::float4, '2'::float4) order by i
+i:int4
+1
+-- SELECT 1
+
+> select i from cf where n not in ('1.1'::float4, '2'::float4) order by i
+i:int4
+0
+-- SELECT 1
+
+> select i from cf where i in ('1.1'::float4, '1'::float4) order by i
+i:int4
+1
+-- SELECT 1
+
+> select 1.1::numeric in ('1.1'::float4, '2'::float4), 16777217 in ('16777216'::float4, '2'::float4)
+?column?:bool | ?column?:bool
+f | f
+-- SELECT 1
+
+> explain (costs off) select i from cf where n in ('1.1'::float4, '2'::float4)
+QUERY PLAN:text
+Seq Scan on cf
+  Filter: ((n)::double precision = ANY ('{1.1,2}'::real[]))
+-- EXPLAIN
+
+> create table n1(k numeric(5,2)) partition by list (k)
+-- CREATE TABLE
+
+> create table n11 partition of n1 for values in (1)
+-- CREATE TABLE
+
+> create table n12 partition of n1 for values in (2)
+-- CREATE TABLE
+
+> explain (costs off) select * from n1 where k::numeric(8,2) = 1
+QUERY PLAN:text
+Seq Scan on n11 n1
+  Filter: ((k)::numeric(8,2) = '1'::numeric)
+-- EXPLAIN
+
+> explain (costs off) select * from n1 where k::numeric(6,3) = 1
+QUERY PLAN:text
+Append
+  ->  Seq Scan on n11 n1_1
+        Filter: ((k)::numeric(6,3) = '1'::numeric)
+  ->  Seq Scan on n12 n1_2
+        Filter: ((k)::numeric(6,3) = '1'::numeric)
+-- EXPLAIN
+
+> create table n2(k time) partition by list (k)
+-- CREATE TABLE
+
+> create table n21 partition of n2 for values in ('10:00')
+-- CREATE TABLE
+
+> create table n22 partition of n2 for values in ('11:00')
+-- CREATE TABLE
+
+> explain (costs off) select * from n2 where k::time(6) = '10:00'
+QUERY PLAN:text
+Seq Scan on n21 n2
+  Filter: ((k)::time(6) without time zone = '10:00:00'::time without time zone)
+-- EXPLAIN
+
+> explain (costs off) select * from n2 where k::time(0) = '10:00'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on n21 n2_1
+        Filter: ((k)::time(0) without time zone = '10:00:00'::time without time zone)
+  ->  Seq Scan on n22 n2_2
+        Filter: ((k)::time(0) without time zone = '10:00:00'::time without time zone)
+-- EXPLAIN
+
+> create table n3(k interval) partition by list (k)
+-- CREATE TABLE
+
+> create table n31 partition of n3 for values in ('1 day')
+-- CREATE TABLE
+
+> create table n32 partition of n3 for values in ('2 days')
+-- CREATE TABLE
+
+> explain (costs off) select * from n3 where k::interval(6) = '1 day'
+QUERY PLAN:text
+Seq Scan on n31 n3
+  Filter: ((k)::interval(6) = '1 day'::interval)
+-- EXPLAIN
+
+> create table n4(k varbit(3)) partition by list (k)
+-- CREATE TABLE
+
+> create table n41 partition of n4 for values in (b'101')
+-- CREATE TABLE
+
+> create table n42 partition of n4 for values in (b'11')
+-- CREATE TABLE
+
+> explain (costs off) select * from n4 where k::varbit(5) = b'101'
+QUERY PLAN:text
+Seq Scan on n41 n4
+  Filter: ((k)::bit varying(5) = '101'::bit varying)
+-- EXPLAIN
+
+> explain (costs off) select * from n4 where k::varbit(2) = b'10'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on n41 n4_1
+        Filter: ((k)::bit varying(2) = '10'::bit varying)
+  ->  Seq Scan on n42 n4_2
+        Filter: ((k)::bit varying(2) = '10'::bit varying)
+-- EXPLAIN
+
+> create table n5(k cidr) partition by list (k)
+-- CREATE TABLE
+
+> create table n51 partition of n5 for values in ('10.0.0.0/8')
+-- CREATE TABLE
+
+> create table n52 partition of n5 for values in ('11.0.0.0/8')
+-- CREATE TABLE
+
+> explain (costs off) select * from n5 where k::inet = '10.0.0.0/8'
+QUERY PLAN:text
+Seq Scan on n51 n5
+  Filter: ((k)::inet = '10.0.0.0/8'::inet)
+-- EXPLAIN
+
+> drop table ca, cu, cp, cc, cg, cf, n1, n2, n3, n4, n5
+-- DROP TABLE
+
+> create table rl(v varchar, i int)
+-- CREATE TABLE
+
+> insert into rl select 'v' || g % 500, g from generate_series(1, 5000) g
+-- INSERT 0 5000
+
+> create index rl_t on rl((v::text))
+-- CREATE INDEX
+
+> vacuum analyze rl
+-- VACUUM
+
+> explain (costs off) select i from rl where v = 'v7' and i < 1500
+QUERY PLAN:text
+Bitmap Heap Scan on rl
+  Recheck Cond: ((v)::text = 'v7'::text)
+  Filter: (i < 1500)
+  ->  Bitmap Index Scan on rl_t
+        Index Cond: ((v)::text = 'v7'::text)
+-- EXPLAIN
+
+> select i from rl where v = 'v7' and i < 1500 order by i
+i:int4
+7
+507
+1007
+-- SELECT 3
+
+> explain (costs off) select i from rl where v in ('v7', 'v8')
+QUERY PLAN:text
+Bitmap Heap Scan on rl
+  Recheck Cond: ((v)::text = ANY ('{v7,v8}'::text[]))
+  ->  Bitmap Index Scan on rl_t
+        Index Cond: ((v)::text = ANY ('{v7,v8}'::text[]))
+-- EXPLAIN
+
+> explain (costs off) select v from rl where v::text = 'v7'
+QUERY PLAN:text
+Bitmap Heap Scan on rl
+  Recheck Cond: ((v)::text = 'v7'::text)
+  ->  Bitmap Index Scan on rl_t
+        Index Cond: ((v)::text = 'v7'::text)
+-- EXPLAIN
+
+> explain (costs off) select v from rl order by v limit 2
+QUERY PLAN:text
+Limit
+  ->  Index Scan using rl_t on rl
+-- EXPLAIN
+
+> select v from rl order by v desc limit 2
+v:varchar
+v99
+v99
+-- SELECT 2
+
+> explain (costs off) select max(v::text) from rl
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan Backward using rl_t on rl
+                Index Cond: ((v)::text IS NOT NULL)
+-- EXPLAIN
+
+> drop table rl
+-- DROP TABLE
+

@@ -1,0 +1,267 @@
+> create collation pkc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create domain pkd as text collate pkc
+-- CREATE DOMAIN
+
+> create table pk_lp(z text collate pkc, k text, n int) partition by list ((z || ''))
+-- CREATE TABLE
+
+> create table pk_lp1 partition of pk_lp for values in ('a')
+-- CREATE TABLE
+
+> create table pk_lp2 partition of pk_lp default
+-- CREATE TABLE
+
+> insert into pk_lp values ('a','a',1),('A','A',2),('b','b',3)
+-- INSERT 0 3
+
+> select n, tableoid::regclass from pk_lp order by n
+n:int4 | tableoid:regclass
+1 | pk_lp1
+2 | pk_lp1
+3 | pk_lp2
+-- SELECT 3
+
+> select n from pk_lp where z || '' = 'a' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> select n from pk_lp where z || '' = 'A' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> select n from pk_lp where z || '' in ('A','x') order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> create table pk_hp(z text collate pkc, k text, n int) partition by hash (lower(z))
+-- CREATE TABLE
+
+> create table pk_hp0 partition of pk_hp for values with (modulus 3, remainder 0)
+-- CREATE TABLE
+
+> create table pk_hp1 partition of pk_hp for values with (modulus 3, remainder 1)
+-- CREATE TABLE
+
+> create table pk_hp2 partition of pk_hp for values with (modulus 3, remainder 2)
+-- CREATE TABLE
+
+> insert into pk_hp select v, v, i from unnest(array['a','A','b','B','c','C','É','é']) with ordinality u(v,i)
+-- INSERT 0 8
+
+> select n from pk_hp where lower(z) = 'A' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> select count(*) from pk_hp where lower(z) = 'B'
+count:int8
+2
+-- SELECT 1
+
+> create table pk_hq(z text collate pkc, k text, n int) partition by hash ((z||''))
+-- CREATE TABLE
+
+> create table pk_hq0 partition of pk_hq for values with (modulus 3, remainder 0)
+-- CREATE TABLE
+
+> create table pk_hq1 partition of pk_hq for values with (modulus 3, remainder 1)
+-- CREATE TABLE
+
+> create table pk_hq2 partition of pk_hq for values with (modulus 3, remainder 2)
+-- CREATE TABLE
+
+> insert into pk_hq select * from pk_hp
+-- INSERT 0 8
+
+> select n from pk_hq where z||'' = 'A' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> select n from pk_hq where z||'' = 'é' order by n
+n:int4
+7
+8
+-- SELECT 2
+
+> create table pk_hd(k text, n int) partition by hash ((k::pkd))
+-- CREATE TABLE
+
+> create table pk_hd0 partition of pk_hd for values with (modulus 3, remainder 0)
+-- CREATE TABLE
+
+> create table pk_hd1 partition of pk_hd for values with (modulus 3, remainder 1)
+-- CREATE TABLE
+
+> create table pk_hd2 partition of pk_hd for values with (modulus 3, remainder 2)
+-- CREATE TABLE
+
+> insert into pk_hd select k, n from pk_hp
+-- INSERT 0 8
+
+> select n from pk_hd where k::pkd = 'A' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> create table pk_rp(z text collate pkc, n int) partition by range ((z||''))
+-- CREATE TABLE
+
+> create table pk_rp1 partition of pk_rp for values from ('a') to ('b')
+-- CREATE TABLE
+
+> create table pk_rp2 partition of pk_rp for values from ('b') to ('d')
+-- CREATE TABLE
+
+> insert into pk_rp values ('a',1),('A',2),('b',3),('B',4),('C',5)
+-- INSERT 0 5
+
+> select n from pk_rp where z||'' = 'A' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> select n from pk_rp where z||'' < 'B' order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> select pg_get_partkeydef('pk_lp'::regclass), pg_get_partkeydef('pk_hq'::regclass), pg_get_partkeydef('pk_hd'::regclass)
+pg_get_partkeydef:text | pg_get_partkeydef:text | pg_get_partkeydef:text
+LIST (((z || ''::text))) | HASH (((z || ''::text))) | HASH (((k)::pkd))
+-- SELECT 1
+
+> select partrelid::regclass, partcollation[0]::regcollation from pg_partitioned_table where partrelid in ('pk_lp'::regclass, 'pk_hp'::regclass, 'pk_hq'::regclass, 'pk_hd'::regclass, 'pk_rp'::regclass) order by 1
+partrelid:regclass | partcollation:4191
+pk_lp | pkc
+pk_hp | pkc
+pk_hq | pkc
+pk_hd | pkc
+pk_rp | pkc
+-- SELECT 5
+
+> create table pk_w(z text collate pkc, k text, y text collate "C") partition by range ((z || '') collate pkc, (z || '') collate "C", (k || '') collate pkc, (z collate "C" || ''), (k::pkd))
+-- CREATE TABLE
+
+> select pg_get_partkeydef('pk_w'::regclass), array(select x::regcollation from unnest(partcollation) x) from pg_partitioned_table where partrelid = 'pk_w'::regclass
+pg_get_partkeydef:text | array:4192
+RANGE (((z || ''::text)), ((z || ''::text)) COLLATE "C", ((k || ''::text)) COLLATE pkc, (((z COLLATE "C") || ''::text)), ((k)::pkd)) | {pkc,"\"C\"",pkc,"\"C\"",pkc}
+-- SELECT 1
+
+> create table pk_wx(z text collate pkc, k text)
+-- CREATE TABLE
+
+> create index pk_wxi on pk_wx ((z || '') collate pkc, (z || '') collate "C", (k || '') collate pkc, (z collate "C" || ''), (k || '') collate "default")
+-- CREATE INDEX
+
+> select pg_get_indexdef('pk_wxi'::regclass)
+pg_get_indexdef:text
+CREATE INDEX pk_wxi ON public.pk_wx USING btree (((z || ''::text)), ((z || ''::text)) COLLATE "C", ((k || ''::text)) COLLATE pkc, (((z COLLATE "C") || ''::text)), ((k || ''::text)))
+-- SELECT 1
+
+> create table pk_bad(z text collate pkc, y text collate "C") partition by list ((z || y))
+ERROR 42P16: no collation was derived for partition key column 1 with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create table pk_l2(z text collate pkc) partition by list ((z || ''))
+-- CREATE TABLE
+
+> create table pk_l21 partition of pk_l2 for values in ('a')
+-- CREATE TABLE
+
+> create table pk_l22 partition of pk_l2 for values in ('A')
+ERROR 42P17: partition "pk_l22" would overlap partition "pk_l21" (at 55)
+
+> drop collation pkc
+ERROR 2BP01: cannot drop collation pkc because other objects depend on it
+DETAIL: type pkd depends on collation pkc
+DETAIL: table pk_lp depends on collation pkc
+DETAIL: table pk_hp depends on collation pkc
+DETAIL: table pk_hq depends on collation pkc
+DETAIL: table pk_hd depends on collation pkc
+DETAIL: table pk_rp depends on collation pkc
+DETAIL: table pk_w depends on collation pkc
+DETAIL: column z of table pk_wx depends on collation pkc
+DETAIL: table pk_l2 depends on collation pkc
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> set enable_partitionwise_join = on
+-- SET
+
+> set enable_partitionwise_aggregate = on
+-- SET
+
+> set enable_hashjoin=on
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> set enable_mergejoin=off
+-- SET
+
+> select a.n, b.n from pk_hq a join pk_hq b on a.z||'' = b.z||'' order by 1,2
+n:int4 | n:int4
+1 | 1
+1 | 2
+2 | 1
+2 | 2
+3 | 3
+3 | 4
+4 | 3
+4 | 4
+5 | 5
+5 | 6
+6 | 5
+6 | 6
+7 | 7
+7 | 8
+8 | 7
+8 | 8
+-- SELECT 16
+
+> select min(n), count(*) from pk_hq group by z||'' order by 1
+min:int4 | count:int8
+1 | 2
+3 | 2
+5 | 2
+7 | 2
+-- SELECT 4
+
+> reset enable_partitionwise_join
+-- RESET
+
+> reset enable_partitionwise_aggregate
+-- RESET
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_nestloop
+-- RESET
+
+> reset enable_mergejoin
+-- RESET
+
+> drop table pk_lp, pk_hp, pk_hq, pk_hd, pk_rp, pk_w, pk_wx, pk_l2
+-- DROP TABLE
+
+> drop domain pkd
+-- DROP DOMAIN
+
+> drop collation pkc
+-- DROP COLLATION
+

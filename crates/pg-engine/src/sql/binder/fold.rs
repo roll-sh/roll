@@ -20,7 +20,7 @@ use pg_query::protobuf as pb;
 use super::ast::inner;
 use crate::error::Error;
 use crate::exec::ExecCtx;
-use crate::sql::expr::{Expr, Subquery, SubqueryKind, eval};
+use crate::sql::expr::{Expr, Subquery, SubqueryKind, eval_now};
 use crate::sql::plan::Plan;
 use crate::types::{DataType, Value};
 
@@ -81,6 +81,15 @@ pub(crate) fn proc_call(s: &Subquery) -> Option<&crate::catalog::Function> {
     .then_some(f)
 }
 
+/// The plan of sub-select `s` as planning looks into it: of a call it evaluates or inlines, the function's statement. (One that is
+/// planned when it is called, `Plan::Context` anywhere else, isn't looked into.)
+fn looked_into(s: &Subquery) -> &Plan {
+    match &*s.plan {
+        Plan::Context { input, .. } if s.call.as_ref().is_some_and(|c| c.inline) => input,
+        p => p,
+    }
+}
+
 struct Cx<'a, 'c> {
     ctx: &'a ExecCtx<'c>,
     pending: &'a [(Expr, Error)],
@@ -94,7 +103,7 @@ impl Cx<'_, '_> {
     /// The error folding `e` gives: the one recorded when it was bound (with that place's
     /// CONTEXT), else its own.
     fn fold(&self, e: &Expr) -> Option<Error> {
-        let err = eval(e, &[], self.ctx).err()?;
+        let err = eval_now(e, &[], self.ctx).err()?;
         Some(self.pending.iter().find(|(x, _)| x.same_as(e)).map_or(err, |(_, r)| r.clone()))
     }
 
@@ -108,6 +117,9 @@ impl Cx<'_, '_> {
         e.walk(&mut |x| match x {
             Expr::Const(..) | Expr::Cast(..) | Expr::Not(_) | Expr::BoolTest(..) | Expr::IsNull(..)
             | Expr::And(_) | Expr::Or(_) | Expr::Coalesce(..) => {}
+            // (The others eval_const_expressions evaluates over constants: ece_all_arguments_const.)
+            Expr::MinMax(..) | Expr::NullIf(..) | Expr::IsDistinct(..) | Expr::InList(..) | Expr::ArrayOp { .. }
+            | Expr::Array(..) | Expr::Row(..) | Expr::Subscript(..) | Expr::Field(..) => {}
             Expr::Call(d, ..) if !d.is_srf() => {}
             Expr::CaseTest(_) if operand.is_some() => {}
             _ => plain = false,
@@ -115,7 +127,7 @@ impl Cx<'_, '_> {
         if !plain || !e.is_immutable() {
             return None;
         }
-        let value = || eval(e, &[], self.ctx);
+        let value = || eval_now(e, &[], self.ctx);
         match operand {
             Some(v) => self.ctx.with_case_value(v.clone(), value),
             None => value(),
@@ -206,7 +218,7 @@ impl Cx<'_, '_> {
                 }
                 // (A tree of constants the binder never saw whole: folded whole.)
                 if unfolded(e) {
-                    return eval(e, &[], self.ctx).err();
+                    return eval_now(e, &[], self.ctx).err();
                 }
                 self.fold_outer(e)
             }
@@ -268,6 +280,10 @@ impl Cx<'_, '_> {
 
     /// The rest of a level, inputs before the node's own expressions.
     fn quals(&self, p: &Plan) -> Option<Error> {
+        // (A function's statement is planned when the function is called, if it is.)
+        if matches!(p, Plan::Context { .. }) {
+            return None;
+        }
         if matches!(p, Plan::With { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_)) {
             return self.plan(p);
         }
@@ -298,7 +314,7 @@ impl Cx<'_, '_> {
     /// Plan a sub-select, its parameters' constants in place of its outer references.
     fn sub(&self, s: &Subquery, exists: bool) -> Option<Error> {
         let cx = self.under(&s.params);
-        crate::stack::grow(|| if exists { cx.exists_plan(&s.plan) } else { cx.plan(&s.plan) })
+        crate::stack::grow(|| if exists { cx.exists_plan(looked_into(s)) } else { cx.plan(looked_into(s)) })
     }
 
     /// A call over constants and outer references that stand for constants: folded with
@@ -330,7 +346,7 @@ impl Cx<'_, '_> {
                 })
             })
             .ok()?;
-        eval(&e, &[], self.ctx).err()
+        eval_now(&e, &[], self.ctx).err()
     }
 
     /// An EXISTS sub-select: simplify_EXISTS_query throws its target list (and ORDER BY,
@@ -527,6 +543,8 @@ pub(crate) fn output_candidates(p: &Plan, base: &[Expr]) -> Vec<(usize, Expr)> {
 fn candidates_go(p: &Plan, needed: &[bool], out: &mut Vec<Expr>) {
     let push = |e: &Expr, out: &mut Vec<Expr>| push_candidates(e, out);
     match p {
+        // (Planned when the function is called: `Cx::quals`.)
+        Plan::Context { .. } => return,
         Plan::Empty { info: Some(i), .. } => {
             out.extend(i.kept.iter().cloned());
             for (k, e) in &i.kept_cols {
@@ -569,7 +587,7 @@ fn push_candidates(e: &Expr, out: &mut Vec<Expr>) {
             && !s.call.as_ref().is_some_and(|c| !c.inline)
         {
             let read = s.kind != SubqueryKind::Exists || !exists_simplified(&s.plan);
-            crate::stack::grow(|| candidates_go(&s.plan, &vec![read; crate::sql::binder::plan_width(&s.plan)], out));
+            crate::stack::grow(|| candidates_go(looked_into(s), &vec![read; crate::sql::binder::plan_width(&s.plan)], out));
         }
     });
 }
@@ -648,7 +666,7 @@ fn const_fold(e: &Expr) -> bool {
         }
         Expr::Cast(a, ..) if a.is_const() => e.is_immutable(),
         Expr::Cast(a, ..) => const_fold(a),
-        Expr::Subquery(s) if s.params.iter().any(Expr::is_const) || const_params(&s.plan) => true,
+        Expr::Subquery(s) if s.params.iter().any(Expr::is_const) || const_params(looked_into(s)) => true,
         _ => e.children().into_iter().any(const_fold),
     })
 }
@@ -658,8 +676,8 @@ fn const_fold(e: &Expr) -> bool {
 /// together after binding.
 pub(crate) fn const_params(p: &Plan) -> bool {
     crate::stack::grow(|| {
-        exprs(p).into_iter().any(const_fold)
-            || crate::sql::explain::plan_inputs(p).into_iter().any(|c| const_params(c))
+        !matches!(p, Plan::Context { .. })
+            && (exprs(p).into_iter().any(const_fold) || crate::sql::explain::plan_inputs(p).into_iter().any(|c| const_params(c)))
     })
 }
 
@@ -687,6 +705,9 @@ pub(crate) fn param_folds(p: &Plan) -> bool {
                 _ => false,
             }
     }
+    if matches!(p, Plan::Context { .. }) {
+        return false;
+    }
     crate::stack::grow(|| {
         let mut found = false;
         for e in exprs(p) {
@@ -708,6 +729,11 @@ pub(crate) fn param_folds(p: &Plan) -> bool {
 /// plan that fails to fold, its error as recorded in `pending` when it was bound.
 pub(crate) fn first_error(plan: &Plan, pending: &[(Expr, Error)], ctx: &ExecCtx) -> Option<Error> {
     Cx { ctx, pending, outer: Vec::new() }.plan(plan)
+}
+
+/// `first_error` of an expression that is planned alone, a stored definition's (expression_planner).
+pub(crate) fn error_in(e: &Expr, pending: &[(Expr, Error)], ctx: &ExecCtx) -> Option<Error> {
+    Cx { ctx, pending, outer: Vec::new() }.exprs_of(&[e])
 }
 
 /// Whether simplifying `e` fails (an inlined function's body and a function call run while

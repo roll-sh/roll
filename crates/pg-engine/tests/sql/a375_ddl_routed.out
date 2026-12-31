@@ -1,0 +1,326 @@
+> create function a375rt_f(n int, at int, q text) returns int language plpgsql as $$ begin if n = at then execute q; end if; return n; end $$
+-- CREATE FUNCTION
+
+> create table a375rt (k int, z int) partition by range (k)
+-- CREATE TABLE
+
+> create table a375rt1 partition of a375rt for values from (0) to (100)
+-- CREATE TABLE
+
+> create table a375rt2 partition of a375rt for values from (100) to (200) partition by list (z)
+-- CREATE TABLE
+
+> create table a375rt2a partition of a375rt2 default
+-- CREATE TABLE
+
+> insert into a375rt select a375rt_f(g, 4, 'create index on a375rt1 (k)'), g from generate_series(1, 7) g
+ERROR 55006: cannot CREATE INDEX "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "create index on a375rt1 (k)"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'create unique index on a375rt1 (k)'), g from generate_series(1, 7) g
+ERROR 55006: cannot CREATE INDEX "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "create unique index on a375rt1 (k)"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'alter table a375rt1 add unique (k)'), g from generate_series(1, 7) g
+ERROR 55006: cannot ALTER TABLE "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375rt1 add unique (k)"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'alter table a375rt1 add primary key (k)'), g from generate_series(1, 7) g
+ERROR 55006: cannot ALTER TABLE "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375rt1 add primary key (k)"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'truncate a375rt1'), g from generate_series(1, 7) g
+ERROR 55006: cannot TRUNCATE "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rt1"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'drop table a375rt1'), g from generate_series(1, 7) g
+ERROR 55006: cannot DROP TABLE "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "drop table a375rt1"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> create index a375rt1_i on a375rt1 (z)
+-- CREATE INDEX
+
+> insert into a375rt select a375rt_f(g, 4, 'drop index a375rt1_i'), g from generate_series(1, 7) g
+ERROR 55006: cannot DROP INDEX "a375rt1_i" because it is being used by active queries in this session
+CONTEXT: SQL statement "drop index a375rt1_i"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'reindex table a375rt1'), g from generate_series(1, 7) g
+ERROR 55006: cannot REINDEX INDEX "a375rt1_i" because it is being used by active queries in this session
+CONTEXT: SQL statement "reindex table a375rt1"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'cluster a375rt1 using a375rt1_i'), g from generate_series(1, 7) g
+ERROR 55006: cannot CLUSTER "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "cluster a375rt1 using a375rt1_i"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'alter table a375rt1 add check (k < 6)'), g from generate_series(1, 7) g
+ERROR 55006: cannot ALTER TABLE "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375rt1 add check (k < 6)"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select a375rt_f(g, 4, 'alter table a375rt1 alter z set not null'), g from generate_series(1, 7) g
+ERROR 55006: cannot ALTER TABLE "a375rt1" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375rt1 alter z set not null"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select 100 + a375rt_f(g, 4, 'truncate a375rt2a'), g from generate_series(1, 7) g
+ERROR 55006: cannot TRUNCATE "a375rt2a" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rt2a"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select 100 + a375rt_f(g, 4, 'truncate a375rt2'), g from generate_series(1, 7) g
+ERROR 55006: cannot TRUNCATE "a375rt2" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rt2"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt select 100 + a375rt_f(g, 4, 'alter table a375rt2 add check (k < 105)'), g from generate_series(1, 7) g
+ERROR 55006: cannot ALTER TABLE "a375rt2" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375rt2 add check (k < 105)"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> select count(*) from a375rt
+count:int8
+0
+-- SELECT 1
+
+> insert into a375rt select case when a375rt_f(g, 4, 'create unique index a375rt1_k on a375rt1 (k)') < 5 then 100 + g else g end, g from generate_series(1, 7) g
+-- INSERT 0 7
+
+> insert into a375rt values (6, 0)
+ERROR 23505: duplicate key value violates unique constraint "a375rt1_k"
+DETAIL: Key (k)=(6) already exists.
+OBJECTS: schema=public table=a375rt1 constraint=a375rt1_k
+
+> do $$ begin for i in 11..13 loop insert into a375rt values (i, i); execute 'alter table a375rt1 alter z set default ' || i; truncate a375rt2; end loop; end $$
+-- DO
+
+> select tableoid::regclass, count(*) from a375rt group by 1 order by 1
+tableoid:regclass | count:int8
+a375rt1 | 6
+-- SELECT 1
+
+> insert into a375rt1 select a375rt_f(g, 23, 'drop index a375rt1_i'), g from generate_series(21, 25) g
+ERROR 55006: cannot DROP INDEX "a375rt1_i" because it is being used by active queries in this session
+CONTEXT: SQL statement "drop index a375rt1_i"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> update a375rt1 set z = a375rt_f(k, 6, 'reindex index a375rt1_i') + 100
+ERROR 55006: cannot REINDEX INDEX "a375rt1_i" because it is being used by active queries in this session
+CONTEXT: SQL statement "reindex index a375rt1_i"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> select a375rt_f(k, 6, 'reindex index a375rt1_i') from a375rt1 where k < 9 order by k
+a375rt_f:int4
+5
+6
+7
+-- SELECT 3
+
+> create function a375rt_t() returns trigger language plpgsql as $$ begin if new.z = 12 then truncate a375rt2a; end if; return new; end $$
+-- CREATE FUNCTION
+
+> create trigger t before insert or update on a375rt1 for each row execute function a375rt_t()
+-- CREATE TRIGGER
+
+> update a375rt set k = 100 + a375rt_f(k, 12, 'truncate a375rt2a') where k > 10
+ERROR 55006: cannot TRUNCATE "a375rt2a" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rt2a"
+CONTEXT: PL/pgSQL function a375rt_f(integer,integer,text) line 1 at EXECUTE
+
+> insert into a375rt values (101, 1), (14, 12)
+ERROR 55006: cannot TRUNCATE "a375rt2a" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rt2a"
+CONTEXT: PL/pgSQL function a375rt_t() line 1 at SQL statement
+
+> insert into a375rt values (14, 12), (101, 1)
+-- INSERT 0 2
+
+> select tableoid::regclass, * from a375rt order by 2, 3
+tableoid:regclass | k:int4 | z:int4
+a375rt1 | 5 | 5
+a375rt1 | 6 | 6
+a375rt1 | 7 | 7
+a375rt1 | 11 | 11
+a375rt1 | 12 | 12
+a375rt1 | 13 | 13
+a375rt1 | 14 | 12
+a375rt2a | 101 | 1
+-- SELECT 8
+
+> select a375rt_f(k, 6, 'alter table a375rt add constraint u unique (k, z)') from a375rt1 where k < 9 order by k
+a375rt_f:int4
+5
+6
+7
+-- SELECT 3
+
+> select conrelid::regclass, conname from pg_constraint where contype = 'u' and conrelid::regclass::text like 'a375rt%' order by 1
+conrelid:regclass | conname:name
+a375rt | u
+a375rt1 | a375rt1_k_z_key
+a375rt2 | a375rt2_k_z_key
+a375rt2a | a375rt2a_k_z_key
+-- SELECT 4
+
+> drop table a375rt
+-- DROP TABLE
+
+> create function a375rt_a() returns trigger language plpgsql as $$ begin if to_regclass('a375rt_once') is null then create temp table a375rt_once (); execute tg_argv[0]; end if; return null; end $$
+-- CREATE FUNCTION
+
+> create table a375rt (k int, z int) partition by range (k)
+-- CREATE TABLE
+
+> create index on a375rt (k)
+-- CREATE INDEX
+
+> create table a375rt1 (k int, z int)
+-- CREATE TABLE
+
+> create index a375rt1_z on a375rt1 (z)
+-- CREATE INDEX
+
+> create trigger t after insert on a375rt1 for each statement execute function a375rt_a('drop index a375rt1_z')
+-- CREATE TRIGGER
+
+> insert into a375rt1 select g, g from generate_series(1, 5) g
+ERROR 55006: cannot DROP INDEX "a375rt1_z" because it is being used by active queries in this session
+CONTEXT: SQL statement "drop index a375rt1_z"
+CONTEXT: PL/pgSQL function a375rt_a() line 1 at EXECUTE
+
+> drop trigger t on a375rt1
+-- DROP TRIGGER
+
+> begin
+-- BEGIN
+
+> create trigger t before insert on a375rt1 for each statement execute function a375rt_a('drop index a375rt1_z')
+-- CREATE TRIGGER
+
+> insert into a375rt1 select g, g from generate_series(1, 5) g
+-- INSERT 0 5
+
+> rollback
+-- ROLLBACK
+
+> create trigger t after insert on a375rt1 for each row execute function a375rt_a('alter table a375rt attach partition a375rt1 for values from (0) to (4)')
+-- CREATE TRIGGER
+
+> insert into a375rt1 select g, g from generate_series(1, 5) g
+ERROR 23514: partition constraint of relation "a375rt1" is violated by some row
+CONTEXT: SQL statement "alter table a375rt attach partition a375rt1 for values from (0) to (4)"
+CONTEXT: PL/pgSQL function a375rt_a() line 1 at EXECUTE
+OBJECTS: schema=public table=a375rt1
+
+> drop trigger t on a375rt1
+-- DROP TRIGGER
+
+> create trigger t after insert on a375rt1 for each row execute function a375rt_a('alter table a375rt attach partition a375rt1 for values from (0) to (100)')
+-- CREATE TRIGGER
+
+> with a as (insert into a375rt1 select g, g from generate_series(1, 5) g returning k), b as (insert into a375rt1 select g, g from generate_series(11, 15) g returning k) select count(*) from a, b
+count:int8
+25
+-- SELECT 1
+
+> drop trigger t on a375rt1
+-- DROP TRIGGER
+
+> drop table a375rt_once
+-- DROP TABLE
+
+> create trigger t after update on a375rt1 for each statement execute function a375rt_a('alter table a375rt add unique (k)')
+-- CREATE TRIGGER
+
+> update a375rt1 set k = k + 20
+-- UPDATE 10
+
+> insert into a375rt values (21, 1)
+ERROR 23505: duplicate key value violates unique constraint "a375rt1_k_key"
+DETAIL: Key (k)=(21) already exists.
+OBJECTS: schema=public table=a375rt1 constraint=a375rt1_k_key
+
+> set enable_seqscan = off
+-- SET
+
+> select count(*) from a375rt where k > 0
+count:int8
+10
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> select conrelid::regclass, conname from pg_constraint where contype = 'u' and conrelid::regclass::text like 'a375rt%' order by 1
+conrelid:regclass | conname:name
+a375rt | a375rt_k_key
+a375rt1 | a375rt1_k_key
+-- SELECT 2
+
+> drop table a375rt, a375rt_once
+-- DROP TABLE
+
+> drop function a375rt_t, a375rt_a
+-- DROP FUNCTION
+
+> create table a375rl (a int, b text)
+-- CREATE TABLE
+
+> create table a375rl2 (a int)
+-- CREATE TABLE
+
+> create function a375rl_go(q text, body text, dyn bool default false) returns text language plpgsql as $$ declare n int := 0; begin truncate a375rl; insert into a375rl select g, 'x' from generate_series(1, 3) g;
+>   execute format('do $d$ declare r record; begin for r in %s loop if r.a = 2 then %s; end if; end loop; end $d$', case when dyn then format('execute %L', q) else q end, body); select count(*) into n from a375rl; return 'rows ' || n; exception when object_in_use then return sqlerrm; end $$
+-- CREATE FUNCTION
+
+> select q, d, a375rl_go(q, 'truncate a375rl', d) as truncated, a375rl_go(q, 'alter table a375rl add c int; alter table a375rl drop c', d) as altered, a375rl_go(q, 'create index a375rl_i on a375rl (a); drop index a375rl_i', d) as indexed
+>   from unnest(array['insert into a375rl select g, ''n'' from generate_series(1, 3) g returning a', 'update a375rl set b = ''u'' returning a', 'delete from a375rl returning a', 'merge into a375rl t using generate_series(1, 3) g on g = t.a when matched then update set b = ''m'' returning t.a',
+>     'with w as (delete from a375rl returning a) select a from w', 'with w as (insert into a375rl2 values (1) returning a) select t.a from a375rl t, w', 'select a from a375rl', 'select a from a375rl for update', 'with w as (select a from a375rl) select a from w']) with ordinality q(q, n), unnest(array[false, true]) d order by n, d
+q:text | d:bool | truncated:text | altered:text | indexed:text
+insert into a375rl select g, 'n' from generate_series(1, 3) g returning a | f | rows 0 | rows 6 | rows 6
+insert into a375rl select g, 'n' from generate_series(1, 3) g returning a | t | rows 0 | rows 6 | rows 6
+update a375rl set b = 'u' returning a | f | rows 0 | rows 3 | rows 3
+update a375rl set b = 'u' returning a | t | rows 0 | rows 3 | rows 3
+delete from a375rl returning a | f | rows 0 | rows 0 | rows 0
+delete from a375rl returning a | t | rows 0 | rows 0 | rows 0
+merge into a375rl t using generate_series(1, 3) g on g = t.a when matched then update set b = 'm' returning t.a | f | rows 0 | rows 3 | rows 3
+merge into a375rl t using generate_series(1, 3) g on g = t.a when matched then update set b = 'm' returning t.a | t | rows 0 | rows 3 | rows 3
+with w as (delete from a375rl returning a) select a from w | f | rows 0 | rows 0 | rows 0
+with w as (delete from a375rl returning a) select a from w | t | rows 0 | rows 0 | rows 0
+with w as (insert into a375rl2 values (1) returning a) select t.a from a375rl t, w | f | rows 0 | rows 3 | rows 3
+with w as (insert into a375rl2 values (1) returning a) select t.a from a375rl t, w | t | rows 0 | rows 3 | rows 3
+select a from a375rl | f | cannot TRUNCATE "a375rl" because it is being used by active queries in this session | cannot ALTER TABLE "a375rl" because it is being used by active queries in this session | cannot CREATE INDEX "a375rl" because it is being used by active queries in this session
+select a from a375rl | t | cannot TRUNCATE "a375rl" because it is being used by active queries in this session | cannot ALTER TABLE "a375rl" because it is being used by active queries in this session | cannot CREATE INDEX "a375rl" because it is being used by active queries in this session
+select a from a375rl for update | f | cannot TRUNCATE "a375rl" because it is being used by active queries in this session | cannot ALTER TABLE "a375rl" because it is being used by active queries in this session | cannot CREATE INDEX "a375rl" because it is being used by active queries in this session
+select a from a375rl for update | t | cannot TRUNCATE "a375rl" because it is being used by active queries in this session | cannot ALTER TABLE "a375rl" because it is being used by active queries in this session | cannot CREATE INDEX "a375rl" because it is being used by active queries in this session
+with w as (select a from a375rl) select a from w | f | cannot TRUNCATE "a375rl" because it is being used by active queries in this session | cannot ALTER TABLE "a375rl" because it is being used by active queries in this session | cannot CREATE INDEX "a375rl" because it is being used by active queries in this session
+with w as (select a from a375rl) select a from w | t | cannot TRUNCATE "a375rl" because it is being used by active queries in this session | cannot ALTER TABLE "a375rl" because it is being used by active queries in this session | cannot CREATE INDEX "a375rl" because it is being used by active queries in this session
+-- SELECT 18
+
+> do $$ declare c cursor for select a from a375rl2; k int; begin insert into a375rl2 values (1), (2); open c; fetch c into k; truncate a375rl2; end $$
+ERROR 55006: cannot TRUNCATE "a375rl2" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rl2"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> create function a375rl_in(v int) returns int language plpgsql as $$ declare r record; begin for r in delete from a375rl where a = 100 returning a loop null; end loop; for r in with w as (insert into a375rl2 values (1) returning a) select a from w loop if v = 2 then truncate a375rl; end if; end loop; return v; end $$
+-- CREATE FUNCTION
+
+> insert into a375rl select a375rl_in(g), 'x' from generate_series(1, 3) g
+ERROR 55006: cannot TRUNCATE "a375rl" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375rl"
+CONTEXT: PL/pgSQL function a375rl_in(integer) line 1 at SQL statement
+
+> drop table a375rl, a375rl2
+-- DROP TABLE
+
+> drop function a375rl_go, a375rl_in, a375rt_f
+-- DROP FUNCTION
+

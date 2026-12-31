@@ -55,7 +55,7 @@ fn builtin_operator(name: &str, left: Option<u32>, right: u32) -> Option<Builtin
         })
 }
 
-fn builtin_operator_name(oid: u32) -> Option<String> {
+pub(crate) fn builtin_operator_name(oid: u32) -> Option<String> {
     let oid = oid.to_string();
     builtin_rows().find(|f| f[0] == oid).map(|f| f[1].to_string())
 }

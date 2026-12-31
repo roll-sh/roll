@@ -22,6 +22,7 @@ mod kept;
 pub mod parscan;
 pub mod partial;
 pub mod planref;
+pub(crate) mod others;
 pub mod nodes;
 pub mod scan;
 pub mod pghash;
@@ -703,6 +704,21 @@ pub struct EstWaits {
     pub end: bool,
 }
 
+/// Estimates held back (`ExecCtx::hold_estimates`).
+pub(crate) struct HeldEstimates<'a> {
+    of: &'a std::cell::Cell<(bool, EstWaits)>,
+    /// How it was before; None: they were held back already.
+    was: Option<(bool, EstWaits)>,
+}
+
+impl Drop for HeldEstimates<'_> {
+    fn drop(&mut self) {
+        if let Some(was) = self.was {
+            self.of.set(was);
+        }
+    }
+}
+
 /// The partitions a statement routed rows to, as they are under their locks, by `PartRouting::id`.
 #[derive(Default)]
 pub struct RoutesNow {
@@ -743,6 +759,12 @@ pub struct ExecCtx<'a> {
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
+    /// The first fault of the planner's own (`fail_estimate`): a plan it made is wrong, and nobody may run it. Apart from
+    /// `est_error`, which says nothing of the plan: a function's error is the statement's only where 18.6 plans that part too.
+    plan_fault: RefCell<Option<Error>>,
+    /// The variables of the function that runs a command, for the command's query (`Binder::of_caller`). A context made for
+    /// anything else hasn't them.
+    pub caller_vars: Option<Rc<crate::sql::binder::CallerVars>>,
     /// The tree made for the plan this statement runs, for what its nodes ask of it
     /// (`explain::KeptLevel`).
     pub(crate) kept_level: RefCell<Option<crate::sql::explain::KeptLevel>>,
@@ -794,6 +816,11 @@ pub struct ExecCtx<'a> {
     /// Keys of rows an UPDATE moved to another partition: the statement doesn't see them
     /// again when it scans that partition.
     pub moved: RefCell<std::collections::HashSet<Vec<u8>>>,
+    /// The CHECKs of the tables written, by table, and the domains of their columns, that this execution bound itself
+    /// (`binder::dml::checks_now`, `domain_now`).
+    pub(crate) checks_now: RefCell<HashMap<u32, Rc<Vec<(String, crate::sql::expr::Expr)>>>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) domains_now: RefCell<HashMap<(u32, usize), Option<Arc<crate::sql::expr::DomainCoerce>>>>,
     /// Set while an inheritance DML Append opens a member: its AFTER triggers wait for the
     /// Append to end them.
     pub defer_after: Cell<bool>,
@@ -857,6 +884,8 @@ pub struct ExecCtx<'a> {
     /// Inheritance children the statement planned that were dropped while it waited for
     /// their locks (find_inheritance_children leaves them out): scanned as empty.
     pub gone_rels: RefCell<std::collections::HashSet<u32>>,
+    /// Plans that scan other sessions' temporary tables, opened as copies.
+    pub others: RefCell<Vec<others::Copied>>,
     /// The partitions rows were routed to that had changed by the time they were locked (`dml::route_row`).
     /// (None: none had, as in most statements.)
     pub routes_now: RefCell<Option<Box<RoutesNow>>>,
@@ -1448,6 +1477,8 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_fault: RefCell::new(None),
+            caller_vars: None,
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -1472,6 +1503,8 @@ impl<'a> ExecCtx<'a> {
             merge_hashes: RefCell::new(Vec::new()),
             explained: RefCell::new(None),
             moved: RefCell::default(),
+            checks_now: RefCell::default(),
+            domains_now: RefCell::default(),
             defer_after: Cell::new(false),
             capture: Cell::new(false),
             after_queue: RefCell::default(),
@@ -1493,6 +1526,7 @@ impl<'a> ExecCtx<'a> {
             sys_cols: RefCell::default(),
             closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
+            others: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
             epq: RefCell::new(None),
@@ -1675,6 +1709,8 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_fault: RefCell::new(None),
+            caller_vars: None,
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -1699,6 +1735,8 @@ impl<'a> ExecCtx<'a> {
             merge_hashes: RefCell::new(Vec::new()),
             explained: RefCell::new(None),
             moved: RefCell::default(),
+            checks_now: RefCell::default(),
+            domains_now: RefCell::default(),
             defer_after: Cell::new(false),
             capture: Cell::new(false),
             after_queue: RefCell::default(),
@@ -1720,6 +1758,7 @@ impl<'a> ExecCtx<'a> {
             sys_cols: RefCell::default(),
             closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
+            others: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
             epq: RefCell::new(None),
@@ -1732,9 +1771,27 @@ impl<'a> ExecCtx<'a> {
     /// A child context (as `child`) resolving names (regclass input, …) through `cat`: the
     /// catalog as a DDL statement has changed it so far.
     pub fn child_over(&self, cat: Arc<Catalog>) -> ExecCtx<'_> {
+        self.child_over_by(cat, self.search_path.clone())
+    }
+
+    /// `child_over`, names looked up through `path`.
+    pub fn child_over_by(&self, cat: Arc<Catalog>, path: crate::catalog::names::SearchPath) -> ExecCtx<'_> {
         let mut c = self.child(self.params);
-        c.fmt.names = Some(Arc::new(CatalogNames::over(cat, self.search_path.clone())));
+        c.fmt.names = Some(Arc::new(CatalogNames::over(cat, path.clone())));
+        c.search_path = path;
         c
+    }
+
+    /// The statement's path, for a command that waits for locks.
+    pub(crate) fn live_path(&self) -> crate::catalog::names::LivePath {
+        crate::catalog::names::LivePath::new(&self.search_path, self.sess.shared_search_path(), &self.catalog())
+    }
+
+    /// This context, reading dates, times and intervals under the settings of `f`.
+    pub(crate) fn reading_as(mut self, f: &FormatCtx) -> Self {
+        self.fmt.tz = f.tz.clone();
+        (self.fmt.date_style, self.fmt.interval_style, self.fmt.tz_abbrevs) = (f.date_style, f.interval_style, f.tz_abbrevs);
+        self
     }
 
     /// Generate an opened catalog scan's rows after a nested statement changed the
@@ -1803,6 +1860,11 @@ impl<'a> ExecCtx<'a> {
     /// Whether `catalog` is a snapshot kept for the statement, not the transaction's.
     pub fn has_catalog_snapshot(&self) -> bool {
         self.catalog_snapshot.is_some()
+    }
+
+    /// `TxnState::bound`.
+    pub fn bound(&self, version: u64) -> crate::sql::binder::perms::Bound {
+        self.txn.borrow().bound(version)
     }
 
     /// `catalog().version`, without a reference to the catalog (`Txn::with_catalog`).
@@ -1912,6 +1974,17 @@ impl<'a> ExecCtx<'a> {
         if !self.sess.stream_notice(&e) {
             self.notices.borrow_mut().push(e);
         }
+    }
+
+    /// What `f` gives, its notices dropped: it does again what has said them.
+    pub(crate) fn unheard<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _held = self.sess.hold_notices();
+        self.take_input_notices();
+        let said = self.notices.borrow().len();
+        let r = f();
+        crate::types::tsearch::take_notices();
+        self.notices.borrow_mut().truncate(said);
+        r
     }
 
     /// Whether a message of this severity reaches the client (client_min_messages; INFO
@@ -2232,6 +2305,10 @@ impl<'a> ExecCtx<'a> {
     /// None: the call didn't return one value, or it failed: its error is the planning's, as
     /// in 18.6 (an EXPLAIN of the statement raises it), kept for `take_estimate_error`.
     pub fn estimate_call(&self, s: &Subquery) -> Option<Value> {
+        // (Nor in a planning that is for nothing to be run.)
+        if crate::sql::binder::looks_only() {
+            return None;
+        }
         let call = s.call.as_ref()?;
         if let Some(v) = call.est.get() {
             return v.clone();
@@ -2262,6 +2339,15 @@ impl<'a> ExecCtx<'a> {
         self.est_defer.replace((on, EstWaits::default())).1
     }
 
+    /// While it lives, what is planned is only analyzed, as under `defer_estimates`; then as it was before.
+    pub(crate) fn hold_estimates(&self) -> HeldEstimates<'_> {
+        let was = self.est_defer.get();
+        if !was.0 {
+            self.est_defer.set((true, EstWaits::default()));
+        }
+        HeldEstimates { of: &self.est_defer, was: (!was.0).then_some(was) }
+    }
+
     /// Whether the statement is only being prepared (`defer_estimates`): a planning
     /// PostgreSQL doesn't do (it only analyzes), whose end probes count nothing. Asked while
     /// it is, the binding is `Procs::ends`: PostgreSQL plans it, and probes, for an execution.
@@ -2288,18 +2374,24 @@ impl<'a> ExecCtx<'a> {
     /// Whether an estimate made now is the statement's: not while it is only prepared
     /// (`defer_estimates`), nor once a function's call failed (`estimate_call`).
     pub(crate) fn estimates_settled(&self) -> bool {
-        !self.est_defer.get().0 && self.est_error.borrow().is_none()
+        !self.est_defer.get().0 && self.est_error.borrow().is_none() && self.plan_fault.borrow().is_none()
     }
 
-    /// Planning can't go on: it fails with `e` (`take_estimate_error`).
+    /// Planning can't go on: it fails with `e` (`take_plan_fault`).
     pub(crate) fn fail_estimate(&self, e: impl FnOnce() -> Error) {
-        self.est_error.borrow_mut().get_or_insert_with(e);
+        self.plan_fault.borrow_mut().get_or_insert_with(e);
+    }
+
+    /// The planner's own fault (`fail_estimate`), taken: every plan it may be in fails with it, one of a part of the statement
+    /// 18.6 doesn't plan too.
+    pub(crate) fn take_plan_fault(&self) -> Option<Error> {
+        self.plan_fault.borrow_mut().take()
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate
     /// (`estimate_call`), taken: the statement's planning fails with it.
     pub fn take_estimate_error(&self) -> Option<Error> {
-        self.est_error.borrow_mut().take()
+        self.take_plan_fault().or_else(|| self.est_error.borrow_mut().take())
     }
 
     /// The error a partition key's comparison function raised while the statement was planned
@@ -2317,6 +2409,9 @@ impl<'a> ExecCtx<'a> {
 
     /// The rows of subquery `s` (its parameters, if any, evaluated over `row`).
     fn run_with_params(&self, s: &Subquery, row: &[Value], limit: Option<usize>) -> Result<Vec<Row>> {
+        if s.func.is_some() {
+            crate::sql::binder::may_compute_now()?;
+        }
         if s.params.is_empty() {
             return collect(&s.plan, self, limit);
         }
@@ -2381,6 +2476,7 @@ impl<'a> ExecCtx<'a> {
             && op.args.iter().all(|a| a.without_typmod() == t)
             && crate::sql::binder::optimize::hashable_type(&t)
             && op.coll.as_ref().is_none_or(|c| c.deterministic)
+            && !crate::sql::binder::no_collation(op)
             && !self.instrumented();
         let made = if ok {
             let rows = self.subquery_rows(s, row, None)?;
@@ -3009,6 +3105,7 @@ impl ExecCtx<'_> {
         };
         let outer = self.stable_snap.replace(snap);
         let _own = NoTransitions::enter(self);
+        let _caller = self.sess.still_uses();
         let r = crate::catalog::partition::apart(f);
         *self.stable_snap.borrow_mut() = outer;
         r

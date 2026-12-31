@@ -1,0 +1,345 @@
+> create table cv_t(a int, b text)
+-- CREATE TABLE
+
+> insert into cv_t select g, 'r' || g from generate_series(1, 9) g
+-- INSERT 0 9
+
+> do $$ declare x int := 5; begin create table cv_c1 as select x a; end $$
+-- DO
+
+> select * from cv_c1
+a:int4
+5
+-- SELECT 1
+
+> do $$ declare x int := 5; y text := 'r3'; begin create temp table cv_c2 as select a, b, x k from cv_t where a < x or b = y; get diagnostics x = row_count; raise notice '% rows', x; end $$
+NOTICE 00000: 4 rows
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select count(*) from cv_c2
+count:int8
+4
+-- SELECT 1
+
+> create function cv_mk(n int, m text) returns bigint language plpgsql as 'declare r bigint; begin drop table if exists cv_c3; create table cv_c3 as select n a, $2 b, m c, n + 1 cv_d; select count(*) into r from cv_c3; return r; end'
+-- CREATE FUNCTION
+
+> select cv_mk(3, 'q')
+NOTICE 00000: table "cv_c3" does not exist, skipping
+CONTEXT: SQL statement "drop table if exists cv_c3"
+CONTEXT: PL/pgSQL function cv_mk(integer,text) line 1 at SQL statement
+cv_mk:int8
+1
+-- SELECT 1
+
+> select * from cv_c3
+a:int4 | b:text | c:text | cv_d:int4
+3 | q | q | 4
+-- SELECT 1
+
+> select cv_mk(4, null)
+cv_mk:int8
+1
+-- SELECT 1
+
+> select * from cv_c3
+a:int4 | b:text | c:text | cv_d:int4
+4 | NULL | NULL | 5
+-- SELECT 1
+
+> do $$ declare x int := 5; begin create table cv_c4 as select x a with no data; end $$
+-- DO
+
+> select count(*) from cv_c4
+count:int8
+0
+-- SELECT 1
+
+> do $$ declare a int := 5; begin create table cv_c5 as select a from cv_t; end $$
+ERROR 42702: column reference "a" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: create table cv_c5 as select a from cv_t (at 30)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ #variable_conflict use_variable
+> declare a int := 5; begin create table cv_c5 as select a from cv_t; end $$
+-- DO
+
+> select distinct a from cv_c5
+a:int4
+5
+-- SELECT 1
+
+> do $$ #variable_conflict use_column
+> declare a int := 5; begin create table cv_c6 as select a from cv_t; end $$
+-- DO
+
+> select count(distinct a) from cv_c6
+count:int8
+9
+-- SELECT 1
+
+> do $$ declare r record; begin for r in select * from cv_t where a < 3 loop execute format('drop table if exists cv_d%s', r.a); create table cv_d as select r.a, r.b; drop table cv_d; end loop; select * into r from cv_t where a = 4; create table cv_c7 as select r.a z, r.b, r w; end $$
+NOTICE 00000: table "cv_d1" does not exist, skipping
+CONTEXT: SQL statement "drop table if exists cv_d1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+NOTICE 00000: table "cv_d2" does not exist, skipping
+CONTEXT: SQL statement "drop table if exists cv_d2"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+ERROR 42P16: column "w" has pseudo-type record
+CONTEXT: SQL statement "create table cv_c7 as select r.a z, r.b, r w"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> select * from cv_c7
+ERROR 42P01: relation "cv_c7" does not exist (at 15)
+
+> do $$ declare x int := 5; begin create table if not exists cv_c1 as select x a; create table cv_c8 as with w as (select x v) select v, (select max(a) from cv_t where a < x) from w; end $$
+NOTICE 42P07: relation "cv_c1" already exists, skipping
+CONTEXT: SQL statement "create table if not exists cv_c1 as select x a"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+-- DO
+
+> select * from cv_c8
+v:int4 | max:int4
+5 | 4
+-- SELECT 1
+
+> do $$ declare x int := 5; begin execute 'create table cv_c10 as select $1 a' using x; end $$
+-- DO
+
+> do $$ declare x int := 5; begin execute 'create table cv_c11 as select x a'; end $$
+ERROR 42703: column "x" does not exist
+QUERY: create table cv_c11 as select x a (at 31)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> do $$ declare x int := 5; begin create view cv_v1 as select x a; end $$
+ERROR 42703: column "x" does not exist
+QUERY: create view cv_v1 as select x a (at 29)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ declare x int := 5; begin create materialized view cv_m1 as select x a; end $$
+ERROR 0A000: materialized views may not be defined using bound parameters
+CONTEXT: SQL statement "create materialized view cv_m1 as select x a"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ declare x int := 5; begin create table cv_e1(a int default x); end $$
+ERROR 0A000: cannot use column reference in DEFAULT expression
+QUERY: create table cv_e1(a int default x) (at 34)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ declare x int := 5; begin create index on cv_t ((a + x)); end $$
+ERROR 42703: column "x" does not exist
+QUERY: create index on cv_t ((a + x)) (at 28)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ declare x int := 5; begin alter table cv_t add check (a < x + 100); end $$
+ERROR 42703: column "x" does not exist
+CONTEXT: SQL statement "alter table cv_t add check (a < x + 100)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> create function cv_ex(x int) returns setof text language plpgsql as 'declare r record; begin for r in explain (costs off) select * from cv_t where a = x loop return next r."QUERY PLAN"; end loop; return query explain (costs off) select * from cv_t where a = x; end'
+-- CREATE FUNCTION
+
+> select cv_ex(3)
+cv_ex:text
+  Filter: (a = 3)
+  Filter: (a = 3)
+Seq Scan on cv_t
+Seq Scan on cv_t
+-- SELECT 4
+
+> create function cv_trf() returns trigger language plpgsql as 'begin drop table if exists cv_tlog; create table cv_tlog as select new.a, old.b, tg_op; return new; end'
+-- CREATE FUNCTION
+
+> create trigger cv_tr before update on cv_t for each row execute function cv_trf()
+-- CREATE TRIGGER
+
+> update cv_t set a = 100 where a = 9
+NOTICE 00000: table "cv_tlog" does not exist, skipping
+CONTEXT: SQL statement "drop table if exists cv_tlog"
+CONTEXT: PL/pgSQL function cv_trf() line 1 at SQL statement
+-- UPDATE 1
+
+> select * from cv_tlog
+a:int4 | b:text | tg_op:text
+100 | r9 | UPDATE
+-- SELECT 1
+
+> create function cv_sq(x int) returns void language sql as 'create table cv_s1 as select $1 a'
+-- CREATE FUNCTION
+
+> select cv_sq(3)
+cv_sq:void
+NULL
+-- SELECT 1
+
+> create function cv_sq2(x int) returns void language sql as 'create table cv_s2 as select x a'
+-- CREATE FUNCTION
+
+> select cv_sq2(3)
+cv_sq2:void
+NULL
+-- SELECT 1
+
+> select * from cv_s2
+a:int4
+3
+-- SELECT 1
+
+> create procedure cv_pr(x int) language plpgsql as 'begin create table cv_s3 as select x a; commit; create table cv_s4 as select x + 1 a; end'
+-- CREATE PROCEDURE
+
+> call cv_pr(2)
+-- CALL
+
+> select * from cv_s3, cv_s4
+a:int4 | a:int4
+2 | 3
+-- SELECT 1
+
+> do $$ declare x numeric(5,2) := 1.234; y varchar(3) := 'abc'; z int[] := '{1,2}'; begin create table cv_c12 as select x, y, z, z[1] q; end $$
+-- DO
+
+> select * from cv_c12
+x:numeric | y:varchar | z:int4[] | q:int4
+1.23 | abc | {1,2} | 1
+-- SELECT 1
+
+> do $$ declare r record; q cv_t; k text; begin select * into r from cv_t where a = 4; q := r; create table cv_c9 as select r.a z, r.b, q.b qb, (q).a qa, q; for k in explain (costs off) select r.a loop raise notice '%', k; end loop; end $$
+NOTICE 00000: Result
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select * from cv_c9
+z:int4 | b:text | qb:text | qa:int4 | q:user
+4 | r4 | r4 | 4 | (4,r4)
+-- SELECT 1
+
+> do $$ <<bl>> declare a int := 7; begin create table cv_c13 as select bl.a, cv_t.a b from cv_t where cv_t.a < 3; end $$
+-- DO
+
+> select * from cv_c13
+a:int4 | b:int4
+7 | 1
+7 | 2
+-- SELECT 2
+
+> drop table if exists cv_c9, cv_c13, cv_t, cv_c1, cv_c2, cv_c3, cv_c4, cv_c5, cv_c6, cv_c7, cv_c8, cv_c10, cv_c12, cv_tlog, cv_s1, cv_s2, cv_s3, cv_s4 cascade
+NOTICE 00000: table "cv_c7" does not exist, skipping
+-- DROP TABLE
+
+> drop function if exists cv_mk, cv_ex, cv_trf, cv_sq, cv_sq2
+-- DROP FUNCTION
+
+> drop procedure if exists cv_pr
+-- DROP PROCEDURE
+
+> create table cv_tr(a int, b text)
+-- CREATE TABLE
+
+> insert into cv_tr values (1, 'x')
+-- INSERT 0 1
+
+> create function cv_trf() returns trigger language plpgsql as 'begin create temp table cv_seen as select old.a oa, new.a na, new is null nn, tg_op op; return old; end'
+-- CREATE FUNCTION
+
+> create trigger cv_trg before delete on cv_tr for each row execute function cv_trf()
+-- CREATE TRIGGER
+
+> delete from cv_tr
+-- DELETE 1
+
+> select * from cv_seen
+oa:int4 | na:int4 | nn:bool | op:text
+1 | NULL | t | DELETE
+-- SELECT 1
+
+> drop table cv_seen, cv_tr
+-- DROP TABLE
+
+> drop function cv_trf
+-- DROP FUNCTION
+
+> create table cv_m(a int, b text)
+-- CREATE TABLE
+
+> insert into cv_m values (1, 'X'), (2, 'Y')
+-- INSERT 0 2
+
+> create function cv_low(text) returns text language sql immutable as 'select lower($1)'
+-- CREATE FUNCTION
+
+> do $$ declare v int := 1; n int; begin create materialized view cv_mv as select a, cv_low(b) l from cv_m; get diagnostics n = row_count; raise notice '%', n; create materialized view cv_mv2 as select a + v from cv_m; end $$
+NOTICE 00000: 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 0A000: materialized views may not be defined using bound parameters
+CONTEXT: SQL statement "create materialized view cv_mv2 as select a + v from cv_m"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ declare n int; begin create materialized view cv_mv as select a, cv_low(b) l from cv_m; get diagnostics n = row_count; raise notice '%', n; create table if not exists cv_m as select 1; get diagnostics n = row_count; raise notice '%', n; create table cv_m3 as select * from cv_m with no data; get diagnostics n = row_count; raise notice '%', n; execute 'create table cv_m4 as select $1 a, $2 b from cv_m' using 7::bigint, now()::date; get diagnostics n = row_count; raise notice '% %', n, found; create index on cv_m(a); get diagnostics n = row_count; raise notice '%', n; end $$
+NOTICE 00000: 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 42P07: relation "cv_m" already exists, skipping
+CONTEXT: SQL statement "create table if not exists cv_m as select 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 2 f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select * from cv_mv order by 1
+a:int4 | l:text
+1 | x
+2 | y
+-- SELECT 2
+
+> select a, pg_typeof(a), pg_typeof(b) from cv_m4
+a:int8 | pg_typeof:regtype | pg_typeof:regtype
+7 | bigint | date
+7 | bigint | date
+-- SELECT 2
+
+> drop materialized view cv_mv
+-- DROP MATERIALIZED VIEW
+
+> drop table cv_m, cv_m3, cv_m4
+-- DROP TABLE
+
+> drop function cv_low
+-- DROP FUNCTION
+
+> create function cv_sh() returns setof text language plpgsql as 'begin return query show datestyle; return query show transaction_isolation; end'
+-- CREATE FUNCTION
+
+> select cv_sh()
+cv_sh:text
+ISO, MDY
+read committed
+-- SELECT 2
+
+> create function cv_no() returns setof text language plpgsql as 'begin return query create table cv_z(a int); end'
+-- CREATE FUNCTION
+
+> select cv_no()
+ERROR 42601: CREATE TABLE query does not return tuples
+CONTEXT: SQL statement "create table cv_z(a int)"
+CONTEXT: PL/pgSQL function cv_no() line 1 at RETURN QUERY
+
+> create function cv_two() returns table(a text, b text) language plpgsql as 'begin return query explain select 1; end'
+-- CREATE FUNCTION
+
+> select * from cv_two()
+ERROR 42804: structure of query does not match function result type
+DETAIL: Number of returned columns (1) does not match expected column count (2).
+CONTEXT: SQL statement "explain select 1"
+CONTEXT: PL/pgSQL function cv_two() line 1 at RETURN QUERY
+
+> drop function cv_sh, cv_no, cv_two
+-- DROP FUNCTION
+

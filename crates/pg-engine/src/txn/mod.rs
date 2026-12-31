@@ -254,8 +254,10 @@ pub struct Database {
     pub instance: u64,
     pub store: Arc<Store>,
     /// Held while the database is brought up to this build's formats, before its first session
-    /// (`Engine::upgrade_index_keys`): logins of this database wait for it, no other's.
+    /// (`Engine::upgrade_names`, `upgrade_index_keys`): logins of this database wait for it, no other's.
     pub upgrading: Mutex<()>,
+    /// `ddl::ri_oids::checked`.
+    pub ri_oids_checked: AtomicBool,
     catalog: crate::published::Published<Catalog>,
     pub locks: LockManager,
     /// Its serializable transactions' predicate locks and rw-conflicts.
@@ -283,6 +285,11 @@ pub struct Database {
     /// Ended sessions still dropping their temporary objects; a new session's login waits
     /// for them, so its first statements don't race their catalog change.
     pub temp_cleanups: AtomicUsize,
+    /// How many sessions of other databases hold this one while they wait here for a lock on a shared object
+    /// (`sharedlocks`): they have no use for what is stored in it.
+    pub waited_from: Mutex<usize>,
+    /// Others have been let in (`Engine::open_db`). A failed sync before is a failed opening's, whose caller tries again.
+    pub published: Arc<AtomicBool>,
     /// The temporary schemas (pg_temp_N) by proc array slot N. One that isn't here isn't known to be empty: none is as
     /// the database opens (`Session::own_schema_is_empty`).
     pub temp_slots: Mutex<std::collections::HashMap<i32, TempSchema>>,
@@ -334,6 +341,9 @@ pub struct Database {
     /// The cluster's replication state (WAL positions, slots), when it has one.
     repl: RwLock<Option<Arc<crate::repl::Repl>>>,
 }
+
+/// How many views of catalogs with a pending detach are kept (`Database::detach_views`).
+const DETACH_VIEWS: usize = 16;
 
 type DetachViewEntry = (u64, Vec<(u32, u32)>, bool, Arc<Catalog>);
 
@@ -431,7 +441,7 @@ impl Database {
         let mut catalog = catalog;
         catalog.oids = Some(Arc::new(crate::catalog::shared::OidGen::new(
             catalog.next_oid,
-            |_| {},
+            |_| true,
         )));
         catalog.freeze();
         let version = catalog.version;
@@ -474,6 +484,7 @@ impl Database {
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             store,
             upgrading: Mutex::new(()),
+            ri_oids_checked: AtomicBool::new(false),
             catalog: crate::published::Published::new(Arc::new(catalog)),
             locks: LockManager::default(),
             ssi: Default::default(),
@@ -486,6 +497,8 @@ impl Database {
             next_txn: crate::counter::Padded(AtomicU64::new(1)),
             sessions: AtomicUsize::new(0),
             temp_cleanups: AtomicUsize::new(0),
+            waited_from: Mutex::new(0),
+            published: Default::default(),
             temp_slots: Default::default(),
             last_active: AtomicU64::new(active_clock()),
             notify: Default::default(),
@@ -544,15 +557,24 @@ impl Database {
             return base;
         }
         let mut views = self.detach_views.lock();
-        views.retain(|v| v.0 == base.version);
-        if let Some(v) = views.iter().find(|v| v.1 == omitted && v.2 == routing_full) {
+        if let Some(v) = views.iter().find(|v| v.0 == base.version && v.1 == omitted && v.2 == routing_full) {
             return v.3.clone();
+        }
+        // (The last few: sessions whose statements began before and after others' DDL read views of different catalogs.)
+        if views.len() == DETACH_VIEWS {
+            views.remove(0);
         }
         let mut c = base.detach_view(omitted.clone(), routing_full);
         c.freeze();
         let c = Arc::new(c);
         views.push((base.version, omitted, routing_full, c.clone()));
         c
+    }
+
+    /// The detach of partition `oid` isn't pending any more, or not marked after all.
+    pub fn unmark_detach(&self, oid: u32) {
+        self.detach_marks.lock().remove(&oid);
+        self.detach_views.lock().clear();
     }
 
     /// Allocate oids from the cluster's counter.
@@ -677,6 +699,11 @@ impl Database {
         for (info, v) in records.iter().filter(|r| tp.discarding(&r.0.gid)) {
             let mut txn = twophase::recover(self, info, &twophase::emptied(v)?)?;
             crate::repl::log::recovered(self, &mut txn, &info.gid, true)?;
+            #[cfg(test)]
+            if *twophase::FAIL_DISCARD.lock() == self.name {
+                twophase::FAIL_DISCARD.lock().clear();
+                self.store.fail_next_wal_sync();
+            }
             crate::repl::log::rollback_prepared(self, &txn, info.removals().collect())?;
             txn.rollback();
             tp.remove(&info.gid);
@@ -706,7 +733,7 @@ impl Database {
             crate::repl::log::recovered(self, &mut txn, &info.gid, false)?;
             tp.recovered(info, txn);
         }
-        tp.opened(self.oid);
+        tp.opened(self);
         Ok(n)
     }
 
@@ -792,6 +819,8 @@ impl Database {
             catalog: None,
             catalog_base: None,
             catalog_base_cat: None,
+            own_versions: None,
+            undone: Default::default(),
             relcache: Vec::new(),
             read_catalog: None,
             locked_at: 0,
@@ -1208,10 +1237,21 @@ impl<T: Clone> DeferredMark<T> {
     }
 }
 
+/// Which trigger an event waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedTrigger {
+    /// One made by CREATE CONSTRAINT TRIGGER, by its oid.
+    Made(u32),
+    /// A foreign key's (`DeferredTrigger::constraint`), by the function it runs. Its oid is made up from the constraint's and
+    /// changes as DETACH and ATTACH PARTITION do what the key acts for: a check that waited was then not found, and
+    /// COMMIT let the row through.
+    Key(u32),
+}
+
 /// A deferred constraint trigger event, fired at COMMIT or SET CONSTRAINTS ... IMMEDIATE.
 #[derive(Clone, Debug)]
 pub struct DeferredTrigger {
-    pub trigger: u32,
+    pub trigger: QueuedTrigger,
     /// The table it fires on, and the constraint SET CONSTRAINTS names it by (a constraint
     /// trigger's own oid, or a foreign key's).
     pub table: u32,
@@ -1409,6 +1449,10 @@ pub struct TxnState {
     catalog_base: Option<u64>,
     /// That catalog (what a commit after other DDL merges from: `catmerge`).
     catalog_base_cat: Option<Arc<Catalog>>,
+    /// The versions its own catalogs have had: above the first, up to the second.
+    own_versions: Option<(u64, u64)>,
+    /// Those of the session's that were taken back.
+    pub undone: Arc<crate::sql::binder::perms::Undone>,
     /// The tables whose relcache entry this transaction's DDL invalidated
     /// (`catalog::relcache_changes`): each session's insertion target for them is forgotten
     /// when it commits, this session's at once and when it ends either way.
@@ -2389,6 +2433,12 @@ impl TxnState {
         }
     }
 
+    /// What a statement bound now over the catalog of `version` is bound over.
+    #[inline]
+    pub fn bound(&self, version: u64) -> crate::sql::binder::perms::Bound {
+        crate::sql::binder::perms::Bound { version, own: self.catalog.is_some() }
+    }
+
     /// `catalog().version`.
     pub fn catalog_version(&self) -> u64 {
         self.with_catalog(|c| c.version)
@@ -2418,19 +2468,20 @@ impl TxnState {
         let mut c = self.onto_own(c, from)?;
         // The tables this change invalidates the relcache entries of: this session forgets its
         // insertion targets for them now (its command's end), every session at commit.
-        if let Some(prev) = self.catalog.clone().or_else(|| self.catalog_base_cat.clone()) {
-            for t in crate::catalog::relcache_changes(&prev, &c) {
+        let prev = self.catalog.clone().or_else(|| self.catalog_base_cat.clone());
+        if let Some(prev) = &prev {
+            for t in crate::catalog::relcache_changes(prev, &c) {
                 crate::exec::sizing::forget_own_target(t, &self.db);
                 if !self.relcache.contains(&t) {
                     self.relcache.push(t);
                 }
             }
         }
-        c.bump();
+        c.bump_from(prev.as_deref().unwrap_or(from));
         // (A stand-in: the commit writes the records of what changed, `catalog_writes`.)
         self.buffer(CATALOG_KEY.to_vec(), Some(Bytes::new()));
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -2471,23 +2522,42 @@ impl TxnState {
             return Ok(());
         };
         let mut next = catmerge::advance(base, own, &cur)?;
-        next.bump();
+        next.bump_from(own);
         next.freeze();
-        self.catalog = Some(Arc::new(next));
+        self.own_catalog(next);
         self.catalog_base = Some(cur.version);
         self.catalog_base_cat = Some(cur);
         Ok(())
+    }
+
+    /// Its catalog is `c` now, of a version of its own.
+    fn own_catalog(&mut self, c: Catalog) {
+        let above = self.catalog_base.unwrap_or(c.version).min(c.version - 1);
+        self.own_versions.get_or_insert((above, c.version)).1 = c.version;
+        self.catalog = Some(Arc::new(c));
+    }
+
+    /// The versions of its own above `to` (None: all) are taken back.
+    pub(super) fn undo_own_versions(&mut self, to: Option<u64>) {
+        let Some((above, last)) = self.own_versions else { return };
+        let above = to.unwrap_or(above);
+        if above < last {
+            self.undone.add(above, last);
+        }
+        if to.is_none() {
+            self.own_versions = None;
+        }
     }
 
     /// Replace the catalog by in-place updates (plain VACUUM's statistics), which give the
     /// transaction no id.
     pub fn set_catalog_inplace(&mut self, c: Catalog, from: &Arc<Catalog>) -> Result<()> {
         let mut c = self.onto_own(c, from)?;
-        c.bump();
+        c.bump_from(self.catalog.as_deref().unwrap_or(from));
         self.record(CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
         self.wrote = true;
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -2533,6 +2603,8 @@ impl TxnState {
             c.version = cur;
             c.bump();
         }
+        // (With others' changes of roles, which a plan may rest on.)
+        c.plan_epoch = c.version;
         c.unview();
         let (cid, ts) = match self.writes.get(WK::of(CATALOG_KEY)) {
             Some(e) => (e.cid, e.ts),
@@ -2550,7 +2622,7 @@ impl TxnState {
             },
         );
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -3072,6 +3144,10 @@ impl TxnState {
 
     /// Record how the transaction ended (its subtransactions' ids end with it).
     fn finish_xid(&mut self, committed: bool) {
+        match committed {
+            true => self.own_versions = None,
+            false => self.undo_own_versions(None),
+        }
         self.subxid_cache.clear();
         self.subxid_overflowed = false;
         self.report_subxacts();
@@ -3924,6 +4000,11 @@ impl TxnState {
         Ok(Some(Bytes::from(crate::storage::toast::splice(key, &v, None, fetch)?)))
     }
 
+    /// Our own row `v` at `key`, as it is now, with its out-of-line values put back.
+    pub fn whole_own(&self, key: &[u8], v: Bytes) -> Result<Option<Bytes>> {
+        self.resolve_own(key, Some(v), None, u64::MAX >> 1)
+    }
+
     /// Read through this transaction's own writes.
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         if let Some((v, _)) = self.buf_get(key)? {
@@ -4029,10 +4110,11 @@ impl TxnState {
 
     /// Each write at journal position `from` or later to a key in [start, end): the key,
     /// its value now and the one the write replaced (both this transaction's; None:
-    /// deleted, or none). None: the journal before `from` was spilled.
+    /// deleted, or none). None: the journal before `from` was spilled, or some of it was and a value
+    /// replaced may be among what went (for one who only asks for the values now, `latest`, it goes on).
     #[allow(clippy::type_complexity)]
-    pub fn written_since(&self, start: &[u8], end: &[u8], from: usize) -> Option<Vec<(Vec<u8>, Option<Bytes>, Option<Bytes>)>> {
-        if from < self.journal_base || self.runs.is_some() {
+    pub fn written_since(&self, start: &[u8], end: &[u8], from: usize, latest: bool) -> Option<Vec<(Vec<u8>, Option<Bytes>, Option<Bytes>)>> {
+        if from < self.journal_base || !latest && self.runs.is_some() {
             return None;
         }
         // (A range it deleted since lists the writes of ours it took, `delete_range`; the
@@ -5429,6 +5511,7 @@ impl TxnState {
         // (With the catalog it was made from, which moved on since.)
         self.catalog_base = catalog.as_ref().map(|c| c.1.version);
         (self.catalog, self.catalog_base_cat) = catalog.unzip();
+        self.undo_own_versions(self.catalog.as_ref().map(|c| c.version));
         // (Its versions are older ones again.)
         self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
@@ -5791,7 +5874,7 @@ impl TxnState {
                 };
                 let mut merged = catmerge::merge(b, &mine, &cur)?;
                 merged.version = cur.version;
-                merged.bump();
+                merged.bump_from(&cur);
                 merged.freeze();
                 if new_catalog {
                     writes.retain(|w| !persist::is_catalog_key(&w.0));
@@ -5957,6 +6040,10 @@ impl TxnState {
             return result;
         }
         self.finish_xid(result.is_ok());
+        // (One whose COMMIT PREPARED may be in the WAL keeps its locks until recovery knows: `TwoPhase::unsure`.)
+        if result.is_err() && self.prepared {
+            return result;
+        }
         // (Every session takes the committed DDL's relcache invalidations; this one alone those
         // of DDL that didn't commit.)
         for t in std::mem::take(&mut self.relcache) {

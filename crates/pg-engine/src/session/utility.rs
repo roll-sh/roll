@@ -603,7 +603,7 @@ impl Session {
                     // (PrepareQuery's fixed_result: a later analysis with other result
                     // columns, names included, fails.)
                     if !is_select_into {
-                        p.plans.lock().fixed_result = Some(super::result_row(&b.cols));
+                        p.plans.lock().fixed_result = Some(super::ResultRow::of(&self.visible_catalog(), &b.cols));
                     }
                     // (And the domains it gave parameters it typed: `VALUES ($1)` into a
                     // domain column.)
@@ -622,7 +622,7 @@ impl Session {
                         p.plans.lock().cols = Some(super::result_types(&cols));
                     }
                     if !is_select_into {
-                        p.plans.lock().fixed_result = Some(super::result_row(&cols));
+                        p.plans.lock().fixed_result = Some(super::ResultRow::of(&self.visible_catalog(), &cols));
                     }
                     params
                 }
@@ -660,8 +660,10 @@ impl Session {
             let b = self.bound(&p, &stmt, &values);
             self.defer_procs = defer;
             let b = b.map_err(strip)?;
+            // (equalRowTypes, by the types' oids: a composite is the same one whatever columns it has now, and a record is a record.)
             let now = super::result_types(&b.cols);
-            if now != cols {
+            let same = |((a, x), (b, y)): (&super::ResultType, &super::ResultType)| (a.oid(), a.typmod(), x) == (b.oid(), b.typmod(), y);
+            if now.len() != cols.len() || !now.iter().zip(&cols).all(same) {
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
                     "cached plan must not change result type",
@@ -924,7 +926,7 @@ impl Session {
                     me.bound_with(&p, q, &values, declare, true)
                 }
             };
-            let bq = self.locked_plan(&values, bind, |_, _| Ok(()));
+            let bq = self.locked_plan(&p, &values, bind, |_, _| Ok(()));
             self.infer_params = false;
             (bq?, generic)
         };
@@ -1089,7 +1091,21 @@ impl Session {
             }
             Ok(())
         };
-        let bq = self.locked_plan(params, |me| me.bound_as(&p, q, params, true), refused)?;
+        let bq = self.locked_plan(&p, params, |me| me.bound_as(&p, q, params, true), refused)?;
+        // (pg_dump --inserts reads a table's rows through a cursor of this name, and would end well where its COPY is refused.
+        // Everybody else reads the table as ever, so the name is all there is to know it by. THIS FAILS OPEN: a pg_dump that gives
+        // its cursor another name, or another client's dump, isn't stopped; the upgrade's report and the release note say so.)
+        if s.portalname == "_pg_dump_cursor"
+            && let Some(NodeEnum::SelectStmt(sel)) = inner(q)
+            && let Some(NodeEnum::RangeVar(rv)) = sel.from_clause.first().and_then(inner)
+        {
+            self.ensure_txn();
+            let cat = self.txn.as_ref().unwrap().borrow().catalog();
+            let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
+            if let Some(crate::catalog::Relation::Table(t)) = cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat))? {
+                self.refuse_lost(&cat, &t, |ctx| bq.check_perms(ctx))?;
+            }
+        }
         // (CreatePortal: a Bind's portal of the name too.)
         if self.state.cursors.borrow().contains_key(&s.portalname)
             || (!s.portalname.is_empty() && self.portals.contains_key(&s.portalname))
