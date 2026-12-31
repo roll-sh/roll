@@ -337,7 +337,9 @@ impl<E: Engine> Conn<E> {
                 let (io, unread) = me.wire.into_io();
                 let resume = Resume {
                     id: me.entry.handle.id,
-                    who: Some(me.entry.of.who()),
+                    // (What nobody has said for longer than between two looks at an open database, the next owner asks itself: it
+                    // would take this for all of the database's connections.)
+                    who: me.entry.of.payer(me.node.cfg.look_again * 2),
                     db: me.db,
                     user: me.user,
                     peer: me.peer,

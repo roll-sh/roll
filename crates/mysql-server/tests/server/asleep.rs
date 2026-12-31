@@ -320,8 +320,16 @@ fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resum
     })
 }
 
-#[tokio::test]
-async fn a_connection_follows_its_database_from_node_to_node() {
+/// Two nodes, `a` and `b`, of a cluster in which `my-1` is `b`'s. Clients come by `a`.
+struct Two {
+    cluster: Cluster,
+    nodes: Arc<HashMap<String, Arc<Node<Fake>>>>,
+    counts: HashMap<&'static str, Arc<Counts>>,
+    users: HashMap<&'static str, Arc<Users>>,
+    addr: SocketAddr,
+}
+
+async fn two(cfg: impl Fn() -> Config) -> Two {
     let cluster = Cluster { places: Places::default(), ending: Arc::default() };
     cluster.places.lock().insert("my-1".into(), "b".into());
     let (mut nodes, mut counts, mut users) = (HashMap::new(), HashMap::new(), HashMap::new());
@@ -331,7 +339,7 @@ async fn a_connection_follows_its_database_from_node_to_node() {
         let of = Arc::new(Users::default());
         *of.owner.lock() = Some("payer".into());
         users.insert(name, of.clone());
-        let node = Node::new(Config { grace: Duration::from_secs(5), ..quick() }, of, engine);
+        let node = Node::new(cfg(), of, engine);
         node.set_owner(Arc::new(Member(name.into(), cluster.clone())));
         nodes.insert(name.to_string(), node);
     }
@@ -350,6 +358,12 @@ async fn a_connection_follows_its_database_from_node_to_node() {
             });
         }
     });
+    Two { cluster, nodes, counts, users, addr }
+}
+
+#[tokio::test]
+async fn a_connection_follows_its_database_from_node_to_node() {
+    let Two { cluster, nodes, counts, users, addr } = two(|| Config { grace: Duration::from_secs(5), ..quick() }).await;
     let opened = |n: &str| counts[n].opened.load(SeqCst);
     let mut c = Client::connect(addr, "app.my-1").await;
     c.query("set kept").await.unwrap();
@@ -424,6 +438,23 @@ async fn a_slow_look_at_an_open_database_doesnt_keep_it_from_leaving() {
     holds.query("commit").await.unwrap();
     until("it has left", || s.node.loaded() == 0).await;
     assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+}
+
+/// A session that slept for long doesn't bring along who paid for its database then: the next owner asks, as it may be another by now.
+#[tokio::test]
+async fn an_old_payer_isnt_taken_along() {
+    let two = two(|| Config { look_again: Duration::from_millis(100), ..quick() }).await;
+    let mut c = Client::connect(two.addr, "app.my-1").await;
+    c.query("set kept").await.unwrap();
+    until("it sleeps", || two.nodes["b"].loaded() == 0).await;
+    let asked = |n: &str| two.users[n].payers.load(SeqCst);
+    // (At the login.)
+    assert_eq!(asked("a"), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let there = asked("b");
+    two.cluster.places.lock().insert("my-1".into(), "a".into());
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert!(asked("a") >= 2 && asked("b") == there, "{} {} {there}", asked("a"), asked("b"));
 }
 
 /// The engine's store rolls back what nobody uses for ten minutes: the session sleeps then.
