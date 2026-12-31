@@ -5789,6 +5789,9 @@ impl TxnState {
                 spilled = Some((keys, spilled_writes(std::mem::take(&mut self.writes), runs)));
             }
         }
+        if let Some(c) = self.catalog.as_deref().filter(|_| new_catalog) {
+            crate::exec::sizing::kept::catalog_changes(&self.db, c);
+        }
         let catalog = RefCell::new(self.catalog.take());
         let base = self.catalog_base;
         let base_cat = self.catalog_base_cat.take();

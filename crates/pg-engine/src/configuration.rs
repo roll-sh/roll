@@ -10,6 +10,8 @@ pub struct Profile {
     pub cache_bytes: usize,
     /// Parse trees, statement templates and PL/pgSQL compiles.
     pub plan_cache_bytes: usize,
+    /// The size models laid out ahead of their first use as databases open.
+    pub models_bytes: usize,
     /// Close a database this long after its last session ends (`Duration::MAX`: never).
     pub idle_close: Duration,
     /// Poll for the client's next message while cores are free, then sleep.
@@ -31,6 +33,7 @@ impl Profile {
         Profile {
             cache_bytes: (budget - budget / 4).max(64 << 20),
             plan_cache_bytes: (budget / 4).clamp(crate::lru::PLAN_CACHE_BYTES, 1 << 30),
+            models_bytes: (memory / 8).min(usize::MAX as u64) as usize,
             idle_close: Duration::MAX,
             wait_spin: Duration::from_micros(50),
             // (1/256 of the memory, 8 MB to 32 MB: 32 MB from 8 GiB on.)

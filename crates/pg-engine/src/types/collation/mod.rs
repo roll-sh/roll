@@ -889,7 +889,7 @@ pub fn field_collation(cat: &crate::catalog::Catalog, rt: &crate::types::RowType
     if let Some((view, false)) = cat.views.ix().rowtypes.get(&rt.oid) {
         let v = cat.views.get(view)?;
         let i = v.columns.iter().position(|(n, _)| n == field)?;
-        return v.collations.get(i).cloned().flatten().or_else(|| cat.typcollation((*v.domains.get(i)?)?));
+        return v.collation(cat, i);
     }
     let (rel, false) = *cat.tables.ix().rowtypes.get(&rt.oid)? else {
         return None;

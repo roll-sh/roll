@@ -202,10 +202,12 @@ fn call_with(
             .live_columns()
             .map(|(_, c)| (c.name.clone(), c.ty.clone()))
             .collect();
+        let colls: Vec<Option<String>> = t.live_columns().map(|(_, c)| c.collation.clone()).collect();
         if let Some(n) = &bt.trig.old_table {
             enrs.push(Rc::new(Enr {
                 name: n.clone(),
                 cols: cols.clone(),
+                colls: colls.clone(),
                 rows: tr.old.clone(),
             }));
         }
@@ -213,6 +215,7 @@ fn call_with(
             enrs.push(Rc::new(Enr {
                 name: n.clone(),
                 cols,
+                colls,
                 rows: tr.new.clone(),
             }));
         }
