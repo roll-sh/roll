@@ -1,0 +1,124 @@
+> CREATE DATABASE locale_vwc TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_vwc
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE t (k int PRIMARY KEY, c text COLLATE "C", i text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 'a', 'a'), (2, 'B', 'B'), (3, 'c', 'c')
+-- INSERT 0 3
+
+> CREATE TABLE lg (w text, k int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT * FROM t
+-- CREATE VIEW
+
+> CREATE VIEW vv AS SELECT k, c AS d, i FROM v
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET k = k + 10 WHERE c < 'B' RETURNING k
+k:int4
+-- UPDATE 0
+
+> DELETE FROM vv WHERE d < 'B' RETURNING k
+k:int4
+-- DELETE 0
+
+> DELETE FROM vv WHERE i = 'A' RETURNING k, i = 'A', d < 'B'
+k:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+-- DELETE 1
+
+> MERGE INTO v USING (VALUES (2), (3)) z(x) ON k = x WHEN MATCHED AND c < 'D' AND i = 'b' THEN DELETE RETURNING k
+k:int4
+2
+-- MERGE 1
+
+> INSERT INTO v SELECT * FROM t ON CONFLICT (k) DO UPDATE SET k = 30 WHERE v.i = 'C' AND NOT excluded.c < 'D' RETURNING k
+k:int4
+30
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE VIEW co AS SELECT * FROM v WHERE c < 'B' WITH CHECK OPTION
+-- CREATE VIEW
+
+> INSERT INTO co VALUES (4, 'a', 'a')
+ERROR 44000: new row violates check option for view "co"
+DETAIL: Failing row contains (4, a, a).
+
+> CREATE VIEW dv AS SELECT DISTINCT * FROM t
+-- CREATE VIEW
+
+> CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES (TG_OP, OLD.k); RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER io INSTEAD OF UPDATE ON dv FOR EACH ROW EXECUTE FUNCTION io()
+-- CREATE TRIGGER
+
+> UPDATE dv SET k = 0 WHERE c < 'B' OR i = 'C'
+-- UPDATE 1
+
+> CREATE RULE r AS ON DELETE TO dv DO INSTEAD INSERT INTO lg SELECT 'rule', old.k WHERE NOT old.c < 'B' AND old.i <> 'C'
+-- CREATE RULE
+
+> DELETE FROM dv
+-- DELETE 0
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE VIEW dd AS SELECT DISTINCT k, c::dc COLLATE "default" AS x, c::dc AS y FROM t
+-- CREATE VIEW
+
+> CREATE RULE r AS ON DELETE TO dd DO INSTEAD INSERT INTO lg SELECT 'domain', old.k WHERE old.x < 'B' AND NOT old.y < 'B'
+-- CREATE RULE
+
+> DELETE FROM dd
+-- DELETE 0
+
+> DO $$ DECLARE x dd.x%TYPE := 'a'; y dd.y%TYPE := 'a'; r dd; BEGIN SELECT * INTO r FROM dd WHERE k = 1; RAISE NOTICE '% % % %', x < 'B', y < 'B', r.x < 'B', r.y < 'B'; END $$
+NOTICE 00000: t f t f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE RULE n AS ON UPDATE TO t WHERE new.i = 'A' OR new.c < 'B' DO INSTEAD INSERT INTO lg VALUES ('new', new.k)
+-- CREATE RULE
+
+> UPDATE t SET i = CASE k WHEN 1 THEN 'q' ELSE lower('A') END, c = 'a'
+-- UPDATE 1
+
+> SELECT * FROM lg ORDER BY k, w COLLATE "C"
+w:text | k:int4
+domain | 1
+rule | 1
+new | 2
+rule | 2
+UPDATE | 3
+new | 3
+-- SELECT 6
+
+> DROP RULE n ON t
+-- DROP RULE
+
+> CREATE FUNCTION tt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', (SELECT array_agg(c < 'B' OR i = 'C' ORDER BY k) FROM q); RETURN NULL; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER tt AFTER UPDATE ON t REFERENCING NEW TABLE AS q FOR EACH STATEMENT EXECUTE FUNCTION tt()
+-- CREATE TRIGGER
+
+> UPDATE t SET k = k
+NOTICE 00000: {f,f,t}
+CONTEXT: PL/pgSQL function tt() line 1 at RAISE
+-- UPDATE 3
+

@@ -522,7 +522,8 @@ fn resolve_spec(
             }
             Some(Relation::View(v)) => {
                 let cols = v.columns.iter().enumerate().map(|(i, (n, t))| {
-                    (n.clone(), t.clone(), v.domains.get(i).copied().flatten(), v.collations.get(i).cloned().flatten())
+                    let default = || t.default_collation().map(str::to_string);
+                    (n.clone(), t.clone(), v.domains.get(i).copied().flatten(), v.collation(cat, i).or_else(default))
                 });
                 return Ok((v.name.clone(), cols.collect()));
             }
@@ -581,7 +582,8 @@ fn resolve_spec(
                 };
                 return match cols.into_iter().find(|c| c.0 == *col) {
                     Some((_, ty, domain, coll)) => {
-                        let own = coll.filter(|c| ty.default_collation() != Some(c.as_str()));
+                        // (A domain's variable has the domain's collation where nothing is said.)
+                        let own = coll.filter(|c| ty.default_collation() != Some(c.as_str()) || domain.is_some_and(|d| cat.typcollation(d).is_some()));
                         Ok((ty, domain, Some(own)))
                     }
                     None => Err(Error::new(
@@ -3004,7 +3006,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
         }
         for e in self.ctx.enrs.borrow().iter() {
-            (&e.name, &e.cols).hash(&mut h);
+            (&e.name, &e.cols, &e.colls).hash(&mut h);
         }
         if self.fn_name == "inline_code_block" {
             crate::sql::scs::opts().standard_strings.hash(&mut h);
@@ -3024,12 +3026,12 @@ impl<'c, 'a> Interp<'c, 'a> {
         // Row-level security binds policies for the current role into plans.
         let row_security = self.cx().sess.settings.borrow().get_raw("row_security");
         // Transition tables bind as relations, so their shapes are part of the plan.
-        let enrs: Vec<(String, Vec<(String, DataType)>)> = self
+        let enrs: Vec<_> = self
             .ctx
             .enrs
             .borrow()
             .iter()
-            .map(|e| (e.name.clone(), e.cols.clone()))
+            .map(|e| (e.name.clone(), e.cols.clone(), e.colls.clone()))
             .collect();
         let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(
