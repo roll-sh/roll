@@ -118,3 +118,40 @@ pub(crate) async fn read(mut body: Body, most: usize, place: &mut Hold) -> Resul
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` pieces of `len` bytes, one every `every`, and then nothing more.
+    fn sends(n: usize, len: usize, every: Duration, ends: bool) -> Body {
+        let pieces = futures::stream::unfold(0, move |i| async move {
+            if i == n {
+                return if ends { None } else { std::future::pending().await };
+            }
+            tokio::time::sleep(every).await;
+            Some((Ok::<_, std::io::Error>(Bytes::from(vec![1; len])), i + 1))
+        });
+        Body::from_stream(pieces)
+    }
+
+    async fn takes(body: Body) -> (Result<usize, Refused>, u64) {
+        let (mut arriving, _) = places("db", &body);
+        let began = Instant::now();
+        let read = read(body, 16 << 20, &mut arriving).await.map(|b| b.len());
+        (read, began.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_line_takes_its_time_and_one_that_stops_does_not() {
+        let second = Duration::from_secs(1);
+        // 1 Mbit/s, and the slowest there may be; with pauses, too.
+        assert_eq!(takes(sends(128, 128 << 10, second, true)).await, (Ok(16 << 20), 128));
+        assert_eq!(takes(sends(100, 64 << 10, second, true)).await, (Ok(100 << 16), 100));
+        assert_eq!(takes(sends(10, 640 << 10, 9 * second, true)).await, (Ok(10 * (640 << 10)), 90));
+        // One that stops, at once or in the middle, and one that only drips.
+        assert_eq!(takes(sends(0, 0, second, false)).await, (Err(Refused::Slow), 10));
+        assert_eq!(takes(sends(20, 256 << 10, second, false)).await, (Err(Refused::Slow), 30));
+        assert_eq!(takes(sends(1000, 1, second, true)).await, (Err(Refused::Slow), 10));
+    }
+}

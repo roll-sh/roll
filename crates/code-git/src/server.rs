@@ -62,6 +62,8 @@ pub struct ServerConfig {
     /// system's send buffer holds some MB and has room again only when a third of them are gone, so a slow client that keeps reading seems
     /// to take nothing for many minutes.
     pub reader_wait: Duration,
+    /// How long a client may take nothing of a list of refs. Default five minutes.
+    pub takes_within: Duration,
     /// While others wait in line, a client that takes fewer bytes a second than this, for so long, or nothing for as long, gives its place
     /// to them. With room for everybody nobody is cut off for being slow. Default 8 KiB for two minutes.
     pub slowest: (u64, Duration),
@@ -81,6 +83,7 @@ impl Default for ServerConfig {
             memory_wait: Duration::from_secs(30),
             line_wait: LINE_WAIT,
             reader_wait: Duration::from_secs(30 * 60),
+            takes_within: TAKES_WITHIN,
             slowest: (8 << 10, Duration::from_secs(120)),
             memory_budget: None,
         }
@@ -110,6 +113,9 @@ const WANTS: usize = 512 << 10;
 const FEW_HAVES: usize = 1024;
 /// [`ServerConfig::max_request_bytes`], unless it's set.
 pub(crate) const REQUEST_BYTES: u64 = 64 << 20;
+
+/// From so many prefixes on, `ls-refs` lists every ref, as git's own server does.
+const PREFIXES: usize = 64 << 10;
 
 struct Server {
     backend: Arc<dyn GitBackend>,
@@ -220,6 +226,37 @@ fn git_response(content_type: &'static str, body: Body) -> Response {
     r
 }
 
+/// How long a client may take nothing of an answer that was ready at once.
+const TAKES_WITHIN: Duration = Duration::from_secs(300);
+
+/// An answer that's ready. A large one counts for as long as the client hasn't taken it all, and is given up if it takes nothing for long.
+async fn ready(answer: Bytes, lease: &Arc<Lease>, within: Duration) -> Result<Body, BudgetError> {
+    const PIECE: usize = 64 << 10;
+    if answer.len() <= PIECE {
+        return Ok(Body::from(answer));
+    }
+    let charge = Charge::new(lease, answer.len() as u64).await?;
+    let (tx, rx) = mpsc::channel::<Bytes>(1);
+    let all = answer.len();
+    tokio::spawn(async move {
+        let (_charge, mut rest) = (charge, answer);
+        while !rest.is_empty() {
+            let piece = rest.split_to(rest.len().min(PIECE));
+            if !matches!(tokio::time::timeout(within, tx.send(piece)).await, Ok(Ok(()))) {
+                return;
+            }
+        }
+    });
+    // (Whoever is given up hears that this wasn't all.)
+    Ok(Body::from_stream(futures::stream::unfold((rx, all), |(mut rx, left)| async move {
+        match rx.recv().await {
+            Some(piece) => Some((Ok(piece.clone()), (rx, left - piece.len()))),
+            None if left == 0 => None,
+            None => Some((Err(std::io::Error::from(std::io::ErrorKind::TimedOut)), (rx, 0))),
+        }
+    })))
+}
+
 async fn get_handler(
     State(s): State<Arc<Server>>,
     Path(path): Path<String>,
@@ -266,7 +303,14 @@ async fn get_handler(
         advertise_v0(&mut b, &refs, &caps, upload);
     }
     let ct = if upload { "application/x-git-upload-pack-advertisement" } else { "application/x-git-receive-pack-advertisement" };
-    git_response(ct, Body::from(b.freeze()))
+    // (It may wait for memory: not with its place to start.)
+    if let Some(asked) = ext.get::<Asked>() {
+        asked.started();
+    }
+    match ready(b.freeze(), &Arc::new(s.budget.lease()), s.config.takes_within).await {
+        Ok(body) => git_response(ct, body),
+        Err(e) => memory_response(&e),
+    }
 }
 
 fn advertise_v0(b: &mut BytesMut, refs: &RefList, caps: &str, upload: bool) {
@@ -671,7 +715,10 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
                 asked.arg(a);
             }
             let refs = s.backend.refs(&repo).await?;
-            Ok(Body::from(ls_refs(&refs, &asked)))
+            if let Some(place) = &turn.asked {
+                place.started();
+            }
+            ready(ls_refs(&refs, &asked), lease, s.config.takes_within).await.map_err(UploadError::Memory)
         }
         "command=fetch" => {
             let mut f = FetchArgs { sideband: true, ..Default::default() };
@@ -689,8 +736,8 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
                     true => Some(turn.moves_to(&s.budget.gate().lookups, LOOKUPS.1, turn.until).await?),
                     false => None,
                 };
-                let mut known = s.backend.known(&repo, &f.req.haves).await?;
-                let acks: Vec<ObjectId> = f.req.haves.iter().copied().filter(|h| known.remove(h)).collect();
+                let mut known = s.backend.kinds(&repo, &f.req.haves).await?;
+                let acks: Vec<ObjectId> = f.req.haves.iter().copied().filter(|h| known.remove(h).is_some()).collect();
                 f.section(&mut out, "acknowledgments");
                 if acks.is_empty() {
                     f.section(&mut out, "NAK");
@@ -724,14 +771,24 @@ impl<'a> AskedRefs<'a> {
             "symrefs" => self.symrefs = true,
             "peel" => self.peel = true,
             "unborn" => self.unborn = true,
-            _ => self.prefixes.extend(line.strip_prefix("ref-prefix ")),
+            _ if self.prefixes.len() < PREFIXES => self.prefixes.extend(line.strip_prefix("ref-prefix ")),
+            _ => {}
         }
+    }
+
+    /// Whether a ref is asked for, by its name: one lookup among the prefixes, however many there are.
+    fn wanted(&self) -> impl Fn(&str) -> bool {
+        let mut prefixes = if self.prefixes.len() < PREFIXES { self.prefixes.clone() } else { Vec::new() };
+        prefixes.sort_unstable();
+        // Of two where one begins with the other, the short one says it all. So a name has the last of them that isn't after it, or none.
+        prefixes.dedup_by(|long, short| long.starts_with(*short));
+        move |name| prefixes.is_empty() || prefixes[..prefixes.partition_point(|p| *p <= name)].last().is_some_and(|p| name.starts_with(p))
     }
 }
 
 fn ls_refs(refs: &RefList, asked: &AskedRefs<'_>) -> Bytes {
-    let AskedRefs { symrefs, peel, unborn, ref prefixes } = *asked;
-    let wanted = |name: &str| prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p));
+    let AskedRefs { symrefs, peel, unborn, .. } = *asked;
+    let wanted = asked.wanted();
     let mut b = BytesMut::new();
     if wanted("HEAD")
         && let Some(target) = &refs.head
@@ -1311,6 +1368,9 @@ pub fn valid_ref_name(name: &str) -> bool {
         && name.bytes().all(|c| c > b' ' && c != 0x7f && !b"~^:?*[\\".contains(&c))
 }
 
+/// Longest name of a ref in a push: a report names each one, with a reason, in one packet.
+const REF_NAME: usize = 4096;
+
 /// Capabilities on a command line (after the NUL), if it has them.
 fn command_caps(d: &[u8]) -> Option<Vec<String>> {
     let d = d.strip_suffix(b"\n").unwrap_or(d);
@@ -1374,6 +1434,9 @@ fn parse_commands(buf: &[u8]) -> Result<Commands, GitError> {
                 let (Some(old), Some(new), Some(name)) = (it.next(), it.next(), it.next()) else {
                     return Err(bad("invalid command"));
                 };
+                if name.len() > REF_NAME {
+                    return Err(bad(&format!("a ref's name is at most {REF_NAME} bytes")));
+                }
                 updates.push(RefUpdate {
                     name: name.to_string(),
                     old: old.parse().map_err(|_| bad("invalid object id"))?,
@@ -1611,6 +1674,21 @@ mod tests {
     }
 
     #[test]
+    fn asked_refs() {
+        let wanted = |prefixes: &[&str], name: &str| {
+            let mut asked = AskedRefs::default();
+            prefixes.iter().for_each(|p| asked.arg(&format!("ref-prefix {p}").leak()[..]));
+            asked.wanted()(name)
+        };
+        let some = ["refs/tags/v1", "refs/heads/", "refs/heads/a", "HEAD", "refs/tags/v1.0", "refs/heads/"];
+        for (name, is) in [("refs/heads/main", true), ("refs/heads/a", true), ("refs/tags/v1", true), ("refs/tags/v10", true), ("HEAD", true), ("refs/tags/v0", false), ("refs/tags/v2", false), ("refs/head", false), ("A", false)] {
+            assert_eq!(wanted(&some, name), is, "{name}");
+        }
+        assert!(wanted(&[], "any") && wanted(&[""], "any"));
+        assert!(!wanted(&["x"; PREFIXES - 1], "any") && wanted(&["x"; PREFIXES], "any"));
+    }
+
+    #[test]
     fn ref_names() {
         assert!(valid_ref_name("refs/heads/main"));
         assert!(valid_ref_name("refs/heads/feature/x-1"));
@@ -1620,6 +1698,12 @@ mod tests {
         assert!(!valid_ref_name("refs/heads/a b"));
         assert!(!valid_ref_name("refs/heads/.hidden"));
         assert!(!valid_ref_name("refs/heads/"));
+        let create = |name: &str| {
+            let mut b = BytesMut::new();
+            pktline::write_line(&mut b, &format!("{} {} {name}", "0".repeat(40), "1".repeat(40)));
+            parse_commands(&b).is_ok()
+        };
+        assert!(create(&format!("refs/heads/{}", "a".repeat(REF_NAME - 11))) && !create(&format!("refs/heads/{}", "a".repeat(REF_NAME - 10))));
     }
 
     #[test]

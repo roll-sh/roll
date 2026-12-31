@@ -47,6 +47,7 @@ on_backends!(
     a_node_that_stops_stays_for_the_answers_it_sends,
     a_download_goes_on_while_the_metadata_moves,
     a_small_body_is_kept_only_for_a_known_caller_and_while_there_is_room,
+    a_small_body_that_hardly_comes_is_passed_on_as_it_comes,
     a_refusal_reaches_whoever_still_sends_through_another_node,
     small_uploads_go_through_an_owner_from_before_the_question_and_its_handoff,
     a_sign_in_waits_while_the_metadata_moves_whoever_else_waits,
@@ -404,6 +405,44 @@ async fn a_small_body_is_kept_only_for_a_known_caller_and_while_there_is_room(ki
         }
         for key in ["presigned", "told", "form", "meanwhile", "slow-1", "slow-2"] {
             c.delete_object().bucket("small").key(key).send().await.unwrap();
+        }
+    }
+}
+
+/// A known caller's small body is waited for at first. One that takes long gives its place to others, and the node that keeps it needn't
+/// stay for it; it arrives whole all the same.
+async fn a_small_body_that_hardly_comes_is_passed_on_as_it_comes(kind: Kind) {
+    let Some(f) = Fleet::start(kind, "hardly", 2).await else { return };
+    let (owner, away) = (f.wait_owner().await, f.non_owner(&[]));
+    let c = strict(&f.nodes[away]);
+    c.create_bucket().bucket("hardly").send().await.unwrap();
+    let body = data(300_000, 5);
+    for i in [owner, away] {
+        let (t, node) = (f.server(i), &f.nodes[i].storage);
+        // One sends as it likes, the other once it's told to.
+        let mut slow = Vec::new();
+        for (key, expects) in [("likes", ""), ("told", "expect: 100-continue\r\n")] {
+            let head = format!("{}{expects}", put_head(&t, &format!("/hardly/{key}"), &body, ACCESS, SECRET));
+            let mut s = begin(&t, &head, b"").await;
+            if !expects.is_empty() {
+                let told = answer(&mut s, "\r\n\r\n", Duration::from_secs(5)).await.expect("told to send");
+                assert!(told.starts_with("HTTP/1.1 100"), "{told}");
+            }
+            tokio::io::AsyncWriteExt::write_all(&mut s, &body[..1000]).await.unwrap();
+            slow.push((key, s));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        node.finish(Duration::from_secs(1)).await;
+        assert!(began.elapsed() >= Duration::from_secs(1), "node {i}: nobody waits for the bodies");
+        node.finish(Duration::from_secs(20)).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "node {i}: they keep their places: {:?}", began.elapsed());
+        for (key, mut s) in slow {
+            tokio::io::AsyncWriteExt::write_all(&mut s, &body[1000..]).await.unwrap();
+            let done = answer(&mut s, "\r\n\r\n", Duration::from_secs(20)).await.expect("an answer");
+            assert!(done.starts_with("HTTP/1.1 200"), "node {i}, {key}: {done}");
+            assert!(get(&c, "hardly", key).await == body, "node {i}, {key}: it arrives whole");
+            c.delete_object().bucket("hardly").key(key).send().await.unwrap();
         }
     }
 }

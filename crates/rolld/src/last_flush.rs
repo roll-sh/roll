@@ -40,6 +40,7 @@ pub fn end_process_after(limit: Duration) {
     let after = limit + LAST_STEP + MARGIN;
     let end = move || {
         std::thread::sleep(after);
+        crate::logs::stop_ends();
         tracing::error!(after_s = after.as_secs(), "still not done; ending the process");
         std::process::exit(1);
     };

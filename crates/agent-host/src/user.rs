@@ -476,6 +476,10 @@ mod linux {
 
     pub(super) fn enter(name: &str, daemon_name: &str) -> anyhow::Result<()> {
         if root() {
+            // (No reason not to start.)
+            if let Err(e) = write_hosts(Path::new("/etc/hosts"), &hostname(), std::net::TcpListener::bind("[::1]:0").is_ok()) {
+                eprintln!("roll agent: /etc/hosts can't be written ({e}): localhost may not resolve here");
+            }
             let daemon = lookup(daemon_name).with_context(|| format!("`roll agent up` started as root drops to {daemon_name}"))?;
             ensure!(daemon.uid != 0, "{daemon_name} is root");
             let agent = match ready_to_isolate(name, &daemon) {
@@ -504,6 +508,33 @@ mod linux {
                 lockdown(lookup(daemon_name).ok().as_ref()).context("dropping every capability")
             }
         }
+    }
+
+    /// The machine's own name, if programs can look it up as one.
+    fn hostname() -> String {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+        let ok = !name.is_empty() && name.len() <= 253 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+        if ok { name } else { String::new() }
+    }
+
+    /// `localhost` and the machine's own name (`host`, when it has one) in `path`, for a machine that comes without that file, as
+    /// roll's do: programs would ask a name server for them. One that is there is never touched: Docker mounts its own. `v6`: the
+    /// machine has `::1`. Where it hasn't, the file doesn't say so, or programs would go there first.
+    fn write_hosts(path: &Path, host: &str, v6: bool) -> std::io::Result<()> {
+        let own = if host.is_empty() || host == "localhost" { String::new() } else { format!(" {host}") };
+        let mut hosts = format!("127.0.0.1\tlocalhost{own}\n");
+        if v6 {
+            hosts.push_str(&format!("::1\tlocalhost{own} ip6-localhost ip6-loopback\n"));
+        }
+        // (`create_new` follows no symlink either.)
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // Whatever this process's umask is: everybody reads it.
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.write_all(hosts.as_bytes())
     }
 
     /// What the root step can check before it drops: the users, and that it can keep the three.
@@ -956,6 +987,27 @@ mod linux {
             assert_eq!(super::layout(&data, me).unwrap(), super::Layout::TwoUsers);
             std::fs::write(data.join(super::super::LAYOUT_FILE), "something else").unwrap();
             assert_eq!(super::layout(&data, me).unwrap(), super::Layout::OneUser);
+        }
+
+        /// A machine without the file gets one that everybody can read; whatever is there stays, a dangling symlink too.
+        #[test]
+        fn hosts_are_written_only_where_there_are_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let read = |name: &str, host: &str, v6: bool| {
+                let path = dir.path().join(name);
+                super::write_hosts(&path, host, v6).unwrap();
+                std::fs::read_to_string(&path).unwrap()
+            };
+            assert_eq!(read("a", "m_1", false), "127.0.0.1\tlocalhost m_1\n");
+            assert_eq!(read("b", "m_1", true), "127.0.0.1\tlocalhost m_1\n::1\tlocalhost m_1 ip6-localhost ip6-loopback\n");
+            assert_eq!(read("c", "", false), "127.0.0.1\tlocalhost\n");
+            assert_eq!(std::fs::metadata(dir.path().join("a")).unwrap().permissions().mode() & 0o777, 0o644);
+            assert_eq!(read("a", "other", true), "127.0.0.1\tlocalhost m_1\n");
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+            super::write_hosts(&link, "m_1", false).unwrap();
+            assert!(!dir.path().join("nowhere").exists());
         }
 
         #[test]

@@ -59,8 +59,24 @@ pub fn ride_out(cluster: &Cluster) -> Duration {
     c.lease_ttl + c.sweep_every * 2 + Duration::from_secs(1)
 }
 
-/// Unloads a cluster whose guard ended (called with its name; true once it is unloaded).
-pub type Unload = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+/// What to do with a cluster whose guard ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// Unload it in order, unless a request runs on it.
+    InOrder,
+    /// Tell what runs on it to end.
+    End,
+    /// Unload it at once, whatever runs; nothing more is acknowledged then.
+    Now,
+}
+
+/// Does that with the cluster of this name; true once it is unloaded.
+pub type Unload = Arc<dyn Fn(String, Move) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+/// How long a cluster that moves waits for the requests that run on it: they're left alone at first, then told to end, and at last it
+/// goes without them. Nobody else gets at it meanwhile, on this node or another.
+const LEFT_ALONE: Duration = Duration::from_secs(2);
+const RUNS_ON: Duration = Duration::from_secs(5);
 
 /// search-server's leases over roll-cluster: the guard of every loaded cluster.
 pub struct ClusterLeases {
@@ -84,19 +100,29 @@ impl ClusterLeases {
         &self.cluster
     }
 
-    /// Unload `name` as soon as no request runs on it, once its guard starts ending; give up
-    /// waiting (and unload anyway: the guard is no longer valid, so nothing more is
-    /// acknowledged) after the handoff timeout.
+    /// Unload `name` as soon as no request runs on it, once its guard starts ending. Until then the
+    /// lease is still held and renewed ([`Guard::is_held`]), so what runs can finish and be
+    /// acknowledged. After [`LEFT_ALONE`] it's told to end, after [`RUNS_ON`] the cluster is
+    /// unloaded anyway.
     fn watch(&self, name: String, ending: impl std::future::Future<Output = ()> + Send + 'static) {
         let me = self.me.clone();
         tokio::spawn(async move {
             ending.await;
             let Some(me) = Weak::upgrade(&me) else { return };
             let Some(unload) = me.unload.get().cloned() else { return };
-            let deadline = tokio::time::Instant::now() + me.cluster.config().handoff_timeout;
+            let began = tokio::time::Instant::now();
+            let deadline = began + RUNS_ON.min(me.cluster.config().handoff_timeout);
             while me.held.lock().contains_key(&name) {
-                if unload(name.clone()).await || tokio::time::Instant::now() >= deadline {
+                if unload(name.clone(), Move::InOrder).await {
                     break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(cluster = name, "requests still run on a cluster that moves; it goes without them");
+                    unload(name.clone(), Move::Now).await;
+                    break;
+                }
+                if began.elapsed() >= LEFT_ALONE {
+                    unload(name.clone(), Move::End).await;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -133,7 +159,8 @@ impl Leases for ClusterLeases {
     }
 
     async fn renew(&self, name: &str, _node: &str, _epoch: u64, _ttl: Duration) -> anyhow::Result<bool> {
-        Ok(self.held.lock().get(name).is_some_and(Guard::is_valid))
+        // (Also while it's being handed over: it's this node's until it's given back.)
+        Ok(self.held.lock().get(name).is_some_and(Guard::is_held))
     }
 
     async fn release(&self, name: &str, _node: &str, _epoch: u64) -> anyhow::Result<()> {
@@ -170,7 +197,7 @@ impl Leases for ClusterLeases {
     fn validity(&self, name: &str) -> Option<search_server::lease::Validity> {
         let held = Arc::downgrade(&self.held);
         let name = name.to_string();
-        Some(Arc::new(move || held.upgrade().is_some_and(|h| h.lock().get(&name).is_some_and(Guard::is_valid))))
+        Some(Arc::new(move || held.upgrade().is_some_and(|h| h.lock().get(&name).is_some_and(Guard::is_held))))
     }
 }
 

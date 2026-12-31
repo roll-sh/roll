@@ -67,7 +67,8 @@ pub trait Apps: Send + Sync + 'static {
 }
 
 /// A deployment live in a service's environment: its id, and the `Idempotency-Key` it was
-/// deployed with (apps keeps one for a day).
+/// deployed with (apps keeps one for a day). Where roll apps moved its instances to another one of
+/// the same image by itself, it's still the one somebody deployed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Live {
     pub id: String,

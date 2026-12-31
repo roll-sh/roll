@@ -29,6 +29,7 @@ aws-sdk-ecs.workspace = true
 aws-sdk-secretsmanager.workspace = true
 axum = { workspace = true, features = ["ws", "http2"] }
 base64.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 chrono.workspace = true
 code-sql.workspace = true

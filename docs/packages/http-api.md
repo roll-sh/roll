@@ -73,7 +73,7 @@ Every error body is the spec's:
 | `GET <upload Location>` | push (or the capability) | | 204, `Location`, `Range: 0-<offset-1>` (`0-0` before any byte), `Docker-Upload-UUID` | 404 `BLOB_UPLOAD_UNKNOWN` |
 | `DELETE <upload Location>` | push (or the capability) | | 204 (its parts dropped) | 404 `BLOB_UPLOAD_UNKNOWN` |
 | `GET /v2/<name>/tags/list?n=&last=` | pull | `n` 1–1000 (default 1000), `last` a tag | 200 `{ name, tags: string[] }` sorted (byte order), `Link: </v2/<name>/tags/list?n=<n>&last=<tag>>; rel="next"` when there are more | 404 `NAME_UNKNOWN`; 400 `n` out of range |
-| `GET /v2/<name>/referrers/<digest>?artifactType=` | pull | | 200 `application/vnd.oci.image.index.v1+json` `{schemaVersion: 2, mediaType, manifests: Descriptor[]}` (each with `artifactType` and `annotations`); empty `manifests` for an unknown subject; `OCI-Filters-Applied: artifactType` when filtered; `Link` past 1,000 | 404 `NAME_UNKNOWN`; 400 `DIGEST_INVALID` |
+| `GET /v2/<name>/referrers/<digest>?artifactType=` | pull | | 200 `application/vnd.oci.image.index.v1+json` `{schemaVersion: 2, mediaType, manifests: Descriptor[]}` (each with `artifactType` and `annotations`); empty `manifests` for an unknown subject; `OCI-Filters-Applied: artifactType` when filtered; `Link` names the next page | 404 `NAME_UNKNOWN`; 400 `DIGEST_INVALID` |
 | `GET /v2/_catalog` | | | | 405 `UNSUPPORTED` |
 
 - `<ref>` is a tag or a digest. `<base>` is `ROLL_PACKAGES_DATA_URL` when set (an absolute

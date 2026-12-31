@@ -1773,7 +1773,10 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
 - **Small bodies.** Before a node reads a body of up to 4 MiB it asks the owner, with the
   request's headers and no body (`/internal/storage/{s3,api}/known`), whether they show a caller
   the owner knows: a signature, a token or a signed upload URL that holds. Such a body is kept, as
-  long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. Any other request goes to
+  long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. One that isn't there after
+  5 s goes on once, as it comes, as soon as an owner takes requests, and gives its place back
+  (`roll_cluster::fill`): a client that needs longer for its small body, 4 MiB below about 7 Mbit/s,
+  doesn't ride out a move, as with a bigger one. Any other request goes to
   the owner once, its body as it's read, so one refused from its headers is answered without it.
   The owner's answer is marked (`Asked::answer`): any other (a node from before the question
   refuses it at its gate) doesn't tell, and the body is kept. The control plane's callers are known
@@ -1860,7 +1863,8 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
 - **Local files.** Each copy of the metadata lives in `<home>/storage/meta-<n>/`; a new copy
   removes the others. The spool and the cache directories are unchanged.
 - Tested by `crates/s3-server/tests/cluster.rs` (several nodes in one process, on the memory
-  backend and on DynamoDB Local), the real tools (`tests/tools.rs`, through a node that doesn't
+  backend and on DynamoDB Local), `tests/uploads.rs` (uploads that are still arriving when the
+  metadata moves), the real tools (`tests/tools.rs`, through a node that doesn't
   own the metadata, the AWS CLI uploading across a drain) and `s3-store/tests/durability.rs`
   (`a_standby_follows_the_log_and_takes_over_from_its_copy`).
 

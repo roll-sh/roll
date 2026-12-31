@@ -10156,7 +10156,7 @@ minutes.
   rule's reason) until an admin makes it again with a subject that names one tenant. Narrow further with claims
   (`ref=refs/heads/main`, or GitHub's `environment`). A token that lives longer than a day is
   refused. Key fetches are one at a time per issuer, and a failed one isn't retried for 30 s.
-  Logins are capped at 120 a minute per identity and 240 per client address (429 `rate_limited`),
+  Logins are capped at 120 a minute per identity and 240 per client address, an IPv6 one with its /64, as an AWS subnet has it (429 `rate_limited`),
   counted per node before any work.
 - **Claims.** Each of an identity's `claims` maps a claim to a value or a pattern with `*` (the
   subject's rules: `*` is any run of characters, nothing else is special, never `**` recursion).

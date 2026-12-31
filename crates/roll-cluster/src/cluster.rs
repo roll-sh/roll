@@ -316,6 +316,15 @@ impl Guard {
         st.held.get(&self.key).is_some_and(|h| Arc::ptr_eq(&h.tenure, &self.tenure) && h.deadline > clock::now() && h.handoff.is_none())
     }
 
+    /// Whether the key is still this node's, also while it's being handed off: until the last guard on it is gone or
+    /// `handoff_timeout` is over, no other node can take it. It's renewed meanwhile like any other, and this says no as soon as a
+    /// renewal is too late (the local deadline) or finds it gone. For finishing what began before the handoff; what is new asks
+    /// [`Guard::is_valid`]. As there, correctness must still come from compare-and-swap writes.
+    pub fn is_held(&self) -> bool {
+        let st = self.inner.state.lock();
+        st.held.get(&self.key).is_some_and(|h| Arc::ptr_eq(&h.tenure, &self.tenure) && h.deadline > clock::now())
+    }
+
     /// Whether the key started being handed off or was lost.
     pub fn is_ending(&self) -> bool {
         *self.tenure.ending.borrow()

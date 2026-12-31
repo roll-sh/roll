@@ -1,9 +1,9 @@
 //! What the git server needs from storage. code-control implements this over code-store; the
 //! tests implement it in memory.
 
-use crate::object::{Object, ObjectId};
+use crate::object::{CommitInfo, Kind, Object, ObjectId, parse_commit};
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Credentials from HTTP auth. `Authorization: Basic` gives a username and password;
 /// `Authorization: Bearer <token>` gives an empty username and the token as password.
@@ -224,15 +224,33 @@ pub trait GitBackend: Send + Sync {
         Ok(out)
     }
 
-    /// Those of `oids` that the repo has. A store answers many in one lookup.
-    async fn known(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashSet<ObjectId>> {
-        let mut known = HashSet::new();
+    /// The headers of commit `id`, and of up to `most` with those before it, as a walk comes to them. None if it's no commit of the
+    /// repo's. A store answers many in one lookup.
+    async fn line_of(&self, repo: &str, id: &ObjectId, _most: usize) -> GitResult<Vec<(ObjectId, CommitInfo)>> {
+        let Some(o) = self.read_object(repo, id).await?.filter(|o| o.kind == Kind::Commit) else { return Ok(Vec::new()) };
+        Ok(vec![(*id, headers(id, &o.data)?)])
+    }
+
+    /// What those of `oids` are that the repo has. A store answers many in one lookup.
+    async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, Kind>> {
+        let mut kinds = HashMap::new();
         for oid in oids {
-            if self.read_object(repo, oid).await?.is_some() {
-                known.insert(*oid);
+            if let Some(o) = self.read_object(repo, oid).await? {
+                kinds.insert(*oid, o.kind);
             }
         }
-        Ok(known)
+        Ok(kinds)
+    }
+
+    /// How large those of `oids` are that are blobs of the repo's. A store knows it without reading them.
+    async fn blob_sizes(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, u64>> {
+        let mut sizes = HashMap::new();
+        for oid in oids {
+            if let Some(o) = self.read_object(repo, oid).await?.filter(|o| o.kind == Kind::Blob) {
+                sizes.insert(*oid, o.data.len() as u64);
+            }
+        }
+        Ok(sizes)
     }
 
     /// Which objects a fetch sends. The default walks commits and trees through `read_object`
@@ -260,4 +278,9 @@ pub trait GitBackend: Send + Sync {
 
     /// Applies a push. Rejections go in the outcome; `Err` fails the whole push.
     async fn receive(&self, repo: &str, req: ReceiveRequest) -> GitResult<ReceiveOutcome>;
+}
+
+/// The headers of commit `id`, from its data.
+pub fn headers(id: &ObjectId, data: &[u8]) -> GitResult<CommitInfo> {
+    parse_commit(data).map_err(|e| GitError::Internal(anyhow::anyhow!("{id}: {e}")))
 }

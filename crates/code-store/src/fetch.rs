@@ -2,7 +2,7 @@
 //! then walk only the requested roots, one breadth of unique trees at a time. On Postgres
 //! this avoids a round trip for every parent, directory and object in the pack.
 
-use crate::{ChangesetId, EMPTY_TREE, Kind, Mode, Oid, Store, git};
+use crate::{ChangesetId, EMPTY_TREE, LINE_BYTES, Kind, Mode, Oid, Store, git};
 use bytes::Bytes;
 use code_sql::{
     ValueRef::{Blob, Text},
@@ -43,15 +43,41 @@ impl Store {
         Ok(self.git_rows::<i64>(repo, ids, "blobs", "size")?.into_iter().map(|(o, n)| (o, n as u64)).collect())
     }
 
-    /// Those of `ids` that the repo has, a page of them a round trip.
-    pub fn known_objects(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashSet<Oid>> {
-        let mut known: HashSet<Oid> = ids.iter().copied().filter(|id| *id == EMPTY_TREE).collect();
+    /// What those of `ids` are that the repo has, a page of them a round trip.
+    pub fn object_kinds(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashMap<Oid, Kind>> {
+        let mut kinds: HashMap<Oid, Kind> = ids.iter().filter(|id| **id == EMPTY_TREE).map(|id| (*id, Kind::Tree)).collect();
+        let missing = |kinds: &HashMap<Oid, Kind>| ids.iter().copied().filter(|id| !kinds.contains_key(id)).collect::<Vec<_>>();
         // (Commits first: they're what a client says it has.)
-        for table in ["git_commits", "trees", "blobs", "git_raw"] {
-            let missing: Vec<Oid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
-            known.extend(self.git_rows::<Vec<u8>>(repo, &missing, table, "oid")?.into_keys());
+        for (table, kind) in [("git_commits", Kind::Commit), ("trees", Kind::Tree), ("blobs", Kind::Blob)] {
+            kinds.extend(self.git_rows::<Vec<u8>>(repo, &missing(&kinds), table, "oid")?.into_keys().map(|id| (id, kind)));
         }
-        Ok(known)
+        for (id, kind) in self.git_rows::<i64>(repo, &missing(&kinds), "git_raw", "kind")? {
+            kinds.insert(id, Kind::from_code(kind).ok_or_else(|| anyhow::anyhow!("invalid git kind"))?);
+        }
+        Ok(kinds)
+    }
+
+    /// Commit `id` as git has it, and up to `most` with those before it by first parents: one round trip, and a walk that needs them has
+    /// them all. None if it's no commit of the repo's.
+    pub fn commit_line(&self, repo: &str, id: &Oid, most: usize) -> anyhow::Result<Vec<(Oid, Bytes)>> {
+        // (As `read_line`: a record begins with its version, how many parents it has and the first one's id.)
+        let sql = format!(
+            "WITH RECURSIVE line (n, size, id, data) AS (
+               SELECT 1, length(c.data), c.id, c.data FROM git_commits k JOIN changesets c ON c.repo = k.repo AND c.id = k.cs WHERE k.repo = ? AND k.oid = ?
+               UNION ALL
+               SELECT line.n + 1, line.size + length(c.data), c.id, c.data
+               FROM line JOIN changesets c ON c.repo = ? AND c.id = substr(line.data, 3, 32)
+               WHERE line.n < ? AND line.size < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
+             )
+             SELECT k.oid, k.data FROM line JOIN cs_git g ON g.repo = ? AND g.cs = line.id JOIN git_commits k ON k.repo = ? AND k.oid = g.commit_oid"
+        );
+        let rows = self.db.query(&sql, params![repo, &id.0[..], repo, most as i64, &[0u8][..], repo, repo], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut line: Vec<(Oid, Bytes)> = rows.into_iter().filter_map(|(id, data)| Some((Oid::from_bytes(&id)?, Bytes::from(data)))).collect();
+        // (Two commits of git's can be one changeset: then the line has the other one.)
+        if !line.iter().any(|(o, _)| o == id) {
+            line.extend(self.git_rows::<Vec<u8>>(repo, &[*id], "git_commits", "data")?.into_iter().map(|(o, d)| (o, Bytes::from(d))));
+        }
+        Ok(line)
     }
 
     /// The changesets of those of `commits` that the repo has.
