@@ -113,7 +113,8 @@ every queue and its logs are local.
 - **Queues that come and go.** A node that takes a lease for a queue of a vhost asleep here wakes
   the vhost. A deleted queue's owner gives its lease up for good (a new queue of that name has a
   new log); a queue that still exists keeps its lease record, because its log refuses epochs
-  older than its last owner's and a deleted record starts over at 1.
+  older than its last owner's, and without the record the next one goes by the time alone, which two
+  nodes may see up to a second apart.
 - **Draining** (SIGTERM: a deploy, scale-in, Spot): rolld's drain (`ROLL_DRAIN_TIMEOUT`) hands every
   queue off while the node keeps serving its clients through the moves; after the 15 s it keeps
   serving for the load balancer, it closes its client connections spread over the rest of the

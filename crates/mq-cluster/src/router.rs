@@ -824,8 +824,9 @@ impl Router {
                 o.inner.stop().await;
             }
             // Only a deleted queue gives its lease up for good: the log of a queue that still
-            // exists refuses lease epochs older than its last owner's, and a deleted lease starts
-            // over at 1. (A new queue of the same name has a new log.)
+            // exists refuses lease epochs older than its last owner's, and without the record the next
+            // one goes by the time alone, which two nodes may see a second apart. (A new queue of the
+            // same name has a new log.)
             if deleted || self.shared.deleted.load(Ordering::Acquire) {
                 // For as long as the queue's row is there, another node would take the lease and open it.
                 if self.tenure.is_some() {

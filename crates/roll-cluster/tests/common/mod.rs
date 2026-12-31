@@ -175,6 +175,42 @@ pub fn dynamodb_client(endpoint: Option<&str>) -> (aws_sdk_dynamodb::Client, tok
     (aws_sdk_dynamodb::Client::new(&rt.block_on(c.load())), rt)
 }
 
+impl Env {
+    /// The record of `key` says this number from now on, as in an older copy of the store, or none at all (DynamoDB only).
+    pub fn set_epoch(&self, key: &str, epoch: Option<i64>) {
+        match &self.store {
+            Store::Memory(m) => m.fault_epoch(key, epoch.unwrap()),
+            Store::Sql(db, _) => {
+                let n = db.execute("UPDATE code_leases SET epoch = ?1 WHERE key = ?2", code_sql::params![epoch.unwrap(), key]).unwrap();
+                assert_eq!(n, 1);
+            }
+            Store::Dynamo { endpoint, table } => {
+                use aws_sdk_dynamodb::types::AttributeValue;
+                let (client, rt) = dynamodb_client(endpoint.as_deref());
+                rt.block_on(async {
+                    let u = client.update_item().table_name(table);
+                    let u = u.key("pk", AttributeValue::S("lease".into())).key("sk", AttributeValue::S(key.into())).condition_expression("attribute_exists(pk)");
+                    let u = match epoch {
+                        Some(e) => u.update_expression("SET epoch = :e").expression_attribute_values(":e", AttributeValue::N(e.to_string())),
+                        None => u.update_expression("REMOVE epoch"),
+                    };
+                    u.send().await.unwrap();
+                });
+            }
+        }
+    }
+}
+
+/// Ms since 1970.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// A number that a lease got just now: the time, give or take what a slow machine and two clocks may differ by.
+pub fn is_new(epoch: i64) -> bool {
+    (epoch - now_ms()).abs() < 120_000
+}
+
 /// The lease record of `key` as `node` reads it: `(holder, epoch)`.
 pub fn record(node: &Cluster, key: &str) -> Option<(String, i64)> {
     node.lease_record(key).unwrap()

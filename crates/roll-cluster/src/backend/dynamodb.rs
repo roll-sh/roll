@@ -47,7 +47,7 @@
 //!   deadline where the last success put it, and a lease write whose outcome is unknown is read
 //!   again at the next renewal.
 
-use super::{Backend, Confirmed, Given, Holder, Member, Registration, Timing};
+use super::{Backend, Confirmed, Given, Holder, Member, Registration, Timing, next_epoch, wall_ms};
 use crate::{Error, Node, Result, clock};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
@@ -139,6 +139,7 @@ struct Me {
 pub struct DynamoDb {
     rt: Option<tokio::runtime::Runtime>,
     client: Client,
+    time: std::sync::Arc<TableTime>,
     table: String,
     me: std::sync::OnceLock<Me>,
     state: Mutex<State>,
@@ -171,6 +172,18 @@ fn get_s(item: &Item, k: &str) -> String {
 fn get_n(item: &Item, k: &str) -> i64 {
     item.get(k).and_then(|v| v.as_n().ok()).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
+/// A lease's number. None: it can't be read, and nobody may take 0 or 1 for it: a product that stores numbers would let anybody in.
+fn epoch_of(lease: &Item) -> Option<i64> {
+    lease.get("epoch").and_then(|v| v.as_n().ok()).and_then(|s| s.parse().ok()).filter(|e| *e > 0)
+}
+fn unreadable(k: &str) {
+    // (Once for each: it's come across with every sweep.)
+    static SAID: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock();
+    if said.len() < 1_000 && said.insert(k.into()) {
+        tracing::error!(key = %k, "the record of a lease has no number that can be read: this node leaves it alone");
+    }
+}
 fn get_b(item: &Item, k: &str) -> bool {
     item.get(k).and_then(|v| v.as_bool().ok()).copied().unwrap_or(false)
 }
@@ -200,6 +213,89 @@ fn token() -> String {
 /// A lease that is this node's now: its epoch, whether it was taken from a holder that never released it (gone, or
 /// silent for a lease length), and whether there was no record of it.
 type Taken = (i64, bool, bool);
+
+/// The table's time, by the `Date` of its answers: all nodes go by one clock, whatever their own say (the SDK corrects its signatures
+/// for a wrong one, so such a node isn't refused). Between two answers it goes on with this machine's monotonic clock, and never back.
+#[derive(Debug, Default)]
+struct TableTime {
+    /// The latest `Date`, in ms since 1970, and when it came ([`clock`]).
+    last: Mutex<Option<(i64, Duration)>>,
+    /// One that was far ahead of that. Products keep the numbers, so a single wrong answer mustn't make any.
+    far: Mutex<Option<(i64, Duration)>>,
+    said: std::sync::atomic::AtomicBool,
+}
+
+/// How far this machine's time of day may be off before that's said.
+const OFF_MS: i64 = 60_000;
+/// A `Date` that is so far ahead of the last ones counts only once the next answer says the same.
+const FAR_MS: i64 = 3_600_000;
+
+impl TableTime {
+    fn at(last: Option<(i64, Duration)>, now: Duration) -> Option<i64> {
+        last.map(|(ms, since)| ms + now.saturating_sub(since).as_millis() as i64)
+    }
+
+    /// An answer said that it's `ms`. (Whole seconds, and as old as the answer took: an earlier one may know better.)
+    fn heard(&self, ms: i64) {
+        let now = clock::now();
+        let mut last = self.last.lock();
+        // (Any answer in between takes back what one far ahead said, also the many that say less than what's known.)
+        let before = self.far.lock().take();
+        let known = Self::at(*last, now);
+        if known.is_some_and(|t| t >= ms) {
+            return;
+        }
+        // The first one is held against this machine's clock: if that's the wrong one, the second answer says so.
+        let known = known.unwrap_or_else(wall_ms);
+        if ms - known > FAR_MS && Self::at(before, now).is_none_or(|t| (ms - t).abs() > OFF_MS) {
+            tracing::error!(ahead_ms = ms - known, "an answer of the lease table names a time that is far ahead: it counts if the next one does too");
+            *self.far.lock() = Some((ms, now));
+            return;
+        }
+        *last = Some((ms, now));
+    }
+
+    fn now_ms(&self) -> i64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let wall = wall_ms();
+        // (There is one: the node has registered before it takes a lease.)
+        let Some(t) = Self::at(*self.last.lock(), clock::now()) else {
+            tracing::error!("the lease table's answers have no time that can be read: this machine's clock counts");
+            return wall;
+        };
+        let off = (wall - t).abs() > OFF_MS;
+        if off && !self.said.swap(true, Relaxed) {
+            tracing::error!(ahead_ms = wall - t, "this machine's clock is wrong: leases go by the table's");
+        } else if !off {
+            self.said.store(false, Relaxed);
+        }
+        t
+    }
+}
+
+/// Reads the `Date` of each answer.
+#[derive(Debug)]
+struct ReadsDate(std::sync::Arc<TableTime>);
+
+impl aws_sdk_dynamodb::config::Intercept for ReadsDate {
+    fn name(&self) -> &'static str {
+        "ReadsDate"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        answer: &aws_sdk_dynamodb::config::interceptors::BeforeDeserializationInterceptorContextRef<'_>,
+        _: &aws_sdk_dynamodb::config::RuntimeComponents,
+        _: &mut aws_sdk_dynamodb::config::ConfigBag,
+    ) -> std::result::Result<(), aws_sdk_dynamodb::error::BoxError> {
+        use aws_sdk_dynamodb::primitives::{DateTime, DateTimeFormat};
+        let date = answer.response().headers().get("date").and_then(|d| DateTime::from_str(d, DateTimeFormat::HttpDate).ok());
+        if let Some(ms) = date.and_then(|d| d.to_millis().ok()) {
+            self.0.heard(ms);
+        }
+        Ok(())
+    }
+}
 
 /// What a conditional write ended in.
 #[derive(Debug, PartialEq, Eq)]
@@ -267,6 +363,8 @@ impl DynamoDb {
             .build()
             .map_err(|e| Error::Config(format!("runtime: {e}")))?;
         let c = cfg.clone();
+        let time = std::sync::Arc::new(TableTime::default());
+        let reads = time.clone();
         let client = run_on(&rt, async move {
             let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
                 .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(3))
@@ -289,11 +387,12 @@ impl DynamoDb {
                     }
                 }
             }
-            Client::new(&loader.load().await)
+            Client::from_conf(aws_sdk_dynamodb::config::Builder::from(&loader.load().await).interceptor(ReadsDate(reads)).build())
         });
         let db = DynamoDb {
             rt: Some(rt),
             client,
+            time,
             table: cfg.table.clone(),
             me: std::sync::OnceLock::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
@@ -551,11 +650,15 @@ impl DynamoDb {
         let inc = self.inc();
         // (rvn read, new epoch, a silent holder whose hb the takeover checks)
         let (rvn, epoch, silent, took) = match cur {
-            None => (None, 1, None, false),
+            None => (None, next_epoch(None, self.time.now_ms()), None, false),
             Some(l) => {
-                let (holder, linc, epoch, free) = (get_s(l, "holder"), get_s(l, "inc"), get_n(l, "epoch"), get_b(l, "free"));
+                let (holder, linc, free) = (get_s(l, "holder"), get_s(l, "inc"), get_b(l, "free"));
+                let Some(epoch) = epoch_of(l) else {
+                    unreadable(k);
+                    return Ok((Outcome::Done, None));
+                };
                 let ours = holder == self.id() && linc == inc;
-                let next = if ours { epoch } else { epoch + 1 };
+                let next = if ours && !free { epoch } else { next_epoch(Some(epoch), self.time.now_ms()) };
                 let rvn = Some(get_s(l, "rvn"));
                 // A holder whose `hb` was watched for long enough: the takeover checks that it's still that one.
                 let silent = {
@@ -704,8 +807,10 @@ impl DynamoDb {
         let inc = st.inc.clone();
         for k in &doubt {
             st.doubt.remove(k);
-            match items.get(k).filter(|l| self.is_mine(l, &inc)) {
-                Some(l) => st.mine.insert(k.clone(), (get_n(l, "epoch"), get_s(l, "rvn"))),
+            let ours = items.get(k).filter(|l| self.is_mine(l, &inc));
+            // (One without a number costs this lease, not the renewal of the others.)
+            match ours.and_then(|l| Some((epoch_of(l).or_else(|| (unreadable(k), None).1)?, get_s(l, "rvn")))) {
+                Some(there) => st.mine.insert(k.clone(), there),
                 None => st.mine.remove(k),
             };
         }
@@ -873,7 +978,7 @@ impl Backend for DynamoDb {
                     let mut st = self.state.lock();
                     let mut lost = 0;
                     for (k, e) in &keys {
-                        if !items.get(k).is_some_and(|l| self.is_mine(l, &inc) && get_n(l, "epoch") == *e) {
+                        if !items.get(k).is_some_and(|l| self.is_mine(l, &inc) && epoch_of(l) == Some(*e)) {
                             st.mine.remove(k);
                             lost += 1;
                         }
@@ -1086,5 +1191,56 @@ impl Backend for DynamoDb {
 
     fn holder(&self, key: &str) -> Result<Option<(String, i64)>> {
         Ok(self.get("lease", key)?.map(|l| (get_s(&l, "holder"), get_n(&l, "epoch"))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tables_time_counts_whatever_this_machines_clock_says() {
+        let t = TableTime::default();
+        assert!((t.now_ms() - wall_ms()).abs() < 5_000, "nothing heard yet");
+        // An hour behind this machine's clock.
+        let table = wall_ms() - 3_600_000;
+        t.heard(table);
+        let at = t.now_ms();
+        assert!((table..table + 5_000).contains(&at), "{at}");
+        // An answer that took long, or was sent in the same second, takes nothing back.
+        t.heard(table - 2_000);
+        assert!(t.now_ms() >= at);
+        t.heard(table + 60_000);
+        let at = t.now_ms();
+        assert!(at >= table + 60_000);
+        // One wrong answer makes no number. If the next says the same it's the time that has gone on, as after a machine stood still.
+        let year = 365 * 24 * FAR_MS;
+        t.heard(at + year);
+        assert!(t.now_ms() < at + 5_000);
+        // (Whole seconds: most answers say a little less than what's known.)
+        t.heard(at - 500);
+        t.heard(at + year);
+        assert!(t.now_ms() < at + 5_000, "a right one came in between");
+        t.heard(at + 1_000);
+        t.heard(at + 2 * FAR_MS);
+        assert!(t.now_ms() < at + 5_000, "two that don't agree");
+        t.heard(at + 2 * FAR_MS + 1_000);
+        assert!(t.now_ms() >= at + 2 * FAR_MS);
+        // Nor does the very first one by itself, if this machine's clock is far behind it.
+        let t = TableTime::default();
+        t.heard(wall_ms() + year);
+        assert!(t.now_ms() < wall_ms() + 5_000);
+        t.heard(wall_ms() + year);
+        assert!(t.now_ms() > wall_ms() + year - 5_000, "it's this machine's that is wrong");
+    }
+
+    #[test]
+    fn a_number_that_cant_be_read_is_none() {
+        let lease = |v: AttributeValue| Item::from([("epoch".to_string(), v)]);
+        assert_eq!(epoch_of(&lease(n(1_800_000_000_000))), Some(1_800_000_000_000));
+        for bad in [n(0), n(-1), s("5"), AttributeValue::N("1.8E12x".into())] {
+            assert_eq!(epoch_of(&lease(bad)), None);
+        }
+        assert_eq!(epoch_of(&Item::new()), None);
     }
 }
