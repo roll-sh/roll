@@ -48,39 +48,6 @@ with psycopg.connect(os.environ["DATABASE_URL"]) as db:
     print(db.execute("select count(*) from orders").fetchone())`,
     },
   ],
-  // README.md, Redis. `roll redis rest` prints UPSTASH_REDIS_REST_URL and _TOKEN.
-  redis: [
-    {
-      label: "redis-cli",
-      lang: "sh",
-      code: `roll redis create cache --memory 256
-redis-cli -u "$(roll redis url cache)" SET greeting hello
-
-# as it was a quarter of an hour ago
-roll redis branch cache dev --at 15m`,
-    },
-    {
-      label: "Node",
-      lang: "ts",
-      code: `import { createClient } from "redis";
-
-// REDIS_URL="$(roll redis url cache)"
-const redis = createClient({ url: process.env.REDIS_URL });
-await redis.connect();
-
-await redis.set("session:9f2c", "…", { EX: 60 });`,
-    },
-    {
-      label: "REST",
-      lang: "ts",
-      code: `// roll redis rest cache
-//   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN
-import { Redis } from "@upstash/redis";
-
-const redis = Redis.fromEnv();
-await redis.incr("visits");`,
-    },
-  ],
   // README.md, NoSQL. `roll nosql connect` prints the driver snippet with the host and credentials.
   nosql: [
     {

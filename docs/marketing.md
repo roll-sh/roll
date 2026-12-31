@@ -20,8 +20,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
 - A product page: seven sections, each with its own composition (see "The product pages"). Agents,
-  Code and Secrets have pages of their own (see "The agents page", "The code page" and "The secrets
-  page").
+  Code, Secrets and Redis have pages of their own, each with a section below.
 - One idea and one main picture a section, and few words: the picture explains, the words name
   it. Nothing is added to look busy. When in doubt, remove.
 
@@ -282,6 +281,30 @@ in which Sam asks for the .env, and what you do instead of sending it:
 - Every key is made up and matches no provider's format.
 - Placeholders swapped on the way out aren't on the page: they need closed networks, which are off on
   roll.sh.
+
+## The Redis page
+
+`/products/redis` (`routes/products/redis.tsx`, `components/marketing/plug/`) is a wall with a
+socket on it, and the plug that keeps the page running. Each scene is one thing a Redis does, and
+you do it there:
+
+| Scene | What you do | What it says |
+| --- | --- | --- |
+| the wall (`wall.tsx`, `plug.ts`) | write your name, pull the plug, push it back in | what you wrote is still there after a restart |
+| the key (`catch.tsx`) | press before it's gone | keys with a lifetime, to the millisecond |
+| the board (`board.tsx`) | click your way up | sorted sets |
+| the clock (`second.tsx`) | drag it back and copy that second | a copy from any second |
+| the line (`line.tsx`) | switch the address | your client stays; what's kept, sleep, REST, replicas |
+| the end (`end.tsx`) | | how to start |
+
+- It's a model in the browser (`keys.ts`, kept in localStorage), and the page says so.
+- The plug is WebGL2 (`gl.ts`) on a cable with its own physics (`plug.ts`). Without WebGL it's drawn
+  in CSS.
+- While the plug is out, everything but the plug is `inert`.
+- It follows the theme with the site's own tokens (`plug.css`). The bots are its colour, and red is only
+  the small mark on what's being written or running out. Every class starts with `rd-`.
+- On black the lamp lights the plaster round the socket (`ROOM` in `gl.ts`), because a shadow has to fall
+  on something. On light mode's wall there are only the shadows. With the plug out it's dark in both.
 
 ## Screenshots and the tour
 

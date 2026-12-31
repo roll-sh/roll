@@ -214,7 +214,6 @@ export const PRODUCTS: Product[] = [
       },
     ],
     dashboard: "/dashboard",
-    visual: "branch",
   },
   {
     slug: "nosql",
