@@ -31,6 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The cluster tests' DynamoDB backend (the script starts it).
       - run: docker pull -q "$DYNAMODB_IMAGE"
       - run: scripts/test-redis.sh --force --unit
@@ -44,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: docker pull -q "$ROLL_COMPAT_IMAGE"
       - name: Differential compatibility with Valkey
         run: ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test compat
@@ -61,6 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: docker pull -q "$ROLL_COMPAT_IMAGE"
       - name: Replication with Valkey
         run: ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test redis_repl
@@ -87,6 +90,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: S3 object store (SeaweedFS)
         run: |
           docker run -d --name seaweed -p 8333:8333 "$SEAWEEDFS_IMAGE" server -s3
