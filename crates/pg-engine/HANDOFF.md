@@ -69,7 +69,17 @@ Open items, each written up by its owner in this file (search the heading):
 
 ## Goal
 
-`pg-engine` is roll's in-process PostgreSQL engine. The goal is **1:1 behaviour with
+**The goal now is version 1** (since 2026-12-31). It is done when these four hold, and then the work stops:
+1. No known fault loses data, gives wrong results in normal queries, opens a security hole or crashes the engine.
+2. The usual applications, drivers and ORMs work, and so do backup and restore.
+3. One full day of random tests finds no new fault of those kinds.
+4. The engine is better than PostgreSQL 18.6 on every measurement of a fixed list (BENCH.md's scoreboard, each TPC-H query, COPY and
+   INSERT .. SELECT): time, CPU per operation, peak memory, bytes written, idle CPU, idle memory and disk size.
+
+Updates are small: at most a day of work, and a commit that breaks something is taken out so that the rest can go. A rare difference
+from PostgreSQL that was there before goes on a list for later. What follows is what to aim at within that.
+
+`pg-engine` is roll's in-process PostgreSQL engine. The target is **1:1 behaviour with
 PostgreSQL 18.6**: the same rows, row order, errors (SQLSTATE, message, DETAIL, HINT,
 CONTEXT, position), notices, catalog contents and `EXPLAIN` text, byte for byte.
 
@@ -50688,6 +50698,11 @@ Stricter than 18.6 too, without a reason of data: DROP INDEX and REINDEX by a fu
 Open, 18.6 refuses these too: REINDEX and DROP INDEX of an index that a query only reads by, REFRESH and DROP of a materialized view in use, a SQL function in a select list whose query isn't read to its end, a table read only in `ORDER BY (select ..)`.
 DROP NOT NULL and VALIDATE CONSTRAINT on a parent, and ADD FOREIGN KEY on an inheritance parent, need another look too (rv-a375-24).
 
+**`vector` is a trusted extension here, on purpose, and upstream's isn't** (a375, 2026-12-31; `trusted = true` in src/ext/files/vector.control). Whoever has CREATE on the database makes it, a hosted database's owner role: apps with embeddings run CREATE EXTENSION IF NOT EXISTS vector in their migrations, and other hosts let them. Upstream leaves it to a superuser because it loads C into the server; ours is built in. The script still runs as the bootstrap superuser and what it makes is his, as with pgcrypto. An upstream vector.control taken over later has to get the line again. Test `a_databases_owner_makes_vector`.
+
+**A row's fields that are parameters** (a375, 2026-12-31). `(id, name) = ($1, $2)` with parameters of no declared type was 42P08 since 07ecbff27c (a367, 2026-12-23, checks as check_variable_parameters that every use of a parameter got one type): a field of a ROW() counted as untyped for good. That broke Prisma's `cursor` on a composite key and any paging by two columns, in every comparison of rows, IN lists of rows, and `ROW($1, $2)::t`. Such a field is noted by its place in the text (`UnknownParam::in_rows`) and struck out where its row is compared or made a composite type's (`fields_typed`); one whose row stays a row (`SELECT ROW($1, 2)`, `ROW($1) IS NULL`) is refused, as in 18.6. **Whatever newly takes a row's fields apart and types them has to call `fields_typed`.** Golden a375_row_params, wire test `described_types_startup_options_and_copy_not_null`. Found by tests/clients' prisma suite, which nobody had run since November.
+The same check refused, and takes again: `$1 BETWEEN id AND $2` (18.6 transforms the operand anew for each comparison: `Binder::typed_since`), a row of parameters compared with a correlated sub-select's (`sublink_comparisons`), and what a driver declares `void` in a CALL, as JDBC does for every OUT parameter: `CallableStatement` on a procedure failed with "inconsistent types deduced for parameter $2, void versus refcursor" (pgjdbc's testCall5Times found it).
+
 **Another session's temporary tables** (agent 375, cand/a375-21, 2026-12-29) are refused in more places, as in 18.6: to read, write, alter, truncate, cluster, reindex or index one, or to take it as a parent, a partition or a foreign key's target. 18.6 says 0A000 (their rows are in that session's local buffers): a superuser's
 own temporary table could so depend on one that goes with another session. `Perms::temporary` is set as a statement is bound and asked as it runs, so a kept plan is asked for the session that runs it: first the rights on views (42501), then what planning reads (`planned_temporary`: a scanned table's btree index, 0A000 whatever the caller's rights are; a partition that is left to be scanned, XX000), then the other rights (42501), then the rows as the statement comes to them (`exec/others.rs`), so one that never does goes through, as there. **No node gets to see a scan of such a table**: `nodes::open` opens a copy of the plan in which it is a foreign one, whose scan fails at its first read, and a row that is to go into one fails as it is stored (`dml::insert_prepared`; its triggers have run, it was routed). DDL asks `Ddl::not_others`, sequence functions `own_sequence`. **A new command that opens a table's rows needs one of them.** Dropping, locking, renaming, commenting and looking at
 the definition stay allowed, as there. VACUUM, ANALYZE and REINDEX SCHEMA don't skip them. Test `another_sessions_temporary_tables_are_not_read_or_changed`; ~/.cache/a375/otm.py asks 194 statements beside 18.6.
@@ -51552,3 +51567,77 @@ neither query has a collation we compare by the default and 18.6 raises 42P22. T
 A merged SQL function's body stands under the call's collation, or under the mark that its arguments' collations conflict (`under_call`). Where the body is a column or a NULL there is nothing to compare: `u = two(c, u)` is `u IS NOT NULL` (`unmarked_body`), a strict operator over the NULL is NULL (`null_const`), also in a FULL
 JOIN's condition. They raised 42P22 or 0A000 since the body has its call's collation; 18.6 and main answer. In an IN list a value that reads a column as it is WRITTEN is compared by itself (`cols_read`), whatever is left of it: `w IN (one(NULL, i), 'zz', 'q')` compared the whole list under `i`'s collation and gave rows too many. A sub-select's column whose own inputs conflict, `n IN (SELECT two(u, c) FROM ..)`, is
 compared by the left operand's (`sublink_comparisons`); 18.6 fails for a plain IN where its plan makes those rows distinct first and the call isn't merged, we and main answer. Open: a strict operator over a merged call that gives NULL has a NULL without the call's collation (a FULL JOIN's condition, BETWEEN, CASE): false 42P22 and 0A000 where 18.6 folds it away; a folded NULL has to keep its call's collation for that. Test locale a371_merged_gives_back.
+
+### A made hash operator class's function is called under the partition key's collation (a371-124)
+
+`FUNCTION 2` of a made class for a hash partition key was called under the database's default collation (FunctionCall2Coll takes `partcollation`), and `hashbpchar(extended)` ignored any collation: under a nondeterministic one equal values lay in different partitions, `=` pruned
+to one of them and lost rows, and a unique index let equal values in. `partition::hash_collation` names the collation, `Binder::hash_call` and satisfies_hash_partition call under it. A key by its type's own class was right. The upgrade to index key format 9 (catalog format 11) looks at
+every row of such a table, and of every one whose class has a user's function, whatever its key's collation: a body may name one (`partition::rehashed_by_class`): one with misplaced rows is named in the log, stays in `partition_old_order` (nothing is pruned, new rows go by the old call) until it is loaded from its dump; its unique indexes go on taking equal values in different
+partitions, and a partition detached from one whose function's body names a collation can't be attached again (23514: its rows aren't where the function says now). From format 8 only that is looked at, and the indexes over an expression that calls a user's function or a built-in by name (`Engine::asks_function`: hashbpchar gives other values). Tests: locale a371_hash_class_collation, index_key_format `hash_partitions_by_a_made_class_are_looked_at`.
+every row of such a table (`partition::rehashed_by_class`): one with misplaced rows is named in the log, stays in `partition_old_order` (nothing is pruned, new rows go by the old call) until it is loaded from its dump; its unique indexes go on taking equal values in different
+partitions. From format 8 only that is looked at, and the indexes over an expression that calls a user's function or a built-in by name (`Engine::asks_function`: hashbpchar gives other values). Tests: locale a371_hash_class_collation, index_key_format `hash_partitions_by_a_made_class_are_looked_at`.
+
+### What comes to compare two strings without a collation fails, and only then (a371-122)
+
+Where the collations of a comparison's inputs conflict 18.6 raises 42P22 as it compares (or hashes, or sets up a sort), and nothing before. These answered instead, by the bytes or the database's default: `array_position(s)`, `array_remove`, `array_replace`, `array_sort`,
+`string_to_array/_table`, `width_bucket` over an array, `arraycontains` and its kin by name, `hashtext`, `hashbpchar`, `hash_array`, `substring(s FROM re)` (`binder::expr::UNLESS`: a built-in, and whether it compares for these arguments), a user's `LANGUAGE internal` function in FROM or
+SECURITY DEFINER (`passed_collation`: `NO_COLLATION`), EXISTS and a scalar sub-select run hashed, `= ANY (ARRAY(SELECT ..))`, a recursive UNION. `replace` and `split_part` failed for an empty string, which 18.6 doesn't look at. A function's column in FROM has the collation its
+arguments derive also for `unnest(a, b)`, and none where they conflict (`lone_col_collation`): it had the default. An ARRAY(SELECT ..) has its column's: `x = ANY (ARRAY(SELECT d))` went by the default, and found other rows. Test locale a371_no_collation_fails.
+Open: a correlated EXISTS that 18.6 runs hashed says "string hashing" there, here "string comparison". Four queries (390018/27, 392004/55, 512017/75, 512030/46) 18.6 refuses while planning, by its statistics; two (392000/31, 511001/6) check two conditions in another order.
+
+**EXECUTE on what stored expressions call** (a369-0f, 2026-12-27). A CHECK, a default, a domain, an index, a partition key and a trigger's WHEN run their
+functions with the rights of whoever writes, and EXECUTE on them is asked for. (Generated columns, policies and casts did.)
+- `TableRules`, `BoundIndex`, `BoundTrigger`, `PartLevel` and `PartRouter` carry the functions they call (`plan::Calls`, None for none: a write without a
+  user's functions compares one pointer). `perms::may_compute` asks before an expression is first computed and remembers it for the session, the
+  catalog's version and the user.
+- When, as 18.6: with the first row a CHECK, an index's expression, a partition key, a WHEN; as the statement starts, rows or not, a default that is used
+  and a domain (`note_column_calls`, in the statement's own rights); COPY a domain with its first value.
+- As whom: the current role, through a view too; DDL and maintenance the table's owner (index builds, ANALYZE), or whoever rewrites the table. ADD CHECK,
+  ADD COLUMN, ATTACH, VALIDATE and a partial index ask before they look for a row, a domain's CHECK too. What only defines asks nothing.
+- Open: a CHECK, a domain's CHECK or a rule's condition over an SQL function whose body names a schema its maker can't use is refused as it is made;
+  a partition key's operator class outside pg_catalog and an identity's sequence are shown without
+  their schema; EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
+- A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`).
+- The body of a function the current user may not run (`Binder::refused`) isn't read (`bind_user_body`, which every way to a body goes through): its call is a
+  `PlCall` in any language, and that asks as it runs (`PlCall::refused`, `FnShow::refused`), so that a kept plan runs for who may. Binding the body and only
+  keeping it from running was not enough: an estimate, a literal in it, its record type ran what it calls. A C function, or a built-in under a name of the
+  user's, is `closed` (`Binder::close_refused`, before anything is made of it) and asks
+  wherever it runs, held by a call or as the operator of an ANY, IN, NULLIF, IS DISTINCT FROM. The code of a function is private to sql/func (`Code`): `FuncDef::run` asks, then runs it,
+  `FuncDef::kernel` gives none for a closed one, so that something faster never takes its place. Don't make a third way to it. Whoever binds an expression to run it by itself has to call
+  `check_perms` first: that is when 18.6 asks.
+- That holds in a statement that is only analyzed too (`unplanned`: a view's, PREPARE's, a table's without data, one of the extended protocol): `refused` answered no
+  there, because nothing runs in an analysis, and a constant FROM call did. A new place that evaluates while binding has to look at `unplanned`. `refused` still
+  answers no for text that is only shown, for dependencies, and for what the engine calls itself. Golden `a369_execute_analyzed`.
+- A domain's constraints carry what they call (`DomainCoerce::calls`) and ask before the first value, wherever one is made: PL/pgSQL's variables, JSON, input
+  functions, a foreign key's action. An UPDATE looks at the
+  domains of the columns it sets, of generated ones and of what a BEFORE trigger changed; an INSERT at a trigger's changes too (`a369_domain_stored`). ALTER COLUMN TYPE asks whoever alters, before a row is read.
+- An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`), those for a moving frame where one moves (`window::moves`). Built-in
+  aggregates and window functions are asked for as well.
+- An upgrade computes them again as the owner, who may have lost the right since: `perms::upgrade_runs` lets its session run a function that can do nothing its
+  caller couldn't (SQL or PL/pgSQL, not SECURITY DEFINER; an extension's own that isn't VOLATILE). Any other is asked for, at any depth, and what needs it is left
+  INVALID or NOT VALID and reported: an upgrade comes with every format, and someone could wait for one. Don't widen it.
+- A value that is of a domain by its declared type isn't checked again where it is stored, so whatever declares one has checked it (`declared_domain`, `OutCol::domain`): a
+  function's result where it gives it (`result_domain`, `sql_result`, plpgsql's `result_check`), a polymorphic aggregate's functions and initial value (`user_agg`), lead's and lag's default. A new thing
+  that declares a domain without checking stores bad values. Goldens `a369_domain_rows_returned`, `a369_domain_new_tables`. An SQL function that returns a domain over a composite gives one row, not columns, or fails, as in 18.6.
+- Logical apply asks for a default's and a generated column's functions as the table's owner (`apply_rows::may_fill`): its rules are bound before the switch.
+- What planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL) isn't asked for, if it is a PL/pgSQL or SQL
+  function called by its name: such a call runs as a `PlCall` or not at all, and that asks. They are looked for in the finished plan (`binder/reached.rs`; `Perms::refused`,
+  `Perms::needed`), or in the expressions that are run by themselves (`Perms::expressions`). **Never relax this for an operator's function, a C function or a renamed
+  built-in** (stricter than 18.6 where one is planned away, and in a merge join, where 18.6 asks for none): the engine compares the keys of a hash or merge join, reads
+  an index and sends a clause to a foreign server without calling it, and the plan may have the keys only, so that neither a node nor the walk asks. Golden `a369_execute_joins`.
+- Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
+  (`bind_call` binds without planning), and a prepared statement somebody else ran first
+  doesn't keep a function's value for who may not run it.
+- Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
+  row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
+  one column gives that column where 18.6 uses a made cast to the composite.
+- Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.36, a built-in CHECK 30.81 / 30.89, a user's functions in CHECK, DEFAULT and
+  index 80.40 / 84.10, a domain whose check calls one 69.61 / 72.99. The asking is about 1,200 instructions a function and row (`perms::may_not_run`).
+Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.
+
+## A NOT EXISTS over a join checks all its conditions (agent 365, cand/a365-84, 2026-12-28)
+
+A NOT EXISTS pulled up as an anti join has its written equalities put back where its level had replaced them by comparisons with the outer value (`anti_written`, binder/sublink.rs), unless its FROM list still has them. What it still has was read from every join of it, a semi or anti join's own clauses included. Such a join gives its left side's columns only, so over the FROM list's row its right side's numbers are those of the item next to it: `x.k = y.k` of a view's EXISTS stood for `x.k = t.k`, and the condition between the view and `t` was checked nowhere. Only what holds for every row counts now: inner joins' clauses, and those below an outer, semi or anti join's kept side.
+- Open, older: such a NOT EXISTS stays a SubPlan where 18.6 joins it when the outer value has reached the view's own EXISTS (`Filter: (o.k = y.k)` on its right side; `sub_join` gives up there). The rows are right, the time isn't.
+Golden a365_not_exists_joins.

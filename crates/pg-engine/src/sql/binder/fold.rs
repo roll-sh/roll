@@ -202,6 +202,12 @@ impl Cx<'_, '_> {
                 {
                     return Some(err.clone());
                 }
+                // (A STRICT one over a NULL constant is NULL: simplify_function looks at no body of it.)
+                if let Expr::Subquery(s) = e
+                    && s.call.as_ref().is_some_and(|c| c.def.strict && s.params.iter().take(c.nargs).any(|p| matches!(p, Expr::Const(Value::Null, _))))
+                {
+                    return None;
+                }
                 // (A SQL function's body Postgres neither inlines nor runs while planning is
                 // planned when the call runs: what fails in it fails only then.)
                 if let Expr::Subquery(s) = e

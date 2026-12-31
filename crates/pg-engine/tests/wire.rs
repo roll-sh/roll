@@ -3551,6 +3551,35 @@ fn described_types_startup_options_and_copy_not_null() {
     want.extend_from_slice(&dom.to_be_bytes());
     assert_eq!(describe(&mut c, "INSERT INTO dt (p) VALUES ($1)").0, want);
     assert_eq!(describe(&mut c, "UPDATE dt SET p = $1").0, want);
+    // Parameters that are fields of a row are of the types of what it is compared with (Prisma's cursors, paging by two columns).
+    c.query("CREATE TABLE paged (id int, title text, at timestamptz); INSERT INTO paged SELECT i, 't' || i, now() FROM generate_series(1, 9) i");
+    let types = |oids: &[u32]| (oids.len() as i16).to_be_bytes().into_iter().chain(oids.iter().flat_map(|o| o.to_be_bytes())).collect::<Vec<u8>>();
+    for (q, oids) in [
+        ("SELECT p.id FROM paged p, (SELECT title AS t0 FROM paged WHERE (id, title) = ($1, $2)) AS o WHERE p.title >= o.t0 ORDER BY p.title LIMIT $3 OFFSET $4", &[23, 25, 20, 20][..]),
+        ("SELECT id FROM paged WHERE (at, id) < ($1, $2) ORDER BY at DESC, id DESC LIMIT $3", &[1184, 23, 20]),
+        ("SELECT id FROM paged WHERE (id, title) IN (($1, $2), ($3, $4))", &[23, 25, 23, 25]),
+        ("SELECT id FROM paged WHERE ($1, $2) >= (id, title)", &[23, 25]),
+        ("SELECT id FROM paged WHERE (id, title) IS DISTINCT FROM ($1, $2)", &[23, 25]),
+        ("DELETE FROM paged WHERE (id, title) = ($1, $2)", &[23, 25]),
+        ("INSERT INTO paged (id, title) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM paged WHERE (id, title) = ($1, $2))", &[23, 25]),
+    ] {
+        assert_eq!(describe(&mut c, q).0, types(oids), "{q}");
+    }
+    // What a driver declares void in a CALL (JDBC, for an OUT parameter) is of the argument's type.
+    c.query("CREATE PROCEDURE outs(a int, OUT b refcursor, INOUT t text) LANGUAGE plpgsql AS $$ BEGIN b := 'c'; t := t || a; END $$");
+    c.send(b'P', &[&b"\0CALL outs($1, $2, $3)\0"[..], &3i16.to_be_bytes(), &23u32.to_be_bytes(), &2278u32.to_be_bytes(), &2278u32.to_be_bytes()].concat());
+    c.describe(b'S', "");
+    c.send(b'S', b"");
+    let mut described = None;
+    while let Some((k, b)) = c.next_within(wait) {
+        match k {
+            b't' => described = Some(b),
+            b'E' => panic!("{}", String::from_utf8_lossy(&b)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(described, Some(types(&[23, 1790, 25])));
 
     // COPY: the row with a NULL for a NOT NULL column fails as it is read.
     c.query("CREATE TABLE cnn (a int NOT NULL, b text)");

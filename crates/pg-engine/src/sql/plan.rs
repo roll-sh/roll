@@ -1292,8 +1292,12 @@ pub struct TableRules {
     pub generated: Vec<Option<Expr>>,
     /// CHECK constraints: (name, expr over the row).
     pub checks: Vec<(String, Expr)>,
-    /// They say only which there are: each execution binds them itself (`binder::dml::checks_now`).
-    pub checks_anew: bool,
+    /// What an execution does itself for each of them before it checks its first row (`binder::dml::checks_now`).
+    pub checks_anew: Vec<Anew>,
+    /// The constant calls left in them (`Anew::Calls`), and what each runs in, for CONTEXT.
+    pub left_calls: Vec<LeftCall>,
+    /// The catalog they were bound over (`Catalog::plan_epoch`).
+    pub checks_epoch: u64,
     /// Indexes with bound key expressions / predicates.
     pub indexes: Vec<BoundIndex>,
     /// The unique and exclusion indexes an index key upgrade couldn't rebuild
@@ -1315,7 +1319,47 @@ pub struct TableRules {
     pub part_check: Option<Arc<Vec<PartLevel>>>,
 }
 
+/// See `TableRules::checks_anew`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anew {
+    /// The plan's is right.
+    No,
+    /// It computes the constant calls in it.
+    Calls,
+    /// It binds it.
+    Bind,
+}
+
+/// A call planning would have run, or what a merged body computes from ones, and the SQL functions whose inlining it was met in.
+#[derive(Clone)]
+pub struct LeftCall {
+    pub e: Expr,
+    pub frames: Arc<[crate::error::Frame]>,
+}
+
+/// (Plans are compared by their Debug text, a parameter's in place of its value: the `$1` of a function's source isn't one.)
+impl std::fmt::Debug for LeftCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.e)
+    }
+}
+
+impl LeftCall {
+    /// The id of the call, if it is one.
+    pub fn id(&self) -> Option<usize> {
+        match &self.e {
+            Expr::Subquery(s) => Some(s.id),
+            _ => None,
+        }
+    }
+}
+
 impl TableRules {
+    /// Whether an execution prepares a CHECK itself (`checks_anew`).
+    pub fn asks_anew(&self) -> bool {
+        self.checks_anew.iter().any(|a| *a != Anew::No)
+    }
+
     /// An error if the default of column `i`, which a statement uses, can't be bound (and none is in its place).
     pub fn needs(&self, i: usize) -> crate::error::Result<()> {
         match self.late.iter().find(|x| x.0 == i) {

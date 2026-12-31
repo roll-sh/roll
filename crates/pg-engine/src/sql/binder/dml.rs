@@ -9,7 +9,7 @@ use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::{Expr, is_raising};
 use crate::sql::plan::{
-    Asked, BoundIndex, BoundTrigger, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
+    Anew, Asked, BoundIndex, BoundTrigger, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
     OldNew, OnConflict, OutCol, Plan, ScanPlan, TableRules, UpdatePlan,
 };
 use crate::types::{DataType, Value};
@@ -29,18 +29,189 @@ fn of_the_definition(e: &Error) -> bool {
     !matches!(&e.code[..2], "XX" | "40" | "53" | "54" | "57" | "58") && e.code != code::LOCK_NOT_AVAILABLE
 }
 
-/// The CHECKs of a row's table for this execution (`TableRules::checks_anew`), bound when it checks its first row.
-pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::Rc<Vec<(String, Expr)>>> {
+/// The CHECKs of a table as this execution has prepared them, those its plan has not (`TableRules::checks_anew`), by their place there.
+pub(crate) struct ChecksNow {
+    own: Vec<Option<Expr>>,
+    /// The first by name that failed to be prepared: all are before the first is run.
+    raising: Option<usize>,
+}
+
+impl ChecksNow {
+    pub(crate) fn own(&self, i: usize) -> Option<&Expr> {
+        self.own.get(i)?.as_ref()
+    }
+
+    pub(crate) fn raising(&self) -> Option<&Expr> {
+        self.own(self.raising?)
+    }
+}
+
+/// The CHECKs of a row's table for this execution, prepared when it checks its first row.
+pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::Rc<ChecksNow>> {
     let t = &rules.table;
     if let Some(known) = ctx.checks_now.borrow().get(&t.oid) {
         return Ok(known.clone());
     }
-    let mut b = Binder::new(ctx, Vec::new());
-    b.for_a_row = true;
-    let bound = b.as_bound(|b| b.bound_checks(t, true))?.0;
-    let bound = std::rc::Rc::new(bound);
-    ctx.checks_now.borrow_mut().insert(t.oid, bound.clone());
-    Ok(bound)
+    let mut own: Vec<Option<Expr>> = rules.checks.iter().map(|_| None).collect();
+    let as_planned = ctx.with_catalog(|c| c.plan_epoch == rules.checks_epoch && c.view.is_none());
+    if as_planned && !rules.checks_anew.contains(&Anew::Bind) {
+        for (i, (_, e)) in rules.checks.iter().enumerate().filter(|x| rules.checks_anew[x.0] == Anew::Calls) {
+            own[i] = Some(match with_calls(e.clone(), &rules.left_calls, ctx) {
+                Err(e) if of_the_definition(&e) => {
+                    let (code, whole) = (e.code, e.stacked);
+                    crate::sql::expr::raising_within(e, code, DataType::Bool, whole)
+                }
+                e => e?,
+            });
+        }
+    } else {
+        let mut b = Binder::new(ctx, Vec::new());
+        b.for_a_row = true;
+        for (name, e) in b.as_bound(|b| b.bound_checks(t, Some(rules)))?.checks {
+            if let Some(i) = rules.checks.iter().position(|c| c.0 == name) {
+                own[i] = Some(e);
+            }
+        }
+    }
+    let raises = |i: &usize| own[*i].as_ref().is_some_and(is_raising);
+    let raising = (0..own.len()).filter(raises).min_by_key(|i| &rules.checks[*i].0);
+    let now = std::rc::Rc::new(ChecksNow { own, raising });
+    ctx.checks_now.borrow_mut().insert(t.oid, now.clone());
+    Ok(now)
+}
+
+/// `e`, a CHECK the plan has (`Anew::Calls`), with the values of its constant calls `left`, and what is constant with them: as
+/// eval_const_expressions goes through it, AND and OR up to what decides them.
+fn with_calls(e: Expr, left: &[crate::sql::plan::LeftCall], ctx: &ExecCtx) -> Result<Expr> {
+    crate::stack::check()?;
+    let decides = match &e {
+        Expr::Or(_) => Some(true),
+        Expr::And(_) => Some(false),
+        _ => None,
+    };
+    if let (Some(end), Expr::Or(items) | Expr::And(items)) = (decides, &e) {
+        let mut out = Vec::with_capacity(items.len());
+        for x in items {
+            match with_calls(x.clone(), left, ctx)? {
+                Expr::Const(Value::Bool(b), t) if b == end => return Ok(Expr::Const(Value::Bool(b), t)),
+                Expr::Const(Value::Bool(_), _) => {}
+                x => out.push(x),
+            }
+        }
+        return Ok(match (out.len(), end) {
+            (0, _) => Expr::Const(Value::Bool(!end), DataType::Bool),
+            (1, _) => out.remove(0),
+            (_, true) => Expr::Or(out),
+            _ => Expr::And(out),
+        });
+    }
+    let frames = left.iter().find(|l| same_calls(&l.e, &e, left)).map_or(&[][..], |l| &l.frames);
+    if call_id(&e, left).is_some() {
+        return Ok(Expr::Const(within(frames, ctx, &mut || crate::sql::expr::eval_now(&e, &[], ctx))?, e.ty()));
+    }
+    let e = e.map_children(&mut |x| with_calls(x, left, ctx))?;
+    let constant = match &e {
+        // (A constant under a COLLATE is one, for a result without a collation: `Binder::fold_call`.)
+        Expr::Call(d, args, ty) => {
+            !is_raising(&e) && !d.is_srf() && args.iter().all(|a| a.is_const() || matches!(a, Expr::Collate(x, ..) if x.is_const() && !ty.collatable()))
+        }
+        Expr::Cast(..) | Expr::Relabel(..) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..) | Expr::IsDistinct(..)
+        | Expr::MinMax(..) | Expr::InList(..) | Expr::ArrayOp { .. } | Expr::Subscript(..) | Expr::Field(..) => e.children().iter().all(|x| x.is_const()),
+        _ => false,
+    };
+    if constant && e.is_immutable() {
+        return Ok(Expr::Const(within(frames, ctx, &mut || crate::sql::expr::eval_now(&e, &[], ctx))?, e.ty()));
+    }
+    Ok(e)
+}
+
+/// The id of `e` if it is one of the calls in `left`.
+fn call_id(e: &Expr, left: &[crate::sql::plan::LeftCall]) -> Option<usize> {
+    match e {
+        Expr::Subquery(s) if left.iter().any(|l| l.id() == Some(s.id)) => Some(s.id),
+        _ => None,
+    }
+}
+
+fn call_ids(e: &Expr, left: &[crate::sql::plan::LeftCall]) -> Vec<usize> {
+    let mut ids = Vec::new();
+    e.walk(&mut |x| ids.extend(call_id(x, left)));
+    ids
+}
+
+/// Whether `a` and `b` are the same expression, over the same calls of `left`.
+fn same_calls(a: &Expr, b: &Expr, left: &[crate::sql::plan::LeftCall]) -> bool {
+    match (call_id(a, left), call_id(b, left)) {
+        (None, None) => a.same_as(b) && call_ids(a, left) == call_ids(b, left),
+        (a, b) => a == b,
+    }
+}
+
+/// Adds to `left` what `e`, a merged body, makes of nothing but constants and the calls in `left`, with `frames`: not what its
+/// arguments `args` or the bodies merged into it made already.
+pub(super) fn of_left_calls(e: &Expr, args: &[Expr], frames: &[crate::error::Frame], left: &mut Vec<crate::sql::plan::LeftCall>) {
+    if left.is_empty() {
+        return;
+    }
+    let mut own = Vec::new();
+    e.walk(&mut |x| {
+        let (mut over, mut others) = (false, false);
+        x.walk(&mut |y| {
+            over |= call_id(y, left).is_some();
+            others |= y.children().is_empty() && !y.is_const() && call_id(y, left).is_none();
+        });
+        if over && !others && call_id(x, left).is_none() {
+            own.push(x);
+        }
+    });
+    own.retain(|x| {
+        let mut before = left.iter().any(|l| same_calls(&l.e, x, left));
+        args.iter().for_each(|a| a.walk(&mut |y| before |= same_calls(y, x, left)));
+        !before
+    });
+    let own: Vec<_> = own.into_iter().map(|x| crate::sql::plan::LeftCall { e: x.clone(), frames: frames.into() }).collect();
+    left.extend(own);
+}
+
+/// `f` inside `frames`.
+fn within(frames: &[crate::error::Frame], ctx: &ExecCtx, f: &mut dyn FnMut() -> Result<Value>) -> Result<Value> {
+    match frames {
+        [] => f(),
+        [one, rest @ ..] => ctx.sess.framed(one.clone(), |_| within(rest, ctx, f)),
+    }
+}
+
+/// CHECKs in name order (the relcache sorts them: CheckConstraintFetch), and all are prepared before the first is run: what fails
+/// there is first.
+fn prepared_order(checks: &mut [((String, Expr), Anew)]) {
+    checks.sort_by(|((a, x), _), ((b, y), _)| (!is_raising(x), a).cmp(&(!is_raising(y), b)));
+}
+
+/// What `Binder::bound_checks` has bound.
+struct BoundChecks {
+    checks: Vec<(String, Expr)>,
+    anew: Vec<Anew>,
+    left: Vec<crate::sql::plan::LeftCall>,
+}
+
+/// What an execution has to do for CHECK `e`, bound for a plan: `left`, the constant calls that were met and not run; `ran`: a body was.
+fn anew(e: &Expr, ran: bool, left: &[crate::sql::plan::LeftCall]) -> Anew {
+    // (One that isn't in `left`: not seen, so not known to run once.)
+    let call = |x: &Expr| call_id(x, left).is_some() || matches!(x, Expr::Subquery(s) if super::fold::proc_call(s).is_some());
+    let (mut calls, mut apart) = (Vec::new(), false);
+    e.walk(&mut |x| match x {
+        Expr::Subquery(s) if call(x) => calls.push(s.id),
+        // (Whether a call is inlined or run depends on its arguments' values, and which arms are simplified on the others'.)
+        Expr::Subquery(_) | Expr::Case { .. } | Expr::Coalesce(..) | Expr::NullIf(..) => x.walk(&mut |y| apart |= call(y)),
+        _ => {}
+    });
+    let left: Vec<usize> = left.iter().filter_map(|l| l.id()).collect();
+    if !ran && !is_raising(e) && left.is_empty() && calls.is_empty() {
+        return Anew::No;
+    }
+    // (Each once: one that an argument used twice repeats is one call.)
+    let all = calls.len() == left.len() && left.iter().all(|l| calls.contains(l));
+    if ran || is_raising(e) || apart || !all { Anew::Bind } else { Anew::Calls }
 }
 
 /// The checks of the domain of column `i` for this execution, where the plan has none that could be bound
@@ -447,15 +618,17 @@ impl Binder<'_, '_> {
         if self.unplanned || self.nothing_runs || self.deparse { Ok(()) } else { rules.needs(i) }
     }
 
-    /// The CHECKs of `t`, and whether an execution has to bind them itself (`checks_now`): 18.6 prepares them when it checks its
+    /// The CHECKs of `t`, and which of them an execution has to bind itself (`checks_now`): 18.6 prepares them when it checks its
     /// first row, not in the plan. So what one raises, or a function gives that planning runs, is that execution's alone.
-    /// `now`: it does.
-    fn bound_checks(&mut self, t: &Arc<Table>, now: bool) -> Result<(Vec<(String, Expr)>, bool)> {
-        let (mut checks, mut anew) = (Vec::new(), false);
-        let skip = self.skip_procs;
-        self.skip_procs |= !now;
-        let ran = std::mem::take(&mut self.ran_body);
-        for (name, d) in t.enforced_checks() {
+    /// `now`: it does, those of its plan.
+    fn bound_checks(&mut self, t: &Arc<Table>, now: Option<&TableRules>) -> Result<BoundChecks> {
+        let (mut checks, mut all_left) = (Vec::new(), Vec::new());
+        let skip = (self.skip_procs, self.merges_calls);
+        self.skip_procs |= now.is_none();
+        self.merges_calls = now.is_none();
+        let asks = |name: &str| now.is_none_or(|r| r.checks.iter().zip(&r.checks_anew).any(|(c, anew)| *anew != Anew::No && c.0 == name));
+        let before = (std::mem::take(&mut self.ran_body), std::mem::take(&mut self.left_calls));
+        for (name, d) in t.enforced_checks().filter(|x| asks(x.0)) {
             self.stale_rows.clear();
             let bound = self.bind_late(|b| b.bind_def_at(Place::Check(t), d));
             let mut e = match bound {
@@ -464,7 +637,7 @@ impl Binder<'_, '_> {
                     crate::sql::expr::raising_within(e, code, DataType::Bool, whole)
                 }),
                 Err(e) => {
-                    (self.skip_procs, self.ran_body) = (skip, ran);
+                    ((self.skip_procs, self.merges_calls), (self.ran_body, self.left_calls)) = (skip, before);
                     return Err(e);
                 }
             };
@@ -472,14 +645,15 @@ impl Binder<'_, '_> {
             if let Some(stale) = std::mem::take(&mut self.stale_rows).into_iter().find(|r| r.is_in(&e)) {
                 e = crate::sql::expr::raising(stale.error, DataType::Bool);
             }
-            anew |= is_raising(&e) || std::mem::take(&mut self.ran_body);
-            e.walk(&mut |x| anew |= matches!(x, Expr::Subquery(s) if super::fold::proc_call(s).is_some()));
-            checks.push((name.to_string(), e));
+            let (ran, left) = (std::mem::take(&mut self.ran_body), std::mem::take(&mut self.left_calls));
+            let anew = anew(&e, ran, &left);
+            all_left.extend(left);
+            checks.push(((name.to_string(), e), anew));
         }
-        (self.skip_procs, self.ran_body) = (skip, ran);
-        // In name order (the relcache sorts them: CheckConstraintFetch), and all are prepared before the first is run.
-        checks.sort_by(|a, b| (!is_raising(&a.1), &a.0).cmp(&(!is_raising(&b.1), &b.0)));
-        Ok((checks, anew))
+        ((self.skip_procs, self.merges_calls), (self.ran_body, self.left_calls)) = (skip, before);
+        prepared_order(&mut checks);
+        let (checks, anew) = checks.into_iter().unzip();
+        Ok(BoundChecks { checks, anew, left: all_left })
     }
 
     fn table_rules_inner(&mut self, t: &Arc<Table>) -> Result<TableRules> {
@@ -570,7 +744,7 @@ impl Binder<'_, '_> {
                 None => self.composite_coerce(&c.ty)?,
             });
         }
-        let (checks, checks_anew) = self.bound_checks(t, false)?;
+        let BoundChecks { checks, anew: checks_anew, left: left_calls } = self.bound_checks(t, None)?;
         let indexes = self.bound_indexes(t)?;
         let unbuilt = self.unbuilt_indexes(t);
         let triggers = self.bound_triggers(t)?;
@@ -588,6 +762,8 @@ impl Binder<'_, '_> {
             generated,
             checks,
             checks_anew,
+            left_calls,
+            checks_epoch: self.cat.plan_epoch,
             indexes,
             unbuilt,
             domain_checks,
@@ -2404,9 +2580,11 @@ impl Binder<'_, '_> {
                 })?;
                 self.literal_domain_check(&lit, out, c.domain)?
             } else {
+                // (Through a view the scope has the view's columns, in its order.)
+                let at = view.and_then(|v| v.cols.iter().position(|c| c.name == rt.name)).unwrap_or(col);
                 let base = match prior {
                     Some(p) => sets.remove(p).1,
-                    None => self.level().scope.rels[tgt].cols[col].expr.clone(),
+                    None => self.level().scope.rels[tgt].cols[at].expr.clone(),
                 };
                 self.in_clause(Clause::UpdateSet, |b| {
                     b.assign_path(base, &rt.indirection, e, &c.name, rt.location)

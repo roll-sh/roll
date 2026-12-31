@@ -11,7 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -40,7 +40,7 @@ pub(crate) mod unread;
 pub mod views;
 
 pub use dml::{bound_indexes, partition_routing, table_rules};
-pub(crate) use dml::{checks_now, column_key_colls, domain_now, equality_keys};
+pub(crate) use dml::{ChecksNow, checks_now, column_key_colls, domain_now, equality_keys};
 pub use optimize::width as plan_width;
 pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
@@ -957,6 +957,8 @@ pub(crate) struct CteDef {
 struct UnknownParam {
     location: Option<i32>,
     unresolved: bool,
+    /// Where it is a field of a row, until that row is compared or made a composite type's, which gives its fields their types.
+    in_rows: Vec<i32>,
 }
 
 /// What `Binder::leave_statement` put aside.
@@ -1327,6 +1329,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) as_written: bool,
     /// A CHECK is being bound (`bind_late`, `domain_coerce`).
     pub(super) in_check: bool,
+    /// The calls that planning runs and that were left (`skip_procs`), in an SQL function's body too.
+    pub(super) left_calls: Vec<crate::sql::plan::LeftCall>,
+    /// A body is merged with the calls left in it: they have values before what is bound runs (`TableRules::checks_anew`).
+    pub(super) merges_calls: bool,
     /// Where the text being bound starts in the definition's (`Function::body_at`).
     pub(crate) text_at: i32,
     /// The next body bound is the definition whose names the mode finds: one being made, or renamed.
@@ -1524,6 +1530,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             ran_body: false,
             as_written: false,
             in_check: false,
+            left_calls: Vec::new(),
+            merges_calls: false,
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),
@@ -1977,11 +1985,49 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// The same for field `e` of a ROW(), which `n` is. (Only as long as it is a row's: `fields_typed`.)
+    fn leave_field_untyped(&mut self, e: &Expr, n: &pb::Node) {
+        if let Expr::Param(i, DataType::Unknown) = e
+            && let Some(p) = self.unknown_params.get_mut(*i)
+        {
+            let at = if let Some(NodeEnum::ParamRef(p)) = ast::inner(n) { p.location } else { -1 };
+            if !p.in_rows.contains(&at) {
+                p.in_rows.push(at);
+            }
+        }
+    }
+
+    /// The fields of a row are compared with others', or are a composite type's: each parameter among them takes its type from there, as
+    /// one that stands by itself does (transformAExprOp compares two rows' fields, the row is gone). The last row it was in is this one.
+    fn fields_typed(&mut self, items: &[Expr]) {
+        for e in items {
+            if let Expr::Param(i, DataType::Unknown) = e
+                && let Some(p) = self.unknown_params.get_mut(*i)
+            {
+                p.in_rows.pop();
+            }
+        }
+    }
+
+    /// `e`, bound before a comparison that gave a parameter in it its type, for the next one (transformAExprBetween transforms a copy of the
+    /// written operand for each).
+    fn typed_since(&self, e: &Expr) -> Expr {
+        match e {
+            Expr::Param(i, DataType::Unknown) => Expr::Param(*i, self.params[*i].clone()),
+            Expr::Row(items, _) if items.iter().any(|i| matches!(i, Expr::Param(_, DataType::Unknown))) => {
+                let items: Vec<Expr> = items.iter().map(|i| self.typed_since(i)).collect();
+                let ty = DataType::row(items.iter().enumerate().map(|(i, e)| (format!("f{}", i + 1), e.ty())).collect());
+                Expr::Row(items, ty)
+            }
+            _ => e.clone(),
+        }
+    }
+
     fn check_untyped_params(&self) -> Result<()> {
         // check_variable_parameters precedes the final check for undetermined types.
         let mut first = None;
         for (i, p) in self.unknown_params.iter().enumerate() {
-            if !p.unresolved {
+            if !p.unresolved && p.in_rows.is_empty() {
                 continue;
             }
             if !matches!(self.params[i], DataType::Unknown) {
@@ -3182,6 +3228,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // ROW(...) to a named composite: field by field.
             if let Expr::Row(items, _) = e {
+                self.fields_typed(&items);
                 let columns = tf;
                 let (tf, stale) = self.fields_then(tf)?;
                 let cannot = |more: &str| {
@@ -3585,14 +3632,6 @@ impl<'b, 'a> Binder<'b, 'a> {
                 return self.user_fn_domain(&sq.call.as_ref()?.def);
             }
             Expr::Subquery(sq) => return self.sub_domains.get(&sq.id).copied(),
-            // A STRICT one: NULL for NULL arguments.
-            Expr::Case { whens, else_: Some(e), .. }
-                if whens.len() == 1
-                    && matches!(&whens[0], (Expr::Or(_), Expr::Const(Value::Null, _)))
-                    && matches!(&**e, Expr::Subquery(sq) if sq.call.is_some()) =>
-            {
-                return self.declared_domain_at(e, depth);
-            }
             Expr::Case { whens, else_, .. } => {
                 // (A missing ELSE is a NULL of unknown type: no common domain.)
                 let else_ = else_.as_deref()?;
@@ -3870,6 +3909,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     ) -> Result<Coll> {
         let col = match e {
             Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some((a, b)) = conflict_of(c) => return Ok(Coll::Conflict(a.to_string(), b.to_string())),
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if c == NO_COLLATION => return Ok(Coll::None),
             Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), written_at(*l))),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
@@ -3890,7 +3930,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 None
             }
             // (One of a type without collation brings none.)
-            Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar && s.ty.collatable() => {
+            Expr::Subquery(s) if matches!(s.kind, crate::sql::expr::SubqueryKind::Scalar | crate::sql::expr::SubqueryKind::Array { .. }) && s.ty.collatable() => {
                 if let Some(c) = self.sub_colls.get(&s.id) {
                     return Ok(c.clone());
                 }
@@ -3954,7 +3994,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     .and_then(|l| self.levels.get(l))
                     .and_then(|l| l.param_colls.as_ref()?.get(*i)) =>
             {
-                return Ok(Coll::Implicit(c.clone()));
+                return Ok(if c == NO_COLLATION { Coll::None } else { Coll::Implicit(c.clone()) });
             }
             Expr::Outer(1, i, _)
                 if let Some(p) = depth
@@ -4071,6 +4111,10 @@ impl<'b, 'a> Binder<'b, 'a> {
             let field = row.and_then(|r| crate::types::collation::field_collation(&self.cat, r, i));
             c.collation = field.or_else(|| self.cat.typcollation(c.domain?)).map(Coll::Implicit);
         }
+        // (A domain's value is relabelled to its base type before anything compares it, and has the default then: `cast_default`.)
+        for c in cols.iter_mut().filter(|c| c.collation == Some(Coll::None) && c.domain.is_some()) {
+            c.collation = c.ty.default_collation().map(|d| Coll::Implicit(d.to_string()));
+        }
     }
 
     /// Whether `e` is a FULL JOIN USING column of a level within `depth`.
@@ -4086,7 +4130,18 @@ impl<'b, 'a> Binder<'b, 'a> {
         })
     }
 
+    /// `fold_cast`; a column without a collation has its new type's after it (assign_collations_walker: nothing collatable went in).
     fn fold_cast(&mut self, e: Expr, from: DataType, to: DataType, explicit: bool) -> Result<Expr> {
+        let bare = matches!(e, Expr::Col(..) | Expr::Outer(..)) && from.collatable() && from.oid() != to.oid() && matches!(self.collation_of(&e), Ok(Coll::None));
+        let coll = if bare { to.default_collation() } else { None };
+        let e = self.fold_cast_as_is(e, from, to, explicit)?;
+        Ok(match coll {
+            Some(c) if e.ty().collatable() => Expr::Collate(Box::new(e), c.to_string(), IMPLICIT_COLLATE),
+            _ => e,
+        })
+    }
+
+    fn fold_cast_as_is(&mut self, e: Expr, from: DataType, to: DataType, explicit: bool) -> Result<Expr> {
         // find_expr_references: a RelabelType (text / varchar to text, varchar, bpchar)
         // depends on its result's collation, its input's.
         if self.deps.is_some()
