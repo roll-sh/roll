@@ -690,7 +690,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
 
 /// Runs a seed: all that happened, and what was wrong. A panic in a task is wrong too, if nobody waits for it.
 fn play(seed: u64) -> (BTreeMap<&'static str, usize>, String, Vec<String>) {
-    Tuning { clock: skewed_ms, random, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0) }.set();
+    Tuning { clock: skewed_ms, random, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0), quiet: Duration::from_millis(200) }.set();
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let usual = std::panic::take_hook();

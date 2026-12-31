@@ -116,8 +116,9 @@ struct Local {
     /// The upload it was in last, until it comes back.
     round: u64,
     next: Lsn,
-    /// When its last frame was appended.
+    /// When its last frame was appended, for the frame and for [`Log::leave`].
     ms: i64,
+    appended: Option<Instant>,
     status: watch::Sender<Status>,
     /// Stored since the manifest was written, in order.
     fresh: Vec<Piece>,
@@ -297,6 +298,7 @@ impl Log {
             round: 0,
             next: m.end() + 1,
             ms: m.end_ms(),
+            appended: None,
             status,
             fresh: Vec::new(),
             early: BTreeMap::new(),
@@ -344,11 +346,12 @@ impl Log {
         Ok((i.name.clone(), i.seq))
     }
 
-    /// Stop writing the tenant's frames to the log, unless some are on their way there.
-    pub(crate) fn leave(&self, id: &str, handle: u64) -> Result<bool> {
+    /// Stop writing the tenant's frames to the log, unless some are on their way there or the last came less than `quiet` ago: the
+    /// next would wait until the manifest is stored that this is for.
+    pub(crate) fn leave(&self, id: &str, handle: u64, quiet: Duration) -> Result<bool> {
         let mut i = self.inner.lock();
         let l = i.local(id, handle)?;
-        l.logged &= l.status.borrow().durable + 1 < l.next;
+        l.logged &= l.status.borrow().durable + 1 < l.next || l.appended.is_some_and(|t| t.elapsed() < quiet);
         Ok(!l.logged)
     }
 
@@ -480,6 +483,7 @@ impl Log {
         let lsn = l.next;
         l.next += 1;
         l.ms = l.ms.max(now_ms());
+        l.appended = Some(Instant::now());
         let (ms, epoch, logged) = (l.ms, l.epoch, l.logged);
         let of = if logged {
             i.queue(&shared.id)
