@@ -178,7 +178,7 @@ impl Catalog {
         Self::add_accounts(&db)?;
         Self::add_history(&db)?;
         Self::add_notices(&db)?;
-        let entries = Together::new({
+        let entries = Together::new(PART, {
             let db = db.clone();
             move |ids| entries(&db, &ids)
         });

@@ -6,7 +6,7 @@
 //! - What goes wrong in it is everybody's who is in it.
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -17,6 +17,8 @@ pub(crate) struct Together<A>(Arc<Line<A>>);
 
 struct Line<A> {
     ask: Ask<A>,
+    /// The most that one question is about. (All who are in it are told at its end.)
+    most: usize,
     waiting: Mutex<Waiting<A>>,
 }
 
@@ -35,8 +37,8 @@ impl<A> Clone for Together<A> {
 }
 
 impl<A: Clone + Send + 'static> Together<A> {
-    pub fn new(ask: impl Fn(Vec<String>) -> HashMap<String, A> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Line { ask: Box::new(ask), waiting: Mutex::new(Waiting { who: Vec::new(), asking: false, asked: 0 }) }))
+    pub fn new(most: usize, ask: impl Fn(Vec<String>) -> HashMap<String, A> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Line { ask: Box::new(ask), most, waiting: Mutex::new(Waiting { who: Vec::new(), asking: false, asked: 0 }) }))
     }
 
     /// The answer about `id`, of a question that begins from now on. `None`: that has none.
@@ -61,7 +63,7 @@ impl<A: Clone + Send + 'static> Together<A> {
 /// Ask for as long as somebody waits.
 async fn all<A: Clone + Send + 'static>(line: Arc<Line<A>>) {
     loop {
-        let who = {
+        let (ids, who) = {
             let mut waiting = line.waiting.lock();
             waiting.who.retain(|w| !w.1.is_closed());
             if waiting.who.is_empty() {
@@ -70,11 +72,12 @@ async fn all<A: Clone + Send + 'static>(line: Arc<Line<A>>) {
                 return;
             }
             waiting.asked += 1;
-            std::mem::take(&mut waiting.who)
+            // (Those who came first, and everybody who asks the same.)
+            let mut ids = BTreeSet::new();
+            let (who, later): (Vec<_>, Vec<_>) = std::mem::take(&mut waiting.who).into_iter().partition(|w| ids.contains(&w.0) || ids.len() < line.most && ids.insert(w.0.clone()));
+            waiting.who = later;
+            (ids.into_iter().collect::<Vec<_>>(), who)
         };
-        let mut ids: Vec<String> = who.iter().map(|w| w.0.clone()).collect();
-        ids.sort_unstable();
-        ids.dedup();
         let asks = line.clone();
         // (One that ended in a panic answered nobody.)
         let found = tokio::task::spawn_blocking(move || (asks.ask)(ids)).await.unwrap_or_default();
@@ -132,7 +135,7 @@ mod tests {
         let (goes, go) = mpsc::channel::<()>();
         let (tell, told) = mpsc::channel();
         let (go, nth) = (Mutex::new(go), Mutex::new(0));
-        let t = Together::new(move |ids: Vec<String>| {
+        let t = Together::new(9, move |ids: Vec<String>| {
             let n = std::mem::replace(&mut *nth.lock(), 1);
             tell.send(ids.clone()).unwrap();
             go.lock().recv().unwrap();
@@ -168,5 +171,20 @@ mod tests {
         while t.0.waiting.lock().asking {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Of very many some are told sooner: a question is about so many at most, however many ask the same.
+    #[tokio::test]
+    async fn a_question_is_about_so_many() {
+        let t = Together::new(2, |ids: Vec<String>| {
+            assert!(ids.len() <= 2);
+            ids.into_iter().map(|i| (i.clone(), i)).collect()
+        });
+        let all: Vec<_> = ["a", "b", "a", "c", "b", "d", "e", "a"].map(|id| (id, t.clone())).map(|(id, t)| tokio::spawn(async move { (id, t.ask(id).await) })).into();
+        for one in all {
+            let (id, told) = one.await.unwrap();
+            assert_eq!(told.as_deref(), Some(id));
+        }
+        assert_eq!(t.asked(), 3);
     }
 }

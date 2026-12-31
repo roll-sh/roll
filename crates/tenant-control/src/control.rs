@@ -149,6 +149,9 @@ const REMEMBERED: Duration = Duration::from_secs(3600);
 /// How long a database that is opened waits for what its account may do.
 const WAITS: Duration = Duration::from_secs(2);
 
+/// Of so many accounts at most it's asked at once: the plan of each is a question of its own.
+const AT_ONCE: usize = 16;
+
 /// What a database that is opened may do.
 pub struct RoomNow {
     pub room: Room,
@@ -180,7 +183,7 @@ impl Control {
                 }
             }));
             let of = me.clone();
-            let asks = Together::new(move |accounts| of.upgrade().map(|c| c.ask_rooms(accounts)).unwrap_or_default());
+            let asks = Together::new(AT_ONCE, move |accounts| of.upgrade().map(|c| c.ask_rooms(accounts)).unwrap_or_default());
             Self {
                 asks, catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
                 in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), notify: OnceLock::new(), rooms: Mutex::default(),

@@ -180,7 +180,7 @@ impl Stored {
     /// Who pays for it is asked for when a client logs in or wakes, right before it's opened, and a connection from another node brings it
     /// along, where it was looked at every [`PAYER`]. So it isn't asked again if somebody said it within that time and the catalog's row
     /// names the same account. A project that went to another account since, and of which nobody has heard, is heard of as if that were a
-    /// moment after the opening: by the look at every open database.
+    /// moment after the opening: by the look at every open database, and with the minute's count after that its limits are the new one's.
     async fn room(&self, id: &str, account: Option<&str>, connections: &Connections) -> RoomNow {
         let (Some(pays), Some(control)) = (self.pays.get().map(|_| self.pays.clone()), self.control.get().and_then(Weak::upgrade)) else {
             return RoomNow { room: Room::default(), later: None };
@@ -217,13 +217,15 @@ impl mysql_server::Engine for Stored {
             let tenure = c.tenure(&key);
             (c.unheld(&key) != Some(true), tenure, c, key)
         });
-        let opening = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections.clone(), directory, stay.as_ref().is_some_and(|s| s.0));
-        // (Both wait: one for storage, the other for the catalog.)
-        let (served, now) = tokio::join!(opening, self.room(id, account.as_deref(), &connections));
-        let served = served?;
-        if let Some((_, Some(tenure), c, key)) = &stay {
-            c.settle(key, *tenure);
-        }
+        let opening = async {
+            let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections.clone(), directory, stay.as_ref().is_some_and(|s| s.0)).await?;
+            if let Some((_, Some(tenure), c, key)) = &stay {
+                c.settle(key, *tenure);
+            }
+            anyhow::Ok(served)
+        };
+        // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
+        let (served, now) = tokio::try_join!(opening, async { Ok(self.room(id, account.as_deref(), &connections).await) })?;
         served.0.keeps(keeps);
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| {

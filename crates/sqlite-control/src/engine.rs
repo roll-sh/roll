@@ -272,12 +272,15 @@ impl Engine {
                     None => RoomNow { room: Room::default(), later: None },
                 }
             };
-            // (Both wait: one for storage, the other for the catalog.)
-            let (store, now) = tokio::join!(self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())), room);
-            let store = store.map_err(|e| unopened(id, e))?;
-            if let Some(g) = &guard {
-                g.settle();
-            }
+            let store = async {
+                let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(|e| unopened(id, e))?;
+                if let Some(g) = &guard {
+                    g.settle();
+                }
+                Ok::<_, Error>(store)
+            };
+            // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
+            let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
             store.keeps(d.keeps());
             let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store, now.room.after(was - d.size_bytes))?;
