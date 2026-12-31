@@ -233,6 +233,13 @@ async fn exchanges_queues_and_bindings() {
     assert_eq!((q["type"].as_str(), q["state"].as_str(), q["arguments"]["x-max-length"].as_i64()), (Some("classic"), Some("running"), Some(100)));
     assert_eq!(q["consumer_details"], json!([]));
     assert_eq!(h.get("/api/queues/%2F/votes").await["type"], "quorum");
+    assert_eq!(h.get("/api/queues/%2F/votes").await["delivery_limit"], 20);
+    for (limit, shown) in [(json!(5), json!(5)), (json!(-1), json!("unlimited"))] {
+        let policy = json!({"pattern": "^votes$", "apply-to": "quorum_queues", "definition": {"delivery-limit": limit}});
+        assert!(h.put("/api/policies/%2F/votes", policy).await.is_success());
+        assert_eq!(h.get("/api/queues/%2F/votes").await["delivery_limit"], shown);
+    }
+    assert_eq!(h.delete("/api/policies/%2F/votes").await, StatusCode::NO_CONTENT);
     assert_eq!(h.get("/api/queues/%2F/votes").await["leader"], h.broker.config.node_name.as_str());
     assert_eq!(h.get("/api/queues/%2F/events").await["type"], "stream");
     assert_eq!(names(&h.get("/api/queues").await), vec!["events", "orders.eu", "votes"]);

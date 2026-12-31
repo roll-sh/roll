@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PATHS=(crates/nosql-types crates/nosql-proto crates/nosql-cql crates/nosql-storage crates/nosql-engine
-       crates/nosql-alternator crates/nosql-server crates/nosql-control crates/nosql-sstable-import crates/pg-storage crates/rolld crates/roll-cli
+       crates/nosql-alternator crates/nosql-server crates/nosql-control crates/nosql-sstable-import crates/roll-sign-in crates/pg-storage crates/rolld crates/roll-cli
        Cargo.toml Cargo.lock scripts/test-nosql.sh scripts/nosql-conformance.sh scripts/nosql-conformance deploy/nosql
        .github/workflows/nosql.yml)
 STAMP=target/.test-nosql.hash

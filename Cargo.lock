@@ -7385,6 +7385,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "chrono",
  "code-sql",
@@ -9518,6 +9519,7 @@ name = "roll-oidc"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "budget",
  "roll-crypto",
  "serde_json",
  "tracing",
@@ -10938,6 +10940,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "clap",
  "flate2",
@@ -11775,6 +11778,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "code-sql",
  "futures",

@@ -235,11 +235,9 @@ impl Apps {
         let minute = code_sql::now_ms() / 60_000;
         {
             let mut seen = self.forms_seen.lock();
-            if seen.len() > 10_000 {
-                seen.clear();
-            }
             let env_key = crate::env_key(service, env);
             let mut take = |k: String, max: u32| {
+                crate::room_for(&mut seen, &k, minute);
                 let n = seen.entry(k).or_insert((minute, 0));
                 if n.0 != minute {
                     *n = (minute, 0);
@@ -247,7 +245,9 @@ impl Apps {
                 n.1 += 1;
                 n.1 <= max
             };
-            let ok = take(format!("{env_key}|{}", client.unwrap_or("-")), PER_CLIENT) && take(env_key, PER_MINUTE);
+            // (An IPv6 sender counts with its /64.)
+            let from = client.map_or_else(|| "-".into(), |c| c.parse().map_or_else(|_| c.to_string(), |ip| crate::ssh::subnet(ip).to_string()));
+            let ok = take(format!("{env_key}|{from}"), PER_CLIENT) && take(env_key, PER_MINUTE);
             if !ok {
                 return Some(Err((429, "Too many submissions just now: try again in a minute.".into())));
             }
