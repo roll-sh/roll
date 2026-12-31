@@ -1463,6 +1463,8 @@ fn a_slow_queue_holds_up_no_other() {
     let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
     let client = Runtime::new().unwrap();
     client.block_on(async {
+        // (Until then either thinks that all queues are its own, and they'd move in the middle of it.)
+        wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2 && b.nodes.nodes().len() == 2).await;
         let (_ca, cha) = channel(&a.url).await;
         cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
         let mut stream = FieldTable::default();
@@ -1523,6 +1525,7 @@ fn a_slow_queue_holds_up_no_other() {
 
 /// A new queue that runs on `a`, and that `b` knows.
 async fn declare_on(a: &Node, b: &Node, ch: &Channel, name: &str) -> String {
+    wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2 && b.nodes.nodes().len() == 2).await;
     for i in 0..8 {
         declare(ch, &format!("{name}{i}")).await;
     }
