@@ -8584,7 +8584,8 @@ key appends to both.
   own, within about 10 s of the minute's end), as gauges:
   `roll_apps_requests_per_minute`, `roll_apps_errors_per_minute` (5xx answers),
   `roll_apps_latency_p50_ms`, `_p95_ms` and `_p99_ms` (only a minute with requests),
-  `roll_apps_cpu_cores` (cores used on average), `roll_apps_memory_bytes`, `roll_apps_instances`,
+  `roll_apps_cpu_cores` (cores used on average) and `roll_apps_memory_bytes` (only where the
+  runtime measures them: Fargate doesn't), `roll_apps_instances`,
   `roll_apps_cold_starts_per_minute`, `roll_apps_cold_start_ms` (only a minute with cold starts),
   `roll_apps_egress_bytes_per_minute` and `roll_apps_over_capacity_per_minute`. And each
   instance's minute: `roll_apps_instance_cpu_cores` and `roll_apps_instance_memory_bytes`

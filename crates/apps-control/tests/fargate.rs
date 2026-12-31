@@ -719,8 +719,12 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     live.tick().await;
     let (_, m) = call(&w.api, "GET", &format!("{base}/metrics?minutes=5"), None).await;
-    let cpu: f64 = m["cpu"].as_array().unwrap().iter().filter_map(Value::as_f64).sum();
-    assert!(cpu > 0.0, "a running task is metered: {m}");
+    // What it uses nobody knows: said so, never as its size (its memory would read as full).
+    let ran = m["instances"].as_array().unwrap().iter().rposition(|n| n.as_i64() > Some(0)).unwrap_or_else(|| panic!("{m}"));
+    assert_eq!((&m["cpu"][ran], &m["memory_bytes"][ran]), (&Value::Null, &Value::Null), "{m}");
+    w.apps.flush_meters(true).await;
+    let used = w.apps.usage(&id, Some("production"), 1).await.unwrap();
+    assert!(used["days"].as_array().unwrap().iter().any(|d| d["cpu_seconds"].as_f64() > Some(0.0) && d["gb_seconds"].as_f64() > Some(0.0)), "a running task is metered: {used}");
 
     // Idle: the task stops (Fargate can't freeze one), and nothing runs.
     live.backdate(Duration::from_secs(601));

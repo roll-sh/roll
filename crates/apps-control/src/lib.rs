@@ -8163,8 +8163,10 @@ impl Apps {
         for (q, v) in [("0.5", r.p50_ms), ("0.95", r.p95_ms), ("0.99", r.p99_ms)] {
             gauge("roll_apps_latency_ms", "Request latency in the last finished minute, by quantile.", v, &format!(",quantile=\"{q}\""));
         }
-        gauge("roll_apps_cpu_seconds_per_minute", "CPU time its instances used in the last finished minute.", r.cpu, "");
-        gauge("roll_apps_memory_bytes", "Memory its instances held.", r.memory_bytes as f64, "");
+        if r.measured() {
+            gauge("roll_apps_cpu_seconds_per_minute", "CPU time its instances used in the last finished minute.", r.cpu, "");
+            gauge("roll_apps_memory_bytes", "Memory its instances held.", r.memory_bytes as f64, "");
+        }
         gauge("roll_apps_instances", "Instances that were up.", r.instances as f64, "");
         gauge("roll_apps_cold_starts_per_minute", "Cold starts in the last finished minute.", r.cold_starts as f64, "");
         gauge("roll_apps_cold_start_ms", "Their mean time to answer.", r.cold_start_ms, "");
@@ -8374,8 +8376,9 @@ impl Apps {
             out.entry("p50_ms").or_default().push(r.p50_ms.into());
             out.entry("p95_ms").or_default().push(r.p95_ms.into());
             out.entry("p99_ms").or_default().push(r.p99_ms.into());
-            out.entry("cpu").or_default().push(r.cpu.into());
-            out.entry("memory_bytes").or_default().push(r.memory_bytes.into());
+            // Null where instances ran and nothing could measure them.
+            out.entry("cpu").or_default().push(r.measured().then_some(r.cpu).into());
+            out.entry("memory_bytes").or_default().push(r.measured().then_some(r.memory_bytes).into());
             out.entry("instances").or_default().push(r.instances.into());
             out.entry("cold_starts").or_default().push(r.cold_starts.into());
             out.entry("cold_start_ms").or_default().push(r.cold_start_ms.into());
