@@ -1670,6 +1670,54 @@ async fn a_slow_client_has_its_answers_when_the_stream_moves() {
     assert!(bytes > 20 << 20, "{bytes}");
 }
 
+/// A client that takes nothing of its answers when its stream moves doesn't hold the stream up: neither with more answers than fit between
+/// the two, nor with more requests than may wait for theirs at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_move_doesnt_wait_for_a_client_that_takes_nothing() {
+    let mut f = Fleet::new(Kind::Memory, "deaf-client").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "large", serde_json::json!({})).await;
+    let one = |bytes: usize| batch::build(&[NewRecord { value: Some(vec![b'x'; bytes].into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    let name = || TopicName(StrBytes::from_static_str("large"));
+    let mut c = Conn::connect(&a.kafka).await;
+    for _ in 0..4 {
+        assert_eq!(produce(&mut c, "large", one(900 << 10), T).await, Some(0));
+    }
+    let mut deaf = Conn::connect(&a.kafka).await;
+    for _ in 0..50 {
+        let next = fetch_request::FetchPartition::default().with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let next = fetch_request::FetchTopic::default().with_topic(name()).with_partitions(vec![next]);
+        deaf.send(12, &FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(100).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![next])).await;
+        let t = TopicProduceData::default().with_name(name()).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one(1)))]);
+        deaf.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    next_tenure(&a, &id).await;
+    assert!(began.elapsed() < Duration::from_secs(8), "the move took {:?}", began.elapsed());
+}
+
+/// A client sent half a request when its stream moves: the stream doesn't wait for the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_move_doesnt_wait_for_the_rest_of_a_request() {
+    let mut f = Fleet::new(Kind::Memory, "half-request").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "steady", serde_json::json!({})).await;
+    let mut c = Conn::connect(&a.kafka).await;
+    let one = batch::build(&[NewRecord { value: Some(Bytes::from_static(b"x")), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    assert_eq!(produce(&mut c, "steady", one, T).await, Some(0));
+    c.send_raw(&[0, 0, 1, 0, 0, 0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = Instant::now();
+    next_tenure(&a, &id).await;
+    assert!(began.elapsed() < Duration::from_secs(8), "the move took {:?}", began.elapsed());
+    assert!(c.closed_within(Duration::from_secs(3)).await);
+}
+
 /// Who shows no good key has no stream opened: nobody takes it over for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrong_key_opens_no_stream() {
