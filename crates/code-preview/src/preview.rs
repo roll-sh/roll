@@ -9,6 +9,7 @@
 use crate::config::{PreviewSpec, RollToml};
 use crate::data::{DataBranch, DataBranches, ForThePage};
 use crate::isolation::{Isolation, Job, Kind};
+use crate::leaving::{Leaving, Sending};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -81,6 +82,9 @@ pub struct Previews {
     data: Option<Arc<dyn DataBranches>>,
     isolation: Arc<dyn Isolation>,
     live: Mutex<HashMap<String, Arc<Live>>>,
+    /// What each preview here still sends, and the containers of those that went to another node ([`crate::leaving`]).
+    sending: Mutex<HashMap<String, Sending>>,
+    leaving: Leaving,
     client: Client<HttpConnector, Body>,
 }
 
@@ -132,6 +136,8 @@ impl Previews {
             data,
             isolation,
             live: Mutex::new(HashMap::new()),
+            sending: Mutex::default(),
+            leaving: Leaving::default(),
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
     }
@@ -139,7 +145,7 @@ impl Previews {
     /// Connect to the control plane (which holds this backend) and start the idle reaper. In a
     /// cluster, previews follow their repo: a node that takes a repo over marks its previews
     /// asleep (their containers were on the previous owner; the next visit starts them here),
-    /// and a node that loses one stops their containers.
+    /// and a node that loses one stops their containers, each once the answers it still sends are sent.
     pub fn attach(self: &Arc<Self>, code: &Arc<Code>) {
         let _ = self.code.set(Arc::downgrade(code));
         let clustered = code.cluster().is_some();
@@ -187,17 +193,30 @@ impl Previews {
         }
     }
 
-    /// A repo moved to another node: stop its previews' containers here.
-    async fn stop_repo(&self, repo_id: &str) {
+    /// A repo moved to another node: stop its previews' containers here, each once it has sent what
+    /// it was sending ([`crate::leaving`]).
+    async fn stop_repo(self: &Arc<Self>, repo_id: &str) {
         let Ok(code) = self.code() else { return };
         let live: Vec<(String, Arc<Live>)> = self.live.lock().iter().map(|(k, l)| (k.clone(), l.clone())).collect();
         for (id, l) in live {
             if code.change_or_404(&id).is_ok_and(|c| c.repo_id == repo_id) {
                 info!(change = %id, "the repo moved to another node; stopping its preview here");
-                self.stop(&l).await;
+                let left = l.container.lock().take().map(|name| self.leaving.begin(&name));
+                l.phase.send_replace(Phase::Stopped);
                 self.live.lock().remove(&id);
-                // Its network was this node's: the repo's new owner makes its own.
-                self.isolation.remove_network(&id).await;
+                let sending = self.sending.lock().remove(&id).unwrap_or_default();
+                let cluster = code.cluster().cloned();
+                let until = tokio::time::Instant::now() + cluster.as_ref().map_or(Duration::ZERO, |c| c.config().handoff_timeout.min(self.cfg.idle));
+                let (this, repo_id) = (self.clone(), repo_id.to_string());
+                tokio::spawn(async move {
+                    if let Some(left) = left {
+                        this.leaving.end(&*this.isolation, left, &sending, until).await;
+                    }
+                    // Its network was this node's: the repo's new owner makes its own. Unless it's here again.
+                    if !cluster.is_some_and(|c| c.owns(&repo_id)) {
+                        this.isolation.remove_network(&id).await;
+                    }
+                });
             }
         }
     }
@@ -389,7 +408,7 @@ impl Previews {
 
         let env = preview_env(&spec, &repo, &c, pg.as_ref().map(|(_, b)| b), redis.as_ref(), &|u| self.isolation.reach(u));
         let name = container_name(change_id);
-        self.isolation.remove(&name).await;
+        self.leaving.free(&self.isolation, &name, code.cluster().map(|c| c.config().handoff_timeout)).await;
         *live.container.lock() = Some(name.clone());
         let job = Job {
             kind: Kind::Preview,
@@ -656,8 +675,9 @@ pub async fn route(State(p): State<Arc<Previews>>, req: Request, next: Next) -> 
             let p2 = p.clone();
             cluster.dispatch(&repo_id, req, move |req, guard| async move {
                 let resp = p2.proxy(&change, req).await;
-                drop(guard);
-                resp
+                let resp = p2.sending.lock().entry(change).or_default().count(resp);
+                // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
+                guard.let_go().until_sent(resp)
             })
             .await
         }
@@ -692,6 +712,7 @@ impl PreviewBackend for Previews {
 
     async fn delete(&self, _repo: &RepoRow, change: &Change) -> anyhow::Result<()> {
         let live = self.live.lock().remove(&change.id);
+        self.sending.lock().remove(&change.id);
         if let Some(live) = live {
             self.stop(&live).await;
         }

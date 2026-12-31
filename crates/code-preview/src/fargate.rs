@@ -2069,6 +2069,24 @@ impl Isolation for Fargate {
         self.stop_named(name, "roll: the run ended").await;
     }
 
+    async fn others(&self, name: &str) -> Vec<String> {
+        let mine = self.started.lock().get(name).map(|s| s.arn.clone());
+        match self.list(Some(name)).await {
+            Ok(mut arns) => {
+                arns.retain(|a| Some(a) != mine.as_ref());
+                arns
+            }
+            Err(e) => {
+                warn!(name, error = %format!("{e:#}"), "listing a preview's other tasks");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn end(&self, arn: &str) {
+        self.stop_task(arn, "roll: the preview runs elsewhere").await;
+    }
+
     async fn release(&self, name: &str) {
         let prepared = self.prepared.lock().remove(name);
         let started = self.started.lock().remove(name);
@@ -2088,7 +2106,8 @@ impl Isolation for Fargate {
     }
 
     /// Nothing to do: every task ends by itself (a check's deadline, a preview's idle guard), and
-    /// a preview's next start stops older tasks of its name.
+    /// a preview's next start stops older tasks of its name (in a cluster once they've had time to
+    /// send what they were sending, [`crate::leaving`]).
     async fn remove_leftovers(&self, _kind: Kind) {}
 
     /// Data URLs are public names on the fleet (the edge's): reached as they are.
