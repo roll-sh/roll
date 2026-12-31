@@ -746,6 +746,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_PG_ENGINE` | `s3://<DataBucket>` | roll's own engine for Postgres' computes: a built `roll-engine`'s path, or `s3://<data bucket>` for the build this rolld names ("Postgres on the fleet"). Unset: PostgreSQL in Docker, on a node of its own only |
 | `ROLL_PG_TRIAL` | `1` | Postgres answers anyone but roll's admins as a product that's off |
 | `ROLL_SQLITE_TRIAL`, `ROLL_MYSQL_TRIAL` | unset (the first `1` with `Sqlite=true`, until `SqliteTrial=false`) | the same for roll sqlite and roll mysql, everywhere a product shows (docs/databases/switching-on.md, "A trial first") |
+| `ROLL_DATABASES_PLAN` | `free` | without billing, the plan whose limits every account but roll's own has in roll sqlite and roll mysql. Unset: no limits (docs/databases/README.md, "What an account may have") |
 | `ROLL_APPS_TRIAL` | unset (`1` with the stack's `Apps=true`, until `AppsTrial=false`) | the same for roll apps |
 | `ROLL_MEM_PER_CU` | `256` | a Postgres compute's memory per CU, in MB: one that takes more than its largest size allows is ended |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |

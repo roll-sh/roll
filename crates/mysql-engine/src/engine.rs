@@ -136,7 +136,7 @@ impl Engine {
     /// 1290 while nothing may be written.
     pub(crate) fn is_open(&self) -> Result<()> {
         match self.closed.load(std::sync::atomic::Ordering::Relaxed) {
-            true => Err(Error::new(1290, "This account's databases store too much with their history, so nothing can be written for now: keep a shorter history, delete a database for good, or change the plan")),
+            true => Err(Error::new(1290, "This account's databases store too much with their history, so nothing can be written for now: keep a shorter history, or delete a database for good")),
             false => Ok(()),
         }
     }

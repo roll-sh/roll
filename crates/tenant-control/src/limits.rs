@@ -20,6 +20,8 @@ pub struct Limits {
     pub stored_bytes: i64,
     /// So many times that with all history and the trash. Past it history gets shorter ([`crate::history`]).
     with_history: i64,
+    /// Every account has the same ([`Limits::for_all`]).
+    for_all: bool,
 }
 
 // (As the dashboard counts them.)
@@ -32,19 +34,19 @@ type Plans = [(&'static str, Limits); 4];
 /// **Decided** by the user on 2026-12-27. A plan that isn't here has no limit (`enterprise`, whose contract says it, and
 /// roll's own).
 const SQLITE: Plans = [
-    ("free", Limits { databases: 100, stored_bytes: 500 * MB, with_history: 3 }),
-    ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB, with_history: 10 }),
-    ("team", Limits { databases: 10_000, stored_bytes: 500 * GB, with_history: 10 }),
-    ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB, with_history: 10 }),
+    ("free", Limits::new(100, 500 * MB, 3)),
+    ("pro", Limits::new(1_000, 50 * GB, 10)),
+    ("team", Limits::new(10_000, 500 * GB, 10)),
+    ("scale", Limits::new(100_000, 5 * TB, 10)),
 ];
 
 /// **Decided** by the user on 2026-12-27. Fewer databases, as nobody makes one for each of their agents or users here; the
 /// same storage, as it costs the same.
 const MYSQL: Plans = [
-    ("free", Limits { databases: 10, stored_bytes: 500 * MB, with_history: 3 }),
-    ("pro", Limits { databases: 100, stored_bytes: 50 * GB, with_history: 10 }),
-    ("team", Limits { databases: 1_000, stored_bytes: 500 * GB, with_history: 10 }),
-    ("scale", Limits { databases: 10_000, stored_bytes: 5 * TB, with_history: 10 }),
+    ("free", Limits::new(10, 500 * MB, 3)),
+    ("pro", Limits::new(100, 50 * GB, 10)),
+    ("team", Limits::new(1_000, 500 * GB, 10)),
+    ("scale", Limits::new(10_000, 5 * TB, 10)),
 ];
 
 /// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once: so many times the number,
@@ -99,8 +101,17 @@ impl Default for Room {
 }
 
 impl Limits {
-    pub fn new(databases: i64, stored_bytes: i64, with_history: i64) -> Self {
-        Self { databases, stored_bytes, with_history }
+    pub const fn new(databases: i64, stored_bytes: i64, with_history: i64) -> Self {
+        Self { databases, stored_bytes, with_history, for_all: false }
+    }
+
+    /// The same for every account: there are no plans to choose, and nobody is told to change theirs.
+    pub fn for_all(self) -> Self {
+        Self { for_all: true, ..self }
+    }
+
+    pub(crate) fn is_for_all(&self) -> bool {
+        self.for_all
     }
 
     /// The most that all of it may be: past it nothing new is made.
@@ -148,7 +159,8 @@ pub struct Allowance {
 /// What an account has of a product and may have, for whoever looks at one of its databases.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Standing {
-    pub plan: String,
+    /// `None`: every account has the same, and there's no other to change to.
+    pub plan: Option<String>,
     pub databases: i64,
     pub max_databases: i64,
     pub stored_bytes: i64,
@@ -157,7 +169,7 @@ pub struct Standing {
     pub all_bytes: i64,
     pub max_all_bytes: i64,
     pub stops_at_bytes: i64,
-    /// It stores as much as that already, and may write until then: its plan was a larger one.
+    /// It stores as much as that already, and may write until then: it had more before.
     pub stops_from_ms: Option<i64>,
 }
 
@@ -194,24 +206,25 @@ impl Allowance {
         let Some(l) = self.limits else { return Ok(()) };
         let (plan, product) = (&self.plan, product.name);
         let refuse = |why: String| Err(Error::conflict("limit_reached", why));
+        let (has, or) = if l.for_all { ("an account has".to_string(), "") } else { (format!("the {plan} plan has"), ", or change the plan") };
         if adds != Adds::Copy && held.databases >= l.databases {
-            return refuse(format!("the {plan} plan has {} roll {product} databases, and this account has {}: delete one, or change the plan", l.databases, held.databases));
+            return refuse(format!("{} {} roll {product} databases, and this account has {}: delete one{or}", if l.for_all { "an account may have".into() } else { format!("the {plan} plan has") }, l.databases, held.databases));
         }
         if adds == Adds::Undeleted {
             return Ok(());
         }
         if held.databases + held.deleted >= WITH_TRASH * l.databases {
-            return refuse(format!("this account has {} deleted roll {product} databases, which count for some days more: the {plan} plan has room for {} with them", held.deleted, WITH_TRASH * l.databases));
+            return refuse(format!("this account has {} deleted roll {product} databases, which count for some days more: {has} room for {} with them", held.deleted, WITH_TRASH * l.databases));
         }
         // (Going back to before what filled a database is a way out, and stores nothing by itself.)
         if adds == Adds::Copy {
             return Ok(());
         }
         if held.all_bytes >= l.all_bytes() {
-            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(l.all_bytes())));
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: {has} room for {} with those", size(held.all_bytes), size(l.all_bytes())));
         }
         if held.stored_bytes >= l.stored_bytes {
-            return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
+            return refuse(format!("{} {} in roll {product}, and this account's databases there store {}: delete what isn't needed{or}", if l.for_all { "an account may store".into() } else { format!("the {plan} plan stores") }, size(l.stored_bytes), size(held.stored_bytes)));
         }
         Ok(())
     }

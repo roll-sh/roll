@@ -173,6 +173,10 @@ struct Args {
     /// otherwise: for trying them out.
     #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
     databases_on_small_nodes: bool,
+    /// Where there's no billing: the plan whose limits every account has in roll sqlite and roll mysql, `free` for one, but roll's own.
+    /// Without it nothing is limited there. With billing each account has its own plan's.
+    #[arg(long, env = "ROLL_DATABASES_PLAN", value_parser = databases::a_plan)]
+    databases_plan: Option<String>,
     /// roll sqlite is being tried out: to anyone but roll's admins it's a product that's off.
     #[arg(long, env = "ROLL_SQLITE_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     sqlite_trial: bool,
@@ -854,8 +858,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let billing_orgs = billing.orgs;
     let billing = billing.billing;
     if let Some(d) = &databases {
-        d.paid_by(&workspace, billing.clone());
-        d.limited_by(&workspace, billing.clone());
+        let plan = args.databases_plan.as_deref().filter(|p| !p.is_empty());
+        d.paid_by(&workspace, billing.clone(), plan);
+        d.limited_by(&workspace, billing.clone(), &billing_orgs, plan);
     }
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
