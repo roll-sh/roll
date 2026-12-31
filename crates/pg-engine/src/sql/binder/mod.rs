@@ -2901,6 +2901,14 @@ impl<'b, 'a> Binder<'b, 'a> {
             return Ok(e);
         }
         let from = e.ty();
+        // (A NULL under a collation: one of the other type, under it still.)
+        if !self.deparse
+            && from != *to
+            && let Some((null, c)) = expr::marked_null(&e)
+            && let null @ Expr::Const(Value::Null, _) = self.coerce_unchecked(null.clone(), to, cc, err)?
+        {
+            return Ok(if to.collatable() { Self::null_under(to, c.to_string()) } else { null });
+        }
         if let Some(deps) = &mut self.deps
             && from != *to
         {
