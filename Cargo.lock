@@ -6139,6 +6139,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-rs",
+ "async-trait",
  "axum",
  "bytes",
  "futures-util",
