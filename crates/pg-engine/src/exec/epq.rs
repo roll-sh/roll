@@ -153,25 +153,23 @@ impl Recheck<'_> {
 }
 
 /// A row is to be asked again: the InitPlans of its conditions `quals` have their values first, if they aren't there yet, the statement's
-/// (EvalPlanQualStart copies the parent's, and has it make them).
+/// (EvalPlanQualStart copies the parent's, and has it make them). In a data-modifying WITH too, though a recheck there makes its own as well.
 pub(super) fn begin<'q>(quals: impl Iterator<Item = &'q Expr>, row: &Row, twice: bool, ctx: &ExecCtx) -> Result<()> {
-    if !ctx.makes_init_plans() {
-        let mut init = Vec::new();
-        quals.for_each(|q| {
-            q.walk(&mut |x| {
-                if let Expr::Subquery(s) = x
-                    && s.func.is_none()
-                    && s.params.is_empty()
-                    && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All)
-                    && crate::sql::explain::plan_observable(&s.plan)
-                {
-                    init.push(&**s);
-                }
-            });
+    let mut init = Vec::new();
+    quals.for_each(|q| {
+        q.walk(&mut |x| {
+            if let Expr::Subquery(s) = x
+                && s.func.is_none()
+                && s.params.is_empty()
+                && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All)
+                && crate::sql::explain::plan_observable(&s.plan)
+            {
+                init.push(&**s);
+            }
         });
-        for s in init {
-            ctx.eval_subquery(s, row)?;
-        }
+    });
+    for s in init {
+        ctx.eval_subquery(s, row)?;
     }
     ctx.begin_recheck(twice);
     Ok(())

@@ -4711,3 +4711,23 @@ s3: COMMIT
 s0: CREATE SEQUENCE s; CREATE TABLE b(id int, x int); INSERT INTO b SELECT i, i % 4 FROM generate_series(1, 8) i; CREATE TABLE c(id int, x int); INSERT INTO c SELECT i, i % 5 FROM generate_series(1, 5) i; CREATE FUNCTION h(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN nextval(''s'') % 5 <> i; END'; ANALYZE b; ANALYZE c
 s1: SELECT z.id FROM b z WHERE id IN (SELECT x FROM c WHERE nextval('s') % 3 <> 1) AND h(1) FOR UPDATE
 s1: SELECT last_value FROM s
+
+== DELETE in a WITH, two waits: a sub-select that no recheck had asked for is made anew at the one that does
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+s3: BEGIN
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+s2: WITH d AS (DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.id AND hs(o.id)) OR NOT (t.id < (SELECT count(*) FROM gp() v)) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+s1: COMMIT
+s3: COMMIT
+
+== DELETE in a WITH, two waits: a sub-select that a recheck has made is the statement's at the next one
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 3
+s3: BEGIN
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+s2: WITH d AS (DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.id AND hs(o.id)) OR NOT (t.id < (SELECT count(*) FROM gp() v)) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+s1: COMMIT
+s3: COMMIT

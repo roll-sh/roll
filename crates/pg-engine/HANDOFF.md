@@ -51702,8 +51702,7 @@ OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join
 - An EXISTS whose WHERE calls something volatile, in a sub-select of its own too, is never made a join (`Joined::Apart` in `sublink::exists_join`).
 - An EXISTS with two plans in the statement's own node is asked as often as setrefs.c counts: SET by the rows of the node below, RETURNING too, a MERGE's actions and ON CONFLICT DO UPDATE by the statement's own rows, which are none without RETURNING (`explain::own_rows`).
 
-**Known to differ from 18.6 after a wait.** A statement that waits for another session's change and then checks its condition again uses, in some cases, what a VOLATILE function of your own returned before the wait. PostgreSQL calls it again. Two causes:
+**Known to differ from 18.6 after a wait.** A statement that waits for another session's change and then checks its condition again uses, in some cases, what a VOLATILE function of your own returned before the wait. PostgreSQL calls it again. The cause:
 - Our joins read some rows earlier than 18.6's (a nested loop over a Materialize reads it to its end at once), so a function behind an OR has been called before the wait. Cure: joins that read no further than 18.6's where such a function is in a condition.
-- In a data-modifying WITH a recheck takes the statement's value of an uncorrelated sub-select where an earlier recheck went by without asking it; 18.6 computes it anew the first time a recheck needs it. Cure: `epq::begin`, and where `ExecCtx::eval_subquery_here` takes the value (`begun > 1`).
 
 `ddl_scenarios/<file>.known` has the scenarios that ours answers otherwise than 18.6, with our answer: a scenario there fails when it gives a third answer, and when it gives 18.6's without being taken out.

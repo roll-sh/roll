@@ -1257,6 +1257,8 @@ pub struct Run {
     rechecks: Option<Box<Run>>,
     /// Rows of ANY / ALL sub-selects without parameters the rechecks ran (in `ExecCtx::rechecks` only).
     asked_again: HashMap<usize, Rc<Vec<Row>>>,
+    /// The recheck (`begun`) that first made each of those (there too).
+    made_at: HashMap<usize, u32>,
     /// The rechecks begun, of one row each (there too).
     begun: u32,
     /// The one that runs was begun over what one had left (there too: `ExecCtx::begun_over`).
@@ -1759,11 +1761,6 @@ impl<'a> ExecCtx<'a> {
     /// `f` as a sub-plan of the recheck.
     pub(super) fn as_recheck_subplan<T>(&self, f: impl FnOnce() -> T) -> T {
         self.rechecks_state(Rechecking::SubPlan, f)
-    }
-
-    /// Whether a recheck makes InitPlans of its own (`in_with`).
-    pub(super) fn makes_init_plans(&self) -> bool {
-        self.in_with.get()
     }
 
     /// Another row is to be asked again. `twice`: PostgreSQL begins it twice, as ExecDelete does before it locks the row's newest version and in
@@ -2430,11 +2427,11 @@ impl<'a> ExecCtx<'a> {
         if s.params.is_empty() {
             // (A recheck has its own rows of one whose run can be seen, `in_recheck`.)
             if self.rechecking.get() == Rechecking::SubPlan && crate::sql::explain::plan_observable(&s.plan) {
-                // (The InitPlan of a sub-plan has a value of the rechecks' in the first of them alone: EvalPlanQualBegin copies the statement's
-                // down for each later one.)
+                // (The InitPlan of a sub-plan has a value of the rechecks' in the one that first asks for it: EvalPlanQualBegin copies the
+                // statement's down for each later one, but one not made yet is still to be made, whatever is copied.)
                 let init = !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
                 if init
-                    && self.rechecks.borrow().as_ref().is_some_and(|r| r.begun > 1)
+                    && self.rechecks.borrow().as_ref().is_some_and(|r| r.made_at.get(&s.id).is_some_and(|at| *at < r.begun))
                     && let Some(r) = self.subq_cache.borrow().get(&s.id)
                 {
                     return Ok(r.clone());
@@ -2446,6 +2443,7 @@ impl<'a> ExecCtx<'a> {
                 let rows = Rc::new(collect(&s.plan, self, limit)?);
                 if let Some(r) = self.rechecks.borrow_mut().as_mut() {
                     r.asked_again.insert(s.id, rows.clone());
+                    r.made_at.entry(s.id).or_insert(r.begun);
                 }
                 return Ok(rows);
             }

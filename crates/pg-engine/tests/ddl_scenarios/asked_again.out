@@ -9721,3 +9721,41 @@ s1: SELECT z.id FROM b z WHERE id IN (SELECT x FROM c WHERE nextval('s') % 3 <> 
 s1: SELECT last_value FROM s
   s1 <- ERR 42703 column "last_value" does not exist
 F101
+== DELETE in a WITH, two waits: a sub-select that no recheck had asked for is made anew at the one that does
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+  s3 <- ok
+s2: WITH d AS (DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.id AND hs(o.id)) OR NOT (t.id < (SELECT count(*) FROM gp() v)) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- 1,2,4,5
+  s3 <- ok
+F160
+== DELETE in a WITH, two waits: a sub-select that a recheck has made is the statement's at the next one
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t; ANALYZE onoff
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 3
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+  s3 <- ok
+s2: WITH d AS (DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.id AND hs(o.id)) OR NOT (t.id < (SELECT count(*) FROM gp() v)) RETURNING id) SELECT string_agg(id::text, ',' ORDER BY id) FROM d
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- 1,2,5
+  s3 <- ok
+F219= t|3|3|7|was ; t|4|4|40|seen
