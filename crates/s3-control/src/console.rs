@@ -38,6 +38,10 @@ type AppState = Arc<Control>;
 #[derive(Clone)]
 pub(crate) struct Caller(pub Arc<Signed>);
 
+/// On a signed-in user's request for a bucket, if they may list its access points.
+#[derive(Clone, Copy)]
+pub(crate) struct ListsAccessPoints;
+
 /// Largest body of a sign-in, which anybody may send.
 const MAX_SIGN_IN: usize = 64 << 10;
 
@@ -323,7 +327,14 @@ pub(crate) async fn guard(State(c): State<AppState>, req: Request, next: Next) -
             return error(e);
         }
     }
+    // (Asked as S3 Control's ListAccessPoints asks it: of no bucket.)
+    let lists = method == Method::GET
+        && route == "/v1/storage/buckets/{name}"
+        && signed.authorize(&s, s3_server::console::Origin { peer: ip, user_agent: ua.as_deref() }, "s3:ListAccessPoints", None, None, true).is_ok();
     let mut req = Request::from_parts(parts, body);
+    if lists {
+        req.extensions_mut().insert(ListsAccessPoints);
+    }
     req.extensions_mut().insert(Caller(signed));
     next.run(req).await
 }
