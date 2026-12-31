@@ -2384,6 +2384,21 @@ fn counted_at_init(ix: &Index, quals: &[crate::sql::plan::IndexQual]) -> bool {
         })
 }
 
+/// How many index entries `bitmap_keys` reads at once, with the rows to check them on.
+const ENTRIES_AT_ONCE: usize = 8192;
+
+/// The rows with data keys `keys` as snapshot `sn` sees them, read together to check an index's conditions on (`bitmap_keys`): of
+/// column blocks the columns read alone where they may be; `whole`: with their out-of-line values.
+fn rows_to_check(keys: &[Vec<u8>], sn: &crate::txn::Snap, cols: Option<&[bool]>, need: Option<&[bool]>, whole: bool, ctx: &ExecCtx) -> Result<Vec<Option<bytes::Bytes>>> {
+    match recheck_cols(cols, need, whole, keys) {
+        Some(m) => {
+            RECHECK_COLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.txn.borrow().get_sorted_snap_cols(keys, sn, &m)
+        }
+        None => get_sorted(&ctx.txn.borrow(), keys, sn, whole),
+    }
+}
+
 /// The data keys of the rows a bitmap selects, each leaf's index conditions checked on
 /// the row; counted per bitmap node for EXPLAIN ANALYZE.
 fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut Option<KeptRows>, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
@@ -2494,7 +2509,23 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 (_, true) => ranges.len(),
                 (_, false) => usize::MAX,
             };
-            for (start, end) in ranges.iter().cycle().take(turns) {
+            // (A modelled table's entries a part at a time: they, their keys and the rows read to check them took ten times what
+            // stays of them. A range of more than one part gives its rows' keys alone (`many`), the rows read after the last range
+            // in their own order, each block once. The rows of a table past the model may be read in another way, which goes by a
+            // range's entries together: `dense`.)
+            let parts = secondary && bounds.skip.is_none() && ctx.snapshot().is_some() && !super::sizing::is_estimated(t.oid, &ctx.sess.db);
+            let mut turn = ranges.iter().cycle().take(turns);
+            let mut rest: Option<(Vec<u8>, &Vec<u8>)> = None;
+            let mut many: Vec<Vec<u8>> = Vec::new();
+            loop {
+                let (start, end, further) = match rest.take() {
+                    Some((a, b)) => (std::borrow::Cow::Owned(a), b, true),
+                    None => match turn.next() {
+                        Some((a, b)) => (std::borrow::Cow::Borrowed(a), b, false),
+                        None => break,
+                    },
+                };
+                let start: &Vec<u8> = &start;
                 let entries: Vec<(Vec<u8>, bytes::Bytes)> = match &mut batches {
                     Some(b) => match b.read(ctx)? {
                         Some(rows) => rows,
@@ -2509,7 +2540,19 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                             Some(sn) => txn.scan_snap(start, end, sn),
                             None => txn.scan(start, end),
                         };
-                        it.collect::<Result<_>>()?
+                        let part = it.take(if parts { ENTRIES_AT_ONCE } else { usize::MAX }).collect::<Result<Vec<_>>>()?;
+                        if parts && part.len() == ENTRIES_AT_ONCE {
+                            let mut next = part[part.len() - 1].0.clone();
+                            next.push(0);
+                            rest = Some((next, end));
+                        }
+                        if further || rest.is_some() {
+                            drop(txn);
+                            ctx.check()?;
+                            many.extend(part.into_iter().map(|(_, v)| v.to_vec()));
+                            continue;
+                        }
+                        part
                     }
                 };
                 if let Some(cols) = &ecols {
@@ -2557,13 +2600,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 let mut fetched = match ctx.snapshot().as_deref() {
                     Some(sn) if secondary && entries.len() > 1 => {
                         let dkeys: Vec<Vec<u8>> = entries.iter().map(|(_, v)| v.to_vec()).collect();
-                        let rows = match recheck_cols(cols, qneed.as_deref(), values.is_none(), &dkeys) {
-                            Some(m) => {
-                                RECHECK_COLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                ctx.txn.borrow().get_sorted_snap_cols(&dkeys, sn, &m)?
-                            }
-                            None => get_sorted(&ctx.txn.borrow(), &dkeys, sn, values.is_none())?,
-                        };
+                        let rows = rows_to_check(&dkeys, sn, cols, qneed.as_deref(), values.is_none(), ctx)?;
                         Some(dkeys.into_iter().zip(rows))
                     }
                     _ => None,
@@ -2611,6 +2648,37 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                             kr.keep(&dkey, bytes);
                         }
                         out.push(dkey);
+                    }
+                }
+            }
+            if !many.is_empty() {
+                many.sort_unstable();
+                many.dedup();
+                let sn = ctx.snapshot().expect("read in parts under a snapshot");
+                for part in many.chunks_mut(ENTRIES_AT_ONCE) {
+                    let rows = rows_to_check(part, &sn, cols, qneed.as_deref(), values.is_none(), ctx)?;
+                    for (dkey, bytes) in part.iter_mut().zip(rows) {
+                        ctx.check()?;
+                        let (dkey, Some(bytes)) = (std::mem::take(dkey), bytes) else { continue };
+                        let row = qual_row(t, &dkey, &bytes, qneed.as_deref(), &mut values)?;
+                        let mut ok = true;
+                        for c in quals {
+                            if !eval_bool(&c.orig, &row, ctx)? {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Some(kr) = kept.as_mut()
+                                && kr.entries
+                                && !kr.over
+                                && values.is_none()
+                            {
+                                // (A copy: a few rows of each block would keep all of them.)
+                                kr.keep(&dkey, bytes::Bytes::copy_from_slice(&bytes));
+                            }
+                            out.push(dkey);
+                        }
                     }
                 }
             }
