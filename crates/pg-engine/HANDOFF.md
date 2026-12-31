@@ -5830,8 +5830,10 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     6 : 2 : 1 since round 24's agent 145: `lru::set_plan_cache_bytes`; the templates were a
     fixed 16 MB outside it; `memory_load`'s `statement_templates_hold_what_they_count`
     checks their accounting with the parse trees),
-    `--memory-budget-mb` (both, 3 : 1). Not under a byte bound yet: size models (per table, up
-    to 400,000 rows: agent 113), generated catalog rows (32 per database: agent 115), hot
+    `--memory-budget-mb` (both, 3 : 1; and the size models laid out as a database opens, up to
+    the whole of it: `kept::build_in_background`). Not under a byte bound yet: size models once
+    used (per table, up to 400,000 rows: agent 113; about 50 MB for 300,000 rows with three
+    indexes, never let go), generated catalog rows (32 per database: agent 115), hot
     ranges (64 x 1 MB per database), memtables (8 MB per database), a transaction's buffered
     writes (64 MB, then spilled).
   - Numbers (BENCH.md "Memory under load", cold engine per size): 100 sessions peak 3,172 MB

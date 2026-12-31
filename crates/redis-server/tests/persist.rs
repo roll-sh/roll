@@ -1429,3 +1429,93 @@ async fn a_copy_that_comes_late_is_nobodys() {
         assert!(persist::read_manifest(&o, "a").await.unwrap().unwrap().snapshots.is_empty(), "unloaded: {unloaded}");
     }
 }
+
+/// The keys of `db`, sorted.
+fn names(db: &Database) -> Vec<String> {
+    let Reply::Array(keys) = run(db, &mut Client::new(1), "KEYS *") else { panic!("KEYS") };
+    let mut keys: Vec<_> = keys.into_iter().map(|k| match k { Reply::Bulk(k) => String::from_utf8(k.to_vec()).unwrap(), k => panic!("{k:?}") }).collect();
+    keys.sort();
+    keys
+}
+
+/// `db` ("a", which `shipper` stores) becomes a copy of another server, and is written to after that.
+async fn becomes_a_copy(shipper: &Arc<Shipper>, db: &Arc<Database>) {
+    let fresh = Database::new("a", Config::default(), 1);
+    assert_eq!(run(&fresh, &mut Client::new(1), "SET copied v"), Reply::Ok);
+    let own = db.clone();
+    assert!(shipper.replace(db, fresh, |_| true, move || own.copied(77)).await.unwrap());
+    assert_eq!(run(db, &mut Client::new(1), "SET later v"), Reply::Ok);
+    shipper.flush().await.unwrap();
+}
+
+/// Whoever reads a database (a branch of it, a load) while it becomes a copy of another server, or while
+/// it's deleted, gets what it was or what it is, or an error once it's gone: never some of both, and never
+/// an empty one. The reader is stopped wherever it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_read_while_it_changes_is_one_or_the_other() {
+    let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(redis_server::RdbCodec);
+    for deleted in [false, true] {
+        for turns in 0.. {
+            let o = objects("read-while");
+            let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+            let db = Database::new("a", Config::default(), 1);
+            shipper.attach(&db, Default::default()).await.unwrap();
+            assert_eq!(run(&db, &mut Client::new(1), "SET own v"), Reply::Ok);
+            shipper.flush().await.unwrap();
+            let back = Database::new("b", Config::default(), 1);
+            let mut read = Box::pin(persist::restore_at(&o, "a", &back, Until::LATEST, Some(&*codec)));
+            let ended = waits(read.as_mut(), turns).await;
+            if !ended {
+                if deleted {
+                    o.delete(&persist::manifest_key("a")).await.unwrap();
+                } else {
+                    becomes_a_copy(&shipper, &db).await;
+                }
+                match read.await {
+                    // (Gone before it was looked at: there's no such database.)
+                    Ok(_) if deleted && turns == 0 => assert!(names(&back).len() <= 1),
+                    Ok(_) if deleted => assert_eq!(names(&back), ["own"], "deleted at {turns}"),
+                    Ok(_) => assert!([&["own"][..], &["copied", "later"]].contains(&&names(&back).iter().map(String::as_str).collect::<Vec<_>>()[..]), "at {turns}: {:?}", names(&back)),
+                    Err(e) => assert!(deleted, "at {turns}: {e:#}"),
+                }
+            }
+            if ended {
+                assert!(turns > 3, "the reader hardly waited");
+                break;
+            }
+        }
+    }
+}
+
+/// The same for a replica that follows it through object storage, at each moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_of_a_database_that_becomes_a_copy_is_one_or_the_other() {
+    let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(redis_server::RdbCodec);
+    for turns in 0..16 {
+        let o = objects("tail-while");
+        let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+        let db = Database::new("a", Config::default(), 1);
+        shipper.attach(&db, Default::default()).await.unwrap();
+        assert_eq!(run(&db, &mut Client::new(1), "SET own v"), Reply::Ok);
+        shipper.flush().await.unwrap();
+        let ro = Database::new("ro", Config::default(), 1);
+        let m = persist::restore_at(&o, "a", &ro, Until::LATEST, Some(&*codec)).await.unwrap();
+        let f = redis_server::repl::Follower::with_codec(ro.clone(), Some(codec.clone()));
+        f.started_from(&m);
+        let mut tail = Box::pin(f.clone().tail_storage(o.clone(), "a".into(), Duration::from_millis(1)));
+        assert!(!waits(tail.as_mut(), turns).await);
+        becomes_a_copy(&shipper, &db).await;
+        let mut seen = Vec::new();
+        let all = std::future::poll_fn(|cx| {
+            assert!(tail.as_mut().poll(cx).is_pending());
+            let now = names(&ro);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+            if seen.last().unwrap() == &["copied", "later"] { Poll::Ready(()) } else { Poll::Pending }
+        });
+        let done = tokio::time::timeout(Duration::from_secs(20), all).await;
+        done.unwrap_or_else(|_| panic!("stopped at {turns}: never the copy"));
+        assert!(seen.iter().all(|s| s == &["own"] || s == &["copied", "later"]), "stopped at {turns}: {seen:?}");
+    }
+}

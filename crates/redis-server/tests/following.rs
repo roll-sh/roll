@@ -270,3 +270,62 @@ async fn no_one_holds_at_any_moment_of_a_copy() {
     eprintln!("{ROUNDS} times NO ONE: {old} before the copy, {new} after it");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A primary whose data can't be read here (a newer format, a function library that doesn't end) makes one
+/// copy, and not one after the other. INFO says why, and the database keeps what it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_that_cant_be_read_is_asked_for_once() {
+    use redis_engine::rdb::RdbWriter;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rdb = |code: Option<&str>| {
+        let mut out = Vec::new();
+        let mut w = RdbWriter::new(&mut out, &[]).unwrap();
+        if let Some(c) = code {
+            w.function(c.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        out
+    };
+    let mut newer = rdb(None);
+    newer[5..9].copy_from_slice(b"0999");
+    let slow = rdb(Some("#!lua name=slow\nlocal n = 0\nwhile true do n = n + 1 end\nredis.register_function('f', function() return 1 end)"));
+    let mut wrong = Vec::new();
+    for (what, data) in [("a newer RDB", newer), ("a function library that doesn't end", slow)] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let made = copies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (data, made) = (data.clone(), made.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let asked = String::from_utf8_lossy(&buf[..n]).to_uppercase();
+                        if asked.contains("PSYNC\r\n") {
+                            made.fetch_add(1, Ordering::SeqCst);
+                            let mut a = format!("+FULLRESYNC {} 100\r\n${}\r\n", "a".repeat(40), data.len()).into_bytes();
+                            a.extend_from_slice(&data);
+                            s.write_all(&a).await.unwrap();
+                        } else if asked.contains("PING") || asked.contains("REPLCONF") {
+                            s.write_all(if asked.contains("PING") { b"+PONG\r\n" } else { b"+OK\r\n" }).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let db = Database::new("a", Config::default(), 1);
+        run(&db, "SET own 1");
+        let f = psync::follow(&db, at.ip().to_string(), at.port(), 0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (n, says) = (copies.load(Ordering::SeqCst), f.refused.lock().clone());
+        f.stop();
+        if n != 1 || says.is_none() || keys(&db) != ["own"] {
+            wrong.push(format!("{what}: {n} copies, {says:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

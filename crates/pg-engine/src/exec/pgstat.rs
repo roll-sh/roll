@@ -825,6 +825,11 @@ pub fn db_entry(db: &crate::txn::Database) -> DbEntry {
     shared(db).db.clone()
 }
 
+/// When a relation of `db` was last scanned, as pg_stat_all_tables and pg_stat_all_indexes say (last_seq_scan, last_idx_scan).
+pub fn last_scans(db: &crate::txn::Database) -> HashMap<u32, i64> {
+    shared(db).tables.iter().filter_map(|(r, e)| Some((*r, e.lastscan?))).collect()
+}
+
 /// The cluster's fixed statistics database `db` counts into.
 pub fn fixed(db: &crate::txn::Database) -> ClusterStats {
     db.pgstat.lock().fixed.clone()

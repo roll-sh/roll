@@ -163,7 +163,7 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
         let this = For {
             files: (cat.relfilenode(t.oid), cat.relfilenode(index)),
             fastupdate: fastupdate(bix),
-            history: db.relfiles.of(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
+            history: db.models(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
             form: derive::form(t, &bix.index, ctx),
         };
         let seen = db.watch.state(t.oid, slot(index, true));
@@ -332,7 +332,7 @@ impl GinKept {
         {
             let db = &ctx.sess.db;
             let v = Vis::new(db.xids()).with_multis(&db.multis);
-            let rf = db.relfiles.of(t.oid).read();
+            let rf = db.models(t.oid).read();
             let Some(heap) = rf.heaps.get(&t.oid) else { return Ok(false) };
             for (k, val) in latest(w) {
                 if let Some(val) = val
@@ -494,7 +494,7 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
             if let Some(k) = g.downcast_mut::<GistKept>()
                 && k.this.files == files
                 && k.this.form == form
-                && k.this.history == db.relfiles.of(t.oid).read().gist_logs.get(&index).map_or(0, |l| l.number())
+                && k.this.history == db.models(t.oid).read().gist_logs.get(&index).map_or(0, |l| l.number())
                 && let to = snap.max(k.ts)
                 && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), st, k.ts, to)
                 && k.follow(t, bix, w, to, ctx)
@@ -568,7 +568,7 @@ impl GistKept {
     fn follow(&mut self, t: &Table, bix: &BoundIndex, w: Written, to: u64, ctx: &ExecCtx) -> bool {
         let db = &ctx.sess.db;
         let Some(has) = entries_of(t, bix, w.iter().filter_map(|(_, k, v)| Some((k, v.as_ref()?))).collect(), ctx) else { return false };
-        let rf = db.relfiles.of(t.oid).read();
+        let rf = db.models(t.oid).read();
         let ops = match rf.gist_logs.get(&bix.index.oid) {
             Some(l) if l.number() == self.this.history => l.since(self.ops),
             None if self.this.history == 0 => &[],
@@ -670,7 +670,7 @@ impl GistKept {
         let (Some((_, rows)), Some(of_key)) = (self.model.as_ref(), &self.of_key) else { return None };
         let db = &ctx.sess.db;
         let v = Vis::new(db.xids()).with_multis(&db.multis);
-        let rf = db.relfiles.of(t.oid).read();
+        let rf = db.models(t.oid).read();
         let heap = rf.heaps.get(&t.oid)?;
         for (k, val) in own {
             // (The entry the row has for the snapshot, taken back or as the model has it.)
