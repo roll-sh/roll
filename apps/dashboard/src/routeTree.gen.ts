@@ -38,6 +38,7 @@ import { Route as ProductsAccessRouteImport } from './routes/products/access'
 import { Route as ProductsAgentsRouteImport } from './routes/products/agents'
 import { Route as ProductsAppsRouteImport } from './routes/products/apps'
 import { Route as ProductsCodeRouteImport } from './routes/products/code'
+import { Route as ProductsNosqlRouteImport } from './routes/products/nosql'
 import { Route as ProductsPostgresRouteImport } from './routes/products/postgres'
 import { Route as ProductsPreviewsRouteImport } from './routes/products/previews'
 import { Route as ProductsQueuesRouteImport } from './routes/products/queues'
@@ -281,6 +282,11 @@ const ProductsAppsRoute = ProductsAppsRouteImport.update({
 const ProductsCodeRoute = ProductsCodeRouteImport.update({
   id: '/products/code',
   path: '/products/code',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProductsNosqlRoute = ProductsNosqlRouteImport.update({
+  id: '/products/nosql',
+  path: '/products/nosql',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProductsPostgresRoute = ProductsPostgresRouteImport.update({
@@ -826,6 +832,7 @@ export interface FileRoutesByFullPath {
   '/products/agents': typeof ProductsAgentsRoute
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/nosql': typeof ProductsNosqlRoute
   '/products/postgres': typeof ProductsPostgresRoute
   '/products/previews': typeof ProductsPreviewsRoute
   '/products/queues': typeof ProductsQueuesRoute
@@ -955,6 +962,7 @@ export interface FileRoutesByTo {
   '/products/agents': typeof ProductsAgentsRoute
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/nosql': typeof ProductsNosqlRoute
   '/products/postgres': typeof ProductsPostgresRoute
   '/products/previews': typeof ProductsPreviewsRoute
   '/products/queues': typeof ProductsQueuesRoute
@@ -1086,6 +1094,7 @@ export interface FileRoutesById {
   '/products/agents': typeof ProductsAgentsRoute
   '/products/apps': typeof ProductsAppsRoute
   '/products/code': typeof ProductsCodeRoute
+  '/products/nosql': typeof ProductsNosqlRoute
   '/products/postgres': typeof ProductsPostgresRoute
   '/products/previews': typeof ProductsPreviewsRoute
   '/products/queues': typeof ProductsQueuesRoute
@@ -1218,6 +1227,7 @@ export interface FileRouteTypes {
     | '/products/agents'
     | '/products/apps'
     | '/products/code'
+    | '/products/nosql'
     | '/products/postgres'
     | '/products/previews'
     | '/products/queues'
@@ -1347,6 +1357,7 @@ export interface FileRouteTypes {
     | '/products/agents'
     | '/products/apps'
     | '/products/code'
+    | '/products/nosql'
     | '/products/postgres'
     | '/products/previews'
     | '/products/queues'
@@ -1477,6 +1488,7 @@ export interface FileRouteTypes {
     | '/products/agents'
     | '/products/apps'
     | '/products/code'
+    | '/products/nosql'
     | '/products/postgres'
     | '/products/previews'
     | '/products/queues'
@@ -1608,6 +1620,7 @@ export interface RootRouteChildren {
   ProductsAgentsRoute: typeof ProductsAgentsRoute
   ProductsAppsRoute: typeof ProductsAppsRoute
   ProductsCodeRoute: typeof ProductsCodeRoute
+  ProductsNosqlRoute: typeof ProductsNosqlRoute
   ProductsPostgresRoute: typeof ProductsPostgresRoute
   ProductsPreviewsRoute: typeof ProductsPreviewsRoute
   ProductsQueuesRoute: typeof ProductsQueuesRoute
@@ -1884,6 +1897,13 @@ declare module '@tanstack/react-router' {
       path: '/products/code'
       fullPath: '/products/code'
       preLoaderRoute: typeof ProductsCodeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/products/nosql': {
+      id: '/products/nosql'
+      path: '/products/nosql'
+      fullPath: '/products/nosql'
+      preLoaderRoute: typeof ProductsNosqlRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/products/postgres': {
@@ -2713,6 +2733,7 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsAgentsRoute: ProductsAgentsRoute,
   ProductsAppsRoute: ProductsAppsRoute,
   ProductsCodeRoute: ProductsCodeRoute,
+  ProductsNosqlRoute: ProductsNosqlRoute,
   ProductsPostgresRoute: ProductsPostgresRoute,
   ProductsPreviewsRoute: ProductsPreviewsRoute,
   ProductsQueuesRoute: ProductsQueuesRoute,

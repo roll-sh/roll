@@ -214,17 +214,17 @@ export const PRODUCTS: Product[] = [
     group: "data",
     icon: Rows3,
     compat: "ScyllaDB 2026.3, Cassandra 5.0, DynamoDB",
-    what: "A wide-column database for huge, fast tables.",
+    what: "A database for tables with millions of rows.",
     insteadOf: "Cassandra, ScyllaDB, DynamoDB",
     connect: "cqlsh, any CQL driver, the DynamoDB SDKs",
-    headline: "Your CQL driver, or the DynamoDB SDK.",
-    tagline: "Cassandra and ScyllaDB behaviour, with instant branches.",
-    blurb: "Pick a dialect per database: ScyllaDB or Cassandra over CQL v3 to v5, and the DynamoDB API through Alternator.",
+    headline: "It works like the one you know.",
+    tagline: "A table that never ends.",
+    blurb: "For the things you have millions of: messages, clicks, readings. It works like Cassandra or ScyllaDB, takes the DynamoDB SDKs too, and sleeps when nobody is connected.",
+    // docs/nosql/architecture.md and preview-environments.md.
     features: [
-      { icon: BadgeCheck, title: "Conformant", body: "All 2,009 of ScyllaDB's cqlpy tests that pass on ScyllaDB pass on roll, and all 1,253 Alternator tests." },
-      { icon: GitBranch, title: "Instant branches", body: "A branch is one manifest write. Reset it, restore it in place, or mask its data for a preview." },
-      { icon: Import, title: "Live import", body: "Import from a running Cassandra or ScyllaDB cluster, or from SSTable backups." },
-      { icon: Moon, title: "Scale to zero", body: "A database loads on its first request: 20 to 44 ms to the first row, against ScyllaDB's seconds to start." },
+      { icon: Rows3, title: "Kept by key", body: "Rows with the same key lie together, so asking by the key opens only those." },
+      { icon: Import, title: "Bring what you have", body: "Copy the data of a running Cassandra or ScyllaDB over with one command, once or every day." },
+      { icon: Moon, title: "Sleeps when idle", body: "Five minutes after the last connection closes. The next one wakes it." },
     ],
     scenes: [
       {
@@ -240,13 +240,9 @@ export const PRODUCTS: Product[] = [
       },
     ],
     dashboard: "/dashboard",
-    facts: [
-      { value: "84k", label: "lightweight transactions a second", against: { name: "ScyllaDB", value: "10k", ours: 84.5, theirs: 10.1 } },
-      { value: "119k", label: "point reads a second", against: { name: "ScyllaDB", value: "122k", ours: 119.7, theirs: 121.9 } },
-      { value: "20 ms", label: "cold start to the first row" },
-    ],
-    factsNote: "One machine, two CPUs for each, local storage (docs/benchmarks/nosql.md). Not a cluster claim.",
-    visual: "branch",
+    // Not one of the products people are members of (`MEMBER_PRODUCTS`, crates/roll-auth/src/roles.rs), so
+    // only roll's own admins can make one there: delete this line once everyone can.
+    status: "You can’t make a NoSQL database on roll.sh yet: only we can for now.",
   },
   {
     slug: "search",
