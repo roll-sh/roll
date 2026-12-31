@@ -1,0 +1,286 @@
+> CREATE TABLE a365ne_o(k int)
+-- CREATE TABLE
+
+> INSERT INTO a365ne_o VALUES (0), (0), (1), (4)
+-- INSERT 0 4
+
+> CREATE TABLE a365ne_l(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365ne_l VALUES (1,0),(2,3),(1,0),(3,0),(2,NULL),(0,1),(3,0),(6,3),(5,2),(2,3),(5,2),(6,2),(3,2),(2,NULL),(4,3),(3,1),(2,3),(5,0),(1,1),(3,1)
+-- INSERT 0 20
+
+> CREATE TABLE a365ne_m AS SELECT * FROM a365ne_l WHERE k <> 1
+-- SELECT 17
+
+> ANALYZE a365ne_o, a365ne_l, a365ne_m
+-- ANALYZE
+
+> CREATE VIEW a365ne_w AS SELECT k, v FROM a365ne_l x WHERE EXISTS (SELECT FROM a365ne_l y WHERE x.k = y.k)
+-- CREATE VIEW
+
+> CREATE VIEW a365ne_i AS SELECT k, v FROM a365ne_l x WHERE k IN (SELECT k FROM a365ne_l)
+-- CREATE VIEW
+
+> CREATE VIEW a365ne_n AS SELECT k, v FROM a365ne_l x WHERE NOT EXISTS (SELECT FROM a365ne_m y WHERE x.k = y.k)
+-- CREATE VIEW
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_l a JOIN a365ne_w b ON a.k = b.k WHERE o.k = a.k AND coalesce(b.v, 5) > 3)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Right Anti Join
+        Hash Cond: (a.k = o.k)
+        ->  Hash Join
+              Hash Cond: (a.k = x.k)
+              ->  Seq Scan on a365ne_l a
+              ->  Hash
+                    ->  Hash Join
+                          Hash Cond: (x.k = y.k)
+                          ->  Seq Scan on a365ne_l x
+                                Filter: (COALESCE(v, 5) > 3)
+                          ->  Hash
+                                ->  HashAggregate
+                                      Group Key: y.k
+                                      ->  Seq Scan on a365ne_l y
+        ->  Hash
+              ->  Seq Scan on a365ne_o o
+-- EXPLAIN
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_l a JOIN a365ne_w b ON a.k = b.k WHERE o.k = a.k AND coalesce(b.v, 5) > 3) ORDER BY k
+k:int4
+0
+0
+1
+4
+-- SELECT 4
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_w b JOIN a365ne_l a ON a.k = b.k WHERE o.k = a.k AND coalesce(b.v, 5) > 3) ORDER BY k
+k:int4
+0
+0
+1
+4
+-- SELECT 4
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_w b, a365ne_l a WHERE a.k = b.k AND o.k = a.k AND b.v IS NULL) ORDER BY k
+k:int4
+0
+0
+1
+4
+-- SELECT 4
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_l a JOIN a365ne_i b ON a.k = b.k WHERE o.k = a.k AND coalesce(b.v, 5) > 3) ORDER BY k
+k:int4
+0
+0
+1
+4
+-- SELECT 4
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_l a JOIN a365ne_w b ON a.k = b.k WHERE o.k = b.k AND coalesce(b.v, 5) > 3) ORDER BY k
+k:int4
+0
+0
+1
+4
+-- SELECT 4
+
+> SELECT k, v FROM a365ne_l o WHERE NOT EXISTS (SELECT FROM a365ne_m a JOIN a365ne_w b ON a.k = b.k AND a.v = b.v WHERE o.k = a.k AND o.v = a.v) ORDER BY k, v
+k:int4 | v:int4
+1 | 0
+1 | 0
+1 | 1
+2 | NULL
+2 | NULL
+-- SELECT 5
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_w a JOIN a365ne_i b ON a.k = b.k WHERE o.k = a.k AND b.v = 3) ORDER BY k
+k:int4
+0
+0
+1
+-- SELECT 3
+
+> SELECT k FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_n a JOIN a365ne_w b ON a.k = b.k WHERE o.k = a.k) ORDER BY k
+k:int4
+0
+0
+4
+-- SELECT 3
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a365ne_o o WHERE NOT EXISTS (SELECT FROM a365ne_l a JOIN a365ne_w b ON a.k = b.k WHERE o.k = a.k AND b.v = 3) RETURNING k
+k:int4
+0
+0
+1
+-- DELETE 3
+
+> SELECT k FROM a365ne_o ORDER BY k
+k:int4
+4
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE TABLE a365ne_p(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365ne_p SELECT a, b FROM generate_series(0, 3) a, generate_series(0, 3) b
+-- INSERT 0 16
+
+> INSERT INTO a365ne_p VALUES (NULL, 1), (1, NULL)
+-- INSERT 0 2
+
+> CREATE TABLE a365ne_a(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365ne_a VALUES (1, 1), (2, 2), (7, 7), (NULL, 3)
+-- INSERT 0 4
+
+> CREATE TABLE a365ne_b(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365ne_b VALUES (1, 1), (2, 3), (4, 4), (NULL, 2)
+-- INSERT 0 4
+
+> CREATE TABLE a365ne_c(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365ne_c VALUES (1, 1), (2, 2), (3, 4), (4, 1), (NULL, 5)
+-- INSERT 0 5
+
+> CREATE VIEW a365ne_wa AS SELECT k, v FROM a365ne_a x WHERE EXISTS (SELECT FROM a365ne_a y WHERE x.k = y.k)
+-- CREATE VIEW
+
+> ANALYZE a365ne_p, a365ne_a, a365ne_b, a365ne_c
+-- ANALYZE
+
+> SELECT k, v FROM a365ne_p o WHERE NOT EXISTS (SELECT FROM a365ne_wa a LEFT JOIN (a365ne_b b JOIN a365ne_c c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v) ORDER BY 1, 2
+k:int4 | v:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+1 | 0
+1 | 3
+1 | NULL
+2 | 0
+2 | 1
+2 | 3
+3 | 0
+3 | 1
+3 | 2
+3 | 3
+NULL | 1
+-- SELECT 15
+
+> SELECT k, v FROM a365ne_p o WHERE NOT EXISTS (SELECT FROM (a365ne_b b JOIN a365ne_c c ON coalesce(b.k, 1) = coalesce(c.k, 2)) RIGHT JOIN a365ne_wa a ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v) ORDER BY 1, 2
+k:int4 | v:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+1 | 0
+1 | 3
+1 | NULL
+2 | 0
+2 | 1
+2 | 3
+3 | 0
+3 | 1
+3 | 2
+3 | 3
+NULL | 1
+-- SELECT 15
+
+> SELECT k, v FROM a365ne_p o WHERE NOT EXISTS (SELECT FROM (a365ne_a a LEFT JOIN (a365ne_b b JOIN a365ne_c c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k) JOIN a365ne_p d ON d.k = a.v AND d.v = 1 WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v) ORDER BY 1, 2
+k:int4 | v:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+1 | 0
+1 | 3
+1 | NULL
+2 | 0
+2 | 1
+2 | 3
+3 | 0
+3 | 1
+3 | 2
+3 | 3
+NULL | 1
+-- SELECT 15
+
+> SELECT k, v FROM a365ne_p o WHERE NOT EXISTS (SELECT FROM a365ne_wa a FULL JOIN (a365ne_b b JOIN a365ne_c c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v) ORDER BY 1, 2
+k:int4 | v:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+1 | 0
+1 | 3
+1 | NULL
+2 | 0
+2 | 1
+2 | 3
+3 | 0
+3 | 1
+3 | 2
+3 | 3
+NULL | 1
+-- SELECT 15
+
+> SELECT k, v FROM a365ne_p o WHERE NOT EXISTS (SELECT FROM a365ne_wa a LEFT JOIN (a365ne_b b JOIN a365ne_c c ON b.k = c.k) ON a.k = b.k WHERE b.k = o.k AND c.k = o.v) ORDER BY 1, 2
+k:int4 | v:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+1 | 0
+1 | 2
+1 | 3
+1 | NULL
+2 | 0
+2 | 1
+2 | 3
+3 | 0
+3 | 1
+3 | 2
+3 | 3
+NULL | 1
+-- SELECT 16
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a365ne_p o WHERE NOT EXISTS (SELECT FROM a365ne_wa a LEFT JOIN (a365ne_b b JOIN a365ne_c c ON coalesce(b.k, 1) = coalesce(c.k, 2)) ON a.k = b.k WHERE coalesce(b.k, 1) = o.k AND coalesce(c.k, 2) = o.v)
+-- DELETE 15
+
+> SELECT * FROM a365ne_p ORDER BY 1, 2
+k:int4 | v:int4
+1 | 1
+1 | 2
+2 | 2
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP VIEW a365ne_wa
+-- DROP VIEW
+
+> DROP TABLE a365ne_p, a365ne_a, a365ne_b, a365ne_c
+-- DROP TABLE
+
+> DROP VIEW a365ne_w, a365ne_i, a365ne_n
+-- DROP VIEW
+
+> DROP TABLE a365ne_o, a365ne_l, a365ne_m
+-- DROP TABLE
+
