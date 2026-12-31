@@ -531,6 +531,9 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
 - **Inbound** (webhooks):
   - Verified with `X-Hub-Signature-256` and deduplicated by `X-GitHub-Delivery`. A failed
     delivery can be redelivered.
+  - A delivery is at most 25 MiB and has 15 seconds to arrive. It's read as the node has room for
+    it (`intake.rs`, other hosts' too): one that finds none in that time gets a 503, and comes
+    again as below. Those of up to 1 MiB don't wait for longer ones.
   - Pushes to other branches update the branch and open or revise its change. Deleting a
     branch closes its change, unless a PR owns it. Tags follow GitHub's.
   - PRs become changes. A same-repo PR adopts its branch's change. A PR into another branch

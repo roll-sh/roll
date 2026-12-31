@@ -58,6 +58,12 @@ jobs:
             *) base= ;;
           esac
           if [ -n "$base" ] && git diff --name-only --no-renames "$base" HEAD > /tmp/changed; then :; else EVENT=all; : > /tmp/changed; fi
+          # Changed lines that make routes, or put something in front of them (scripts/ci-changed.sh, `gate`).
+          if [ "$EVENT" = merge_group ]; then
+            routes() { git diff --name-only --no-renames -G"\.($1)\(" "$base" HEAD -- "$2" | sed 's/^/routes:/'; }
+            { routes 'route|route_layer|nest|nest_service' 'crates/*/src/*.rs'; routes 'merge|layer|fallback|gate|cors' 'crates/rolld/src/*.rs'; } > /tmp/routes
+            cat /tmp/routes >> /tmp/changed
+          fi
           head -50 /tmp/changed
           echo "base=$base" >> "$GITHUB_OUTPUT"
           scripts/ci-changed.sh "$EVENT" < /tmp/changed | tee -a "$GITHUB_OUTPUT"
@@ -138,8 +144,9 @@ jobs:
     if: needs.basics.outputs.server != '[]'
     runs-on: ubuntu-latest
     # Warm, about 8 minutes when code-control changed (rolld) and 2 to 4 otherwise. A cold cache
-    # (a new Rust, a changed cargo command, a cache GitHub dropped) builds everything: up to 21.
-    timeout-minutes: 30
+    # (a new Rust, a changed cargo command, a cache GitHub dropped) builds everything: up to 23.
+    # rolld's auth suite, where a change needs it, is 5 more.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -190,6 +197,8 @@ jobs:
           restore-keys: ${{ steps.units.outputs.prefix }}
       - run: scripts/ci-workspace-cache.sh restore
       - run: cargo ${{ matrix.cargo }}
+      - if: matrix.then
+        run: cargo ${{ matrix.then }}
       - if: env.SAVE == 'true' && steps.restore.outputs.cache-hit != 'true'
         run: scripts/ci-workspace-cache.sh keep "${{ matrix.cargo }}"
       - if: env.SAVE == 'true' && steps.restore.outputs.cache-hit != 'true'

@@ -266,7 +266,8 @@ fn java_library() {
 
 /// `java.time` (week fields, locale-dependent text, zone names and rules), `TimeZone`,
 /// `Calendar` and the `java.text` date formats, `java.util.Locale` (`time*.json`,
-/// `legacy_dates.json`, `locale.json`).
+/// `legacy_dates.json`, `locale.json`). A calendar starts from today, so a case that sets its month
+/// sets the day first: the 31st of a month with 30 days is the next month's 1st.
 #[test]
 fn time_and_locales() {
     check(&["time.json", "time2.json", "time3.json", "legacy_dates.json", "locale.json"]);

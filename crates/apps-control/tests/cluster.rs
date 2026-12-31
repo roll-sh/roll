@@ -1420,3 +1420,114 @@ async fn a_key_the_link_took_stays_though_the_write_failed_unlink_nobody() {
     let (st, l) = call(&n.api, "PUT", &path, Some(json!({ "indices": ["a"], "access": "read" }))).await;
     assert_eq!((st, keys.alive()), (StatusCode::OK, vec!["key-2".to_string()]), "{l}");
 }
+
+/// Buckets and search clusters that give each drain a key of its own, and may be away when one is to be ended.
+#[derive(Default)]
+struct DrainKeys {
+    made: std::sync::atomic::AtomicUsize,
+    alive: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+    away: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Resources for DrainKeys {
+    async fn link_vars(&self, _: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let at = "http://127.0.0.1:9";
+        Ok(vec![("S3_BUCKET".into(), r#ref.into()), ("AWS_ENDPOINT_URL".into(), at.into()), ("ELASTICSEARCH_URL".into(), at.into())])
+    }
+    async fn link(&self, _: apps_control::model::LinkKind, _: &str, _: &str, _: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
+        let key = format!("key-{}", self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        self.alive.lock().insert(key.clone());
+        Ok(Some(apps_control::integrations::Minted { vars: vec![("AWS_ACCESS_KEY_ID".into(), key.clone()), ("AWS_SECRET_ACCESS_KEY".into(), "s".into()), ("ELASTICSEARCH_API_KEY".into(), "k".into())], kept: key }))
+    }
+    async fn log_stream(&self, _: &str, _: &str, _: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn metric_stream(&self, _: &str, _: &str, _: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn unlink(&self, _: apps_control::model::LinkKind, _: &str, kept: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.away.load(std::sync::atomic::Ordering::SeqCst), "the product is away");
+        self.alive.lock().remove(kept);
+        Ok(())
+    }
+}
+
+/// A drain that can't be kept, while its bucket's product is away: the key made for it ends once that is back. A drain's own
+/// key stays for as long as the drain is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_no_drain_got_ends_and_a_drains_own_stays() {
+    const HOUR: i64 = 3_600_000;
+    let keys = Arc::new(DrainKeys::default());
+    let mut f = fleet_on(0, None).await;
+    f.resources = Some(keys.clone());
+    f.join("n0").await;
+    f.ws.place(roll_workspace::Scope::All, &f.project, roll_workspace::Kind::Bucket, "logs", 0.0, 0.0).unwrap();
+    let n = &f.nodes[0];
+    let alive = || keys.alive.lock().iter().cloned().collect::<Vec<_>>();
+    let drains = format!("/v1/apps/projects/{}/drains", f.project);
+    let ddl = |sql: &str| f.db.write(|c| c.execute_batch(sql)).unwrap();
+    ddl("CREATE TRIGGER none_kept BEFORE INSERT ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    keys.away.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, e) = call(&n.api, "POST", &drains, Some(json!({ "bucket": "logs" }))).await;
+    assert!(st.is_server_error() && alive() == ["key-0"], "{st} {e}");
+    keys.away.store(false, std::sync::atomic::Ordering::SeqCst);
+    let now = code_sql::now_ms();
+    n.apps.retired_drain_keys_pass(now + HOUR).await;
+    assert!(alive().is_empty(), "{:?}", alive());
+
+    ddl("DROP TRIGGER none_kept");
+    let (st, d) = call(&n.api, "POST", &drains, Some(json!({ "bucket": "logs" }))).await;
+    assert!(st.is_success(), "{d}");
+    n.apps.retired_drain_keys_pass(now + 2 * HOUR).await;
+    assert_eq!(alive(), ["key-1"], "the drain has it");
+    assert!(call(&n.api, "DELETE", &format!("{drains}/{}", d["id"].as_str().unwrap()), None).await.0.is_success());
+    assert!(alive().is_empty());
+}
+
+/// The same for a search cluster's, which come two ways: with a new drain, and in place of a drain's own when that gets a metrics
+/// stream. The one it had ends then, and the one nobody got ends too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_drains_keys_end_when_no_drain_has_them() {
+    const HOUR: i64 = 3_600_000;
+    let keys = Arc::new(DrainKeys::default());
+    let mut f = fleet_on(0, None).await;
+    f.resources = Some(keys.clone());
+    f.join("n0").await;
+    f.ws.place(roll_workspace::Scope::All, &f.project, roll_workspace::Kind::Search, "logs", 0.0, 0.0).unwrap();
+    let n = &f.nodes[0];
+    let alive = || keys.alive.lock().iter().cloned().collect::<Vec<_>>();
+    let away = |on: bool| keys.away.store(on, std::sync::atomic::Ordering::SeqCst);
+    let drains = format!("/v1/apps/projects/{}/drains", f.project);
+    let ddl = |sql: &str| f.db.write(|c| c.execute_batch(sql)).unwrap();
+    let now = code_sql::now_ms();
+
+    // A drain that can't be kept.
+    ddl("CREATE TRIGGER none_kept BEFORE INSERT ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    away(true);
+    let (st, e) = call(&n.api, "POST", &drains, Some(json!({ "search": "logs", "metrics": false }))).await;
+    assert!(st.is_server_error() && alive() == ["key-0"], "{st} {e}");
+    away(false);
+    n.apps.retired_drain_keys_pass(now + HOUR).await;
+    assert!(alive().is_empty(), "{:?}", alive());
+    ddl("DROP TRIGGER none_kept");
+    let (st, d) = call(&n.api, "POST", &drains, Some(json!({ "search": "logs", "metrics": false }))).await;
+    assert!(st.is_success(), "{d}");
+    let drain = format!("{drains}/{}", d["id"].as_str().unwrap());
+
+    // One that can't be given its new key keeps the one it has.
+    ddl("CREATE TRIGGER none_changed BEFORE UPDATE OF metrics_stream ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    away(true);
+    let (st, e) = call(&n.api, "PATCH", &drain, Some(json!({ "metrics": true }))).await;
+    assert!(st.is_server_error() && alive() == ["key-1", "key-2"], "{st} {e} {:?}", alive());
+    away(false);
+    n.apps.retired_drain_keys_pass(now + 2 * HOUR).await;
+    assert_eq!(alive(), ["key-1"], "the drain has it still");
+    ddl("DROP TRIGGER none_changed");
+    let (st, e) = call(&n.api, "PATCH", &drain, Some(json!({ "metrics": true }))).await;
+    assert!(st.is_success(), "{e}");
+    n.apps.retired_drain_keys_pass(now + 3 * HOUR).await;
+    assert_eq!(alive(), ["key-3"], "the new one, and not the one before");
+    assert!(call(&n.api, "DELETE", &drain, None).await.0.is_success());
+    assert!(alive().is_empty(), "{:?}", alive());
+}

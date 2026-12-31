@@ -41,7 +41,7 @@ mod away;
 mod value;
 
 pub use away::{Patience, away_so_far, set_patience};
-pub use pg::{ConnectionLimit, Turns, blocking, ends_alone, in_recovery, in_turn, limit_connections, lock, pg_config, read_only_server, set_each, started, starting};
+pub use pg::{ConnectionLimit, Opened, Turns, blocking, ends_alone, in_recovery, in_turn, limit_connections, lock, opened_so_far, pg_config, read_only_server, set_each, started, starting};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 
@@ -74,6 +74,10 @@ pub enum Error {
     /// to the home.
     #[error("this database is a read-only replica: {0}")]
     ReadOnly(String),
+    /// A value that the database can't hold, whoever sends it: what's wrong with it, in words for whoever did. Nothing was
+    /// written, and trying again changes nothing ([`Error::callers_mistake`]).
+    #[error("{0}")]
+    Unfit(&'static str),
     #[error("{0}")]
     Other(String),
 }
@@ -83,6 +87,12 @@ impl Error {
     /// [`Error::CommitUnknown`] they look first.)
     pub fn is_unavailable(&self) -> bool {
         matches!(self, Error::Unavailable(_) | Error::PoolTimeout(_))
+    }
+
+    /// The caller sent something that can't be stored, nor looked for: a 400 with these words. (Only Postgres
+    /// refuses it: SQLite's text can hold a NUL.) A lookup by what a caller sent may take it for unknown ([`OptionalExtension::known`]).
+    pub fn callers_mistake(&self) -> Option<&'static str> {
+        if let Error::Unfit(why) = self { Some(why) } else { None }
     }
 
     /// The SQLSTATE (Postgres) of a database error.
@@ -123,7 +133,7 @@ impl Error {
         match self {
             Error::Postgres(_) => self.code().is_some_and(|c| !["08", "40", "53", "57", "58"].iter().any(|class| c.starts_with(class))),
             Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => e.code == rusqlite::ErrorCode::ConstraintViolation || e.code == rusqlite::ErrorCode::Unknown,
-            Error::Sqlite(_) | Error::NoRows | Error::Conversion(_) | Error::Other(_) => true,
+            Error::Sqlite(_) | Error::NoRows | Error::Conversion(_) | Error::Unfit(_) | Error::Other(_) => true,
             Error::CommitUnknown(_) | Error::PoolTimeout(_) | Error::Unavailable(_) | Error::ReadOnly(_) => false,
         }
     }
@@ -135,6 +145,7 @@ impl Error {
             Error::PoolTimeout(d) => Error::PoolTimeout(*d),
             Error::Unavailable(s) => Error::Unavailable(s.clone()),
             Error::ReadOnly(s) => Error::ReadOnly(s.clone()),
+            Error::Unfit(why) => Error::Unfit(why),
             e => Error::Other(e.to_string()),
         }
     }
@@ -145,9 +156,17 @@ pub fn unavailable(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<Error>().is_some_and(Error::is_unavailable))
 }
 
+/// The same of [`Error::callers_mistake`].
+pub fn callers_mistake(e: &anyhow::Error) -> Option<&'static str> {
+    e.chain().find_map(|c| c.downcast_ref::<Error>()?.callers_mistake())
+}
+
 /// `query_row(…).optional()`: no row is `None`, not an error.
 pub trait OptionalExtension<T> {
     fn optional(self) -> Result<Option<T>>;
+    /// The same of a lookup by an id that somebody without a credential sent: one that no id can be is unknown like any other,
+    /// and gets the same answer. Not inside a [`Db::write`], which has failed by then: of its answer.
+    fn known(self) -> Result<Option<T>>;
 }
 
 impl<T> OptionalExtension<T> for Result<T> {
@@ -156,6 +175,13 @@ impl<T> OptionalExtension<T> for Result<T> {
             Ok(v) => Ok(Some(v)),
             Err(Error::NoRows) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    fn known(self) -> Result<Option<T>> {
+        match self.optional() {
+            Err(Error::Unfit(_)) => Ok(None),
+            r => r,
         }
     }
 }

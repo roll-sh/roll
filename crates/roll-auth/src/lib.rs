@@ -1019,6 +1019,11 @@ impl Gate {
             .map_or(Access::Operator, |r| r.access)
     }
 
+    /// The client's address, as [`check`] reads it.
+    pub fn address(&self, req: &Request) -> Option<std::net::IpAddr> {
+        req.extensions().get::<ClientIp>().map(|ip| ip.0).or_else(|| self.client_ip.get().and_then(|f| f(req)))
+    }
+
     /// Whether requests are checked at all (there is a token).
     pub fn enforcing(&self) -> bool {
         self.token.is_some()

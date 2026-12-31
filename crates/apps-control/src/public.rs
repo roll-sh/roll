@@ -2780,6 +2780,9 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         Err(WakeError::Paused) => return by("paused", page(StatusCode::SERVICE_UNAVAILABLE, "Paused", "This service is paused. Its owner can resume it.")),
         Err(e) => {
             live.log.stream(crate::logs::Stream::System).line(format!("a request couldn't wake the service: {e}"));
+            if live.waits_for_a_reading() {
+                return by("wake", retry_soon(page(StatusCode::SERVICE_UNAVAILABLE, "Not available right now", "Something this service needs to start can't be reached. Try again in a moment.")));
+            }
             return by("wake", page(StatusCode::SERVICE_UNAVAILABLE, "Starting up", "The service is waking up or failing to start. Try again in a few seconds."));
         }
     };

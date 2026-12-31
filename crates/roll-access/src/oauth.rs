@@ -108,7 +108,7 @@ async fn server_metadata(State(a): S) -> Json<Value> {
 /// private-use scheme (`cursor://…`); never a scheme a browser runs (`javascript:`, `data:`).
 pub fn redirect_ok(uri: &str) -> bool {
     let Ok(u) = url::Url::parse(uri) else { return false };
-    if u.fragment().is_some() || uri.len() > 2000 {
+    if u.fragment().is_some() || uri.len() > 2000 || uri.chars().any(char::is_control) {
         return false;
     }
     match u.scheme() {
@@ -203,7 +203,7 @@ fn checked(r: &Registration) -> Result<Registered, Box<Response>> {
     // most 64 (what a token's name may be).
     let cleaned: String = r.client_name.as_deref().unwrap_or("").chars().filter(|c| shown(*c)).take(64).collect();
     let name = if cleaned.trim().is_empty() { "MCP client".to_string() } else { cleaned.trim().to_string() };
-    let uri = r.client_uri.clone().filter(|u| u.starts_with("https://") && u.len() <= 500);
+    let uri = r.client_uri.clone().filter(|u| u.starts_with("https://") && u.len() <= 500 && !u.chars().any(char::is_control));
     Ok(Registered { name, uri, uris: r.redirect_uris.clone(), software_id: software(r.software_id.as_deref()), software_version: software(r.software_version.as_deref()), device_only })
 }
 
@@ -247,6 +247,12 @@ fn reg_error(code: &'static str, desc: &str) -> Response {
 
 /// Registrations from one network (/24, /48) a minute at most, on a node: registration is open.
 const REGISTER_PER_MINUTE: u32 = 20;
+
+/// A form's parameter that no value of roll's can be is a malformed request (RFC 6749 5.2), whatever it names.
+fn malformed(f: &HashMap<String, String>) -> Option<Response> {
+    let nul = f.values().any(|v| v.contains('\0'));
+    nul.then(|| Error::OAuth("invalid_request", "a parameter can't contain a NUL character".into()).into_response())
+}
 
 /// RFC 7591: open registration of public clients (PKCE, no secret).
 async fn register(State(a): S, req: axum::extract::Request) -> Response {
@@ -784,6 +790,9 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
     let headers = req.headers().clone();
     let Ok(body) = axum::body::to_bytes(req.into_body(), 64 << 10).await else { return Error::OAuth("invalid_request", "the request is too large".into()).into_response() };
     let f: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    if let Some(refused) = malformed(&f) {
+        return refused;
+    }
     let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     // RFC 9449: a DPoP proof binds what this request gets to its key (`jkt`). Its `jti` isn't
     // remembered here: a replay gets only tokens bound to the same key, useless without it.
@@ -1026,6 +1035,9 @@ async fn device_authorization(State(a): S, req: axum::extract::Request) -> Respo
     }
     let Ok(body) = axum::body::to_bytes(req.into_body(), 4 << 10).await else { return Error::OAuth("invalid_request", "the request is too large".into()).into_response() };
     let f: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    if let Some(refused) = malformed(&f) {
+        return refused;
+    }
     let Some(client_id) = f.get("client_id").filter(|c| !c.trim().is_empty()).cloned() else { return Error::OAuth("invalid_request", "client_id is required".into()).into_response() };
     // A scope is a hint for the page's preset: words only.
     let scope = f.get("scope").filter(|s| s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | ':'))).cloned();

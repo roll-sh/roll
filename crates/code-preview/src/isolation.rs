@@ -440,6 +440,13 @@ pub trait Isolation: Send + Sync {
     /// Stop and remove what this node made for the job, leaving what another node runs under
     /// the same name (a preview whose repo moved: its new owner may already run one).
     async fn release(&self, name: &str);
+    /// What runs under this name and isn't this node's ([`Isolation::release`] leaves it), each
+    /// for [`Isolation::end`]; nothing where nodes don't see each other's jobs.
+    async fn others(&self, _name: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Stop one of [`Isolation::others`]; nothing if it has stopped.
+    async fn end(&self, _id: &str) {}
     /// Remove what a previous process of this node left of one kind.
     async fn remove_leftovers(&self, kind: Kind);
     /// A data URL (Postgres, Redis) as the job's container reaches it.

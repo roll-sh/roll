@@ -146,7 +146,7 @@ pub fn parse_age(s: &str) -> Option<u64> {
         "s" => 1000,
         _ => return None,
     };
-    Some(n * ms)
+    Some(n.saturating_mul(ms))
 }
 
 /// The queue type a declaration asks for (falling back to the vhost default).
@@ -346,5 +346,6 @@ mod tests {
         }
         assert!(QueueConfig::resolve(QueueType::Classic, &own(Some(-1)), "q", "/", None, None).is_err());
         assert_eq!(parse_age("7D"), Some(7 * 86_400_000));
+        assert_eq!(parse_age("213503982335D"), Some(u64::MAX), "more than there is");
     }
 }

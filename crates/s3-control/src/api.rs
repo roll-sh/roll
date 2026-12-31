@@ -277,6 +277,11 @@ struct DeleteQuery {
     object_lambda: String,
 }
 
+/// Names with commas between them.
+pub(crate) fn names(s: &str) -> Vec<String> {
+    s.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()
+}
+
 /// Whether the request may list the product's keys, as `GET /v1/storage/keys` is decided: a grant for some buckets may not.
 fn lists_keys(ext: &axum::http::Extensions) -> bool {
     use roll_auth::scope::{Action, Outcome, Target};
@@ -289,7 +294,6 @@ async fn delete_bucket(State(c): State<AppState>, Acct(a): Acct, ext: axum::http
     if q.force && c.mfa_delete(&name)? {
         return Err(ControlError::Conflict(format!("bucket {name} has MFA Delete on: its versions can only be deleted through the S3 API with x-amz-mfa")));
     }
-    let names = |s: &str| s.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect::<Vec<_>>();
     let object_lambda = names(&q.object_lambda);
     let with: Vec<_> = names(&q.access_points).into_iter().map(|name| s3_store::Attached { name, object_lambda: object_lambda.clone() }).collect();
     let went = c.store.delete_bucket_with(&name, q.force, &with).await?;

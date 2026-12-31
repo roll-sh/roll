@@ -9,6 +9,7 @@
 use crate::logs::LogLine;
 use crate::model::{By, Trigger};
 use crate::audit::Pending;
+use roll_auth::stay;
 use roll_uploads::Sent;
 use crate::{Apps, Audit, Error, lease_key};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -36,6 +37,7 @@ impl IntoResponse for Error {
             Error::Refused(crate::Code::RegionUnavailable, _) => StatusCode::BAD_REQUEST,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Error::SignedOut(_) => StatusCode::UNAUTHORIZED,
             Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) | Error::ApprovalRequired(..) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) | Error::Full(..) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
@@ -48,6 +50,7 @@ impl IntoResponse for Error {
         let mut body = json!({ "error": self.to_string() });
         match &self {
             Error::Refused(code, _) => body["code"] = json!(code.as_str()),
+            Error::SignedOut(_) => body["code"] = json!("unauthorized"),
             Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
             Error::NotAPerson(_) => body["code"] = json!(roll_auth::person_only::CODE),
             Error::ApprovalRequired(a) => {
@@ -66,6 +69,17 @@ impl IntoResponse for Error {
             r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from(*secs));
         }
         r
+    }
+}
+
+impl From<roll_auth::stay::Refused> for Error {
+    fn from(why: roll_auth::stay::Refused) -> Error {
+        use roll_auth::stay::Refused;
+        match why {
+            Refused::Gone => Error::SignedOut(why.to_string()),
+            Refused::NotThis => Error::Forbidden(why.to_string()),
+            Refused::Unsure => Error::Unavailable(why.to_string()),
+        }
     }
 }
 
@@ -1551,7 +1565,7 @@ fn with_override(mut b: Value, headers: &HeaderMap) -> crate::Result<Value> {
 const DEPLOY_JSON: usize = 64 << 10;
 
 /// JSON (`NewDeploy`), or a gzipped tar of the tree (`roll up`).
-async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, req: Request) -> R {
+async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, mut ext: Extensions, headers: HeaderMap, req: Request) -> R {
     let actor = actor(&ext);
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Code from outside the service's own source (a tree or an image uploaded, an image the caller
@@ -1585,7 +1599,9 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     let upload = match upload {
         Some(sent) => {
             let stored = apps.store_upload(&id, sent, ct.starts_with("application/x-docker-image")).await?;
-            // That may have taken minutes.
+            // That may have taken minutes: whether they still may is asked anew, and nothing is
+            // written before.
+            stay::still(&mut ext).await?;
             may_bring_code(&apps, &ext, &id, &env).await?;
             Some(stored)
         }
@@ -3149,12 +3165,13 @@ async fn read_files(State(apps): S, Path((id, env)): Path<(String, String)>, Que
 }
 
 /// `PUT …/files?path=` (a tar): its files written under the path in an instance.
-async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FilesQuery>, ext: Extensions, req: Request) -> R {
+async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FilesQuery>, mut ext: Extensions, req: Request) -> R {
     let sent = Sent::new(req.into_body());
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let tar = apps.upload_file(&id, sent, crate::shell::FILES_MAX).await?;
     // That may have taken minutes.
+    stay::still(&mut ext).await?;
     need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, tar).await?;
@@ -3511,7 +3528,9 @@ async fn sandbox_get_file(State(apps): S, Path((id, env, sbx)): Path<(String, St
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
 }
 
-async fn sandbox_put_file(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, Query(q): Query<SandboxPath>, ext: Extensions, b: Bytes) -> R {
+async fn sandbox_put_file(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, Query(q): Query<SandboxPath>, mut ext: Extensions, b: Bytes) -> R {
+    // It's small, but nothing says how fast it comes.
+    stay::still(&mut ext).await?;
     need_fresh_on(&ext, &env, "writing a file of a sandbox of production")?;
     let bytes = b.len();
     apps.sandbox_put_file(&id, &env, &sbx, &q.path, b).await?;

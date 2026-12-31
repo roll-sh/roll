@@ -281,7 +281,7 @@ impl Secrets {
             }
             // Workload identities' tokens (revoked next), its placeholders (ended now), the
             // consumers whose interception CAs name its hosts, and its gateways' links.
-            let grants: Vec<String> = c.query("SELECT grant_id FROM identity_logins WHERE project_id = ? AND expires_at > ?", params![project, now], |r| r.get(0))?;
+            let (grants, _) = crate::identities::logins_to_end(c, crate::identities::Of::Project(project), now)?;
             let consumers: Vec<String> = c.query("SELECT DISTINCT consumer FROM placeholders WHERE project_id = ? AND revoked_at IS NULL AND expires_at > ?", params![project, now], |r| r.get(0))?;
             c.execute("UPDATE placeholders SET revoked_at = ? WHERE project_id = ? AND revoked_at IS NULL", params![now, project])?;
             let gateways: Vec<String> = c.query("SELECT id FROM gateways WHERE project_id = ?", [project], |r| r.get(0))?;

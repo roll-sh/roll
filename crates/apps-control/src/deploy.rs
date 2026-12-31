@@ -2886,26 +2886,26 @@ impl Apps {
     /// What a deployment's instances are made from.
     pub async fn template(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
         // Boxed: the futures that wait on it are deep enough already.
-        Box::pin(self.template_as(svc, env, dep, For::Deploy)).await
+        Box::pin(self.template_as(svc, env, dep, For::Deploy, None)).await
     }
 
     /// [`Self::template`] for roll's own move of what's live to the same version
     /// ([`ResolvedVars::check_move`]): without a link's variables where they can't be read, which
     /// it says ([`Template::unread`]).
     async fn template_moved(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
-        Box::pin(self.template_as(svc, env, dep, For::Move)).await
+        Box::pin(self.template_as(svc, env, dep, For::Move, None)).await
     }
 
     /// [`Self::template`] for a deployment's instances already running (a restart, a takeover):
     /// one held for its maker ([`Self::maker_deploys`]) keeps them, made of none of the
     /// environment's variables, and starts no other ([`Template::held`]). One whose variables
     /// can't all be read now keeps them too, and says so ([`Template::unread`]): a server that
-    /// restarts never takes down what was live.
-    pub(crate) async fn template_kept(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
-        Box::pin(self.template_as(svc, env, dep, For::Kept)).await
+    /// restarts never takes down what was live. So does one that nobody answered for `within`.
+    pub(crate) async fn template_kept(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, within: Option<Duration>) -> Result<Template> {
+        Box::pin(self.template_as(svc, env, dep, For::Kept, within)).await
     }
 
-    async fn template_as(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, of: For) -> Result<Template> {
+    async fn template_as(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, of: For, within: Option<Duration>) -> Result<Template> {
         let kept = of == For::Kept;
         let image = dep.image.clone().ok_or_else(|| Error::Internal(format!("{} has no image", dep.id)))?;
         let mut run = dep.run.clone();
@@ -2915,7 +2915,7 @@ impl Apps {
         let mut probe = svc.clone();
         probe.run.port = run.port;
         let cant = |e: Error| crate::live::Unread { why: e.to_string(), starts: false, once: false };
-        let (held, unasked) = match self.maker_deploys(svc, env, dep).await {
+        let (held, unasked) = match in_time(within, "who set its variables", self.maker_deploys(svc, env, dep)).await {
             Ok(()) => (false, None),
             Err(Error::Conflict(_)) if kept => (true, None),
             Err(e) if kept => (false, Some(cant(e))),
@@ -2925,7 +2925,7 @@ impl Apps {
         let before = self.db(|s| s.now()).await?;
         let (resolved, mut unread) = match held || unasked.is_some() {
             true => (ResolvedVars::default(), unasked),
-            false => match self.resolve_vars(&probe, env, &dep.id).await {
+            false => match in_time(within, "its variables", self.resolve_vars(&probe, env, &dep.id)).await {
                 Ok(r) => {
                     match of {
                         For::Deploy => r.check_refs()?,
@@ -3073,9 +3073,9 @@ impl Apps {
             }
         }
         // An image service's registry login, for a runtime that pulls at each start; only the
-        // registry it's for gets it.
+        // registry it's for gets it. Not asked for while nothing starts anyway: it's read with the rest.
         let registry = match &svc.source {
-            Source::Image { .. } => match self.pull_login(&svc.id, &image).await {
+            Source::Image { .. } if unread.as_ref().is_none_or(|u| u.starts) => match in_time(within, "its registry", self.pull_login(&svc.id, &image)).await {
                 Ok(l) => l,
                 Err(e) if kept => {
                     unread = Some(crate::live::Unread { why: format!("the login its image is pulled with: {e}"), starts: false, once: false });
@@ -5091,6 +5091,12 @@ fn build_timeout(own: Option<u32>, node: Duration, log: &LogSink) -> Duration {
 /// links' relays and the project's services (by name and `<name>.<env>.internal`).
 /// Where a closed environment's instances find the interception CA, with the host's roots.
 pub const INTERCEPT_CA: &str = "/etc/roll/intercept-ca.pem";
+
+/// What `f` reads, unless nobody answers for `within`: then it can't be read now.
+async fn in_time<T>(within: Option<Duration>, what: &str, f: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(within) = within else { return f.await };
+    tokio::time::timeout(within, f).await.unwrap_or_else(|_| Err(Error::Unavailable(format!("{what} couldn't be read: no answer within {} s", within.as_secs_f32()))))
+}
 
 /// What a template is made for, which decides what happens when not all of its variables can be
 /// read.

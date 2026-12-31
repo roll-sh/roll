@@ -516,6 +516,44 @@ mod tests {
         woken: Mutex<Vec<(String, Path)>>,
     }
 
+    /// Counts the cancel requests passed on: now, the most at once, and in all.
+    #[derive(Default)]
+    struct Passes(Mutex<[usize; 3]>);
+
+    impl Router for Passes {
+        async fn others(&self) -> Vec<Box<dyn Io>> {
+            {
+                let mut n = self.0.lock().unwrap();
+                *n = [n[0] + 1, n[1].max(n[0] + 1), n[2] + 1];
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.0.lock().unwrap()[0] -= 1;
+            Vec::new()
+        }
+        async fn wake(&self, _: &str, _: Path) -> Result<SocketAddr, RouteError> {
+            unreachable!()
+        }
+        fn connection_opened(&self, _: &str) {}
+        fn connection_closed(&self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn a_few_cancel_requests_are_passed_on_at_once() {
+        let router = Arc::new(Passes::default());
+        let proxy = Arc::new(Proxy::new(router.clone(), ProxyConfig { listen: "127.0.0.1:0".parse().unwrap(), default_endpoint: None }));
+        let mut asked = tokio::task::JoinSet::new();
+        for pid in 0..50 {
+            let proxy = proxy.clone();
+            asked.spawn(async move {
+                let (mut client, server) = tokio::io::duplex(64);
+                write_all(&mut client, &protocol::encode_cancel(pid, &[1, 2, 3, 4])).await.unwrap();
+                proxy.serve_connection(server, None, None).await.unwrap();
+            });
+        }
+        asked.join_all().await;
+        assert_eq!(*router.0.lock().unwrap(), [0, PASSED_ON, 50]);
+    }
+
     impl Router for Fake {
         async fn wake(&self, endpoint: &str, path: Path) -> Result<SocketAddr, RouteError> {
             self.woken.lock().unwrap().push((endpoint.to_string(), path));

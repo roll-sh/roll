@@ -149,6 +149,8 @@ pub struct Room {
     rest: Arc<Budget>,
     /// Another process of this node has the other half.
     half: AtomicBool,
+    /// ...and keeps it: this one is on its way out.
+    over: AtomicBool,
     products: Mutex<Vec<Weak<Product>>>,
     /// The bodies that are arriving and aren't small.
     arrivals: Mutex<Vec<Weak<Arrival>>>,
@@ -174,7 +176,7 @@ impl Room {
         let (arriving, small) = (size / 4, size / 16);
         let rest = size - arriving - small;
         let lane = |node: usize, owner: usize| Budget::new(Share { node, owner, database: owner });
-        Arc::new(Room { size, arriving: lane(arriving - BODY, arriving - BODY), last: lane(BODY, BODY), one: Arc::new(Semaphore::new(1)), small: lane(small, small / 8), rest: lane(rest, rest), half: AtomicBool::new(false), products: Default::default(), arrivals: Default::default(), looked: Default::default() })
+        Arc::new(Room { size, arriving: lane(arriving - BODY, arriving - BODY), last: lane(BODY, BODY), one: Arc::new(Semaphore::new(1)), small: lane(small, small / 8), rest: lane(rest, rest), half: AtomicBool::new(false), over: AtomicBool::new(false), products: Default::default(), arrivals: Default::default(), looked: Default::default() })
     }
 
     pub fn size(&self) -> usize {
@@ -187,9 +189,14 @@ impl Room {
     }
 
     /// While two processes of a node overlap, each has half: what is taken stays, and nothing but small requests goes past the
-    /// half (about: two who ask at one moment don't see each other).
+    /// half (about: two who ask at one moment don't see each other). The new one begins with it and has all of it once it's alone.
     pub fn halve(&self, half: bool) {
         self.half.store(half, Relaxed);
+    }
+
+    /// The old one hands over: it has half from now on, whatever [`Room::halve`] says later.
+    pub fn hands_over(&self) {
+        self.over.store(true, Relaxed);
     }
 
     /// What product `name` takes from it. One of its accounts may work on `account` at a time, and have `body` arriving: its largest
@@ -210,19 +217,21 @@ impl Room {
         self.products.lock().iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Whether `n` more is within the half, while there is only half.
-    fn open(&self, n: usize) -> bool {
-        let held = || self.held();
-        !self.half.load(Relaxed) || held() == 0 || held() + n <= self.size / 2
+    /// Whether `n` more is within the half, while there is only half. Who asks has `mine`, which goes back when they get it.
+    fn open(&self, n: usize, mine: usize) -> bool {
+        let held = || self.held().saturating_sub(mine);
+        !(self.half.load(Relaxed) || self.over.load(Relaxed)) || held() == 0 || held() + n <= self.size / 2
     }
 
     /// The last third of the arriving lane is for those who have begun, and one product begins none past its half.
     fn begins(&self, n: usize, product: usize) -> bool {
         let lane = self.arriving.share().node;
-        self.open(n) && self.arriving.held() <= lane / 3 * 2 && product <= lane / 2
+        self.open(n, 0) && self.arriving.held() <= lane / 3 * 2 && product <= lane / 2
     }
 
     /// Somebody waits for room to arrive in: the slowest of those who are too slow is told to give up its place. One at a time.
+    /// (Who sends fast enough stays, however much of the lane their account has. If requests are refused for that, here is the place
+    /// for a second rule: once somebody has waited for half a minute, the largest body of the account that has most goes.)
     fn make_way(&self) {
         let now = Instant::now();
         // (One look is for all who wait.)
@@ -330,6 +339,11 @@ async fn get(of: &Arc<Budget>, who: &Who, n: usize, until: Instant) -> Result<Ho
 impl Product {
     /// `n` for a request of `who`'s, whose body is all here, as soon as there is so much, but no later than `until`.
     pub async fn wait(self: &Arc<Self>, who: &Who, n: usize, until: Instant) -> Result<Place, NoRoom> {
+        self.wait_beside(who, n, 0, until).await
+    }
+
+    /// The same for one who has `mine` until then.
+    async fn wait_beside(self: &Arc<Self>, who: &Who, n: usize, mine: usize, until: Instant) -> Result<Place, NoRoom> {
         if n > self.own.share().database {
             return Err(self.too_large());
         }
@@ -345,7 +359,7 @@ impl Product {
                 None => {
                     // (One of its accounts always has its largest request.)
                     let most = (self.room.rest.share().node / 3 * 2).max(self.own.share().database);
-                    self.room.until(until, |r| r.open(n) && self.large.held() + n <= most).await?;
+                    self.room.until(until, |r| r.open(n, mine) && self.large.held() + n <= most).await?;
                     let mut large = self.large.nothing(who);
                     large.must_grow(n);
                     place.large = Some(large);
@@ -480,7 +494,7 @@ impl Place {
     pub async fn arrived(self, product: &Arc<Product>, n: usize, until: Instant) -> Result<Place, NoRoom> {
         // (Nothing more comes, and nobody asks whether it's told.)
         let _waits = self.arrival.clone().map(Waits::new);
-        product.wait(&self.who, n, until).await
+        product.wait_beside(&self.who, n, self.node.size(), until).await
     }
 
     /// So much of the body is here. (Whoever reads it says so each time some of it comes.)
@@ -871,7 +885,16 @@ mod tests {
         // And the largest fits in the half of the smallest room.
         let tiny = Room::new(0);
         tiny.halve(true);
-        assert!(tiny.product("redis", LARGEST, BODY).wait(&who(1), LARGEST, now()).await.is_ok());
+        let redis = tiny.product("redis", LARGEST, BODY);
+        assert!(redis.wait(&who(1), LARGEST, now()).await.is_ok());
+        // Also for a body that has just arrived, and has its place there until then.
+        let body = redis.arriving(&who(1), BODY, now()).await.unwrap();
+        assert!(body.arrived(&redis, LARGEST, now()).await.is_ok());
+        // Who has handed over never has all of it again.
+        tiny.hands_over();
+        tiny.halve(false);
+        let _kept = redis.wait(&who(1), 200 * MB, now()).await.unwrap();
+        assert!(redis.wait(&who(2), 100 * MB, now()).await.is_err());
     }
 
     /// One product has half of it at most, so the others go on; one account that takes all it can has no other's part.

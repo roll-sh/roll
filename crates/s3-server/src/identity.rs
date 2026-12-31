@@ -18,7 +18,7 @@
 
 use crate::policy::{Decision, Policy, Principal, Requester};
 use s3_store::sts::{MAX_ROLE_POLICY_BYTES, MAX_SESSION_POLICY_BYTES, Session};
-use s3_store::{AccessKey, Account, Store, iam};
+use s3_store::{AccessKey, Account, Store, StoreError, iam};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -131,22 +131,30 @@ fn nothing() -> Arc<Policy> {
     P.get_or_init(|| Arc::new(Policy::parse_identity(br#"{"Statement":{"Effect":"Allow","Action":"roll:Nothing","Resource":"arn:roll:nothing"}}"#, 1024).expect("valid"))).clone()
 }
 
-/// The document of a managed policy (AWS's built-ins, or the account's own), by ARN.
-pub(crate) fn managed_document(store: &Store, account: &str, arn: &str) -> Option<String> {
+/// The store couldn't read something that rights are decided by: the request is told to try again (503).
+pub(crate) fn not_now(e: StoreError) -> StoreError {
+    match e {
+        StoreError::Internal(e) => StoreError::Unavailable(format!("reading what a request may do failed: {e}")),
+        e => e,
+    }
+}
+
+/// The document of a managed policy (AWS's built-ins, or the account's own), by ARN. `None`: there is none.
+pub(crate) fn managed_document(store: &Store, account: &str, arn: &str) -> Result<Option<String>, StoreError> {
     if let Some((_, _, doc)) = AWS_MANAGED.iter().find(|(a, ..)| *a == arn) {
-        return Some((*doc).to_string());
+        return Ok(Some((*doc).to_string()));
     }
-    let (acct, path_name) = arn.strip_prefix("arn:aws:iam::")?.split_once(":policy")?;
+    let Some((acct, path_name)) = arn.strip_prefix("arn:aws:iam::").and_then(|r| r.split_once(":policy")) else { return Ok(None) };
     if acct != account {
-        return None;
+        return Ok(None);
     }
-    let name = path_name.rsplit('/').next()?;
-    let p = store.iam_policy(account, name).ok()??;
+    let name = path_name.rsplit('/').next().unwrap_or_default();
+    let Some(p) = store.iam_policy(account, name).map_err(not_now)? else { return Ok(None) };
     let path = if p.path.is_empty() { "/" } else { p.path.as_str() };
     if format!("{path}{}", p.name) != path_name {
-        return None;
+        return Ok(None);
     }
-    p.document().map(str::to_string)
+    Ok(p.document().map(str::to_string))
 }
 
 /// A policy that applies to a principal, and where it comes from (what the policy simulator
@@ -162,14 +170,17 @@ pub(crate) struct Source {
 }
 
 /// Inline documents (of a `user`, `group` or `role`) and attached managed policies, as sources.
-fn sources(store: &Store, account: &str, kind: &'static str, inline: &std::collections::BTreeMap<String, String>, attached: &[String], into: &mut Vec<Source>) {
+fn sources(store: &Store, account: &str, kind: &'static str, inline: &std::collections::BTreeMap<String, String>, attached: &[String], into: &mut Vec<Source>) -> Result<(), StoreError> {
     into.extend(inline.iter().map(|(name, doc)| Source { id: name.clone(), kind, doc: Some(doc.clone()) }));
-    into.extend(attached.iter().map(|arn| managed_source(store, account, arn)));
+    for arn in attached {
+        into.push(managed_source(store, account, arn)?);
+    }
+    Ok(())
 }
 
-fn managed_source(store: &Store, account: &str, arn: &str) -> Source {
+fn managed_source(store: &Store, account: &str, arn: &str) -> Result<Source, StoreError> {
     let kind = if arn.starts_with("arn:aws:iam::aws:") { "aws-managed" } else { "user-managed" };
-    Source { id: arn.rsplit('/').next().unwrap_or(arn).to_string(), kind, doc: managed_document(store, account, arn) }
+    Ok(Source { id: arn.rsplit('/').next().unwrap_or(arn).to_string(), kind, doc: managed_document(store, account, arn)? })
 }
 
 /// Allowing policies from sources (a managed policy that's gone allows nothing).
@@ -182,40 +193,45 @@ pub(crate) fn bounding(s: &Source) -> Arc<Policy> {
     s.doc.as_deref().and_then(parsed).unwrap_or_else(nothing)
 }
 
+/// Whether a stored identity policy can be read.
+pub(crate) fn reads(doc: &str) -> bool {
+    Policy::parse_identity(doc.as_bytes(), MAX_DOC).is_ok()
+}
+
 /// The identity policies of an IAM user (its own and its groups') and its permissions boundary.
-pub(crate) fn user_sources(store: &Store, account: &str, u: &iam::User) -> (Vec<Source>, Option<Source>) {
+pub(crate) fn user_sources(store: &Store, account: &str, u: &iam::User) -> Result<(Vec<Source>, Option<Source>), StoreError> {
     let mut out = Vec::new();
-    sources(store, account, "user", &u.policies, &u.attached, &mut out);
+    sources(store, account, "user", &u.policies, &u.attached, &mut out)?;
     for g in &u.groups {
-        if let Ok(Some(g)) = store.iam_group(account, g) {
-            sources(store, account, "group", &g.policies, &g.attached, &mut out);
+        if let Some(g) = store.iam_group(account, g).map_err(not_now)? {
+            sources(store, account, "group", &g.policies, &g.attached, &mut out)?;
         }
     }
-    (out, u.boundary.as_deref().map(|b| managed_source(store, account, b)))
+    Ok((out, u.boundary.as_deref().map(|b| managed_source(store, account, b)).transpose()?))
 }
 
 /// A group's policies.
-pub(crate) fn group_sources(store: &Store, account: &str, g: &iam::Group) -> Vec<Source> {
+pub(crate) fn group_sources(store: &Store, account: &str, g: &iam::Group) -> Result<Vec<Source>, StoreError> {
     let mut out = Vec::new();
-    sources(store, account, "group", &g.policies, &g.attached, &mut out);
-    out
+    sources(store, account, "group", &g.policies, &g.attached, &mut out)?;
+    Ok(out)
 }
 
 /// A role's identity policies, and its bounds: its permissions boundary and a control-plane
 /// role's policy.
-pub(crate) fn role_sources(store: &Store, account: &str, role: &s3_store::sts::Role) -> (Vec<Source>, Vec<Source>) {
+pub(crate) fn role_sources(store: &Store, account: &str, role: &s3_store::sts::Role) -> Result<(Vec<Source>, Vec<Source>), StoreError> {
     let mut out = Vec::new();
-    sources(store, account, "role", &role.iam.policies, &role.iam.attached, &mut out);
-    let mut bounds: Vec<Source> = role.iam.boundary.as_deref().map(|b| managed_source(store, account, b)).into_iter().collect();
+    sources(store, account, "role", &role.iam.policies, &role.iam.attached, &mut out)?;
+    let mut bounds: Vec<Source> = role.iam.boundary.as_deref().map(|b| managed_source(store, account, b)).transpose()?.into_iter().collect();
     if let Some(p) = &role.policy {
         bounds.push(Source { id: "roll role policy".into(), kind: "role", doc: Some(p.clone()) });
     }
-    (out, bounds)
+    Ok((out, bounds))
 }
 
 /// A bound from a managed policy ARN: one that's gone or doesn't parse allows nothing.
-fn bound(store: &Store, account: &str, arn: &str) -> Arc<Policy> {
-    bounding(&managed_source(store, account, arn))
+fn bound(store: &Store, account: &str, arn: &str) -> Result<Arc<Policy>, StoreError> {
+    Ok(bounding(&managed_source(store, account, arn)?))
 }
 
 /// Who did it, in event records (`userIdentity.principalId`): an account key's id (the root
@@ -241,14 +257,15 @@ pub(crate) fn saml_provider_arn(account: &str, name: &str) -> String {
 }
 
 /// The identity policies of an IAM user and its groups, and its boundary.
-fn user_policies(store: &Store, account: &str, u: &iam::User, policies: &mut Vec<Arc<Policy>>, boundaries: &mut Vec<Arc<Policy>>) {
-    let (src, boundary) = user_sources(store, account, u);
+fn user_policies(store: &Store, account: &str, u: &iam::User, policies: &mut Vec<Arc<Policy>>, boundaries: &mut Vec<Arc<Policy>>) -> Result<(), StoreError> {
+    let (src, boundary) = user_sources(store, account, u)?;
     policies.extend(allowing(&src));
     boundaries.extend(boundary.as_ref().map(bounding));
+    Ok(())
 }
 
 /// An IAM user's identity: `false` if the user is gone.
-fn as_user(store: &Store, acct: &str, name: &str, id: &mut Identity, req: &mut Requester) -> Result<bool, s3_store::StoreError> {
+fn as_user(store: &Store, acct: &str, name: &str, id: &mut Identity, req: &mut Requester) -> Result<bool, StoreError> {
     let Some(u) = store.iam_user(acct, name)? else { return Ok(false) };
     let arn = user_arn(acct, &u.path, &u.name);
     id.kind = Kind::User { name: u.name.clone(), id: u.id.clone(), arn: arn.clone() };
@@ -258,12 +275,16 @@ fn as_user(store: &Store, acct: &str, name: &str, id: &mut Identity, req: &mut R
     id.username = Some(u.name.clone());
     id.tags = u.tags.clone();
     req.direct = vec![arn];
-    user_policies(store, acct, &u, &mut id.policies, &mut id.boundaries);
+    user_policies(store, acct, &u, &mut id.policies, &mut id.boundaries)?;
     Ok(true)
 }
 
-/// Resolve the identity behind `k`. `Err` only for storage failures.
-pub(crate) fn resolve(store: &Store, k: &AccessKey) -> Result<Identity, s3_store::StoreError> {
+/// Resolve the identity behind `k`. `Err` only for storage failures: nobody is decided about without all there is to read ([`not_now`]).
+pub(crate) fn resolve(store: &Store, k: &AccessKey) -> Result<Identity, StoreError> {
+    resolved(store, k).map_err(not_now)
+}
+
+fn resolved(store: &Store, k: &AccessKey) -> Result<Identity, StoreError> {
     let found = store.account(&k.account)?;
     let gone = found.is_none();
     let account = match found {
@@ -293,7 +314,7 @@ pub(crate) fn resolve(store: &Store, k: &AccessKey) -> Result<Identity, s3_store
     // session).
     let parent: Option<AccessKey> = match &k.session {
         None => Some(k.clone()),
-        Some(s) if s.role.is_none() => s.key.as_deref().and_then(|p| store.access_key(p).ok().flatten()),
+        Some(s) if s.role.is_none() => s.key.as_deref().map(|p| store.access_key(p)).transpose()?.flatten(),
         Some(_) => None,
     };
     match (&k.session, &parent) {
@@ -311,11 +332,11 @@ pub(crate) fn resolve(store: &Store, k: &AccessKey) -> Result<Identity, s3_store
             req.role = Some(role_arn);
             req.federated = s.web.as_ref().map(|w| format!("arn:aws:iam::{acct}:oidc-provider/{}", w.provider())).or_else(|| s.saml.as_ref().map(|sa| saml_provider_arn(&acct, &sa.provider)));
             if let Some(role) = &s.role_now {
-                let (src, bounds) = role_sources(store, &acct, role);
+                let (src, bounds) = role_sources(store, &acct, role)?;
                 id.policies.extend(allowing(&src));
                 id.boundaries.extend(bounds.iter().map(bounding));
             }
-            session_policies(store, &acct, s, &mut id.session_policies);
+            session_policies(store, &acct, s, &mut id.session_policies)?;
         }
         (session, Some(p)) => {
             match &p.user {
@@ -356,7 +377,7 @@ pub(crate) fn resolve(store: &Store, k: &AccessKey) -> Result<Identity, s3_store
                     req.root = false;
                     req.direct = vec![arn];
                     req.direct_canonical = Vec::new();
-                    session_policies(store, &acct, s, &mut id.session_policies);
+                    session_policies(store, &acct, s, &mut id.session_policies)?;
                     // Without a session policy, a federated user has no permissions of its own.
                     if id.session_policies.is_empty() {
                         id.session_policies.push(nothing());
@@ -382,13 +403,17 @@ pub(crate) fn resolve(store: &Store, k: &AccessKey) -> Result<Identity, s3_store
     Ok(id)
 }
 
-fn session_policies(store: &Store, account: &str, s: &Session, into: &mut Vec<Arc<Policy>>) {
+fn session_policies(store: &Store, account: &str, s: &Session, into: &mut Vec<Arc<Policy>>) -> Result<(), StoreError> {
     if let Some(p) = &s.policy {
-        into.push(Policy::parse_identity(p.as_bytes(), MAX_SESSION_POLICY_BYTES).map(Arc::new).unwrap_or_else(|_| nothing()));
+        into.push(Policy::parse_identity(p.as_bytes(), MAX_SESSION_POLICY_BYTES).map(Arc::new).unwrap_or_else(|_| {
+            crate::stored::session();
+            nothing()
+        }));
     }
     for arn in &s.policy_arns {
-        into.push(bound(store, account, arn));
+        into.push(bound(store, account, arn)?);
     }
+    Ok(())
 }
 
 impl Identity {
@@ -399,19 +424,24 @@ impl Identity {
     /// What its own side says about `action` on `resource`. `level` says whether its roll
     /// permission level (account keys, control-plane roles) allows it.
     pub fn verdict(&self, action: &str, resource: &str, cond: &dyn crate::policy::Context, level: bool) -> IdVerdict {
+        self.verdict_on(action, resource.into(), cond, level)
+    }
+
+    /// [`Identity::verdict`], also on an access point and its bucket.
+    pub(crate) fn verdict_on(&self, action: &str, on: crate::policy::On<'_>, cond: &dyn crate::policy::Context, level: bool) -> IdVerdict {
         if self.dead {
             return IdVerdict { deny: true, ..Default::default() };
         }
         let mut v = IdVerdict { bounded: true, ..Default::default() };
         for p in &self.policies {
-            match p.decide(action, resource, cond) {
+            match p.decide(action, on, cond) {
                 Decision::Deny => return IdVerdict { deny: true, ..Default::default() },
                 Decision::Allow => v.allow = true,
                 Decision::None => {}
             }
         }
-        let boundaries = self.boundaries.iter().map(|p| p.decide(action, resource, cond));
-        for decision in boundaries.chain(self.session_policies.iter().map(|p| p.decide_session(action, resource, cond))) {
+        let boundaries = self.boundaries.iter().map(|p| p.decide(action, on, cond));
+        for decision in boundaries.chain(self.session_policies.iter().map(|p| p.decide_session(action, on, cond))) {
             match decision {
                 Decision::Deny => return IdVerdict { deny: true, ..Default::default() },
                 Decision::Allow => {}

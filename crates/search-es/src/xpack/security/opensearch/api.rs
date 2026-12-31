@@ -467,7 +467,8 @@ fn normalize(kind: Kind, m: &Map) -> Value {
 
 /// An entry a PUT or PATCH makes from `m` (validated): the type's own checks against the
 /// cluster's configuration, and the internal user's hash.
-fn make(st: &crate::meta::ClusterState, kind: Kind, name: &str, m: &Map, existing: Option<&Value>) -> Result<Value, Reply> {
+/// `hashed`: the hash of a new password ([`new_hash`]).
+fn make(st: &crate::meta::ClusterState, kind: Kind, name: &str, m: &Map, existing: Option<&Value>, hashed: Option<String>) -> Result<Value, Reply> {
     let visible = |k: Kind, n: &str| entry(st, k, n).is_some_and(|v| !flag(&v, "hidden"));
     let mut v = normalize(kind, m);
     match kind {
@@ -480,8 +481,8 @@ fn make(st: &crate::meta::ClusterState, kind: Kind, name: &str, m: &Map, existin
                     return Err(not_found(Kind::Roles, &r));
                 }
             }
-            let hash = match (m.get("password").and_then(Value::as_str), m.get("hash").and_then(Value::as_str)) {
-                (Some(pw), _) => crate::xpack::security::hash_password(pw),
+            let hash = match (hashed, m.get("hash").and_then(Value::as_str)) {
+                (Some(h), _) => h,
                 (None, Some(h)) => h.to_string(),
                 (None, None) => match existing.map(|e| e.get("hash").and_then(Value::as_str).unwrap_or_default()) {
                     Some(h) if !h.is_empty() => h.to_string(),
@@ -533,6 +534,14 @@ fn make(st: &crate::meta::ClusterState, kind: Kind, name: &str, m: &Map, existin
 
 // ------------------------------------------------------------------------------ PUT, DELETE
 
+/// The hash of the password that `m` gives an internal user, if it gives one.
+async fn new_hash(ctx: &Ctx<'_>, kind: Kind, m: &Map) -> EsResult<Option<String>> {
+    match m.get("password").and_then(Value::as_str) {
+        Some(pw) if kind == Kind::Users => crate::xpack::security::turns::hash_password(ctx.cluster, pw).await.map(Some),
+        _ => Ok(None),
+    }
+}
+
 async fn put(ctx: &Ctx<'_>, kind: Kind, name: &str) -> EsResult<Reply> {
     let m = match body_object(ctx) {
         Ok(m) => m,
@@ -547,7 +556,8 @@ async fn put(ctx: &Ctx<'_>, kind: Kind, name: &str) -> EsResult<Reply> {
     if let Some(r) = existing.as_ref().and_then(|e| protected(e, name)) {
         return Ok(r);
     }
-    let v = match make(&st, kind, name, &m, existing.as_ref()) {
+    let hashed = new_hash(ctx, kind, &m).await?;
+    let v = match make(&st, kind, name, &m, existing.as_ref(), hashed) {
         Ok(v) => v,
         Err(r) => return Ok(r),
     };
@@ -645,7 +655,8 @@ async fn patch_entries(ctx: &Ctx<'_>, kind: Kind, name: Option<&str>) -> EsResul
             return Ok(r);
         }
         check_shapes(kind, m)?;
-        match make(&st, kind, n, m, existing.get(n.as_str()).copied()) {
+        let hashed = new_hash(ctx, kind, m).await?;
+        match make(&st, kind, n, m, existing.get(n.as_str()).copied(), hashed) {
             Ok(v) => writes.push((n.clone(), Some(v))),
             Err(r) => return Ok(r),
         }
@@ -661,9 +672,15 @@ async fn patch_entries(ctx: &Ctx<'_>, kind: Kind, name: Option<&str>) -> EsResul
     if writes.is_empty() {
         return Ok(message(200, "OK", "No updates required"));
     }
+    // (A new password may have waited for its turn. Each entry is written whole, so nobody may have changed it meanwhile.)
+    let as_read: Vec<Option<Value>> = writes.iter().map(|(n, _)| entry(&st, kind, n)).collect();
     let now = ctx.now_ms;
-    ctx.cluster
+    let written = ctx
+        .cluster
         .update(move |st| {
+            if writes.iter().zip(&as_read).any(|((n, _), was)| entry(st, kind, n) != *was) {
+                return Ok(false);
+            }
             for (n, v) in writes {
                 match v {
                     Some(v) => {
@@ -672,9 +689,12 @@ async fn patch_entries(ctx: &Ctx<'_>, kind: Kind, name: Option<&str>) -> EsResul
                     None => remove(st, kind, &n, now)?,
                 }
             }
-            Ok(())
+            Ok(true)
         })
         .await?;
+    if !written {
+        return Ok(message(409, "CONFLICT", "Somebody else changed this at the same time: read it again and send the change once more."));
+    }
     Ok(match name {
         Some(n) => message(200, "OK", format!("'{n}' updated.")),
         None => message(200, "OK", "Resource updated."),
@@ -804,22 +824,28 @@ async fn account(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let current = m.get("current_password").and_then(Value::as_str).unwrap_or_default();
     let stored = user.get("hash").and_then(Value::as_str).unwrap_or_default();
-    if stored.is_empty() || !super::verify_hash(current, stored) {
-        return Ok(message(400, "BAD_REQUEST", "Could not validate your current password."));
+    let wrong = || message(400, "BAD_REQUEST", "Could not validate your current password.");
+    if stored.is_empty() || !crate::xpack::security::turns::matches(ctx.cluster, current, stored).await? {
+        return Ok(wrong());
     }
     let hash = match (m.get("password").and_then(Value::as_str).filter(|s| !s.is_empty()), m.get("hash").and_then(Value::as_str).filter(|s| !s.is_empty())) {
-        (Some(pw), _) => crate::xpack::security::hash_password(pw),
+        (Some(pw), _) => crate::xpack::security::turns::hash_password(ctx.cluster, pw).await?,
         (None, Some(h)) => h.to_string(),
         (None, None) => return Ok(message(400, "BAD_REQUEST", "Both provided password and hash cannot be null/empty.")),
     };
-    let (key, now) = (name.clone(), ctx.now_ms);
-    ctx.cluster
+    let (key, was, now) = (name.clone(), stored.to_string(), ctx.now_ms);
+    let written = ctx
+        .cluster
         .update(move |st| {
-            let Some(Value::Obj(mut u)) = entry(st, Kind::Users, &key) else { return Ok(()) };
+            // (Somebody may have given the user another password while this one waited for its turn.)
+            let Some(Value::Obj(mut u)) = entry(st, Kind::Users, &key).filter(|u| u.get("hash").and_then(Value::as_str) == Some(&*was)) else { return Ok(false) };
             u.insert("hash".into(), hash.into());
-            store::put(st, Kind::Users.family(), &key, Value::Obj(u), now).map(|_| ())
+            store::put(st, Kind::Users.family(), &key, Value::Obj(u), now).map(|_| true)
         })
         .await?;
+    if !written {
+        return Ok(wrong());
+    }
     Ok(message(200, "OK", format!("'{name}' updated.")))
 }
 

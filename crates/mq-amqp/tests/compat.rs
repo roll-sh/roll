@@ -684,7 +684,7 @@ async fn raw_open(addr: &str) -> (tokio::net::TcpStream, bytes::BytesMut) {
 }
 
 /// The next method frame, or None at EOF.
-async fn raw_method(sock: &mut tokio::net::TcpStream, buf: &mut bytes::BytesMut) -> Option<mq_amqp::method::Method> {
+async fn raw_method(sock: &mut (impl tokio::io::AsyncRead + Unpin), buf: &mut bytes::BytesMut) -> Option<mq_amqp::method::Method> {
     use tokio::io::AsyncReadExt;
     loop {
         if buf.len() >= 7 {
@@ -716,6 +716,52 @@ async fn oversized_frame_closes_connection_once() {
     // Then the broker hangs up instead of spinning on the unreadable frame.
     let next = tokio::time::timeout(Duration::from_secs(5), raw_method(&mut sock, &mut buf)).await.unwrap();
     assert!(next.is_none(), "{next:?}");
+}
+
+/// A client that never pauses: another channel's error and a close from outside reach it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_never_pauses_is_heard_and_told() {
+    use mq_amqp::method::{FRAME_BODY, FRAME_END, FRAME_HEADER, Method};
+    use tokio::io::AsyncWriteExt;
+    let h = Harness::start().await;
+    let addr = h.url.trim_start_matches("amqp://guest:guest@").trim_end_matches("/%2f").to_string();
+    let (mut sock, mut buf) = raw_open(&addr).await;
+    let mut out = bytes::BytesMut::new();
+    for n in [1, 2] {
+        Method::ChannelOpen { out_of_band: String::new() }.frame(n, &mut out);
+        sock.write_all(&out.split()).await.unwrap();
+        assert!(matches!(raw_method(&mut sock, &mut buf).await, Some(Method::ChannelOpenOk { .. })));
+    }
+    // Small messages that no queue takes, some thousand in one piece.
+    let mut message = bytes::BytesMut::new();
+    Method::BasicPublish { ticket: 0, exchange: String::new(), routing_key: "nowhere".into(), mandatory: false, immediate: false }.frame(1, &mut message);
+    for (kind, payload) in [(FRAME_HEADER, &[0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0][..]), (FRAME_BODY, b"x")] {
+        message.extend_from_slice(&[kind, 0, 1]);
+        message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        message.extend_from_slice(payload);
+        message.extend_from_slice(&[FRAME_END]);
+    }
+    let many = message.repeat(3000);
+    let (mut rd, mut wr) = sock.into_split();
+    let writes = tokio::spawn(async move {
+        for n in 0.. {
+            if n == 20 {
+                let mut out = bytes::BytesMut::new();
+                Method::QueueDeclare { ticket: 0, queue: "missing".into(), passive: true, durable: false, exclusive: false, auto_delete: false, nowait: false, arguments: Default::default() }.frame(2, &mut out);
+                wr.write_all(&out).await.unwrap();
+            }
+            if wr.write_all(&many).await.is_err() {
+                return;
+            }
+        }
+    });
+    let error = tokio::time::timeout(Duration::from_secs(20), raw_method(&mut rd, &mut buf)).await.expect("the channel's error");
+    assert!(matches!(error, Some(Method::ChannelClose { reply_code: 404, .. })), "{error:?}");
+    assert!(!writes.is_finished());
+    h.broker.connections()[0].request_close("enough");
+    let close = tokio::time::timeout(Duration::from_secs(20), raw_method(&mut rd, &mut buf)).await.expect("the close");
+    assert!(matches!(close, Some(Method::ConnectionClose { reply_code: 320, .. })), "{close:?}");
+    tokio::time::timeout(Duration::from_secs(20), writes).await.expect("it's cut off then").unwrap();
 }
 
 /// Classic queues deliver before the enqueue is on disk; a message an auto-ack consumer took

@@ -4,6 +4,8 @@
 //! [`literal_private_host`] checks it) or resolved ([`PublicOnly`], a `reqwest` resolver). Build
 //! clients that use it with no redirects and no proxy (a proxy would resolve the name itself).
 
+#[cfg(feature = "egress")]
+pub mod egress;
 pub mod subnets;
 
 use std::net::{IpAddr, SocketAddr};

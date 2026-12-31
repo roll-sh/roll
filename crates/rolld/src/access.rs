@@ -339,7 +339,8 @@ fn trusted_proxies() -> anyhow::Result<Vec<ipnet::IpNet>> {
     Ok(out)
 }
 
-pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth, on: &[String], trial: &[String], products: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> anyhow::Result<Arc<Access>> {
+#[allow(clippy::too_many_arguments)]
+pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path::Path, auth: &crate::auth::Auth, on: &[String], trial: &[String], products: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> anyhow::Result<Arc<Access>> {
     let target = match args.code.cluster.system_database.as_deref().filter(|u| !u.is_empty()) {
         Some(url) => code_sql::Target::Postgres { url: url.to_string(), schema: "access".into() },
         None => code_sql::Target::Sqlite(home.join("access.db")),
@@ -364,6 +365,7 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         // What seals sinks', MCP Events webhooks' and the gateway's secrets (`sinks`, `event_hooks`,
         // `mcp_gateway` below): the reseal after a key rotation moves them with it.
         sealer: args.deployment_key().and_then(|k| code_review::secret::Sealer::with_keys(k).ok()),
+        room: Some(room.clone()),
         ..Default::default()
     };
     if config.audit_key.is_none() {

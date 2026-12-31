@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::identity::{Source, bounding, group_sources, role_sources, user_sources};
-use crate::policy::{Context, Principal, Requester};
+use crate::policy::{Context, On, Principal, Requester};
 use s3_store::iam::{Group, User, kind};
 use std::sync::Arc;
 
@@ -138,6 +138,16 @@ fn level_allows(level: &Option<(s3_store::Permission, Option<Vec<String>>)>, act
         }
 }
 
+/// The ARN of the bucket that access point `resource` is on. Of one that isn't there nothing is known but its own; anything else, a
+/// bucket or `*`, stands for itself.
+fn bucket_of_point(c: &Call, resource: &str) -> String {
+    use s3_store::AccessPointKind::{ObjectLambda, Standard};
+    let Some((of, name)) = resource.split_once(":accesspoint/") else { return resource.to_string() };
+    let point = |kind, name: &str| c.store.access_point(&c.account, kind, name).ok().flatten().map(|p| p.bucket);
+    let bucket = if of.contains(":s3-object-lambda:") { point(ObjectLambda, name).and_then(|on| point(Standard, &on)) } else { point(Standard, name) };
+    bucket.map(|b| crate::access::resource_arn(&b, None)).unwrap_or_default()
+}
+
 /// The account of an ARN (`arn:aws:<svc>::<account>:…`), or a bare account id.
 fn account_of(arn: &str) -> Option<String> {
     if arn.len() == 12 && arn.bytes().all(|b| b.is_ascii_digit()) {
@@ -249,7 +259,7 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
         let mut req = Requester { account: acct.clone(), account_canonical: c.id.account.canonical.clone(), ..Default::default() };
         if rest.starts_with("user/") {
             let u: User = c.store.iam_user(&acct, name).map_err(store_error)?.filter(|u| crate::identity::user_arn(&acct, &u.path, &u.name) == source).ok_or_else(gone)?;
-            let (src, b) = user_sources(c.store, &acct, &u);
+            let (src, b) = user_sources(c.store, &acct, &u).map_err(crate::sts::store_failure)?;
             own = from_sources(src);
             bounds = from_sources(b.into_iter().collect());
             req.direct = vec![source.clone()];
@@ -257,13 +267,13 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
             sim = Principal_ { identity: id, level: None };
         } else if rest.starts_with("group/") {
             let g: Group = c.store.iam_read(|t| t.get(&acct, kind::GROUP, name)).map_err(store_error)?.ok_or_else(gone)?;
-            own = from_sources(group_sources(c.store, &acct, &g));
+            own = from_sources(group_sources(c.store, &acct, &g).map_err(crate::sts::store_failure)?);
             bounds = Vec::new();
             req.direct = vec![source.clone()];
             sim = Principal_ { identity: identity(c, Kind::Key, &source, &g.id, &[], &[], req), level: None };
         } else if rest.starts_with("role/") {
             let r = c.store.role_in(&acct, name).map_err(store_error)?.filter(|r| r.own_arn() == source).ok_or_else(gone)?;
-            let (src, b) = role_sources(c.store, &acct, &r);
+            let (src, b) = role_sources(c.store, &acct, &r).map_err(crate::sts::store_failure)?;
             own = from_sources(src);
             bounds = from_sources(b);
             req.role = Some(source.clone());
@@ -312,8 +322,11 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
     let mut results = Vec::new();
     for action in &actions {
         for resource in &resources {
+            // What is done to an access point is asked of it and of its bucket, as S3 Control asks it.
+            let bucket = crate::policy::is_point_action(action).then(|| bucket_of_point(c, resource));
+            let on = bucket.as_ref().map_or_else(|| resource.into(), |bucket| On::Point { point: resource, bucket });
             // The real evaluator: the identity's verdict, the resource policy's, combined.
-            let v = sim.identity.verdict(action, resource, &ctx, level_allows(&sim.level, action, resource));
+            let v = sim.identity.verdict_on(action, on, &ctx, level_allows(&sim.level, action, bucket.as_ref().unwrap_or(resource)));
             let rv = resource_policy.as_ref().and_then(|i| i.policy.as_ref()).map(|p| p.evaluate(&sim.identity.principal, action, resource, &ctx)).unwrap_or_default();
             let deny = v.deny || rv.deny;
             let allowed = !deny && crate::access::combine(Some(v), rv.allow, caller_account == owner);
@@ -327,7 +340,7 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
                 let Some(p) = &i.policy else { return };
                 let sp = spans(i);
                 if counts && decision != "implicitDeny" {
-                    for (n, is_deny) in p.matching(if principals { who } else { &anyone }, action, resource, &ctx) {
+                    for (n, is_deny) in p.matching(if principals { who } else { &anyone }, action, on, &ctx) {
                         if is_deny == deny
                             && let Some(span) = sp.get(n)
                         {
@@ -335,7 +348,7 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
                         }
                     }
                 }
-                for k in p.condition_keys(Some(action), resource, &ctx) {
+                for k in p.condition_keys(Some(action), on, &ctx) {
                     if ctx.values(&k.to_ascii_lowercase()).is_none() && !missing.iter().any(|m| m.eq_ignore_ascii_case(&k)) {
                         missing.push(k);
                     }
@@ -379,13 +392,13 @@ fn context_keys(c: &Call, principal: bool) -> Result<String, StsError> {
         let name = rest.rsplit('/').next().unwrap_or_default();
         if rest.starts_with("user/") {
             let u: User = c.store.iam_user(&acct, name).map_err(store_error)?.ok_or_else(gone)?;
-            docs.extend(from_sources(user_sources(c.store, &acct, &u).0));
+            docs.extend(from_sources(user_sources(c.store, &acct, &u).map_err(crate::sts::store_failure)?.0));
         } else if rest.starts_with("group/") {
             let g: Group = c.store.iam_read(|t| t.get(&acct, kind::GROUP, name)).map_err(store_error)?.ok_or_else(gone)?;
-            docs.extend(from_sources(group_sources(c.store, &acct, &g)));
+            docs.extend(from_sources(group_sources(c.store, &acct, &g).map_err(crate::sts::store_failure)?));
         } else if rest.starts_with("role/") {
             let r = c.store.role_in(&acct, name).map_err(store_error)?.ok_or_else(gone)?;
-            docs.extend(from_sources(role_sources(c.store, &acct, &r).0));
+            docs.extend(from_sources(role_sources(c.store, &acct, &r).map_err(crate::sts::store_failure)?.0));
         } else {
             return Err(gone());
         }

@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use mq_amqp::Stream;
 use mq_core::auth::User;
 use mq_core::broker::{Broker, ConnectionInfo, PRODUCT, RABBITMQ_VERSION};
+use mq_core::inflow::Source;
 use mq_core::transport::send;
 use mq_core::VHost;
 use parking_lot::Mutex;
@@ -154,6 +155,8 @@ pub(crate) struct Ctx {
     pub info: Arc<ConnectionInfo>,
     pub events: mpsc::UnboundedSender<Event>,
     pub config: Config,
+    /// What the client has sent and no queue has yet.
+    pub source: Source,
 }
 
 /// Outbound frames of one loop iteration, handed to the writer in one piece.
@@ -429,7 +432,8 @@ async fn serve_client<S: Stream>(
     debug!(container = %open.container_id, user = %user.name, vhost = %vhost_name, "AMQP 1.0 connection opened");
 
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let ctx = Arc::new(Ctx { broker: broker.clone(), vhost, user, info: info.clone(), events: events_tx, config: config.clone() });
+    let source = broker.inflow.source(&broker.whose(&vhost.name), &vhost.name);
+    let ctx = Arc::new(Ctx { source, broker: broker.clone(), vhost, user, info: info.clone(), events: events_tx, config: config.clone() });
     let (wtx, wrx) = mpsc::unbounded_channel();
     // The peer wants a frame at least every half of its idle timeout.
     let send_every = open.idle_time_out.filter(|t| *t > 0).map(|t| Duration::from_millis((t / 2).max(500) as u64));
@@ -527,7 +531,15 @@ impl Conn {
         let idle = recv_timeout.unwrap_or(Duration::from_secs(u64::MAX / 4));
         let mut closing: Option<tokio::time::Instant> = None;
         let info = self.ctx.info.clone();
+        let ctx = self.ctx.clone();
+        // It publishes: while there is an alarm it isn't read on. (One that only consumes is.)
+        let mut publishes = false;
         loop {
+            publishes &= ctx.broker.alarm.load(Ordering::Acquire);
+            let lacks = closing.is_none() && ctx.source.lacks(publishes);
+            if info.blocked.load(Ordering::Relaxed) != lacks {
+                info.blocked.store(lacks, Ordering::Relaxed);
+            }
             let r: Result<Option<Stop>, anyhow::Error> = tokio::select! {
                 biased;
                 ev = events.recv() => {
@@ -555,7 +567,17 @@ impl Conn {
                     Ok(None)
                 }
                 _ = tokio::time::sleep(Duration::from_secs(3)), if closing.is_some() => Ok(Some(Stop::Done)),
-                f = tokio::time::timeout(idle, reader.next()) => match f {
+                _ = ctx.source.told(), if ctx.source.holds() => {
+                    warn!(conn = %info.name, "gives up what is half sent: others wait for room");
+                    for s in self.sessions.values_mut() {
+                        s.give_way(&mut self.out);
+                    }
+                    ctx.source.gave_way();
+                    Ok(None)
+                }
+                _ = ctx.source.room(|| publishes && ctx.broker.alarm.load(Ordering::Acquire)), if lacks => Ok(None),
+                _ = async { ctx.broker.alarm_cleared.notified().await }, if publishes => Ok(None),
+                f = tokio::time::timeout(idle, reader.next()), if !lacks => match f {
                     Err(_) => {
                         warn!(conn = %info.name, "missed heartbeats from AMQP 1.0 client");
                         Ok(Some(Stop::Done))
@@ -569,7 +591,9 @@ impl Conn {
                     Ok(Ok(frame)) => {
                         info.recv_oct.fetch_add(frame.len() as u64, Ordering::Relaxed);
                         info.recv_cnt.fetch_add(1, Ordering::Relaxed);
-                        match self.on_frame(frame, closing.is_some()).await {
+                        // (Whoever holds nothing is asked nothing.)
+                        let _busy = ctx.source.holds().then(|| ctx.source.busy());
+                        match self.on_frame(frame, closing.is_some(), &mut publishes).await {
                             Ok(true) => Ok(Some(Stop::Done)),
                             Ok(false) => Ok(None),
                             Err(e) => {
@@ -601,7 +625,7 @@ impl Conn {
     }
 
     /// Handle one frame; `Ok(true)` ends the connection.
-    async fn on_frame(&mut self, frame: Bytes, closing: bool) -> Result<bool, AmqpErr> {
+    async fn on_frame(&mut self, frame: Bytes, closing: bool, publishes: &mut bool) -> Result<bool, AmqpErr> {
         let raw = parse_frame(frame).map_err(|e| AmqpErr::new("amqp:connection:framing-error", e.0))?;
         if raw.body.is_empty() {
             return Ok(false);
@@ -613,6 +637,7 @@ impl Conn {
         let v = performative(&mut body).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
         let p = Performative::decode(v).map_err(|e| AmqpErr::new("amqp:decode-error", e.0))?;
         let ch = raw.channel;
+        *publishes |= matches!(p, Performative::Transfer(_));
         match p {
             Performative::Close(e) => {
                 if let Some(e) = e {

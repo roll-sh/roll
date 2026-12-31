@@ -32,6 +32,7 @@ mod cache;
 mod logs;
 mod nosql;
 mod notify;
+mod nul;
 mod intercept;
 mod previews;
 mod packages;
@@ -78,6 +79,10 @@ struct Args {
     /// Default: a unix socket under the Postgres home (macOS: host.docker.internal on the API port).
     #[arg(long, env = "ROLL_INTERNAL_URL")]
     internal_url: Option<String>,
+    /// What requests' bodies may take of this node's memory, all products' together, in MiB: at least 512. Default: a quarter
+    /// of the machine's, or of the container's limit.
+    #[arg(long, env = "ROLL_REQUEST_ROOM_MB")]
+    request_room_mb: Option<usize>,
     /// Memory per compute unit, in MiB (AWS sizing is 4096).
     #[arg(long, env = "ROLL_MEM_PER_CU", default_value_t = 1024)]
     mem_per_cu: u64,
@@ -944,8 +949,18 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Scoped tokens, approvals, audit and OAuth (access.rs): the evaluator joins the gate.
     let secrets_envs = access::SecretsEnvs::default();
     let packages_slot = access::PackagesSlot::default();
+    // What requests' bodies take (docs/cloud/README.md, "What requests take of a node"): one room for every product. Beside
+    // another process of this node it has half.
+    let room = match args.request_room_mb {
+        Some(mb) => budget::room::Room::new(mb << 20),
+        None => budget::room::Room::of_memory((supervise::total_memory_mb().unwrap_or(16 << 10) as usize) << 20),
+    };
+    room.halve(listen::held());
+    logs::watch_room(&room);
+    auth.count_unknown(&room);
     let access = access::open(
         &args,
+        &room,
         &home,
         &auth,
         &mcp_products,
@@ -1542,8 +1557,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let router = on
         .info_route(trial, cluster.node_id().to_string())
         .merge(on.off_routes())
-        .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(auth.gate("api", router));
+        .merge(auth.counted(roll_access::oauth::public_router(access.clone())))
+        .merge(auth.gate("api", router))
+        .layer(axum::middleware::from_fn(nul::front));
     // The home of several regions: each write's answer, roll secrets' and those of the products a
     // read region's reads rest on (a new token, a session, a member), carries the beacon `seq` of
     // the beat after it, so the caller's reads in a read region wait for it
@@ -1789,6 +1805,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             write("ROLL_READY_FILE", b"ready\n")?;
             write("ROLL_SERVING_FILE", b"serving\n")?;
             info!("taking connections on the shared listeners");
+            // The process before this one is gone by then, or is ended.
+            let room = room.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(supervise::retire_deadline()).await;
+                room.halve(false);
+            });
         } else {
             code_sql::starting(false);
         }
@@ -1801,7 +1823,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             biased;
             r = &mut api => (None, r.map_err(anyhow::Error::from)),
             (r, ..) = futures::future::select_all(serving) => (None, r),
-            (grace, left, since) = stop(code.as_ref(), queues.as_ref(), databases.as_ref(), &cluster, &args, &hand, &mut signals) => {
+            (grace, left, since) = stop(code.as_ref(), queues.as_ref(), databases.as_ref(), &cluster, &args, &room, &hand, &mut signals) => {
                 metrics.flush();
                 // Queue clients go while the API finishes its requests: gradually, so they don't
                 // all reconnect at once (a node alone closes them quickly, as it always did).
@@ -2021,12 +2043,14 @@ const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
-async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
+#[allow(clippy::too_many_arguments)]
+async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, room: &budget::room::Room, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
     logs::stop_begins(cluster.node_id());
     if handover {
         info!("handing over to the next process on this node");
+        room.hands_over();
         let _ = hand.send(true);
         // Let the shared API's accept loop close before the edge's health check starts failing.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

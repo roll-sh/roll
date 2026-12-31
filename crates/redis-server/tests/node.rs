@@ -6,7 +6,7 @@ mod held;
 use redis_engine::Reply;
 use redis_server::client::RespClient;
 use redis_server::directory::AuthRequest;
-use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, StaticCatalog, route};
+use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, Owner, Refused, StaticCatalog, Tenure, route};
 use redis_server::persist::{Shipper, ShipperConfig};
 use redis_server::{Directory, serve_tcp};
 use std::net::SocketAddr;
@@ -364,6 +364,112 @@ async fn who_takes_no_more_is_let_go() {
         }
         tokio::time::timeout(Duration::from_secs(5), served).await.unwrap_or_else(|_| panic!("still there after {says:?}")).unwrap();
     }
+}
+
+/// A client has its place until it has signed in: one that doesn't is let go when that is lost, whatever it sends.
+#[tokio::test]
+async fn who_does_not_sign_in_is_let_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_, node) = start(None).await;
+    let places = roll_sign_in::SignIns::new("test", 10);
+    let at = SocketAddr::from(([127, 0, 0, 1], 1));
+    let connect = || {
+        let (c, theirs) = tokio::io::duplex(1 << 16);
+        let place = places.enter(at.ip(), Duration::from_millis(500)).into();
+        (c, tokio::spawn(redis_server::conn::serve_placed(redis_server::conn::Fixed(theirs), at, at, node.clone(), None, -1, Some(place))))
+    };
+    let (mut signed, stays) = connect();
+    signed.write_all(b"AUTH alpha_pa\r\n").await.unwrap();
+    signed.read_exact(&mut [0; 5]).await.unwrap();
+    let ((_silent, silent), (mut asks, asking)) = (connect(), connect());
+    let asks = tokio::spawn(async move { while asks.write_all(b"PING\r\nAUTH alpha_wrong\r\n").await.is_ok() && asks.read(&mut [0; 4096]).await.is_ok_and(|n| n > 0) {} });
+    for gone in [silent, asking, asks] {
+        tokio::time::timeout(Duration::from_secs(5), gone).await.expect("let go").unwrap();
+    }
+    assert!(!stays.is_finished());
+    signed.write_all(b"PING\r\n").await.unwrap();
+    let mut pong = [0; 7];
+    signed.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"+PONG\r\n");
+}
+
+/// Lets a node have a database when it's told to.
+struct Slow {
+    asked: std::sync::atomic::AtomicUsize,
+    go: tokio::sync::Semaphore,
+}
+
+impl Slow {
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Owner for Slow {
+    fn claim<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> futures::future::BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            self.go.acquire().await.unwrap().forget();
+            Ok(Box::new(Stays) as Box<dyn Tenure>)
+        })
+    }
+}
+
+struct Stays;
+
+impl Tenure for Stays {
+    fn ending(&self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn is_ending(&self) -> bool {
+        false
+    }
+}
+
+/// A load goes on without those who asked for it: the next one finds it as far as it got. Who has shown the database's own
+/// credential keeps nobody from a place while it waits, and the time a load takes is nobody's.
+#[tokio::test]
+async fn a_load_outlives_who_asked_for_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_, node) = start(None).await;
+    let owner = Arc::new(Slow { asked: Default::default(), go: tokio::sync::Semaphore::new(0) });
+    node.set_owner(owner.clone());
+    let places = roll_sign_in::SignIns::new("test", 1);
+    // Each from an address of its own, so that it gets the place of the one before.
+    let asks = |from: u8, auth: &'static [u8]| {
+        let at = SocketAddr::from(([127, 0, 0, from], 1));
+        let (mut c, theirs) = tokio::io::duplex(1 << 16);
+        let place = places.enter(at.ip(), Duration::from_millis(300)).into();
+        tokio::spawn(redis_server::conn::serve_placed(redis_server::conn::Fixed(theirs), at, at, node.clone(), None, -1, Some(place)));
+        tokio::spawn(async move {
+            c.write_all(auth).await.unwrap();
+            let mut answer = [0; 5];
+            c.read_exact(&mut answer).await.map(|_| answer)
+        })
+    };
+    let asked = async |n| {
+        while owner.asked() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // (Only the loaded database can tell that this isn't one of its passwords.)
+    let first = asks(1, b"AUTH alpha_wrong\r\n");
+    asked(1).await;
+    let second = asks(2, b"AUTH alpha_wrong\r\n");
+    assert!(first.await.unwrap().is_err(), "let go");
+    let owns = asks(3, b"AUTH alpha_pa\r\n");
+    assert!(second.await.unwrap().is_err(), "let go");
+    while places.waiting() > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let other = asks(4, b"AUTH beta_wrong\r\n");
+    asked(2).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    owner.go.add_permits(2);
+    assert_eq!(&owns.await.unwrap().expect("it waits"), b"+OK\r\n");
+    assert_eq!(&other.await.unwrap().expect("that wasn't its time"), b"-WRON");
+    assert_eq!(owner.asked(), 2);
 }
 
 /// A replica from outside is let go when its database leaves, whether it takes what it's sent or not; and one that takes nothing

@@ -26,6 +26,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::time::Instant;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -124,6 +125,10 @@ struct Reg {
 }
 
 const REMOTE_CREDIT: u32 = 64;
+/// How long a node may say that a delayed exchange isn't there before another one takes it.
+const OLDER_AFTER: Duration = Duration::from_secs(3);
+/// Or how often in a row it may have no numbers for it, asked twice a second.
+const OLDER_MISSING: u32 = 8;
 
 impl Reg {
     /// Hand buffered deliveries to the channel while it has credit; grant the owner as many.
@@ -352,14 +357,15 @@ impl Sent {
     }
 
     /// The number of a publish of `len` messages: the one it has, or a new one.
-    fn number(&mut self, passed: Option<Box<Passed>>, len: usize) -> Box<Passed> {
+    fn number(&mut self, passed: Option<Box<Passed>>, len: usize, goes_by: impl FnOnce() -> (u64, String)) -> Box<Passed> {
         let mut open = self.open.lock();
         let mut p = passed.unwrap_or_else(|| {
             let n = self.next;
             // (An empty batch has one, too.)
             self.next += len.max(1) as u64;
             open.insert(n);
-            Box::new(Passed { number: Number { from: self.from, n, open: n }, held: Some(Arc::new(Open(n, self.open.clone()))) })
+            let (seen, generation) = goes_by();
+            Box::new(Passed { number: Number { from: self.from, n, open: n }, held: Some(Arc::new(Open(n, self.open.clone()))), seen, generation })
         });
         p.number.open = open.first().copied().unwrap_or(p.number.n);
         p
@@ -370,6 +376,9 @@ impl Sent {
 struct RouterHost {
     inner: Arc<dyn QueueHost>,
     shared: Arc<QueueShared>,
+    cluster: Weak<Cluster>,
+    key: String,
+    vhost: String,
 }
 
 impl QueueHost for RouterHost {
@@ -384,6 +393,15 @@ impl QueueHost for RouterHost {
     }
     fn pace(&self) -> Arc<Pace> {
         self.inner.pace()
+    }
+    fn owns(&self) -> bool {
+        self.cluster.upgrade().is_some_and(|c| c.nodes.guard(&self.key).is_some())
+    }
+    fn seen(&self) -> u64 {
+        self.cluster.upgrade().map_or(0, |c| c.seen())
+    }
+    fn knows(&self, seen: u64) -> bool {
+        self.cluster.upgrade().is_some_and(|c| c.knows(&self.vhost, seen))
     }
     fn queue_removed(&self, name: &str) {
         self.shared.deleted.store(true, Ordering::Release);
@@ -403,6 +421,8 @@ pub(crate) struct Router {
     /// How many owners on other nodes were found so far, and which node last said it isn't it any more.
     owners: u64,
     left: Option<String>,
+    /// A delayed exchange's: since when that node keeps saying so, and when it last did.
+    nowhere: Option<(Instant, Instant)>,
     tenure: Option<Tenure>,
     /// A command waits for the queue to be found.
     asked: bool,
@@ -459,6 +479,7 @@ impl Router {
             sent: Sent::new(),
             owners: 0,
             left: None,
+            nowhere: None,
             tenure: None,
             asked: false,
             looking: false,
@@ -492,16 +513,16 @@ impl Router {
     /// node).
     async fn resolve(&mut self, first: bool) -> mq_core::Result<()> {
         let Some(c) = self.cluster() else { return Err(AmqpError::internal("cluster stopped")) };
-        let (mut wait, mut due) = (crate::LOOK_AGAIN, tokio::time::Instant::now());
+        let (mut wait, mut due) = (crate::LOOK_AGAIN, Instant::now());
         loop {
             // It looks here every time, and asks the others less and less often.
             let d = match c.nodes.guard(&self.key) {
                 Some(g) => Decision::Local(g),
-                None if tokio::time::Instant::now() < due => Decision::Wait(crate::LOOK_AGAIN),
+                None if Instant::now() < due => Decision::Wait(crate::LOOK_AGAIN),
                 None => {
                     let d = c.decide(&self.key, &self.shared, &|| first || self.used()).await;
                     let nothing_new = if let Decision::Wait(d) = &d { *d } else { Duration::ZERO };
-                    due = tokio::time::Instant::now() + wait.max(nothing_new).min(crate::ASK_AGAIN);
+                    due = Instant::now() + wait.max(nothing_new).min(crate::ASK_AGAIN);
                     wait = (wait * 2).min(crate::ASK_AGAIN);
                     d
                 }
@@ -531,6 +552,32 @@ impl Router {
         }
     }
 
+    /// The node that should have a delayed exchange may be an older one, which knows of queues only and leaves
+    /// it alone. Then this one takes it.
+    async fn take_from_older(&mut self) {
+        if self.start.delayed.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let (since, _) = *self.nowhere.insert(self.nowhere.filter(|(_, last)| now - *last < Duration::from_secs(2)).map_or((now, now), |(since, _)| (since, now)));
+        if now - since >= OLDER_AFTER
+            && let Some(c) = self.cluster()
+        {
+            self.take_free(&c).await;
+        }
+    }
+
+    /// Take the lease here if nobody has it. Whether this node has it now.
+    async fn take_free(&self, c: &Arc<Cluster>) -> bool {
+        match c.nodes.lease(&self.key).await {
+            Ok(guard) => guard.is_some(),
+            Err(e) => {
+                debug!(queue = %self.key, error = %e, "can't take the lease");
+                false
+            }
+        }
+    }
+
     fn runs_on(&mut self, peer: Arc<Peer>) {
         *self.rref.remote.lock() = Some(peer.clone());
         self.left.take_if(|n| *n != peer.node);
@@ -547,9 +594,11 @@ impl Router {
     /// every earlier owner out of the log store.
     async fn start_local(&mut self, c: &Arc<Cluster>, guard: Guard) -> mq_core::Result<()> {
         let epoch = guard.epoch();
-        c.find_log(&mut self.start).await?;
+        if self.start.delayed.is_none() {
+            c.find_log(&mut self.start).await?;
+        }
         let mut s = self.start.clone();
-        s.host = Arc::new(RouterHost { inner: self.host.clone(), shared: self.shared.clone() });
+        s.host = Arc::new(RouterHost { inner: self.host.clone(), shared: self.shared.clone(), cluster: self.cluster.clone(), key: self.key.clone(), vhost: self.start.meta.vhost.clone() });
         let inner = s.spawn_local(c.broker_logs().as_ref(), epoch.max(0) as u64).await?;
         if !guard.is_valid() {
             inner.stop().await;
@@ -776,6 +825,7 @@ impl Router {
                             // The store may name it for a while yet.
                             let again = self.left.replace(p.node.clone()).is_some_and(|n| n == p.node);
                             self.target = Target::None;
+                            self.take_from_older().await;
                             tokio::time::sleep(if again { crate::LOOK_AGAIN } else { Duration::from_millis(10) }).await;
                             let _ = self.resolve(false).await;
                         }
@@ -821,7 +871,14 @@ impl Router {
             }
             if let Target::Local(o) = &self.target {
                 c.owned.write().remove(&self.key);
-                o.inner.stop().await;
+                let (reply, emptied) = tokio::sync::oneshot::channel();
+                // (It may have been deleted during a handover, which ends here then.)
+                let deleted = deleted || self.shared.deleted.load(Ordering::Acquire);
+                if deleted && self.start.delayed.is_some() && o.inner.send(QueueCmd::Delete { if_unused: false, if_empty: false, reply }).await.is_ok() {
+                    let _ = emptied.await;
+                } else {
+                    o.inner.stop().await;
+                }
             }
             // Only a deleted queue gives its lease up for good: the log of a queue that still
             // exists refuses lease epochs older than its last owner's, and a deleted lease starts
@@ -862,6 +919,10 @@ impl Router {
             }
             Target::Remote(p) if !p.is_closed() => {
                 if c.nodes.guard(&self.key).is_some() {
+                    return self.found(Found::Here).await;
+                }
+                // Nobody may have sent anything since that node let go of a delayed exchange.
+                if self.start.delayed.is_some() && self.rref.missing.load(Ordering::Relaxed) >= OLDER_MISSING && self.take_free(&c).await {
                     return self.found(Found::Here).await;
                 }
                 // Its owner is there, so it's served while the others are asked.
@@ -970,8 +1031,8 @@ impl Router {
     /// Whoever wants a message gets it from the next owner (`held`), or its ack would come too late. (What a
     /// client sends without waiting for that answer can overtake it.) True when the router should stop.
     async fn serve_while(&mut self, rx: &mut mpsc::Receiver<QueueCmd>, held: &mut Vec<QueueCmd>, most: Duration, busy: impl Fn() -> bool) -> bool {
-        let until = tokio::time::Instant::now() + most;
-        while busy() && !self.shared.deleted.load(Ordering::Acquire) && tokio::time::Instant::now() < until {
+        let until = Instant::now() + most;
+        while busy() && !self.shared.deleted.load(Ordering::Acquire) && Instant::now() < until {
             let cmd = match tokio::time::timeout(Duration::from_millis(20), rx.recv()).await {
                 Ok(Some(cmd)) => cmd,
                 Ok(None) => return true,
@@ -1151,8 +1212,21 @@ impl Router {
         match cmd {
             QueueCmd::Publish { msg, confirm, reply, passed } => {
                 // One that nobody waits for is answered before it's stored: a number would say too much.
-                let passed = (confirm.is_some() || reply.is_some()).then(|| self.sent.number(passed, 1));
-                let req = Req::Publish { q, wait: reply.is_some(), confirm: confirm.is_some(), passed: passed.as_deref().map(rpc::number_out) };
+                let passed = (confirm.is_some() || reply.is_some()).then(|| {
+                    self.sent.number(passed, 1, || match self.start.delayed {
+                        Some(_) => (c.seen(), self.start.meta.generation.clone()),
+                        None => Default::default(),
+                    })
+                });
+                let of = passed.as_deref().filter(|_| self.start.delayed.is_some());
+                let req = Req::Publish {
+                    q,
+                    wait: reply.is_some(),
+                    confirm: confirm.is_some(),
+                    passed: passed.as_deref().map(rpc::number_out),
+                    seen: of.map(|p| p.seen),
+                    generation: of.map(|p| p.generation.clone()).unwrap_or_default(),
+                };
                 let blob = encode_msg(&msg);
                 let fut = self.remote(peer, req, vec![blob], move |rep| match rep {
                     Reply::Ok(v, _) => {
@@ -1415,7 +1489,7 @@ impl Router {
             (Target::Remote(peer), StreamCmd::Publish(mut p)) => {
                 // (With a publisher's name the stream knows by itself what it has.)
                 if p.writer.is_none() {
-                    p.passed = Some(self.sent.number(p.passed, p.entries.len()));
+                    p.passed = Some(self.sent.number(p.passed, p.entries.len(), Default::default));
                 }
                 let ids: Vec<u64> = p.entries.iter().map(|(id, _)| *id).collect();
                 let blobs: Vec<Bytes> = p.entries.iter().map(|(_, e)| e.clone()).collect();
