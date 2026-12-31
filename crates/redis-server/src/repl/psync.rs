@@ -727,10 +727,11 @@ impl Follower {
             out
         };
         wr.write_all(&ack(self.applied())).await?;
-        let mut dbsel = self.selected.load(Ordering::SeqCst);
+        let mut held = Held::new(self.selected.load(Ordering::SeqCst));
         // (With the copy, if there was one.)
         let mut room = self.room().await?;
-        for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
+        let n = buf.len();
+        for o in self.apply_redis(&mut buf, n, &mut held, &mut room).await? {
             wr.write_all(&ack(o)).await?;
         }
         room.check(buf.len())?;
@@ -744,7 +745,7 @@ impl Follower {
                     }
                     self.db.io.repl_in.fetch_add(n as u64, Ordering::Relaxed);
                     self.last_contact.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
-                    for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
+                    for o in self.apply_redis(&mut buf, n, &mut held, &mut room).await? {
                         wr.write_all(&ack(o)).await?;
                     }
                     room.check(buf.len())?;
@@ -858,51 +859,134 @@ impl Follower {
         .await?
     }
 
-    /// Apply the complete commands in `buf`. Every byte counts in the offset, PINGs and
-    /// `REPLCONF GETACK` included; returns the offsets GETACKs asked to acknowledge. `room` learns what the
-    /// database takes with them.
-    fn apply_redis(&self, buf: &mut BytesMut, dbsel: &mut u16, room: &mut Room) -> anyhow::Result<Vec<u64>> {
-        let mut effects = Vec::new();
+    /// Apply what's whole of what came, the last `n` bytes of it now: commands, and transactions once their
+    /// `EXEC` is there. Every byte counts in the offset, PINGs and `REPLCONF GETACK` included; returns the
+    /// offsets GETACKs asked to acknowledge. `room` learns what the database takes with them.
+    async fn apply_redis(self: &Arc<Self>, buf: &mut BytesMut, n: usize, held: &mut Held, room: &mut Room) -> anyhow::Result<Vec<u64>> {
+        held.raw.extend_from_slice(&buf[buf.len() - n..]);
         let mut acks = Vec::new();
-        let mut offset = self.applied();
-        let raw = buf.clone().freeze();
         let limits = redis_proto::Limits { authenticated: true, ..Default::default() };
         loop {
             let before = buf.len();
             let Some(args) = redis_proto::parse_request(buf, limits).map_err(|e| anyhow::anyhow!("corrupt stream: {e}"))? else { break };
-            let len = (before - buf.len()) as u64;
-            if args.is_empty() {
-                offset += len;
-                continue;
+            // (What's held isn't acknowledged.)
+            if let [c, what, ..] = &args[..]
+                && eq(c, "replconf")
+                && eq(what, "getack")
+                && !held.open
+            {
+                acks.push(self.applied() + held.parsed as u64);
             }
-            if eq(&args[0], "replconf") {
-                if args.len() >= 2 && eq(&args[1], "getack") {
-                    acks.push(offset);
-                }
-            } else if args.len() == 2 && eq(&args[0], "select") {
-                *dbsel = std::str::from_utf8(&args[1])?.parse()?;
-            } else if !eq(&args[0], "ping") {
-                effects.push(redis_engine::Effect { db: *dbsel, args });
-            }
-            offset += len;
+            held.take(args, before - buf.len())?;
         }
-        let consumed = (offset - self.applied()) as usize;
-        if consumed > 0 {
-            let mut eng = self.db.engine(0);
-            // (Nobody waits for this link when somebody else is followed from now on, or nobody.)
-            anyhow::ensure!(eng.replica && self.is_followed(), "this server follows somebody else, or nobody, by now");
-            if !effects.is_empty() {
-                eng.apply_all(&effects);
-            }
-            // Our stream is the primary's, byte for byte (not the effects re-encoded), so our
-            // replicas and backlog continue it, also after a failover.
-            eng.take_effects();
-            self.db.publish_bytes(raw.slice(..consumed), *dbsel);
-            self.selected.store(*dbsel, Ordering::SeqCst);
-            self.applied.store(offset, Ordering::SeqCst);
-            room.look(&eng);
+        if let Some(whole) = held.whole() {
+            // (A large one takes a while, and others need this thread. Nobody asks from `applied` meanwhile: only
+            // a stop ends this wait, there's no next link of this follower's then, and another's waits for the
+            // engine first, see [`Follower::follow_redis`].)
+            let looked = if whole.raw.len() > LARGE {
+                let me = self.clone();
+                tokio::task::spawn_blocking(move || me.apply_whole(whole)).await??
+            } else {
+                self.apply_whole(whole)?
+            };
+            (room.used, room.max) = (looked.used, looked.max);
         }
         Ok(acks)
+    }
+
+    /// In one go, for who reads here, for our log and for our replicas.
+    fn apply_whole(&self, whole: Whole) -> anyhow::Result<Room> {
+        let mut eng = self.db.engine(0);
+        // (Nobody waits for this link when somebody else is followed from now on, or nobody.)
+        anyhow::ensure!(eng.replica && self.is_followed(), "this server follows somebody else, or nobody, by now");
+        if !whole.effects.is_empty() {
+            eng.apply_all(&whole.effects);
+        }
+        // Our stream is the primary's, byte for byte (not the effects re-encoded), so our
+        // replicas and backlog continue it, also after a failover.
+        eng.take_effects();
+        let bytes = whole.raw.len() as u64;
+        self.db.publish_bytes(whole.raw, whole.db);
+        self.selected.store(whole.db, Ordering::SeqCst);
+        self.applied.fetch_add(bytes, Ordering::SeqCst);
+        Ok(Room::of(&eng))
+    }
+}
+
+/// More than this is applied on a thread that nobody else waits for.
+const LARGE: usize = 1 << 20;
+
+/// What came of a primary's stream and isn't applied: a command that isn't all there, and a transaction until
+/// its `EXEC` is. (A script's writes come as one, too.) So nobody sees half of one here, and neither our log
+/// nor our position ends in the middle of it. It's the link's: when that ends, the primary sends all of it
+/// again.
+struct Held {
+    /// Byte for byte, from where the database is on.
+    raw: BytesMut,
+    /// Of `raw`, what's parsed, and what that comes to.
+    parsed: usize,
+    effects: Vec<redis_engine::Effect>,
+    db: u16,
+    /// Between a `MULTI` and its `EXEC`.
+    open: bool,
+    /// That one is too large to be held: it's applied as it comes.
+    through: bool,
+    /// What's held of it takes so much.
+    takes: usize,
+    /// Up to here it's whole: bytes, effects, and the logical database it's in then.
+    whole: usize,
+    whole_effects: usize,
+    whole_db: u16,
+}
+
+/// What's applied in one go.
+struct Whole {
+    raw: Bytes,
+    effects: Vec<redis_engine::Effect>,
+    db: u16,
+}
+
+impl Held {
+    /// A transaction that takes more isn't held.
+    const MOST: usize = 32 << 20;
+    /// What an effect and an argument take beside their bytes.
+    const EACH: usize = 64;
+
+    fn new(db: u16) -> Held {
+        Held { raw: BytesMut::new(), parsed: 0, effects: Vec::new(), db, open: false, through: false, takes: 0, whole: 0, whole_effects: 0, whole_db: db }
+    }
+
+    /// The next command, `len` bytes of the stream.
+    fn take(&mut self, args: Vec<Bytes>, len: usize) -> anyhow::Result<()> {
+        self.parsed += len;
+        // (The bytes are there twice, as they came and in the effects.)
+        self.takes += 2 * len + (args.len() + 1) * Self::EACH;
+        match &args[..] {
+            [] => {}
+            [c, ..] if eq(c, "replconf") || eq(c, "ping") => {}
+            [c, db] if eq(c, "select") => self.db = std::str::from_utf8(db)?.parse()?,
+            [c] if eq(c, "multi") => self.open = true,
+            // (No primary sends a `DISCARD`. The log and our replicas have the bytes, and don't know one either.)
+            [c] if eq(c, "exec") || eq(c, "discard") => (self.open, self.through) = (false, false),
+            _ => self.effects.push(redis_engine::Effect { db: self.db, args }),
+        }
+        self.through |= self.open && self.takes > Self::MOST;
+        if !self.open || self.through {
+            (self.whole, self.whole_effects, self.whole_db, self.takes) = (self.parsed, self.effects.len(), self.db, 0);
+        }
+        Ok(())
+    }
+
+    /// What's whole by now, to be applied.
+    fn whole(&mut self) -> Option<Whole> {
+        if self.whole == 0 {
+            return None;
+        }
+        let held = self.effects.split_off(self.whole_effects);
+        let whole = Whole { raw: self.raw.split_to(self.whole).freeze(), effects: std::mem::replace(&mut self.effects, held), db: self.whole_db };
+        self.parsed -= self.whole;
+        (self.whole, self.whole_effects) = (0, 0);
+        Some(whole)
     }
 }
 
@@ -1241,5 +1325,37 @@ mod tests {
         assert_eq!((gave_way.load(Ordering::Relaxed), began.elapsed().as_secs() / 60), (1, 5));
         drop(turn);
         next.await.unwrap();
+    }
+
+    /// A transaction is whole with its `EXEC`. One that's too large goes on as it comes, and the next one is
+    /// held again.
+    #[test]
+    fn a_transaction_is_held_until_its_exec() {
+        let value = "x".repeat(1 << 20);
+        let mut held = Held::new(0);
+        let take = |held: &mut Held, a: &[&str]| {
+            held.raw.extend_from_slice(&[b'.'; 10]);
+            held.take(args(a), 10).unwrap();
+            held.whole().map(|w| (w.raw.len(), w.effects.len(), w.db))
+        };
+        assert_eq!(take(&mut held, &["SET", "a", "v"]), Some((10, 1, 0)));
+        for _ in 0..2 {
+            assert_eq!((take(&mut held, &["MULTI"]), take(&mut held, &["SELECT", "2"]), take(&mut held, &["SET", "b", "v"])), (None, None, None));
+            assert_eq!((held.whole_db, take(&mut held, &["EXEC"])), (0, Some((40, 1, 2))));
+            assert_eq!(take(&mut held, &["SELECT", "0"]), Some((10, 0, 0)));
+            // What the log would make of a `DISCARD`: the same as of an `EXEC`.
+            assert_eq!((take(&mut held, &["MULTI"]), take(&mut held, &["SELECT", "5"]), take(&mut held, &["SET", "c", "v"])), (None, None, None));
+            assert_eq!(take(&mut held, &["DISCARD"]), Some((40, 1, 5)));
+            assert_eq!(take(&mut held, &["SELECT", "0"]), Some((10, 0, 0)));
+            // (An `EXEC` alone: the log ended inside one before.)
+            assert_eq!(take(&mut held, &["EXEC"]), Some((10, 0, 0)));
+            // Too large. (What it takes is counted by its length here.)
+            assert_eq!(take(&mut held, &["MULTI"]), None);
+            held.take(args(&["SET", "d", &value]), Held::MOST).unwrap();
+            assert_eq!((held.whole_effects, held.open), (1, true));
+            held.raw.resize(held.parsed, b'.');
+            assert!(held.whole().is_some());
+            assert_eq!((take(&mut held, &["SET", "e", "v"]), take(&mut held, &["EXEC"])), (Some((10, 1, 0)), Some((10, 0, 0))));
+        }
     }
 }

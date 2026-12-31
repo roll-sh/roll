@@ -588,3 +588,48 @@ async fn copies_take_turns() {
     until("its turn", || follows(&db) && db.total_keys() == 1).await;
     assert!(!redis_server::repl::psync::waits(&db));
 }
+
+/// What the primary runs in one go (a transaction, a script) comes as `MULTI`, its commands and `EXEC`. The
+/// link can end between any two of them. It's applied once all of it is there, so what comes after the load is
+/// all of it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_cut_in_the_middle_is_whole_after_a_load() {
+    let (out, up) = outside().await;
+    let o = persist::test_objects("cut");
+    // (With something before it, in another logical database than it ends in.)
+    let first = [&["SELECT", "0"][..], &["SET", "zero", "v"]];
+    let all = [&["MULTI"][..], &["SET", "one", "v"], &["INCR", "count"], &["SELECT", "2"], &["SET", "two", "v"], &["EXEC"]];
+    let send = |cmds: &[&[&str]]| {
+        let mut raw = bytes::BytesMut::new();
+        for c in cmds {
+            redis_proto::encode_command(c.iter().map(|a| a.as_bytes()), &mut raw);
+        }
+        out.publish_bytes(raw.freeze(), 0);
+    };
+    let (mut at, mut n) = node("n0", &o, Some(1)).await;
+    assert_eq!(replicaof(&mut client(at, "a").await, up).await, Reply::Ok);
+    until("the link", || follows(&n.get_loaded("a").unwrap())).await;
+    let copies = out.io.sync_full.load(SeqCst);
+    let mut before = state(&n.get_loaded("a").unwrap());
+    for cut in 1..all.len() {
+        send(&[&first, &all[..cut]].concat());
+        let db = n.get_loaded("a").unwrap();
+        // Nobody sees a part of it, and the position is where it begins.
+        until("what's before it", || state(&db).iter().any(|k| k.contains("zero"))).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        before.push("0 b\"zero\" Bulk(b\"v\")".into());
+        before.sort();
+        before.dedup();
+        assert_eq!((&state(&db), db.repl_offset() < out.repl_offset()), (&before, true), "cut after {cut}");
+        n.evict("a").await.unwrap();
+        send(&all[cut..]);
+        (at, n) = node(&format!("n{cut}"), &o, Some(1)).await;
+        client(at, "a").await;
+        let db = n.get_loaded("a").unwrap();
+        until("the rest", || follows(&db) && db.repl_offset() == out.repl_offset()).await;
+        let count = format!("0 b\"count\" Bulk(b\"{cut}\")");
+        assert_eq!(state(&db), [&count, "0 b\"first\" Bulk(b\"v\")", "0 b\"one\" Bulk(b\"v\")", "0 b\"zero\" Bulk(b\"v\")", "2 b\"two\" Bulk(b\"v\")"], "cut after {cut}");
+        before = state(&db);
+    }
+    assert_eq!(out.io.sync_full.load(SeqCst), copies, "a copy was made");
+}

@@ -48,6 +48,8 @@ roll without stopping it.
 - `REPLICAOF` and `REPLICAOF NO ONE` are answered once that's stored. They aren't possible inside `MULTI`.
 - A database that follows stays awake, and is billed as awake, also with nobody connected to it. Once it has
   been without its link to your server for a day, it sleeps like any other, until somebody connects.
+- What your server runs in one go (`MULTI` … `EXEC`, a script) is there in one go here, too, up to about 16 MB. A
+  larger one arrives piece by piece.
 - All logical databases (`SELECT`) and function libraries come along. A library whose code takes over half
   a second to load is refused, and the copy with it.
 - Read replicas of the database take the copy over by themselves, a few seconds later.
