@@ -1846,7 +1846,8 @@ applies: every cluster is this node's.
   ([Connectors](#connectors)). It waits for the requests that run on it, not for answers it still
   streams (a completion's, a chat's): they need only their upstream, and go on from the node that
   began them, which stays in the cluster until they're sent, for as long as a handoff may take.
-  Their tokens are metered from there. An owner gives an idle
+  Their tokens are metered from there: a node that stops makes its last metering pass after that.
+  Only those of an answer that still isn't sent by then can be missing (it is cut). An owner gives an idle
   cluster's lease up (`Cluster::release_if_idle`) once it has unloaded, so a sleeping cluster
   belongs to nobody and costs no node anything.
 - **Requests**: the Elasticsearch REST listener and the edge's `<cluster>.search.<region>.<domain>`
