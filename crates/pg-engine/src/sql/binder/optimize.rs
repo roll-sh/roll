@@ -1836,6 +1836,7 @@ fn setop_collation(left: &Plan, right: &Plan, c: usize) -> Option<(String, bool)
                 },
                 _ => None,
             },
+            Plan::SetOp { nondet, .. } if let Some(Some(n)) = nondet.get(c) => Some((n.clone(), false)),
             Plan::SetOp { left, right, .. } => setop_collation(left, right, c),
             Plan::Sort { input, .. }
             | Plan::Filter { input, .. }

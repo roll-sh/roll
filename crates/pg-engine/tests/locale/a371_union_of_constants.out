@@ -1,0 +1,269 @@
+> CREATE DATABASE locale_uoc TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_uoc
+
+> CREATE TABLE t(k int, n text, c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, x, x FROM unnest(ARRAY['b', 'A', 'a', 'B', '_', 'Z']) WITH ORDINALITY z(x, g)
+-- INSERT 0 6
+
+> SELECT 'zz'::name::text z UNION SELECT n FROM t ORDER BY 1
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT n z FROM t UNION SELECT 'zz'::name::text ORDER BY z
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name::text z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name::text z UNION ALL SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name::text z EXCEPT SELECT 'q' UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t EXCEPT SELECT 'A'::name::text ORDER BY 1 DESC) s
+string_agg:text
+b a _ Z B
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t INTERSECT (SELECT 'a'::name::text UNION SELECT 'B' UNION SELECT '_') ORDER BY 1) s
+string_agg:text
+B _ a
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM ((SELECT 'zz'::name::text z LIMIT 1) UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (SELECT 'zz'::name::text z, k FROM t OFFSET 0) q UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT ('zz' COLLATE "C") z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz' z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+_ a A b B Z zz
+-- SELECT 1
+
+> SELECT z, count(*) OVER (ORDER BY z) FROM (SELECT 'zz'::name::text z UNION SELECT n FROM t) s ORDER BY z
+z:text | count:int8
+A | 1
+B | 2
+Z | 3
+_ | 4
+a | 5
+b | 6
+zz | 7
+-- SELECT 7
+
+> SELECT max(z), min(z), string_agg(z, ' ' ORDER BY z) FROM (SELECT 'zz'::name::text z UNION SELECT n FROM t) s
+max:text | min:text | string_agg:text
+zz | A | A B Z _ a b zz
+-- SELECT 1
+
+> SELECT 'zz'::name::text z UNION SELECT c FROM t ORDER BY 1 LIMIT 3
+z:text
+A
+B
+Z
+-- SELECT 3
+
+> SELECT 'zz'::name::text z UNION SELECT n COLLATE "en-US-x-icu" FROM t ORDER BY 1
+z:text
+_
+a
+A
+b
+B
+Z
+zz
+-- SELECT 7
+
+> CREATE VIEW v AS SELECT 'zz'::name::text z UNION SELECT n FROM t
+-- CREATE VIEW
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM v ORDER BY z) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT attcollation::regcollation FROM pg_attribute WHERE attrelid = 'v'::regclass AND attnum = 1
+attcollation:4191
+"C"
+-- SELECT 1
+
+> PREPARE p(text) AS SELECT $1::name::text z UNION SELECT n FROM t ORDER BY 1
+-- PREPARE
+
+> EXECUTE p('zz')
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT z FROM v ORDER BY z OFFSET 4
+z:text
+a
+b
+zz
+-- SELECT 3
+
+> SELECT z FROM v WHERE z > 'A' ORDER BY z LIMIT 4
+z:text
+B
+Z
+_
+a
+-- SELECT 4
+
+> SELECT DISTINCT ON (z) z FROM v ORDER BY z
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> SELECT DISTINCT ON (z > 'B') z FROM v ORDER BY z > 'B', z
+z:text
+A
+Z
+-- SELECT 2
+
+> WITH RECURSIVE r(z, i) AS (SELECT 'zz'::name::text, 0 UNION SELECT n, k FROM t, r WHERE i = 0) SELECT z FROM r ORDER BY z
+z:text
+A
+B
+Z
+_
+a
+b
+zz
+-- SELECT 7
+
+> WITH RECURSIVE r(z) AS (SELECT n FROM t WHERE k = 1 UNION SELECT 'A'::name::text || z FROM r WHERE length(z) < 3) SELECT z FROM r ORDER BY z
+ERROR 42P21: recursive query "r" column 1 has collation "default" in non-recursive term but collation "C" overall (at 32)
+HINT: Use the COLLATE clause to set the collation of the non-recursive term.
+
+> CREATE FUNCTION fn(name) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::text'
+-- CREATE FUNCTION
+
+> SELECT string_agg(z, ' ') FROM (SELECT ('zz'::name)::varchar z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT 'zz'::name || '' z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t UNION SELECT fn('zz') ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT n z FROM t UNION SELECT n FROM t UNION SELECT 'zz'::name::text ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM ((SELECT n z FROM t UNION SELECT 'zz'::name::text) EXCEPT SELECT 'q' ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM ((SELECT n z FROM t UNION ALL SELECT 'zz'::name::text) UNION SELECT 'q' ORDER BY 1) s
+string_agg:text
+A B Z _ a b q zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (VALUES ('zz'::name::text)) s(z) UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT max('zz'::name::text) z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT DISTINCT 'zz'::name::text z UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (SELECT 'zz'::name::text z GROUP BY 1) q UNION SELECT n FROM t ORDER BY 1) s
+string_agg:text
+A B Z _ a b zz
+-- SELECT 1
+
+> SELECT string_agg(z || k, ' ') FROM (SELECT 'zz'::name::text z, k FROM t WHERE k = 1 UNION SELECT n, k FROM t ORDER BY 1, 2) s
+string_agg:text
+A2 B4 Z6 _5 a3 b1 zz1
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT DISTINCT z FROM (VALUES ('zz'::name::text), ('a'), ('B')) s(z) ORDER BY z) s
+string_agg:text
+B a zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (VALUES ('zz'::name::text), ('a'), ('B')) s(z) GROUP BY z ORDER BY z) s
+string_agg:text
+B a zz
+-- SELECT 1
+
+> SELECT string_agg(z, ' ') FROM (SELECT z FROM (SELECT DISTINCT z FROM v) s ORDER BY z OFFSET 2) s
+string_agg:text
+Z _ a b zz
+-- SELECT 1
+
+> SELECT a.z, b.n FROM v a JOIN t b ON a.z = b.n ORDER BY a.z
+z:text | n:text
+A | A
+B | B
+Z | Z
+_ | _
+a | a
+b | b
+-- SELECT 6
+

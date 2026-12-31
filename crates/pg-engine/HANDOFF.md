@@ -51533,3 +51533,8 @@ Test locale a371_taken_out.
 
 `coalesce(NULL, d)` of a domain is of its base type (select_common_type counts the NULL), also
 once the NULL is gone. `ORDER BY (SELECT s2(c, u))`, s2 merged and its arguments' collations in conflict, raised a false 42P22: the sub-select has the body's (`plan_col_collation`), which a sort by it takes. Left: 18.6 refuses such a sub-select in a comparison, here it is answered, as before a371-125. A merged body that is a parameter left to its DEFAULT kept the mark of an argument without a say (`OMITTED_COLLATE`), and a comparison of two such calls had no collation at all: a false 42P22. Test locale a371_sub_select_body.
+
+### A set operation names the collation its queries' plans don't say (a371-131)
+
+`SELECT 'zz'::name::text UNION SELECT n .. ORDER BY 1` is sorted by "C", which the name brings (as an implicit one it wins over the default). The binder knows it by the constant's address (`const_colls`); what sorts the rows reads it off the plan (since 29 December) and took the default: rows in another order, and other rows
+after an OFFSET over a view (a372), silently, where the default isn't "C". Such a column is named in the SetOp's `nondet`, which `output_collation`, `setop_collation` and `colls::column` read first. Main has it right. Test locale a371_union_of_constants.
