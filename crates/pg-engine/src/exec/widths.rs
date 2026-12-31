@@ -50,7 +50,8 @@ const LIMIT: &str = "a LIMIT over a join";
 pub(super) fn expect(plan: &Arc<Plan>, whose: &'static str, keys: Vec<SortKey>, norms: &[pipe::Norm], ctx: &ExecCtx) {
     if cfg!(debug_assertions) && !keys.is_empty() {
         let order = Order { whose, keys, norms: norms.to_vec(), last: None };
-        ctx.expected.borrow_mut().insert(Arc::as_ptr(plan) as usize, order);
+        // (The plan with it: one that a recheck makes is freed after it, and another at its address isn't to be held to its order.)
+        ctx.expected.borrow_mut().insert(Arc::as_ptr(plan) as usize, (plan.clone(), order));
     }
 }
 
@@ -385,7 +386,7 @@ impl Width {
         if cfg!(debug_assertions) {
             columns_as_named(plan, ctx);
         }
-        let mut orders: Vec<Order> = ctx.expected.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned().into_iter().collect();
+        let mut orders: Vec<Order> = ctx.expected.borrow().get(&(Arc::as_ptr(plan) as usize)).map(|(_, o)| o.clone()).into_iter().collect();
         // (A LIMIT reads no key: one nothing above reads may be NULL.)
         if let Some(n) = &need {
             for o in orders.iter_mut().filter(|o| o.whose == LIMIT) {

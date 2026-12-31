@@ -519,6 +519,7 @@ impl Binder<'_, '_> {
                 && (once || !self_ref(&plan))
                 && wanted
                 && !crate::sql::paths::plan_volatile_deep(&plan)
+                && !crate::sql::paths::calls_volatile_sql(&plan)
                 && !crate::exec::reads_enclosing(&plan, 0))
             .then(|| Arc::new(plan.clone()));
             // (Inlined, it is a FROM subquery: one Postgres doesn't pull up keeps its level.)
@@ -2041,6 +2042,8 @@ impl Binder<'_, '_> {
         }
         // WHERE
         if let Some(w) = s.where_clause.as_deref() {
+            let reads = self.level().reads;
+            self.level().written.where_volatile = false;
             let pred = match self.in_clause(Clause::Where, |b| b.bind_expr(w)) {
                 Ok(p) => self.coerce_bool_at(p, "WHERE", w),
                 Err(e) => Err(e),
@@ -2058,6 +2061,15 @@ impl Binder<'_, '_> {
                     );
                 }
             };
+            let volatile = crate::exec::epq::asks_volatile(&pred);
+            let lv = self.level();
+            lv.written.where_reads = lv.reads > reads;
+            lv.written.where_volatile |= volatile;
+            if lv.written.where_reads && !lv.written.where_volatile {
+                let cat = &self.cat;
+                let keys = super::HashKey::of(&pred, &|t| cat.type_hashable(t));
+                self.level().hash_keys = keys;
+            }
             let pred = self.simplify_where(pred);
             let below = self.level().on_reads > 0;
             self.note_joins_read(&pred, below);
@@ -7205,7 +7217,7 @@ impl Binder<'_, '_> {
                     }
                 }
                 let reads = self.level().reads;
-                let r = self.in_clause(Clause::JoinOn, |b| b.bind_expr(q));
+                let r = self.in_on(kind, nleft, |b| b.bind_expr(q));
                 self.unreachable.truncate(n0);
                 let lv = self.level();
                 lv.on_reads += lv.reads - reads;
@@ -7467,7 +7479,7 @@ impl Binder<'_, '_> {
         };
         // (Of an ANY that stays a subquery only its test is a condition.)
         let reads = |q: &Expr| match q {
-            Expr::Subquery(s) if joined(q) && s.joined != Joined::Merged => s.left.iter().any(around),
+            Expr::Subquery(s) if joined(q) && !matches!(s.joined, Joined::Merged | Joined::Apart) => s.left.iter().any(around),
             q => around(q),
         };
         lv.written.join_reads |= parts.iter().any(joined) && (below || parts.iter().any(reads));
