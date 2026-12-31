@@ -105,11 +105,13 @@ pub struct NodeConfig {
     /// MIGRATE, REPLICAOF and FAILOVER connect to public addresses only (`roll_net::private_ip`):
     /// on servers that others' databases run on.
     pub public_only: bool,
+    /// Copies of primaries outside take turns in it. Without one they don't.
+    pub copies: Option<Arc<crate::copies::Copies>>,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
-        Self { idle_timeout: Some(Duration::from_secs(300)), domain: None, snapshots: SnapshotPolicy::default(), handoff_spread: Duration::from_secs(2), public_only: false }
+        Self { idle_timeout: Some(Duration::from_secs(300)), domain: None, snapshots: SnapshotPolicy::default(), handoff_spread: Duration::from_secs(2), public_only: false, copies: None }
     }
 }
 
@@ -446,6 +448,9 @@ impl Node {
             // against the catalog on every AUTH) or a password the tenant gives it.
             db.acl.write().remove_default_password();
             db.sync_writes.store(spec.sync_writes, Ordering::Relaxed);
+            if let Some(c) = &self.cfg.copies {
+                let _ = db.copies.set(c.clone());
+            }
             self.set_idle_timeout(&spec.id, spec.idle_timeout);
             self.retention.lock().insert(spec.id.clone(), spec.history_retention);
             if let Some(primary) = &spec.replica_of {

@@ -7,6 +7,7 @@
 //! the PINGs and `REPLCONF GETACK *` Redis puts in the stream.
 
 use super::{Backlog, Follower};
+use crate::copies::Turn;
 use crate::database::{Database, Upstream, new_replid};
 use crate::follows::{Entry, Position, Whom};
 use crate::persist::SnapshotCodec;
@@ -15,9 +16,10 @@ use bytes::{Bytes, BytesMut};
 use redis_engine::commands::eq;
 use redis_engine::rdb::{self, LoadItem, RdbError, RdbWriter};
 use redis_proto::Reply;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -323,8 +325,14 @@ pub async fn switch(db: &Arc<Database>, to: Option<(String, u16)>, listening_por
         let me = me.clone();
         tokio::task::spawn_blocking(move || {
             let Some(conf) = conf else { return unset_master(&me) };
+            // (Another server of the same history, or the same one: what comes after what's here is all it's
+            // asked for. It says if that's not so.)
+            let before = me.upstream.lock().as_ref().and_then(|u| u.follower.upgrade());
+            let goes_on = before.is_some_and(|f| f.goes_on.load(Ordering::SeqCst));
             stop_following(&me);
-            follow_conf(&me, conf);
+            let f = Follower::new(me.clone());
+            f.goes_on.store(goes_on, Ordering::SeqCst);
+            f.begin(conf);
             // (Unloaded meanwhile, it isn't stopped by that any more. Whom it follows is stored.)
             if shipper.is_some_and(|s| s.upgrade().is_none_or(|s| !s.ships(&me))) {
                 stop_following(&me);
@@ -370,6 +378,7 @@ pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, from: From) {
                 f.last_contact.store(from.last_ms.max(0) as u64, Ordering::Relaxed);
                 f.link_changed.store(from.last_ms.max(0) as u64, Ordering::Relaxed);
             }
+            f.goes_on.store(from.position.is_some(), Ordering::SeqCst);
             *f.history.lock() = w.history;
             f.begin(conf);
         }
@@ -377,9 +386,10 @@ pub(crate) fn go_on_following(db: &Arc<Database>, entry: Entry, from: From) {
             // It isn't a primary by itself, whoever it was.
             tracing::error!(db = db.id, "whom a redis database follows can't be read with this server's keys");
             let f = Follower::new(db.clone());
+            f.goes_on.store(from.position.is_some(), Ordering::SeqCst);
             *f.refused.lock() = Some("whom this database follows can't be read here: say it again with REPLICAOF, or REPLICAOF NO ONE".into());
             f.set_state("connect");
-            *db.upstream.lock() = Some(Upstream { host: "unknown".into(), port: 0, follower: Arc::downgrade(&f), user: true });
+            f.is_the_one("unknown", 0);
             // (Until somebody does, or the database leaves.)
             tokio::spawn(async move { f.stop.notified().await });
         }
@@ -472,20 +482,34 @@ fn hand_over(db: &Arc<Database>, host: String, port: u16, listening_port: u16) {
 
 impl Follower {
     fn begin(self: Arc<Self>, conf: MasterConf) {
-        *self.db.upstream.lock() = Some(Upstream { host: conf.host.clone(), port: conf.port, follower: Arc::downgrade(&self), user: true });
+        self.is_the_one(&conf.host, conf.port);
         tokio::spawn(self.follow_redis(conf));
+    }
+
+    /// The database follows `host` from now on, with this link. (Whose it is comes first: whoever ends it before
+    /// it began has to know that the stream's position is ours, and not where this one is.)
+    fn is_the_one(self: &Arc<Self>, host: &str, port: u16) {
+        self.redis.store(true, Ordering::SeqCst);
+        *self.db.upstream.lock() = Some(Upstream { host: host.into(), port, follower: Arc::downgrade(self), user: true });
     }
 
     /// Follow a Redis primary until [`Follower::promote`] / [`Follower::stop`], reconnecting
     /// every second like Redis' replication cron, with partial resynchronization when the
     /// primary's backlog still has our offset.
-    pub async fn follow_redis(self: Arc<Self>, conf: MasterConf) {
-        *self.db.upstream.lock() = Some(Upstream { host: conf.host.clone(), port: conf.port, follower: Arc::downgrade(&self), user: true });
-        // A primary turned replica continues its own history (`replicationCacheMasterUsingMyself`).
-        self.applied.store(self.db.repl_offset(), Ordering::SeqCst);
-        // Another replica of the same primary goes on with the stream where this one was in it.
-        self.selected.store(self.db.followed_db(), Ordering::SeqCst);
-        self.redis.store(true, Ordering::Relaxed);
+    async fn follow_redis(self: Arc<Self>, conf: MasterConf) {
+        // Who was followed before applies what it has under the engine's lock, and nothing once somebody else
+        // is ([`Follower::apply_redis`]): with it, this is where that ended.
+        let me = self.clone();
+        let taken = tokio::task::spawn_blocking(move || {
+            let _engine = me.db.engine(0);
+            // A primary turned replica continues its own history (`replicationCacheMasterUsingMyself`).
+            me.applied.store(me.db.repl_offset(), Ordering::SeqCst);
+            // Another replica of the same primary goes on with the stream where this one was in it.
+            me.selected.store(me.db.followed_db(), Ordering::SeqCst);
+        });
+        if taken.await.is_err() {
+            return;
+        }
         self.set_state("connect");
         let mut refusals = 0;
         loop {
@@ -526,6 +550,10 @@ impl Follower {
 
     async fn redis_link(self: &Arc<Self>, conf: &MasterConf) -> anyhow::Result<()> {
         self.links.fetch_add(1, Ordering::SeqCst);
+        let failing_over = self.db.failover.lock().as_ref().is_some_and(|f| f.in_progress);
+        // What's here is too much already: going on from it can only be refused again. All of the primary's
+        // data, as it is by now, may fit.
+        let whole = !failing_over && self.room().await?.is_full();
         self.set_state("connecting");
         let sock = match tokio::time::timeout(Duration::from_secs(60), conf.connect()).await? {
             Ok(s) => s,
@@ -567,22 +595,36 @@ impl Follower {
             let replid = self.db.replid.lock();
             (replid.clone(), self.applied() + 1)
         };
-        let failing_over = self.db.failover.lock().as_ref().is_some_and(|f| f.in_progress);
-        // What's here is too much already: going on from it can only be refused again. All of the primary's
-        // data, as it is by now, may fit.
-        let whole = !failing_over && self.room().await?.is_full();
+        // Its turn first, if it's to be all of it: the primary would make a copy for nothing. (Only of one that
+        // is there: who can't be reached takes nobody's turn.)
+        let mut turn = None;
+        if (whole || !failing_over && !self.goes_on.load(Ordering::SeqCst)) && self.db.copies.get().is_some() {
+            let waiting = self.turn();
+            tokio::pin!(waiting);
+            let mut tick = tokio::time::interval(STILL_THERE);
+            tick.tick().await;
+            turn = loop {
+                tokio::select! {
+                    t = &mut waiting => break t?,
+                    _ = tick.tick() => {
+                        send(&mut wr, &[b"PING"]).await?;
+                        // (Its turn may have come meanwhile, and nobody else has it then.)
+                        tokio::time::timeout(STILL_THERE, read_line(&mut rd, &mut buf)).await??;
+                    }
+                }
+            };
+        }
         let (replid, off) = if whole { ("?".to_string(), "-1".to_string()) } else { (replid, offset.to_string()) };
         if failing_over {
             send(&mut wr, &[b"PSYNC", replid.as_bytes(), off.as_bytes(), b"FAILOVER"]).await?;
         } else {
             send(&mut wr, &[b"PSYNC", replid.as_bytes(), off.as_bytes()]).await?;
         }
-        let reply = loop {
-            let l = read_line(&mut rd, &mut buf).await?;
-            if !l.is_empty() {
-                break l;
-            }
-        };
+        let reply = in_turn(turn.as_ref(), &self.gave_way, read_reply(&mut rd, &mut buf)).await?;
+        if !reply.starts_with("+FULLRESYNC ") {
+            // There's no copy, so it's somebody else's turn, for as long as this link is up.
+            turn = None;
+        }
         if let Some(rest) = reply.strip_prefix("+FULLRESYNC ") {
             let mut it = rest.split(' ');
             let (Some(id), Some(off)) = (it.next(), it.next().and_then(|o| o.trim().parse::<u64>().ok())) else {
@@ -597,6 +639,14 @@ impl Follower {
             if another && without > WAITS_FOR_PRIMARY_MS {
                 return Err(unasked("the primary was out of reach for over a day"));
             }
+            if turn.is_none()
+                && let Some(copies) = self.db.copies.get()
+            {
+                // (The primary no longer has what comes after. Next time it's known.)
+                self.goes_on.store(false, Ordering::SeqCst);
+                turn = copies.at_once(&self.db.id, self.copy_takes().await?, self.gave_way.load(Ordering::Relaxed)).await;
+                anyhow::ensure!(turn.is_some(), "its copy has to wait for its turn");
+            }
             self.set_state("sync");
             self.syncing.store(true, Ordering::Relaxed);
             // (Asked for again: a `REPLICAOF` in between leaves this one to it.)
@@ -605,12 +655,12 @@ impl Follower {
             let db = self.db.clone();
             let cfg = tokio::task::spawn_blocking(move || db.engine(0).cfg.clone()).await?;
             let limit = copy_limit(&cfg);
-            let payload = read_payload(&mut rd, &mut buf, limit).await?;
+            let payload = in_turn(turn.as_ref(), &self.gave_way, read_payload(&mut rd, &mut buf, limit, turn.as_ref())).await?;
             self.db.io.repl_in.fetch_add(payload.len() as u64, Ordering::Relaxed);
             // (The primary takes a replica that says nothing for `repl-timeout` for a dead one.)
             let taken = {
                 let fresh = Database::new(self.db.id.clone(), cfg, 1);
-                let taking = self.clone().take_over(id.to_string(), off, fresh, payload, limit, another);
+                let taking = self.clone().take_over(id.to_string(), off, fresh, payload, limit, another, turn.take());
                 tokio::pin!(taking);
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
@@ -626,6 +676,8 @@ impl Follower {
             let id = rest.trim();
             if !id.is_empty() && !id.eq_ignore_ascii_case(&replid) {
                 // The primary's history continues under a new id (it was promoted).
+                let _turn = self.db.following.lock().await;
+                anyhow::ensure!(self.is_followed(), "this server follows somebody else, or nobody, by now");
                 let offset = self.applied();
                 let mut cur = self.db.replid.lock();
                 *self.db.replid2.lock() = Some((std::mem::replace(&mut *cur, id.to_string()), offset + 1));
@@ -660,6 +712,8 @@ impl Follower {
         }
         *self.refused.lock() = None;
         *self.history.lock() = Some(self.db.replid.lock().clone());
+        self.goes_on.store(true, Ordering::SeqCst);
+        self.gave_way.store(0, Ordering::Relaxed);
         self.up.store(true, Ordering::SeqCst);
         self.connected.store(true, Ordering::SeqCst);
         self.set_state("connected");
@@ -673,10 +727,11 @@ impl Follower {
             out
         };
         wr.write_all(&ack(self.applied())).await?;
-        let mut dbsel = self.selected.load(Ordering::SeqCst);
+        let mut held = Held::new(self.selected.load(Ordering::SeqCst));
         // (With the copy, if there was one.)
         let mut room = self.room().await?;
-        for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
+        let n = buf.len();
+        for o in self.apply_redis(&mut buf, n, &mut held, &mut room).await? {
             wr.write_all(&ack(o)).await?;
         }
         room.check(buf.len())?;
@@ -690,7 +745,7 @@ impl Follower {
                     }
                     self.db.io.repl_in.fetch_add(n as u64, Ordering::Relaxed);
                     self.last_contact.store(redis_engine::util::now_ms() as u64, Ordering::Relaxed);
-                    for o in self.apply_redis(&mut buf, &mut dbsel, &mut room)? {
+                    for o in self.apply_redis(&mut buf, n, &mut held, &mut room).await? {
                         wr.write_all(&ack(o)).await?;
                     }
                     room.check(buf.len())?;
@@ -708,6 +763,22 @@ impl Follower {
                 }
             }
         }
+    }
+
+    /// Its turn to take a copy ([`crate::copies`]), as soon as that comes. `None`: they don't take turns here.
+    async fn turn(&self) -> anyhow::Result<Option<Turn>> {
+        let Some(copies) = self.db.copies.get() else { return Ok(None) };
+        let takes = self.copy_takes().await?;
+        // (Until it's here, or the link is stopped.)
+        let _waits = WaitsHere { of: self, since: redis_engine::util::now_ms() as u64 };
+        self.waits.store(true, Ordering::Relaxed);
+        Ok(Some(copies.turn(&self.db.id, takes, self.gave_way.load(Ordering::Relaxed)).await))
+    }
+
+    /// What a copy may take while it's made: how much comes isn't known before.
+    async fn copy_takes(&self) -> anyhow::Result<usize> {
+        let room = self.room().await?;
+        Ok(room.max.map_or(usize::MAX, |max| TIMES.saturating_mul(max as usize)))
     }
 
     /// Whether it's still this link that the database follows somebody with.
@@ -730,18 +801,22 @@ impl Follower {
     /// history `replid`, read into `fresh`: stored first, where it's stored at all
     /// ([`crate::persist::Shipper::replace`]). False: it stays as it is, following somebody else or
     /// nobody by now, or being unloaded. `another`: it's of another history than what's here.
-    async fn take_over(self: Arc<Self>, replid: String, off: u64, fresh: Arc<Database>, payload: Bytes, limit: Option<u64>, another: bool) -> anyhow::Result<bool> {
+    async fn take_over(self: Arc<Self>, replid: String, off: u64, fresh: Arc<Database>, payload: Bytes, limit: Option<u64>, another: bool, turn: Option<Turn>) -> anyhow::Result<bool> {
         let link = self.links.load(Ordering::SeqCst);
         let (into, me) = (fresh.clone(), self.clone());
-        let backlog = tokio::task::spawn_blocking(move || {
+        // (Its turn is over once it's stored.)
+        let (backlog, _turn) = tokio::task::spawn_blocking(move || {
             load_full(&into, &payload, limit)?;
+            if let Some(t) = &turn {
+                t.takes(TIMES.saturating_mul(into.used_memory()));
+            }
             if another
                 && let Some(why) = crate::follows::strange(&me.db.engine(0), &into.engine(0))
             {
                 return Err(unasked(why));
             }
             // Like Redis replicas, keep a backlog: our replicas, and a failover, continue from it.
-            anyhow::Ok(ensure_backlog(&me.db))
+            anyhow::Ok((ensure_backlog(&me.db), turn))
         })
         .await??;
         let me = self.clone();
@@ -784,49 +859,134 @@ impl Follower {
         .await?
     }
 
-    /// Apply the complete commands in `buf`. Every byte counts in the offset, PINGs and
-    /// `REPLCONF GETACK` included; returns the offsets GETACKs asked to acknowledge. `room` learns what the
-    /// database takes with them.
-    fn apply_redis(&self, buf: &mut BytesMut, dbsel: &mut u16, room: &mut Room) -> anyhow::Result<Vec<u64>> {
-        let mut effects = Vec::new();
+    /// Apply what's whole of what came, the last `n` bytes of it now: commands, and transactions once their
+    /// `EXEC` is there. Every byte counts in the offset, PINGs and `REPLCONF GETACK` included; returns the
+    /// offsets GETACKs asked to acknowledge. `room` learns what the database takes with them.
+    async fn apply_redis(self: &Arc<Self>, buf: &mut BytesMut, n: usize, held: &mut Held, room: &mut Room) -> anyhow::Result<Vec<u64>> {
+        held.raw.extend_from_slice(&buf[buf.len() - n..]);
         let mut acks = Vec::new();
-        let mut offset = self.applied();
-        let raw = buf.clone().freeze();
         let limits = redis_proto::Limits { authenticated: true, ..Default::default() };
         loop {
             let before = buf.len();
             let Some(args) = redis_proto::parse_request(buf, limits).map_err(|e| anyhow::anyhow!("corrupt stream: {e}"))? else { break };
-            let len = (before - buf.len()) as u64;
-            if args.is_empty() {
-                offset += len;
-                continue;
+            // (What's held isn't acknowledged.)
+            if let [c, what, ..] = &args[..]
+                && eq(c, "replconf")
+                && eq(what, "getack")
+                && !held.open
+            {
+                acks.push(self.applied() + held.parsed as u64);
             }
-            if eq(&args[0], "replconf") {
-                if args.len() >= 2 && eq(&args[1], "getack") {
-                    acks.push(offset);
-                }
-            } else if args.len() == 2 && eq(&args[0], "select") {
-                *dbsel = std::str::from_utf8(&args[1])?.parse()?;
-            } else if !eq(&args[0], "ping") {
-                effects.push(redis_engine::Effect { db: *dbsel, args });
-            }
-            offset += len;
+            held.take(args, before - buf.len())?;
         }
-        let consumed = (offset - self.applied()) as usize;
-        if consumed > 0 {
-            let mut eng = self.db.engine(0);
-            if !effects.is_empty() {
-                eng.apply_all(&effects);
-            }
-            // Our stream is the primary's, byte for byte (not the effects re-encoded), so our
-            // replicas and backlog continue it, also after a failover.
-            eng.take_effects();
-            self.db.publish_bytes(raw.slice(..consumed), *dbsel);
-            self.selected.store(*dbsel, Ordering::SeqCst);
-            self.applied.store(offset, Ordering::SeqCst);
-            room.look(&eng);
+        if let Some(whole) = held.whole() {
+            // (A large one takes a while, and others need this thread. Nobody asks from `applied` meanwhile: only
+            // a stop ends this wait, there's no next link of this follower's then, and another's waits for the
+            // engine first, see [`Follower::follow_redis`].)
+            let looked = if whole.raw.len() > LARGE {
+                let me = self.clone();
+                tokio::task::spawn_blocking(move || me.apply_whole(whole)).await??
+            } else {
+                self.apply_whole(whole)?
+            };
+            (room.used, room.max) = (looked.used, looked.max);
         }
         Ok(acks)
+    }
+
+    /// In one go, for who reads here, for our log and for our replicas.
+    fn apply_whole(&self, whole: Whole) -> anyhow::Result<Room> {
+        let mut eng = self.db.engine(0);
+        // (Nobody waits for this link when somebody else is followed from now on, or nobody.)
+        anyhow::ensure!(eng.replica && self.is_followed(), "this server follows somebody else, or nobody, by now");
+        if !whole.effects.is_empty() {
+            eng.apply_all(&whole.effects);
+        }
+        // Our stream is the primary's, byte for byte (not the effects re-encoded), so our
+        // replicas and backlog continue it, also after a failover.
+        eng.take_effects();
+        let bytes = whole.raw.len() as u64;
+        self.db.publish_bytes(whole.raw, whole.db);
+        self.selected.store(whole.db, Ordering::SeqCst);
+        self.applied.fetch_add(bytes, Ordering::SeqCst);
+        Ok(Room::of(&eng))
+    }
+}
+
+/// More than this is applied on a thread that nobody else waits for.
+const LARGE: usize = 1 << 20;
+
+/// What came of a primary's stream and isn't applied: a command that isn't all there, and a transaction until
+/// its `EXEC` is. (A script's writes come as one, too.) So nobody sees half of one here, and neither our log
+/// nor our position ends in the middle of it. It's the link's: when that ends, the primary sends all of it
+/// again.
+struct Held {
+    /// Byte for byte, from where the database is on.
+    raw: BytesMut,
+    /// Of `raw`, what's parsed, and what that comes to.
+    parsed: usize,
+    effects: Vec<redis_engine::Effect>,
+    db: u16,
+    /// Between a `MULTI` and its `EXEC`.
+    open: bool,
+    /// That one is too large to be held: it's applied as it comes.
+    through: bool,
+    /// What's held of it takes so much.
+    takes: usize,
+    /// Up to here it's whole: bytes, effects, and the logical database it's in then.
+    whole: usize,
+    whole_effects: usize,
+    whole_db: u16,
+}
+
+/// What's applied in one go.
+struct Whole {
+    raw: Bytes,
+    effects: Vec<redis_engine::Effect>,
+    db: u16,
+}
+
+impl Held {
+    /// A transaction that takes more isn't held.
+    const MOST: usize = 32 << 20;
+    /// What an effect and an argument take beside their bytes.
+    const EACH: usize = 64;
+
+    fn new(db: u16) -> Held {
+        Held { raw: BytesMut::new(), parsed: 0, effects: Vec::new(), db, open: false, through: false, takes: 0, whole: 0, whole_effects: 0, whole_db: db }
+    }
+
+    /// The next command, `len` bytes of the stream.
+    fn take(&mut self, args: Vec<Bytes>, len: usize) -> anyhow::Result<()> {
+        self.parsed += len;
+        // (The bytes are there twice, as they came and in the effects.)
+        self.takes += 2 * len + (args.len() + 1) * Self::EACH;
+        match &args[..] {
+            [] => {}
+            [c, ..] if eq(c, "replconf") || eq(c, "ping") => {}
+            [c, db] if eq(c, "select") => self.db = std::str::from_utf8(db)?.parse()?,
+            [c] if eq(c, "multi") => self.open = true,
+            // (No primary sends a `DISCARD`. The log and our replicas have the bytes, and don't know one either.)
+            [c] if eq(c, "exec") || eq(c, "discard") => (self.open, self.through) = (false, false),
+            _ => self.effects.push(redis_engine::Effect { db: self.db, args }),
+        }
+        self.through |= self.open && self.takes > Self::MOST;
+        if !self.open || self.through {
+            (self.whole, self.whole_effects, self.whole_db, self.takes) = (self.parsed, self.effects.len(), self.db, 0);
+        }
+        Ok(())
+    }
+
+    /// What's whole by now, to be applied.
+    fn whole(&mut self) -> Option<Whole> {
+        if self.whole == 0 {
+            return None;
+        }
+        let held = self.effects.split_off(self.whole_effects);
+        let whole = Whole { raw: self.raw.split_to(self.whole).freeze(), effects: std::mem::replace(&mut self.effects, held), db: self.whole_db };
+        self.parsed -= self.whole;
+        (self.whole, self.whole_effects) = (0, 0);
+        Some(whole)
     }
 }
 
@@ -841,6 +1001,31 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Whoever waits for its turn asks its primary so often whether it's still there.
+const STILL_THERE: Duration = Duration::from_secs(10);
+
+/// What a copy takes while it's made, in times of its data: what came, the keys, and the snapshot of them.
+/// (Measured of a Valkey: 3.3 times for large values that compress to a bit more than half, 1.4 for a million
+/// small keys.)
+const TIMES: usize = 4;
+
+/// Until it's dropped, a link waits for its turn. That's no time without its primary.
+struct WaitsHere<'a> {
+    of: &'a Follower,
+    since: u64,
+}
+
+impl Drop for WaitsHere<'_> {
+    fn drop(&mut self) {
+        let waited = (redis_engine::util::now_ms() as u64).saturating_sub(self.since);
+        self.of.waits.store(false, Ordering::Relaxed);
+        for t in [&self.of.link_changed, &self.of.last_contact] {
+            // (0: never.)
+            let _ = t.try_update(Ordering::Relaxed, Ordering::Relaxed, |at| (at > 0).then(|| at + waited));
+        }
+    }
+}
 
 /// A copy that would begin by itself, and shouldn't.
 fn unasked(why: &str) -> anyhow::Error {
@@ -927,7 +1112,7 @@ const WAITS_FOR_PRIMARY_MS: u64 = 86_400_000;
 pub fn follows(db: &Database) -> bool {
     let Some(f) = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade()) else { return false };
     let without = (redis_engine::util::now_ms() as u64).saturating_sub(f.link_changed.load(Ordering::Relaxed));
-    f.connected.load(Ordering::SeqCst) || f.syncing.load(Ordering::Relaxed) || without < WAITS_FOR_PRIMARY_MS
+    f.connected.load(Ordering::SeqCst) || f.syncing.load(Ordering::Relaxed) || f.waits.load(Ordering::Relaxed) || without < WAITS_FOR_PRIMARY_MS
 }
 
 /// When a primary outside that the database follows was last heard (Unix ms), if it ever was.
@@ -941,6 +1126,12 @@ pub fn heard_ms(db: &Database) -> Option<u64> {
 pub fn went_well(db: &Database) -> bool {
     let f = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade());
     f.is_some_and(|f| f.up.load(Ordering::SeqCst) || f.refused.lock().is_some())
+}
+
+/// Whether the database waits for its turn to take a copy of its primary's data.
+pub fn waits(db: &Database) -> bool {
+    let f = db.upstream.lock().as_ref().filter(|u| u.user).and_then(|u| u.follower.upgrade());
+    f.is_some_and(|f| f.waits.load(Ordering::Relaxed))
 }
 
 /// The link to a primary outside ends with the database's stay on this server: it holds all of its data.
@@ -959,6 +1150,30 @@ async fn send(wr: &mut (impl AsyncWrite + Unpin), args: &[&[u8]]) -> anyhow::Res
 
 /// No answer in the handshake comes near it.
 const MAX_LINE: usize = 64 << 10;
+
+/// `reads`, for as long as its turn is: a primary that lets the others wait too long loses it, whatever it's
+/// at (`gave_way` counts that).
+async fn in_turn<T>(turn: Option<&Turn>, gave_way: &AtomicU32, reads: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let Some(turn) = turn else { return reads.await };
+    tokio::select! {
+        r = reads => r,
+        () = turn.gives_way() => {
+            let times = gave_way.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(db = turn.db(), times, "the copy of a redis primary that comes too slowly gives way to others that wait");
+            anyhow::bail!("others wait to take their copies, and this one came too slowly")
+        }
+    }
+}
+
+/// The next line that isn't a keepalive.
+async fn read_reply(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> anyhow::Result<String> {
+    loop {
+        let l = read_line(rd, buf).await?;
+        if !l.is_empty() {
+            return Ok(l);
+        }
+    }
+}
 
 /// One reply line without its CRLF (a bare `\n` keepalive reads as an empty line).
 async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> anyhow::Result<String> {
@@ -980,7 +1195,17 @@ async fn read_line(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> any
 /// The snapshot after FULLRESYNC: `$<len>\r\n<bytes>` (disk-based) or `$EOF:<mark>\r\n<bytes><mark>`
 /// (diskless), after any `\n` keepalives sent while the primary prepares it. One larger than `limit` (and
 /// some room) is refused, as soon as that shows.
-async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, limit: Option<u64>) -> anyhow::Result<Bytes> {
+async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, limit: Option<u64>, turn: Option<&Turn>) -> anyhow::Result<Bytes> {
+    let came = |n: usize| {
+        if let Some(t) = turn {
+            t.read(n);
+        }
+    };
+    let all_came = || {
+        if let Some(t) = turn {
+            t.is_here();
+        }
+    };
     let header = loop {
         let l = read_line(rd, buf).await?;
         if !l.is_empty() {
@@ -998,9 +1223,11 @@ async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, lim
             if buf.len() >= mark.len() && buf.ends_with(&mark) {
                 let mut data = buf.split();
                 data.truncate(data.len() - mark.len());
+                all_came();
                 return Ok(data.freeze());
             }
             within((buf.len() as u64).saturating_sub(mark.len() as u64))?;
+            came(buf.len());
             if tokio::time::timeout(Duration::from_secs(60), rd.read_buf(buf)).await?? == 0 {
                 anyhow::bail!("master closed the link during the transfer");
             }
@@ -1009,10 +1236,12 @@ async fn read_payload(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut, lim
     let len: usize = spec.trim().parse()?;
     within(len as u64)?;
     while buf.len() < len {
+        came(buf.len());
         if tokio::time::timeout(Duration::from_secs(60), rd.read_buf(buf)).await?? == 0 {
             anyhow::bail!("master closed the link during the transfer");
         }
     }
+    all_came();
     Ok(buf.split_to(len).freeze())
 }
 
@@ -1071,5 +1300,62 @@ mod tests {
         assert_eq!(parse_ack(&args(&["REPLCONF", "ACK", "42"])), Some(42));
         assert_eq!(parse_ack(&args(&["REPLCONF", "ACK", "42", "FACK", "40"])), Some(42));
         assert_eq!(parse_ack(&args(&["PING"])), None);
+    }
+
+    /// A primary that only sends keepalives, before its copy or instead of an answer, has its turn for five
+    /// minutes while others wait, and not for good.
+    #[tokio::test(start_paused = true)]
+    async fn keepalives_dont_keep_a_turn() {
+        let copies = crate::copies::Copies::new(0);
+        let turn = copies.turn("a", usize::MAX, 0).await;
+        let next = tokio::spawn({
+            let copies = copies.clone();
+            async move { copies.turn("b", usize::MAX, 0).await }
+        });
+        let (mut far, near) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            while far.write_all(b"\n").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+            }
+        });
+        let (mut rd, _wr) = tokio::io::split(near);
+        let (mut buf, gave_way, began) = (BytesMut::new(), AtomicU32::new(0), tokio::time::Instant::now());
+        let answer = in_turn(Some(&turn), &gave_way, read_reply(&mut rd, &mut buf));
+        assert!(tokio::time::timeout(Duration::from_secs(3600), answer).await.expect("its turn ends").is_err());
+        assert_eq!((gave_way.load(Ordering::Relaxed), began.elapsed().as_secs() / 60), (1, 5));
+        drop(turn);
+        next.await.unwrap();
+    }
+
+    /// A transaction is whole with its `EXEC`. One that's too large goes on as it comes, and the next one is
+    /// held again.
+    #[test]
+    fn a_transaction_is_held_until_its_exec() {
+        let value = "x".repeat(1 << 20);
+        let mut held = Held::new(0);
+        let take = |held: &mut Held, a: &[&str]| {
+            held.raw.extend_from_slice(&[b'.'; 10]);
+            held.take(args(a), 10).unwrap();
+            held.whole().map(|w| (w.raw.len(), w.effects.len(), w.db))
+        };
+        assert_eq!(take(&mut held, &["SET", "a", "v"]), Some((10, 1, 0)));
+        for _ in 0..2 {
+            assert_eq!((take(&mut held, &["MULTI"]), take(&mut held, &["SELECT", "2"]), take(&mut held, &["SET", "b", "v"])), (None, None, None));
+            assert_eq!((held.whole_db, take(&mut held, &["EXEC"])), (0, Some((40, 1, 2))));
+            assert_eq!(take(&mut held, &["SELECT", "0"]), Some((10, 0, 0)));
+            // What the log would make of a `DISCARD`: the same as of an `EXEC`.
+            assert_eq!((take(&mut held, &["MULTI"]), take(&mut held, &["SELECT", "5"]), take(&mut held, &["SET", "c", "v"])), (None, None, None));
+            assert_eq!(take(&mut held, &["DISCARD"]), Some((40, 1, 5)));
+            assert_eq!(take(&mut held, &["SELECT", "0"]), Some((10, 0, 0)));
+            // (An `EXEC` alone: the log ended inside one before.)
+            assert_eq!(take(&mut held, &["EXEC"]), Some((10, 0, 0)));
+            // Too large. (What it takes is counted by its length here.)
+            assert_eq!(take(&mut held, &["MULTI"]), None);
+            held.take(args(&["SET", "d", &value]), Held::MOST).unwrap();
+            assert_eq!((held.whole_effects, held.open), (1, true));
+            held.raw.resize(held.parsed, b'.');
+            assert!(held.whole().is_some());
+            assert_eq!((take(&mut held, &["SET", "e", "v"]), take(&mut held, &["EXEC"])), (Some((10, 1, 0)), Some((10, 0, 0))));
+        }
     }
 }
