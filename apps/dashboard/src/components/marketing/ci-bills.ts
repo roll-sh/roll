@@ -13,9 +13,13 @@ type Plan = { price: number; minutes?: number; usage?: number };
 const cheapest = (plans: readonly Plan[], minutes: number, rate: number) =>
   Math.min(...plans.map((p) => p.price + Math.max(0, Math.max(0, minutes - (p.minutes ?? 0)) * rate - (p.usage ?? 0))));
 
-/** roll's paid plans (docs/billing.md): the free one stops when its minutes are used up. */
-export const onRoll = (changes: number) =>
-  cheapest([{ price: 20, minutes: 4_000, usage: 20 }, { price: 100, minutes: 20_000, usage: 100 }, { price: 500, minutes: 100_000, usage: 500 }], NEEDED * changes, CI_MINUTE);
+/**
+ * On roll's paid plans (docs/billing.md; the free one stops when its minutes are used up): GitHub's jobs as they are,
+ * every one of them (docs/code/ci-actions.md), or roll's own checks, which skip what a change can't break. No customer
+ * has those yet (docs/code/ci-next.md, "The limit that matters most"), so they're never the price that's promised.
+ */
+export const onRoll = (changes: number, jobs: "every" | "needed") =>
+  cheapest([{ price: 20, minutes: 4_000, usage: 20 }, { price: 100, minutes: 20_000, usage: 100 }, { price: 500, minutes: 100_000, usage: 500 }], (jobs === "every" ? EVERY : NEEDED) * changes, CI_MINUTE);
 
 /**
  * InstaBox's plans: the starts a day in them, and the most it sells. Every job is a start, and one past the plan's is

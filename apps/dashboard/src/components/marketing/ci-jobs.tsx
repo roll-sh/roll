@@ -97,7 +97,7 @@ export function CiJobs({ needed, every }: { needed: number; every: number }) {
         <h3>You changed one button. Why test the whole shop?</h3>
         <div>
           <p className="text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
-            roll runs only the jobs your change could break. On our own code, that’s <strong className="font-medium text-fg">{Math.round(needed)} minutes instead of {Math.round(every)}</strong>.
+            roll’s own checks, coming soon, run only the jobs your change could break. On our own code, that’s <strong className="font-medium text-fg">{Math.round(needed)} minutes instead of {Math.round(every)}</strong>.
           </p>
           <div role="group" aria-label="What did you change?" className="ck-picks">
             {CHANGES.map(({ label }, i) => (

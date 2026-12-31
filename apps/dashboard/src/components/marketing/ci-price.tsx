@@ -32,7 +32,7 @@ export function CiPrice() {
       <CiJobs needed={NEEDED} every={EVERY} />
       <div className={WRAP}>
         <p className="ck-note">
-          Our estimate from 138 changes to roll’s own code in December 2026. A change there has 85 short jobs, 57 minutes in all. Prices are the lists of Dec 31 for Linux with 2 vCPUs, each company on its cheapest plan for one person, free minutes taken off. Elsewhere is counted with every job running, and GitHub with each job rounded up to a minute, as it bills. On InstaBox every job is a start, and past the plan’s 6,000 a day each is $0.05. boat and InstaBox have 4 GB of memory at these prices. A minute on Jog costs the same as on roll, and a minute on InstaBox less. What you save depends on your code: fewer, longer jobs need fewer starts. The shop is an example. CI on roll isn’t open to everyone yet.
+          Our estimate from 138 changes to roll’s own code in December 2026. A change there has 85 short jobs, 57 minutes in all, and every one is counted, here and elsewhere. Only the row for roll’s checks leaves out the jobs a change can’t break: 17 minutes are left, from running those changes again on paper. Prices are the lists of Dec 31 for Linux with 2 vCPUs, each company on its cheapest plan for one person, free minutes taken off. GitHub rounds each job up to a minute. On InstaBox every job is a start, and past the plan’s 6,000 a day each is $0.05. roll never charges for a start. boat and InstaBox have 4 GB of memory at these prices. A minute on Jog costs the same as on roll, and a minute on InstaBox less. What you pay depends on your code: fewer, longer jobs need fewer starts. The shop is an example. CI on roll isn’t open to everyone yet.
         </p>
       </div>
     </section>
@@ -42,14 +42,15 @@ export function CiPrice() {
 function Costs() {
   const [changes, setChanges] = useState(3_000);
   const month = `${count(changes)} changes`;
-  const ours = onRoll(changes);
+  const ours = onRoll(changes, "every");
+  const checks = onRoll(changes, "needed");
   return (
     <div>
       <div className={`${WRAP} cr-say`}>
         <h2 className={H2}>Checking {month} costs {usd(ours)} on roll.</h2>
         <div>
           <p className="text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
-            Every time you change your code, tests make sure nothing broke. This is what a month of them costs. InstaBox also charges for starting them, past what’s in its plan. <strong className="font-medium text-fg">roll never does.</strong>
+            Every time you change your code, tests make sure nothing broke. This is a month of them, with your GitHub CI moved over as it is. <strong className="font-medium text-fg">With roll’s own checks, coming soon, it’s {usd(checks)}</strong>: they skip what a change can’t break.
           </p>
           <div role="group" aria-label="Changes a month" className="ck-picks">
             {VOLUMES.map((n) => (
@@ -59,7 +60,7 @@ function Costs() {
           </div>
         </div>
       </div>
-      <CostRows month={month} ours={ours} others={elsewhere(changes)} label={`${month} elsewhere`} bot={BOTS.otto} />
+      <CostRows month={month} ours={ours} what="Your GitHub CI" others={[{ name: "roll", what: "Its own checks, soon", usd: checks, ours: true }, ...elsewhere(changes)]} label={`${month}, other ways`} bot={BOTS.otto} />
     </div>
   );
 }
