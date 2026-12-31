@@ -268,7 +268,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         connection: None,
         names: Default::default(),
         envelope: None,
-        _place: None,
+        place: Default::default(),
     };
     let tools = ctx.tools();
     let cost: usize = tools.iter().map(context_tokens).sum();
@@ -300,7 +300,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     let person = ext.get::<roll_auth::SignedIn>();
     let tries = person.is_none_or(|p| p.admin);
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), envelope: None, _place: None };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), envelope: None, place: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -386,6 +386,9 @@ fn unauthorized_because(c: &Config, why: &str) -> Response {
 /// Messages one POST may carry: each tool call in it is a request of its own (and counts against
 /// the token's rate limit).
 const MAX_BATCH: usize = 100;
+/// A batch goes on until its answers take so much together: half of what an account has in the gate's part of the node's room, as each
+/// of its calls passes the gate too.
+const ANSWERS: usize = 32 << 20;
 /// The longest body of a request to `/v1/mcp`.
 const MAX_MESSAGE: usize = 2 << 20;
 
@@ -673,7 +676,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     }
     // A stream that stays open for long keeps nothing of the messages.
     let stays = modern && !batch && messages.len() == 1 && matches!(messages[0]["method"].as_str(), Some("subscriptions/listen" | "events/stream"));
-    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope, _place: (!stays).then_some(place) });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope, place: std::sync::Mutex::new((!stays).then_some(place)) });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -990,8 +993,8 @@ struct Ctx {
     /// A token's request that is one tool call: its `POST /v1/mcp` row, which this server took from
     /// the gate (`roll_auth::EnvelopeRow`): the call's own rows stand for it, or [`envelope_row`].
     envelope: Option<roll_auth::EnvelopeRow>,
-    /// The room that the request's messages have.
-    _place: Option<budget::room::Place>,
+    /// The room that the request's messages have, and the answers to them.
+    place: std::sync::Mutex<Option<budget::room::Place>>,
 }
 
 impl Ctx {
@@ -1036,7 +1039,7 @@ impl Ctx {
             connection: self.connection.clone(),
             names: Default::default(),
             envelope: None,
-            _place: None,
+            place: Default::default(),
         }
     }
 
@@ -1322,7 +1325,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
     let started = std::time::Instant::now();
     // The one tool call whose row this server took: what it called, for that row.
     let called = ctx.envelope.as_ref().and_then(|_| messages.first()).map(envelope_call);
+    let mut answers = roll_auth::mcp::Answers::new(ANSWERS);
     for msg in messages {
+        if let Some(full) = answers.not_run(&msg) {
+            responses.push(full);
+            continue;
+        }
         if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             responses.push(rpc_error(msg.get("id").cloned().unwrap_or(Value::Null), -32600, "jsonrpc must be \"2.0\""));
             continue;
@@ -1641,7 +1649,11 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             Some(tags) => early::tagged(&caller_key(ctx), resp, tags),
             None => resp,
         };
-        responses.push(if ctx.modern { modern::finish(method, resp) } else { resp });
+        let resp = if ctx.modern { modern::finish(method, resp) } else { resp };
+        // (It has its memory already, so it waits for nobody.)
+        let takes = answers.add(&resp);
+        ctx.place.lock().unwrap().iter_mut().for_each(|place| place.within(takes));
+        responses.push(resp);
     }
     if let (Some(e), Some((name, args))) = (&ctx.envelope, called)
         && e.sends() == 0

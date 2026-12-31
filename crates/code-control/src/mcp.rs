@@ -256,7 +256,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
-    let (msg, kept) = match m.code.messages.read(crate::mcp_room::account(&conn.caller), req).await {
+    let (msg, mut kept) = match m.code.messages.read(crate::mcp_room::account(&conn.caller), req).await {
         Ok(read) => read,
         // (Whose token it is couldn't be read: it may be a right one.)
         Err(crate::mcp_room::Unread::Unauthorized) if conn.caller.is_err() && !conn.revoked() => {
@@ -323,12 +323,11 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         }
         let (mm, h, c) = (m.clone(), headers.clone(), conn.clone());
         return as_events(&m, &ext, &headers, &conn, async move {
-            let _kept = kept;
-            process(&mm, &h, &c, messages).await.0
+            let mut kept = kept;
+            process(&mm, &h, &c, messages, &mut kept).await.0
         });
     }
-    let (mut responses, new_session) = process(&m, &headers, &conn, messages).await;
-    drop(kept);
+    let (mut responses, new_session) = process(&m, &headers, &conn, messages, &mut kept).await;
     let mut resp = if responses.is_empty() {
         StatusCode::ACCEPTED.into_response()
     } else if batch {
@@ -336,6 +335,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     } else {
         Json(responses.pop().unwrap_or(Value::Null)).into_response()
     };
+    drop(kept);
     if let Some(sid) = new_session
         && let Ok(v) = HeaderValue::from_str(&sid)
     {
@@ -368,7 +368,7 @@ fn as_events(m: &Mcp, ext: &axum::http::Extensions, headers: &HeaderMap, conn: &
 /// A 2026-07-28 request: one message, checked by the revision's rules (`roll_auth::mcp::check`),
 /// with no session (the caller is its token, looked up on every request as on every other), and
 /// its errors carrying its id. Tools are listed and called exactly as for a handshake client.
-async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: crate::mcp_policy::Conn, batch: bool, mut messages: Vec<Value>, kept: crate::mcp_room::Kept) -> Response {
+async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: crate::mcp_policy::Conn, batch: bool, mut messages: Vec<Value>, mut kept: crate::mcp_room::Kept) -> Response {
     if batch {
         return http_error(StatusCode::BAD_REQUEST, "a 2026-07-28 request is one JSON-RPC message, not a batch");
     }
@@ -386,11 +386,10 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
     if wants_sse(&headers) {
         let (mm, h, c) = (m.clone(), headers.clone(), conn.clone());
         return as_events(&m, &ext, &headers, &conn, async move {
-            let _kept = kept;
-            vec![modern_answer(&mm, &h, &c, msg).await]
+            vec![modern_answer(&mm, &h, &c, msg, &mut kept).await]
         });
     }
-    let r = modern_answer(&m, &headers, &conn, msg).await;
+    let r = modern_answer(&m, &headers, &conn, msg, &mut kept).await;
     // A method the revision doesn't have is a 404 (with its JSON-RPC error), so a client tells it
     // from a server with no MCP endpoint here; a header that doesn't say what the body does, 400.
     let status = match r["error"]["code"].as_i64() {
@@ -401,7 +400,7 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
     (status, Json(r)).into_response()
 }
 
-async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, msg: Value) -> Value {
+async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, msg: Value, kept: &mut crate::mcp_room::Kept) -> Value {
     let method = msg["method"].as_str().unwrap_or_default().to_string();
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let resp = match method.as_str() {
@@ -413,7 +412,7 @@ async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::C
         "tools/call" if msg["params"].get("inputResponses").is_some_and(|r| r.as_object().is_none_or(|o| o.values().any(|a| !a.is_object()))) => {
             rpc_error(id, -32602, "inputResponses is an object of the answers (each an object), keyed by each input request's name")
         }
-        _ => process(m, headers, conn, vec![msg]).await.0.pop().unwrap_or_else(|| rpc_error(id, -32600, "nothing to answer")),
+        _ => process(m, headers, conn, vec![msg], kept).await.0.pop().unwrap_or_else(|| rpc_error(id, -32600, "nothing to answer")),
     };
     roll_auth::mcp::finish(&method, resp, server_info())
 }
@@ -435,10 +434,14 @@ fn wants_sse(h: &HeaderMap) -> bool {
 
 /// Answer each request in `messages` (notifications get none); the new session id when one
 /// of them was `initialize`.
-async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, messages: Vec<Value>) -> (Vec<Value>, Option<String>) {
+async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, messages: Vec<Value>, kept: &mut crate::mcp_room::Kept) -> (Vec<Value>, Option<String>) {
     let mut new_session = None;
-    let mut responses = Vec::new();
+    let (mut responses, mut answers) = (Vec::new(), kept.answers());
     for mut msg in messages {
+        if let Some(full) = answers.not_run(&msg) {
+            responses.push(full);
+            continue;
+        }
         if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             responses.push(rpc_error(msg.get("id").cloned().unwrap_or(Value::Null), -32600, "jsonrpc must be \"2.0\""));
             continue;
@@ -501,6 +504,7 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
             "prompts/get" => rpc_error(id, -32602, format!("no prompt named {:?}", params.get("name").and_then(Value::as_str).unwrap_or(""))),
             other => rpc_error(id, -32601, format!("method not found: {other}")),
         };
+        kept.answer(answers.add(&resp));
         responses.push(resp);
     }
     (responses, new_session)

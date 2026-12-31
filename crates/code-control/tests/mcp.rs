@@ -456,6 +456,31 @@ async fn requests_have_limits() {
     }
 }
 
+/// A batch goes on until its answers take what one may, which is less without a valid token: what comes after that doesn't run, and
+/// says so.
+#[tokio::test]
+async fn a_batch_ends_once_its_answers_are_large_together() {
+    let a = app(Some("admin-secret"));
+    let admin = Some("admin-secret");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), admin).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "pub", "visibility": "public" })), admin).await;
+    let files = json!({ "message": "long", "files": { "long.txt": { "content": "x".repeat(3 << 20) }, "a.txt": { "content": "a" } } });
+    let (s, v) = a.req("POST", "/v1/code/repos/acme/pub/land", Some(files), admin).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let batch = |path: &str, n: usize| Value::Array((0..n).map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "read_file", "arguments": { "repo": "acme/pub", "path": path } } })).collect());
+    for (token, path, least, most) in [(None, "a.txt", 30, 30), (None, "long.txt", 1, 3), (admin, "long.txt", 8, 22)] {
+        let mut c = Client::new(&a, token);
+        c.initialize("2025-06-18").await;
+        let (s, _, out) = c.post(batch(path, 30), &[]).await;
+        let out = out.as_array().unwrap();
+        assert_eq!((s, out.len()), (StatusCode::OK, 30));
+        assert!(out.iter().enumerate().all(|(n, a)| a["id"] == n), "each has its own answer");
+        let ran = out.iter().take_while(|a| a["result"]["isError"] == false).count();
+        assert!((least..=most).contains(&ran), "{token:?} {path}: {ran}");
+        assert!(out[ran..].iter().all(|a| a["error"]["data"] == json!({ "code": "batch_full", "ran": false })), "{}", out[ran]["error"]);
+    }
+}
+
 /// A token that was never valid gets 401 on initialize and ends a session it's used on; a
 /// session can't be used or ended by another caller (anonymous or another token).
 #[tokio::test]
