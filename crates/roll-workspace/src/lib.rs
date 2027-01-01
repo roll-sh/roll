@@ -393,6 +393,7 @@ pub struct Workspace {
     people: std::sync::OnceLock<std::sync::Arc<dyn People>>,
     org_owners: std::sync::OnceLock<std::sync::Arc<dyn OrgOwners>>,
     affiliate_rules: std::sync::OnceLock<std::sync::Arc<dyn AffiliateRules>>,
+    txt_lookup: std::sync::OnceLock<names::TxtLookup>,
     /// roll-access's grants as they are now, for an invite's inviter at accept time.
     grants: std::sync::OnceLock<std::sync::Arc<dyn roll_auth::Grants>>,
     web_url: std::sync::OnceLock<String>,
@@ -474,7 +475,7 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), affiliate_rules: Default::default(), grants: Default::default(), web_url: Default::default(), not_yet: Default::default(), trial: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
+        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), affiliate_rules: Default::default(), txt_lookup: Default::default(), grants: Default::default(), web_url: Default::default(), not_yet: Default::default(), trial: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
         // The cursors' key, made now where this node may write (a read region's comes from its home).
         let _ = ws.feed_key();
         Ok(ws)

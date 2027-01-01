@@ -1849,6 +1849,36 @@ async fn org_names_are_taken_at_a_pace_and_a_name_given_up_is_kept() {
     assert_eq!(make(bob, "pluto").await.0, StatusCode::CREATED, "each person's own");
 }
 
+/// A well-known name (docs/orgs.md, "Names") is whoever's has the record at its domain: the
+/// person's who asked for that record, and nobody else's.
+#[tokio::test]
+async fn a_well_known_name_takes_a_record_at_its_domain() {
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let dns: Arc<std::sync::Mutex<Option<(String, String)>>> = Arc::default();
+    let at = dns.clone();
+    api.ws.set_txt_lookup(Arc::new(move |host| {
+        let there = at.lock().unwrap().clone().filter(|(n, _)| *n == host).map(|(_, v)| v);
+        Box::pin(async move { there.into_iter().collect() })
+    }));
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let make = async |who| api.call_as(who, Method::POST, "/v1/orgs", Some(json!({ "name": "stripe" }))).await;
+    let prove = async |who, name: &str| api.call_as(who, Method::POST, &format!("/v1/org-names/{name}/proof"), None).await;
+    let (s, e) = make(ann).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("kept_for")), "{e}");
+    assert_eq!(prove(ann, "acme").await.0, StatusCode::NOT_FOUND, "anybody's");
+    let (s, p) = prove(ann, "stripe").await;
+    assert_eq!((s, p["domain"].as_str(), p["dns"]["name"].as_str(), p["proved"].as_bool()), (StatusCode::OK, Some("stripe.com"), Some("_roll-name.stripe.com"), Some(false)), "{p}");
+    *dns.lock().unwrap() = Some(("_roll-name.stripe.com".into(), p["dns"]["value"].as_str().unwrap().into()));
+    let (_, now) = prove(ann, "stripe").await;
+    assert_eq!((&now["dns"], now["proved"].as_bool()), (&p["dns"], Some(true)), "{now}");
+    // bob asked for a record of his own, which isn't there.
+    prove(bob, "stripe").await;
+    assert_eq!(prove(bob, "stripe").await.1["proved"], false);
+    assert_eq!(make(bob).await.0, StatusCode::CONFLICT);
+    assert_eq!(make(ann).await.0, StatusCode::CREATED);
+}
+
 /// Resending an org invite (docs/orgs.md, "Invite and accept"): a fresh link for the same person
 /// and role, the old one dead at once; only someone who may give its role resends it.
 #[tokio::test]

@@ -85,23 +85,27 @@ impl Code {
     // ── names and owners ──
 
     /// Whether `name` is free for a new owner of the caller's: roll's own names are only the
-    /// admin's, and one an org gave up lately only whose it was.
+    /// admin's, one an org gave up lately only whose it was, and a well-known one only whoever
+    /// proved its domain (`domain`).
     pub fn check_name(&self, caller: &Caller, name: &str) -> Result<Value> {
-        let (available, reason, message) = match names::owner_as(name, matches!(caller, Caller::Admin)) {
-            Err((e, msg)) => (false, Some(e.reason()), Some(msg)),
-            Ok(n) => match self.db.owner(&n)? {
-                Some(_) => (false, Some("taken"), Some(format!("{n} is taken"))),
-                None => {
-                    let kept = match caller {
-                        Caller::Admin => None,
-                        Caller::Owner { id, .. } => self.name_kept(&n, Some(id))?,
-                        _ => self.name_kept(&n, None)?,
-                    };
-                    (kept.is_none(), kept.as_ref().map(|_| "taken"), kept)
-                }
-            },
+        let mut domain = None;
+        let refused = match names::owner_as(name, matches!(caller, Caller::Admin)) {
+            Err((e, msg)) => Some((e.reason(), msg)),
+            Ok(n) if self.db.owner(&n)?.is_some() => Some(("taken", format!("{n} is taken"))),
+            Ok(n) => {
+                let kept = match caller {
+                    Caller::Admin => None,
+                    Caller::Owner { id, .. } => self.name_kept(&n, Some(id))?,
+                    _ => self.name_kept(&n, None)?,
+                };
+                kept.map(|k| {
+                    domain = k.domain;
+                    (if domain.is_some() { "kept_for" } else { "taken" }, k.message)
+                })
+            }
         };
-        Ok(json!({ "name": name.trim().to_ascii_lowercase(), "available": available, "reason": reason, "message": message }))
+        let (reason, message) = refused.unzip();
+        Ok(json!({ "name": name.trim().to_ascii_lowercase(), "available": reason.is_none(), "reason": reason, "message": message, "domain": domain }))
     }
 
     /// Is `name` free for a new repo of `owner`? A name renamed away from counts as free. Only

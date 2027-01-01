@@ -180,7 +180,12 @@ keep them from others (`crates/roll-workspace/src/names.rs`):
   back, for that org or a new one; after a delete, whoever deleted the org's. Nobody else gets it, as an
   org's name or as their handle (409 `taken`, saying how long), and taking it back isn't a new name.
   Until then the old links lead where they did, never to a stranger.
-- `GET /v1/code/names/{name}` answers both for the caller.
+- **Well-known names are kept for who owns the domain.** `stripe`, `google` and about 400 others
+  (`crates/roll-workspace/src/well-known-names.txt`, each with its domain) are nobody's org or handle
+  (409 `kept_for`) until a person shows that the domain is theirs: `POST /v1/org-names/{name}/proof`
+  answers a TXT record for `_roll-name.<domain>`, and asked again once it's there, `proved`. The name is
+  then that person's to take for 7 days. Whoever had such a name before keeps it. The operator takes any.
+- `GET /v1/code/names/{name}` answers all three for the caller, with the `domain`.
 
 `ORGS_MAX` (1,000 a person, and as many under one parent) is only there so that what every request reads
 has an end: at this pace it's years away.
@@ -357,7 +362,7 @@ Billing is docs/billing.md (`crates/roll-billing`). What it keys on:
 
 ## API
 
-Served by roll-workspace under `/v1/orgs` (and `/v1/org-invites` for the invitee), always on like
+Served by roll-workspace under `/v1/orgs` (and `/v1/org-invites` for the invitee, `/v1/org-names` for a name's proof), always on like
 projects. `{org}` is an org's id or its name. Errors are `{error, code?}`. The dashboard's client
 is `apps/dashboard/src/lib/orgs-api.ts`: change it and this section together.
 
@@ -374,7 +379,7 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | route | catalogue | answer |
 | --- | --- | --- |
 | `GET /v1/orgs` | workspace `read`, list | `Org[]`: the caller's (the operator: every org) |
-| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 400 invalid or reserved, 429 `too_fast` |
+| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken or `kept_for`, 400 invalid or reserved, 429 `too_fast` |
 | `GET /v1/orgs/{org}` | `read` `{org}` | `Org`; 404 to non-members; an old name 301 `{redirect}` |
 | `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?, member_machines?}` | `admin` | `Org` |
 | `DELETE /v1/orgs/{org}` | `delete` | 204; 409 `not_empty` |
@@ -391,11 +396,12 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `PUT /v1/orgs/{org}/groups/{group} {role}` | `admin`, and an owner's rules | `OrgGroup`; 400 `owner` or not a SCIM group; 403 not an owner, or not in the group; 404 no group; 409 `limit` |
 | `DELETE /v1/orgs/{org}/groups/{group}` | `admin`, and an owner's rules | 204; 403 not an owner; 404 not linked |
 | `GET /v1/orgs/{org}/affiliated` | `read` | `{parent: Affiliation \| null, orgs: Affiliation[], asks: Ask[]}`: those the caller may know of; `asks` for its owners and admins |
-| `POST /v1/orgs/{org}/affiliated {name, display_name?, public?, pays?, access?}` | `admin` | 201 `Org`; 409 taken, 429 `too_fast`; unset: `false`, `true`, `everyone` |
+| `POST /v1/orgs/{org}/affiliated {name, display_name?, public?, pays?, access?}` | `admin` | 201 `Org`; 409 taken or `kept_for`, 429 `too_fast`; unset: `false`, `true`, `everyone` |
 | `PUT /v1/orgs/{org}/affiliated/{other} {as?, public?, pays?, access?}` | `admin`, and an owner's rules | `{affiliation: Affiliation \| null, ask: Ask \| null}`. `as`: what `other` is to this org (`parent`, or `child`, the default) where they aren't linked yet; 403 not an owner; 409 `conflict`, `has_plan`, `last_owner` |
 | `DELETE /v1/orgs/{org}/affiliated/{other}` | `admin`, and an owner's rules | 204: it ends |
 | `POST /v1/orgs/{org}/affiliated/asks/{ask}/accept` | `admin`, and an owner's rules | as `GET …/affiliated` |
 | `DELETE /v1/orgs/{org}/affiliated/asks/{ask}` | `admin`, and an owner's rules | 204: declined, or taken back |
+| `POST /v1/org-names/{name}/proof` | a person's session only | `{name, domain, dns: {name, value}, proved}`; 404 when the name isn't a well-known one |
 | `GET /v1/org-invites` | a person's session only | `OrgInvite[]` for them |
 | `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
 | `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
@@ -440,6 +446,7 @@ orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
 org_name_holds(name TEXT PRIMARY KEY, org_id, person, until); -- names given up, kept for the org or whoever deleted it
 org_name_pace(person TEXT PRIMARY KEY, at INTEGER);           -- when a person's new names are made up for
+org_name_proofs(name, person, value, checked_at, proved_at, PRIMARY KEY (name, person)); -- a well-known name's TXT record
 org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL DEFAULT 0, direct,
             PRIMARY KEY (org_id, user_id));
   -- direct: NULL when it's role (invited, or the maker), 'none' when only linked groups hold them
