@@ -19,11 +19,11 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
-use tenant_log::{Log, Opened, State, Tenant};
+use tenant_log::{Log, Opened, State, Tenant, apart};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
-/// Pieces of the log a wake-up would have to fetch, after which a database is written out.
+/// Pieces of the log a wake-up would have to fetch, after which a database is written out ([`tenant_log::apart`]: or a few less).
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
@@ -1082,8 +1082,9 @@ impl DbInner {
     /// Flush in the background if it's time to.
     fn want_flush(self: &Arc<Self>) {
         let o = &self.store.options;
-        let full = |db: &Self| db.tree.read().mem.bytes() >= o.memtable_bytes;
-        let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= BACKLOG_PIECES);
+        let own = |most: usize| apart(&self.id, most as u64) as usize;
+        let full = |db: &Self| db.tree.read().mem.bytes() >= own(o.memtable_bytes);
+        let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= own(BACKLOG_PIECES));
         if full(self) || long_log(self) {
             self.flush_in_background();
         } else {

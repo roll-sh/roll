@@ -641,6 +641,10 @@ async fn a_tenant_that_is_only_read_from_does_not_hold_a_takeover_up() {
     let (quiet, busy) = (one.open(T).await.unwrap().tenant, one.open("sqlite/busy").await.unwrap().tenant);
     say_abc(&quiet).await;
     say(&quiet, "d").await;
+    // What follows takes minutes on a node, and less than a second here.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
     say_abc(&busy).await;
     // Twenty indexes' worth.
     for i in 0..5200 {
@@ -853,4 +857,49 @@ async fn an_open_that_claims_refuses_the_owner_before() {
         new.close().await.unwrap();
         assert_eq!(texts(&mut one.open(id).await.unwrap()).await.len() as u64, before + 1, "{id}");
     }
+}
+
+/// Tenants commit all the time, for so long that their manifests are written anew: that takes all they have out of the log, for whoever
+/// opens them next, and no commit waits for it. Once one is quiet, its manifest names no log any more.
+#[tokio::test(start_paused = true)]
+async fn a_manifest_is_written_anew_beside_commits() {
+    let b = Bucket::new(33, Faults { latency: Duration::from_millis(25), ..Default::default() });
+    let log = Log::start("n1", b.objects(), LogConfig::default()).await.unwrap();
+    let mut open = Vec::new();
+    for i in 0..5 {
+        let id = format!("sqlite/{i}");
+        log.create(&id, state(0, &[]), HOUR).await.unwrap();
+        open.push(log.open(&id).await.unwrap().tenant);
+    }
+    let manifest = async || serde_json::from_slice::<serde_json::Value>(&b.objects().get("dblog/t/sqlite/0/manifest.json").await.unwrap().unwrap()).unwrap();
+    let commits = async |t: &Tenant, every: u64, size: usize| {
+        let (end, mut slowest) = (tokio::time::Instant::now() + Duration::from_secs(240), Duration::ZERO);
+        while tokio::time::Instant::now() < end {
+            let began = tokio::time::Instant::now();
+            t.durable(t.append(&[&vec![7; size]]).unwrap()).await.unwrap();
+            slowest = slowest.max(began.elapsed());
+            tokio::time::sleep(Duration::from_millis(every)).await;
+        }
+        slowest
+    };
+    // The last one makes a segment every 50 ms. After 4,096 of them, manifests that name the log from before are written anew. The others'
+    // frames are too large to be kept in memory till then: each is a request.
+    let all = tokio::join!(commits(&open[0], 300, 70_000), commits(&open[1], 330, 70_000), commits(&open[2], 370, 70_000), commits(&open[3], 410, 70_000), commits(&open[4], 20, 10));
+    assert!(all.0.max(all.1).max(all.2).max(all.3).max(all.4) < Duration::from_millis(150), "a commit waited: {all:?}");
+    let m = manifest().await;
+    assert!(m["run"]["after"].as_u64().unwrap() > 4000, "it names the log from later on: {}", m["run"]);
+    assert!(m["pieces"].as_array().unwrap().len() < 100, "all before that is in objects of its own: {}", m["pieces"].as_array().unwrap().len());
+    commits(&open[4], 20, 10).await;
+    let m = manifest().await;
+    assert!(m["run"].is_null(), "{}", m["run"]);
+}
+
+/// Databases that write alike don't come to the same bound at the same moment, and none goes over it.
+#[test]
+fn bounds_are_apart() {
+    let of: Vec<u64> = (0..100).map(|i| apart(&format!("mysql/{i}"), 512)).collect();
+    assert!(of.iter().all(|n| (384..=512).contains(n)));
+    let most = of.iter().map(|n| of.iter().filter(|m| *m == n).count()).max().unwrap();
+    assert!(most <= 6, "{most} of 100 at the same");
+    assert_eq!((apart("mysql/1", 512), apart("mysql/1", 1), apart("mysql/1", u64::MAX) > u64::MAX / 2), (of[1], 1, true));
 }
