@@ -395,7 +395,7 @@ impl Server {
             memory: pool.memory().clone(),
             intake: Arc::new(Intake { memory: pool.memory().clone(), requests: Budget::new(cfg.requests), body_time: cfg.body_time, read_time: cfg.read_time, answer_time: cfg.copy_time }),
             streams: Budget::new(cfg.streams),
-            sockets: Budget::new(cfg.sockets),
+            sockets: Budget::of_parts(cfg.sockets, budget::counts::FEW),
             strangers: hrana::ws::Strangers::new(cfg.strangers),
             stopping: Default::default(),
             cfg,

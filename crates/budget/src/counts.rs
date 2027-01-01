@@ -41,6 +41,10 @@ where
     });
 }
 
+/// So many connections are next to nothing, for [`crate::Budget::of_parts`]: who holds no more may have one while the node has any, and
+/// who holds up to sixteen times as many goes on until three quarters of it are taken.
+pub const FEW: usize = 64;
+
 /// How many connections of one product a node with so much memory has, those too that only pass through it. One that does nothing takes up
 /// to 12 KB (over TLS), so all of them take a thirtieth of it at most. One owner may have a quarter of them, up to 5,000: who holds much
 /// gets no more once half of the node is taken, and it isn't to be one alone who takes that half.
@@ -64,13 +68,14 @@ mod tests {
 
     /// (A database of roll mysql may have 1,000.)
     #[test]
-    fn beside_an_owner_with_many_connections_others_have_enough() {
+    fn beside_two_owners_with_many_connections_a_third_has_enough() {
         for mb in [3_800, 7_800, 64_000] {
-            let b = Budget::new(connections(mb));
+            let b = Budget::of_parts(connections(mb), FEW);
             let all_of = |owner: &str| std::iter::from_fn(|| b.take(&Who::new(owner, owner), 1).ok()).collect::<Vec<_>>();
-            let (first, second) = (all_of("a"), all_of("b"));
-            assert_eq!(first.len(), connections(mb).owner);
-            assert!(second.len() >= 1_000, "{} on a node of {mb} MB", second.len());
+            let many = ["a", "b"].map(all_of);
+            assert_eq!(many.each_ref().map(Vec::len), [connections(mb).owner; 2]);
+            let third = all_of("c");
+            assert!(third.len() >= 1_000, "{} on a node of {mb} MB", third.len());
         }
     }
 
