@@ -69,6 +69,10 @@ pub struct ClusterArgs {
     /// `max_connections`.
     #[arg(long = "system-db-connections", env = "ROLL_SYSTEM_DB_CONNECTIONS")]
     pub system_db_connections: Option<usize>,
+    /// About how many seconds old one of those gets before it's closed, once nobody uses it: what Postgres keeps for a session grows
+    /// with its age. Each goes at a moment between three quarters of that and five. 0: never.
+    #[arg(long, env = "ROLL_SYSTEM_DB_SESSION_SECONDS", default_value_t = 0)]
+    pub system_db_session_seconds: u64,
     #[command(flatten)]
     pub patience: PatienceArgs,
 }
@@ -181,9 +185,10 @@ pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products
     code_sql::set_patience(args.patience.patience());
     let (Some(total), Some(url)) = (args.system_db_connections, args.system_database.as_deref().filter(|u| !u.is_empty())) else { return Ok(()) };
     let queues = usize::from(on.on(crate::products::Product::Queues));
+    let age = Some(Duration::from_secs(args.system_db_session_seconds)).filter(|age| !age.is_zero());
     if !crate::listen::supervised() {
         anyhow::ensure!(total > queues, "ROLL_SYSTEM_DB_CONNECTIONS needs room for SQL after queues");
-        code_sql::limit_connections(url, total - queues)?;
+        code_sql::limit_connections(url, total - queues)?.close_after(age);
         return Ok(());
     }
     let dir = std::env::var_os("ROLL_SWAP_DB_DIR").ok_or_else(|| anyhow::anyhow!("missing supervisor database budget directory"))?;
@@ -192,6 +197,7 @@ pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products
     anyhow::ensure!(total >= minimum, "ROLL_SYSTEM_DB_CONNECTIONS needs at least {minimum} to run two slots with these products and cluster backend");
     let mut budget = SwapBudget::acquire(dir.as_ref())?;
     let cap = code_sql::limit_connections(url, budget.held.connections(total) - queues)?;
+    cap.close_after(age);
     let resize = move |share: Share| {
         let limit = share.connections(total);
         cap.resize(limit - queues);

@@ -27,14 +27,30 @@ async fn wakes(log: &Arc<Log>, id: &str, n: u64) {
     }
 }
 
+async fn start(b: &Arc<Bucket>) -> Arc<Log> {
+    Tuning { clock: || (Tuning::DEFAULT.clock)() + AHEAD.get(), fold: 4, inline: 4, ..Tuning::DEFAULT }.set();
+    Log::start("n", b.objects(), LogConfig { quarantine: QUARANTINE, ..quick() }).await.unwrap()
+}
+
+fn later(by: Duration) {
+    AHEAD.set(AHEAD.get() + by.as_millis() as i64);
+}
+
+/// All that it has becomes its history, and that is over a second later.
+async fn lets_go(log: &Arc<Log>, id: &str, covered: Lsn) {
+    let t = log.open(id).await.unwrap().tenant;
+    t.advance(state(covered, &[])).await.unwrap();
+    t.close().await.unwrap();
+    log.set_retention(id, Duration::from_secs(1)).await.unwrap();
+    log.flush().await.unwrap();
+}
+
 /// A parent is deleted, and a little later its branch lets go of a list that names one of the parent's. The
 /// parent's goes first. Nobody needs either, so nothing is wrong when the branch's turn comes.
 #[tokio::test]
 async fn a_list_may_name_one_that_went_before_it() {
-    Tuning { clock: || (Tuning::DEFAULT.clock)() + AHEAD.get(), fold: 4, inline: 4, ..Tuning::DEFAULT }.set();
-    let later = |by: Duration| AHEAD.set(AHEAD.get() + by.as_millis() as i64);
     let b = Bucket::new(1, Faults::default());
-    let log = Log::start("n", b.objects(), LogConfig { quarantine: QUARANTINE, ..quick() }).await.unwrap();
+    let log = start(&b).await;
     log.create("kv/a", state(0, &[]), LONG).await.unwrap();
     wakes(&log, "kv/a", 12).await;
     log.branch("kv/a", "kv/b", At::Now, LONG).await.unwrap();
@@ -66,4 +82,36 @@ async fn a_list_may_name_one_that_went_before_it() {
     assert_eq!(keys("dblog/t/kv/a/h/").await, Vec::<String>::new());
     assert_eq!(keys("dblog/t/kv/b/h/").await, Vec::<String>::new());
     assert_eq!(texts(&mut log.open("kv/b").await.unwrap()).await, Vec::<String>::new());
+}
+
+/// A deleted tenant's list names objects of the parent's, which lives on and let go of them long ago. They go with the list, whichever
+/// comes first: the turn of the deleted tenant, or that of the list once the last that needed it let go of it.
+#[tokio::test]
+async fn a_deleted_tenants_list_takes_along_what_only_it_needed() {
+    let b = Bucket::new(2, Faults::default());
+    let log = start(&b).await;
+    let keys = async |of: &str| b.objects().list(of).await.unwrap().into_iter().map(|o| o.0).collect::<Vec<_>>();
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    // (Three pieces: too few for a list of its own.)
+    wakes(&log, "kv/a", 3).await;
+    log.branch("kv/a", "kv/b", At::Now, LONG).await.unwrap();
+    wakes(&log, "kv/b", 12).await;
+    log.branch("kv/b", "kv/c", At::Now, LONG).await.unwrap();
+    lets_go(&log, "kv/a", 3).await;
+    for _ in 0..4 {
+        later(QUARANTINE);
+        assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());
+    }
+    assert!(!keys("dblog/t/kv/a/h/").await.is_empty(), "the branches need them");
+
+    log.delete("kv/b").await.unwrap();
+    later(QUARANTINE / 10);
+    lets_go(&log, "kv/c", 15).await;
+    later(QUARANTINE / 10);
+    for _ in 0..30 {
+        assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());
+        later(QUARANTINE / 10);
+    }
+    assert_eq!(keys("dblog/t/kv/b/h/").await, Vec::<String>::new());
+    assert_eq!(keys("dblog/t/kv/a/h/").await, Vec::<String>::new());
 }

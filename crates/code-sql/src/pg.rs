@@ -11,7 +11,7 @@ use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_postgres::config::SslMode;
@@ -583,7 +583,7 @@ impl Pool {
         // One that was silent for too long is as a rule so again: it has one more try, not as many as one that lost its connection.
         let silent = Cell::new(false);
         let silent_again = |c: &PgConn| {
-            c.cut.load(Ordering::SeqCst) && {
+            c.session.cut.load(Ordering::SeqCst) && {
                 tracing::warn!(schema = %self.inner.schema, "the database ended a write that did something else for over {} s", self.inner.opts.silent_within.as_secs());
                 silent.replace(true)
             }
@@ -1098,18 +1098,18 @@ impl PoolInner {
         let setup = if pooled { self.setup() } else { format!("SET statement_timeout = {}", self.opts.statement_timeout.as_millis()) };
         // Postgres refuses a write too, whatever a caller sends through `read`.
         let setup = if self.login.read_only { format!("{setup}; SET default_transaction_read_only = on") } else { setup };
-        let (url, server, was_cut) = (self.url.clone(), self.server.clone(), Arc::new(AtomicBool::new(false)));
-        let cut = was_cut.clone();
+        let (url, server, session) = (self.url.clone(), self.server.clone(), Arc::new(Session::default()));
+        let its = session.clone();
         let mut opening = Ends(rt().spawn(async move {
             let client = match tls {
                 Some(t) => {
                     let (client, conn) = config.connect(t).await?;
-                    tokio::spawn(watch(conn, url, cut, slot));
+                    tokio::spawn(watch(conn, url, its, slot));
                     client
                 }
                 None => {
                     let (client, conn) = config.connect(NoTls).await?;
-                    tokio::spawn(watch(conn, url, cut, slot));
+                    tokio::spawn(watch(conn, url, its, slot));
                     client
                 }
             };
@@ -1128,7 +1128,11 @@ impl PoolInner {
             o.in_place += u64::from(in_place);
             o.took += began.elapsed();
         });
-        Ok(PgConn::new(client, generation, self, was_cut))
+        let mut c = PgConn::new(client, generation, self, session);
+        // (A place of its own between three quarters of the time and five.)
+        let part = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0) % 512;
+        c.until = self.cap.as_ref().and_then(|cap| cap.state.lock().close_after).map(|age| c.opened + age * 3 / 4 + age * part as u32 / 1024);
+        Ok(c)
     }
 
     /// This pool's longest-idle connection, for another pool under the same cap: it isn't this one's any more. `None` if it has none
@@ -1166,6 +1170,10 @@ struct Capacity {
     given: Vec<PgConn>,
     /// How many connections came back while somebody waited.
     back: u64,
+    /// [`ConnectionLimit::close_after`].
+    close_after: Option<Duration>,
+    /// Somebody looks for old ones already.
+    looks: bool,
 }
 
 /// For so long a pool that is asked without a break keeps its connections, whoever waits for one.
@@ -1191,7 +1199,7 @@ enum Stands {
 
 impl Capacity {
     fn new(limit: usize) -> Capacity {
-        Capacity { membership: None, limit: limit.max(1), open: 0, line: VecDeque::new(), tickets: 0, given: Vec::new(), back: 0 }
+        Capacity { membership: None, limit: limit.max(1), open: 0, line: VecDeque::new(), tickets: 0, given: Vec::new(), back: 0, close_after: None, looks: false }
     }
 
     fn is_first(&self, me: &InLine) -> bool {
@@ -1318,6 +1326,29 @@ pub(crate) fn is_read_only_server(url: &str) -> bool {
 }
 
 impl ConnectionLimit {
+    /// Close connections about so long after they were opened (a day at most), once nobody uses them: what Postgres keeps for a session
+    /// grows with every table it has seen and every statement it has prepared. Not all at once: each between three quarters of this time
+    /// and five. `None`: never.
+    pub fn close_after(&self, age: Option<Duration>) {
+        let first = {
+            let mut state = self.0.state.lock();
+            state.close_after = age.map(|a| a.min(Duration::from_secs(86_400)));
+            age.is_some() && !std::mem::replace(&mut state.looks, true)
+        };
+        if first {
+            let cap = Arc::downgrade(&self.0);
+            let looks = std::thread::Builder::new().name("code-sql-old".into()).spawn(move || loop {
+                let Some(cap) = cap.upgrade() else { return };
+                cap.close_old();
+                drop(cap);
+                std::thread::sleep(Duration::from_millis(500));
+            });
+            if let Err(e) = looks {
+                tracing::warn!(error = %e, "old idle database connections stay open until they're used again");
+            }
+        }
+    }
+
     /// Stop new opens above the new limit immediately. Wait for excess leases to
     /// return and their sockets to close before another process can use the space.
     pub fn resize(&self, limit: usize) {
@@ -1372,6 +1403,23 @@ impl Cap {
         // The one that has been idle for longest, whichever pool has it: a pool that's asked all the time keeps its own.
         let oldest = pools.iter().filter_map(|p| Some((p.state.try_lock()?.idle.first()?.idle_since.get(), p))).min_by_key(|(since, _)| *since);
         oldest.and_then(|(_, p)| p.give_idle())
+    }
+
+    /// Close what is idle and old.
+    fn close_old(&self) {
+        let pools: Vec<Arc<PoolInner>> = self.pools.lock().iter().filter_map(std::sync::Weak::upgrade).collect();
+        for p in pools {
+            // (One that's busy has its turn the next time.)
+            let Some(mut st) = p.state.try_lock() else { continue };
+            let old: Vec<PgConn> = st.idle.extract_if(.., |c| c.is_old()).collect();
+            st.open -= old.len();
+            drop(st);
+            for c in old {
+                ENDED[1].fetch_add(1, Ordering::Relaxed);
+                drop(c);
+                p.freed.notify_one();
+            }
+        }
     }
 
     fn stand(&self, how: Stands) -> InLine<'_> {
@@ -1437,13 +1485,43 @@ impl Cap {
 
 // Dropping the Client only queues a disconnect. Keep its slot until the driver
 // actually closes the socket, including on setup failure and during a handoff.
-async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String, cut: Arc<AtomicBool>, _slot: Option<Slot>) {
+async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String, session: Arc<Session>, _slot: Option<Slot>) {
     // (Its client hears that it's closed once `conn` is dropped: after this.)
     let mut conn = std::pin::pin!(conn);
     if let Err(e) = conn.as_mut().await {
-        cut.store(e.code() == Some(&SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT), Ordering::SeqCst);
-        tracing::warn!(db = %url, error = %describe(&e), "database connection lost");
+        session.cut.store(e.code() == Some(&SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT), Ordering::SeqCst);
+        if session.idle.load(Ordering::SeqCst) {
+            // The next call opens another. (That the server is gone is said elsewhere.)
+            ENDED[0].fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(db = %url, error = %describe(&e), "an idle database connection was ended");
+        } else {
+            tracing::warn!(db = %url, error = %describe(&e), "database connection lost");
+        }
     }
+}
+
+/// What a session's own task and whoever has it tell each other.
+#[derive(Default)]
+struct Session {
+    /// Postgres ended it because the write that had it was silent for too long ([`PgOptions::silent_within`]).
+    cut: AtomicBool,
+    /// Nobody has it: if it ends now, no call notices.
+    idle: AtomicBool,
+}
+
+static ENDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Idle connections that ended since the process began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ended {
+    /// Not by this process: the server, or something between.
+    pub by_others: u64,
+    /// As they were old ([`ConnectionLimit::close_after`]).
+    pub old: u64,
+}
+
+pub fn ended_so_far() -> Ended {
+    Ended { by_others: ENDED[0].load(Ordering::Relaxed), old: ENDED[1].load(Ordering::Relaxed) }
 }
 
 struct Lease<'a> {
@@ -1517,6 +1595,7 @@ const LONG: Duration = Duration::from_secs(5);
 impl<'a> Lease<'a> {
     fn new(pool: &'a PoolInner, conn: PgConn, turn: Option<tokio::sync::OwnedSemaphorePermit>) -> Lease<'a> {
         HAS.with_borrow_mut(|has| has.push(pool.schema.clone()));
+        conn.session.idle.store(false, Ordering::SeqCst);
         Lease { pool, conn: Some(conn), _turn: turn }
     }
 }
@@ -1551,7 +1630,11 @@ impl Drop for Lease<'_> {
             state.open > state.limit
         }) {
             st.open -= 1;
+        } else if c.is_old() {
+            st.open -= 1;
+            ENDED[1].fetch_add(1, Ordering::Relaxed);
         } else {
+            c.session.idle.store(true, Ordering::SeqCst);
             c.idle_since.set(Instant::now());
             c.broken.set(c.generation < st.generation);
             // (Never the other way round: a pool's lock is taken before the cap's.)
@@ -1633,8 +1716,9 @@ pub(crate) struct PgConn {
     statements: RefCell<Prepared>,
     /// The connection is unusable (closed, or its state unknown).
     broken: Cell<bool>,
-    /// Postgres ended it because the write that had it was silent for too long ([`PgOptions::silent_within`]).
-    cut: Arc<AtomicBool>,
+    session: Arc<Session>,
+    /// From then on it's closed once nobody has it.
+    until: Option<Instant>,
     /// A serialization failure or deadlock: the transaction can be re-run.
     conflict: Cell<bool>,
     in_tx: Cell<bool>,
@@ -1651,7 +1735,7 @@ pub(crate) struct PgConn {
 }
 
 impl PgConn {
-    fn new(client: Client, generation: u64, pool: &PoolInner, cut: Arc<AtomicBool>) -> PgConn {
+    fn new(client: Client, generation: u64, pool: &PoolInner, session: Arc<Session>) -> PgConn {
         PgConn {
             client,
             login: pool.login.clone(),
@@ -1662,7 +1746,8 @@ impl PgConn {
             of: Of::new(pool.schema.clone()),
             statements: Default::default(),
             broken: Cell::new(false),
-            cut,
+            session,
+            until: None,
             conflict: Cell::new(false),
             in_tx: Cell::new(false),
             idle_since: Cell::new(Instant::now()),
@@ -1672,6 +1757,10 @@ impl PgConn {
             wakes: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
         }
+    }
+
+    fn is_old(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
     }
 
     /// Whether a pool with this login can have it: nothing of whoever had it last is still going on.
@@ -1689,7 +1778,7 @@ impl PgConn {
     /// The same session, as a new one of `pool`'s but for its age and what it has prepared.
     fn now_of(self, pool: &PoolInner, generation: u64) -> PgConn {
         self.statements.borrow_mut().of(&pool.schema);
-        PgConn { opened: self.opened, statements: self.statements, ..PgConn::new(self.client, generation, pool, self.cut) }
+        PgConn { opened: self.opened, until: self.until, statements: self.statements, ..PgConn::new(self.client, generation, pool, self.session) }
     }
 
     /// Wait on this thread for what the client asked.
