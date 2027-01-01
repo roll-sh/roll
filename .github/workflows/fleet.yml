@@ -1,34 +1,71 @@
 name: fleet
 
-# (A branch for measuring only: the hashes' tests on each processor.)
+# (A branch for measuring only: what the release builds make of the hashes.)
 on:
   workflow_dispatch:
 
 jobs:
-  tests:
+  # deploy/cloud/cross-build.sh as the fleet's builder runs it, once for its small binary and once whole.
+  cross:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+        what: [roll-fetch, whole]
+    runs-on: ubuntu-24.04
+    container:
+      image: rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
+      volumes: ["/usr/local/lib/android:/big1", "/usr/share/dotnet:/big2"]
+    timeout-minutes: 240
+    steps:
+      - run: rm -rf /big1/* /big2/*; df -h / | tail -1
+      - uses: actions/checkout@v5
+      - run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update -q && apt-get install -y -q --no-install-recommends g++-aarch64-linux-gnu libclang-dev mold qemu-user >/dev/null
+          rustup target add aarch64-unknown-linux-gnu; rustc --version
+      - run: |
+          if [ ${{ matrix.what }} = roll-fetch ]; then
+            sed -i 's/ -p rolld --bin rolld / /; s/for bin in rolld roll-fetch/for bin in roll-fetch/; /stage\/rolld" --version/d; s/mv "$stage\/rolld" /mv /' deploy/cloud/cross-build.sh
+          fi
+          df -h / | tail -1
+          bash deploy/cloud/cross-build.sh
+          for b in deploy/cloud/.prebuilt/*; do echo "STACK $b $(readelf -lW $b | grep GNU_STACK)"; done
+          b=target/aarch64-unknown-linux-gnu/fleet/roll-fetch
+          ls target/aarch64-unknown-linux-gnu/fleet/build | grep sha2-asm
+          echo "ASM linked in $b: $(aarch64-linux-gnu-nm $b | grep -c 'sha256_block_data_order\|sha256_compress$' || true)"
+  # deploy.sh build, on the fleet's architecture: the small binary.
+  native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: clippy }
-      - run: cargo test --locked -p roll-crypto && cargo clippy --locked -p roll-crypto --all-targets
-      - name: Linked as the fleet's binary is, its stack isn't executable
+      - run: sudo apt-get install -y -q mold >/dev/null
+      - run: |
+          RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build --locked --profile fleet -p roll-fetch --bin roll-fetch
+          echo "STACK native $(readelf -lW target/fleet/roll-fetch | grep GNU_STACK)"
+          ls target/fleet/build | grep sha2-asm
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15, do: "build --release" }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm, do: "build --release" }
+          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, do: check }
+          - { target: x86_64-pc-windows-msvc, runner: windows-latest, do: check }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - run: |
+          echo "TREE ${{ matrix.target }}: $(cargo tree --locked -p roll-cli --target ${{ matrix.target }} -i sha2-asm 2>&1 | head -1)"
+          cargo test --locked -p roll-crypto --target ${{ matrix.target }} hashes_and_seals
+      - run: cargo ${{ matrix.do }} --locked -p roll-cli --bin roll --target ${{ matrix.target }}
+      - if: matrix.do != 'check'
         run: |
-          sudo apt-get install -y mold >/dev/null
-          for l in default mold; do
-            [ $l = mold ] && export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
-            b=$(cargo test --locked -p roll-crypto --lib --no-run --message-format=json --target-dir /tmp/$l 2>/dev/null | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
-            echo "$l $b"; readelf -lW "$b" | grep GNU_STACK; echo "sha2-asm's function linked: $(nm "$b" | grep -ci sha256_block_data_order || true) $(nm "$b" | grep -c ' sha256_compress$' || true)"
-            unset RUSTFLAGS
-          done
-      - name: The guard sees a crate that takes SHA-1 by its second name
-        run: |
-          sed -i 's/^\[dependencies\]/[dependencies]\nsha1_11.workspace = true/' crates/oci-proto/Cargo.toml
-          echo 'pub fn one() -> usize { <sha1_11::Sha1 as sha1_11::Digest>::output_size() }' >> crates/oci-proto/src/lib.rs
-          if cargo test -p roll-crypto md5_and_sha1 > /tmp/out.txt 2>&1; then echo "it didn't"; exit 1; fi
-          grep -A4 'oci-proto' /tmp/out.txt
+          b=target/${{ matrix.target }}/release/roll; $b --version
+          if [ "$(uname)" = Linux ]; then echo "STACK $b $(readelf -lW $b | grep GNU_STACK)"; else echo "MAC $(otool -hv $b | tail -1)"; fi
