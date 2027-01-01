@@ -12,9 +12,13 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+    open_with(dir, 64 << 20)
+}
+
+fn open_with(dir: &std::path::Path, cache_bytes: usize) -> std::sync::Arc<Engine> {
     Engine::open(EngineOptions {
         data_dir: dir.to_path_buf(),
-        cache_bytes: 64 << 20,
+        cache_bytes,
         memtable_bytes: 8 << 20,
         sync: false,
         idle_close: Duration::from_secs(600),
@@ -247,4 +251,67 @@ fn run() {
     // left in the chains, and counted as before.)
     let plan = out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT a FROM u WHERE a = 5");
     assert!(plan.iter().any(|l| l.contains("Rows Removed by Filter: 299")), "{plan:?}");
+}
+
+/// The rows of `t` (a unique index on `id`) by reading it, by their keys, and changed by them.
+fn each_row_by_its_key(s: &mut Session, want: &[String], what: &str) {
+    const Q: &str = "SELECT id, a, b FROM t WHERE id > 0 ORDER BY id";
+    for way in ["seqscan", "indexscan"] {
+        out(s, &format!("SET enable_seqscan = {way_s}; SET enable_indexscan = {way_i}; SET enable_bitmapscan = off", way_s = way == "seqscan", way_i = way == "indexscan"));
+        assert!(out(s, Q) == want, "{what}: the rows by {way}");
+    }
+    let one = "SELECT count(*) FROM t x WHERE NOT EXISTS (SELECT 1 FROM t y WHERE y.id = x.id AND y.a = x.a AND y.b = x.b OFFSET 0)";
+    assert_eq!(out(s, one), ["[Int8(0)]"], "{what}: each by its key");
+    let n = want.len();
+    assert_eq!(out(s, "WITH u AS (UPDATE t SET a = a + 1 WHERE id > 0 RETURNING 1) SELECT count(*) FROM u"), [format!("[Int8({n})]")], "{what}: changed by its key");
+    out(s, "RESET ALL");
+    assert_eq!(out(s, "SELECT count(*), count(DISTINCT id) FROM t"), [format!("[Int8({n}), Int8({n})]")], "{what}: changed, each once");
+}
+
+/// A large DELETE of a table with rows an UPDATE moved into the room a VACUUM made, which its scan
+/// reads in heap order: every row it leaves, by reading the table and by its key. Its scan gives
+/// no rows to a new file of the table (one is begun, and given up).
+#[test]
+fn a_large_delete_after_moved_rows() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    // (The rows of an INSERT are a file of their own, as a server's of this size are; and the cache
+    // is one that a statement may hold so many rows of.)
+    let engine = pg_engine::storage::with_txn_spill_bytes(1 << 20, || open_with(dir.path(), 256 << 20));
+    let mut s = engine.connect(1, "postgres", "postgres", "test").unwrap();
+    let ok = |s: &mut Session, q: &str| drop(s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}")));
+    // (The rows, their length, one in how many of them stays, the room, the rows moved there, those
+    // deleted. The first table is put in order in memory, the others have more pages than that.)
+    for (rows, width, stays, room, moved, deleted) in [
+        (189_970, 0, 4, (480, 600), (66_038, 66_038), "id % 4 <> 2"),
+        (70_000, 220, 50, (480, 2_000), (47_251, 48_750), "c > 0"),
+        (70_000, 220, 50, (966, 2_505), (55_246, 56_745), "c > 0"),
+    ] {
+        let what = format!("{rows} rows, {moved:?} moved to {room:?}");
+        ok(&mut s, &format!("CREATE TABLE t (id int NOT NULL, a int, b text, c int NOT NULL) WITH (autovacuum_enabled = off);
+            INSERT INTO t SELECT g, g, repeat('x', {width}) || 'some text ' || g % 100,
+                CASE WHEN g % {stays} <> 0 OR g BETWEEN {} AND {} THEN 1 ELSE 0 END FROM generate_series(1, {rows}) g;
+            CREATE UNIQUE INDEX t_id ON t (id); CREATE INDEX t_a ON t (a); CREATE INDEX t_b ON t (b);
+            DELETE FROM t WHERE id BETWEEN {} AND {}", moved.0, moved.1, room.0, room.1));
+        ok(&mut s, "VACUUM (INDEX_CLEANUP ON) t");
+        ok(&mut s, &format!("UPDATE t SET a = -1 WHERE id BETWEEN {} AND {}", moved.0, moved.1));
+        assert_eq!(out(&mut s, "SELECT max((ctid::text::point)[0]) < 200 FROM t WHERE a = -1"), ["[Bool(true)]"], "{what}: to the front");
+        engine.databases_flushed_for_test(true);
+        let want = out(&mut s, &format!("SELECT id, a, b FROM t WHERE NOT ({deleted}) ORDER BY id"));
+        let before = engine.rewrite_counts_for_test();
+        ok(&mut s, &format!("DELETE FROM t WHERE {deleted}"));
+        // (The background thread's work: a file put in place or given up.)
+        let mut now = engine.rewrite_counts_for_test();
+        for _ in 0..1000 {
+            if now != before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            now = engine.rewrite_counts_for_test();
+        }
+        assert_eq!(out(&mut s, &format!("SELECT count(*) FROM t WHERE {deleted}")), ["[Int8(0)]"], "{what}");
+        each_row_by_its_key(&mut s, &want, &what);
+        assert!(now.1 > before.1, "{what}: none begun: {}", pg_engine::storage::rewrite::last_why());
+        ok(&mut s, "DROP TABLE t");
+    }
 }
