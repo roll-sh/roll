@@ -40,6 +40,12 @@ export function ThisMonth({ summary, now }: { summary: BillingSummary; now: numb
           </span>
         </div>
         <UsageMeter v={v} capped={summary.capped} />
+        {free && Number(summary.elsewhere_usd ?? 0) > 0 && (
+          <p className="mt-3 text-[13px] text-muted">
+            {summary.kind === "org" ? "Shared with whoever made this organisation and their other free ones" : "Shared with the organisations you made that are on Free"}, which used{" "}
+            <span className="text-fg tabular-nums">{formatUsd(summary.elsewhere_usd!)}</span> of it.
+          </p>
+        )}
         <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
           <Figure label="Left of included" value={formatUsd(usdOf(v.left))} />
           <Figure label="Overage so far" value={formatUsd(summary.overage_usd)} hint={free ? "Free has none" : v.cap == null ? "No cap" : `cap ${formatUsd(usdOf(v.cap))}`} />

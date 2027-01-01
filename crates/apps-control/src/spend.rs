@@ -376,7 +376,7 @@ impl Apps {
             Code::SpendLimit,
             match billed {
                 true => "this account's plan covers no more this month: it reached its spend cap, or an invoice isn't paid. Its billing page says which".into(),
-                false => format!("this account has used the ${:.2} of apps it may use in a month: they start again when the month turns", self.cfg.account_usd.unwrap_or_default()),
+                false => format!("this account has used the ${:.2} of apps it may use in a month, which a person shares with the organisations they made: they start again when the month turns, or with a plan", self.cfg.account_usd.unwrap_or_default()),
             },
         )
     }
