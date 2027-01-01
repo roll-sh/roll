@@ -682,7 +682,7 @@ fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering, spare: &mut st
 /// What a `DEFAULT (expression)` finds in generated columns, but those that a copied row has from `sources`. Nothing is said of them yet: they are
 /// worked out once the row has its defaults.
 async fn read_by_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources: &[Option<usize>], row: &mut Row) {
-    let is_generated = |e: &Expr| matches!(e.kind, crate::plan::ExprKind::Slot(n) if rules.generated.iter().any(|(at, _)| *at == n));
+    let is_generated = |e: &crate::plan::Expr| matches!(e.kind, crate::plan::ExprKind::Slot(n) if rules.generated.iter().any(|(at, _)| *at == n));
     if !rules.defaults.iter().any(|(_, e)| e.any(&mut { is_generated })) {
         return;
     }

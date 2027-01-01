@@ -47,6 +47,10 @@ impl Binder<'_> {
         self.hands_out = hands_out && is_choice(e);
         let bound = walk::deeper(|| self.expr_here(e));
         (self.types.kept, self.valued, self.looks_up, self.hands_out) = (kept, valued, looks_up, hands_out);
+        // `DATE(d)` of a DATE is nothing to do, but no column's as it is for where it goes: see [`typing::from_where`].
+        if let (Ok(bound), ast::ExprKind::Cast { .. }, true) = (&bound, &e.kind, kept) && bound.ty.is_temporal() && typing::is_as_it_is(bound) {
+            return Ok(Expr { kind: ExprKind::Cast(Box::new(bound.clone())), ..bound.clone() });
+        }
         bound
     }
 

@@ -596,7 +596,8 @@ impl Binder<'_> {
         if let ast::ExprKind::Param(n) = e.kind {
             let ty = beside(to, self.text_type());
             let text = self.text_type();
-            let e = self.parameter(e.span, n, &text, Sits::Free)?;
+            let mut e = self.parameter(e.span, n, &text, Sits::Free)?;
+            e.ty.calculated |= e.ty.is_temporal();
             self.says(n, &ty);
             return Ok(e);
         }

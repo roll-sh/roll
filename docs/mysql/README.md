@@ -1148,8 +1148,11 @@ the 24 characters of its column. Two differ:
 Of the older forms, FLOAT(8,2) and ZEROFILL, a function keeps less than there: IF, CASE and NULLIF of a number with ZEROFILL are written without the zeros, and a FLOAT(8,2) or
 DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, where MySQL stores 19.989999771118164.
 
-**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
-whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
+**A date or a time in a YEAR or a whole number** is stored by where it comes from, as in MySQL (`types/dates_into_numbers`). A written one or a function's, `CURDATE()`, gives its year,
+or 20240228. A DATE column as it is gives 20240228000000 to a whole number, and its number is no YEAR (1264). What IF, COALESCE, MAX or a subquery hand on is refused (1265).
+`YEAR(d)` and `DATE(d)` are the ways to say what is meant.
+
+**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): CAST of a
 FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
 year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
 

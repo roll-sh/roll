@@ -602,7 +602,8 @@ impl Query {
             }
         };
         let kept = kept || matches!(input.op, Op::Window { .. });
-        let averages = averages(input);
+        let averages = aggregated(input, &|a, shown| shown && a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::Avg)));
+        let aggregates = aggregated(input, &|a, _| a.func.is_some());
         let one = input.is_one_row();
         // (What it reads of a table that is a part of it is calculated in there.)
         if let Op::Derived { query, shown: false, .. } = &mut Arc::make_mut(input).op {
@@ -622,6 +623,9 @@ impl Query {
                 if c.ty.kind == Kind::Decimal {
                     c.ty.scale = NOT_FIXED;
                 }
+                if c.ty.is_temporal() {
+                    (c.ty.calculated, c.ty.dated) = (e.ty.calculated, e.ty.dated || matches!(e.kind, ExprKind::Slot(s) if aggregates.contains(&s)));
+                }
             }
         }
     }
@@ -635,13 +639,13 @@ fn is_constant(e: &Expr, subqueries: &[Subquery]) -> bool {
     })
 }
 
-/// The slots of the averages of groups: they are divided after the table of the groups is read, also by DISTINCT.
-fn averages(n: &Node) -> Vec<usize> {
+/// The slots of these aggregates of groups, each asked with whether it takes numbers as they are shown, in groups alone. (The averages are divided after the
+/// table of the groups is read, also by DISTINCT.)
+fn aggregated(n: &Node, which: &dyn Fn(&Aggregate, bool) -> bool) -> Vec<usize> {
     match &n.op {
-        Op::Filter { input, .. } => averages(input),
-        Op::Aggregate { keys, aggregates, rollup: false, shown: true, .. } => {
-            let is_average = |a: &Aggregate| a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::Avg));
-            aggregates.iter().enumerate().filter(|(_, a)| is_average(a)).map(|(n, _)| keys.len() + n).collect()
+        Op::Filter { input, .. } => aggregated(input, which),
+        Op::Aggregate { keys, aggregates, rollup, shown, .. } => {
+            aggregates.iter().enumerate().filter(|(_, a)| which(a, *shown && !rollup)).map(|(n, _)| keys.len() + n).collect()
         }
         _ => vec![],
     }

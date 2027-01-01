@@ -350,17 +350,42 @@ struct Copy<'a> {
     hidden: Counter,
 }
 
-/// A number whose column becomes one of texts, of an ENUM or of a SET, where that isn't what INSERT … SELECT stores: it is the text that it
-/// shows. (There an ENUM takes an integer for a member's place, a text has all digits of a FLOAT, and bits are bytes.)
-fn as_shown(v: &Value, from: &Type, to: &Type, env: &Env) -> Option<Value> {
-    let is_member = matches!(to.kind, Kind::Enum | Kind::Set);
-    match from.kind {
-        // (In a TEXT they are bytes here too.)
-        Kind::Bit if matches!(to.kind, Kind::Char | Kind::VarChar) => cast::to_i64(v, from, &mut env.clone()).ok().filter(|_| !v.is_null()).map(|n| Value::Bytes((n as u64).to_string().into())),
-        Kind::Bit => None,
-        _ if from.is_real() && to.is_string() || (from.is_numeric() || from.kind == Kind::Year) && is_member => mysql_types::value::text(v, from, &env.zone).map(Value::Bytes),
-        _ => None,
+/// What ALTER stores of a column's value that becomes another type, where that isn't what INSERT … SELECT stores of it, and its type.
+/// - A number becomes the text that it shows, also among the members of an ENUM or a SET. (INSERT takes an integer for a member's place, a text
+///   has all digits of a FLOAT, and bits are bytes.)
+/// - A text or a JSON becomes the integer that it says, for a BIT. (Its bytes are the bits otherwise.)
+/// - A JSON becomes its text, for any other number, a date or a time: `true` is none. (It is 1 otherwise.)
+fn as_shown(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Option<(Value, Type)>> {
+    if v.is_null() {
+        return Ok(None);
     }
+    let text = |v: &Value, env: &Env| mysql_types::value::text(v, from, &env.zone).map(|t| (Value::Bytes(t), Type::varchar(0, mysql_types::Collation::DEFAULT)));
+    let is_number = from.is_numeric() || from.kind == Kind::Year;
+    Ok(match (from.kind, to.kind) {
+        (Kind::Json, Kind::Decimal) => None,
+        (_, Kind::Bit) if from.is_string() || from.kind == Kind::Json => {
+            // (`1.6` is 1 without a word, `7x` isn't.)
+            let mut quiet = Env { writing: false, ..env.clone() };
+            let n = match v {
+                Value::Bytes(b) if !b.trim_ascii().is_empty() && cast::parse_real(b).1 => cast::to_i128(v, from, &mut quiet)?,
+                _ => cast::to_i128(v, from, env)?,
+            };
+            let fits = n.clamp(i64::MIN as i128, i64::MAX as i128);
+            if fits != n {
+                env.strict(1292, format!("Truncated incorrect INTEGER value: '{n}'"))?;
+            }
+            Some((Value::Int(fits as i64), Type::int(Kind::BigInt, false)))
+        }
+        (Kind::Json, _) if to.is_numeric() || to.is_temporal() || to.kind == Kind::Year => text(v, env),
+        // (In a TEXT they are bytes here too.)
+        (Kind::Bit, Kind::Char | Kind::VarChar) => Some((Value::Bytes(cast::to_i128(v, from, env)?.to_string().into()), Type::varchar(0, mysql_types::Collation::DEFAULT))),
+        (Kind::Bit, _) => None,
+        (_, Kind::Enum | Kind::Set) if is_number => text(v, env),
+        _ if from.is_real() && to.is_string() => text(v, env),
+        // (A whole number has no hours of a DATE.)
+        (Kind::Date, _) if to.is_integer() && to.kind != Kind::Year => Some((v.clone(), Type { calculated: true, ..from.clone() })),
+        _ => None,
+    })
 }
 
 impl<'a> Maker<'a> {
@@ -463,9 +488,9 @@ impl<'a> Maker<'a> {
                     if from.types[*s] == *ty {
                         v.clone()
                     } else {
-                        let (its, text) = (&from.types[*s], Type::varchar(0, mysql_types::Collation::DEFAULT));
-                        let shown = as_shown(v, its, ty, cx.env);
-                        let (v, from) = shown.as_ref().map_or((v, its), |shown| (shown, &text));
+                        let its = &from.types[*s];
+                        let shown = as_shown(v, its, ty, cx.env)?;
+                        let (v, from) = shown.as_ref().map_or((v, its), |(v, ty)| (v, ty));
                         let only_shorter = its.kind == ty.kind && its.charset() == ty.charset();
                         cast::store(v, from, ty, &column.name, cx.env).map_err(|e| match e.code {
                             1406 if only_shorter => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),

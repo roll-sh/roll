@@ -1,0 +1,824 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> 7facfac1 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, d6 DATETIME(6), ts TIMESTAMP NULL, ti TIME,
+  ok 0
+>>> e7169835 s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '2024-02-03 01:02:03.5', '2024-02-03 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e5f0c600 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> 217c0e68 s1 INSERT INTO w (y) VALUES (DATE'2024-02-03')
+  ok 1 id 1
+>>> 52155cc4 s1 INSERT INTO w (y) VALUES (TIMESTAMP'2024-02-03 01:02:03')
+  ok 1 id 2
+>>> f919533e s1 INSERT INTO w (y) VALUES (TIME'10:11:12')
+  ok 1 id 3
+>>> 31d84872 s1 INSERT INTO w (y) VALUES (TIME'00:20:24')
+  ok 1 id 4
+>>> f1caf1cc s1 INSERT INTO w (y) VALUES ('2024-02-03')
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> c5abade4 s1 INSERT INTO w (y) VALUES (CURDATE())
+  ok 1 id 5
+>>> 59791f82 s1 INSERT INTO w (y) VALUES (NOW())
+  ok 1 id 6
+>>> 2e8044df s1 INSERT INTO w (y) VALUES (CURTIME())
+  ok 1 id 7
+>>> 5acc00a2 s1 INSERT INTO w (y) VALUES (CAST('2024-02-03' AS DATE))
+  ok 1 id 8
+>>> 72e8282b s1 INSERT INTO w (y) VALUES (MAKEDATE(2024, 5))
+  ok 1 id 9
+>>> dbb9c79b s1 INSERT INTO w (y) VALUES (SEC_TO_TIME(20))
+  ok 1 id 10
+>>> d7270636 s1 INSERT INTO w (y) VALUES (20240203)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> dc7991a2 s1 INSERT INTO w (y) VALUES (YEAR(NOW()) - YEAR(NOW()) + 2001)
+  ok 1 id 11
+>>> 60c6252b s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w ORDER BY k
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  2024
+  2024
+  now
+  now
+  now
+  now
+  now
+  2024
+  2024
+  now
+  2001
+  rows 11
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 2
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> 7eacf92e s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, d6 DATETIME(6), ts TIMESTAMP NULL, ti TIME,
+  ok 0
+>>> e61696a2 s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '2024-02-03 01:02:03.5', '2024-02-03 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e6f0c793 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> 04f370ca s1 INSERT INTO w (y) SELECT d FROM t WHERE id = 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b32c327a s1 INSERT INTO w (y) SELECT dt FROM t WHERE id = 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 88caa990 s1 INSERT INTO w (y) SELECT d6 FROM t WHERE id = 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 6581d8b3 s1 INSERT INTO w (y) SELECT ts FROM t WHERE id = 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> dc1dcb2d s1 INSERT INTO w (y) SELECT ti FROM t WHERE id = 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ff697eec s1 INSERT INTO w (y) SELECT ti FROM t WHERE id = 2
+  ok 1 id 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c5865773 s1 INSERT INTO w (y) SELECT t3 FROM t WHERE id = 1
+  ok 1 id 2 Records: 1  Duplicates: 0  Warnings: 0
+>>> c46ca5fe s1 INSERT INTO w (y) SELECT t3 FROM t WHERE id = 2
+  ok 1 id 3 Records: 1  Duplicates: 0  Warnings: 0
+>>> 42b4066d s1 INSERT INTO w (y) SELECT MAX(d) FROM t
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6a17f902 s1 INSERT INTO w (y) SELECT IFNULL(d, 1) FROM t WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 2d80b505 s1 INSERT INTO w (y) SELECT d + INTERVAL 1 DAY FROM t WHERE id = 1
+  ok 1 id 4 Records: 1  Duplicates: 0  Warnings: 0
+>>> c14b1de5 s1 INSERT INTO w (y) SELECT DATE(dt) FROM t WHERE id = 1
+  ok 1 id 5 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8410544e s1 INSERT INTO w (y) SELECT YEAR(d) FROM t WHERE id = 1
+  ok 1 id 6 Records: 1  Duplicates: 0  Warnings: 0
+>>> 40a0af26 s1 INSERT INTO w (y) SELECT COALESCE(ti) FROM t WHERE id = 2
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> e53b44e1 s1 INSERT INTO w (y) SELECT (SELECT d FROM t WHERE id = 1)
+  error 1265 01000 Data truncated for column 'y' at row 2
+>>> ba6668eb s1 INSERT INTO w (y) SELECT MAX(ti) FROM t WHERE id = 2
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 5697f7fe s1 INSERT INTO w (y) SELECT d FROM (SELECT DISTINCT d FROM t) q LIMIT 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 5fc62398 s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w ORDER BY k
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  2020
+  2025
+  2022
+  2024
+  2024
+  2024
+  rows 6
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 2
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> 7dacf79b s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, d6 DATETIME(6), ts TIMESTAMP NULL, ti TIME,
+  ok 0
+>>> e516950f s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '2024-02-03 01:02:03.5', '2024-02-03 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e7f0c926 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> a4a0e97e s1 INSERT INTO w (y) SELECT d FROM t
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 2
+  warning 1264 Out of range value for column 'y' at row 1
+  warning 1264 Out of range value for column 'y' at row 2
+>>> fefa3cce s1 INSERT INTO w (y) SELECT dt FROM t
+  ok 2 id 4 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1264 Out of range value for column 'y' at row 1
+>>> e3fbcb1b s1 INSERT INTO w (y) SELECT ti FROM t
+  ok 2 id 7 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1264 Out of range value for column 'y' at row 1
+>>> 41b404da s1 INSERT INTO w (y) SELECT MAX(d) FROM t
+  ok 1 id 10 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1265 Data truncated for column 'y' at row 1
+>>> 7eab09bf s1 INSERT INTO w (y) VALUES (DATE'2024-02-03'), (TIME'10:11:12'), (NOW()), (CURTIME())
+  ok 4 id 11 Records: 4  Duplicates: 0  Warnings: 0
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+>>> 62c62851 s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w ORDER BY k
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  0000
+  0000
+  0000
+  \N
+  0000
+  2020
+  2024
+  2024
+  now
+  now
+  now
+  rows 11
+>>> 022b533d s1 UPDATE w SET y = (SELECT d FROM t WHERE id = 1) WHERE k = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1265 Data truncated for column 'y' at row 2
+>>> cec3f418 s1 UPDATE w JOIN t ON t.id = w.k SET w.y = t.d
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 2
+  warning 1264 Out of range value for column 'y' at row 1
+  warning 1264 Out of range value for column 'y' at row 2
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1264 | Out of range value for column 'y' at row 1
+  Warning | 1264 | Out of range value for column 'y' at row 2
+  rows 2
+>>> 61c626be s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w ORDER BY k
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  0000
+  0000
+  0000
+  \N
+  0000
+  2020
+  2024
+  2024
+  now
+  now
+  now
+  rows 11
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 2
+>>> d047e5ac s1 CREATE DATABASE g4
+  ok 1
+>>> 2867d72e s1 USE g4
+  ok 0
+>>> 7cacf608 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, d6 DATETIME(6), ts TIMESTAMP NULL, ti TIME,
+  ok 0
+>>> e416937c s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '2024-02-03 01:02:03.5', '2024-02-03 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e8f0cab9 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> e7c6979f s1 CREATE PROCEDURE p() BEGIN DECLARE d DATE DEFAULT '2024-02-03'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 21059eba s1 DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DECLARE y YEAR' at line 1
+>>> 526d5f04 s1 SET y = d
+  error 1193 HY000 Unknown system variable 'y'
+>>> d12071bf s1 SELECT y
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> 4ccb5c03 s1 INSERT INTO w (y) VALUES (d)
+  error 1054 42S22 Unknown column 'd' in 'field list'
+>>> b7284091 s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> 142f088f s1 CALL p()
+  error 1305 42000 PROCEDURE g4.p does not exist
+>>> 219b7cf6 s1 CREATE TABLE g (d DATE, y YEAR AS (d) STORED)
+  ok 0
+>>> 23e6ab65 s1 INSERT INTO g (d) VALUES ('2024-02-03')
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 6c182a23 s1 CREATE TABLE g2 (d DATE, y YEAR DEFAULT (CURDATE()))
+  ok 0
+>>> 255502e3 s1 INSERT INTO g2 (d) VALUES ('2024-02-03')
+  ok 1
+>>> 2d099cec s1 SELECT y = YEAR(NOW()) FROM g2
+# y = YEAR(NOW()) longlong(1) charset 63 binary
+  = y = YEAR(NOW())
+  1
+  rows 1
+>>> 22cd91ab s1 SELECT CAST(d AS YEAR), CAST(ti AS YEAR) = YEAR(NOW()) FROM t
+# CAST(d AS YEAR) year(4) charset 63 unsigned binary
+# CAST(ti AS YEAR) = YEAR(NOW()) longlong(1) charset 63 binary
+  = CAST(d AS YEAR) | CAST(ti AS YEAR) = YEAR(NOW())
+  1999 | 1
+  2024 | 1
+  rows 2
+>>> 6f20717c s1 USE test
+  ok 0
+>>> 3358d6c9 s1 DROP DATABASE g4
+  ok 4
+>>> 4fccce77 s1 CREATE DATABASE g5
+  ok 1
+>>> 06b02299 s1 USE g5
+  ok 0
+>>> d50e4384 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, ti TIME, n DECIMAL(5,2), i INT)
+  ok 0
+>>> f74e70eb s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '00:00:20', 24, 24), (2, '1999-12-31',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e9f0cc4c s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> bffe3f7d s1 INSERT INTO w (y) SELECT IF(1, ti, NULL) FROM t
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 04fe6cca s1 INSERT INTO w (y) SELECT CASE WHEN 1 THEN ti END FROM t
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6a7d90f7 s1 INSERT INTO w (y) SELECT NULLIF(ti, 1) FROM t
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7e3c53eb s1 INSERT INTO w (y) SELECT IFNULL(ti, NULL) FROM t
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f9985ef2 s1 INSERT INTO w (y) SELECT GREATEST(ti, '00:00:01') FROM t
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 651bfe89 s1 INSERT INTO w (y) SELECT ANY_VALUE(ti) FROM t GROUP BY id
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 0b669b25 s1 INSERT INTO w (y) SELECT ti FROM t GROUP BY id, ti
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 788a8633 s1 INSERT INTO w (y) SELECT DISTINCT ti FROM t
+  ok 2 id 4 Records: 2  Duplicates: 0  Warnings: 0
+>>> dbbf0043 s1 INSERT INTO w (y) SELECT DISTINCT SEC_TO_TIME(id + 5) FROM t
+  ok 2 id 7 Records: 2  Duplicates: 0  Warnings: 0
+>>> 07ae658b s1 INSERT INTO w (y) SELECT DISTINCT d + INTERVAL 1 DAY FROM t
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> d7020799 s1 INSERT INTO w (y) SELECT ti FROM t UNION SELECT ti FROM t
+  ok 2 id 10 Records: 2  Duplicates: 0  Warnings: 0
+>>> d87df172 s1 INSERT INTO w (y) SELECT ti + INTERVAL 1 SECOND FROM t
+  ok 2 id 13 Records: 2  Duplicates: 0  Warnings: 0
+>>> 214a6e17 s1 INSERT INTO w (y) SELECT FIRST_VALUE(ti) OVER () FROM t
+  ok 2 id 16 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6dad3034 s1 INSERT INTO w (y) SELECT (SELECT ti FROM t WHERE id = 1)
+  error 1265 01000 Data truncated for column 'y' at row 2
+>>> 111baa68 s1 INSERT INTO w (y) SELECT CAST(ti AS TIME) FROM t
+  ok 2 id 19 Records: 2  Duplicates: 0  Warnings: 0
+>>> fb4b4f9f s1 INSERT INTO w (y) SELECT TIMESTAMP(d) FROM t
+  ok 2 id 22 Records: 2  Duplicates: 0  Warnings: 0
+>>> e62f3260 s1 SELECT IF(y = YEAR(NOW()), 'now', y) x, COUNT(*) FROM w GROUP BY x ORDER BY x
+# x var_string(16) charset 255 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  1999 | 1
+  2006 | 1
+  2007 | 1
+  2020 | 5
+  2021 | 3
+  2024 | 1
+  now | 4
+  rows 7
+>>> 6e206fe9 s1 USE test
+  ok 0
+>>> 55108b5e s1 DROP DATABASE g5
+  ok 2
+>>> 2e1519e2 s1 CREATE DATABASE g6
+  ok 1
+>>> 49fc08b8 s1 USE g6
+  ok 0
+>>> d60e4517 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, ti TIME, n DECIMAL(5,2), i INT)
+  ok 0
+>>> f64e6f58 s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '00:00:20', 24, 24), (2, '1999-12-31',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> eaf0cddf s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> 5d497e42 s1 INSERT INTO w (y) VALUES (1)
+  ok 1 id 1
+>>> b599fbd4 s1 UPDATE w JOIN t ON t.id = 1 SET w.y = t.ti
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 963b39fd s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  2020
+  rows 1
+>>> 28a9be6d s1 UPDATE w JOIN t ON t.id = 1 SET w.y = t.d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 4f54a096 s1 UPDATE w JOIN t ON t.id = 1 SET w.y = DATE(t.d)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 953b386a s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  2024
+  rows 1
+>>> e2ae9d3b s1 INSERT INTO w SELECT 1, 7 FROM t WHERE id = 1 ON DUPLICATE KEY UPDATE y = ti
+  ok 2 Records: 1  Duplicates: 1  Warnings: 0
+>>> 943b36d7 s1 SELECT IF(y = YEAR(NOW()), 'now', y) FROM w
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+  = IF(y = YEAR(NOW()), 'now', y)
+  2020
+  rows 1
+>>> 537881a8 s1 INSERT INTO w SELECT 1, 7 FROM t WHERE id = 1 ON DUPLICATE KEY UPDATE y = d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 8185ab7b s1 INSERT INTO w (k, y) VALUES (1, 7) ON DUPLICATE KEY UPDATE y = CURDATE()
+  ok 2 id 1
+>>> f9384df6 s1 SELECT y = YEAR(NOW()) FROM w
+# y = YEAR(NOW()) longlong(1) charset 63 binary
+  = y = YEAR(NOW())
+  1
+  rows 1
+>>> 6d206e56 s1 USE test
+  ok 0
+>>> d6297353 s1 DROP DATABASE g6
+  ok 2
+>>> acfc31ed s1 CREATE DATABASE g7
+  ok 1
+>>> a8e2ee63 s1 USE g7
+  ok 0
+>>> d70e46aa s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, ti TIME, n DECIMAL(5,2), i INT)
+  ok 0
+>>> f94e7411 s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '00:00:20', 24, 24), (2, '1999-12-31',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ebf0cf72 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> b98f1a23 s1 CREATE PROCEDURE p(x DATE) BEGIN DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 51319070 s1 SET y = x
+  error 1193 HY000 Unknown system variable 'y'
+>>> d020702c s1 SELECT y
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> b6283efe s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> 3a69fcec s1 CALL p('2024-02-03')
+  error 1305 42000 PROCEDURE g7.p does not exist
+>>> 09e0d20e s1 CREATE PROCEDURE p2(x TIME) BEGIN DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 52319203 s1 SET y = x
+  error 1193 HY000 Unknown system variable 'y'
+>>> d32074e5 s1 SELECT y
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> b5283d6b s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> ee0d3c49 s1 CALL p2('00:00:20')
+  error 1305 42000 PROCEDURE g7.p2 does not exist
+>>> 67605a16 s1 CREATE PROCEDURE p3() BEGIN DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 1bac4f79 s1 SET y = CURDATE()
+  error 1193 HY000 Unknown system variable 'y'
+>>> ee9b8d01 s1 SELECT y = YEAR(NOW())
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> d6cc8cd3 s1 SET y = (SELECT d FROM t WHERE id = 1)
+  error 1193 HY000 Unknown system variable 'y'
+>>> d2207352 s1 SELECT y
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> b4283bd8 s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> 41eb7d5a s1 CALL p3()
+  error 1305 42000 PROCEDURE g7.p3 does not exist
+>>> 41e39b49 s1 CREATE PROCEDURE p4() BEGIN DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 161805c1 s1 SELECT d INTO y FROM t WHERE id = 1
+  error 1327 42000 Undeclared variable: y
+>>> cd206b73 s1 SELECT y
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> bb2846dd s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> 090db3cb s1 CALL p4()
+  error 1305 42000 PROCEDURE g7.p4 does not exist
+>>> aa790f88 s1 CREATE PROCEDURE p5() BEGIN DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 2418f960 s1 SELECT ti INTO y FROM t WHERE id = 1
+  error 1327 42000 Undeclared variable: y
+>>> cc2069e0 s1 SELECT y
+  error 1054 42S22 Unknown column 'y' in 'field list'
+>>> ba28454a s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> a0529748 s1 CALL p5()
+  error 1305 42000 PROCEDURE g7.p5 does not exist
+>>> 67902c00 s1 CREATE FUNCTION f(x DATE) RETURNS YEAR NO SQL RETURN x
+  ok 0
+>>> 34302836 s1 SELECT f('2024-02-03')
+# f('2024-02-03') year(4) charset 63 unsigned zerofill
+  = f('2024-02-03')
+  error 1264 22003 Out of range value for column 'f('2024-02-03')' at row 1
+>>> 247a3564 s1 CREATE FUNCTION g(x YEAR) RETURNS INT NO SQL RETURN x
+  ok 0
+>>> 5861ab18 s1 SELECT g(d) FROM t
+# g(d) long(11) charset 63
+  = g(d)
+  error 1264 22003 Out of range value for column 'x' at row 1
+>>> ec6d87c9 s1 SELECT g(ti) FROM t
+# g(ti) long(11) charset 63
+  = g(ti)
+  2020
+  2021
+  rows 2
+>>> c71ddbfd s1 SELECT g(DATE'2024-02-03')
+# g(DATE'2024-02-03') long(11) charset 63
+  = g(DATE'2024-02-03')
+  2024
+  rows 1
+>>> a0c26add s1 CREATE TABLE tr (d DATE, y YEAR)
+  ok 0
+>>> 6c228d7d s1 CREATE TRIGGER r BEFORE INSERT ON tr FOR EACH ROW SET NEW.y = NEW.d
+  ok 0
+>>> 1c5ce378 s1 INSERT INTO tr (d) VALUES ('2024-02-03')
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b97cc0f4 s1 SELECT * FROM tr
+# d date(10) charset 63 binary from g7.tr
+# y year(4) charset 63 unsigned zerofill from g7.tr
+  = d | y
+  rows 0
+>>> 6c206cc3 s1 USE test
+  ok 0
+>>> 76a4bce8 s1 DROP DATABASE g7
+  ok 3
+>>> 0c80e858 s1 CREATE DATABASE g8
+  ok 1
+>>> 6ccd6ec2 s1 USE g8
+  ok 0
+>>> d80e483d s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, ti TIME, n DECIMAL(5,2), i INT)
+  ok 0
+>>> f84e727e s1 INSERT INTO t VALUES (1, '2024-02-03', '2024-02-03 01:02:03', '00:00:20', 24, 24), (2, '1999-12-31',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ecf0d105 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
+  ok 0
+>>> 251ddb63 s1 CREATE TABLE g (ti TIME, y YEAR AS (ti) STORED, z YEAR AS (ti + INTERVAL 0 SECOND), q YEAR DEFAULT (
+  ok 0
+>>> 00aeaa33 s1 INSERT INTO g (ti) VALUES ('00:00:20')
+  ok 1
+>>> b0103ced s1 SELECT y, z = YEAR(NOW()), q FROM g
+# y year(4) charset 63 unsigned zerofill from g8.g
+# z = YEAR(NOW()) longlong(1) charset 63 binary
+# q year(4) charset 63 unsigned zerofill from g8.g
+  = y | z = YEAR(NOW()) | q
+  2020 | 1 | 2020
+  rows 1
+>>> 6b206b30 s1 USE test
+  ok 0
+>>> 17bdd73d s1 DROP DATABASE g8
+  ok 3
+>>> 6b67ce03 s1 CREATE DATABASE g9
+  ok 1
+>>> 6bb3bd4d s1 USE g9
+  ok 0
+>>> 5a6dfaeb s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, z DATE, dt DATETIME, d3 DATETIME(3), ti TIME, t3 TIME(3)
+  ok 0
+>>> c4e485ec s1 INSERT INTO t VALUES (1, '2024-02-03', NULL, '2024-02-03 01:02:03', '2024-02-03 01:02:03.6', '-01:02
+  ok 1
+>>> c4e2dcee s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, i INT, e DECIMAL(30,6
+  ok 0
+>>> 160e2fd1 s1 INSERT INTO w (b) SELECT d FROM t
+  ok 1 id 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d102b53a s1 INSERT INTO w (u) SELECT d FROM t
+  ok 1 id 2 Records: 1  Duplicates: 0  Warnings: 0
+>>> bb4f0aee s1 INSERT INTO w (i) SELECT d FROM t
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> a78027ea s1 INSERT INTO w (e) SELECT d FROM t
+  ok 1 id 3 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8c232455 s1 INSERT INTO w (f) SELECT d FROM t
+  ok 1 id 4 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2915ff40 s1 INSERT INTO w (g) SELECT d FROM t
+  ok 1 id 5 Records: 1  Duplicates: 0  Warnings: 0
+>>> 66ee8ed8 s1 INSERT INTO w (bi) SELECT d FROM t
+  ok 1 id 6 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3a2525ff s1 SELECT b, u, i, e, f, g, bi + 0 FROM w ORDER BY k
+# b longlong(20) charset 63 from g9.w
+# u longlong(20) charset 63 unsigned from g9.w
+# i long(11) charset 63 from g9.w
+# e newdecimal(32,6) charset 63 from g9.w
+# f double(22,31) charset 63 from g9.w
+# g float(12,31) charset 63 from g9.w
+# bi + 0 longlong(65) charset 63 unsigned binary
+  = b | u | i | e | f | g | bi + 0
+  20240203000000 | \N | \N | \N | \N | \N | \N
+  \N | 20240203000000 | \N | \N | \N | \N | \N
+  \N | \N | \N | 20240203.000000 | \N | \N | \N
+  \N | \N | \N | \N | 20240203 | \N | \N
+  \N | \N | \N | \N | \N | 20240200 | \N
+  \N | \N | \N | \N | \N | \N | 20240203000000
+  rows 6
+>>> 7a2082cd s1 USE test
+  ok 0
+>>> 19755972 s1 DROP DATABASE g9
+  ok 2
+>>> d4e9ca21 s1 CREATE DATABASE g10
+  ok 1
+>>> 5eebffaf s1 USE g10
+  ok 0
+>>> 596df958 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, z DATE, dt DATETIME, d3 DATETIME(3), ti TIME, t3 TIME(3)
+  ok 0
+>>> c5e4877f s1 INSERT INTO t VALUES (1, '2024-02-03', NULL, '2024-02-03 01:02:03', '2024-02-03 01:02:03.6', '-01:02
+  ok 1
+>>> c5e2de81 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, i INT, e DECIMAL(30,6
+  ok 0
+>>> 1c038406 s1 INSERT INTO w (b) SELECT DATE(dt) FROM t
+  ok 1 id 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 38b6969b s1 INSERT INTO w (b) SELECT d + INTERVAL 0 DAY FROM t
+  ok 1 id 2 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9f4ef357 s1 INSERT INTO w (b) SELECT IFNULL(d, NULL) FROM t
+  error 1265 01000 Data truncated for column 'b' at row 1
+>>> 26b4df0f s1 INSERT INTO w (b) SELECT IF(1, d, NULL) FROM t
+  error 1265 01000 Data truncated for column 'b' at row 1
+>>> 2c396c8c s1 INSERT INTO w (b) SELECT MAX(d) FROM t
+  error 1265 01000 Data truncated for column 'b' at row 1
+>>> bdd07790 s1 INSERT INTO w (b) SELECT (SELECT d FROM t)
+  error 1265 01000 Data truncated for column 'b' at row 2
+>>> 1cf9a0b7 s1 INSERT INTO w (b) SELECT DISTINCT d FROM t
+  ok 1 id 3 Records: 1  Duplicates: 0  Warnings: 0
+>>> f92bd8f8 s1 INSERT INTO w (b) SELECT DISTINCT DATE(dt) FROM t
+  ok 1 id 4 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6b34f166 s1 INSERT INTO w (b) SELECT d FROM t UNION SELECT d FROM t
+  ok 1 id 5 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7213b1f5 s1 INSERT INTO w (b) SELECT FIRST_VALUE(d) OVER () FROM t
+  ok 1 id 6 Records: 1  Duplicates: 0  Warnings: 0
+>>> e86d96f3 s1 INSERT INTO w (b) SELECT d FROM t GROUP BY d
+  ok 1 id 7 Records: 1  Duplicates: 0  Warnings: 0
+>>> 21d7722f s1 INSERT INTO w (b) VALUES (DATE'2024-02-03')
+  ok 1 id 8
+>>> 78cf5cb9 s1 SELECT b FROM w ORDER BY k
+# b longlong(20) charset 63 from g10.w
+  = b
+  20240203
+  20240203
+  20240203000000
+  20240203000000
+  20240203000000
+  20240203000000
+  20240203000000
+  20240203
+  rows 8
+>>> 7920813a s1 USE test
+  ok 0
+>>> cc041b0e s1 DROP DATABASE g10
+  ok 2
+>>> d56417d6 s1 CREATE DATABASE g11
+  ok 1
+>>> 80a3b444 s1 USE g11
+  ok 0
+>>> 5c6dfe11 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, z DATE, dt DATETIME, d3 DATETIME(3), ti TIME, t3 TIME(3)
+  ok 0
+>>> c6e48912 s1 INSERT INTO t VALUES (1, '2024-02-03', NULL, '2024-02-03 01:02:03', '2024-02-03 01:02:03.6', '-01:02
+  ok 1
+>>> c2e2d9c8 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, i INT, e DECIMAL(30,6
+  ok 0
+>>> 4e6805b3 s1 INSERT INTO w (b) SELECT dt FROM t
+  ok 1 id 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> da53da58 s1 INSERT INTO w (b) SELECT d3 FROM t
+  ok 1 id 2 Records: 1  Duplicates: 0  Warnings: 0
+>>> cd69dc16 s1 INSERT INTO w (b) SELECT ti FROM t
+  ok 1 id 3 Records: 1  Duplicates: 0  Warnings: 0
+>>> 210177a8 s1 INSERT INTO w (b) SELECT t3 FROM t
+  ok 1 id 4 Records: 1  Duplicates: 0  Warnings: 0
+>>> 750effaa s1 INSERT INTO w (e) SELECT dt FROM t
+  ok 1 id 5 Records: 1  Duplicates: 0  Warnings: 0
+>>> cecb53c9 s1 INSERT INTO w (e) SELECT d3 FROM t
+  ok 1 id 6 Records: 1  Duplicates: 0  Warnings: 0
+>>> 53974e6f s1 INSERT INTO w (e) SELECT ti FROM t
+  ok 1 id 7 Records: 1  Duplicates: 0  Warnings: 0
+>>> 13517039 s1 INSERT INTO w (e) SELECT t3 FROM t
+  ok 1 id 8 Records: 1  Duplicates: 0  Warnings: 0
+>>> c334ecc4 s1 INSERT INTO w (f) SELECT d3 FROM t
+  ok 1 id 9 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4db493af s1 INSERT INTO w (bi) SELECT d3 FROM t
+  ok 1 id 10 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1317d4ee s1 SELECT b, e, f, bi + 0 FROM w ORDER BY k
+# b longlong(20) charset 63 from g11.w
+# e newdecimal(32,6) charset 63 from g11.w
+# f double(22,31) charset 63 from g11.w
+# bi + 0 longlong(65) charset 63 unsigned binary
+  = b | e | f | bi + 0
+  20240203010203 | \N | \N | \N
+  20240203010204 | \N | \N | \N
+  -10203 | \N | \N | \N
+  10204 | \N | \N | \N
+  \N | 20240203010203.000000 | \N | \N
+  \N | 20240203010203.600000 | \N | \N
+  \N | -10203.000000 | \N | \N
+  \N | 10203.600000 | \N | \N
+  \N | \N | 20240203010203.6 | \N
+  \N | \N | \N | 20240203010204
+  rows 10
+>>> a81781d6 s1 USE test
+  ok 0
+>>> 2b88d179 s1 DROP DATABASE g11
+  ok 2
+>>> 767d322b s1 CREATE DATABASE g12
+  ok 1
+>>> 3d57ce25 s1 USE g12
+  ok 0
+>>> 5b6dfc7e s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, z DATE, dt DATETIME, d3 DATETIME(3), ti TIME, t3 TIME(3)
+  ok 0
+>>> c7e48aa5 s1 INSERT INTO t VALUES (1, '2024-02-03', NULL, '2024-02-03 01:02:03', '2024-02-03 01:02:03.6', '-01:02
+  ok 1
+>>> c3e2db5b s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, i INT, e DECIMAL(30,6
+  ok 0
+>>> cdf0a6cf s1 INSERT INTO w (n) VALUES (1)
+  ok 1 id 1
+>>> bd6bb747 s1 UPDATE w JOIN t SET w.b = t.d, w.e = t.d, w.f = t.d
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2fdc43d6 s1 SELECT b, e, f FROM w
+# b longlong(20) charset 63 from g12.w
+# e newdecimal(32,6) charset 63 from g12.w
+# f double(22,31) charset 63 from g12.w
+  = b | e | f
+  20240203000000 | 20240203.000000 | 20240203
+  rows 1
+>>> 84338395 s1 CREATE TABLE g (d DATE, b BIGINT AS (d) STORED, e BIGINT DEFAULT (d))
+  ok 0
+>>> 22e6a9d2 s1 INSERT INTO g (d) VALUES ('2024-02-03')
+  ok 1
+>>> f7680e03 s1 SELECT * FROM g
+# d date(10) charset 63 binary from g12.g
+# b longlong(20) charset 63 from g12.g
+# e longlong(20) charset 63 from g12.g
+  = d | b | e
+  2024-02-03 | 20240203000000 | 20240203000000
+  rows 1
+>>> deeb7d6a s1 CREATE PROCEDURE p(x DATE) BEGIN DECLARE b BIGINT
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 7486de39 s1 SET b = x
+  error 1193 HY000 Unknown system variable 'b'
+>>> 273cf1c2 s1 SELECT b
+  error 1054 42S22 Unknown column 'b' in 'field list'
+>>> b92843b7 s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> 3b69fe7f s1 CALL p('2024-02-03')
+  error 1305 42000 PROCEDURE g12.p does not exist
+>>> a9178369 s1 USE test
+  ok 0
+>>> 6ed4b798 s1 DROP DATABASE g12
+  ok 3
+>>> f8357de0 s1 CREATE DATABASE g13
+  ok 1
+>>> 5dd24e3a s1 USE g13
+  ok 0
+>>> 5e6e0137 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, z DATE, dt DATETIME, d3 DATETIME(3), ti TIME, t3 TIME(3)
+  ok 0
+>>> c0e47fa0 s1 INSERT INTO t VALUES (1, '2024-02-03', NULL, '2024-02-03 01:02:03', '2024-02-03 01:02:03.6', '-01:02
+  ok 1
+>>> c8e2e33a s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, i INT, e DECIMAL(30,6
+  ok 0
+>>> 0503d0e5 s1 ALTER TABLE t ADD b BIGINT, ADD e DECIMAL(30,6), ADD f DOUBLE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e34e7ac1 s1 UPDATE t SET b = d, e = d, f = d
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d0f55e2b s1 SELECT b, e, f FROM t
+# b longlong(20) charset 63 from g13.t
+# e newdecimal(32,6) charset 63 from g13.t
+# f double(22,31) charset 63 from g13.t
+  = b | e | f
+  20240203000000 | 20240203.000000 | 20240203
+  rows 1
+>>> 57ff5b7d s1 ALTER TABLE t MODIFY d BIGINT
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5d85a26c s1 SELECT d FROM t
+# d longlong(20) charset 63 from g13.t
+  = d
+  20240203
+  rows 1
+>>> a6177eb0 s1 USE test
+  ok 0
+>>> cdbb9d43 s1 DROP DATABASE g13
+  ok 2
+>>> 9084328d s1 CREATE DATABASE g14
+  ok 1
+>>> a3ef6803 s1 USE g14
+  ok 0
+>>> 5e4eb1ef s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, ti TIME, dt DATETIME)
+  ok 0
+>>> 46fde50d s1 INSERT INTO t VALUES (1, '2024-02-03', '00:00:20', '2024-02-03 01:02:03')
+  ok 1
+>>> 3f5bbd8a s1 CREATE TABLE w (k INT PRIMARY KEY, y YEAR, b BIGINT)
+  ok 0
+>>> 7591244e s1 INSERT INTO w VALUES (1, 1, 1)
+  ok 1
+>>> 162bc094 s1 INSERT INTO w SELECT 2, DATE(d), DATE(d) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 13d63c77 s1 INSERT INTO w SELECT 3, CAST(d AS DATE), CAST(d AS DATE) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 369b5254 s1 INSERT INTO w SELECT 4, CAST(ti AS TIME), CAST(ti AS TIME) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dfa4fdcb s1 INSERT INTO w SELECT 5, TIMESTAMP(dt), TIMESTAMP(dt) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f1433b82 s1 INSERT INTO w SELECT 6, TIME(ti), TIME(ti) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 01c3e8cf s1 INSERT INTO w SELECT 7, CAST(dt AS DATETIME), CAST(dt AS DATETIME) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 07289bd6 s1 INSERT INTO w SELECT 8, (d), (d) FROM t
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7b06408f s1 INSERT INTO w SELECT 9, 1, (d) FROM t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3377a3bc s1 SELECT k, IF(y = YEAR(NOW()), 'now', y), b FROM w
+# k long(11) charset 63 not_null pri_key no_default_value part_key from g14.w
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+# b longlong(20) charset 63 from g14.w
+  = k | IF(y = YEAR(NOW()), 'now', y) | b
+  1 | 2001 | 1
+  2 | 2024 | 20240203
+  3 | 2024 | 20240203
+  4 | now | 20
+  5 | 2024 | 20240203010203
+  6 | now | 20
+  7 | 2024 | 20240203010203
+  9 | 2001 | 20240203000000
+  rows 8
+>>> a7178043 s1 USE test
+  ok 0
+>>> 879e837a s1 DROP DATABASE g14
+  ok 2
+>>> 919de402 s1 CREATE DATABASE g15
+  ok 1
+>>> 45088258 s1 USE g15
+  ok 0
+>>> 5d4eb05c s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, ti TIME, dt DATETIME)
+  ok 0
+>>> 45fde37a s1 INSERT INTO t VALUES (1, '2024-02-03', '00:00:20', '2024-02-03 01:02:03')
+  ok 1
+>>> 405bbf1d s1 CREATE TABLE w (k INT PRIMARY KEY, y YEAR, b BIGINT)
+  ok 0
+>>> 769125e1 s1 INSERT INTO w VALUES (1, 1, 1)
+  ok 1
+>>> 5054a229 s1 UPDATE w JOIN t ON t.id = 1 SET w.y = DATE(t.d)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 094417d3 s1 UPDATE w JOIN t ON t.id = 1 SET w.b = DATE(t.d)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c6f619ec s1 SELECT y, b FROM w
+# y year(4) charset 63 unsigned zerofill from g15.w
+# b longlong(20) charset 63 from g15.w
+  = y | b
+  2024 | 20240203
+  rows 1
+>>> 61070b16 s1 UPDATE w JOIN t ON t.id = 1 SET w.b = CAST(t.d AS DATE), y = CAST(t.ti AS TIME)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 398eca03 s1 SELECT IF(y = YEAR(NOW()), 'now', y), b FROM w
+# IF(y = YEAR(NOW()), 'now', y) var_string(16,31) charset 255
+# b longlong(20) charset 63 from g15.w
+  = IF(y = YEAR(NOW()), 'now', y) | b
+  now | 20240203
+  rows 1
+>>> ac178822 s1 USE test
+  ok 0
+>>> 67240365 s1 DROP DATABASE g15
+  ok 2
+>>> b2186417 s1 CREATE DATABASE g16
+  ok 1
+>>> 01bc9c39 s1 USE g16
+  ok 0
+>>> 604eb515 s1 CREATE TABLE t (id INT PRIMARY KEY, d DATE, ti TIME, dt DATETIME)
+  ok 0
+>>> 44fde1e7 s1 INSERT INTO t VALUES (1, '2024-02-03', '00:00:20', '2024-02-03 01:02:03')
+  ok 1
+>>> 3d5bba64 s1 CREATE TABLE w (k INT PRIMARY KEY, y YEAR, b BIGINT)
+  ok 0
+>>> 73912128 s1 INSERT INTO w VALUES (1, 1, 1)
+  ok 1
+>>> 967456b2 s1 CREATE TABLE g (d DATE, y YEAR AS (DATE(d)), b BIGINT AS (DATE(d)), c BIGINT AS (CAST(d AS DATE)) ST
+  ok 0
+>>> 21e6a83f s1 INSERT INTO g (d) VALUES ('2024-02-03')
+  ok 1
+>>> f6680c70 s1 SELECT * FROM g
+# d date(10) charset 63 binary from g16.g
+# y year(4) charset 63 unsigned zerofill from g16.g
+# b longlong(20) charset 63 from g16.g
+# c longlong(20) charset 63 from g16.g
+# e longlong(20) charset 63 from g16.g
+  = d | y | b | c | e
+  2024-02-03 | 2024 | 20240203 | 20240203 | 20240203
+  rows 1
+>>> dfeb7efd s1 CREATE PROCEDURE p(x DATE) BEGIN DECLARE b BIGINT
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 2205a04d s1 DECLARE y YEAR
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DECLARE y YEAR' at line 1
+>>> 34a44572 s1 SET b = DATE(x)
+  error 1193 HY000 Unknown system variable 'b'
+>>> 6e2dd726 s1 SET y = CAST(x AS DATE)
+  error 1193 HY000 Unknown system variable 'y'
+>>> 54a070dd s1 SELECT b, y
+  error 1054 42S22 Unknown column 'b' in 'field list'
+>>> b8284224 s1 END
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
+>>> 3c6a0012 s1 CALL p('2024-02-03')
+  error 1305 42000 PROCEDURE g16.p does not exist
+>>> ad1789b5 s1 USE test
+  ok 0
+>>> aa6fe984 s1 DROP DATABASE g16
+  ok 3

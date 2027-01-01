@@ -68,14 +68,17 @@ pub struct Type {
     pub members: Option<Arc<[Arc<[u8]>]>>,
     /// An `x'…'` or `b'…'` literal (a VARBINARY): its bytes are a number where one is wanted.
     pub literal_bits: bool,
-    /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
+    /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030. And a date or a time that IF, a subquery and
+    /// the like hand on: a YEAR or a whole number takes it as its text.
     pub dated: bool,
     /// Where a DOUBLE is wanted any text of it is one, the number it begins with or 0, without a warning or the end of a strict
     /// change: a column of a TEXT or a BLOB, and what COALESCE chose. (Of a DOUBLE or FLOAT itself: its text has as much room as
     /// `length` says, a UNION's with texts.)
     pub loose: bool,
     /// A DOUBLE or FLOAT whose text is a calculated number's: a DOUBLE's digits, in 22 characters. Only an argument has it: what a query
-    /// gives out is [`Type::given_out`].
+    /// gives out is [`Type::given_out`]. And a date or a time that is written or a function's, and no column's: what a YEAR takes of it is
+    /// its year, and a whole number 20240229. Of a DATE column as it is a YEAR takes that number, which is none, and a whole number
+    /// 20240229000000.
     pub calculated: bool,
 }
 

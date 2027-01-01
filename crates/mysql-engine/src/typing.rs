@@ -191,6 +191,22 @@ pub fn with_its_digits(e: &mut Expr) {
     if hands_on(e) {
         e.ty.scale = NOT_FIXED;
     }
+    from_where(e);
+}
+
+/// Where a date or a time comes from, which a YEAR asks: it's a column's (or a variable's) as it is, or written or a function's
+/// (`ty.calculated`), or handed on by IF, a subquery and the like (`ty.dated`).
+pub fn from_where(e: &mut Expr) {
+    if !e.ty.is_temporal() {
+        return;
+    }
+    match &e.kind {
+        _ if is_as_it_is(e) => {}
+        ExprKind::Const(_) | ExprKind::Cast(_) => e.ty.calculated = true,
+        ExprKind::Call { function, .. } if hands_on_from(function.0.name()).is_none() && function.0.name() != "any_value" => e.ty.calculated = true,
+        ExprKind::Call { .. } | ExprKind::Case { .. } | ExprKind::Switch { .. } | ExprKind::Scalar(_) => e.ty.dated = true,
+        _ => {}
+    }
 }
 
 fn is_extreme(name: &str) -> bool {
@@ -202,6 +218,19 @@ fn is_extreme(name: &str) -> bool {
 pub fn variable(name: String, ty: Type) -> Expr {
     let it = of(ExprKind::UserVar(name), ty, true);
     Expr { kind: ExprKind::Cast(Box::new(it.clone())), ..it }
+}
+
+/// A program's variable or parameter, or NEW's or OLD's column. A date or a time is told from one that is written, by [`from_where`]: it's
+/// this cast to its own type.
+pub fn local(v: Value, ty: Type) -> Expr {
+    let weight = strength(&ty);
+    let it = weighing(constant(v, ty), weight);
+    if it.ty.is_temporal() { Expr { kind: ExprKind::Cast(Box::new(it.clone())), ..it } } else { it }
+}
+
+/// A column or a program's variable, and nothing made of it.
+pub fn is_as_it_is(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) || matches!(&e.kind, ExprKind::Cast(its) if matches!(its.kind, ExprKind::Const(_)) && its.ty == e.ty)
 }
 
 fn is_variable(e: &Expr) -> bool {
