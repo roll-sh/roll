@@ -2875,10 +2875,18 @@ async fn a_temporary_sandbox_is_deleted_once_its_idle() {
             tokio::time::sleep(IDLE / 4).await;
         }
         assert_eq!(w.sandbox(&id).await.unwrap()["desired"], "running", "up while a command runs");
-        w.until(&id, "idle", |s| s.is_null() || s["desired"] != "running").await;
+        // Asleep, and up again at once for the look at what's on it.
+        let mid = w.mock.lock().of(&id).0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.mock.lock().asked(&mid, "sleep").is_empty() {
+            assert!(Instant::now() < deadline, "never went to sleep");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
         drop(d);
-        // Up again for the look at what's on it.
         w.instance_is(&id, "running").await;
+        // It stays up for that, however long it takes to connect.
+        tokio::time::sleep(IDLE * 2).await;
+        assert_eq!((w.instance(&id).as_str(), w.mock.lock().asked(&mid, "sleep").len()), ("running", 1));
         let (service, _) = answers(Arc::new(parking_lot::Mutex::new(left))).await;
         let (d, _) = Daemon::connect(&w.url, &token).await;
         let link = tokio::spawn(opens_ports(d, service));

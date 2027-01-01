@@ -50,6 +50,14 @@ impl Orgs {
     }
 }
 
+/// Why a name nobody has isn't somebody's to take ([`OrgReach::name_kept`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameKept {
+    pub message: String,
+    /// A well-known one: whoever proves that this domain is theirs takes it.
+    pub domain: Option<String>,
+}
+
 /// What a signed-in person (`usr_…`) reaches of each org they're in, as the workspace has it now
 /// (rolld answers). Asked on every request roll code serves them; a failed lookup is a 503.
 pub trait OrgReach: Send + Sync {
@@ -103,10 +111,9 @@ pub trait OrgReach: Send + Sync {
         Ok(None)
     }
 
-    /// Why `name`, which no owner has, is nobody's to take but whose it was until lately (an org's,
-    /// renamed or deleted; docs/orgs.md, "Names"), in words; `None` when it's free, or was
-    /// `viewer`'s (a person's roll code owner).
-    fn name_kept(&self, _name: &str, _viewer: Option<&str>) -> std::result::Result<Option<String>, String> {
+    /// Why `name`, which no owner has, isn't `viewer`'s (a person's roll code owner) to take
+    /// (docs/orgs.md, "Names"): an org had it until lately, or it's a well-known one.
+    fn name_kept(&self, _name: &str, _viewer: Option<&str>) -> std::result::Result<Option<NameKept>, String> {
         Ok(None)
     }
 
@@ -258,7 +265,7 @@ impl Code {
     }
 
     /// Why `name` is kept from `viewer` ([`OrgReach::name_kept`]), now.
-    pub(crate) fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<NameKept>> {
         match self.org_reach.get() {
             None => Ok(None),
             Some(r) => r.name_kept(name, viewer).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),

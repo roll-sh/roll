@@ -51,7 +51,7 @@ use nosql_proto::{
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use crate::convert::{self, MetadataRule};
@@ -158,8 +158,9 @@ async fn serve_signing(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directo
     let writer = FramedWrite::new(w, ServerEncoder::with_limits(limits));
     // (Never full while a client's time stands still: an answer is up to three of these.)
     let (tx, rx) = mpsc::channel(settings.write_queue.max(4 * roll_sign_in::ANSWERS as usize));
-    let mut writer = tokio::spawn(write_loop(writer, rx));
-    let _ends = WithItsPlace { place: place.clone(), writer: writer.abort_handle() };
+    let ends = Arc::new(Notify::new());
+    let mut writer = tokio::spawn(write_out(writer, rx, ends.clone()));
+    let _placed = WithItsPlace { place: place.clone(), writer: writer.abort_handle() };
     let mut c = Connection {
         shard: shard_for(&accepted, presented.shards),
         dir,
@@ -203,8 +204,8 @@ async fn serve_signing(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directo
     if kicked {
         let lease = c.shared.as_ref().map(|s| s.lease.another());
         let (requests, all, counters) = (c.permits.clone(), c.settings.max_in_flight.max(1), c.counters.clone());
-        drop(c);
-        return last_answers(writer, &requests, all, lease, &counters).await;
+        let from = c.reads_no_more();
+        return last_answers(writer, &ends, from, &requests, all, lease, &counters).await;
     }
     drop(c);
     // Let in-flight requests answer and the queue drain (bounded: a client that stopped
@@ -227,8 +228,8 @@ const LAST_PAUSE: Duration = Duration::from_secs(10);
 /// The database has ended the connection, which reads nothing any more. What runs of it (`all` of `requests` are free after that) is still
 /// answered, for as long as the database waits for that, and `lease` keeps it here until the answers are written: this node may be gone
 /// soon after it. A client that doesn't take them holds the database up for a moment only. If it has all that ran by then, it has the rest
-/// without it.
-async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, requests: &Semaphore, all: usize, lease: Option<Lease>, counters: &IoCounters) {
+/// without it. What still comes `from` the client is dropped.
+async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, ends: &Notify, from: impl AsyncRead + Unpin, requests: &Semaphore, all: usize, lease: Option<Lease>, counters: &IoCounters) {
     // Each request that runs has the database too, also while its answer finds no place in the queue: they end with the writer.
     let done = async {
         tokio::select! {
@@ -236,23 +237,26 @@ async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, 
             () = counters.nothing_taken(GOODBYE) => false,
         }
     };
-    let done = tokio::select! {
+    // Whether all is written.
+    let written = tokio::select! {
         biased;
-        _ = &mut writer => return,
-        done = done => done,
+        _ = &mut writer => true,
+        done = done => {
+            if !done {
+                // Nothing more is answered.
+                ends.notify_one();
+            }
+            done && tokio::time::timeout(GOODBYE, &mut writer).await.is_ok()
+        }
     };
-    if !done {
-        return writer.abort();
-    }
-    if tokio::time::timeout(GOODBYE, &mut writer).await.is_ok() {
-        return;
-    }
     drop(lease);
-    tokio::select! {
-        _ = &mut writer => return,
-        () = counters.nothing_taken(LAST_PAUSE) => {}
-        () = tokio::time::sleep(LAST_GOODBYE) => {}
-    }
+    let said = async {
+        written || tokio::select! {
+            _ = &mut writer => true,
+            () = counters.nothing_taken(LAST_PAUSE) => false,
+        }
+    };
+    roll_net::ends::in_order(said, from, LAST_GOODBYE).await;
     writer.abort();
 }
 
@@ -276,8 +280,22 @@ enum Out {
     Detach,
 }
 
-/// Writes until the connection ends; the writer comes back after [`Out::Detach`].
-async fn write_loop(mut w: FrameWriter, mut rx: mpsc::Receiver<Out>) -> Option<FrameWriter> {
+/// Writes what comes, until there is no more or it `ends`, and then the connection's own end. The writer comes back after [`Out::Detach`].
+async fn write_out(mut w: FrameWriter, rx: mpsc::Receiver<Out>, ends: Arc<Notify>) -> Option<FrameWriter> {
+    let detached = tokio::select! {
+        biased;
+        () = ends.notified() => false,
+        detached = write_loop(&mut w, rx) => detached,
+    };
+    if detached {
+        return Some(w);
+    }
+    let _ = w.get_mut().shutdown().await;
+    None
+}
+
+/// Whether the connection goes on elsewhere.
+async fn write_loop(w: &mut FrameWriter, mut rx: mpsc::Receiver<Out>) -> bool {
     // Returns false to stop.
     async fn apply(w: &mut FrameWriter, o: Out) -> bool {
         match o {
@@ -297,9 +315,9 @@ async fn write_loop(mut w: FrameWriter, mut rx: mpsc::Receiver<Out>) -> Option<F
     const BATCH_BYTES: usize = 1 << 20;
     'outer: while let Some(o) = rx.recv().await {
         if matches!(o, Out::Detach) {
-            return SinkExt::<Frame>::flush(&mut w).await.is_ok().then_some(w);
+            return SinkExt::<Frame>::flush(w).await.is_ok();
         }
-        if !apply(&mut w, o).await {
+        if !apply(w, o).await {
             break;
         }
         // Batch what is queued into one write. Then let the tasks that are ready run once (the
@@ -312,7 +330,7 @@ async fn write_loop(mut w: FrameWriter, mut rx: mpsc::Receiver<Out>) -> Option<F
             while w.write_buffer().len() < BATCH_BYTES {
                 match rx.try_recv() {
                     Ok(o) => {
-                        if !apply(&mut w, o).await {
+                        if !apply(w, o).await {
                             break 'outer;
                         }
                     }
@@ -325,13 +343,12 @@ async fn write_loop(mut w: FrameWriter, mut rx: mpsc::Receiver<Out>) -> Option<F
             yielded = true;
             tokio::task::yield_now().await;
         }
-        if SinkExt::<Frame>::flush(&mut w).await.is_err() {
-            return None;
+        if SinkExt::<Frame>::flush(w).await.is_err() {
+            return false;
         }
     }
-    let _ = SinkExt::<Frame>::flush(&mut w).await;
-    let _ = w.get_mut().shutdown().await;
-    None
+    let _ = SinkExt::<Frame>::flush(w).await;
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +471,11 @@ async fn wait_kicked(k: &mut Option<Kick>) {
 }
 
 impl Connection {
+    /// Everything of it goes but what the client still sends.
+    fn reads_no_more(self) -> impl AsyncRead + Unpin {
+        self.reader.into_inner()
+    }
+
     fn dialect(&self) -> Dialect {
         self.presented.dialect
     }
@@ -1293,7 +1315,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let r = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.counters.waits.store(r.is_pending(), Ordering::Relaxed);
+        r
     }
 }
 
@@ -1398,7 +1422,7 @@ mod tests {
     async fn write_loop_coalesces_answers_of_one_scheduler_pass() {
         let (w, writes) = recording_writer();
         let (tx, rx) = mpsc::channel(16);
-        let writer = tokio::spawn(write_loop(w, rx));
+        let writer = tokio::spawn(write_out(w, rx, Arc::default()));
         let tx2 = tx.clone();
         // The first answer wakes the writer; the second comes from a task spawned after that
         // wake (a request finishing later in the same pass).
@@ -1425,7 +1449,7 @@ mod tests {
     async fn write_loop_writes_a_lone_answer_at_once() {
         let (w, writes) = recording_writer();
         let (tx, rx) = mpsc::channel(16);
-        let writer = tokio::spawn(write_loop(w, rx));
+        let writer = tokio::spawn(write_out(w, rx, Arc::default()));
         tx.send(ready(7)).await.unwrap();
         for _ in 0..4 {
             tokio::task::yield_now().await;

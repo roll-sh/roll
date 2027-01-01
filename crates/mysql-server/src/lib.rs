@@ -33,6 +33,7 @@ mod scratch;
 mod socket;
 mod together;
 mod told;
+mod brake;
 
 pub use conn::End;
 pub use engine::{Database, Engine, Field, Prepared, Sent, Session, Settings, SqlError, Start};

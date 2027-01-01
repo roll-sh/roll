@@ -145,6 +145,70 @@ async fn who_wakes_behind_a_lookup_that_hangs_isnt_kept() {
     assert!(deleted < Duration::from_millis(600) && began.elapsed() < Duration::from_secs(5), "{deleted:?}");
 }
 
+/// A login from another address of this machine.
+async fn log_in_from(from: &str, to: SocketAddr, password: &str) -> Result<Client, Vec<u8>> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(from.parse().unwrap(), 0)).unwrap();
+    Client::with_password(socket.connect(to).await.unwrap(), CAPS, "app.my-1", None, password).await
+}
+
+/// After too many wrong passwords everybody at that address waits, and nobody else. Neither the database nor the catalog hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_guesses_is_slowed_and_nobody_elsewhere() {
+    let s = server(quick(), None).await;
+    let logs_in = async |password: &str| {
+        let began = Instant::now();
+        let code = Client::log_in(s.addr, "app.my-1", password).await.map_or_else(|e| error(&e).0, |_| 0);
+        (code, began.elapsed())
+    };
+    // (All at once: more are never compared than there are.)
+    let all = futures::future::join_all((0..40).map(|_| logs_in("wrong"))).await;
+    let codes = |code| all.iter().filter(|a| a.0 == code).count();
+    assert!((20..=32).contains(&codes(1045)) && codes(1045) + codes(1040) == 40, "{all:?}");
+    assert_eq!((s.counts.opened.load(SeqCst), s.node.guessed_from()), (0, 1));
+    let (looked, began) = (s.users.lookups.load(SeqCst), Instant::now());
+    let (right, elsewhere) = tokio::join!(logs_in(PASSWORD), log_in_from("127.0.0.2", s.addr, PASSWORD));
+    assert!(elsewhere.is_ok() && right.0 == 0 && right.1 > Duration::from_millis(300), "{right:?}");
+    let opened = s.counts.opened.load(SeqCst);
+    // Who is refused is so at once, and nobody is asked about the user.
+    let many = futures::future::join_all((0..30).map(|_| logs_in("wrong"))).await;
+    let refused: Vec<_> = many.iter().filter(|a| a.0 == 1040).collect();
+    assert!(refused.len() >= 20 && refused.iter().all(|a| a.1 < Duration::from_secs(1)), "{many:?}");
+    assert!(s.users.lookups.load(SeqCst) - looked <= 20, "in {:?}", began.elapsed());
+    assert_eq!(s.counts.opened.load(SeqCst), opened, "no wrong password wakes it");
+}
+
+/// A password is changed, and one old worker goes on with the one before, beside good ones at the same address.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_worker_doesnt_slow_those_with_the_new_password() {
+    let s = server(quick(), None).await;
+    drop(Client::connect(s.addr, "app.my-1").await);
+    let before = mysql_server::told_so_far();
+    for new in ["rlmy_second", "rlmy_third"] {
+        *s.users.password.lock() = Some(new.into());
+        let old = if new == "rlmy_second" { PASSWORD } else { "rlmy_second" };
+        let began = Instant::now();
+        // (Also before the first with the new one.)
+        for _ in 0..40 {
+            assert_eq!(error(&Client::log_in(s.addr, "app.my-1", old).await.err().unwrap()).0, 1045);
+        }
+        drop(Client::log_in(s.addr, "app.my-1", new).await.unwrap());
+        for _ in 0..40 {
+            assert_eq!(error(&Client::log_in(s.addr, "app.my-1", old).await.err().unwrap()).0, 1045);
+        }
+        drop(Client::log_in(s.addr, "app.my-1", new).await.unwrap());
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    }
+    assert!(mysql_server::told_so_far().old - before.old >= 160);
+    // The first is as wrong as any other by now.
+    for _ in 0..20 {
+        assert_eq!(error(&Client::log_in(s.addr, "app.my-1", PASSWORD).await.err().unwrap()).0, 1045);
+    }
+    let began = Instant::now();
+    drop(Client::log_in(s.addr, "app.my-1", "rlmy_third").await.unwrap());
+    assert!(began.elapsed() > Duration::from_millis(300));
+}
+
 #[tokio::test]
 async fn com_change_user_logs_in_again() {
     let s = server(quick(), None).await;

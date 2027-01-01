@@ -165,8 +165,8 @@ pub(crate) fn check_answer(code: &Code, caller: &Caller, r: &RequestRow, option:
         Error::Unprocessable(m) => Error::Coded(400, "bad_name", m),
         e => e,
     })?;
-    if let Some(m) = code.name_kept(&name, Some(person))? {
-        return Err(Error::Coded(409, "name_taken", m));
+    if let Some(k) = code.name_kept(&name, Some(person))? {
+        return Err(Error::Coded(409, "name_taken", k.message));
     }
     Ok(Some(name))
 }

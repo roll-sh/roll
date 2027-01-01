@@ -136,6 +136,8 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
                 if Arc::strong_count(&requests) == 1 {
                     drain.finishing().await;
                 }
+                // What arrived by now is read first, as a rule: the runtime hears of sockets before it looks at its timers.
+                tokio::time::sleep(Duration::from_millis(1)).await;
             };
             let mut conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -145,6 +147,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             // Closed with nothing asked on it: whatever still comes is a request that's lost.
             let mut silent = false;
             let result = tokio::select! {
+                biased;
                 r = &mut conn => r,
                 _ = last => {
                     silent = Arc::strong_count(&requests) == 1;

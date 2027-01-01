@@ -9,6 +9,7 @@ import { NameHint, useOwnerName } from "../code/names";
 import { Portrait } from "../repo/avatar";
 import { ErrorNote } from "../ui";
 import { AffiliateTermsForm, NEW_ORG } from "./affiliate-terms";
+import { NameProof } from "./name-proof";
 
 const field = "h-10 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[14px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60 max-sm:h-11 max-sm:text-[16px]";
 /** "Acme, Inc." is at acme-inc. */
@@ -70,7 +71,7 @@ export function NewOrg({ onMade, under }: { onMade: (org: Org) => void; under?: 
   const address = own ?? addressOf(name);
   const status = useOwnerName(address);
   // The name has no letters of an address (日本), or its own is somebody's.
-  const asks = own !== null || status.state === "taken" || status.state === "reserved" || (!!name.trim() && !address);
+  const asks = own !== null || status.state === "taken" || status.state === "reserved" || status.state === "kept_for" || (!!name.trim() && !address);
   const ready = !!name.trim() && validOwnerName(address) && status.state === "available" && !busy;
 
   const submit = async () => {
@@ -125,7 +126,13 @@ export function NewOrg({ onMade, under }: { onMade: (org: Org) => void; under?: 
         </label>
       )}
       <div className="mt-2 ml-[52px] flex min-h-4 flex-wrap items-center gap-x-2">
-        {address ? <NameHint status={status} available={`${site}/${address} is free`} /> : <span className="text-[11px] text-subtle">You can change it later.</span>}
+        {status.domain ? (
+          <NameProof key={address} name={address} domain={status.domain} onProved={status.again} />
+        ) : address ? (
+          <NameHint status={status} available={`${site}/${address} is free`} />
+        ) : (
+          <span className="text-[11px] text-subtle">You can change it later.</span>
+        )}
         {!asks && address && status.state === "available" && (
           <button type="button" onClick={() => setOwn(address)} className="text-[11px] text-subtle underline-offset-2 outline-none hover:text-fg hover:underline focus-visible:text-fg focus-visible:underline">
             Change
