@@ -1037,9 +1037,19 @@ pub struct Took {
     pub ready: Duration,
     /// So long it held its thread at a stretch, at most ([`steps`]).
     pub longest: Duration,
+    /// So long it was busy with one thing at a stretch, at most, and with what ([`Runs::doing`]). Empty: with none that has a name.
+    pub piece: Duration,
+    pub piece_in: &'static str,
 }
 
 impl Took {
+    /// It was busy with `what` for so long.
+    fn was(&mut self, what: &'static str, piece: Duration) {
+        if piece > self.piece {
+            (self.piece, self.piece_in) = (piece, what);
+        }
+    }
+
     pub fn other(&self) -> Duration {
         self.all.saturating_sub(self.place + self.computed + self.commit + self.memory + self.ready)
     }
@@ -1096,6 +1106,9 @@ struct Now {
     paused: Option<Instant>,
     /// What it does now with the runtime's thread.
     step: Option<Step>,
+    /// What it is busy with by name, and since when, or since it has the thread.
+    doing: &'static str,
+    marked: Option<Instant>,
     /// The runtime had its turn after that: what the command came in was found on a socket.
     rested: Option<Instant>,
     /// It is to end: it needs no place for that.
@@ -1160,7 +1173,7 @@ impl Runs {
         self.asks();
         let mut now = self.now.lock();
         (now.used, now.ends, now.rested) = (Duration::ZERO, false, waited);
-        (now.took, now.paused, now.asked) = (Took::default(), None, None);
+        (now.took, now.paused, now.asked, now.doing) = (Took::default(), None, None, "");
         let step = Step::begins();
         now.began = Some(step.began());
         Self::start_at(&mut now, step.began());
@@ -1171,6 +1184,16 @@ impl Runs {
     pub fn took(&self) -> Took {
         let now = self.now.lock();
         Took { all: now.began.zip(now.paused).map_or(Duration::ZERO, |(began, paused)| paused - began), ..now.took }
+    }
+
+    /// From here on it's busy with `what`: a name out of the program, never anything of a client's. What it was busy with before, to go back to.
+    pub fn doing(&self, what: &'static str) -> &'static str {
+        let (at, mut now) = (Instant::now(), self.now.lock());
+        let before = std::mem::replace(&mut now.doing, what);
+        if let Some(marked) = now.marked.replace(at) {
+            now.took.was(before, at.saturating_duration_since(marked));
+        }
+        before
     }
 
     /// `f` is a wait for `what`.
@@ -1227,6 +1250,7 @@ impl Runs {
 
     fn start_at(now: &mut Now, at: Instant) {
         now.apart = Duration::ZERO;
+        now.marked = Some(at);
         now.since = Some(Computes::since(at));
     }
 
@@ -1312,6 +1336,10 @@ impl Runs {
         now.paused = Some(at);
         if let Some(step) = now.step.take() {
             now.took.longest = now.took.longest.max(step.held_until(at));
+        }
+        if let Some(marked) = now.marked.take() {
+            let doing = now.doing;
+            now.took.was(doing, at.saturating_duration_since(marked));
         }
         if let Some(place) = now.place.take() {
             self.cores.leave(&self.who, place, at);
@@ -1422,6 +1450,10 @@ impl Runs {
         {
             let (at, mut now) = (Instant::now(), self.now.lock());
             self.count(&mut now, at);
+            if let Some(marked) = now.marked.take() {
+                let doing = now.doing;
+                now.took.was(doing, at.saturating_duration_since(marked));
+            }
             if let Some(mut place) = now.place.take() {
                 if self.cores.keeps(&self.who, &mut place, at) {
                     now.place = Some(place);
@@ -1767,6 +1799,30 @@ mod tests {
         // The next one begins anew.
         Timed::new(&runs, None, std::pin::pin!(async {})).await;
         assert!(runs.took().all < t.all / 2 && runs.took().commit.is_zero(), "{:?}", runs.took());
+    }
+
+    /// What a command was busy with longest at a stretch is known by name: a rest ends it, and so does something else.
+    #[tokio::test]
+    async fn a_command_knows_what_it_was_busy_with_longest() {
+        let cores = Cores::new(1);
+        let runs = cores.runs(&who("a", "a"));
+        let command = std::pin::pin!(async {
+            compute(2);
+            let before = runs.doing("sort");
+            compute(20);
+            tokio::task::yield_now().await;
+            compute(20);
+            assert_eq!(runs.doing("scan"), "sort");
+            compute(60);
+            assert_eq!(runs.doing(before), "scan");
+            compute(2);
+        });
+        Timed::new(&runs, None, command).await;
+        let took = runs.took();
+        assert!(took.piece_in == "scan" && took.piece >= 60 * MS && took.piece <= took.longest, "{took:?}");
+        // The next one begins anew.
+        Timed::new(&runs, None, std::pin::pin!(async { compute(1) })).await;
+        assert_eq!(runs.took().piece_in, "");
     }
 
     /// Several count at once, and each looks at the clock first: who looked first may be here last.

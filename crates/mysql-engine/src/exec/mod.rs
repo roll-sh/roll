@@ -428,10 +428,20 @@ impl Cursor {
     fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> Deep<'s, Result<Option<Vec<Row>>>> {
         nested(async move {
             cx.step().await?;
-            if let State::New = self.state {
-                self.state = self.begin(cx, block).await?;
+            let before = cx.killer.runs().map(|r| r.doing(self.node.op.name()));
+            let begun = match self.state {
+                State::New => self.begin(cx, block).await.map(|s| self.state = s),
+                _ => Ok(()),
+            };
+            let out = match begun {
+                Ok(()) => self.step(cx, block).await,
+                Err(e) => Err(e),
+            };
+            // (After an error too: a routine may handle it, and go on.)
+            if let (Some(runs), Some(before)) = (cx.killer.runs(), before) {
+                runs.doing(before);
             }
-            let out = self.step(cx, block).await?;
+            let out = out?;
             self.enough = self.enough.saturating_sub(out.as_ref().map_or(0, |r| r.len() as u64));
             if out.is_none() || self.enough == 0 {
                 self.state = State::Done;

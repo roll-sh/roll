@@ -524,7 +524,8 @@ a break, with `db`, the connection's `id`, `what` it was (`query`, `execute`, `s
 its time went: `place_ms` it waited for its account's turn on the node's cores, `computed_ms`, `commit_ms` until its commit was stored (and there was room
 for it among what isn't in tables yet), `memory_ms` until there was memory for it,
 `ready_ms` it was woken and no thread came to it, or no processor came to its thread, and `other_ms` for the rest (a lock, the disk, a client that reads slowly, or that it
-went on after a rest). `held_ms` is its longest step, without what it did aside. Never what it asked. A node writes 30 a minute of those that
+went on after a rest). `held_ms` is its longest step, without what it did aside, and `busy_in` the
+operator of its plan (`scan`, `sort`, `hash join`, …, or `other` outside of them) that worked longest without a pause or another one, `busy_ms`. Never what it asked. A node writes 30 a minute of those that
 held a thread and 30 of the others, and then how many it left out (`left_out`). What the line doesn't say:
 
 - **The time begins when the command is first looked at.** If it lay on the socket because something held the thread, that is in none of
