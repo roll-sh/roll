@@ -2759,8 +2759,7 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
     // Never in the database in the clear.
-    let raw = std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap();
-    assert!(!raw.windows(14).any(|x| x == b"sk-very-secret"));
+    assert_eq!(in_the_clear(&w, "sk-very-secret"), [""; 0], "sealed at rest");
     // Given at creation, they're in production before its first deploy (a template's made
     // secret sealed from the start).
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "early", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "min_instances": 1}, "variables": {"DATABASE_URL": "postgres://app:hunter2pw@db:5432/app", "APP_SECRET": "made-here"}, "sealed": ["APP_SECRET"] }))).await;
@@ -2798,8 +2797,7 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     let spec = w.fake.spec(&name).unwrap();
     assert_eq!(spec.files, vec![("/etc/secrets/app".to_string(), "made-here".to_string())]);
     assert!(!spec.vars.iter().any(|(k, _)| k == "APP_SECRET") && spec.vars.iter().any(|(k, _)| k == "DATABASE_URL"), "a file isn't in the environment too");
-    let raw = std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap();
-    assert!(!raw.windows(19).any(|x| x == b"ghp-registry-secret"));
+    assert_eq!(in_the_clear(&w, "ghp-registry-secret"), [""; 0], "sealed at rest");
     // A login goes only to its own registry: never named for another, forgotten when the image
     // moves to another registry (a write token can change the image, not see the password).
     let (st, _) = call(&w.api, "PUT", &format!("/v1/apps/services/{sid}/registry"), Some(json!({"username": "bot", "password": "p", "server": "evil.example"}))).await;
@@ -3745,8 +3743,7 @@ async fn a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights() 
     let sq = q["id"].as_str().unwrap().to_string();
     assert_eq!(call(&w.api, "GET", &format!("{base}/queries?source=pg:main"), None).await.1[0]["id"], json!(sq));
     assert_eq!(call(&w.api, "GET", &format!("{base}/queries"), None).await.1, json!([]));
-    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
-    assert!(!raw.windows(7).any(|x| x == b"hunter4"), "sealed at rest");
+    assert_eq!(in_the_clear(&w, "hunter4"), [""; 0], "sealed at rest");
     // A link runs it as its maker (here the operator), and keeps its result for max_age.
     let mut r = Request::builder().method("POST").uri(format!("{base}/queries/{sq}/links")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
     r.extensions_mut().insert(roll_auth::Operator);
@@ -3931,6 +3928,25 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
 /// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised and a
 /// number left alone, and a link that runs it and nothing else, under its own service, while its
 /// maker may still make it, until it's revoked, leaked or expires.
+/// Where `secret` stands in the clear in all that the world's store keeps: each column of each table, or SQLite's files as they are.
+fn in_the_clear(w: &World, secret: &str) -> Vec<String> {
+    let path = w.apps.cfg.home.join("apps.db");
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(path.clone()), "apps").unwrap();
+    let holds = |what: &str| -> Vec<String> {
+        if db.backend() == code_sql::Backend::Sqlite {
+            let files = [path.clone(), path.with_extension("db-wal")];
+            return files.iter().filter(|f| std::fs::read(f).unwrap_or_default().windows(what.len()).any(|x| x == what.as_bytes())).map(|f| f.display().to_string()).collect();
+        }
+        // A row as a text has all of its columns, bytes in hex.
+        let tables: Vec<String> = db.query("SELECT CAST(table_name AS TEXT) FROM information_schema.tables WHERE table_schema = current_schema()", (), |r| r.get(0)).unwrap();
+        let hex = hex::encode(what);
+        let rows = |t: &str| db.query_row(&format!("SELECT COUNT(*) FROM \"{t}\" a_row WHERE strpos(CAST(a_row AS TEXT), ?) > 0 OR strpos(CAST(a_row AS TEXT), ?) > 0"), code_sql::params![what, hex], |r| r.get::<_, i64>(0)).unwrap();
+        tables.into_iter().filter(|t| rows(t) > 0).collect()
+    };
+    assert!(!holds(&w.project).is_empty(), "it reads what is there");
+    holds(secret)
+}
+
 /// One statement on the world's store, as another process would write it.
 fn sqlite_write(w: &World, sql: &str) {
     let sqlite = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
@@ -3959,8 +3975,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let (st, q) = call(&w.api, "POST", &format!("{base}/queries"), Some(json!({ "name": "Signups", "query": text }))).await;
     assert_eq!(st, StatusCode::CREATED, "{q}");
     let sq = q["id"].as_str().unwrap().to_string();
-    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
-    assert!(!raw.windows(7).any(|x| x == b"hunter2"), "sealed at rest");
+    assert_eq!(in_the_clear(&w, "hunter2"), [""; 0], "sealed at rest");
     let (_, q) = call(&w.api, "PATCH", &format!("{base}/queries/{sq}"), Some(json!({ "name": "Sign-ups" }))).await;
     assert_eq!(q["name"], "Sign-ups", "{q}");
     let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
@@ -4091,8 +4106,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!(as_person("usr_b", "GET", format!("{base}/history"), None).await.1, json!([]), "only A's own");
     let (st, e) = call(&w.api, "GET", &format!("{base}/history"), None).await;
     assert_eq!((st, &e["code"]), (StatusCode::FORBIDDEN, &json!("not_a_person")), "no person, no history: {e}");
-    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
-    assert!(!raw.windows(7).any(|x| x == b"hunter3"), "sealed at rest");
+    assert_eq!(in_the_clear(&w, "hunter3"), [""; 0], "sealed at rest");
     assert_eq!(as_person("usr_a", "DELETE", format!("{base}/history"), None).await.1["deleted"], 1);
     assert_eq!(as_person("usr_a", "GET", format!("{base}/history"), None).await.1, json!([]));
     // Restored: version 1's text back, as version 3, version 2 kept.
@@ -4148,8 +4162,7 @@ async fn a_link_puts_its_variables_in_the_instances() {
     assert_eq!(l["vars"], json!(["LOGS_ELASTICSEARCH_URL", "LOGS_ELASTICSEARCH_API_KEY"]), "{l}");
     assert_eq!(*MINTED.lock(), [format!("link {id} key0")]);
     // Kept sealed: never in the database in the clear.
-    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
-    assert!(!raw.windows(11).any(|x| x == b"key0-secret"));
+    assert_eq!(in_the_clear(&w, "key0-secret"), [""; 0], "sealed at rest");
     let base = format!("/v1/apps/services/{id}/environments/production");
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL,ORDERS_DATABASE_URL,ORDERS_PGHOST,ORDERS_PGPASSWORD,ORDERS_PGDATABASE,LOGS_ELASTICSEARCH_API_KEY"}}))).await;
     let (_, r) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
@@ -14788,8 +14801,7 @@ async fn a_private_git_url_fetches_with_its_login() {
     let id = svc["id"].as_str().unwrap().to_string();
     let d1 = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     assert_eq!((d1["status"].as_str(), d1["revision"].as_str()), (Some("active"), Some(first.as_str())), "{d1}");
-    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
-    assert!(!raw.windows(6).any(|x| x == b"sekret"), "sealed at rest");
+    assert_eq!(in_the_clear(&w, "sekret"), [""; 0], "sealed at rest");
     // The watch fetches with it too.
     let second = git.commit(&[pkg, ("server.js", "require('http') // v2")]);
     let started = w.apps.watch_git().await;
@@ -15610,8 +15622,7 @@ async fn an_ecr_image_pulls_with_a_token_from_its_access_key() {
     assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
     assert_eq!(w.fake.pulled_as.lock().as_deref(), Some("AWS"));
     assert_eq!(asked.lock().len(), 1, "the token is kept until it nears its expiry");
-    let raw = std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap();
-    assert!(!raw.windows(14).any(|x| x == b"ecr-secret-key"));
+    assert_eq!(in_the_clear(&w, "ecr-secret-key"), [""; 0], "sealed at rest");
     // Another region than the registry's, or an image that isn't on ECR, is refused.
     let mut other = key.clone();
     other["region"] = json!("us-east-1");
