@@ -76,7 +76,7 @@ const MAX_NAME: usize = 200;
 
 /// Routes a turn's grant asks its person about whatever its rules allow: making an org is a new
 /// owner and new billing, a person's own act.
-pub const ASKS: &[(&str, &str)] = &[("POST", "/v1/orgs")];
+pub const ASKS: &[(&str, &str)] = &[("POST", "/v1/orgs"), ("POST", "/v1/orgs/{org}/affiliated")];
 
 /// A resource a grant's request made (a create route answered it).
 #[derive(Clone, Debug)]

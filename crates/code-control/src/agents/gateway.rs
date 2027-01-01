@@ -107,7 +107,7 @@ pub(super) fn plan_on(c: &code_sql::Conn<'_>, owner_id: &str) -> code_sql::Resul
     Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
 }
 
-fn save_on(c: &code_sql::Conn<'_>, owner_id: &str, plan: &GatewayPlan) -> Result<()> {
+pub(super) fn save_on(c: &code_sql::Conn<'_>, owner_id: &str, plan: &GatewayPlan) -> Result<()> {
     let json = serde_json::to_string(plan).map_err(|e| Error::Internal(e.into()))?;
     c.execute(
         "INSERT INTO agent_gateway_plans (owner_id, json, updated_at) VALUES (?, ?, ?) \
@@ -117,7 +117,7 @@ fn save_on(c: &code_sql::Conn<'_>, owner_id: &str, plan: &GatewayPlan) -> Result
     Ok(())
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     code_sql::now_ms().max(0) as u64
 }
 
@@ -132,7 +132,7 @@ pub(super) async fn get_plan(State(code): State<Arc<Code>>, caller: Caller, Path
 }
 
 /// The plan as it's answered: its public address's URL filled in.
-fn with_url(code: &Code, mut p: GatewayPlan) -> GatewayPlan {
+pub(super) fn with_url(code: &Code, mut p: GatewayPlan) -> GatewayPlan {
     if let Some(public) = &mut p.public {
         public.url = code.gateway_url(&public.slug).unwrap_or_default();
     }
@@ -364,7 +364,7 @@ pub(crate) fn loopback_url(host: &MachineRow) -> String {
 
 /// Stops the member's forwarded port (best effort: a machine that's away keeps listening, and its
 /// streams are refused at the relay once it isn't a member).
-async fn close_forward(code: &Code, member: &MachineRow, by: &str, suffix: &str) {
+pub(super) async fn close_forward(code: &Code, member: &MachineRow, by: &str, suffix: &str) {
     let close = Command::ForwardClose { forward: tunnel_limits::GATEWAY_FORWARD.into() };
     match code.machine_command(member, format!("gw-unfwd-{}-{suffix}", member.id), by.to_string(), close, None).await {
         Reply::Ok => {}
@@ -896,62 +896,21 @@ pub(crate) fn model_hash(key: &str) -> String {
 pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, ext: axum::http::Extensions, Path(owner): Path<String>, Body(b): Body) -> Result<Json<GatewayMoved>> {
     let o = manageable(&code, &caller, &owner)?;
     let want: GatewayMove = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid move: {e}")))?;
+    if let Some(org) = &want.org {
+        return super::gateway_handover::to_org(&code, &caller, &ext, &o, org, &want.to.0).await.map(Json);
+    }
     let db = code.db.sql();
     let p = plan(db, &o.id)?.ok_or_else(no_plan)?;
     let to = live_machine(&code, &o, &want.to.0)?;
     if p.host.0 == to.id {
         return Err(Error::Invalid(format!("the gateway runs on {} already", to.name)));
     }
-    let from = match store::machine(db, &p.host.0)? {
-        Some(h) if h.owner_id == o.id && !h.revoked => h,
-        _ => return Err(Error::Conflict("the gateway's machine is gone, and its accounts and keys with it: remove model access and set it up again".into())),
-    };
-    let Some(seal_key) = to.info.as_ref().and_then(|i| i.seal_key.clone()) else {
-        return Err(Error::Conflict(format!("{} hasn't connected with a roll that seals keys yet: update roll there and start it", to.name)));
-    };
-    let reported = |m: &MachineRow| m.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()).map(|g| g.settings.clone());
-    let Some(mut settings) = reported(&from) else {
-        return Err(Error::Conflict(format!("{} doesn't report its gateway: start roll there, then move it", from.name)));
-    };
-    // Listen addresses are the old machine's own (its tailnet, its LAN).
-    settings.listen.clear();
-    let settings = settings.check().map_err(Error::Invalid)?;
-    let had_gateway = reported(&to).is_some();
-    let by = sender(&caller);
-    let asker = crate::SecretsAsker::of(&ext);
-    let move_id = format!("gwm_{}", super::api::random_hex(8));
+    let from = moving_from(db, &o.id, &p)?;
+    let carry = Carry::new(&code, &o, &from, &to, &caller, &ext);
+    let (by, move_id) = (carry.by.clone(), carry.move_id.clone());
 
     // 1. and 2.
-    super::endpoint_refs::bind_upstreams(&code, &o, &to, Some(&settings), &asker).await?;
-    let export = Command::GatewayExport { move_id: move_id.clone(), seal_key };
-    let sealed = match code.machine_command(&from, format!("{move_id}-export"), by.clone(), export, None).await {
-        Reply::GatewayExported { sealed } => Some(sealed),
-        // A roll from before moves: its settings go, nothing sealed does (`not_moved` names it).
-        Reply::Error(e) if e.code == ErrorCode::Invalid && e.message == agent_proto::UNKNOWN_COMMAND => None,
-        other => {
-            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, false).await;
-            return Err(command_error(&from.name, other));
-        }
-    };
-    let imported = match sealed {
-        Some(sealed) => {
-            let import = Command::GatewayImport { move_id: move_id.clone(), settings: Box::new(settings), sealed };
-            match code.machine_command(&to, format!("{move_id}-import"), by.clone(), import, None).await {
-                Reply::GatewayImported(i) => i,
-                other => {
-                    undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
-                    return Err(command_error(&to.name, other));
-                }
-            }
-        }
-        None => match code.machine_command(&to, format!("{move_id}-configure"), by.clone(), Command::GatewayConfigure { settings: Box::new(settings) }, None).await {
-            Reply::Ok => agent_proto::GatewayImported { accounts: 0, keys: 0, left: not_moved(&from) },
-            other => {
-                undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
-                return Err(command_error(&to.name, other));
-            }
-        },
-    };
+    let imported = carry.take().await?;
 
     // 3.
     let switched = db.write(|c| -> Result<GatewayPlan> {
@@ -982,7 +941,7 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     let switched = match switched {
         Ok(p) => p,
         Err(e) => {
-            undo_import(&code, &o, &to, had_gateway, &by, &move_id, &asker, true).await;
+            carry.undo(true).await;
             return Err(e);
         }
     };
@@ -1006,19 +965,25 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     }
 
     // 4.
-    let wiped = match code.machine_command(&from, format!("{move_id}-retire"), by.clone(), Command::GatewayRemove {}, None).await {
+    let wiped = forget_old(&code, &o, &from, &carry).await?;
+    let plan = plan(db, &o.id)?.unwrap_or(switched);
+    Ok(Json(GatewayMoved { plan, left: imported.left, wiped }))
+}
+
+/// Step 4: the old machine forgets the gateway, now or (`false`) as it next connects.
+pub(super) async fn forget_old(code: &Code, o: &crate::model::Owner, from: &MachineRow, carry: &Carry<'_>) -> Result<bool> {
+    let wiped = match code.machine_command(from, format!("{}-retire", carry.move_id), carry.by.clone(), Command::GatewayRemove {}, None).await {
         Reply::Ok => true,
         other => {
             tracing::info!(machine = %from.id, reply = ?other, "the gateway's old machine forgets it as it next connects");
-            db.write(|c| retire_on(c, &o.id, &from.id))?;
+            code.db.sql().write(|c| retire_on(c, &o.id, &from.id))?;
             false
         }
     };
-    if let Err(e) = super::endpoint_refs::bind_upstreams(&code, &o, &from, None, &asker).await {
+    if let Err(e) = super::endpoint_refs::bind_upstreams(code, o, from, None, &carry.asker).await {
         tracing::warn!(machine = %from.id, error = %e, "unbinding the old gateway machine's roll:// keys");
     }
-    let plan = plan(db, &o.id)?.unwrap_or(switched);
-    Ok(Json(GatewayMoved { plan, left: imported.left, wiped }))
+    Ok(wiped)
 }
 
 /// What a gateway too old to export keeps when it moves (docs/code/gateway.md, "Moving it"): its
@@ -1046,24 +1011,102 @@ fn not_moved(from: &MachineRow) -> Vec<agent_proto::MoveLeft> {
     left
 }
 
-/// A move that didn't happen: `to` drops what it took in when it had no gateway of its own before
-/// (as it next connects, when it doesn't answer now), and its `roll://` keys are unbound.
-#[allow(clippy::too_many_arguments)]
-async fn undo_import(code: &Code, o: &crate::model::Owner, to: &MachineRow, had_gateway: bool, by: &str, move_id: &str, asker: &crate::SecretsAsker, sent: bool) {
-    if sent && !had_gateway {
-        match code.machine_command(to, format!("{move_id}-undo"), by.to_string(), Command::GatewayRemove {}, None).await {
-            Reply::Ok => {}
+/// The gateway's machine, where a move starts.
+pub(super) fn moving_from(db: &code_sql::Db, owner_id: &str, p: &GatewayPlan) -> Result<MachineRow> {
+    match store::machine(db, &p.host.0)? {
+        Some(h) if h.owner_id == owner_id && !h.revoked => Ok(h),
+        _ => Err(Error::Conflict("the gateway's machine is gone, and its accounts and keys with it: remove model access and set it up again".into())),
+    }
+}
+
+/// A move's first half, steps 1 and 2 of [`move_gateway`]: what `from` holds, taken in by `to`.
+pub(super) struct Carry<'a> {
+    code: &'a Code,
+    /// Whose `to` is.
+    owner: &'a crate::model::Owner,
+    from: &'a MachineRow,
+    to: &'a MachineRow,
+    had_gateway: bool,
+    pub by: String,
+    pub asker: crate::SecretsAsker,
+    pub move_id: String,
+}
+
+impl<'a> Carry<'a> {
+    pub fn new(code: &'a Code, owner: &'a crate::model::Owner, from: &'a MachineRow, to: &'a MachineRow, caller: &Caller, ext: &axum::http::Extensions) -> Self {
+        let move_id = format!("gwm_{}", super::api::random_hex(8));
+        Carry { code, owner, from, to, had_gateway: reported_settings(to).is_some(), by: sender(caller), asker: crate::SecretsAsker::of(ext), move_id }
+    }
+
+    /// `command` to `to`, whose link another node may hold when it's another owner's.
+    async fn tell(&self, what: &str, command: Command) -> Reply {
+        let id = format!("{}-{what}", self.move_id);
+        if self.from.owner_id == self.to.owner_id { self.code.machine_command(self.to, id, self.by.clone(), command, None).await } else { super::gateway_share::on_host(self.code, self.to, id, command, false).await }
+    }
+
+    /// `to` runs the gateway with everything `from` could hand it. A failure leaves both as they were.
+    pub async fn take(&self) -> Result<agent_proto::GatewayImported> {
+        let (from, to) = (self.from, self.to);
+        let Some(seal_key) = to.info.as_ref().and_then(|i| i.seal_key.clone()) else {
+            return Err(Error::Conflict(format!("{} hasn't connected with a roll that seals keys yet: update roll there and start it", to.name)));
+        };
+        let Some(mut settings) = reported_settings(from) else {
+            return Err(Error::Conflict(format!("{} doesn't report its gateway: start roll there, then move it", from.name)));
+        };
+        // Listen addresses are the old machine's own (its tailnet, its LAN).
+        settings.listen.clear();
+        let settings = settings.check().map_err(Error::Invalid)?;
+        super::endpoint_refs::bind_upstreams(self.code, self.owner, to, Some(&settings), &self.asker).await?;
+        let export = Command::GatewayExport { move_id: self.move_id.clone(), seal_key };
+        let sealed = match self.code.machine_command(from, format!("{}-export", self.move_id), self.by.clone(), export, None).await {
+            Reply::GatewayExported { sealed } => Some(sealed),
+            // A roll from before moves: its settings go, nothing sealed does (`not_moved` names it).
+            Reply::Error(e) if e.code == ErrorCode::Invalid && e.message == agent_proto::UNKNOWN_COMMAND => None,
             other => {
-                tracing::info!(machine = %to.id, reply = ?other, "a machine a move didn't finish on forgets the gateway as it next connects");
-                if let Err(e) = code.db.sql().write(|c| retire_on(c, &o.id, &to.id)) {
-                    tracing::warn!(machine = %to.id, error = %e, "noting a gateway to forget");
-                }
+                self.undo(false).await;
+                return Err(command_error(&from.name, other));
+            }
+        };
+        let taken = match sealed {
+            Some(sealed) => self.tell("import", Command::GatewayImport { move_id: self.move_id.clone(), settings: Box::new(settings), sealed }).await,
+            None => match self.tell("configure", Command::GatewayConfigure { settings: Box::new(settings) }).await {
+                Reply::Ok => Reply::GatewayImported(agent_proto::GatewayImported { accounts: 0, keys: 0, left: not_moved(from) }),
+                other => other,
+            },
+        };
+        match taken {
+            Reply::GatewayImported(i) => Ok(i),
+            other => {
+                self.undo(true).await;
+                Err(command_error(&to.name, other))
             }
         }
     }
-    if let Err(e) = super::endpoint_refs::bind_upstreams(code, o, to, None, asker).await {
-        tracing::warn!(machine = %to.id, error = %e, "unbinding a move's roll:// keys");
+
+    /// A move that didn't happen: `to` drops what it took in when it had no gateway of its own
+    /// before (as it next connects, when it doesn't answer now), and its `roll://` keys are unbound.
+    pub async fn undo(&self, sent: bool) {
+        let to = self.to;
+        if sent && !self.had_gateway {
+            match self.tell("undo", Command::GatewayRemove {}).await {
+                Reply::Ok => {}
+                other => {
+                    tracing::info!(machine = %to.id, reply = ?other, "a machine a move didn't finish on forgets the gateway as it next connects");
+                    if let Err(e) = self.code.db.sql().write(|c| retire_on(c, &to.owner_id, &to.id)) {
+                        tracing::warn!(machine = %to.id, error = %e, "noting a gateway to forget");
+                    }
+                }
+            }
+        }
+        if let Err(e) = super::endpoint_refs::bind_upstreams(self.code, self.owner, to, None, &self.asker).await {
+            tracing::warn!(machine = %to.id, error = %e, "unbinding a move's roll:// keys");
+        }
     }
+}
+
+/// A gateway's settings as its machine last reported them.
+fn reported_settings(m: &MachineRow) -> Option<agent_proto::GatewaySettings> {
+    m.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()).map(|g| g.settings.clone())
 }
 
 /// A daemon's refusal as the route's answer, naming the machine.
@@ -1083,7 +1126,7 @@ pub(super) fn command_error(who: &str, reply: Reply) -> Error {
 }
 
 /// `machine` forgets its gateway as it next connects ([`member_hello`]).
-fn retire_on(c: &code_sql::Conn<'_>, owner_id: &str, machine: &str) -> Result<()> {
+pub(super) fn retire_on(c: &code_sql::Conn<'_>, owner_id: &str, machine: &str) -> Result<()> {
     c.execute(
         "INSERT INTO agent_gateway_retired (machine_id, owner_id, since) VALUES (?, ?, ?) ON CONFLICT (machine_id) DO UPDATE SET owner_id = excluded.owner_id, since = excluded.since",
         params![machine, owner_id, now() as i64],
@@ -1091,7 +1134,7 @@ fn retire_on(c: &code_sql::Conn<'_>, owner_id: &str, machine: &str) -> Result<()
     Ok(())
 }
 
-fn unretire_on(c: &code_sql::Conn<'_>, machine: &str) -> Result<()> {
+pub(super) fn unretire_on(c: &code_sql::Conn<'_>, machine: &str) -> Result<()> {
     c.execute("DELETE FROM agent_gateway_retired WHERE machine_id = ?", [machine])?;
     Ok(())
 }

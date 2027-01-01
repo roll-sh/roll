@@ -85,6 +85,43 @@ impl roll_billing::Directory for Orgs {
         let operator = by == "operator" || by.starts_with("token:") || (by.starts_with("usr_") && self.admin(by)?);
         Ok(operator.then_some(Internal::Operator))
     }
+
+    fn payers(&self, account: &str) -> Result<Vec<roll_billing::Paid>, String> {
+        let all = self.workspace.payers(account).map_err(|e| e.to_string())?;
+        Ok(all.into_iter().map(|(payer, since, until)| roll_billing::Paid { payer, since, until }).collect())
+    }
+
+    fn pays_for(&self, account: &str) -> Result<Vec<String>, String> {
+        self.workspace.pays_for(account).map_err(|e| e.to_string())
+    }
+
+    fn names(&self, org: &str) -> Result<Option<(String, String)>, String> {
+        self.workspace.org_names(org).map_err(|e| e.to_string())
+    }
+
+    fn knows(&self, user: &str, payer: &str, org: &str) -> Result<bool, String> {
+        self.workspace.knows_affiliation(user, payer, org).map_err(|e| e.to_string())
+    }
+}
+
+/// What an org's plan says about its affiliated orgs (docs/orgs.md, "Affiliated organisations").
+pub struct AffiliateRules(pub Arc<roll_billing::Billing>);
+
+fn unread(e: roll_billing::Error) -> roll_workspace::Refusal {
+    roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("reading billing: {e}") }
+}
+
+impl roll_workspace::AffiliateRules for AffiliateRules {
+    fn most(&self, org: &str) -> Result<i64, roll_workspace::Refusal> {
+        self.0.affiliated_orgs(org).map(i64::from).map_err(unread)
+    }
+
+    fn may_be_paid_for(&self, org: &str) -> Result<(), roll_workspace::Refusal> {
+        match self.0.bars_paying_for(org).map_err(unread)? {
+            None => Ok(()),
+            Some(why) => Err(roll_workspace::Refusal { status: 409, code: "has_plan".into(), message: format!("the organisation {why}") }),
+        }
+    }
 }
 
 /// The cluster's singleton, off the async workers (it may wait on the backend).

@@ -102,6 +102,12 @@ export function movedNotes(moved: GatewayMoved, from: string): string[] {
   return notes;
 }
 
+/** "Move your model access to acme?": what goes with it, and who stops using it (`others`: the organizations it was on in). */
+export function handOverQuestion(org: string, others: readonly string[]): string {
+  const too = others.length ? `, and so ${others.length === 1 ? "does" : "do"} ${listNames([...others])}` : "";
+  return `Move your model access to ${org}? Its accounts, keys and address go to a new sandbox in ${org}, billed to ${org}, and ${org}’s admins can manage them. Your own space stops using it${too}. To use it in both, keep it here and turn ${org} on instead.`;
+}
+
 /** How the gateway on `host` gets the current roll: a new sandbox in one click, or the command to run on the person's own machine. */
 export type UpdateRoute = { kind: "sandbox" } | { kind: "machine"; name: string };
 
