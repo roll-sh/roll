@@ -471,8 +471,8 @@ The service adds a node by processor time, memory, connections, and by what the 
   (`NodeDatabasesScaling`) adds one node when that was over 10 s in each of three minutes running, on average over the nodes.
 - **One account alone can't bring it about.** What it may have is its plan's, and who is at their own bound isn't counted; on a node with only 64 MB left an account with more may still be refused alone, and that isn't
   counted either. At least two have to lack memory in the same minute. And as it's the average of all nodes, one full node of three has to be so for half of each minute. Several accounts can bring it about together:
-  `MaxNodes` (4) is the bound then.
-- **Connections** have a bound by the node's memory, 10,134 with 4 GB. A client whose database is at another node takes a place at both. So the template's target is 4,500 flows a node while one of the two products is on
+  `MaxNodes` (4) is the bound then. (A database of which this node doesn't know yet who pays is an owner of its own, so for a moment one account may count as two.)
+- **Connections** have a bound by the node's memory, 10,134 with 4 GB. A client whose database is at another node takes a place at both. So the template's target is 4,000 flows a node while one of the two products is on
   (`DatabaseConnectionsPerNode`), not the 20,000 of before: it has to be reached before clients hear 1040.
 - **Until it helps** it takes some six to fifteen minutes by the parts: three minutes over the mark, then an instance that starts, and rolld on it. (Not tried for this rule. On 10 December 2026 a node had no
   instance yet after eleven minutes.) Then it takes over the databases that are opened, or
@@ -489,7 +489,7 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
   ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
   knows what became of theirs.
 - **`DatabasesNodeFull`**: for how many ms of the minute somebody waited for memory or was refused because this node had none, though their
-  own plan left them some. It's 0 when it was one account alone. The fleet grows by it ("More than three nodes hold").
+  own plan left them some. It's 0 when it was one account alone. Sorts that go to disk earlier because the node has little left aren't in it: they're slower, and nobody waits. The fleet grows by it ("More than three nodes hold").
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):

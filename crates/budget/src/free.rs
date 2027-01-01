@@ -34,8 +34,8 @@ struct Full {
     owners: HashSet<Arc<str>>,
 }
 
-/// One refusal counts for so long.
-const ONCE: Duration = Duration::from_secs(1);
+/// Who is refused, and not because of a try before a wait, counts for so long. A wait counts for as long as it was.
+pub(crate) const REFUSED: Duration = Duration::from_secs(1);
 
 struct Known {
     /// When it was asked last.
@@ -81,10 +81,10 @@ impl Free {
         *k = Known { at: Instant::now(), free, given: k.given - before };
     }
 
-    /// Somebody of this owner's waited `since` then because the node was full, or was refused now.
-    pub(crate) fn was_full(&self, owner: &Arc<str>, since: Instant) {
+    /// Somebody of this owner's waited `since` then because the node was full, or was refused: that counts for `least` so long.
+    pub(crate) fn was_full(&self, owner: &Arc<str>, since: Instant, least: Duration) {
         let mut f = self.full.lock();
-        let (from, to) = (f.until.map_or(since, |until| until.max(since)), Instant::now().max(since + ONCE));
+        let (from, to) = (f.until.map_or(since, |until| until.max(since)), Instant::now().max(since + least));
         f.time += to.saturating_duration_since(from);
         f.until = f.until.max(Some(to));
         if f.owners.len() < 8 {
@@ -121,18 +121,18 @@ mod tests {
         let wait = |s| tokio::time::sleep(Duration::from_secs(s));
         // One alone, however often.
         for _ in 0..50 {
-            free.was_full(&a, Instant::now());
+            free.was_full(&a, Instant::now(), REFUSED);
             wait(1).await;
         }
         assert_eq!(free.full_since_last(), Duration::ZERO);
         // One waited for 20 s, and in the middle of it and after it another was refused. No second counts twice.
         let began = Instant::now();
         wait(8).await;
-        (0..30).for_each(|_| free.was_full(&b, Instant::now()));
+        (0..30).for_each(|_| free.was_full(&b, Instant::now(), REFUSED));
         wait(12).await;
-        free.was_full(&a, began + Duration::from_secs(9));
+        free.was_full(&a, began + Duration::from_secs(9), Duration::ZERO);
         wait(5).await;
-        free.was_full(&b, Instant::now());
+        free.was_full(&b, Instant::now(), REFUSED);
         assert_eq!(free.full_since_last(), Duration::from_secs(1 + 11 + 1));
         assert_eq!(free.full_since_last(), Duration::ZERO);
     }

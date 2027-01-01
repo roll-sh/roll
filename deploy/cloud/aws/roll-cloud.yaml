@@ -200,10 +200,11 @@ Parameters:
     Description: Scale out above this many NLB flows per node.
   DatabaseConnectionsPerNode:
     Type: Number
-    Default: 4500
+    Default: 4000
     Description: >-
       The same while roll sqlite or roll mysql is on, whose connections are bounded by a node's memory (budget::counts::connections):
-      10,134 with 4 GB, and with three nodes each flow takes 1.7 of them, as most databases are at another node. With 8 GB 9000.
+      10,134 with 4 GB, of which who holds many gets none once three quarters are taken. With three nodes each flow takes 1.7 of them, as most
+      databases are at another node. With 8 GB 8000.
   GitHubRepo:
     Type: String
     # The repository uses GitHub's immutable OIDC subject (owner@id/repo@id): read it with
@@ -371,8 +372,8 @@ Rules:
 
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]
-  # Either of the two that share a node's memory. (roll mysql joins it here.)
-  HasDatabases: !Condition HasSqlite
+  # Either of the two that share a node's memory. (With roll mysql it's an !Or.)
+  HasDatabases: !Equals [!Ref Sqlite, "true"]
   ScalesByDatabases: !And [!Condition HasDatabases, !Condition Bootstrapped]
   TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
   HasApps: !Equals [!Ref Apps, "true"]

@@ -332,7 +332,7 @@ impl Budget {
 
     /// The same for a hold that has so much in `all` then.
     fn take_as(self: &Arc<Self>, who: &Who, n: usize, all: usize) -> Result<Hold, Full> {
-        let little = self.get(who, n, all, false)?;
+        let little = self.get(who, n, all, false).inspect_err(|full| self.was_full(who, *full, Instant::now(), free::REFUSED))?;
         Ok(self.hold(who, n, little))
     }
 
@@ -348,15 +348,15 @@ impl Budget {
                 }
             };
             if !self.make_room(who, n) {
-                self.was_full(who, full, Instant::now());
                 return Err(full);
             }
         }
     }
 
-    fn was_full(&self, who: &Who, why: Full, since: Instant) {
+    /// Somebody has waited `since` then for that, or was refused: what counts for `least` so long.
+    fn was_full(&self, who: &Who, why: Full, since: Instant, least: Duration) {
         if let (Full::Node, Some(free)) = (why, &self.free) {
-            free.was_full(&who.owner, since);
+            free.was_full(&who.owner, since, least);
         }
     }
 
@@ -707,7 +707,7 @@ struct InLine<'a> {
 impl Drop for InLine<'_> {
     fn drop(&mut self) {
         if let Some(why) = self.why {
-            self.of.was_full(self.who, why, self.since);
+            self.of.was_full(self.who, why, self.since, Duration::ZERO);
         }
         if self.waits {
             self.got.close();
@@ -908,7 +908,9 @@ impl Hold {
     }
 
     pub fn grow(&mut self, n: usize) -> Result<(), Full> {
-        self.little += self.budget.get(&self.who, n, self.size().saturating_add(n), self.spare)?;
+        // (Who keeps what they have tries again soon.)
+        let refused = |full: &Full| self.budget.was_full(&self.who, *full, Instant::now(), LOOK);
+        self.little += self.budget.get(&self.who, n, self.size().saturating_add(n), self.spare).inspect_err(refused)?;
         self.n += n;
         Ok(())
     }
@@ -1051,7 +1053,34 @@ mod tests {
         left.store(500 * MB, std::sync::atomic::Ordering::Relaxed);
         let (_, at) = large.await.unwrap().unwrap();
         assert!(at < began + Duration::from_secs(5) + 3 * SOON, "after {:?}", at - began);
+        // So long the node was full for one of them, and for the other while it waited for its turn: no longer than they waited.
+        let full = b.free.as_ref().unwrap().full_since_last();
+        assert!(full.is_zero() || full <= at - began, "{full:?}");
         drop(small);
+    }
+
+    /// Waits of some milliseconds are a busy node's, not a full one's. Who is refused counts for more.
+    #[tokio::test(start_paused = true)]
+    async fn short_waits_make_no_full_node() {
+        let (b, _) = beside_others(4000 * MB);
+        let free = b.free.clone().unwrap();
+        for round in 0..20 {
+            let holds = ["x", "y"].map(|n| b.take(&Who::new(n, n), 100 * MB).unwrap());
+            let waits = ["a", "c"].map(|n| {
+                let b = b.clone();
+                tokio::spawn(async move { b.wait(&Who::new(n, n), 50 * MB, Instant::now() + Duration::from_secs(5)).await.is_ok() })
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(holds);
+            for w in waits {
+                assert!(w.await.unwrap(), "{round}");
+            }
+        }
+        let waited = free.full_since_last();
+        assert!(waited > Duration::ZERO && waited <= 20 * Duration::from_millis(7), "{waited:?}");
+        let _all = ["x", "y"].map(|n| b.take(&Who::new(n, n), 100 * MB).unwrap());
+        assert!(["a", "c"].map(|n| b.take(&Who::new(n, n), 50 * MB).is_err()) == [true; 2]);
+        assert_eq!(free.full_since_last(), free::REFUSED);
     }
 
     /// Two in the middle who would be helped by each other on an empty node: where others leave too little for both, one goes.

@@ -31,9 +31,10 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
   `deploy/cloud/aws/roll-cloud.yaml`, its security groups, and the container's port mappings.
 - It joins the listeners that two processes of a node share while one takes over from the other
   (`rolld supervise`): try a swap with MySQL clients connected.
-- **The template's two rules for the two products** come into force with the switch itself: `NodeDatabasesScaling`, and the target of 4,500 flows a node instead of 20,000
-  (`DatabaseConnectionsPerNode`; with 8 GB 9,000). Look at the change set for both: without the second clients hear 1040 before a node is added. They hang on the condition `HasDatabases`,
-  which has to name `Mysql` too.
+- **The template's two rules for the two products** come into force with the switch itself: `NodeDatabasesScaling`, and the target of 4,000 flows a node instead of 20,000
+  (`DatabaseConnectionsPerNode`; with 8 GB 8,000). Look at the change set for both: without the second clients hear 1040 before a node is added. They hang on the condition `HasDatabases`,
+  which has to name `Mysql` too. Look at the load balancer's flows (`ActiveFlowCount`, all products') before: over 4,000 a node the switch alone would bring a fourth node that stays. On
+  1 January 2027 it had some 250 in all, 405 at most.
 - Nodes need the room of README.md, "What a node needs". roll mysql runs on the template's, with 4 GB; roll sqlite needs 8 GB
   until what its workers hold is counted.
   None of it was tried on an instance of the fleet.
