@@ -553,9 +553,22 @@ pub fn second_needs(least: u64, own: u64) -> u64 {
     least.max(own + BESIDE)
 }
 
-/// What another rolld of the supervisor's holds of its own that runs beside this one: the next, or the one before.
+/// Another rolld of the supervisor's that runs beside this one.
+#[derive(Clone, Copy, Debug)]
+pub enum Another {
+    /// The next: how many bytes it holds of its own by now.
+    Next(u64),
+    /// The one before, which only gives memory back.
+    Before,
+}
+
+/// When a process started, by its `/proc/<pid>/stat`, in ticks since the machine did. (Its name comes before that, and may have anything in it.)
+fn started(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
 #[cfg(unix)]
-pub fn another_holds() -> Option<usize> {
+pub fn another() -> Option<Another> {
     let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
     let name = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
     let own = name(me);
@@ -563,11 +576,13 @@ pub fn another_holds() -> Option<usize> {
     let threads = std::fs::read_dir(format!("/proc/{parent}/task")).into_iter().flatten().flatten();
     let children = threads.filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok());
     let other = children.flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()).find(|pid| *pid != me && own.is_some() && name(*pid) == own)?;
-    Some(own_memory(other).unwrap_or(0) as usize)
+    let since = |pid: u32| started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?);
+    // (One that can't be told is the next: then more stays free.)
+    Some(if since(other).zip(since(me)).is_some_and(|(other, me)| other < me) { Another::Before } else { Another::Next(own_memory(other).unwrap_or(0)) })
 }
 
 #[cfg(not(unix))]
-pub fn another_holds() -> Option<usize> {
+pub fn another() -> Option<Another> {
     None
 }
 
@@ -1346,6 +1361,21 @@ mod tests {
             assert!(own_memory(std::process::id()).unwrap() >= held.len() as u64);
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
             assert!(own_in(&status).unwrap() < field(&status, "VmRSS").unwrap() << 10, "without this program's file: {status}");
+        }
+    }
+
+    #[test]
+    fn a_process_began_when_its_stat_says() {
+        assert_eq!(started("7 (a (b) c d) S 1 7 7 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 9 0 88123 1000 50 18446744073709551615"), Some(88_123));
+        #[cfg(target_os = "linux")]
+        {
+            let of = |pid: u32| started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let mut later = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            let (me, it) = (of(std::process::id()), of(later.id()));
+            later.kill().unwrap();
+            later.wait().unwrap();
+            assert!(me < it, "{me} and {it}");
         }
     }
 

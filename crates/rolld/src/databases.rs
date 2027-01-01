@@ -7,6 +7,7 @@
 
 use crate::Args;
 use crate::products::{Product, Products};
+use crate::supervise::Another;
 use mysql_control::Mysql;
 use mysql_control::cluster::Front;
 use pg_storage::StorageConfig;
@@ -99,16 +100,21 @@ const SPARE: usize = 256 << 20;
 /// What the one log of both may hold: what is on its way, and what it keeps for flushes and closings.
 const LOG: usize = 128 << 20;
 
+/// What stays free where a supervisor is, for a release's other process, beside this one that holds `own`.
+fn stays(another: Option<Another>, own: u64) -> usize {
+    match another {
+        None => crate::supervise::second_needs(SECOND as u64, own) as usize + 2 * budget::FLOOR,
+        // (It has only just begun, and takes the rest soon.)
+        Some(Another::Next(holds)) => SPARE + SECOND.saturating_sub(holds as usize),
+        Some(Another::Before) => SPARE,
+    }
+}
+
 /// What the two may still be given of the node's memory: what is free of it now, without what has to stay free, and without what those take
 /// that don't ask (`rest`: the caches, and what writes tables, up to their bounds).
 fn free(swaps: bool, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<budget::free::Free> {
     budget::free::Free::new(move || {
-        let stays = match swaps.then(crate::supervise::another_holds).flatten() {
-            _ if !swaps => SPARE,
-            // (It has only just begun, and takes the rest soon.)
-            Some(holds) => SPARE + SECOND.saturating_sub(holds),
-            None => crate::supervise::second_needs(SECOND as u64, crate::supervise::own_memory(std::process::id()).unwrap_or(0)) as usize + 2 * budget::FLOOR,
-        };
+        let stays = if swaps { stays(crate::supervise::another(), crate::supervise::own_memory(std::process::id()).unwrap_or(0)) } else { SPARE };
         // (Files that aren't on disk yet may lie in what stays for the second: they're there before it is.)
         let (free, now) = crate::supervise::free_memory()?;
         Some(free.saturating_sub(stays).min(now.saturating_sub(SPARE)).saturating_sub(rest()))
@@ -681,6 +687,16 @@ pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Room stays for the next release's process, and for what it still takes once it's there. The one before takes nothing more.
+    #[test]
+    fn what_stays_free_is_for_who_still_takes_memory() {
+        let mb = |n: u64| n << 20;
+        let stay = |another, own| stays(another, mb(own)) >> 20;
+        assert_eq!((stay(None, 300), stay(None, 1_350)), (1_024 + 128, 1_414 + 128));
+        assert_eq!((stay(Some(Another::Next(mb(80))), 1_350), stay(Some(Another::Next(mb(1_200))), 1_350)), (256 + 944, 256));
+        assert_eq!(stay(Some(Another::Before), 300), 256);
+    }
 
     /// What a statement of roll mysql builds while it is bound is bounded by what the allocator counted.
     #[test]
