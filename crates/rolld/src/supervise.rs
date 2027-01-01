@@ -502,23 +502,23 @@ fn cached(stat: &str, prefix: &str) -> u64 {
 
 /// MiB of memory free for another process.
 fn free_memory_mb() -> Option<u64> {
-    memory().map(|(free, _)| free >> 20)
+    memory(false).map(|free| free >> 20)
 }
 
 /// Bytes of memory free for another process: the instance's (`MemAvailable`) or, when the container
 /// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
-/// less. None where the kernel doesn't say (not Linux). And how much of the files' part isn't on disk yet: that is free only
-/// once it is.
-fn memory() -> Option<(u64, u64)> {
+/// less. None where the kernel doesn't say (not Linux). `now`: without what of the files' part isn't on disk yet, which is free only once
+/// it is.
+fn memory(now: bool) -> Option<u64> {
+    let unwritten = |text: &str, keys: &[&str]| if now { fields(text, keys) } else { 0 };
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let (host, mut unwritten) = (field(&info, "MemAvailable").map(|kb| kb << 10), fields(&info, &["Dirty", "Writeback"]) << 10);
+    let host = field(&info, "MemAvailable").map(|kb| kb.saturating_sub(unwritten(&info, &["Dirty", "Writeback"])) << 10);
     // cgroup v2, then v1 (whose "no limit" is a page-rounded i64::MAX).
     let cgroup = match std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
         Ok(max) => max.trim().parse::<u64>().ok().and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory.current")?;
             let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").unwrap_or_default();
-            let cache = cached(&stat, "");
-            unwritten = fields(&stat, &["file_dirty", "file_writeback"]);
+            let cache = cached(&stat, "").saturating_sub(unwritten(&stat, &["file_dirty", "file_writeback"]));
             Some(max.saturating_sub(used.saturating_sub(cache)))
         }),
         Err(_) => read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes").filter(|max| *max < 1 << 60).and_then(|max| {
@@ -527,16 +527,15 @@ fn memory() -> Option<(u64, u64)> {
             Some(max.saturating_sub(used.saturating_sub(cache)))
         }),
     };
-    let free = match (host, cgroup) {
-        (Some(h), Some(c)) => h.min(c),
-        (h, c) => h.or(c)?,
-    };
-    Some((free, unwritten))
+    match (host, cgroup) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (h, c) => h.or(c),
+    }
 }
 
 /// Bytes that are free now.
 pub fn free_memory() -> Option<usize> {
-    memory().map(|(free, unwritten)| free.saturating_sub(unwritten) as usize)
+    memory(true).map(|free| free as usize)
 }
 
 /// Bytes this process holds.

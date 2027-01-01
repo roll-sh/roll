@@ -99,7 +99,7 @@ const SPARE: usize = 256 << 20;
 /// that don't ask (`rest`: the caches, and what writes tables, up to their bounds).
 fn free(swaps: bool, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<budget::free::Free> {
     budget::free::Free::new(move || {
-        let stays = match crate::supervise::another_holds() {
+        let stays = match swaps.then(crate::supervise::another_holds).flatten() {
             _ if !swaps => SPARE,
             // (It has only just begun, and takes the rest soon.)
             Some(holds) => SPARE + SECOND.saturating_sub(holds),

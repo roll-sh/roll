@@ -10,16 +10,19 @@ use tokio::time::Instant;
 
 /// So long an answer is good. What is given away and comes back meanwhile is taken off and added.
 const KNOWN: Duration = Duration::from_millis(100);
+/// Nobody goes by one that is older than this: after a rest all may have changed.
+const OLD: Duration = Duration::from_secs(1);
 
 pub struct Free {
     ask: Box<dyn Fn() -> Option<usize> + Send + Sync>,
+    /// Held by who asks.
+    asks: Mutex<()>,
     known: Mutex<Known>,
 }
 
 struct Known {
-    /// When it was asked last, and whether somebody is asking now.
+    /// When it was asked last.
     at: Instant,
-    asks: bool,
     /// `None`: nobody can say.
     free: Option<usize>,
     /// Given away since, less what came back.
@@ -30,7 +33,7 @@ impl Free {
     /// `ask`: how many bytes may be taken now, beside what has to stay free. `None` where the system doesn't say.
     pub fn new(ask: impl Fn() -> Option<usize> + Send + Sync + 'static) -> Arc<Free> {
         let free = ask();
-        Arc::new(Free { ask: Box::new(ask), known: Mutex::new(Known { at: Instant::now(), asks: false, free, given: 0 }) })
+        Arc::new(Free { ask: Box::new(ask), asks: Mutex::default(), known: Mutex::new(Known { at: Instant::now(), free, given: 0 }) })
     }
 
     /// How much more may be given away now, as far as is known.
@@ -41,18 +44,24 @@ impl Free {
 
     /// Ask anew if the answer is old. That takes a millisecond or two: not for who holds a lock. One asks, and the others go by what was known.
     pub fn look(&self) {
-        let before = {
-            let mut k = self.known.lock();
-            if k.asks || Instant::now() < k.at + KNOWN {
-                return;
-            }
-            k.asks = true;
-            k.given
+        let age = || Instant::now().saturating_duration_since(self.known.lock().at);
+        let _asks = match age() {
+            age if age < KNOWN => return,
+            age if age < OLD => match self.asks.try_lock() {
+                Some(asks) => asks,
+                None => return,
+            },
+            _ => self.asks.lock(),
         };
+        // (Somebody else has asked meanwhile.)
+        if age() < KNOWN {
+            return;
+        }
+        let before = self.known.lock().given;
         let free = (self.ask)();
         let mut k = self.known.lock();
         // (What was given away while it was asked may be in the answer, or not.)
-        *k = Known { at: Instant::now(), asks: false, free, given: k.given - before };
+        *k = Known { at: Instant::now(), free, given: k.given - before };
     }
 
     pub(crate) fn goes(&self, n: usize) {
@@ -84,7 +93,7 @@ mod tests {
             let free = free.clone();
             move || free.look()
         });
-        while !free.known.lock().asks {
+        while !free.asks.is_locked() {
             std::thread::yield_now();
         }
         free.look();
