@@ -17,6 +17,8 @@ use std::time::Duration;
 
 /// New content of a changed file is read for verification excerpts up to this size.
 const MAX_CONTENT: usize = 512 << 10;
+/// The longest file of instructions it reads for its beginning.
+const MAX_INSTRUCTIONS: u64 = 1 << 20;
 /// Attempts a failing review gets before roll gives up on it.
 const MAX_ATTEMPTS: u32 = 3;
 
@@ -246,10 +248,7 @@ impl Code {
             let content = if d.status == FileStatus::Deleted {
                 None
             } else {
-                match self.store.read_file(&r.id, &head, &path).await? {
-                    Some(f) if f.data.len() <= MAX_CONTENT => Some(String::from_utf8_lossy(&f.data).into_owned()),
-                    _ => None,
-                }
+                self.store.read_file_within(&r.id, &head, &path, MAX_CONTENT as u64).await?.file().map(|f| String::from_utf8_lossy(&f.data).into_owned())
             };
             files.push(FileInput { path, status: status.into(), patch, content });
         }
@@ -316,15 +315,13 @@ impl Code {
         let mut prompt_file = None;
         if let Some(h) = default_head {
             for g in GUIDELINE_FILES {
-                if let Some(f) = self.store.read_file(&r.id, &h, g).await? {
-                    let t = String::from_utf8_lossy(&f.data).into_owned();
+                if let Some(t) = self.instructions(&r.id, &h, g).await? {
                     guidelines.push((g.to_string(), prompt::clip(&t, prompt::MAX_GUIDELINE).to_string()));
                 }
             }
             if let Some(pf) = settings.prompt_file.as_deref()
-                && let Some(f) = self.store.read_file(&r.id, &h, pf.trim_start_matches('/')).await?
             {
-                prompt_file = Some(String::from_utf8_lossy(&f.data).into_owned());
+                prompt_file = self.instructions(&r.id, &h, pf.trim_start_matches('/')).await?;
             }
         }
         let changed: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -667,12 +664,19 @@ impl Code {
         blocks
     }
 
+    /// A file of instructions for the reviewer: what it can take of it is its beginning ([`prompt::MAX_GUIDELINE`]). One far longer isn't
+    /// read for that, and the reviewer is told so.
+    async fn instructions(&self, repo: &str, at: &ChangesetId, path: &str) -> Result<Option<String>> {
+        Ok(match self.store.read_file_within(repo, at, path, MAX_INSTRUCTIONS).await? {
+            code_store::Within::File(f) => Some(String::from_utf8_lossy(&f.data).into_owned()),
+            code_store::Within::Longer(size) => Some(format!("({path} is {} MiB, too long to read here.)", size >> 20)),
+            code_store::Within::None => None,
+        })
+    }
+
     /// Lines around `lines` of a file at `at` (`ctx` each side), numbered.
     async fn snippet(&self, r: &RepoRow, at: &ChangesetId, path: &str, lines: &[u64], ctx: u64) -> Option<String> {
-        let f = self.store.read_file(&r.id, at, path).await.ok()??;
-        if f.data.len() > MAX_CONTENT {
-            return None;
-        }
+        let f = self.store.read_file_within(&r.id, at, path, MAX_CONTENT as u64).await.ok()?.file()?;
         let text = String::from_utf8_lossy(&f.data);
         let all: Vec<&str> = text.lines().collect();
         let mut keep = std::collections::BTreeSet::new();
