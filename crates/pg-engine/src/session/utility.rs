@@ -594,6 +594,7 @@ impl Session {
             };
             self.infer_params = false;
             self.defer_procs = false;
+            p.plans.lock().literals = q.plans.lock().literals.clone();
             p.param_types = match b {
                 Ok(b) => {
                     // The result's types are known once it is analyzed (result_types).
@@ -1039,7 +1040,8 @@ impl Session {
                 Some(row) => Ok(QueryResult::rows(
                     f.out_cols
                         .iter()
-                        .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
+                        .enumerate()
+                        .map(|(i, (n, t))| OutCol::new(crate::sql::binder::out_col_name(n, i), t.clone()))
                         .collect::<Vec<_>>(),
                     vec![row],
                     "CALL",
@@ -1229,6 +1231,15 @@ impl Session {
 
     // ── DISCARD ──
 
+    /// ResetPlanCache: what is prepared, or in a PL/pgSQL function, is analyzed anew at its next use, its literals read by the clock and the settings of then.
+    fn reset_plans(&mut self) {
+        crate::plpgsql::forget_plans();
+        for p in self.prepared.values() {
+            *p.bound.lock() = None;
+            p.plans.lock().literals = None;
+        }
+    }
+
     pub(super) fn discard_stmt(&mut self, s: &pb::DiscardStmt) -> Result<QueryResult> {
         use pb::DiscardMode as M;
         match M::try_from(s.target).unwrap_or(M::DiscardAll) {
@@ -1245,6 +1256,7 @@ impl Session {
                 self.state.settings.borrow_mut().act_as(allowed, ActAs::Set { local: false, in_txn: false });
                 self.state.settings.borrow_mut().reset_all();
                 self.prepared.retain(|n, _| n.is_empty());
+                self.reset_plans();
                 self.prepared_listed = false;
                 self.state.prepared_sql.borrow_mut().clear();
                 self.portals.clear();
@@ -1259,9 +1271,7 @@ impl Session {
                 Ok(QueryResult::command("DISCARD ALL"))
             }
             M::DiscardPlans => {
-                for p in self.prepared.values() {
-                    *p.bound.lock() = None;
-                }
+                self.reset_plans();
                 Ok(QueryResult::command("DISCARD PLANS"))
             }
             M::DiscardSequences => {

@@ -30,6 +30,8 @@ struct Flaky {
     /// Every nth write is stored and its answer lost (0: none).
     lose: AtomicUsize,
     writes: AtomicUsize,
+    /// Records take a moment to write, as anywhere but in memory.
+    slow_log: AtomicBool,
     /// Writes of checkpoints wait while this is set.
     hold_checkpoints: AtomicBool,
     down: AtomicBool,
@@ -51,6 +53,9 @@ fn broken() -> object_store::Error {
 impl ObjectStore for Flaky {
     async fn put_opts(&self, at: &ObjPath, data: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
         while at.as_ref().contains("/ckpt/") && self.hold_checkpoints.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if at.as_ref().contains("/log/") && self.slow_log.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         if self.down.load(Ordering::Relaxed) {
@@ -308,6 +313,7 @@ async fn what_was_synced_is_there_for_the_next_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_commit_at_once_while_checkpoints_are_written() {
     let bucket = Bucket::new();
+    bucket.0.slow_log.store(true, Ordering::Relaxed);
     let e = Engine::start(&bucket, options()).await;
     let acked: Vec<_> = (0..8)
         .map(|t| {

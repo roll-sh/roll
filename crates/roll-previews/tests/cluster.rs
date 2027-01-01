@@ -159,6 +159,35 @@ async fn only_a_preview_is_looked_for_at_its_holder() {
     assert_eq!(call("GET", format!("{id}/errors/count")).await.0, 200);
 }
 
+/// A call about a preview that comes while the preview changes nodes waits until it has one again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_waits_while_its_preview_moves() {
+    use tower::ServiceExt as _;
+    let e = env(json!({ "enabled": true }));
+    let mut cfg = ClusterConfig::for_tests("a", "http://127.0.0.1:9", "0123456789abcdef0123");
+    cfg.handoff_timeout = Duration::from_secs(20);
+    let n = Cluster::join(Box::new(Memory::new(MemoryStore::new())), cfg).unwrap();
+    assert!(eventually(Duration::from_secs(10), || n.nodes().len() == 1));
+    let _ = e.engine.cluster.set(n.clone());
+    e.code.open(change("chg_w", 5));
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_w").unwrap().unwrap().id;
+    let key = preview_key(&id);
+    let Ok(roll_cluster::Route::Local(running)) = n.route_async(&key).await else { panic!("nobody holds it") };
+    assert!(n.handoff(&key));
+    let call = tokio::spawn({
+        let router = roll_previews::api::router(e.engine.clone());
+        let req = axum::http::Request::builder().uri(format!("/v1/previews/{id}/errors/count")).body(axum::body::Body::empty()).unwrap();
+        async move { router.oneshot(req).await.unwrap().status().as_u16() }
+    });
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = call.is_finished();
+    drop(running);
+    let status = tokio::time::timeout(Duration::from_secs(20), call).await.expect("the call ends").unwrap();
+    assert_eq!((status, early), (200, false));
+}
+
 /// The lease of a preview that's gone goes back once nothing uses it; one whose preview is there stays, however long it sleeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_gone_previews_lease_goes_back() {

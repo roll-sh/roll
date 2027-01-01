@@ -17,7 +17,8 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   the mono label over it. Don't set a width or a gutter of your own.
 - The home page (`components/marketing/home/`) follows one lamp shop: a bot builds it, another changes it, it
   breaks at night and is fixed, and a month of it is paid for. The products, the price of CI and a place to
-  ask for something of your own are its other sections.
+  ask for something of your own are its other sections. Before the last one it says in plain words what roll
+  is and answers what people ask (`home/questions.tsx`).
 - `/products`: every product as a thing on a shelf, then finding one by what you need (see "The All
   products page").
 - Every product has a page made for it (see "The product pages").
@@ -97,6 +98,52 @@ Around the words float the logos of subscriptions people can bring (`PLANS`), in
 The hills come with the page as a still (`.stage-land`, 6 KB, preloaded) until their canvas has drawn
 its first frame. After changing `DitherScape`'s valley, make it again with
 `apps/dashboard/scripts/marketing-shots/land.mjs`.
+
+## Links, search and assistants
+
+What a public page says about itself to a search engine, an AI assistant or whoever is sent a link to it is
+`lib/site-pages.ts`: its title, its description, its picture, its one address (`canonical`) and the facts as
+data (schema.org). A route takes it with `siteRoute` (`lib/product-route.ts`), so none of it is in the entry.
+
+- A title says what the page is for somebody who has never heard of roll, in under 60 characters with
+  " · roll"; a description is one or two plain sentences. What customers can't have yet says "Not open yet."
+  by itself (`status` in `lib/marketing.ts`).
+- The pictures are `public/opengraph-image/`, made from the pages' own drawings by
+  `scripts/marketing-shots/link-cards.mjs`. Few words and one drawing: a chat shows them 400 px wide.
+- `lib/questions.ts` is what roll is and what people ask, in answers that make sense on their own, because
+  assistants quote them. The home page shows them (`#questions`). Every number in them comes from the same
+  constant as on the rest of the site.
+- Every page is there as Markdown too, for agents: at its address with `.md`, at its own address when a request
+  would rather have Markdown than HTML (`Accept`), and all of them in `/llms-full.txt`. `lib/site-text.ts` makes them from the
+  data the pages show, and `start.ts` answers with them.
+- A family of pages beside the products (`FAMILIES` in `lib/site-pages.ts`) brings its pages' titles and, in `TEXTS`
+  (`lib/site-text.ts`), what they say as text. Its pages are then in the sitemap, `llms.txt` and
+  `llms-full.txt`; a page without its text fails the test. Keep long text out of the family itself: that loads in the browser.
+- `public/sitemap.xml`, `public/llms.txt` and what agents look for by themselves (`public/.well-known/`: the skill
+  `SKILL.md` is, and where the MCP server says what it is) are written by `site-pages.test.ts` (`-u`); the test
+  fails when they fall behind. `public/robots.txt` is by hand, and lets everyone read what's public, assistants
+  and their crawlers by name.
+- `favicon.ico` and `apple-touch-icon.png` come from `pnpm --filter @roll/brand export`.
+
+## The docs
+
+`/docs` is how customers use roll.sh, for people and for coding agents. The rest of this folder is for those who
+build roll or run their own server. The docs are not.
+
+- A page is a Markdown file in `apps/dashboard/src/content/docs/<section>/`, with a `title`, a `description` and, when the
+  sidebar needs a shorter one, a `name`. `lib/docs.ts` has the sections and their order. The list of pages loads with the
+  docs, a page's text only with that page (`docs-front.ts`, `lib/docs-server.ts`).
+- Only what works on roll.sh today goes in. When a product opens to customers, or custom domains get their certificates
+  (`apps/domains.md` says they don't yet), its page changes in the same pull request.
+- `{{name}}` in a page is a price or a limit from the site's own constants (`lib/docs-text.ts`). A number without one was
+  read from the code, so change it there and here together.
+- The command line's pages (`content/docs/cli/`) are made from the help of the released `roll`. Run
+  `node apps/dashboard/scripts/docs-cli.mjs` after every release of it, never edit them by hand.
+- `lib/docs.test.ts` fails on a link or an anchor that isn't there, and on a `roll` command or option in a guide that the
+  command line's pages don't have.
+- For machines: `/docs/llms.txt`, `/docs/apps-openapi.json` (`docs/apps/openapi.json` with roll.sh's address) and
+  `/.well-known/api-catalog`, all from `lib/docs-openapi.ts` and `lib/docs-text.ts`. The image's build copies that OpenAPI
+  file in by name (`deploy/cloud/Dockerfile`).
 
 ## The sign-in page
 

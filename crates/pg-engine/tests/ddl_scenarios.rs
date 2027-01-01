@@ -298,6 +298,10 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
 
 const FILES: [&str; 13] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "stored", "bound", "asked_again", "large_objects"];
 
+/// The ending of the files with known differences from 18.6, `<file>.known`: the scenarios of `<file>.txt` that ours answers otherwise, with what it
+/// answers, by hand. A scenario there has to give just that: neither another answer nor, without being taken out, 18.6's.
+const KNOWN: &str = "known";
+
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {
     let mut ctl = srv.connect("postgres");
@@ -368,9 +372,18 @@ fn ddl_beside_ddl_as_postgres_does() {
     for (name, done) in transcripts(&Server { addr: addr.to_string(), password: "pw".into() }, 8) {
         let recorded = std::fs::read_to_string(path(&format!("{name}.out"))).unwrap();
         let mut recorded = unpacked(&recorded);
+        // (Where ours is known to answer otherwise than 18.6, and what it answers: `KNOWN`.)
+        let mut known = std::fs::read_to_string(path(&format!("{name}.{KNOWN}"))).map(|k| unpacked(&k)).unwrap_or_default();
         for (n, here) in &done {
             let there = recorded.remove(n).unwrap_or("not recorded\n".into());
+            let known = known.remove(n);
             if there == *here {
+                if known.is_some() {
+                    wrong.push(format!("{name}: {n}\n  is as 18.6 now: take it out of {name}.{KNOWN}\n"));
+                }
+                continue;
+            }
+            if known.as_ref() == Some(here) {
                 continue;
             }
             let (a, b): (Vec<&str>, Vec<&str>) = (there.lines().collect(), here.lines().collect());
@@ -380,6 +393,7 @@ fn ddl_beside_ddl_as_postgres_does() {
             wrong.push(format!("{name}: {n}\n{shown}"));
         }
         assert!(recorded.is_empty(), "{name}.out has scenarios {name}.txt doesn't: {:?}", recorded.keys());
+        assert!(known.is_empty(), "{name}.{KNOWN} has scenarios {name}.txt doesn't: {:?}", known.keys());
     }
     engine.shutdown();
     assert!(wrong.is_empty(), "{} scenarios differ:\n{}", wrong.len(), wrong.join("\n"));

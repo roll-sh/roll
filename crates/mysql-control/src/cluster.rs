@@ -13,9 +13,9 @@ use roll_edge::splice::{self, Hop, Signer};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -61,6 +61,11 @@ impl Tenure for Held {
 }
 
 impl Owner for Leases {
+    fn is_elsewhere(&self, db: &str) -> bool {
+        let (c, key) = (&self.0, key(db));
+        !c.owns(&key) && c.preferred(&key).is_some_and(|n| n.id != c.node_id())
+    }
+
     fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
         Box::pin(async move {
             let until = Instant::now() + ride_out(&self.0);
@@ -78,6 +83,11 @@ impl Owner for Leases {
             }
         })
     }
+}
+
+/// A connection brings a command, and this node is in the last half of its time: it goes to nobody any more.
+fn too_late(resume: &Resume, last: &CancellationToken) -> bool {
+    resume.asks() && last.is_cancelled()
 }
 
 /// A node's answer to a connection it is given: it serves it, or its database is another's.
@@ -112,6 +122,8 @@ async fn give(io: &mut (impl AsyncWrite + Unpin)) {
     };
     let _ = tokio::time::timeout(Duration::from_secs(10), given).await;
 }
+/// So much takes some 10 ms to copy and sign: more doesn't keep the thread from others.
+const MUCH_TO_SIGN: usize = 8 << 20;
 /// More than [`Resume`] sends.
 const MAX_RESUME: usize = 100 << 20;
 
@@ -148,7 +160,9 @@ impl Seal {
         resume.send(&mut bytes).await?;
         let mut number = [0; 16];
         io.read_exact(&mut number).await?;
-        io.write_all(hmac::sign(&self.0, &Self::message(&number, me, node, resume.database(), &bytes)).as_ref()).await?;
+        let sign = || hmac::sign(&self.0, &Self::message(&number, me, node, resume.database(), &bytes));
+        let mac = if bytes.len() < MUCH_TO_SIGN { sign() } else { steps::computes_aside(sign) };
+        io.write_all(mac.as_ref()).await?;
         io.write_u16(len).await?;
         io.write_all(me.as_bytes()).await?;
         io.write_all(&bytes).await?;
@@ -172,7 +186,9 @@ impl Seal {
         }
         let mut bytes = len.to_le_bytes().to_vec();
         io.take(len.into()).read_to_end(&mut bytes).await?;
-        hmac::verify(&self.0, &Self::message(&number, &from, me, db, &bytes), &mac).map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
+        let verify = || hmac::verify(&self.0, &Self::message(&number, &from, me, db, &bytes), &mac);
+        let verified = if bytes.len() < MUCH_TO_SIGN { verify() } else { steps::computes_aside(verify) };
+        verified.map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
         let resume = Resume::receive(&mut &bytes[..]).await?;
         if resume.database() != db {
             return Err(refused("it is another database's"));
@@ -195,10 +211,14 @@ struct Through {
     count: AtomicUsize,
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
-    /// Half of its time is over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
-    /// be in a transaction, which is undone. But who asks something then has the other half for its answer, and nobody is left not
-    /// knowing whether a commit was made, unless that takes longer.)
+    /// Three tenths of its time are over: each ends in its next pause, though its client never pauses for long. (It may be in a
+    /// transaction, which is undone.)
     soon: CancellationToken,
+    /// Half of it is: nothing new is passed on. Who has asked something has the other half for its answer, and nobody is left not
+    /// knowing whether a commit was made, unless that takes longer.
+    last: CancellationToken,
+    /// A tenth of its time.
+    tenth: OnceLock<Duration>,
     /// And now, whatever goes on.
     over: CancellationToken,
 }
@@ -396,7 +416,13 @@ impl Front {
                 tracing::debug!(db = rest.database(), hops, "mysql: a connection closes: its database moved too often");
                 return;
             };
-            match Box::pin(m.hand_over(&rest, &node, hops + 1)).await {
+            // What is asked in the last half of a stopping node's time isn't run, also if it comes by this way: its answer may have
+            // no time left. (Who only logs in is told so by the owner.)
+            if too_late(&rest, &self.through.last) {
+                tracing::debug!(db = rest.database(), "mysql: a connection closes with a command that isn't run: this node is about to go");
+                return;
+            }
+            match Box::pin(m.hand_over(&rest, &node, hops + 1, &self.through.last)).await {
                 Ok(owner) => {
                     drop(rest);
                     return Box::pin(self.pass(client, &link, owner, &node, &m.cluster)).await;
@@ -439,12 +465,19 @@ impl Front {
                     t.soon.cancelled().await;
                     // (It has to hit the moment between an answer and the next command. The more there are the less often each looks.)
                     let look = Duration::from_millis(1 + t.count.load(SeqCst) as u64 / 200);
-                    for silent in QUIET {
-                        if tokio::time::timeout(cfg.grace / 10, talk.rests(silent, Duration::ZERO, look, link)).await.is_ok() {
-                            return;
+                    let tenth = t.tenth.get().copied().unwrap_or(cfg.grace / 10);
+                    let pauses = async {
+                        if tokio::time::timeout(tenth, talk.rests(QUIET[0], Duration::ZERO, look, link)).await.is_err() {
+                            talk.rests(QUIET[1], Duration::ZERO, look, link).await;
                         }
+                    };
+                    tokio::select! {
+                        () = pauses => return,
+                        () = t.last.cancelled() => {}
                     }
-                    talk.rests(Duration::from_millis(1), Duration::ZERO, look, link).await
+                    // This one never pauses: what it sends next stays here.
+                    talk.ends.store(true, SeqCst);
+                    talk.rests(QUIET[0], Duration::ZERO, look, link).await
                 };
                 tokio::select! {
                     () = talk.rests(cfg.idle_grace, cfg.spread, LOOK_IN, link) => {}
@@ -467,9 +500,13 @@ impl Front {
         t.leaving.cancel();
         let passing = async {
             let (began, all) = (Instant::now(), self.node.cfg.grace.min(most));
+            let _ = t.tenth.set(all / 10);
             while t.count.load(SeqCst) > 0 && began.elapsed() < all {
-                if began.elapsed() >= all / 2 {
+                if began.elapsed() >= all / 10 * 3 {
                     t.soon.cancel();
+                }
+                if began.elapsed() >= all / 2 {
+                    t.last.cancel();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -500,9 +537,10 @@ fn some_of(long: Duration) -> Duration {
 const LOOK: Duration = Duration::from_secs(2);
 /// How often it's looked whether somebody still waits for an answer, on a connection of a node that stops.
 const LOOK_IN: Duration = Duration::from_millis(50);
-/// In the last step of a node that stops a connection has to be silent for so long to end, for a tenth of its time each, and after
-/// that for a millisecond: an answer may come in parts, and in a pause between two of them nobody seems to wait. Who asks again
-/// sooner than that has its turn later.
+/// When three tenths of a stopping node's time are over a connection ends at its next pause, of so long for a tenth, and then of so
+/// long: an answer may come in parts, and in a pause between two of them nobody seems to wait. Who asks again sooner than that every
+/// time isn't caught in a pause. So in the last step, the second half, nothing new is passed on to the owner: what is asked then
+/// surely isn't run, and what was asked before has all of that half for its answer.
 const QUIET: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(10)];
 /// An answer that is longer than this is in the middle more often than at its end: after one the first of [`QUIET`] counts to the
 /// end. (What says that something is stored is short.)
@@ -522,6 +560,8 @@ enum Still {
 struct Talk {
     /// The client did, so it waits for an answer.
     last: Mutex<(bool, Instant)>,
+    /// Once the owner has said something, nothing of the client's is passed on any more.
+    ends: AtomicBool,
     /// How long the answer to the client's last command is so far.
     answer: AtomicUsize,
     said: Notify,
@@ -530,7 +570,7 @@ struct Talk {
 impl Talk {
     /// A connection is handed on with a command.
     fn new() -> Self {
-        let t = Talk { last: Mutex::new((true, Instant::now())), answer: AtomicUsize::new(0), said: Notify::new() };
+        let t = Talk { last: Mutex::new((true, Instant::now())), ends: AtomicBool::new(false), answer: AtomicUsize::new(0), said: Notify::new() };
         t.said.notify_one();
         t
     }
@@ -540,6 +580,11 @@ impl Talk {
         self.answer.store(answer, SeqCst);
         *self.last.lock() = (client, Instant::now());
         self.said.notify_one();
+    }
+
+    /// The client's next command isn't passed on: this is the last step, and the one before was answered.
+    fn is_over(&self) -> bool {
+        self.ends.load(SeqCst) && !self.last.lock().0
     }
 
     /// Returns when an answer is awaited from a node that has been gone for `long`: it is paused, or its
@@ -576,14 +621,16 @@ impl Talk {
     async fn rests(&self, silent: Duration, spread: Duration, look: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
-            let waits = waits || client.heard() == Heard::Waiting || client.has_unread();
+            // (What isn't passed on any more isn't waited for either.)
+            let unread = || client.has_unread() && !self.is_over();
+            let waits = waits || client.heard() == Heard::Waiting || unread();
             let silent = if self.answer.load(SeqCst) > LONG { silent.max(QUIET[0]) } else { silent };
             if waits || since.elapsed() < silent {
                 tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
-            if self.last.lock().1 == since && client.heard() != Heard::Waiting && !client.has_unread() {
+            if self.last.lock().1 == since && client.heard() != Heard::Waiting && !unread() {
                 return;
             }
         }
@@ -597,12 +644,15 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_owner, mut to_owner) = tokio::io::split(owner);
     let asks = async {
-        let _ = carry(&mut from_client, &mut to_owner, |n| talk.says(true, n)).await;
+        let _ = carry(&mut from_client, &mut to_owner, |n| !talk.is_over() && { talk.says(true, n); true }).await;
+        if talk.is_over() {
+            return std::future::pending::<()>().await;
+        }
         let _ = to_owner.shutdown().await;
         std::future::pending::<()>().await
     };
     tokio::select! {
-        r = carry(&mut from_owner, &mut to_client, |n| talk.says(false, n)) => {
+        r = carry(&mut from_owner, &mut to_client, |n| { talk.says(false, n); true }) => {
             if let Err(e) = r {
                 tracing::debug!(error = %e, "mysql: a connection to another node ended");
             }
@@ -612,15 +662,17 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
     }
 }
 
-/// Everything from `from` to `to`, until its end. `some`: so many bytes came.
-async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn(usize)) -> std::io::Result<()> {
+/// Everything from `from` to `to`, until its end. `some`: so many bytes came. If it answers `false` they and what follows go nowhere.
+async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn(usize) -> bool) -> std::io::Result<()> {
     let mut buf = vec![0; 8 << 10];
     loop {
         let n = from.read(&mut buf).await?;
         if n == 0 {
             return Ok(());
         }
-        some(n);
+        if !some(n) {
+            return Ok(());
+        }
         to.write_all(&buf[..n]).await?;
         to.flush().await?;
     }
@@ -628,7 +680,8 @@ async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + 
 
 impl Member {
     /// Give a connection to `node`, whose answer it is then to serve it. An error: it didn't take it.
-    async fn hand_over(&self, resume: &Resume, node: &str, hops: u8) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
+    /// The same once it's [`too_late`]. Nothing of it runs there then.
+    async fn hand_over(&self, resume: &Resume, node: &str, hops: u8, last: &CancellationToken) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
         let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, login: None, hops };
         let offered = async {
             let mut owner = splice::connect(node, &self.signer, &hop).await?;
@@ -637,6 +690,9 @@ impl Member {
             Ok::<_, std::io::Error>(owner)
         };
         let mut owner = tokio::time::timeout(Duration::from_secs(10), offered).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if too_late(resume, last) {
+            return Err(std::io::Error::other("this node is about to go"));
+        }
         give(&mut owner).await;
         Ok(owner)
     }
@@ -711,6 +767,32 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), talk.rests(ms, Duration::ZERO, ms, &link)).await.expect("nobody waits");
             assert!(began.elapsed() >= least, "{parts} parts: {:?}", began.elapsed());
         }
+    }
+
+    /// Near the end of a stopping node's time: what was asked is answered, and what is asked after that goes nowhere.
+    #[tokio::test]
+    async fn nothing_new_is_passed_on_at_the_end() {
+        let ((mut client, a), (b, mut owner)) = (tokio::io::duplex(1 << 10), tokio::io::duplex(1 << 10));
+        let talk = Arc::new(Talk::new());
+        let (carried, link) = (talk.clone(), Link::new(|| Heard::All, || false, || true));
+        let carried = tokio::spawn(async move { between(a, b, &carried).await });
+        let mut got = [0; 4];
+        client.write_all(b"ask1").await.unwrap();
+        owner.read_exact(&mut got).await.unwrap();
+        talk.ends.store(true, SeqCst);
+        // In the middle of a command: the rest of it still goes on.
+        client.write_all(b"more").await.unwrap();
+        owner.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"more");
+        let ms = Duration::from_millis;
+        assert!(tokio::time::timeout(ms(100), talk.rests(ms(20), Duration::ZERO, ms(1), &link)).await.is_err(), "it waits for its answer");
+        owner.write_all(b"done").await.unwrap();
+        client.read_exact(&mut got).await.unwrap();
+        client.write_all(b"ask2").await.unwrap();
+        // (Though something of the client's may be here unread.)
+        tokio::time::timeout(ms(1000), talk.rests(ms(20), Duration::ZERO, ms(1), &link)).await.expect("nobody waits");
+        assert!(tokio::time::timeout(ms(50), owner.read_exact(&mut got)).await.is_err(), "it was passed on");
+        carried.abort();
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an

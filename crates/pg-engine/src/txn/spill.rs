@@ -267,6 +267,15 @@ impl Runs {
         self.add_fresh_run(run)
     }
 
+    /// `write_fresh` of one table's rows: the same file, each row put into it as it is (`FreshRun::push_row`).
+    pub fn write_rows<'a>(&mut self, rows: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, cid: u32, ts: u64) -> Result<()> {
+        let mut run = self.fresh_run(cid, ts, false)?;
+        for (k, v) in rows {
+            run.push_row(k, v)?;
+        }
+        self.add_fresh_run(run)
+    }
+
     /// `write_fresh`'s run, its writes given one at a time (`FreshRun::push`), then added
     /// (`add_fresh_run`): for writes that aren't all in memory at once (a parallel index
     /// build's spilled runs merged).

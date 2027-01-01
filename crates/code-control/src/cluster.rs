@@ -106,7 +106,7 @@ pub(crate) fn join(code: &Arc<Code>, db: code_sql::Db, cfg: ClusterConfig) -> an
         Ok(Cluster::join(backend, cfg)?)
     };
     let cluster = match rt.runtime_flavor() {
-        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(join)?,
+        tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(join)?,
         _ => join()?,
     };
     let ownership = cluster.subscribe_ownership();
@@ -751,11 +751,11 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(grace) = grace else {
-                let fetches = req.uri().path().ends_with("/git-upload-pack");
+                let sends = req.uri().path().ends_with("/git-upload-pack") || sends_files(req.method(), req.uri().path());
                 let guard = keep(guard);
-                if fetches {
-                    // A planned pack may take minutes to send, and needs its repo no more: that may move meanwhile, and a node
-                    // that stops stays for the packs it's still sending.
+                if sends {
+                    // A planned pack, or a file that's read, may take minutes to send, and needs its repo no more: that may move
+                    // meanwhile, and a node that stops stays for what it's still sending.
                     let kept = guard.clone();
                     let planned = move || {
                         let mut kept = kept.lock();
@@ -863,6 +863,11 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 /// A request's guard, and what is left of it once its key may move while its answer is sent ([`Guard::let_go`]).
 type Kept = Arc<Mutex<(Option<Guard>, Option<Stay>)>>;
 
+/// A file, or a folder's list: its handler says when it needs the repo no more.
+fn sends_files(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET && path.strip_prefix("/v1/code/repos/").is_some_and(|p| p.split('/').nth(2).is_some_and(|what| matches!(what, "blob" | "tree")))
+}
+
 fn keep(guard: Guard) -> Kept {
     Arc::new(Mutex::new((Some(guard), None)))
 }
@@ -923,6 +928,11 @@ pub(crate) fn internal_routes(code: Arc<Code>, cluster: Arc<Cluster>) -> Router 
     // A bot's turn lowered from another node (whatever this node's switch: a turn may still run in
     // full access, `bots::lower::active`).
     let r = r.route("/internal/code/repos/{id}/lower", post(internal_lower));
+    // A model gateway shared with an org: its keys, where its machine's link is, and the org's
+    // machines, where theirs are (`agents::gateway_share`).
+    let r = r
+        .route("/internal/code/repos/{id}/gateway", post(internal_gateway))
+        .route("/internal/code/repos/{id}/gateway_share", post(internal_gateway_share));
     r.layer(axum::extract::DefaultBodyLimit::max(32 << 20))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
         .with_state(code)
@@ -952,6 +962,14 @@ async fn internal_search(State(code): State<Arc<Code>>, Path(id): Path<String>, 
 
 async fn internal_lower(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
     internal(code, id, "lower", req).await
+}
+
+async fn internal_gateway(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "gateway", req).await
+}
+
+async fn internal_gateway_share(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "gateway_share", req).await
 }
 
 /// An internal request, on the repo's owner.
@@ -985,6 +1003,16 @@ async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, re
                 return Error::Invalid("machine and turn".into()).into_response();
             };
             if crate::bots::lower::lower_here(&code, machine, turn).await { StatusCode::NO_CONTENT.into_response() } else { StatusCode::BAD_GATEWAY.into_response() }
+        }
+        "gateway" => match crate::agents::gateway_share::asked(code.clone(), repo_id.clone(), body.to_vec()).await {
+            Ok(reply) => axum::Json(reply).into_response(),
+            Err(e) => e.into_response(),
+        },
+        "gateway_share" => {
+            if let Some(org) = repo_id.strip_prefix(AGENTS_KEY) {
+                tokio::spawn(crate::agents::gateway_share::settle(code.clone(), org.to_string()));
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         "github" => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

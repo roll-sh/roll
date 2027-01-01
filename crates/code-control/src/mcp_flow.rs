@@ -34,7 +34,7 @@ use crate::{Caller, Code, FlowPolicy};
 use axum::extract::{Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use code_sql::{Conn, OptionalExtension, params};
 use roll_auth::scope::Action;
 use serde_json::Value;
@@ -390,7 +390,20 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
             Err(e) => tracing::warn!(error = %e, "reading a token's flow guard marks"),
         }
     }
-    let marks = marks.live(crate::db::now_ms());
+    let mut marks = marks.live(crate::db::now_ms());
+    // A bot's turn holds what it read from outside for as long as its conversation goes on, so what it makes or asks for has it too,
+    // however long ago that was, and however it read it (`crate::bots::outside`).
+    if marks.untrusted.as_ref().is_none_or(|(_, what)| what == crate::bots::outside::CONVERSATION) {
+        let (token, grant) = (crate::credential(req.headers()).map(|t| crate::hash_token(&t)), roll_auth::Grant::on(req.extensions()).filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string()));
+        match code.db.sql().read(|c| crate::bots::outside::noted(c, token.as_deref(), grant.as_deref())) {
+            Ok(None) => {}
+            Ok(Some(what)) => marks.untrusted = Some((crate::db::now_ms(), what)),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading what a turn read from outside");
+                return crate::Error::Unavailable("roll couldn't read what this may be based on just now: try again".into()).into_response();
+            }
+        }
+    }
     if marks.is_empty() {
         return next.run(req).await;
     }
@@ -466,6 +479,10 @@ pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()
 }
 
 fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
+    // (A running turn has it from here on; one that's still to start, as it does.)
+    if let Some((_, what)) = &m.untrusted {
+        crate::bots::outside::note(c, id, what)?;
+    }
     m.add_to(c, Table::Handed, id)?;
     for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [id], |r| r.get::<_, String>(0))? {
         m.add_to(c, Table::Token, &hash)?;
@@ -645,18 +662,21 @@ pub(crate) fn keeps_untrusted(code: &Code, id: &str) -> code_sql::Result<bool> {
 /// `untrusted` when the turn's prompt holds outside text (`untrusted`: what), `private` when it
 /// holds data that isn't public (`private`: what); what requests that started or messaged it
 /// handed it ([`hand`]); and, when it goes on from earlier turns of its session (`inherits`: their
-/// conversation is in its context), the marks of their tokens. Each lasts the rest of its hour.
-pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, untrusted: Option<&str>, private: Option<&str>, inherits: bool) -> crate::Result<()> {
+/// conversation is in its context, but for turns up to this `seq`), the marks of their tokens. Each lasts the rest of its hour.
+pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, untrusted: Option<&str>, private: Option<&str>, inherits: Option<i64>) -> crate::Result<()> {
     let now = crate::db::now_ms();
     let hash = crate::hash_token(token);
     code.db.sql().write(|c| {
         let mut m = Marks::read(c, Table::Handed, turn)?;
         // What it keeps for good (its routine's), as of its own start.
         m.merge(&Kept::read(c, turn)?.at(now));
-        if inherits {
+        if let Some((_, what)) = &m.untrusted {
+            crate::bots::outside::note(c, turn, what)?;
+        }
+        if let Some(since) = inherits {
             let earlier = c.query(
-                "SELECT o.hash FROM owner_tokens o JOIN bot_turns e ON e.id = o.turn_id WHERE e.session_id = ? AND e.id <> ?",
-                params![session, turn],
+                "SELECT o.hash FROM owner_tokens o JOIN bot_turns e ON e.id = o.turn_id WHERE e.session_id = ? AND e.id <> ? AND e.seq > ?",
+                params![session, turn, since],
                 |r| r.get::<_, String>(0),
             )?;
             for h in earlier {
@@ -667,8 +687,9 @@ pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, un
         // Outside text it starts with holds it for good (`bot_turns.untrusted`), not only for its
         // token's hour: nothing raises it later (`bots::lower::may_raise`), and a turn going on from
         // it inherits it, full access on or off.
-        if m.untrusted.is_some() {
+        if let Some((_, what)) = &m.untrusted {
             c.execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn])?;
+            crate::bots::outside::note(c, turn, what)?;
         }
         m.clone().live(now).add_to(c, Table::Token, &hash)?;
         Ok::<_, crate::Error>(())
@@ -1048,7 +1069,13 @@ impl Guard {
         // A bot's turn that read outside text holds it for good, every time it does (not only when
         // its token's mark is due): nothing later gives it full_access (`bots::lower::may_raise`).
         if self.brings_outside(result, lockdown) {
-            self.code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = (SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL)", [self.token.as_str()])?;
+            let what = format!("{}, {}", self.tool, if TRANSCRIPTS.contains(&self.tool.as_str()) { "data from the user's systems" } else { "text by someone outside" });
+            self.code.db.sql().write(|c| {
+                let turn: Option<String> = c.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
+                let Some(turn) = turn else { return Ok(()) };
+                c.execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn.as_str()])?;
+                crate::bots::outside::note(c, &turn, &what)
+            })?;
         }
         let now = crate::db::now_ms();
         // A mark is written the first time, then at most once a minute.

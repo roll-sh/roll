@@ -30,7 +30,7 @@ impl IntoResponse for ControlError {
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
             ControlError::Conflict(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
-            ControlError::Internal(e) if code_sql::unavailable(e) => StatusCode::SERVICE_UNAVAILABLE,
+            ControlError::Internal(e) if code_sql::unavailable(e) || e.is::<nosql_storage::Passing>() => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "nosql control API error");
                 StatusCode::INTERNAL_SERVER_ERROR

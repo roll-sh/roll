@@ -3,7 +3,7 @@
 //! loses one, so everything it touches is its own; several nodes on one store (tests) behave as
 //! on Postgres, with the process's monotonic clock as the shared clock.
 
-use super::{Backend, Confirmed, Holder, Member, Registration, Timing, next_epoch, wall_ms};
+use super::{Backend, Confirmed, Holder, LeaseState, Member, Registration, Timing, next_epoch, wall_ms};
 use crate::{Error, Node, Result, clock};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -296,5 +296,10 @@ impl Backend for Memory {
 
     fn holder(&self, key: &str) -> Result<Option<(String, i64)>> {
         Ok(self.store.0.lock().leases.get(key).map(|l| (l.node.clone(), l.epoch)))
+    }
+
+    fn state(&self, key: &str) -> Result<Option<LeaseState>> {
+        let now = clock::now();
+        Ok(self.store.0.lock().leases.get(key).map(|l| LeaseState { node: l.node.clone(), epoch: l.epoch, runs: l.expires_at > now }))
     }
 }

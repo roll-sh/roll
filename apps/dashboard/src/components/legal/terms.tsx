@@ -146,7 +146,7 @@ const SECTIONS: Section[] = [
         <List
           items={[
             ["Price.", "Each plan's price, what it includes and the rates for more are shown before you buy. Prices are in US dollars and don't include VAT or similar taxes. Where we have to charge tax, we add it and show it before you pay."],
-            ["Renewal.", "A plan is paid a month in advance, by card, through Stripe. It renews every month until you cancel."],
+            ["Renewal.", "A plan is paid a month in advance, through Stripe, by card or another way it offers you at checkout. It renews every month until you cancel."],
             ["Usage.", "The plan's price comes back as included usage. It doesn't roll over. Usage above it is charged at the listed rates, up to your spend cap. At the cap, paid usage stops until you raise it or a new month starts."],
             ["Cancelling.", "Cancel any time from your billing page. The plan runs to the end of the month you've paid for, and isn't charged again."],
             ["Refunds.", "We don't refund a month that has started, or included usage you didn't use, except where the law or these terms say we must."],
@@ -294,5 +294,5 @@ const SECTIONS: Section[] = [
 ];
 
 export function Terms() {
-  return <LegalPage slug="terms" title="Terms of service" lede="What you and roll agree to when you use it." updated="22 December 2026" sections={SECTIONS} />;
+  return <LegalPage slug="terms" title="Terms of service" lede="What you and roll agree to when you use it." updated="1 January 2027" sections={SECTIONS} />;
 }

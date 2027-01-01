@@ -294,6 +294,12 @@ async fn remember(
         if n >= MEMORY_ENTRIES {
             return Err(Error::Coded(429, "memory_full", format!("@{} keeps at most {MEMORY_ENTRIES} memories: forget some first.", bot.handle)));
         }
+        // (As its turn is now: it may have been marked since it was read above, `lower::switch_seen`.)
+        let untrusted = untrusted
+            || match source["turn"].as_str() {
+                Some(turn) => c.query_row("SELECT 1 FROM bot_turns WHERE id = ? AND untrusted = 0", [turn], |_| Ok(())).optional()?.is_none(),
+                None => false,
+            };
         let t = now();
         c.execute(
             "INSERT INTO bot_memory (id, bot_id, repo_id, text, private, source, created_at, updated_at, edited_by, untrusted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
@@ -428,13 +434,26 @@ pub(crate) fn load(code: &Code, bot_id: &str, repo: Option<&RepoRow>, budget: us
 /// Inside a write at startup (`bot_memory_turns_fenced`): notes turns wrote before turns knew what
 /// they held are untrusted, and the owner-wide ones become their turn's repo's.
 pub(crate) fn fence_old_turns(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
-    let rows: Vec<(String, String)> = c.query("SELECT id, source FROM bot_memory", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    fence_turns(c, None)
+}
+
+/// The same of all that turns wrote, or since a time (in seconds) and of turns that hold outside
+/// text, but for what an admin confirmed (`lower::switch_seen`).
+pub(crate) fn fence_turns(c: &code_sql::Conn<'_>, since: Option<i64>) -> code_sql::Result<()> {
+    let row = |r: &code_sql::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+    let rows: Vec<(String, String)> = match since {
+        None => c.query("SELECT id, source FROM bot_memory", (), row)?,
+        Some(at) => c.query("SELECT id, source FROM bot_memory WHERE untrusted = 0 AND confirmed_by IS NULL AND created_at >= ?", [at], row)?,
+    };
     for (id, source) in rows {
         let source = parse_json(&source, json!({}));
         if source["kind"] != "turn" {
             continue;
         }
         let turn = source["turn"].as_str().unwrap_or_default();
+        if since.is_some() && c.query_row("SELECT 1 FROM bot_turns WHERE id = ? AND COALESCE(untrusted, 0) = 0", [turn], |_| Ok(())).optional()?.is_some() {
+            continue;
+        }
         let repo: Option<String> =
             c.query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?", [turn], |r| r.get(0)).optional()?.flatten();
         c.execute("UPDATE bot_memory SET untrusted = 1, repo_id = COALESCE(repo_id, ?) WHERE id = ?", params![repo, id])?;

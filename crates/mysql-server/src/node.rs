@@ -6,6 +6,7 @@ use crate::peers::{Budgets, ByDatabase, Why, shrink};
 use crate::resume::{Rest, Resume};
 use crate::scratch::{BLOCK, Scratch};
 use crate::socket::Socket;
+use crate::together::{MOST, Together};
 use budget::cores::Cores;
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
@@ -24,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 /// A move that holds clients up for longer is in the node's log.
 const A_PAUSE: Duration = Duration::from_millis(100);
+/// So often one that waits looks whether its database is another node's by now: nobody tells that.
+const LOOK_AFTER: Duration = Duration::from_millis(100);
 
 pub struct Config {
     /// What clients are told; many decide by it what they may ask.
@@ -51,9 +54,6 @@ pub struct Config {
     pub max_handshakes: usize,
     /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
     pub max_handshakes_each: usize,
-    /// How many users may be looked up at a time for sessions that wake: as many as the catalog has connections, but for one. Clients
-    /// that log in have one lookup at a time, all together.
-    pub lookups: usize,
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops. (A move keeps the database's other clients waiting for a third of it at most.)
     pub grace: Duration,
@@ -95,7 +95,6 @@ impl Default for Config {
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
             max_handshakes_each: 64,
-            lookups: 1,
             grace: Duration::from_secs(10),
             idle_grace: Duration::from_secs(3),
             spread: Duration::from_secs(2),
@@ -135,7 +134,7 @@ pub(crate) struct Account {
 impl Known {
     /// Whom a client from this address logs in as. `None`: nobody, which a client is told as if its
     /// password were wrong.
-    pub(crate) fn account(self, from: IpAddr, tls: bool) -> Option<Account> {
+    pub(crate) fn account(&self, from: IpAddr, tls: bool) -> Option<Account> {
         let l = LoginRecord::choose(&self.logins, from)?;
         let Verifier::Is(verifier) = l.verifier else { return None };
         if l.locked || l.require_tls && !tls {
@@ -153,6 +152,17 @@ pub trait Catalog: Send + Sync + 'static {
     /// never cached.
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>>;
 
+    /// The same of several, each a database and a user, in their order: all who wait are asked for together.
+    fn lookups<'a>(&'a self, of: Vec<(String, String)>) -> BoxFuture<'a, anyhow::Result<Vec<Known>>> {
+        Box::pin(async move {
+            let mut all = Vec::with_capacity(of.len());
+            for (db, user) in &of {
+                all.push(self.lookup(db, user).await?);
+            }
+            Ok(all)
+        })
+    }
+
     /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`: it is
     /// its own. Asked once a password was right: a stranger costs no more than [`Catalog::lookup`].
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<Who>>;
@@ -163,6 +173,11 @@ pub trait Catalog: Send + Sync + 'static {
 pub trait Owner: Send + Sync + 'static {
     /// Hold `db` on this node for as long as the tenure lives, waiting out a move in progress.
     fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>>;
+
+    /// Whether another node has `db`, or is to, as far as this one knows without asking anybody. [`Owner::claim`] says it for sure.
+    fn is_elsewhere(&self, _db: &str) -> bool {
+        false
+    }
 }
 
 /// Why a database isn't served here.
@@ -337,17 +352,46 @@ pub struct Node<E: Engine> {
     owner: OnceLock<Arc<dyn Owner>>,
     loaded: Mutex<HashMap<String, Arc<Slot<E>>>>,
     pub(crate) peers: Arc<ByDatabase>,
-    pub(crate) logins: Logins,
+    pub(crate) logins: Arc<Logins>,
+    /// Users that are looked up: for those whose password nobody has checked yet, and for sessions that wake. Two lines, so that
+    /// the second never stand behind the first.
+    pub(crate) strangers: Arc<Together<(String, String), Known>>,
+    pub(crate) customers: Arc<Together<(String, String), Known>>,
+    /// Who pays for the database of a session that wakes.
+    pub(crate) payers: Arc<Together<String, Option<Who>>>,
     /// Cursors' rows.
     pub(crate) disk: Arc<Scratch>,
     /// The node is stopping.
     pub(crate) stopping: CancellationToken,
+    /// Says which commands were slow.
+    pub(crate) slow: crate::told::Slow,
 }
 
 impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
+        let users = || {
+            let catalog = catalog.clone();
+            move |of| -> BoxFuture<'static, anyhow::Result<Vec<Known>>> {
+                let catalog = catalog.clone();
+                Box::pin(async move { catalog.lookups(of).await })
+            }
+        };
+        let pays = catalog.clone();
         Arc::new(Node {
-            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each).with_lookups(cfg.lookups),
+            logins: Arc::new(Logins::new(cfg.max_handshakes, cfg.max_handshakes_each)),
+            strangers: Together::new(MOST, |q| &q.0, users()),
+            customers: Together::new(MOST, |q| &q.0, users()),
+            // (One at a time: that can't be asked about several, and nobody is to wait for the others' answers.)
+            payers: Together::new(1, |db: &String| db, move |of| {
+                let pays = pays.clone();
+                Box::pin(async move {
+                    let mut all = Vec::with_capacity(of.len());
+                    for db in &of {
+                        all.push(pays.payer(db).await);
+                    }
+                    Ok(all)
+                })
+            }),
             disk: Arc::new(Scratch::new(cfg.scratch.clone())),
             peers: Arc::new(ByDatabase::new(Budgets {
                 memory: cfg.memory.clone(),
@@ -361,6 +405,7 @@ impl<E: Engine> Node<E> {
             owner: OnceLock::new(),
             loaded: Mutex::default(),
             stopping: CancellationToken::new(),
+            slow: Default::default(),
         })
     }
 
@@ -382,7 +427,8 @@ impl<E: Engine> Node<E> {
                 State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
                     let lease = self.lease(&slot, db, round, tenure.as_ref());
                     drop(state);
-                    if self.engine.is_current(id, &lease.db).await {
+                    let Some(current) = self.still_current(id, &lease).await else { continue };
+                    if current {
                         return Ok(lease);
                     }
                     // On a task of its own too: it isn't left half closed.
@@ -416,6 +462,88 @@ impl<E: Engine> Node<E> {
                         Ok(Err(e)) => return Err(e),
                         Err(e) => return Err(OpenError::Failed(e.into())),
                     }
+                }
+            }
+        }
+    }
+
+    /// Whether what is open is still the database. `None`: it's to leave this node meanwhile, which doesn't wait for the answer.
+    async fn still_current(&self, id: &str, lease: &Lease<E>) -> Option<bool> {
+        tokio::select! {
+            biased;
+            current = self.engine.is_current(id, &lease.db) => Some(current),
+            () = lease.leaving() => None,
+        }
+    }
+
+    /// What the database's stay here is told when it's to end, if it's open.
+    fn round(&self, id: &str) -> Option<Arc<Round>> {
+        let slot = self.loaded.lock().get(id).cloned()?;
+        // (One that is being loaded or closed can't be looked at now.)
+        match &*slot.state.try_lock().ok()? {
+            State::Open { round, .. } => Some(round.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the database is on its way to another node, or has gone there, as far as this one knows without asking anybody.
+    pub(crate) fn leaves(&self, id: &str) -> bool {
+        self.stopping.is_cancelled() || self.round(id).is_some_and(|r| r.leaving.is_cancelled()) || self.owner.get().is_some_and(|o| o.is_elsewhere(id))
+    }
+
+    /// Resolves once it [`Node::leaves`].
+    pub(crate) async fn left(&self, id: &str) {
+        while !self.leaves(id) {
+            let told = async {
+                match self.round(id) {
+                    Some(round) => round.leaving.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            // (Nobody tells that it's elsewhere, nor that it was opened here meanwhile.)
+            tokio::select! {
+                () = told => {}
+                () = self.stopping.cancelled() => {}
+                () = tokio::time::sleep(LOOK_AFTER) => {}
+            }
+        }
+    }
+
+    /// [`Node::open`] for whoever hasn't been looked up yet, of a database that [`Node::leaves`]: where it is now, or that it goes on
+    /// here. It loads nothing. `None`: it's this node's after all, and not open. To be looked up first, as always.
+    pub(crate) async fn follow(self: &Arc<Self>, id: &str) -> Result<Option<Lease<E>>, OpenError> {
+        loop {
+            let stopping = self.stopping.is_cancelled();
+            let slot = self.loaded.lock().get(id).cloned();
+            let Some(slot) = slot else {
+                let Some(owner) = self.owner.get() else { return if stopping { Err(OpenError::Moving) } else { Ok(None) } };
+                return match owner.claim(id).await {
+                    Err(Refused::Elsewhere(node)) => Err(OpenError::Elsewhere(node)),
+                    Err(Refused::Moving) => Err(OpenError::Moving),
+                    Ok(_) if stopping => Err(OpenError::Moving),
+                    Ok(_) => Ok(None),
+                };
+            };
+            let state = slot.state.lock().await;
+            match &*state {
+                State::Open { round, .. } if !round.leaving.is_cancelled() && stopping => return Err(OpenError::Moving),
+                State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
+                    let lease = self.lease(&slot, db, round, tenure.as_ref());
+                    drop(state);
+                    let Some(current) = self.still_current(id, &lease).await else { continue };
+                    // (If it isn't, whoever opens it next sees to that.)
+                    return Ok(current.then_some(lease));
+                }
+                // Moving away: gone in a moment, or it goes on here for a while.
+                State::Open { .. } => {
+                    drop(state);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // Somebody else loads it.
+                State::New if !stopping => return Ok(None),
+                State::New | State::Over => {
+                    drop(state);
+                    self.forget(&slot);
                 }
             }
         }

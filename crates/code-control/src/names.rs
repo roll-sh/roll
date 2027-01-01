@@ -11,11 +11,11 @@ pub const RESERVED: &[&str] = &[
     // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
     "packages", "v2",
     // Web conventions.
-    "api", "robots.txt", "sitemap.xml", "manifest.json", "manifest.webmanifest", ".well-known", "opengraph-image",
+    "api", "robots.txt", "sitemap.xml", "llms.txt", "apple-touch-icon.png", "manifest.json", "manifest.webmanifest", ".well-known", "opengraph-image",
     "twitter-image", "apple-icon", "static", "assets", "public",
     // Product and marketing pages.
     "about", "blog", "brand", "careers", "changelog", "community", "contact", "customers", "docs", "download", "enterprise",
-    "explore", "features", "feed", "help", "jobs", "legal", "pricing", "privacy", "products", "security", "status", "support", "terms",
+    "explore", "features", "feed", "help", "jobs", "legal", "compare", "alternatives", "tools", "pricing", "privacy", "products", "security", "status", "support", "terms",
     "trust",
     // Accounts and auth.
     "account", "admin", "auth", "billing", "callback", "join", "login", "logout", "new", "oauth", "settings", "signin",

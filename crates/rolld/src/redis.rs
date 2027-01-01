@@ -50,6 +50,9 @@ impl Redis {
             rcfg.domain = Some(args.edge.hostnames().product_domain("redis"));
             rcfg.region = args.edge.region.clone();
         }
+        rcfg.keys = args.deployment_key().cloned();
+        // An eighth of the machine: request bodies have a quarter, and databases what they take.
+        rcfg.copies_mb = crate::supervise::total_memory_mb().unwrap_or(16 << 10) as usize / 8;
         rcfg.public_only = (clustered || args.edge.enabled) && !args.redis_allow_private;
         let tls = match (&args.redis_tls_cert, &args.redis_tls_key) {
             (Some(c), Some(k)) => Some(redis_server::net::tls_acceptor(&std::fs::read(c)?, &std::fs::read(k)?)?),

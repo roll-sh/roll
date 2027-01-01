@@ -1,0 +1,29 @@
+# Everything public is there to be read, by search engines and AI assistants too: to find it, to
+# answer with it and to learn from it. The crawlers of assistants are named so that nobody has to guess.
+User-agent: *
+User-agent: GPTBot
+User-agent: OAI-SearchBot
+User-agent: ChatGPT-User
+User-agent: ClaudeBot
+User-agent: Claude-SearchBot
+User-agent: Claude-User
+User-agent: PerplexityBot
+User-agent: Perplexity-User
+User-agent: Google-Extended
+User-agent: Applebot-Extended
+User-agent: Bingbot
+User-agent: DuckAssistBot
+User-agent: MistralAI-User
+User-agent: Meta-ExternalAgent
+User-agent: Amazonbot
+User-agent: CCBot
+Content-Signal: search=yes, ai-input=yes, ai-train=yes
+Disallow: /dashboard/
+Disallow: /oauth/
+Disallow: /request/
+
+Sitemap: https://roll.sh/sitemap.xml
+
+# roll in a page, for an assistant: https://roll.sh/llms.txt
+# Every page in one file: https://roll.sh/llms-full.txt
+# For an agent that sets somebody up: https://roll.sh/SKILL.md

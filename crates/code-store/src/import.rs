@@ -17,6 +17,7 @@ use code_sql::{OptionalExtension, ValueRef, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ImportReport {
@@ -38,11 +39,29 @@ const CHUNK_BYTES: usize = 128 << 20;
 const MAX_CHANGES: usize = 6_000_000;
 const MAX_CHANGES_PER_COMMIT: usize = 2000;
 
+/// So long an import computes before it gives way.
+const PIECE: Duration = Duration::from_millis(5);
+
+/// Lets whoever drives an import look up between two pieces of its work: others get their turn, and it ends here if nobody waits for
+/// it any more. So it's only asked where what's written is complete in itself.
+struct Pieces(Instant);
+
+impl Pieces {
+    async fn next(&mut self) {
+        if self.0.elapsed() > PIECE {
+            tokio::task::yield_now().await;
+            self.0 = Instant::now();
+        }
+    }
+}
+
 impl Store {
     /// Import raw git objects. Blobs and trees may come in any order. Commits may arrive in any
     /// order, but their parents must be in this call or already imported, and their trees and
     /// blobs too. Already-known objects are skipped, so imports can be resumed or chunked:
     /// blobs and trees first, then commits.
+    ///
+    /// That's hashing, parsing and comparing for as long as there are objects: never on one of the runtime's own threads.
     pub async fn import_git(&self, repo: &str, objects: Vec<(Kind, Bytes)>) -> anyhow::Result<ImportReport> {
         self.check_repo(repo)?;
         let mut report = ImportReport::default();
@@ -50,7 +69,9 @@ impl Store {
         let mut trees = Vec::new();
         let mut commits: HashMap<Oid, Bytes> = HashMap::new();
         let mut tags = Vec::new();
+        let mut pieces = Pieces(Instant::now());
         for (kind, data) in objects {
+            pieces.next().await;
             let oid = Oid::hash_object(kind.as_str(), &data);
             match kind {
                 Kind::Blob => blobs.push((oid, data)),
@@ -73,6 +94,7 @@ impl Store {
         report.trees = trees.len();
         report.tags = tags.len();
         for (_, data) in &trees {
+            pieces.next().await;
             git::parse_tree(data)?;
         }
         let mut steps = crate::db::Steps::default();
@@ -89,6 +111,7 @@ impl Store {
         // Commits, parents first.
         let mut parsed: HashMap<Oid, git::CommitParts> = HashMap::new();
         for (oid, data) in &commits {
+            pieces.next().await;
             if self.changeset_of_git(repo, oid)?.is_some() {
                 continue;
             }
@@ -102,6 +125,7 @@ impl Store {
         let (mut held, mut changed) = (0, 0);
         let most = MAX_CHANGES + MAX_CHANGES_PER_COMMIT * parsed.len();
         for oid in order {
+            pieces.next().await;
             let parts = &parsed[&oid];
             let raw = commits[&oid].clone();
             let mut parents = Vec::with_capacity(parts.parents.len());

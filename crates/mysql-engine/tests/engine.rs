@@ -1059,6 +1059,137 @@ async fn long_lists_find_what_short_ones_do() {
     }
 }
 
+/// The values of a DISTINCT and the rows of a window that are more than a statement may keep in memory: the answers are those of
+/// one that may keep them all.
+#[tokio::test]
+async fn distinct_values_and_windows_need_no_more_memory_than_there_is() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (64 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, r DOUBLE, s VARCHAR(60) COLLATE utf8mb4_0900_ai_ci, at TIMESTAMP)").await;
+        c.run("SET cte_max_recursion_depth = 20000, time_zone = '+00:00', group_concat_max_len = 15000").await;
+        // (The hours in which the clocks of Berlin go back are in it.)
+        let rows = "WITH RECURSIVE q AS (SELECT 0 n UNION ALL SELECT n + 1 FROM q WHERE n < 5999) SELECT n, n % 5, IF(n % 40 = 0, NULL, n * 7919 % 4500), n * 7919 % 4501 / 7, \
+                    CONCAT(IF(n % 3, 'someone.', 'SomeOne.'), n * 31 % 4999, '@example.com'), TIMESTAMP '2024-10-26 00:00:00' + INTERVAL n * 20 SECOND FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 6000");
+        c.run("SET time_zone = 'Europe/Berlin'").await;
+    }
+    let windows = |over: &str, of: &str| format!("SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS(',', id, {}))), MAX(a), MAX(b) FROM (SELECT id, {of} FROM t WINDOW w AS ({over})) x", if of.contains(" c") { "a, b, c" } else { "a, b" });
+    let mut asked: Vec<String> = [
+        "SELECT COUNT(DISTINCT s), COUNT(DISTINCT id), COUNT(DISTINCT n, g), SUM(DISTINCT n), AVG(DISTINCT n), SUM(DISTINCT r), COUNT(*) FROM t",
+        "SELECT g, COUNT(DISTINCT s), SUM(DISTINCT n), COUNT(n), MAX(DISTINCT s) FROM t GROUP BY g ORDER BY g",
+        "SELECT g, id % 3 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY g, k WITH ROLLUP",
+        "SELECT id % 2000 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY k ORDER BY k",
+        "SELECT MD5(GROUP_CONCAT(DISTINCT s)), MD5(GROUP_CONCAT(DISTINCT s, g ORDER BY n DESC, id SEPARATOR '')), MD5(GROUP_CONCAT(s ORDER BY n, id)), MD5(GROUP_CONCAT(DISTINCT n)) FROM t",
+        "SELECT g, MD5(GROUP_CONCAT(DISTINCT LEFT(s, 12))) FROM t GROUP BY g ORDER BY g; SHOW WARNINGS",
+        // (Each group has fewer rows than it looks at by itself.)
+        "SET group_concat_max_len = 200; SELECT id % 20 k, MD5(GROUP_CONCAT(s ORDER BY n DESC, id)), MD5(GROUP_CONCAT(DISTINCT s, n ORDER BY s, id)), COUNT(*) FROM t GROUP BY k ORDER BY k",
+    ].map(str::to_string).into();
+    for (over, of) in [
+        ("ORDER BY id", "SUM(n) OVER w a, AVG(r) OVER w b, MIN(s) OVER w c"),
+        ("ORDER BY n", "SUM(id) OVER w a, COUNT(n) OVER w b, LAST_VALUE(n) OVER w c"),
+        ("ORDER BY n DESC", "RANK() OVER w a, DENSE_RANK() OVER w b, CUME_DIST() OVER w c"),
+        ("ORDER BY id", "ROW_NUMBER() OVER w a, NTILE(7) OVER w b, PERCENT_RANK() OVER w c"),
+        ("ORDER BY id", "LAG(s, 3, 'none') OVER w a, LEAD(n, 2500) OVER w b, NTH_VALUE(s, 9) OVER w c"),
+        ("", "SUM(n) OVER w a, COUNT(*) OVER w b, MAX(s) OVER w c"),
+        ("PARTITION BY id < 4500", "SUM(n) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(g) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING", "SUM(n) OVER w a, MIN(s) OVER w b, FIRST_VALUE(n) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING", "SUM(n) OVER w a, COUNT(*) OVER w b, LAST_VALUE(s) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 4 PRECEDING", "SUM(n) OVER w a, COUNT(*) OVER w b"),
+        ("ORDER BY n RANGE BETWEEN 9 PRECEDING AND 5 FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(n) OVER w c"),
+        ("ORDER BY n DESC RANGE BETWEEN 9 PRECEDING AND 5 PRECEDING", "SUM(id) OVER w a, COUNT(*) OVER w b, NTH_VALUE(n, 2) OVER w c"),
+        ("ORDER BY at RANGE BETWEEN INTERVAL 10 MINUTE PRECEDING AND INTERVAL 1 MINUTE FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(id) OVER w c"),
+        ("ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 100 FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b"),
+    ] {
+        asked.push(windows(over, of));
+    }
+    let mut wrong = Vec::new();
+    for sql in asked {
+        let (x, y) = (a.run(&sql).await, b.run(&sql).await);
+        if x != y || y.contains(" SQL syntax") || y.starts_with("1235 ") {
+            wrong.push(format!("{sql}\n{}\n---\n{}", x.chars().take(300).collect::<String>(), y.chars().take(300).collect::<String>()));
+        }
+        assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{sql}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // A long frame that moves is much work for each row. It ends when its time is over.
+    let began = std::time::Instant::now();
+    let moves = "SELECT MAX(a) FROM (SELECT MIN(s) OVER (ORDER BY id ROWS 3000 PRECEDING) a FROM t) x";
+    assert!(a.run(&format!("SET max_execution_time = 200; {moves}")).await.starts_with("ok 0\n3024 "));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5) && small.work.used() == (0, 0));
+}
+
+/// Sums, counts and averages of frames that move are those that a subquery makes of the same rows, in memory and on disk.
+#[tokio::test]
+async fn a_frame_that_moves_has_the_sum_of_its_rows() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (32 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, u BIGINT UNSIGNED, d DECIMAL(40,9), KEY (g))").await;
+        // (Runs of NULLs, so that a frame has nothing else.)
+        let rows = "WITH RECURSIVE q AS (SELECT 0 k UNION ALL SELECT k + 1 FROM q WHERE k < 799) SELECT k, k DIV 3 * 2, IF(k DIV 20 % 4 = 0, NULL, k * 7919 % 1000 - 500), 18446744073709551615 - k, \
+                    IF(k % 2, 1, -1) * (k * 104729 % 1000003) * 1000000007 / 1024 FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 800");
+    }
+    let edge = |n: i32| match n {
+        0 => "CURRENT ROW".to_string(),
+        n if n < 0 => format!("{} PRECEDING", -n),
+        n => format!("{n} FOLLOWING"),
+    };
+    let what = |over: &str| ["COUNT(*)", "COUNT(n)", "SUM(n)", "AVG(n)", "SUM(u)", "SUM(d)", "AVG(d)"].map(|f| format!("{f} {over}")).join(", ");
+    for (from, to) in [(-3, 0), (-1, 1), (0, 5), (2, 4), (-9, -7), (3, 1), (-1, -4), (-300, 200), (0, 100_000)] {
+        for (unit, by) in [("ROWS", "id"), ("RANGE", "g")] {
+            if unit == "RANGE" && from > to {
+                continue;
+            }
+            let windows = format!("SELECT id, {} FROM t WINDOW w AS (ORDER BY {by} {unit} BETWEEN {} AND {}) ORDER BY id", what("OVER w"), edge(from), edge(to));
+            let sums = format!("SELECT t.id, s.* FROM t, LATERAL (SELECT {} FROM t x WHERE x.{by} BETWEEN t.{by} + {from} AND t.{by} + {to}) s ORDER BY t.id", what(""));
+            let is = b.run(&sums).await;
+            assert_eq!(is.lines().count(), 800, "{sums}: {is}");
+            for c in [&mut a, &mut b] {
+                let said = c.run(&windows).await;
+                let other = said.lines().zip(is.lines()).find(|(x, y)| x != y);
+                assert!(said.lines().count() == 800 && other.is_none(), "{windows}: {other:?}");
+            }
+        }
+    }
+}
+
+/// A function whose value is known as the rows go by has the value it has from the whole partition, which LEAD asks for beside it: in
+/// memory and on disk, where many rows are equal in the order and where none are.
+#[tokio::test]
+async fn functions_say_the_same_of_rows_that_go_by() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (16 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, r DOUBLE, f FLOAT, s VARCHAR(60), d DECIMAL(20,4), x INT)").await;
+        let rows = "WITH RECURSIVE q AS (SELECT 0 n UNION ALL SELECT n + 1 FROM q WHERE n < 399) SELECT n, IF(n < 250, 1, n % 7), IF(n % 20 = 0, NULL, n * 7919 % 450), n * 7919 % 451 / 7, n / 3, \
+                    REPEAT(CONCAT('someone.', n * 31 % 499), 3), n * 31 % 997 / 16, n DIV 150 FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 400");
+    }
+    let of = [
+        "SUM(n) OVER w, AVG(d) OVER w, COUNT(n) OVER w, COUNT(*) OVER w", "SUM(r) OVER w, MIN(s) OVER w, MAX(f) OVER w, STDDEV(n) OVER w", "MD5(JSON_ARRAYAGG(id) OVER w)", "ROW_NUMBER() OVER w, RANK() OVER w, DENSE_RANK() OVER w",
+        "LAG(s) OVER w, LAG(n, 3, -1) OVER w, LAG(d, 0) OVER w, LAG(id, 200, id) OVER w, LAG(f, 7, r) OVER w", "FIRST_VALUE(s) OVER w, FIRST_VALUE(n) OVER w, SUM(id) OVER w, RANK() OVER w, LAG(id, 2) OVER w",
+    ];
+    // (Where the order leaves rows equal, which of them comes first is the same each time.)
+    for over in ["ORDER BY id", "ORDER BY x", "ORDER BY n DESC, id", "", "PARTITION BY g", "PARTITION BY g ORDER BY n", "PARTITION BY x, g ORDER BY r DESC, s", "PARTITION BY id", "ORDER BY n ROWS UNBOUNDED PRECEDING",
+        "PARTITION BY g ORDER BY id ROWS UNBOUNDED PRECEDING", "PARTITION BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", "ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"]
+    {
+        for of in of {
+            let sql = |more: &str| format!("SELECT id, {of}{more} FROM t WINDOW w AS ({over}) ORDER BY id");
+            let whole = sql(", LEAD(id) OVER w");
+            let is: Vec<String> = b.run(&whole).await.lines().map(|l| l.rsplit_once('|').map_or(l, |(l, _)| l).to_string()).collect();
+            assert_eq!(is.len(), 400, "{whole}: {is:?}");
+            for c in [&mut a, &mut b] {
+                let said = c.run(&sql("")).await;
+                let other = said.lines().zip(&is).find(|(x, y)| x != y);
+                assert!(said.lines().count() == 400 && other.is_none(), "{}: {other:?}", sql(""));
+            }
+            assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{}", sql(""));
+        }
+    }
+}
+
 /// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
 #[tokio::test]
 async fn windows_over_more_rows_than_fit_in_memory() {

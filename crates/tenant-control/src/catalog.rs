@@ -1,7 +1,8 @@
 //! The catalog: one row for each database, on `code-sql` (a SQLite file on one node; the system
 //! database, in the product's own schema, in a cluster).
 
-use crate::batch::{self, PART, json, lock, table};
+use crate::batch::{self, PART, each, json, lock, table};
+use crate::together::Together;
 use crate::{Closed, DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
 use code_sql::{Db, OptionalExtension, Row, now_ms, params};
 use serde::Serialize;
@@ -97,6 +98,33 @@ fn database(r: &Row) -> code_sql::Result<Database> {
     })
 }
 
+fn alive(d: Database) -> Result<Database> {
+    match d.deleted_ms {
+        None => Ok(d),
+        Some(_) => Err(Error::conflict("deleted", format!("{} is deleted: undelete it first", d.name))),
+    }
+}
+
+/// One statement for each [`PART`] of these. `None`: it isn't there. What goes wrong is said to all.
+fn entries(db: &Db, ids: &[String]) -> HashMap<String, Result<Option<Entry>, Unread>> {
+    let sql = format!("SELECT {COLS}, account FROM databases WHERE id IN ({})", each(db.backend(), 1));
+    let read = || {
+        let mut all: HashMap<_, _> = ids.iter().map(|id| (id.clone(), Ok(None))).collect();
+        for part in ids.chunks(PART) {
+            let rows = db.query(&sql, [json(part)], |r| Ok(Entry { database: database(r)?, account: r.get(14)? }))?;
+            all.extend(rows.into_iter().map(|e| (e.database.id.clone(), Ok(Some(e)))));
+        }
+        Ok::<_, Error>(all)
+    };
+    read().unwrap_or_else(|e| {
+        let why = match e {
+            Error::Busy(why) => Unread::Busy(why),
+            e => Unread::Internal(format!("reading databases of the catalog: {e:#}")),
+        };
+        ids.iter().map(|id| (id.clone(), Err(why.clone()))).collect()
+    })
+}
+
 /// `created_ms.id`: a list's place, which later databases don't move.
 fn cursor(d: &Database) -> String {
     format!("{}.{}", d.created_ms, d.id)
@@ -122,6 +150,21 @@ pub struct Found {
 pub struct Catalog {
     db: Db,
     product: Product,
+    entries: Together<Result<Option<Entry>, Unread>>,
+}
+
+/// A database, and the account that its bill last went to.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub database: Database,
+    pub account: Option<String>,
+}
+
+/// Why entries couldn't be read: everybody's who asked for one.
+#[derive(Clone)]
+enum Unread {
+    Busy(String),
+    Internal(String),
 }
 
 impl Catalog {
@@ -135,7 +178,11 @@ impl Catalog {
         Self::add_accounts(&db)?;
         Self::add_history(&db)?;
         Self::add_notices(&db)?;
-        Ok(Self { db, product })
+        let entries = Together::new(PART, {
+            let db = db.clone();
+            move |ids| entries(&db, &ids)
+        });
+        Ok(Self { db, product, entries })
     }
 
     /// For the product's own tables (tokens, users).
@@ -154,11 +201,26 @@ impl Catalog {
 
     /// The database `id`, to use or change.
     pub fn live(&self, id: &str) -> Result<Database> {
-        let d = self.find(id)?.ok_or_else(|| no_such(id))?;
-        match d.deleted_ms {
-            None => Ok(d),
-            Some(_) => Err(Error::conflict("deleted", format!("{} is deleted: undelete it first", d.name))),
-        }
+        alive(self.find(id)?.ok_or_else(|| no_such(id))?)
+    }
+
+    /// The same for one that is to be opened, or is open: all who ask at the same time are in one question. What it says is of a moment
+    /// after this was asked, never before.
+    pub async fn entry(&self, id: &str) -> Result<Entry> {
+        let Entry { database, account } = match self.entries.ask(id).await {
+            Some(Ok(Some(e))) => e,
+            Some(Ok(None)) => return Err(no_such(id)),
+            Some(Err(Unread::Busy(why))) => return Err(Error::Busy(why)),
+            Some(Err(Unread::Internal(why))) => return Err(Error::Internal(anyhow::anyhow!(why))),
+            None => return Err(Error::Internal(anyhow::anyhow!("reading databases of the catalog ended without an answer"))),
+        };
+        Ok(Entry { database: alive(database)?, account })
+    }
+
+    /// How often [`Catalog::entry`] has asked so far: for tests.
+    #[doc(hidden)]
+    pub fn entries_asked(&self) -> u64 {
+        self.entries.asked()
     }
 
     /// Whether `id` is protected; `None`: no such database. What the gate asks (docs/members.md).

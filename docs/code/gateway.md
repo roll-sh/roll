@@ -449,6 +449,60 @@ turn's `bot.start` gives its agents the gateway as their endpoint for that turn 
 - **No account.** When the gateway has no account for the bot's provider, its turn holds
   (`gateway_no_account`), and the bot says "Connect Claude to the gateway", which opens Accounts.
 
+### In an organization
+
+A person's gateway can run the organizations they run too (`code-control/src/agents/gateway_share.rs`;
+the user's request: sign in once, use it everywhere). The popup's **Organizations** has a switch for
+each; an organization without a gateway offers it as "Use your model access here", in the popup,
+Gateway settings and its bots' settings.
+
+- **One gateway, several organizations.** An organization uses one person's at a time
+  (`agent_gateway_shares`, one row per organization). It's a live link, not a copy: an account
+  connected or removed in the person's space counts in every organization at once.
+- **Who may.** Only the person, for an organization they run, and either side stops it. It stands
+  only while they still run the organization and it has no gateway of its own (`stands`), asked on
+  every use and never cached. Setting one up there ends it, and so do leaving and removing the
+  person's gateway.
+- **What runs on it.** The organization's bots (credential `gateway`, labelled "@ana's model
+  access"), and its sandboxes, which join as they connect. Its members' own computers don't.
+- **Keys, never sign-ins.** The accounts stay on the person's machine. The organization gets keys,
+  each sealed by that machine to the sandbox or home that uses it. Its admins see which providers
+  there are, and no account or email.
+- **How it's reached.** At the gateway's public address, since the person's machine and the
+  organization's may be linked to different nodes. A share's key (`agent_gateway_keys.org_id`) is
+  taken there only while its share stands, whether or not the address is on for the person's own
+  keys. A roll that serves no public addresses can't share (409).
+- **Across nodes.** A command for the host runs where the person's agents are
+  (`agents:<person>`), and joining the organization's sandboxes where the organization's are, through
+  `Code::to_owner`.
+- **Limits.** The person's own turns have none. Everyone else there has the members' limits of the
+  person's gateway, and the organization's sandboxes count together as one member.
+- **The end.** Every key is refused at once, revoked on the host now or at its next `hello`, and the
+  sandboxes drop the endpoint the same way. Both are in the organization's audit log
+  (`gateway.shared`, `gateway.unshared`).
+
+### To an organization
+
+A person can also hand their gateway over, for good: the popup's **Organizations** › Move it to an
+organization › Move to…. It asks first, rents a small sandbox in the organization (billed to it),
+and then it's the organization's own: `POST …/gateway/move {to, org}`, `to` being one of the
+organization's machines (`code-control/src/agents/gateway_handover.rs`).
+
+- **Who may.** Only the person, signed in, to an organization they run that has no gateway of its
+  own. An organization's gateway doesn't move out of it: other people's accounts may be on it.
+- **How it goes** is "Moving it" above, step for step: sealed by the old machine to the seal key in
+  the new one's own `hello`, only ciphertext through roll, and a failure before the new machine took
+  it in changes nothing.
+- **What goes with it.** The accounts, upstream keys and settings; the members' limits; and the
+  public address with the keys and guest links made for it, so a tool set up with one keeps working.
+  The organization's admins manage all of it from then on.
+- **Who stays on it.** The organization's sandboxes that used it through a share become its own
+  members. Its bots get a key of the new machine's at their next turn.
+- **Who stops.** The person's own machines and bots, and every other organization it was shared with,
+  now or as they next connect. To use one gateway in several places, share it instead.
+- **An account stays its person's.** Leaving the organization pauses it there, as for anyone.
+- It's in the organization's audit log (`gateway.moved_here`).
+
 ## Reachability
 
 Machines connect out to roll, and roll never opens a port on them to the outside (agents.md).

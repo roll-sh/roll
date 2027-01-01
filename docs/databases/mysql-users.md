@@ -86,7 +86,12 @@ So a password given in SQL has to be worth trying: `access/password.rs` refuses,
 - fewer than 12 characters, or more than 256;
 - fewer than 20 of only one or two kinds (lower case, upper case, digits, others);
 - one with fewer than six different characters, with the user's name in it, or that is a word guessers
-  begin with (`Password-2026`).
+  begin with (`Password-2026`);
+- under 20 characters, one word with digits and signs around it (`Summer-2026!`, and `B3rl1n-2026!!`, as `3` is read as `e`
+  there). The word is small, in capitals or with a capital first, and two small ones written together are one too. A second word
+  apart from the first is enough: `summer-budapest-26`. Of random passwords this refuses 1 in 2,000 to 1 in 300 with 12 characters, the more signs the more, and 1 in 4,000 or fewer with 16.
+
+This is asked when a password is set in SQL. Those the API makes, and those that users have, aren't looked at.
 
 `IDENTIFIED WITH … AS 'hash'`, `RANDOM PASSWORD`, a second password (`RETAIN CURRENT PASSWORD`), more than
 one factor and other plugins are refused by name. A user made without a password exists, for a definer

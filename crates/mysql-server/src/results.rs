@@ -457,6 +457,32 @@ mod tests {
         results.row(|o| { o.extend_from_slice(&row(n)); Ok::<_, ()>(()) }).unwrap();
     }
 
+    /// A long answer is packed without keeping the thread from others, in one piece and in many, also if its client takes all at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn who_packs_much_holds_nobody_up() {
+        for (rows, of) in [(1, 4 << 20), (128, 32 << 10)] {
+            // (Letters without any order, or there is hardly anything to pack.)
+            let mut x = 7u64;
+            let mut letter = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b'a' + (x % 23) as u8 };
+            let text: Vec<u8> = (0..of).map(|_| letter()).collect();
+            let packs = async move {
+                let (client, listener) = (Client::default(), Notify::new());
+                let mut wire = Wire::new(Box::new(client.clone()), CancellationToken::new());
+                wire.compress(Some(Algorithm::Zlib));
+                let mut results = Results::new(&mut wire.output, &wire.input, &listener, 0, 1 << 24);
+                results.columns(&[], 0);
+                let began = Instant::now();
+                for _ in 0..rows {
+                    results.row(|o| { o.extend_from_slice(&text); Ok::<_, ()>(()) }).unwrap();
+                    results.room().await.unwrap();
+                }
+                (began.elapsed(), client.got.lock().len())
+            };
+            let ((took, went), held) = tokio::spawn(steps::longest(packs)).await.unwrap();
+            assert!(went > 2 << 20 && held < took / 4, "{rows} rows of {of} bytes, {went} packed: {took:?}, and a step of {held:?}");
+        }
+    }
+
     /// Rows that may go are on their way when the statement is stopped, and the client takes nothing just then. What has
     /// begun to go isn't taken back by the error that follows, nor is its number.
     #[tokio::test]

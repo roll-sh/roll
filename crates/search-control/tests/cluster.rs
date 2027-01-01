@@ -1436,6 +1436,273 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     .expect("the notification follows the follower's cluster to its new owner");
 }
 
+/// Cluster `lead` on node `b`, and `copy` on node `a` that follows indices of it, none of whose followers looks without a reason.
+struct Followed {
+    a: Node,
+    b: Node,
+    http: reqwest::Client,
+    /// Name, password and id.
+    lead: (String, String, String),
+    copy: (String, String, String),
+}
+
+impl Followed {
+    /// The longest a follower waits between two looks.
+    const IDLE: Duration = Duration::from_millis(200);
+    const RAISE: Duration = Duration::from_millis(300);
+
+    async fn new(name: &str, catalog: &Arc<search_control::store::Store>, indices: &[&str]) -> Self {
+        let (leases, objects) = (MemoryStore::new(), search_store::test_objects(name));
+        let set = |c: &mut SearchConfig| {
+            c.follow.poll = Duration::from_millis(50);
+            c.follow.idle_poll = Self::IDLE;
+            c.follow.check_ttl = Duration::ZERO;
+            c.follow.raise_every = Self::RAISE;
+            // None comes by itself during a test.
+            c.follow.full_look = Duration::from_secs(400 * 86_400 * 365);
+            c.sync_objects = true;
+        };
+        let a = node_with("a", &leases, &objects, catalog, set).await;
+        let b = node_with("b", &leases, &objects, catalog, set).await;
+        eventually(20, async || (a.cluster.nodes().len() == 2 && b.cluster.nodes().len() == 2, ())).await.expect("the nodes see each other");
+        let http = reqwest::Client::new();
+        let mut made = Vec::new();
+        for (node, start) in [(&b, "lead"), (&a, "copy")] {
+            let name = placed_on(node, start);
+            let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": name}))).await;
+            assert_eq!(s, 200, "{c}");
+            made.push((name, c["password"].as_str().unwrap().to_string(), c["id"].as_str().unwrap().to_string()));
+        }
+        let (copy, lead) = (made.pop().unwrap(), made.pop().unwrap());
+        let f = Self { a, b, http, lead, copy };
+        for index in indices {
+            f.on_lead(reqwest::Method::PUT, &format!("/{index}/_doc/0?refresh=true"), json!({"n": 0})).await;
+        }
+        let link = json!({"cluster": f.lead.0, "access": {"replication": [{"names": ["*"]}]}});
+        let (s, v) = call(&f.http, reqwest::Method::PUT, format!("{}/v1/search/clusters/{}/remotes/leader", f.a.api, f.copy.0), None, Some(link)).await;
+        assert_eq!(s, 200, "{v}");
+        for index in indices {
+            let follow = json!({"remote_cluster": "leader", "leader_index": index});
+            let (s, v) = f.es(&f.copy, reqwest::Method::PUT, &format!("/{index}/_ccr/follow?wait_for_active_shards=1"), Some(follow)).await;
+            assert_eq!(s, 200, "{v}");
+        }
+        f.quiet("after the follow").await;
+        f
+    }
+
+    /// A request of `c`'s own user, through node `a`.
+    async fn es(&self, c: &(String, String, String), method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        call(&self.http, method, format!("{}{path}", self.a.rest), Some((&c.0, &c.1)), body).await
+    }
+
+    async fn on_lead(&self, method: reqwest::Method, path: &str, body: Value) {
+        let (s, v) = self.es(&self.lead, method, path, Some(body).filter(|b| !b.is_null())).await;
+        assert!(s < 300, "{path}: {s} {v}");
+    }
+
+    async fn add_field(&self, name: &str) {
+        self.on_lead(reqwest::Method::PUT, "/logs/_mapping", json!({"properties": {name: {"type": "keyword"}}})).await;
+    }
+
+    async fn field_comes(&self, name: &str) {
+        eventually(20, async || {
+            let (_, v) = self.es(&self.copy, reqwest::Method::GET, "/logs/_mapping", None).await;
+            (!v["logs"]["mappings"]["properties"][name].is_null(), v)
+        })
+        .await
+        .unwrap_or_else(|v| panic!("the leader's field {name} never came: {v}"));
+    }
+
+    fn looks(&self) -> u64 {
+        self.a.control.node.get_loaded(&self.copy.0).expect("the follower is loaded").data.as_ref().unwrap().follow_looks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Until there was no look for ten times as long as a follower waits between two at most.
+    async fn quiet(&self, when: &str) {
+        eventually(30, async || {
+            let before = self.looks();
+            tokio::time::sleep(Self::IDLE * 10).await;
+            (self.looks() == before, self.looks() - before)
+        })
+        .await
+        .unwrap_or_else(|n| panic!("{when}: {n} looks, and nothing is new"));
+    }
+
+    /// The change numbers of the leader's grants.
+    async fn numbers(&self) -> Vec<i64> {
+        self.a.control.follow_grants(&self.lead.2).await.unwrap().iter().map(|g| g.change).collect()
+    }
+}
+
+/// A catalog in `dir`, and another way in, as SQLite's own tools have. None where the tests run on Postgres.
+fn catalog_in(dir: &std::path::Path) -> Option<(Arc<search_control::store::Store>, code_sql::Db)> {
+    if std::env::var(code_sql::TEST_DATABASE_ENV).is_ok_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let path = dir.join("search.db");
+    let store = search_control::store::Store::open(&path, search_control::control::node_key(dir).unwrap(), None).unwrap();
+    Some((Arc::new(store), code_sql::Db::open_sqlite(&path, Default::default()).unwrap()))
+}
+
+/// The catalog takes no change number while this trigger is there, and everything else.
+const REFUSES: &str = "CREATE TRIGGER refuses BEFORE UPDATE OF change ON search_follow_grants BEGIN SELECT RAISE(ABORT, 'not now'); END";
+
+/// A follower whose leader says it wrote nothing new doesn't look at its storage, and it finds everything that is new: what no
+/// message tells it (a mapping, a commit point, a deleted index), what it's told, and its leader's next owner. Under an owner that
+/// doesn't say, it looks every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_looks_when_its_leader_has_something_new() {
+    let f = Followed::new("fleet-ccr-mark", &Arc::new(search_control::store::Store::memory().unwrap()), &["logs", "gone"]).await;
+
+    let before = f.looks();
+    f.add_field("one").await;
+    f.field_comes("one").await;
+    assert!(f.looks() > before);
+    f.quiet("after a mapping").await;
+
+    let before = f.looks();
+    // A write is told in a message, which can be lost: the number goes up all the same.
+    let was = f.numbers().await;
+    f.on_lead(reqwest::Method::PUT, "/logs/_doc/1?refresh=true", json!({"n": 1})).await;
+    eventually(20, async || (f.numbers().await != was, ())).await.expect("a write raises the number");
+    let has = async |n: i64| {
+        eventually(20, async || {
+            let (_, v) = f.es(&f.copy, reqwest::Method::GET, "/logs/_count", None).await;
+            (v["count"].as_i64() == Some(n), v)
+        })
+        .await
+        .unwrap_or_else(|v| panic!("{n} documents: {v}"));
+    };
+    has(2).await;
+    f.quiet("after a write").await;
+    let written = f.looks();
+    assert!(written > before);
+    f.on_lead(reqwest::Method::POST, "/logs/_flush?force=true", Value::Null).await;
+    eventually(20, async || (f.looks() > written, ())).await.expect("a commit point is something new");
+    f.quiet("after a commit point").await;
+
+    // Changes while it looks: the last one comes, whatever it looked at meanwhile.
+    for round in 0..12 {
+        let wait = Duration::from_millis(37 * round % 290);
+        tokio::time::sleep(wait).await;
+        f.add_field(&format!("quick{round}")).await;
+    }
+    f.field_comes("quick11").await;
+    f.quiet("after many mappings").await;
+
+    f.on_lead(reqwest::Method::DELETE, "/gone", Value::Null).await;
+    eventually(20, async || {
+        let (_, v) = f.es(&f.copy, reqwest::Method::GET, "/gone/_ccr/stats", None).await;
+        (v["indices"][0]["shards"][0]["fatal_exception"]["reason"].as_str().is_some_and(|r| r.contains("no such index")), v)
+    })
+    .await
+    .expect("the follower of a deleted index stops");
+    f.quiet("after a deletion").await;
+
+    // The leader moves to the other node, which says so itself.
+    let key = search_control::cluster::key(&f.lead.0);
+    let before = f.b.cluster.epoch(&key).expect("the leader's node");
+    f.b.cluster.drain(Duration::from_secs(20)).await;
+    f.on_lead(reqwest::Method::PUT, "/logs/_doc/2?refresh=true", json!({"n": 2})).await;
+    has(3).await;
+    let now = f.a.cluster.epoch(&key).expect("it's here now");
+    assert!(now > before);
+    eventually(20, async || {
+        let g = f.a.control.follow_grants(&f.lead.2).await.unwrap();
+        (g.iter().all(|g| g.raised_by == Some(now)), g)
+    })
+    .await
+    .expect("the next owner raises the number");
+    f.quiet("under the next owner").await;
+
+    // As if somebody raised it who isn't the owner any more, or the owner didn't: no mark to go by.
+    let g = f.a.control.follow_grants(&f.lead.2).await.unwrap();
+    let all: Vec<_> = g.iter().map(|g| (f.lead.2.clone(), g.index_uuid.clone(), now + 1)).collect();
+    f.a.control.store.raise_changes(&all).await.unwrap();
+    let before = f.looks();
+    eventually(20, async || (f.looks() >= before + 10, f.looks() - before)).await.expect("it looks every time");
+}
+
+/// What the catalog didn't take is raised later, though nothing changes any more. And however much a leader writes, each of its
+/// indices' numbers goes up once in so long at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_number_the_catalog_refused_is_raised_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((catalog, sql)) = catalog_in(dir.path()) else { return };
+    let indices = ["logs", "i1", "i2", "i3", "i4", "i5"];
+    let f = Followed::new("fleet-ccr-refused", &catalog, &indices).await;
+    sql.execute(REFUSES, ()).unwrap();
+    let was = f.numbers().await;
+    f.add_field("late").await;
+    tokio::time::sleep(Followed::RAISE * 5).await;
+    assert_eq!(f.numbers().await, was, "the catalog refuses");
+    sql.execute("DROP TRIGGER refuses", ()).unwrap();
+    f.field_comes("late").await;
+    f.quiet("after that").await;
+
+    let (was, began) = (f.numbers().await, std::time::Instant::now());
+    let mut n = 1;
+    while began.elapsed() < Followed::RAISE * 10 {
+        for index in indices {
+            f.on_lead(reqwest::Method::PUT, &format!("/{index}/_doc/{n}"), json!({"n": n})).await;
+        }
+        n += 1;
+    }
+    let most = began.elapsed().as_millis() as i64 / Followed::RAISE.as_millis() as i64 + 1;
+    let now = f.numbers().await;
+    assert_eq!((was.len(), now.len()), (indices.len(), indices.len()));
+    for (was, now) in was.iter().zip(&now) {
+        // (A leader tells once in a second what it logged.)
+        assert!((1..=most).contains(&(now - was)), "{} times in {n} rounds, {most} at most", now - was);
+    }
+}
+
+/// A task that writes after its request was answered, with no request after it: its followers have all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_background_task_writes_is_found() {
+    let f = Followed::new("fleet-ccr-task", &Arc::new(search_control::store::Store::memory().unwrap()), &["logs"]).await;
+    for n in 1..=30 {
+        f.on_lead(reqwest::Method::PUT, &format!("/source/_doc/s{n}{}", if n == 30 { "?refresh=true" } else { "" }), json!({"n": n})).await;
+    }
+    // The first task makes the index that tasks' results are kept in, a change of the cluster's state, which followers find by
+    // itself: so there's one before.
+    let task = async |to: &str, a_second: u32| {
+        let copy = json!({"source": {"index": "source", "size": 10}, "dest": {"index": to}});
+        f.on_lead(reqwest::Method::POST, &format!("/_reindex?wait_for_completion=false&requests_per_second={a_second}"), copy).await;
+    };
+    task("elsewhere", 100).await;
+    eventually(20, async || {
+        let (_, v) = f.es(&f.lead, reqwest::Method::GET, "/.tasks/_count", None).await;
+        (v["count"].as_i64() == Some(1), v)
+    })
+    .await
+    .unwrap_or_else(|v| panic!("the first task never ended: {v}"));
+    f.quiet("before the task").await;
+    // Ten at a time, one every two and a half seconds: longer than the leader goes on telling after a write, so nothing that the
+    // request's own writes began covers the rest.
+    task("logs", 4).await;
+    eventually(20, async || {
+        let (_, v) = f.es(&f.copy, reqwest::Method::GET, "/logs/_count", None).await;
+        (v["count"].as_i64() == Some(31), v)
+    })
+    .await
+    .unwrap_or_else(|v| panic!("what the task wrote never came: {v}"));
+}
+
+/// A leader's owner that dies after it stored something and before it said so: its lease runs out, and its followers look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_dead_owner_didnt_say_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((catalog, sql)) = catalog_in(dir.path()) else { return };
+    let f = Followed::new("fleet-ccr-dead", &catalog, &["logs"]).await;
+    sql.execute(REFUSES, ()).unwrap();
+    let was = f.numbers().await;
+    f.add_field("unsaid").await;
+    f.b.cluster.fault_kill();
+    f.field_comes("unsaid").await;
+    assert_eq!(f.numbers().await, was, "nobody said so");
+}
+
 /// A resume whose follower cluster's owner drains while it runs: whatever the resume answered,
 /// the record and what follows agree. An answered resume follows on the next owner; one that
 /// didn't get that far leaves the follower paused, and a resume there works. Either way the
@@ -1668,6 +1935,8 @@ async fn two_on_slow() -> (Slow, Arc<search_control::store::Store>, Node, Node) 
     };
     let a = node_with("a", &leases, &objects, &catalog, quick).await;
     let b = node_with("b", &leases, &objects, &catalog, quick).await;
+    // Before that `a` takes itself for the only node, and what is placed on it then moves later.
+    eventually(20, async || (a.cluster.nodes().len() == 2 && b.cluster.nodes().len() == 2, ())).await.expect("the nodes see each other");
     (slow, catalog, a, b)
 }
 
@@ -1995,6 +2264,51 @@ async fn a_half_made_branch_goes_and_its_name_is_free() {
         let one = a.control.get(&id).await.unwrap();
         still_there(&a, &one.name, &one.password, "first", how).await;
     }
+}
+
+/// A call about a cluster that comes while the cluster moves (its node is replaced, and a write still
+/// runs there) waits for the next owner and is done there, through either node. So does making a branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_waits_while_its_cluster_moves() {
+    use reqwest::Method;
+    let (slow, _, a, b) = two_on_slow().await;
+    let name = placed_on(&a, "one");
+    let (id, pw) = with_a_document(&a, &name, "first", false).await;
+    let hold = slow.hold(true, &search_store::keys::wal_prefix("a"), false);
+    let write = tokio::spawn({
+        let (url, name, pw) = (format!("{}/docs/_doc/2?refresh=true", a.rest), name.clone(), pw.clone());
+        async move { call(&reqwest::Client::new(), Method::PUT, url, Some((&name, &pw)), Some(json!({"text": "second"}))).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect("the write is on its way");
+    let drained = tokio::spawn({
+        let c = a.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let key = search_control::cluster::key(&name);
+    let leaves = async || (matches!(a.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })), ());
+    eventually(10, leaves).await.expect("the cluster is on its way");
+    let calls = [(&a, 70), (&b, 80)].map(|(n, per_minute)| {
+        let url = format!("{}/v1/search/clusters/{id}", n.api);
+        tokio::spawn(async move { call(&reqwest::Client::new(), Method::PATCH, url, None, Some(json!({"browser_per_minute": per_minute}))).await })
+    });
+    // Making a branch is a call to its parent's node, too.
+    let branches = [&a, &b].map(|n| {
+        let (url, body) = (format!("{}/v1/search/clusters", n.api), json!({"name": format!("{name}-{}", n.cluster.node_id()), "parent": id}));
+        tokio::spawn(async move { call(&reqwest::Client::new(), Method::POST, url, None, Some(body)).await })
+    });
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = calls.iter().chain(&branches).filter(|c| c.is_finished()).count();
+    hold.go.notify_one();
+    for c in calls.into_iter().chain(branches) {
+        let (s, v) = tokio::time::timeout(Duration::from_secs(20), c).await.expect("the call ends").unwrap();
+        assert_eq!((s, early), (200, 0), "{v}");
+    }
+    let (s, v) = write.await.unwrap();
+    assert_eq!(s, 201, "{v}");
+    drained.await.unwrap();
+    assert!(matches!(b.control.get(&id).await.unwrap().browser_per_minute, Some(70 | 80)));
+    still_there(&b, &name, &pw, "first", "after the move").await;
 }
 
 /// Who may reach a branch is what its parent says when the branch is whole: an address or a page

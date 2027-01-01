@@ -7312,6 +7312,10 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
     let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
     let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
     let stored = || std::fs::read_dir(w.apps.cfg.home.join("apps/uploads")).map(|d| d.count()).unwrap_or(0);
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "<h1>hi</h1>").unwrap();
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
     // It takes a while to write one.
     let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
     db.ensure_schema(
@@ -7321,7 +7325,7 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
     .unwrap();
     // Until one goes just then: before it nothing is written, and after it there's nothing to see.
     for wait in (0..40).map(|n| n * 25) {
-        let req = Request::post(format!("{env}/deploys")).header("content-type", "application/gzip").body(Body::from(vec![0u8; 1000])).unwrap();
+        let req = Request::post(format!("{env}/deploys")).header("content-type", "application/gzip").body(Body::from(bundle.clone())).unwrap();
         let client = tokio::spawn(w.api.clone().oneshot(req));
         tokio::time::sleep(Duration::from_millis(wait)).await;
         assert!(!client.is_finished(), "gone too late to be seen");
@@ -7332,8 +7336,11 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
         tokio::task::spawn_blocking(move || other.execute("DELETE FROM slow WHERE i = 0", code_sql::params![])).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
-        if !all.as_array().unwrap().is_empty() {
+        if let Some(d) = all.as_array().unwrap().first() {
             assert_eq!(stored(), 1, "what it's built from is there");
+            // (Whoever would have woken its worker may be gone: the next minute's pass does.)
+            w.apps.wake_queued().await;
+            assert_eq!(settled(&w, svc["id"].as_str().unwrap(), "production", d["id"].as_str().unwrap()).await["status"], "active");
             return;
         }
         assert_eq!(stored(), 0, "nobody has it");
@@ -10421,6 +10428,22 @@ async fn a_worker_follows_its_streams_backlog() {
     assert_eq!((s["backlog"].as_u64(), s["wanted"].as_u64()), (Some(35), Some(4)), "two series of it: the largest, 35, wants 4: {s}");
 }
 
+/// A vhost `x` has the id `vh_x`.
+struct VhostIds;
+
+impl roll_workspace::Owners for VhostIds {
+    fn trusts(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn refs(&self, _: roll_workspace::Kind, r#ref: &str) -> Vec<String> {
+        let name = r#ref.trim_start_matches("vh_");
+        vec![name.to_string(), format!("vh_{name}")]
+    }
+}
+
 /// A worker follows a roll queue's depth as it follows a stream's lag: out while it fills, in
 /// and down to zero once it's drained, and only for a queue on its own project's canvas (another
 /// tenant's is never read).
@@ -10429,7 +10452,9 @@ async fn a_worker_follows_its_queues_depth() {
     let w = world_with(|c| c.live.scale_down_after = Duration::ZERO).await;
     let ws = w.apps.deps.workspace.clone().unwrap();
     ws.place(roll_workspace::Scope::All, &w.project, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
-    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"vhost": "orders", "queue": "jobs", "per_instance": 10}});
+    // The card has the vhost's name, the service its id.
+    ws.set_owners(Arc::new(VhostIds));
+    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"vhost": "vh_orders", "queue": "jobs", "per_instance": 10}});
     let (svc, d) = image_service(&w, "mailer", run).await;
     assert_eq!(d["status"], "active", "{d}");
     let id = svc["id"].as_str().unwrap().to_string();
@@ -12868,6 +12893,120 @@ async fn a_tunnel_reaches_a_private_services_port() {
     assert_eq!(visit(&w, &h, "/").await.0, StatusCode::OK);
 }
 
+/// What somebody has open ends when their access is taken away (`roll_auth::stay`): a shell, a
+/// command, a tunnel and a followed log, each saying why in its own way, and the activity says once
+/// what of whose was ended. Somebody else's goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whats_open_ends_and_says_why_when_access_is_taken_away() {
+    use futures::{SinkExt, StreamExt};
+    use roll_auth::stay::{EVERY, LetIn, Question, Said, Stays, StillIn, Who, watch};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    /// Everybody may stay but Bob, as rolld says it for roll apps.
+    struct NotBob(Arc<apps_control::Apps>);
+    impl StillIn for NotBob {
+        fn still_in<'a>(&'a self, q: &'a Question) -> roll_auth::BoxFuture<'a, Result<Said<'a>, String>> {
+            let bob = matches!(&q.who, Who::Person { user, .. } if user == "usr_bob");
+            Box::pin(async move { Ok(Said::Answer(if bob { LetIn::No } else { LetIn::Yes })) })
+        }
+        fn lasts(&self, _: &Question) -> bool {
+            true
+        }
+        fn last_words(&self, q: &Question, why: &str) -> Option<String> {
+            apps_control::open::last_words(&q.route, why)
+        }
+        fn cut(&self, q: &Question) {
+            let (apps, q) = (self.0.clone(), q.clone());
+            tokio::spawn(async move { apps.access_ended(&q.route, q.path.as_deref().unwrap(), "usr_bob".into()).await });
+        }
+    }
+    async fn signed_in(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+        let who = req.headers()["x-who"].to_str().unwrap().to_string();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin: true, code_owner: None, fresh_until: code_sql::now_ms() + 3_600_000, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::Operator);
+        next.run(req).await
+    }
+    const WHY: &str = "You can't do this here any more.";
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let base = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
+    let stays = Stays::new(Arc::new(NotBob(w.apps.clone())), EVERY);
+    let api = w.api.clone().layer(axum::middleware::from_fn_with_state(stays.clone(), watch)).layer(axum::middleware::from_fn(signed_in));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, api.clone()).into_future());
+    let socket = async |who: &str, path: &str| {
+        let mut req = format!("ws://{at}{base}/{path}").into_client_request().unwrap();
+        req.headers_mut().insert("x-who", who.parse().unwrap());
+        tokio_tungstenite::connect_async(req).await.unwrap().0
+    };
+    let mut adas = socket("ada", "shell").await;
+    let (mut shell, mut exec, mut tunnel) = (socket("bob", "shell").await, socket("bob", "exec").await, socket("bob", "tunnel").await);
+    // One whose client never reads what it asked for: its app has more to say than fits in between.
+    let mut stuck = socket("bob", "tunnel?port=9229").await;
+    let tunnels = || w.fake.dialed.lock().len();
+    until(|| tunnels() > 0).await;
+    for _ in 0..200 {
+        if tokio::time::timeout(Duration::from_millis(200), stuck.send(Message::Binary(vec![7; 256 << 10].into()))).await.is_err() {
+            break;
+        }
+    }
+    for s in [&mut adas, &mut shell] {
+        assert!(matches!(s.next().await, Some(Ok(Message::Binary(_)))), "its banner");
+    }
+    exec.send(Message::Text(r#"{"command":"sleep 300"}"#.into())).await.unwrap();
+    until(|| w.fake.commands_run.lock().iter().any(|(_, c)| c == "sleep 300")).await;
+    let log = api.clone().oneshot(Request::get(format!("{base}/logs?follow=1")).header("x-who", "bob").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(log.status(), StatusCode::OK);
+
+    stays.ask_now("usr_bob");
+    // What each says from here on, and what it closes with.
+    let rest = async |s: &mut tokio_tungstenite::WebSocketStream<_>| {
+        let mut said = String::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), s.next()).await.expect("it ends") {
+                Some(Ok(Message::Text(t))) => said.push_str(&t),
+                Some(Ok(Message::Close(end))) => return (said, end.map(|e| e.reason.to_string()).unwrap_or_default()),
+                Some(Ok(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(rest(&mut shell).await, (format!("\r\n{WHY}\r\n"), WHY.to_string()));
+    let (said, closed) = rest(&mut exec).await;
+    assert_eq!((serde_json::from_str::<Value>(&said).unwrap(), closed.as_str()), (json!({ "error": WHY }), WHY), "never an exit code");
+    assert_eq!(rest(&mut tunnel).await, (String::new(), WHY.to_string()));
+    let log = tokio::time::timeout(Duration::from_secs(10), log.into_body().collect()).await.expect("it ends").unwrap().to_bytes();
+    let log = String::from_utf8_lossy(&log).to_string();
+    let (lines, end) = log.trim_end().rsplit_once("\n\n").unwrap();
+    let last: Value = serde_json::from_str(lines.rsplit("data: ").next().unwrap()).unwrap();
+    assert_eq!((last["text"].as_str(), last["stream"].as_str(), end), (Some(WHY), Some("system"), "event: end\ndata: end"), "{log}");
+
+    // Nor does who has stopped reading keep a place: all 20 of the environment's are free again,
+    // and nothing of it was read.
+    let id = svc["id"].as_str().unwrap();
+    let since = Instant::now();
+    while (0..20).map(|_| w.apps.tunnel_slot(id, "production")).collect::<Result<Vec<_>, _>>().is_err() {
+        assert!(since.elapsed() < Duration::from_secs(20), "a tunnel nobody reads is still open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(stuck);
+
+    // The command went with it, and Ada's shell is still there.
+    let activity = format!("/v1/apps/services/{}/activity", svc["id"].as_str().unwrap());
+    let ended = |a: &Value| a.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.access.ended").cloned().collect::<Vec<_>>();
+    let trail = get_until(&w.api, &activity, |a| ended(a).len() >= 4 && a.to_string().contains("audit.exec.session")).await;
+    let mut what: Vec<String> = ended(&trail).iter().map(|e| format!("{} {}", e["data"]["actor"].as_str().unwrap(), e["data"]["what"].as_str().unwrap())).collect();
+    what.sort();
+    assert_eq!(what, ["usr_bob command", "usr_bob shell", "usr_bob tunnel", "usr_bob tunnel"], "nothing of a log");
+    let session = trail.as_array().unwrap().iter().find(|e| e["kind"] == "audit.exec.session").unwrap();
+    assert!(session["data"]["exit"].is_null() && !trail.to_string().contains("sleep 300"), "{trail}");
+    adas.send(Message::Binary(b"still here".to_vec().into())).await.unwrap();
+    assert_eq!(adas.next().await.unwrap().unwrap().into_data(), "still here");
+    // Cut off altogether, she hears why as well.
+    w.apps.cut_off("usr_ada").await.unwrap();
+    assert_eq!(rest(&mut adas).await, (format!("\r\n{WHY}\r\n"), WHY.to_string()));
+}
+
 /// Affinity keeps a visitor on the instance their cookie names while it's up (the app never sees
 /// the cookie); when it's gone they go elsewhere and the cookie follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13963,6 +14102,54 @@ async fn files_go_to_and_from_an_instance() {
     assert_eq!(raw("GET", format!("{files}?path=data"), vec![]).await.unwrap().status(), StatusCode::BAD_REQUEST);
     let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     assert!(trail.to_string().contains("audit.files.written") && trail.to_string().contains("audit.files.read"), "{trail}");
+}
+
+/// What takes a while to arrive (an archive, files for an instance or a sandbox) is asked about once
+/// more when it's there (`roll_auth::stay::still`): refused, nothing of it goes anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whats_sent_does_nothing_once_its_sender_may_not() {
+    use roll_auth::stay::{LetIn, LongRequest, Question, Said, Stays, Still, StillIn};
+    struct Says(Mutex<Still>);
+    impl StillIn for Says {
+        fn still_in<'a>(&'a self, _: &'a Question) -> roll_auth::BoxFuture<'a, Result<Said<'a>, String>> {
+            Box::pin(async { Ok(Said::Answer(LetIn::Yes)) })
+        }
+        fn still_lets_in<'a>(&'a self, _: &'a LongRequest, _: i64) -> roll_auth::BoxFuture<'a, Result<Still, String>> {
+            let answer = self.0.lock().clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80, "min_instances": 1})).await;
+    let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
+    get_until(&w.api, &env, |e| e["state"] == "running").await;
+    let (st, sbx) = call(&w.api, "POST", &format!("{env}/sandboxes"), Some(json!({"ttl_s": 600}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{sbx}");
+    let says = Arc::new(Says(Mutex::new(Still::Yes(None))));
+    let scope = serde_json::from_value(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow", "admin": "allow", "reveal": "allow" } }])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
+    let gated = w.api.clone().layer(axum::middleware::from_fn_with_state(Stays::new(says.clone(), roll_auth::stay::EVERY), roll_auth::stay::watch)).layer(axum::Extension(grant)).layer(axum::Extension(roll_auth::Operator));
+    let send = async |method: &str, uri: &str, kind: &str, bytes: &'static str| {
+        let req = Request::builder().method(method).uri(uri).header("content-type", kind).body(Body::from(bytes)).unwrap();
+        gated.clone().oneshot(req).await.unwrap().status()
+    };
+    let read = async |uri: &str| {
+        let r = w.api.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        r.into_body().collect().await.unwrap().to_bytes()
+    };
+    let files = format!("{env}/files?path=/data");
+    let file = format!("{env}/sandboxes/{}/files?path=/tmp/in", sbx["id"].as_str().unwrap());
+    let deploys = format!("{env}/deploys");
+    let count = async || call(&w.api, "GET", &deploys, None).await.1.as_array().unwrap().len();
+    let before = count().await;
+    assert_eq!((send("PUT", &files, "application/x-tar", "first").await, send("PUT", &file, "text/plain", "first").await), (StatusCode::OK, StatusCode::OK));
+    for (answer, status) in [(Still::Gone, StatusCode::UNAUTHORIZED), (Still::NotThis, StatusCode::FORBIDDEN)] {
+        *says.0.lock() = answer;
+        assert_eq!(send("PUT", &files, "application/x-tar", "second").await, status);
+        assert_eq!(send("PUT", &file, "text/plain", "second").await, status);
+        assert_eq!(send("POST", &deploys, "application/gzip", "second").await, status);
+    }
+    assert_eq!((read(&files).await, read(&file).await, count().await), ("first".into(), "first".into(), before));
 }
 
 /// A public Git host (read-only, in memory): what a `git` source fetches from.
@@ -15820,6 +16007,8 @@ async fn a_service_beside_one_with_keys_moves_with_their_ca() {
     *vault.1.lock() = "FAKECA2".into();
     let v3 = vault.clone();
     w.restart_on(move |d| d.secrets = v3, |_| {}).await;
+    // (Whoever comes first takes the service here; `ca` only looks at it.)
+    active(&w).await;
     let trusts = ca(&w).await;
     assert!(trusts.contains("FAKECA2"), "{trusts}");
     let e = get_until(&w.api, &staging(&beside), |e| e["active"]["id"].is_string() && e["active"]["id"] != was).await;
@@ -16190,7 +16379,18 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
 
     let w = world().await;
     let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
-    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    // Whether Ada may still be where she is, as rolld would say it of an exec.
+    struct Ada(std::sync::atomic::AtomicBool);
+    impl roll_auth::stay::StillIn for Ada {
+        fn still_in<'a>(&'a self, _: &'a roll_auth::stay::Question) -> roll_auth::BoxFuture<'a, Result<roll_auth::stay::Said<'a>, String>> {
+            use roll_auth::stay::{LetIn, Said};
+            let may = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(Said::Answer(if may { LetIn::Yes } else { LetIn::No })) })
+        }
+    }
+    let may = Arc::new(Ada(std::sync::atomic::AtomicBool::new(true)));
+    let stays = roll_auth::stay::Stays::new(may.clone(), roll_auth::stay::EVERY);
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(stays.clone(), roll_auth::stay::watch)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
     w.apps.set_ssh_keys(keys.clone());
     let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
@@ -16436,6 +16636,26 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     for ch in held {
         ch.close().await.unwrap();
     }
+
+    // Her role taken away: the command she has running ends, and says why.
+    let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
+    ch.exec(true, "sleep 300").await.unwrap();
+    let (mut rx, _tx) = ch.split();
+    until(|| sleeps() > started).await;
+    may.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    stays.ask_now("usr_ada");
+    let (mut said, mut exit) = (String::new(), None);
+    while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("her command ran on") {
+        match m {
+            ChannelMsg::ExtendedData { data, .. } => said.push_str(&String::from_utf8_lossy(&data)),
+            ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!((said.as_str(), exit), ("roll: You can't do this here any more.\r\n", Some(1)));
+    may.0.store(true, std::sync::atomic::Ordering::SeqCst);
 
     // Ada cut off (docs/permissions.md, "Cutting a person off"): the command she has running and
     // her connections end at once. One she opens after it works (the gate let her in as she is

@@ -13,9 +13,9 @@ use roll_auth::{Access as Route, ActAsPerson, BoxFuture, ClientIp, Gate, Session
 use std::sync::{Arc, OnceLock};
 use tower::ServiceExt;
 
-/// What asks for itself what it has open (`apps_control::recheck`; the workspace's live feed; the
-/// link of roll secrets' gateway).
-const ASKS_ITSELF: [&str; 3] = ["/v1/apps/", "/v1/workspace/", "/v1/secrets/gateways/{id}/connect"];
+/// What asks for itself what it has open (the workspace's live feed; the link of roll secrets'
+/// gateway).
+const ASKS_ITSELF: [&str; 2] = ["/v1/workspace/", "/v1/secrets/gateways/{id}/connect"];
 
 pub struct Door {
     accounts: Arc<roll_accounts::Accounts>,
@@ -25,15 +25,20 @@ pub struct Door {
     code: Option<Arc<code_control::Code>>,
     /// The API behind the gate.
     gated: OnceLock<Router>,
+    apps: OnceLock<Arc<apps_control::Apps>>,
 }
 
 impl Door {
     pub fn new(auth: &Auth, accounts: Arc<roll_accounts::Accounts>, access: Arc<roll_access::Access>, code: Option<Arc<code_control::Code>>) -> Arc<Door> {
-        Arc::new(Door { people: accounts.sessions(), accounts, access, gate: auth.rules(), code, gated: OnceLock::new() })
+        Arc::new(Door { people: accounts.sessions(), accounts, access, gate: auth.rules(), code, gated: OnceLock::new(), apps: OnceLock::new() })
     }
 
     pub fn set_gated(&self, router: Router) {
         let _ = self.gated.set(router);
+    }
+
+    pub fn set_apps(&self, apps: Arc<apps_control::Apps>) {
+        let _ = self.apps.set(apps);
     }
 
     async fn ask<'a>(&'a self, q: &'a Question) -> Result<Said<'a>, String> {
@@ -206,6 +211,34 @@ impl StillIn for Door {
 
     fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
         Box::pin(self.ask_afterwards(r, at))
+    }
+
+    /// Roll apps' shells, commands, tunnels and followed logs.
+    fn lasts(&self, q: &Question) -> bool {
+        q.route.starts_with("/v1/apps/")
+    }
+
+    fn last_words(&self, q: &Question, why: &str) -> Option<String> {
+        q.route.starts_with("/v1/apps/").then(|| apps_control::open::last_words(&q.route, why)).flatten()
+    }
+
+    fn cut(&self, q: &Question) {
+        let (Some(apps), Some(path)) = (self.apps.get(), q.path.as_deref().filter(|_| q.route.starts_with("/v1/apps/"))) else { return };
+        let (apps, access, route, path) = (apps.clone(), self.access.clone(), q.route.clone(), path.to_string());
+        let who = q.who.clone();
+        tokio::spawn(async move {
+            // As roll apps names whoever does something there.
+            let who = match who {
+                Who::Token { id, .. } => {
+                    let of = id.clone();
+                    let found = tokio::task::spawn_blocking(move || access.store.get(&of)).await;
+                    format!("token:{}", found.ok().and_then(Result::ok).map_or_else(|| id.to_string(), |g| g.name))
+                }
+                Who::Person { user, .. } => user,
+                Who::Own(_) => return,
+            };
+            apps.access_ended(&route, &path, who).await;
+        });
     }
 
     fn asks_about(&self, req: &Request, q: &mut Question) -> bool {

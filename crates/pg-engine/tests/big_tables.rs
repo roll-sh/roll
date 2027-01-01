@@ -1717,6 +1717,95 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+/// A build that reads the rows by itself keeps no more of them than its share of
+/// maintenance_work_mem: its entries, a btree's measure keys and a unique index's keys go through
+/// sorted runs. The same indexes, pg_class numbers and unique errors as from memory: expressions,
+/// predicates, INCLUDE, DESC, collations, long values, a hash index, REINDEX, and entries that
+/// can't go in as a run (a savepoint is open).
+#[test]
+fn serial_builds_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             CREATE TABLE sb (id int NOT NULL, a int, t text, u text COLLATE ci, c char(9), n numeric);
+             INSERT INTO sb SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE g % 211 END, md5(g::text) || CASE WHEN g % 1500 = 0 THEN repeat('long ', 15000) ELSE '' END, CASE WHEN g % 2 = 0 THEN 'Ab' ELSE 'aB' END || g / 3, 'c' || g % 40, g / 7.0 FROM generate_series(1, 6000) g;
+             VACUUM sb;
+             SET max_parallel_maintenance_workers = 0");
+        let builds = [
+            "CREATE UNIQUE INDEX sb_1 ON sb ((id * 2))",
+            "CREATE INDEX sb_2 ON sb ((a % 10), t)",
+            "CREATE INDEX sb_3 ON sb ((t || '-' || a)) INCLUDE (n) WHERE a > 5",
+            "CREATE INDEX sb_4 ON sb ((lower(u)) DESC NULLS LAST, id)",
+            "CREATE INDEX sb_5 ON sb (u, c)",
+            "CREATE INDEX sb_6 ON sb (t)",
+            "CREATE INDEX sb_7 ON sb USING hash ((id % 1000))",
+            "CREATE UNIQUE INDEX sb_8 ON sb (n, (a IS NULL))",
+            "CREATE INDEX sb_9 ON sb ((c || ''))",
+        ];
+        let queries = [
+            "SELECT count(*), sum(id) FROM sb WHERE id * 2 BETWEEN 100 AND 9000",
+            "SELECT a % 10, md5(t) FROM sb WHERE a % 10 = 3 AND t < '3' ORDER BY a % 10, t COLLATE \"C\", id",
+            "SELECT id FROM sb WHERE a > 5 AND t || '-' || a < '08' ORDER BY id",
+            "SELECT count(*), min(id) FROM sb WHERE lower(u) = 'ab77'",
+            "SELECT count(*), max(id) FROM sb WHERE u = 'AB500'",
+            "SELECT count(*), sum(length(t)) FROM sb WHERE t > 'a'",
+            "SELECT id FROM sb WHERE id % 1000 = 7 ORDER BY id",
+            "SELECT id, n FROM sb WHERE n < 3 AND a IS NOT NULL ORDER BY n, id",
+        ];
+        let bad = [
+            "CREATE UNIQUE INDEX sb_bad ON sb ((a % 10))",
+            "CREATE UNIQUE INDEX sb_bad ON sb (u)",
+            "CREATE UNIQUE INDEX sb_bad ON sb ((c || 'x'))",
+            "CREATE UNIQUE INDEX sb_bad ON sb ((CASE WHEN id < 5990 THEN id END)) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX sb_bad ON sb ((left(t, 1) || repeat('w', 40)))",
+        ];
+        let mut stats = Vec::new();
+        for (spill, savepoint) in [(None, false), (Some(4096), false), (Some(4096), true)] {
+            let spills = pg_engine::exec::parscan::index_build_spills();
+            let mut round = || {
+                if savepoint {
+                    run(&mut s, "BEGIN;\nSAVEPOINT a");
+                }
+                run(&mut s, &builds.join(";\n"));
+                if savepoint {
+                    run(&mut s, "COMMIT");
+                } else {
+                    run(&mut s, "REINDEX INDEX sb_2;\nREINDEX INDEX sb_4");
+                }
+                let mut got = Vec::new();
+                for q in queries {
+                    run(&mut s, "SET enable_seqscan = off");
+                    let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                    assert!(plan.contains("Index"), "{q}: {plan}");
+                    let by_index = rows(&mut s, q);
+                    run(&mut s, "RESET enable_seqscan;\nSET enable_indexscan = off;\nSET enable_indexonlyscan = off;\nSET enable_bitmapscan = off");
+                    assert_eq!(by_index, rows(&mut s, q), "{q}");
+                    run(&mut s, "RESET enable_bitmapscan;\nRESET enable_indexscan;\nRESET enable_indexonlyscan");
+                    got.push(by_index.join(" "));
+                }
+                got.extend(rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'sb\\_%' ORDER BY relname"));
+                for sql in bad {
+                    let e = s.query(sql).unwrap_err();
+                    assert!(e.message.contains("could not create unique index"), "{sql}: {e:?}");
+                    got.push(format!("{:?}", (e.code, e.message.clone(), e.detail.clone())));
+                }
+                stats.push(got);
+                run(&mut s, "DROP INDEX sb_1, sb_2, sb_3, sb_4, sb_5, sb_6, sb_7, sb_8, sb_9;\nVACUUM sb");
+            };
+            match spill {
+                Some(n) => pg_engine::exec::parscan::with_build_spill_bytes(n, round),
+                None => round(),
+            }
+            let spilled = pg_engine::exec::parscan::index_build_spills() - spills;
+            assert_eq!(spilled > 100, spill.is_some(), "{spilled} runs spilled");
+        }
+        assert_eq!(stats[0], stats[1]);
+        assert_eq!(stats[0], stats[2]);
+    });
+}
+
 /// An outer sink can already be open when a nested operation starts a
 /// subtransaction. Both fresh-write entry points must honor its rollback,
 /// including across a spill. A released subtransaction keeps its writes.
@@ -1981,6 +2070,29 @@ fn analyze_after_load_counts_indexes_without_cleanup() {
         let q = format!("SELECT count(*) FROM pg_class WHERE relname IN ('loaded_pkey','loaded_v')
             AND reltuples = {n} AND relpages > 1 AND relpages * 8192 = pg_relation_size(oid)");
         assert_eq!(rows(&mut s, &q), ["[Int8(2)]"]);
+    }
+}
+
+/// Rows of an INSERT .. SELECT are staged under CHECKs that only the row decides, their constant calls computed; not under one
+/// that calls a function for each row.
+#[test]
+fn checked_rows_are_staged() {
+    use pg_engine::exec::dml::stored_inserts;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE FUNCTION zero() RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin return 0; end';
+        CREATE FUNCTION same(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin return $1; end';
+        CREATE FUNCTION over(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'select $1 > zero()';
+        CREATE TABLE a (i int, CHECK (i > 0), CHECK (i % 1000 < 999 OR i IS NULL));
+        CREATE TABLE b (i int, CHECK (over(i)));
+        CREATE TABLE c (i int, CHECK (same(i) > 0));
+        CREATE TABLE src AS SELECT g AS i FROM generate_series(1, 900) g");
+    for (t, staged) in [("a", 1800), ("b", 1800), ("c", 0)] {
+        let before = stored_inserts();
+        run(&mut s, &format!("INSERT INTO {t} SELECT g FROM generate_series(1, 900) g;\nINSERT INTO {t} SELECT i FROM src"));
+        assert_eq!(stored_inserts() - before, staged, "{t}");
+        assert_eq!(rows(&mut s, &format!("SELECT count(*), sum(i) FROM {t}")), ["[Int8(1800), Int8(810900)]"]);
     }
 }
 
@@ -3752,7 +3864,7 @@ static CTAS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// CREATE TABLE AS writes its rows as its query returns them (`stream_new_rows`, its heap
 /// places from `sizing::Loading`): the same ctids and size as the same rows loaded at once (a
-/// materialized view's, `sizing::loaded`), modelled and past the model, as stored bytes from a
+/// materialized view's at a REFRESH, `sizing::loaded`), modelled and past the model, as stored bytes from a
 /// source laid out alike and decoded from a projection. Rows that can't go in as stored go in
 /// decoded: of a source with a dropped column, with a value stored out of line, with a value of
 /// 128 bytes or more. A CTAS that fails past the model leaves the size model as it was, and the
@@ -3769,7 +3881,7 @@ fn create_table_as_streams_its_rows() {
         for n in [800, 1500] {
             run(&mut s, &format!("CREATE TABLE src{n} (id int, v text, c float8);\nINSERT INTO src{n} SELECT g, 'v' || g, g / 7.0 FROM generate_series(1, {n}) g"));
             let s0 = stored();
-            run(&mut s, &format!("CREATE TABLE c{n} AS SELECT * FROM src{n};\nCREATE TABLE d{n} AS SELECT id, v || '' AS v, c FROM src{n};\nCREATE MATERIALIZED VIEW m{n} AS SELECT * FROM src{n}"));
+            run(&mut s, &format!("CREATE TABLE c{n} AS SELECT * FROM src{n};\nCREATE TABLE d{n} AS SELECT id, v || '' AS v, c FROM src{n};\nCREATE MATERIALIZED VIEW m{n} AS SELECT * FROM src{n} WITH NO DATA;\nREFRESH MATERIALIZED VIEW m{n}"));
             assert_eq!(stored() - s0, n as u64, "{n}: c{n}'s rows went in as stored, d{n}'s decoded");
             let want = rows(&mut s, &format!("SELECT ctid, id, v, c FROM m{n} ORDER BY ctid"));
             assert_eq!(want.len(), n);

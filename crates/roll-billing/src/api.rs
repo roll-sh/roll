@@ -153,7 +153,7 @@ async fn plans(State(b): S) -> R {
         // roll's own plan isn't one to buy or pick: it's never listed.
         "plans": b.plans().0.iter().filter(|p| !p.internal).map(|p| json!({
             "id": p.id, "name": p.name, "price_usd": crate::money::usd(p.price_nanos), "included_usd": crate::money::usd(p.included_nanos),
-            "asleep_free_gb": p.asleep_free_gb, "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas, "ci": p.ci,
+            "asleep_free_gb": p.asleep_free_gb, "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas, "ci": p.ci, "affiliated_orgs": p.affiliated_orgs,
         })).collect::<Vec<_>>(),
         "machines": {
             "per": "hour, billed per millisecond",
@@ -218,8 +218,10 @@ async fn me_portal(State(b): S, p: Me) -> R {
     Ok(Json(b.portal(&a, &page).await?))
 }
 
-async fn org(State(b): S, Path(org): Path<String>) -> R {
-    Ok(Json(b.summary(&b.org_account(&org)?)?))
+async fn org(State(b): S, p: Me, g: Option<Extension<roll_auth::Grant>>, Path(org): Path<String>) -> R {
+    // A token's person, as in their session; the operator's reads everything.
+    let viewer = p.map(|Extension(p)| p.user).or_else(|| g.and_then(|Extension(g)| g.user.map(|u| u.to_string())));
+    Ok(Json(b.summary_for(&b.org_account(&org)?, viewer.as_deref())?))
 }
 
 async fn org_days(State(b): S, Path(org): Path<String>) -> R {

@@ -14,6 +14,7 @@ ci-cache.workspace = true
 gh-scaleset.workspace = true
 roll-crypto.workspace = true
 agent-proto.workspace = true
+steps.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 # A runner's tree, packed to a file of its own and streamed (`ci_runners/api.rs`).
@@ -56,6 +57,7 @@ http-body-util.workspace = true
 # The gateway's public address: HTTP/1.1 to the gateway over a relay-forwarded stream.
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+memchr.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 pg-storage.workspace = true
@@ -84,6 +86,7 @@ url.workspace = true
 agent-host.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+libc.workspace = true
 object_store.workspace = true
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }

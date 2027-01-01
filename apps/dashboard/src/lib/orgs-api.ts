@@ -54,15 +54,16 @@ export interface OrgMember {
   public?: boolean;
   /** They're a member themselves (invited, or the org's maker), not only through `via`. */
   direct?: boolean;
-  /** The linked groups that make them a member, highest role first: their identity provider keeps them in. */
+  /** What makes them a member besides an invite, highest role first: a linked group (their identity provider keeps them in), or the org this one is affiliated with. */
   via?: OrgVia[];
 }
 
-/** A linked group that makes a person a member. */
+/** What makes a person a member: a linked group, or the org this one is affiliated with. */
 export interface OrgVia {
-  group: string;
+  group?: string;
+  org?: string;
   name: string;
-  role: OrgGroupRole;
+  role: OrgRole;
 }
 
 /** The roles a linked group gives: never owner (owners are people). */
@@ -96,6 +97,61 @@ export interface OrgInvite {
   created_by: string;
   created_at: number;
   expires_at: number;
+}
+
+/** Who of the parent's people are in an org affiliated with it: nobody, its owners and admins, or everyone; each with the role they have there. */
+export type AffiliateAccess = "none" | "admins" | "everyone";
+
+/** What a link between two orgs does (docs/orgs.md, "Affiliated organisations"). */
+export interface AffiliateTerms {
+  /** Both pages say so, to everyone. */
+  public: boolean;
+  /** The parent pays for what the other uses, on its own plan. */
+  pays: boolean;
+  access: AffiliateAccess;
+}
+
+/** An org at the other end of a link. */
+export interface Affiliation extends AffiliateTerms {
+  org: string;
+  name: string;
+  display_name: string;
+  members: number;
+  /** The caller's role there, if they're in it. */
+  role?: OrgRole | null;
+  since: number;
+}
+
+/** What one org asks of the other: what it would turn on. An owner of the other says yes. */
+export interface AffiliationAsk extends AffiliateTerms {
+  /** `oaf_…`. */
+  id: string;
+  /** The other org. */
+  org: string;
+  name: string;
+  display_name: string;
+  /** What the other org is to this one. */
+  as: AffiliateSide;
+  /** This org asked. */
+  sent: boolean;
+  /** They're affiliated already: it asks for more. */
+  linked: boolean;
+  /** Who asked, by handle. */
+  by?: string | null;
+  created_at: number;
+  expires_at: number;
+}
+
+export type AffiliateSide = "parent" | "child";
+
+/** `GET /v1/orgs/{org}/affiliated`. One level: an org with a parent has none of its own. */
+export interface Affiliated {
+  parent: Affiliation | null;
+  orgs: Affiliation[];
+  /** Its owners and admins: what's asked, either way. */
+  asks: AffiliationAsk[];
+  /** Its owners and admins: how many its plan takes. Not for an org with a parent. */
+  most?: number;
 }
 
 /** What `PATCH /v1/orgs/{org}` changes: the fields given. Renaming is an owner's; the old name redirects. */
@@ -136,6 +192,18 @@ export const orgsApi = {
   linkGroup: (o: string, group: string, role: OrgGroupRole) => call<OrgGroup>("PUT", `${org(o)}/groups/${encodeURIComponent(group)}`, { role }),
   /** Its people who aren't members another way leave the org; invited members stay as they were. */
   unlinkGroup: (o: string, group: string) => call<null>("DELETE", `${org(o)}/groups/${encodeURIComponent(group)}`),
+  /** The org it's affiliated with, or the orgs affiliated with it: those the caller may know of. */
+  affiliated: (o: string) => call<Affiliated>("GET", `${org(o)}/affiliated`),
+  /** A new org affiliated with this one (its owners and admins). 409 `plan_limit`, or as `create`. */
+  createAffiliated: (o: string, name: string, display_name: string, terms: AffiliateTerms) => call<Org>("POST", `${org(o)}/affiliated`, { name, display_name, ...terms }),
+  /** Link two orgs, or change what their link does (its owners). What takes the other's yes comes back as `ask`. */
+  affiliate: (o: string, other: string, change: Partial<AffiliateTerms> & { as?: AffiliateSide }) =>
+    call<{ affiliation: Affiliation | null; ask: AffiliationAsk | null }>("PUT", `${org(o)}/affiliated/${encodeURIComponent(other)}`, change),
+  /** Either side's owners. Nobody has to agree. */
+  unaffiliate: (o: string, other: string) => call<null>("DELETE", `${org(o)}/affiliated/${encodeURIComponent(other)}`),
+  acceptAffiliation: (o: string, ask: string) => call<Affiliated>("POST", `${org(o)}/affiliated/asks/${encodeURIComponent(ask)}/accept`),
+  /** Decline one they were asked, or take back one they asked. */
+  dropAffiliationAsk: (o: string, ask: string) => call<null>("DELETE", `${org(o)}/affiliated/asks/${encodeURIComponent(ask)}`),
   /** The signed-in person's own pending org invites (a session's, never a token's). */
   myInvites: () => call<OrgInvite[]>("GET", "/v1/org-invites"),
   /** `invite`: its id (`oin_…`) or the link's token (`?org_invite=`). */

@@ -287,7 +287,8 @@ impl Session {
                 args.len()
             )));
         }
-        let fmt = self.state.settings.borrow().format_ctx();
+        self.begin_input();
+        let fmt = self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time));
         let mut values = Vec::with_capacity(args.len());
         let mut any_null = false;
         for (i, raw) in args.into_iter().enumerate() {

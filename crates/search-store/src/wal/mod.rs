@@ -34,6 +34,10 @@
 //! would like to keep for fast local replay are dropped early instead (replay falls back to the
 //! objects).
 //!
+//! Objects are created, never replaced. A file's number that somebody else took under this node's
+//! name (a second process, or a listing that came short) fails the WAL: nothing in the file was
+//! acknowledged as being in object storage, and no record of the other's is written over.
+//!
 //! Fencing: when the store finds that a newer owner wrote a cluster, it fences the cluster here
 //! and every append for it fails with [`Fenced`] until [`crate::Store::set_epoch`] moves this node
 //! to an epoch at least that new.
@@ -344,6 +348,8 @@ struct State {
     closing: bool,
     abandon: bool,
     failed: Option<String>,
+    /// …because a file's number was taken ([`Failed::taken`]).
+    taken: bool,
     ship_inflight: usize,
     /// Append counters live under the lock the append holds anyway (no shared atomics on the
     /// hot path).
@@ -398,6 +404,14 @@ pub(crate) struct WalShared {
     shipper_done: watch::Sender<bool>,
 }
 
+/// Why a log failed ([`Wal::failed`]).
+#[derive(Clone, Debug)]
+pub struct Failed {
+    pub why: String,
+    /// A file's number was somebody else's: the next process takes one past it. Otherwise it's the disk.
+    pub taken: bool,
+}
+
 /// The node's WAL. Cheap to clone.
 #[derive(Clone)]
 pub struct Wal {
@@ -450,25 +464,27 @@ impl Wal {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let scan_dir = dir.clone();
         let recovered = tokio::task::spawn_blocking(move || recover_dir(&scan_dir)).await??;
-        let (mut remote_max, mut last_run) = (0, 0);
-        for (k, _) in objects.list(&keys::wal_prefix(node)).await? {
-            match (keys::parse_wal_key(&k), keys::parse_run_key(&k)) {
-                (Some((n, seq)), _) if n == node => remote_max = remote_max.max(seq),
-                (_, Some((n, first))) if n == node => last_run = last_run.max(first),
-                _ => {}
-            }
-        }
+        let number = |k: &str| keys::parse_wal_key(k).or_else(|| keys::parse_run_key(k)).filter(|(n, _)| *n == node).map(|(_, n)| n);
         let local_max = recovered.keys().next_back().copied().unwrap_or(0);
-        // Past every earlier run's start too: once garbage collection deleted a run's files,
-        // numbering could otherwise restart below an existing run marker, which would end this
-        // run's own ranges early (markers must grow with time).
-        let first_file = remote_max.max(local_max).max(last_run) + 1;
-        // Mark where this run starts before appending anything: an earlier run that died
-        // without closing its shards' ranges wrote only files below it, so garbage collection
-        // and replay can end those ranges here instead of reading (and keeping) every file
-        // this node writes from now on.
-        let marker = serde_json::to_vec(&serde_json::json!({ "first_file": first_file, "started_ms": now_ms() }))?;
-        objects.put(&keys::run_key(node, first_file), marker.into()).await.context("writing the WAL run marker")?;
+        let first_file = loop {
+            let asked = Instant::now();
+            let last = objects.highest(&keys::wal_prefix(node), |n| keys::wal_key(node, n), number).await?;
+            let (remote_max, ms) = (last.number.unwrap_or(0), asked.elapsed().as_millis() as u64);
+            tracing::info!(node, file = remote_max, pages = last.pages, ms, "search log: found its end");
+            // Past every earlier run's start too (`remote_max` counts the markers): once garbage
+            // collection deleted a run's files, numbering could otherwise restart below an existing
+            // run marker, which would end this run's own ranges early (markers must grow with time).
+            let first_file = remote_max.max(local_max) + 1;
+            // Mark where this run starts before appending anything: an earlier run that died
+            // without closing its shards' ranges wrote only files below it, so garbage collection
+            // and replay can end those ranges here instead of reading (and keeping) every file
+            // this node writes from now on.
+            let marker = serde_json::to_vec(&serde_json::json!({ "first_file": first_file, "started_ms": now_ms(), "run": format!("{:016x}", crate::random_u64()) }))?;
+            if objects.put_new(&keys::run_key(node, first_file), marker.into()).await.context("writing the WAL run marker")?.is_some() {
+                break first_file;
+            }
+            // Another process of this name starts at the same moment and has it: look again.
+        };
         let (ship_tx, ship_rx) = mpsc::unbounded_channel();
         let replay_budget = cfg.replay_cache_bytes;
         let sh = Arc::new(WalShared {
@@ -493,6 +509,7 @@ impl Wal {
                 closing: false,
                 abandon: false,
                 failed: None,
+                taken: false,
                 ship_inflight: 0,
                 appends: 0,
                 append_bytes: 0,
@@ -590,6 +607,17 @@ impl Wal {
             return Err(WalFull { unshipped_bytes: unshipped, limit: cap }.into());
         }
         Ok(())
+    }
+
+    /// Resolves once the log has failed, with why: from then on every append is refused, until another
+    /// process opens it. Two things do that: a write to the local disk that failed, and a file's number
+    /// that somebody else has. Object storage that's away, slow or refuses never does: uploads are
+    /// tried again for as long as it takes, and [`WalFull`] holds writes back meanwhile.
+    pub async fn failed(&self) -> Failed {
+        let mut durable = self.sh.durable.subscribe();
+        let _ = durable.wait_for(|m| m.failed).await;
+        let st = self.sh.st.lock();
+        Failed { why: st.failed.clone().unwrap_or_default(), taken: st.taken }
     }
 
     /// The last LSN handed out (0 before the first append).
@@ -888,7 +916,7 @@ impl Wal {
     }
 
     /// The file seq new appends go to.
-    pub(crate) fn current_file(&self) -> u64 {
+    pub fn current_file(&self) -> u64 {
         self.sh.st.lock().cur_file
     }
 
@@ -1453,12 +1481,18 @@ async fn run_shipper(sh: Arc<WalShared>, mut rx: mpsc::UnboundedReceiver<ShipMsg
                 Some(ShipMsg::Stop { drain }) => stop = Some(drain),
                 None => stop = Some(false),
             },
-            Some((seq, recovered, ok)) = inflight.next(), if !inflight.is_empty() => {
-                if !ok {
-                    // Abandoned mid-upload.
+            Some((seq, recovered, shipped)) = inflight.next(), if !inflight.is_empty() => {
+                if shipped == Shipped::No {
                     break;
                 }
-                if let Some(l) = sh.local.lock().get_mut(&seq)
+                // (It isn't on its way any more, so it holds no write back.)
+                if shipped == Shipped::Stays
+                    && let Some(l) = sh.local.lock().get(&seq)
+                {
+                    sh.unshipped.fetch_sub(l.len, Relaxed);
+                }
+                if shipped == Shipped::Stored
+                    && let Some(l) = sh.local.lock().get_mut(&seq)
                     && !l.shipped
                 {
                     l.shipped = true;
@@ -1489,15 +1523,36 @@ async fn run_shipper(sh: Arc<WalShared>, mut rx: mpsc::UnboundedReceiver<ShipMsg
 }
 
 /// Upload one sealed file, retrying until it succeeds. `false` if the WAL was abandoned.
-async fn ship_one(sh: &Arc<WalShared>, seq: u64, recovered: bool) -> bool {
+/// What became of a file to upload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shipped {
+    Stored,
+    /// Not stored, and never will be: it's only on this node.
+    Stays,
+    /// Abandoned mid-upload, or the WAL failed.
+    No,
+}
+
+async fn ship_one(sh: &Arc<WalShared>, seq: u64, recovered: bool) -> Shipped {
     let key = keys::wal_key(&sh.node, seq);
     let mut backoff = Duration::from_millis(50);
     loop {
         if sh.st.lock().abandon {
-            return false;
+            return Shipped::No;
         }
         match try_ship(sh, seq, &key, recovered).await {
-            Ok(()) => return true,
+            Ok(true) => return Shipped::Stored,
+            Ok(false) if recovered => {
+                // This run goes on. The file stays here, where replays on this node read it.
+                tracing::error!(key, "a WAL file of an earlier run never got to object storage: another process with this node's name took its number");
+                return Shipped::Stays;
+            }
+            Ok(false) => {
+                let mut st = sh.st.lock();
+                st.taken = true;
+                sh.fail(&mut st, format!("{key} was written by another process with this node's name"));
+                return Shipped::No;
+            }
             Err(e) => {
                 sh.counters.ship_retries.fetch_add(1, Relaxed);
                 tracing::warn!(error = %e, key, "shipping a WAL file failed, retrying");
@@ -1508,14 +1563,31 @@ async fn ship_one(sh: &Arc<WalShared>, seq: u64, recovered: bool) -> bool {
     }
 }
 
-async fn try_ship(sh: &Arc<WalShared>, seq: u64, key: &str, recovered: bool) -> anyhow::Result<()> {
-    // An earlier run may have shipped it and crashed before deleting the local copy.
-    if recovered && sh.objects.exists(key).await? {
-        return Ok(());
-    }
+/// Whether the object `key` is the file with this header.
+async fn is_file(objects: &Objects, key: &str, header: record::FileHeader) -> anyhow::Result<bool> {
+    // (Gone again by now: nobody's.)
+    let there = objects.get_range(key, 0..record::FILE_HEADER as u64).await?.ok_or_else(|| anyhow::anyhow!("{key} was there a moment ago"))?;
+    Ok(object::header(&there) == Some(header))
+}
+
+/// Uploads a file. False: its number is taken by an object that isn't this file.
+async fn try_ship(sh: &Arc<WalShared>, seq: u64, key: &str, recovered: bool) -> anyhow::Result<bool> {
     let len = sh.local.lock().get(&seq).map(|f| f.len).ok_or_else(|| anyhow::anyhow!("WAL file {seq} is not tracked"))?;
     let path = sh.path(seq);
     let level = sh.cfg.zstd_level;
+    // An earlier run may have shipped it and crashed before deleting the local copy.
+    if recovered && sh.objects.exists(key).await? {
+        let p = path.clone();
+        let head = tokio::task::spawn_blocking(move || -> std::io::Result<[u8; record::FILE_HEADER]> {
+            use std::io::Read;
+            let mut h = [0; record::FILE_HEADER];
+            File::open(p)?.read_exact(&mut h)?;
+            Ok(h)
+        })
+        .await??;
+        let header = record::FileHeader::decode(&head).ok_or_else(|| anyhow::anyhow!("not a WAL file"))?;
+        return is_file(&sh.objects, key, header).await;
+    }
     let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         use std::io::Read;
         let mut raw = Vec::with_capacity(len as usize);
@@ -1525,11 +1597,15 @@ async fn try_ship(sh: &Arc<WalShared>, seq: u64, key: &str, recovered: bool) -> 
     })
     .await??;
     let stored = data.len() as u64;
-    sh.objects.put(key, bytes::Bytes::from(data)).await?;
+    let header = object::header(&data).ok_or_else(|| anyhow::anyhow!("not a WAL object"))?;
+    // (What's there may be this file all the same: an upload whose answer was lost.)
+    if sh.objects.put_new(key, bytes::Bytes::from(data)).await?.is_none() && !is_file(&sh.objects, key, header).await? {
+        return Ok(false);
+    }
     sh.counters.files_shipped.fetch_add(1, Relaxed);
     sh.counters.shipped_raw_bytes.fetch_add(len, Relaxed);
     sh.counters.shipped_stored_bytes.fetch_add(stored, Relaxed);
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

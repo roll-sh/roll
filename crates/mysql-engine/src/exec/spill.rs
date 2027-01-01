@@ -18,7 +18,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 /// Bytes read and written at once.
-const CHUNK: usize = 128 << 10;
+pub const CHUNK: usize = 128 << 10;
 
 /// The files a hash is split into.
 pub const FAN: usize = 16;
@@ -409,8 +409,13 @@ impl Reader {
             }
             self.run = None;
         }
+        let at = self.at;
         self.at += 1;
-        Ok(self.kept.rows.get(self.at - 1).cloned())
+        // (Once nobody else can go through the list its rows are given away.)
+        Ok(match Arc::get_mut(&mut self.kept) {
+            Some(kept) => kept.rows.get_mut(at).map(std::mem::take),
+            None => self.kept.rows.get(at).cloned(),
+        })
     }
 
     /// Some rows, at least one; `None` at the end.

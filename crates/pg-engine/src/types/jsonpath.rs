@@ -549,10 +549,14 @@ fn lex_string(b: &[char]) -> Result<(String, usize)> {
                             .take(2)
                             .take_while(|c| c.is_ascii_hexdigit())
                             .collect();
-                        if hex.is_empty() {
-                            return Err(bad("invalid hexadecimal character sequence"));
+                        if hex.len() < 2 {
+                            return Err(bad(&format!("invalid hexadecimal character sequence at or near \"\\x{hex}\"")));
                         }
                         i += hex.len();
+                        // (addUnicodeChar, as for \u0000 below.)
+                        if hex == "00" {
+                            return Err(Error::new(code::UNTRANSLATABLE_CHARACTER, "unsupported Unicode escape sequence").detail("\\u0000 cannot be converted to text."));
+                        }
                         s.push(
                             char::from_u32(u32::from_str_radix(&hex, 16).unwrap())
                                 .unwrap_or('\u{fffd}'),
@@ -2628,7 +2632,7 @@ impl<'a> Exec<'a> {
     fn dt_ctx(&self) -> super::datetime::DtCtx<'_> {
         super::datetime::DtCtx {
             tz: &self.tz,
-            now: 0,
+            now: super::datetime::Clock::NONE,
             order: super::datetime::DateOrder::Mdy,
             interval_style: super::text::IntervalStyle::Postgres,
             abbrevs: "Default",

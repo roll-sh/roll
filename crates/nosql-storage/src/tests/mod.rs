@@ -3,9 +3,11 @@
 
 mod bench;
 mod compaction;
+mod history;
 mod lifecycle;
 mod lsm;
 mod memory;
+mod merges;
 mod model;
 mod persist;
 mod sstable;

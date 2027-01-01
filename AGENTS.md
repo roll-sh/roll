@@ -154,6 +154,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     checks without a Rust build. `pnpm dev:space` reports builds across worktrees, add
     `--target-dir <path>` for external caches. On APFS, `--compress` keeps libraries usable.
     Mixing toolchains in the same target duplicates artifacts.
+  - Nothing computes for more than about 10 ms on a runtime thread: what may (packing, hashing or parsing megabytes, SQLite over many
+    rows, a large import) goes into `steps::aside` (`crates/steps`: `block_in_place` where the runtime has several threads; a test
+    refuses a direct call) or onto a thread of its own (`spawn_blocking`), because what rests or is queued on that thread waits with
+    it, even while another one is idle.
+    With two threads, one of them held for 2 s, 51 of a hundred tasks that compute 5 ms and `yield_now` waited over a second, 63 when
+    they woke themselves instead, and none when the holder worked aside; a request that holds a thread says so (`held_ms`,
+    docs/cloud/README.md "Logs").
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
     `Product::prefixes`: off products' 404s and the metrics read it. Access lines and EMF metrics
@@ -661,13 +668,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     never downloads, uploads or logs a sign-in; its cloaking is off; a member's pasted sign-in and
     the pool's client keys are sealed to the daemon that opens them, like endpoint keys. Absolute,
     pool or not: roll's control plane, relay and database never hold a provider credential, and
-    nothing is shared across owners. Endpoints (a base
+    nothing is shared across owners (but a gateway's keys, "In an organization" below). Endpoints (a base
     URL and a key: CLIProxyAPI, a gateway) can be set from roll per machine (docs/code/agents.md,
     "Endpoints"): the browser seals the key to that daemon's `seal_key` (`lib/agents-seal.ts`), the
     relay only checks the box's shape and forwards it (never stores, logs or returns a key), and only
     the daemon opens it, keeps it in `agent.db` (0600) and gives it to the processes of the providers
     that use the endpoint (never terminals, records or `hello`). Owner endpoint profiles on the relay
-    never hold a key, and nothing is shared across owners. Keys may also come from `config.toml`, a
+    never hold a key, and no profile is shared across owners. Keys may also come from `config.toml`, a
     sandbox's sealed env, or a 1Password reference the daemon reads on the machine.
   - Machine tokens (`rlm_…`) only open the relay link; code access is a per-command, one-repo,
     short-lived grant (`rlg_…`). Both are looked up on every use, never cached.
@@ -719,6 +726,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       that answered it; the next credential in the owner's order — including another API key of
       the same provider, or the subscription — may take over, as CLIProxyAPI pools them. A
       refused `roll://` key still bars its provider whole.
+    - **In an organization** (`code-control/src/agents/gateway_share.rs`, gateway.md "In an
+      organization"; the user's request): a person's gateway may run the bots and sandboxes of the
+      organizations they run. That's the one thing shared across owners: keys, never a sign-in, each
+      standing only while the person still runs the organization, asked on every use. They can also
+      hand theirs over for good (`gateway_handover.rs`, "To an organization"; the user's request):
+      sign-ins go sealed machine to machine as in any move, and the gateway is the organization's
+      from then on.
     - **Its people** (`code-control/src/agents/gateway_people.rs`, gateway.md "Members' limits",
       "Leaving"): a key of someone who doesn't manage the gateway has the plan's members' limits
       (a daily budget per person, on the host), never limits they chose; a public key works only

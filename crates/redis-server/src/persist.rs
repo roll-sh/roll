@@ -117,6 +117,14 @@ pub struct Manifest {
     /// ([`Manifest::restored_at`]). Kept when `base` goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_ms: Option<i64>,
+    /// The primary outside that the database follows, sealed ([`crate::follows::Whom`]). Only the
+    /// database's own manifest has it: no branch, archive or restored state follows anybody. A server from
+    /// before it leaves it out of the manifests it writes, and following ends there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
+    /// Where in its primary's stream the log is, while it's made of that one's ([`crate::follows::Position`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<crate::follows::Position>,
     /// The stored object's version when it was read (what replacing it compares against).
     #[serde(skip)]
     pub version: Option<ObjectVersion>,
@@ -124,6 +132,9 @@ pub struct Manifest {
     /// one only when that changes, so whoever reads on from there goes on in this one.
     #[serde(skip)]
     pub selected: u16,
+    /// When the last of what was read was written (Unix ms).
+    #[serde(skip)]
+    pub last_ms: i64,
 }
 
 impl Manifest {
@@ -384,6 +395,8 @@ pub struct ShipperConfig {
     pub zstd_level: i32,
     /// Without one, databases never snapshot and loads replay their whole log.
     pub codec: Option<Arc<dyn SnapshotCodec>>,
+    /// Without one, whom a database follows isn't kept: following ends with its stay on this server.
+    pub seal: Option<Arc<dyn crate::follows::Seal>>,
 }
 
 impl Default for ShipperConfig {
@@ -394,6 +407,7 @@ impl Default for ShipperConfig {
             manifest_interval: Duration::from_secs(30),
             zstd_level: 1,
             codec: None,
+            seal: None,
         }
     }
 }
@@ -597,6 +611,10 @@ impl Shipper {
         let own = Arc::downgrade(&stay);
         let (feed_id, offset) = db.subscribe(sink);
         let log = self.log();
+        // Sealed with the key of now.
+        if let (crate::follows::Entry::Primary(whom), Some(seal)) = (self.followed(&db.id, &manifest), &self.cfg.seal) {
+            manifest.follows = Some(seal.seal(&db.id, &serde_json::to_vec(&whom)?));
+        }
         manifest.end = offset;
         manifest.node = Some(log.clone());
         manifest.after_seq = self.last_seq();
@@ -809,7 +827,11 @@ impl Shipper {
     }
 
     async fn store_manifest_now(self: Arc<Self>, id: String, _one: OwnedMutexGuard<()>) -> anyhow::Result<bool> {
-        let id = id.as_str();
+        self.write_manifest(&id).await
+    }
+
+    /// With `manifest_lock` held.
+    async fn write_manifest(self: &Arc<Self>, id: &str) -> anyhow::Result<bool> {
         let (log, mut m, replaced) = {
             let mut dbs = self.dbs.lock();
             let Some(l) = dbs.get_mut(id) else { return Ok(false) };
@@ -1009,6 +1031,7 @@ impl Shipper {
                         // (No moment is given up here: the next snapshot looks which ones are too old.)
                         l.add_snapshot(&own.id, SnapRef { key, offset, at_ms, selected: 0 }, i64::MIN);
                         l.manifest.restored_ms = Some(at_ms);
+                        l.manifest.position = own.position().filter(|_| me.cfg.seal.is_some());
                         // Nothing written from here on is stored before the manifest that has the copy.
                         l.named = None;
                         l.replaced += 1;
@@ -1025,8 +1048,70 @@ impl Shipper {
     }
 
     /// Whether this very `db` is shipped, and not another stay of the database it is.
-    fn ships(&self, db: &Database) -> bool {
+    pub(crate) fn ships(&self, db: &Database) -> bool {
         self.dbs.lock().get(&db.id).is_some_and(|l| Arc::downgrade(&l.stay).ptr_eq(&db.stay()))
+    }
+
+    /// What `m`, the manifest of database `id`, says about following.
+    pub fn followed(&self, id: &str, m: &Manifest) -> crate::follows::Entry {
+        crate::follows::open(self.cfg.seal.as_deref(), id, m.follows.as_deref())
+    }
+
+    /// Store whom `db` follows from now on (`None`: nobody), and where it is in that one's stream (`None`: as
+    /// it was; nowhere, if it follows nobody). When this returns it's in storage. An error: it's
+    /// as before here, and nothing is written to the log until storage says so too, since the new entry may
+    /// have got there all the same (an answer can be lost), and a load that follows it would replace what
+    /// was written. Nothing is stored, and nothing is wrong, where that isn't kept at all.
+    pub async fn follow(self: &Arc<Self>, db: &Arc<Database>, whom: Option<&crate::follows::Whom>, position: Option<crate::follows::Position>) -> anyhow::Result<()> {
+        let sealed = match (whom, &self.cfg.seal) {
+            (Some(w), Some(seal)) => Some(seal.seal(&db.id, &serde_json::to_vec(w)?)),
+            _ => None,
+        };
+        let (me, id, stay, nobody) = (self.clone(), db.id.clone(), db.stay(), whom.is_none());
+        to_its_end("storing whom a redis database follows", async move {
+            // (No segment is on its way that goes by the entry from before.)
+            let _serial = me.flush_lock.lock().await;
+            let _one = me.manifest_lock.lock().await;
+            let enter = |entry: Option<String>, position: Option<crate::follows::Position>| {
+                let mut dbs = me.dbs.lock();
+                let l = dbs.get_mut(&id).filter(|l| Arc::downgrade(&l.stay).ptr_eq(&stay))?;
+                l.named = None;
+                l.dirty = true;
+                Some((std::mem::replace(&mut l.manifest.follows, entry), std::mem::replace(&mut l.manifest.position, position)))
+            };
+            let known = me.dbs.lock().get(&id).and_then(|l| l.manifest.position.clone());
+            let position = if nobody { None } else { position.or(known.clone()) };
+            if sealed.is_none() && known == position && me.dbs.lock().get(&id).is_some_and(|l| Arc::downgrade(&l.stay).ptr_eq(&stay) && l.manifest.follows.is_none()) {
+                return Ok(());
+            }
+            let Some((was, at)) = enter(sealed, position) else { anyhow::bail!("the database left this server") };
+            let stored = me.write_manifest(&id).await;
+            if matches!(stored, Ok(true)) {
+                return Ok(());
+            }
+            if enter(was, at).is_some() {
+                // (If this fails as well, whatever is written next sees to it.)
+                let _ = me.write_manifest(&id).await;
+            }
+            stored.and_then(|_| anyhow::bail!("the database left this server"))
+        })
+        .await
+    }
+
+    /// Whom `db` follows, as it's kept.
+    pub fn follows(&self, db: &Database) -> crate::follows::Entry {
+        let m = self.dbs.lock().get(&db.id).and_then(|l| l.manifest.follows.clone());
+        crate::follows::open(self.cfg.seal.as_deref(), &db.id, m.as_deref())
+    }
+
+    /// Where `db` is in its primary's stream, as it's kept.
+    pub fn position(&self, db: &Database) -> Option<crate::follows::Position> {
+        self.dbs.lock().get(&db.id).and_then(|l| l.manifest.position.clone())
+    }
+
+    /// Whether whom a database follows is kept here.
+    pub fn keeps_follows(&self) -> bool {
+        self.cfg.seal.is_some()
     }
 
     /// Whether what `db` is made of is stored, but for its log ([`Shipper::replace`]): stored now, if
@@ -1151,6 +1236,10 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
     let mut st = Replay { to_a_gap: true, ..Default::default() };
     let mut m = match read_manifest(objects, &id).await? {
         Some(m) => {
+            if m.follows.is_some() {
+                // Its primary says what goes, and when: nothing expires by itself, from the first key on.
+                db.as_replica();
+            }
             let fence = match &m.node {
                 Some(log) => Some(fence_log(objects, log, m.after_seq).await?),
                 None => None,
@@ -1166,9 +1255,14 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
                     Some(gap) => tracing::error!(db = id, loaded_to = st.applied, goes_on_at = gap, archive, "a redis log has a gap: the database is loaded up to it, the rest is kept in an archive"),
                     None => tracing::warn!(db = id, archive, "a redis log's positions had jumped: the database is loaded from its last snapshot, what was before is kept in an archive"),
                 }
-                let kept = Manifest { stream: Some(whole.stream.clone().unwrap_or_else(|| id.clone())), version: None, ..whole };
+                let kept = Manifest { stream: Some(whole.stream.clone().unwrap_or_else(|| id.clone())), version: None, follows: None, position: None, ..whole };
                 anyhow::ensure!(create_manifest(objects, &archive, &kept).await?, "the archive {archive} exists already; try again");
                 m.restored_ms = Some(at_ms);
+                m.position = None;
+            }
+            if m.follows.is_none() {
+                // It's a primary from here on, and writes what's nobody else's.
+                m.position = None;
             }
             m
         }
@@ -1176,6 +1270,8 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
     };
     db.set_offset(st.applied);
     m.end = st.applied;
+    m.selected = st.dbsel;
+    m.last_ms = st.last_ms;
     Ok(m)
 }
 
@@ -1446,6 +1542,9 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: im
         }
         st.manifests += 1;
     }
+    // What a manifest let go of while this pass read them counts from here, not from its start: the wait
+    // is whole however long a pass takes.
+    let read = redis_engine::util::now_ms();
     let live = |key: &str| {
         keep.contains(key)
             || key.strip_prefix("redis/seg/").and_then(|k| k.split_once('/')).is_some_and(|(node, _)| {
@@ -1453,7 +1552,7 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: im
                 after.get(node).is_some_and(|a| seq_of(key).is_some_and(|s| s > *a))
             })
     };
-    let cutoff = now - min_age.as_millis() as i64;
+    let cutoff = if min_age.is_zero() { read } else { now - min_age.as_millis() as i64 };
     let mut next = HashMap::new();
     let mut doomed = Vec::new();
     for (key, size) in candidates {
@@ -1461,7 +1560,7 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: im
             continue;
         }
         st.unreferenced += 1;
-        let since = pending.remove(&key).unwrap_or(now);
+        let since = pending.remove(&key).unwrap_or(read);
         if since <= cutoff {
             doomed.push((key, size));
         } else {

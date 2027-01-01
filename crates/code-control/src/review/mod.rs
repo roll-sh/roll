@@ -29,7 +29,7 @@ use crate::model::{Blocker, Change, ChangeState, RepoRow};
 use crate::service::{FileWrite, WriteFiles};
 use crate::{Caller, Code, Error, Result, cs_id, new_id};
 use axum::http::HeaderMap;
-use code_store::{ChangesetId, FileStatus, Mode, RepoPath};
+use code_store::{ChangesetId, FileStatus, Mode, RepoPath, Within};
 use codeowners::Codeowners;
 use rules::{ByPaths, FEW_STEPS, Facts, MOST_STEPS, ReviewFile, Rules, RulesPatch, Status};
 use serde::{Deserialize, Serialize};
@@ -484,21 +484,26 @@ impl Code {
         // A file that couldn't be read (object storage down) isn't remembered as absent for the head.
         let mut failed = false;
         if let Some(h) = head {
-            match self.store.read_file(&r.id, &h, rules::FILE).await {
-                Ok(None) => {}
-                Ok(Some(f)) if f.mode != Mode::Regular => {
+            match self.store.read_file_within(&r.id, &h, rules::FILE, rules::MAX_BYTES as u64).await {
+                Ok(Within::None) => {}
+                Ok(Within::Longer(_)) => cfg.file = Some(rules::too_long()),
+                Ok(Within::File(f)) if f.mode != Mode::Regular => {
                     cfg.file = Some(ReviewFile { path: rules::FILE.into(), errors: vec![format!("{} must be a regular file", rules::FILE)], ..Default::default() })
                 }
-                Ok(Some(f)) => cfg.file = Some(rules::parse_file(&String::from_utf8_lossy(&f.data))),
+                Ok(Within::File(f)) => cfg.file = Some(rules::parse_file(&String::from_utf8_lossy(&f.data))),
                 Err(e) => {
                     failed = true;
                     cfg.file = Some(ReviewFile { path: rules::FILE.into(), errors: vec![format!("{}: {e}", rules::FILE)], ..Default::default() })
                 }
             }
             for path in codeowners::PATHS {
-                match self.store.read_file(&r.id, &h, path).await {
-                    Ok(Some(f)) if f.mode == Mode::Regular => {
+                match self.store.read_file_within(&r.id, &h, path, codeowners::MAX_BYTES as u64).await {
+                    Ok(Within::File(f)) if f.mode == Mode::Regular => {
                         cfg.codeowners = Codeowners::parse(path, &String::from_utf8_lossy(&f.data));
+                        break;
+                    }
+                    Ok(Within::Longer(_)) => {
+                        cfg.codeowners = Codeowners::too_long(path);
                         break;
                     }
                     Ok(_) => {}
@@ -1113,9 +1118,14 @@ impl Code {
                 self.store.entry(&r.id, &at, path.as_str())?.filter(|e| !e.is_tree()).ok_or_else(missing)?;
                 return Ok((path.as_str().to_string(), 0, 0, c.revision, cs_id(&at)));
             }
-            let file = self.store.read_file(&r.id, &at, path.as_str()).await?.ok_or_else(missing)?;
-            if file.data.len() as u64 > MAX_THREAD_FILE || code_store::git::is_binary(&file.data) {
-                return Err(Error::Invalid(format!("{} can't have line comments (binary or too large)", path.as_str())));
+            let no_lines = || Error::Invalid(format!("{} can't have line comments (binary or too large)", path.as_str()));
+            let file = match self.store.read_file_within(&r.id, &at, path.as_str(), MAX_THREAD_FILE).await? {
+                Within::File(f) => f,
+                Within::Longer(_) => return Err(no_lines()),
+                Within::None => return Err(missing()),
+            };
+            if code_store::git::is_binary(&file.data) {
+                return Err(no_lines());
             }
             let n = lines::count_lines(&String::from_utf8_lossy(&file.data)) as u64;
             if end > n.max(1) {
@@ -1329,7 +1339,8 @@ impl Code {
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
         let mut files = BTreeMap::new();
         for (path, mut edits) in by_path {
-            let file = self.store.read_file(&r.id, &head, &path).await?.ok_or_else(|| Error::Conflict(format!("{path} is gone")))?;
+            // (Only lines of a file that may have threads have a suggestion.)
+            let file = self.store.read_file_within(&r.id, &head, &path, MAX_THREAD_FILE).await?.file().ok_or_else(|| Error::Conflict(format!("{path} is gone, or too large now")))?;
             let mut text = String::from_utf8(file.data.to_vec()).map_err(|_| Error::Unprocessable(format!("{path} isn't text")))?;
             edits.sort_by_key(|e| e.0);
             if edits.windows(2).any(|w| w[1].0 <= w[0].1) {
@@ -1396,8 +1407,8 @@ impl Code {
             let read = |at: ChangesetId| {
                 let path = t.path.clone();
                 async move {
-                    match self.store.read_file(&r.id, &at, &path).await {
-                        Ok(Some(f)) if f.data.len() as u64 <= MAX_THREAD_FILE && !code_store::git::is_binary(&f.data) => {
+                    match self.store.read_file_within(&r.id, &at, &path, MAX_THREAD_FILE).await {
+                        Ok(Within::File(f)) if !code_store::git::is_binary(&f.data) => {
                             Some(String::from_utf8_lossy(&f.data).into_owned())
                         }
                         _ => None,

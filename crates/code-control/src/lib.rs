@@ -31,6 +31,7 @@ pub mod leaks;
 pub mod github;
 pub mod hosts;
 pub mod inbox;
+mod files_room;
 mod intake;
 mod mcp_room;
 pub mod mine;
@@ -68,7 +69,7 @@ pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
-pub use orgs::{MadeOrg, OrgAccess, OrgPeople, OrgPerson, OrgReach, OrgRefusal, Orgs, PublicOrg, RepoPermission};
+pub use orgs::{AffiliatedOrg, Affiliations, MadeOrg, OrgAccess, OrgPeople, OrgPerson, OrgReach, OrgRefusal, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 /// A bot's turn's platform grant's rules (docs/code/bots.md §5.14), for tests that mint one as roll code would.
 pub use bots::platform::rules as turn_rules;
@@ -683,8 +684,12 @@ pub struct Code {
     pub(crate) github_listener: std::sync::OnceLock<GitHubListener>,
     /// Deliveries of git hosts as they arrive.
     pub(crate) intake: intake::Intake,
+    /// What files take while they're read and sent.
+    pub(crate) files: Arc<files_room::Files>,
     /// What `/v1/code/mcp`'s requests take.
     pub(crate) messages: mcp_room::Messages,
+    /// Pushes with too much for a delivery to read by itself.
+    pub(crate) large_pushes: github::push_scan::Line,
     /// Repos connected to other hosts: their mirrors, imports and reconcilers here.
     pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
@@ -895,6 +900,7 @@ impl Code {
         let mcp_audit = mcp::audit_writer(db.sql().clone())?;
         let intake = intake::Intake::new(config.room.as_ref());
         let messages = mcp_room::Messages::new(config.room.as_ref());
+        let files = files_room::Files::new(config.room.as_ref());
         let code = Arc::new_cyclic(|me| Code {
             config,
             store,
@@ -923,7 +929,9 @@ impl Code {
             github: std::sync::OnceLock::new(),
             github_listener: std::sync::OnceLock::new(),
             intake,
+            files,
             messages,
+            large_pushes: Default::default(),
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),

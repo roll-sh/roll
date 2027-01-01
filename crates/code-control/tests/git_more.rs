@@ -430,3 +430,61 @@ async fn update_branch_rebases_on_the_default_branch() {
     assert!(v["error"].as_str().unwrap().contains("notes.txt"), "{v}");
     assert_eq!(r.a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await["revision"], 1, "a conflict changes nothing");
 }
+
+/// However much a push brings, the runtime's thread is there for everybody else: storing it and landing it compute on others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_push_of_a_long_history_holds_nobody_up() {
+    use std::io::Write;
+    let r = setup().await;
+    let w = r.home.join("w");
+    // Every commit has another version of one folder: a small pack, and much to read.
+    let (home, dir) = (r.home.clone(), w.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut c = std::process::Command::new("git").args(["fast-import", "--quiet"]).current_dir(&dir).env("HOME", &home).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let mut to = std::io::BufWriter::new(c.stdin.take().unwrap());
+        for i in 0..1000 {
+            let from = if i == 0 { "from refs/heads/main^0\n" } else { "" };
+            write!(to, "commit refs/heads/long\ncommitter Agent <agent@roll.sh> {} +0000\ndata 1\nc\n{from}M 644 inline data/{i:04}\ndata 5\n{i:04}\n\n", 1_760_000_000 + i).unwrap();
+        }
+        drop(to);
+        assert!(c.wait().unwrap().success());
+    })
+    .await
+    .unwrap();
+
+    // Beside the push somebody has a little to do, again and again. What their thread computed between two turns of theirs is what they
+    // waited for. (Its own time: how busy the machine is doesn't count, nor what only waits. A stretch at whose end they're on another
+    // thread isn't seen.)
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let over = done.clone();
+    let beside = tokio::spawn(async move {
+        let (mut last, mut longest, mut turns) = (own_time(), std::time::Duration::ZERO, 0);
+        while !over.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+            let now = own_time();
+            if now.0 == last.0 {
+                longest = longest.max(now.1 - last.1);
+            }
+            (last, turns) = (now, turns + 1);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        (longest, turns)
+    });
+    let (home, dir) = (r.home.clone(), w.clone());
+    let out = tokio::task::spawn_blocking(move || git_raw(&home, &dir, &["push", "-q", "origin", "long:main"])).await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (longest, turns) = beside.await.unwrap();
+    assert!(longest < std::time::Duration::from_millis(500) && turns > 100, "{longest:?} without a break, {turns} turns");
+    // And it landed as it was.
+    let head = git(&r.home, &w, &["rev-parse", "long"]).trim().to_string();
+    assert_eq!(r.a.ok("GET", "/v1/code/repos/acme/web", None).await["head_git"], head);
+}
+
+/// The thread this runs on, and how long that has computed.
+fn own_time() -> (std::thread::ThreadId, std::time::Duration) {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: it only writes to `t`.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+    (std::thread::current().id(), std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+}

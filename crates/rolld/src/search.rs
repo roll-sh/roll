@@ -329,7 +329,7 @@ impl Search {
     /// in the system database and acknowledgements once writes are in object storage.
     #[allow(clippy::too_many_arguments)]
     /// `open`: the daemon enforces no operator token (one person's own node).
-    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, keys: Option<&roll_keyring::DeploymentKeys>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
+    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, db_ca: Option<&Path>, public: Option<&crate::edge::Public>, keys: Option<&roll_keyring::DeploymentKeys>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
         let mut cfg = SearchConfig::local(home.join("search"));
         let fleet = (cluster.backend_name() != "memory").then(|| cluster.clone());
         cfg.node_name = node.to_string();
@@ -340,6 +340,7 @@ impl Search {
             };
             cfg.catalog = Some(db.to_string());
             cfg.catalog_connections = db_connections;
+            cfg.catalog_ca = db_ca.map(Path::to_path_buf);
             // Another node replays this one's WAL after a takeover.
             cfg.sync_objects = true;
             // WAL objects are named by the node: the cluster's node id is unique per process.
@@ -479,6 +480,17 @@ impl Search {
         let control = Control::open(cfg, objects, wal).await?;
         if let Some(c) = &fleet {
             control.join(c.clone())?;
+            // A node that can't log any more refuses every write, and looks healthy: it hands over and
+            // ends, as on a stop, when that can help, and whoever started it starts another.
+            #[cfg(unix)]
+            tokio::spawn({
+                let (wal, nodes) = (control.data.wal().clone(), search_control::cluster::Nodes(c.clone()));
+                async move {
+                    search_control::cluster::ends(wal.failed(), nodes).await;
+                    // SAFETY: a signal to this process itself, which listens for it from its start.
+                    unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+                }
+            });
         }
         let listener = crate::listen::bind(args.search_http).map_err(|e| anyhow::anyhow!("bind {}: {e}", args.search_http))?;
         info!(addr = %args.search_http, tls = control.cfg.tls, domain = ?control.cfg.domain, storage = %control.objects().description, clustered = fleet.is_some(), "search listening");
@@ -569,10 +581,7 @@ pub fn home_of(workspace: std::sync::Arc<roll_workspace::Workspace>) -> search_c
 
 /// A quick write to the workspace database from an async hook, on a worker that may block.
 fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
-        _ => f(),
-    }
+    steps::aside(f)
 }
 
 /// Whether this node runs the homes and links passes now: on a fleet, the holder of the

@@ -421,6 +421,17 @@ pub struct Follower {
     restored: std::sync::atomic::AtomicI64,
     /// How many links to a Redis primary there were: what one that ended began is no longer wanted.
     links: AtomicU64,
+    /// The history its data is of ([`crate::follows::Whom::history`]). `None`: whatever the primary has is
+    /// wanted, REPLICAOF asked for it and no link was up since.
+    history: Mutex<Option<String>>,
+    /// It asks for what comes after what it has, and expects no copy.
+    goes_on: std::sync::atomic::AtomicBool,
+    /// It waits for its turn to take one ([`crate::copies`]).
+    pub waits: std::sync::atomic::AtomicBool,
+    /// How often a copy gave way to others.
+    gave_way: std::sync::atomic::AtomicU32,
+    /// A link was up in this stay.
+    up: std::sync::atomic::AtomicBool,
     /// Why the primary's data isn't taken (INFO says so).
     pub refused: Mutex<Option<String>>,
 }
@@ -450,9 +461,7 @@ impl Follower {
     }
 
     pub fn with_codec(db: Arc<Database>, codec: Option<Arc<dyn persist::SnapshotCodec>>) -> Arc<Self> {
-        for s in &db.shards {
-            s.engine.lock().replica = true;
-        }
+        db.as_replica();
         let applied = db.stream_offset();
         Arc::new(Self {
             db,
@@ -468,6 +477,11 @@ impl Follower {
             selected: Default::default(),
             restored: Default::default(),
             links: Default::default(),
+            history: Default::default(),
+            goes_on: Default::default(),
+            waits: Default::default(),
+            gave_way: Default::default(),
+            up: Default::default(),
             refused: Default::default(),
         })
     }
@@ -498,9 +512,7 @@ impl Follower {
     pub fn promote(&self) {
         self.stop.notify_waiters();
         self.stop.notify_one();
-        for s in &self.db.shards {
-            s.engine.lock().replica = false;
-        }
+        self.db.as_primary();
         // A storage follower's stream is where it applied up to; a Redis follower's moved with
         // every re-published byte already.
         if !self.redis.load(Ordering::Relaxed) {

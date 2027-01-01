@@ -1,0 +1,175 @@
+>>> c825df72 s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, s VARCHAR(20))
+  ok 0
+>>> 27de460d s1 CREATE TABLE none LIKE t
+  ok 0
+>>> ae35e0ea s1 INSERT INTO t VALUES (1, 1, 5, 'b'), (2, 1, NULL, 'a'), (3, 2, 7, 'a'), (4, NULL, -3, NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 08f5ee0a s1 SELECT COUNT(*), COUNT(n), SUM(n), AVG(n), MIN(s), MAX(n), GROUP_CONCAT(s ORDER BY id), COUNT(DISTIN
+# COUNT(*) longlong(21) charset 63 not_null binary
+# COUNT(n) longlong(21) charset 63 not_null binary
+# SUM(n) newdecimal(33) charset 63 binary
+# AVG(n) newdecimal(16,4) charset 63 binary
+# MIN(s) var_string(80,31) charset 255
+# MAX(n) long(11) charset 63 binary
+# GROUP_CONCAT(s ORDER BY id) long_blob(65536,31) charset 255
+# COUNT(DISTINCT s) longlong(21) charset 63 not_null binary
+# BIT_AND(n) longlong(21) charset 63 not_null unsigned binary
+# JSON_ARRAYAGG(n) json(4294967292,31) charset 255 binary
+# STDDEV(n) double(23,31) charset 63 binary
+  = COUNT(*) | COUNT(n) | SUM(n) | AVG(n) | MIN(s) | MAX(n) | GROUP_CONCAT(s ORDER BY id) | COUNT(DISTINCT s) | BIT_AND(n) | JSON_ARRAYAGG(n) | STDDEV(n)
+  0 | 0 | \N | \N | \N | \N | \N | 0 | 18446744073709551615 | \N | \N
+  rows 1
+>>> 41f5926e s1 SELECT COUNT(*), COUNT(n), SUM(n), AVG(n), MIN(s), MAX(n), GROUP_CONCAT(s ORDER BY id), COUNT(DISTIN
+# COUNT(*) longlong(21) charset 63 not_null binary
+# COUNT(n) longlong(21) charset 63 not_null binary
+# SUM(n) newdecimal(33) charset 63 binary
+# AVG(n) newdecimal(16,4) charset 63 binary
+# MIN(s) var_string(80,31) charset 255
+# MAX(n) long(11) charset 63 binary
+# GROUP_CONCAT(s ORDER BY id) long_blob(65536,31) charset 255
+# COUNT(DISTINCT s) longlong(21) charset 63 not_null binary
+# BIT_AND(n) longlong(21) charset 63 not_null unsigned binary
+# STDDEV(n) double(23,31) charset 63 binary
+  = COUNT(*) | COUNT(n) | SUM(n) | AVG(n) | MIN(s) | MAX(n) | GROUP_CONCAT(s ORDER BY id) | COUNT(DISTINCT s) | BIT_AND(n) | STDDEV(n)
+  4 | 3 | 9 | 3.0000 | a | 7 | b,a,a | 2 | 5 | 4.320493798938574
+  rows 1
+>>> 90a3878d s1 SELECT COUNT(*), SUM(n) FROM t WHERE id > 100
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(n) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(n)
+  0 | \N
+  rows 1
+>>> 44af7f86 s1 SELECT COUNT(*) FROM none HAVING COUNT(*) = 0
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> f621d7c3 s1 SELECT COUNT(*) FROM none HAVING COUNT(*) > 0
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  rows 0
+>>> 97b67a90 s1 SELECT SUM(n) FROM none HAVING SUM(n) IS NULL
+# SUM(n) newdecimal(33) charset 63 binary
+  = SUM(n)
+  \N
+  rows 1
+>>> 611c3fdd s1 SELECT 1 FROM none HAVING COUNT(*) = 0
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 11e9f641 s1 SELECT 1 FROM t HAVING COUNT(*) = 4
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 8c9043f5 s1 SELECT id, (SELECT COUNT(*) FROM none) a, (SELECT SUM(n) FROM none) b, (SELECT COUNT(*) FROM t x WHE
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+# b newdecimal(33) charset 63 binary
+# c longlong(21) charset 63 binary
+# d long(11) charset 63 binary
+  = id | a | b | c | d
+  1 | 0 | \N | 2 | \N
+  2 | 0 | \N | 2 | \N
+  3 | 0 | \N | 1 | \N
+  4 | 0 | \N | 0 | \N
+  rows 4
+>>> fd018e43 s1 SELECT id FROM t WHERE EXISTS (SELECT COUNT(*) FROM none) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 7366c05e s1 SELECT id FROM t WHERE 0 IN (SELECT COUNT(*) FROM none WHERE none.g = t.g) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 878402a4 s1 SELECT id FROM t WHERE n > (SELECT AVG(n) FROM t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  rows 2
+>>> 07b8ff39 s1 SELECT * FROM (SELECT COUNT(*) a, SUM(n) b FROM none) x JOIN (SELECT COUNT(*) c, SUM(n) d FROM t) y
+# a longlong(21) charset 63 not_null
+# b newdecimal(33) charset 63
+# c longlong(21) charset 63 not_null
+# d newdecimal(33) charset 63
+  = a | b | c | d
+  0 | \N | 4 | 9
+  rows 1
+>>> d3ba9b57 s1 SELECT COUNT(*) FROM none GROUP BY g
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  rows 0
+>>> 1c77123d s1 SELECT COUNT(*) FROM none GROUP BY ()
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> 4fb0027e s1 SELECT g, COUNT(*), SUM(n) FROM none GROUP BY g WITH ROLLUP
+# g long(11) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(n) newdecimal(33) charset 63 binary
+  = g | COUNT(*) | SUM(n)
+  rows 0
+>>> 890f3806 s1 SELECT g, COUNT(*), SUM(n) FROM t GROUP BY g WITH ROLLUP
+# g long(11) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(n) newdecimal(33) charset 63 binary
+  = g | COUNT(*) | SUM(n)
+  1 | 2 | 5
+  2 | 1 | 7
+  \N | 1 | -3
+  \N | 4 | 9
+  rows 4
+>>> 44bca9bc s1 SELECT COUNT(*) FROM none UNION ALL SELECT SUM(n) FROM none UNION ALL SELECT COUNT(*) FROM t
+# COUNT(*) newdecimal(33) charset 63
+  = COUNT(*)
+  0
+  4
+  \N
+  rows 3
+>>> 003d7487 s1 SELECT COUNT(*) FROM t LIMIT 0
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  rows 0
+>>> dcb4e7be s1 SELECT COUNT(*), COUNT(*) OVER (), RANK() OVER (ORDER BY SUM(n)) FROM none
+# COUNT(*) longlong(21) charset 63 not_null binary
+# COUNT(*) OVER () longlong(21) charset 63 not_null binary
+# RANK() OVER (ORDER BY SUM(n)) longlong(21) charset 63 not_null unsigned binary
+  = COUNT(*) | COUNT(*) OVER () | RANK() OVER (ORDER BY SUM(n))
+  0 | 1 | 1
+  rows 1
+>>> 5fa841a4 s1 SELECT DISTINCT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> ee80ae7b s1 UPDATE t SET n = (SELECT COUNT(*) FROM none) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 66bda610 s1 INSERT INTO none SELECT 9, COUNT(*), SUM(n), MAX(s) FROM none
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bd8724a4 s1 SELECT * FROM none
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.none
+# g long(11) charset 63 from test.none
+# n long(11) charset 63 from test.none
+# s var_string(80) charset 255 from test.none
+  = id | g | n | s
+  9 | 0 | \N | \N
+  rows 1
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# g long(11) charset 63 from test.t
+# n long(11) charset 63 from test.t
+# s var_string(80) charset 255 from test.t
+  = id | g | n | s
+  1 | 1 | 0 | b
+  2 | 1 | \N | a
+  3 | 2 | 7 | a
+  4 | \N | -3 | \N
+  rows 4

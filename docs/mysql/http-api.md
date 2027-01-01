@@ -167,9 +167,10 @@ interface Usage {                    // as roll sqlite's
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
   // What the account that pays for it has of roll mysql, and may have. null: nothing limits it. Its data as it is now, without history.
-  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
+  account: { plan: string | null; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
              // With all history and the trash. Past `max_all_bytes` nothing new is made, and past `stops_at_bytes` nothing is written.
-             // `stops_from_ms`: it is past that already and may write until then, as its plan was a larger one. Otherwise null.
+             // `stops_from_ms`: it is past that already and may write until then, as it could store more before. Otherwise null.
+             // `plan`: null where every account has the same limits, and there's no other plan.
              all_bytes: number; max_all_bytes: number; stops_at_bytes: number; stops_from_ms: number | null } | null;
 }
 
@@ -273,6 +274,9 @@ What limits a connection:
   during statements: a statement's text and all that is made of it, user variables, prepared statements,
   parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
   a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on.
+  **A statement whose own text finds no room is the exception:** if it's longer than 64 KB and still finds none after 10 seconds, its
+  connection ends. Its client may read error 1041 or only that the connection was lost, as it was still sending. The
+  statement hasn't run: connect and send it again, in smaller parts if it can be split.
   Parameters sent ahead (`COM_STMT_SEND_LONG_DATA`) don't wait for others to finish: when memory is short, the
   execute answers 1041. Send them again and execute again. An
   `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as

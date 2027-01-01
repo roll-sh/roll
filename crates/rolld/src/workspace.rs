@@ -16,7 +16,7 @@ pub fn open(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<roll_workspac
     };
     let pg = code_sql::PgOptions { max_connections: args.db_budget()?.workspace, ca: args.code.code_db_ca.clone(), ..Default::default() };
     // Opening blocks on the database.
-    Ok(Arc::new(tokio::task::block_in_place(|| roll_workspace::Workspace::open(&target, pg))?))
+    Ok(Arc::new(steps::aside(|| roll_workspace::Workspace::open(&target, pg))?))
 }
 
 /// The kinds of the products that aren't released and are off here ([`roll_workspace::Workspace::not_yet`]).
@@ -170,6 +170,16 @@ impl code_control::OrgReach for OrgReach {
             }
         }
         Ok(code_control::OrgPeople { count, members })
+    }
+
+    fn affiliations(&self, code_owner: &str, viewer: Option<&str>) -> Result<code_control::Affiliations, String> {
+        let viewer = match viewer {
+            Some(v) => self.accounts.user_of_code_owner(v).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let (parent, orgs) = self.workspace.shown_affiliations(code_owner, viewer.as_deref()).map_err(|e| e.to_string())?;
+        let shown = |a: roll_workspace::ShownAffiliation| code_control::AffiliatedOrg { code_owner: a.code_owner, members: a.members, public: a.public };
+        Ok(code_control::Affiliations { parent: parent.map(shown), orgs: orgs.into_iter().map(shown).collect() })
     }
 
     fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {

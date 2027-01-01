@@ -1,0 +1,89 @@
+> CREATE DOMAIN a364_d AS timestamptz CHECK (VALUE > '2020-01-01')
+-- CREATE DOMAIN
+
+> CREATE TYPE a364_c AS (at timestamptz, d date)
+-- CREATE TYPE
+
+> CREATE TABLE a364_w (k int, at timestamptz, ts timestamp, d date, t time, tz timetz, a date[], r daterange, dom a364_d, c a364_c)
+-- CREATE TABLE
+
+> CREATE FUNCTION a364_right() RETURNS TABLE (k int, at boolean, ts boolean, d int, t boolean, tz boolean, a int[], r int[], dom boolean, c int) LANGUAGE sql AS $$
+>     SELECT k, at = now(), ts = localtimestamp, d - current_date, t = localtime, tz = current_time, ARRAY[a[1] - current_date, a[2] - current_date],
+>         ARRAY[lower(r) - current_date, upper(r) - current_date], dom = now(), (c).d - current_date FROM a364_w ORDER BY k $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> COPY a364_w FROM STDIN
+>> 1	now	now	today	now	now	{yesterday,tomorrow}	[today,tomorrow)	now	(now,today)
+>> 2	 NOW 	Now	tomorrow	now	NOW	{today,now}	[yesterday,today]	now	(now,yesterday)
+-- COPY 2
+
+> COPY a364_w FROM STDIN (FORMAT csv)
+>> 3,now,now,yesterday,now,now,"{today,tomorrow}","[today,tomorrow]",now,"(now,tomorrow)"
+-- COPY 1
+
+> COPY a364_w (k, at, d) FROM STDIN WHERE at > '2020-01-01' AND d >= current_date
+>> 4	now	today
+>> 5	now	yesterday
+-- COPY 1
+
+> SELECT * FROM a364_right()
+k:int4 | at:bool | ts:bool | d:int4 | t:bool | tz:bool | a:int4[] | r:int4[] | dom:bool | c:int4
+1 | t | t | 0 | t | t | {-1,1} | {0,1} | t | 0
+2 | t | t | 1 | t | t | {0,0} | {-1,1} | t | -1
+3 | t | t | -1 | t | t | {0,1} | {0,2} | t | 1
+4 | t | NULL | 0 | NULL | NULL | {NULL,NULL} | {NULL,NULL} | NULL | NULL
+-- SELECT 4
+
+> TRUNCATE a364_w
+-- TRUNCATE TABLE
+
+> CREATE TABLE a364_s (w text, j jsonb)
+-- CREATE TABLE
+
+> INSERT INTO a364_s VALUES ('now', '{"at": "now", "d": "tomorrow"}')
+-- INSERT 0 1
+
+> INSERT INTO a364_w (k, at, ts, d, t, tz) SELECT 6, w::timestamptz, w::timestamp, w::date, w::time, w::timetz FROM a364_s
+-- INSERT 0 1
+
+> INSERT INTO a364_w (k, c) SELECT 7, jsonb_populate_record(NULL::a364_c, j) FROM a364_s
+-- INSERT 0 1
+
+> INSERT INTO a364_w (k, at, d) SELECT 8, x.at, x.d FROM a364_s, jsonb_to_record(j) x(at timestamptz, d date)
+-- INSERT 0 1
+
+> DO $$DECLARE at timestamptz; d date; w text := 'now'; BEGIN at := w; d := 'to' || 'day'; INSERT INTO a364_w (k, at, d) VALUES (9, at, d); EXECUTE 'INSERT INTO a364_w (k, at, d) VALUES (10, $1, $2)' USING 'now'::text::timestamptz, 'yesterday'::text::date; END$$
+-- DO
+
+> SELECT * FROM a364_right()
+k:int4 | at:bool | ts:bool | d:int4 | t:bool | tz:bool | a:int4[] | r:int4[] | dom:bool | c:int4
+10 | t | NULL | -1 | NULL | NULL | {NULL,NULL} | {NULL,NULL} | NULL | NULL
+6 | t | t | 0 | t | t | {NULL,NULL} | {NULL,NULL} | NULL | NULL
+7 | NULL | NULL | NULL | NULL | NULL | {NULL,NULL} | {NULL,NULL} | NULL | 1
+8 | t | NULL | 1 | NULL | NULL | {NULL,NULL} | {NULL,NULL} | NULL | NULL
+9 | t | NULL | 0 | NULL | NULL | {NULL,NULL} | {NULL,NULL} | NULL | NULL
+-- SELECT 5
+
+> SELECT count(*) FROM a364_w WHERE at < '2001-01-01' OR d < '2001-01-01'
+count:int8
+0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP FUNCTION a364_right()
+-- DROP FUNCTION
+
+> DROP TABLE a364_w
+-- DROP TABLE
+
+> DROP TYPE a364_c
+-- DROP TYPE
+
+> DROP DOMAIN a364_d
+-- DROP DOMAIN
+

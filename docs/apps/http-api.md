@@ -295,7 +295,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `PUT /v1/apps/services/{id}/environments/{env}/files?path=&instance=` | a tar (at most 100 MiB) | `{ instance, path }`: its files written under the directory `path` | admin (what's written runs next) |
 | `GET /v1/apps/services/{id}/environments/{env}/shell?instance=&cols=&rows=&console=&command=&cpu=&memory_mb=&deployment=` | WebSocket | a terminal: binary both ways, text `{"resize":[cols,rows]}`; `console=true` makes it a fresh container of the live deployment (or, with `deployment`, of another kept one's image and settings) running `command` (a login shell without one), sized by `cpu` (0.25–8) and `memory_mb` (256–16384), removed when it closes (`command`, `cpu`, `memory_mb` without `console`: 400) | admin (a shell runs anything with the environment's variables, as agents' shells) |
 | `GET /v1/apps/services/{id}/environments/{env}/exec?instance=` | WebSocket | a command streamed in the instance a shell would get (or `instance`), as the SSH listener runs `ssh`, `scp`, `sftp` and `rsync`: the first text message is `{ command?: string /* sh -c; none: a login shell; at most 16 KiB */, tty?: boolean, cols?, rows? }`; then binary messages are its stdin, text `{"eof":true}` closes it, `{"resize":[cols,rows]}` resizes a terminal and `{"signal":"INT"}` (`HUP`, `TERM`) signals the command. What it writes comes as binary messages whose first byte is the stream (1 stdout, 2 stderr; a terminal's all 1), and it ends with text `{"exit": number \| null}` (null: no code, killed), or `{"error"}` when it didn't start. Ends when the client goes, after 10 idle minutes or 8 hours, and a command still running then gets SIGHUP, then SIGKILL 5 s later (its processes carry `ROLL_EXEC_SESSION`, by which they're found); each one is `audit.exec.opened` when it starts and `audit.exec.session` when it ends (who, the instance, the address, start and end, bytes each way, `tty`, `exit`, whether a command was given; never the command). One of the environment's 8 shell places, at most 4 of them a signed-in person's (409 `limit_reached`); 403 under roll secrets' reveal rule, as a shell | admin (a shell runs anything with the environment's variables, as agents' shells) |
-| `GET /v1/apps/services/{id}/environments/{env}/tunnel?port=` | WebSocket | one TCP connection to the web service's own port, or with `port` another port of the app (a debugger's; reached inside its instance by a relay in its network namespace, published or not), binary both ways (`roll apps proxy`); wakes an instance and holds it while open; at most 20 per environment (409); 409 for a worker, a cron service or a static site | admin (it reaches the port past the allow list, access and maintenance) |
+| `GET /v1/apps/services/{id}/environments/{env}/tunnel?port=` | WebSocket | one TCP connection to the web service's own port, or with `port` another port of the app (a debugger's; reached inside its instance by a relay in its network namespace, published or not), binary both ways (`roll apps proxy`); wakes an instance and holds it while open; at most 20 per environment (409). One whose client has paused (a dump somebody stopped for a while) keeps the instance awake and counts among the 20 all the same; 409 for a worker, a cron service or a static site | admin (it reaches the port past the allow list, access and maintenance) |
 | `POST /v1/apps/services/{id}/environments/{env}/shell/sessions` | `{ instance?, cols?, rows?, console?, command?, cpu?, memory_mb?, deployment? }` (a console as on the WebSocket; `deployment`: another kept deployment's image and settings, 404 another environment's, 409 never built or cleaned up) | 201 `{ id }` (a shell over HTTP: the dashboard's terminal) | admin (a shell runs anything with the environment's variables, as agents' shells) |
 | `GET /v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/screen` | | SSE: base64 chunks (the scrollback first), then `event: closed` | admin (a shell runs anything with the environment's variables, as agents' shells) |
 | `POST /v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/keys` | `{ data }` (base64, at most 64 KiB) | 204 | admin (a shell runs anything with the environment's variables, as agents' shells) |
@@ -339,6 +339,16 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 - In `PATCH` bodies (`build`, `run`) a field set to `null` goes back to its default; fields left
   out stay.
 - `…/deploys/{dep}/logs?follow=1` ends when the deployment is done (at once for one that is).
+- **What's open ends when its opener may not be there any more** (docs/permissions.md, "What's open
+  asks again"), and says why in a sentence (`why` below):
+  - `…/shell` (WebSocket): `why` as text, then a close (1008) with it as its reason;
+  - `…/exec`: `{"error": why}`, also after the command began, never an `exit`; then the same close;
+  - `…/tunnel`: only the close with its reason;
+  - `…/shell/sessions/{sh}/screen`: `event: closed` with `why` as its data (empty when the shell itself
+    ended);
+  - a followed log: a last `LogLine` (`stream: "system"`, `why` as its text), then `event: end`. Where
+    roll only couldn't check for ten minutes, there's no `end` (nor a screen's `closed`): ask again, and
+    the answer says.
 - `…/usage` counts whole UTC days (`day` is days since 1970-01-01), today included, days without
   use as zeros.
 
@@ -370,7 +380,8 @@ of a finished deployment, a second volume instance; 413 an upload over 512 MiB; 
 An upload (`…/deploys` with an archive, `PUT …/files`) is read once its caller is known to be
 allowed it, and stored while it arrives. Whether they still are is asked again when all of it is there
 (401 or 403, and nothing is done; docs/permissions.md, "An upload asks again"). A node takes as many at once as an eighth of its memory
-allows (256 MiB to 2 GiB, at most 48 MiB each) and one owner's projects half as many. One that finds no
+allows (256 MiB to 2 GiB; 12 MiB for each, and up to 36 MiB for one that arrives faster than it's stored, where there's room)
+and one owner's projects half as many. One that finds no
 room after a few seconds, or none on the node's disk, answers 503 with `Retry-After`: send it
 again, a deploy with the same `Idempotency-Key`. An upload has a minute to arrive and a second
 more for each 32 KiB: a slower one, or one that stops for 20 seconds, is a 400.

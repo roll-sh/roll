@@ -311,8 +311,10 @@ pub struct MemberEvent {
     /// `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`, `org.role`,
     /// `org.visibility`, `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
     /// person removed, gone or demoted, or a project that left the org) and `org.project_left`
-    /// (the project and the namespace it went to), with the org's id as `project`; and
-    /// `project.transfer`.
+    /// (the project and the namespace it went to), with the org's id as `project`; affiliated
+    /// orgs' `org.affiliate`, `org.affiliate_change`, `org.affiliate_end`, `org.affiliate_ask` and
+    /// `org.affiliate_no`, one on each of the two (`detail.org` the other, `detail.as` what it is
+    /// to this one); and `project.transfer`.
     pub action: String,
     pub project: String,
     pub actor: String,
@@ -394,7 +396,7 @@ pub(crate) fn record(c: &Conn<'_>, now: i64, action: &str, project: &str, actor:
 pub(crate) fn out_since(c: &Conn<'_>, place: &str, user: &str, since: i64) -> Result<bool> {
     let times: i64 = c.query_row(
         "SELECT COUNT(*) FROM member_events WHERE done IN (0, 1) AND at > ? AND project_id = ? AND subject = ? \
-         AND action IN ('member.leave', 'member.remove', 'org.leave', 'org.remove') AND detail NOT LIKE '%\"group\":%'",
+         AND action IN ('member.leave', 'member.remove', 'org.leave', 'org.remove') AND detail NOT LIKE '%\"group\":%' AND detail NOT LIKE '%\"parent\":%'",
         params![since, place, user],
         |r| r.get(0),
     )?;
@@ -890,7 +892,13 @@ impl Workspace {
 
     /// The project `kind ref` was made through, or set to (its home).
     pub fn home_of(&self, kind: Kind, r#ref: &str) -> Result<Option<String>> {
-        Ok(self.db.read(|c| c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional())?)
+        for r in self.kept_as(kind, r#ref) {
+            let home = self.db.read(|c| c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r.as_str()], |r| r.get(0)).optional())?;
+            if home.is_some() {
+                return Ok(home);
+            }
+        }
+        Ok(None)
     }
 
     /// Make `project` the home of `kind ref`. `only_if_none`: a create's placement, which never

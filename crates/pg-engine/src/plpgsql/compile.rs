@@ -347,6 +347,7 @@ pub fn compile(
 ) -> std::result::Result<Options, Box<Failed>> {
     let mut c = Compiler {
         src,
+        lines: super::parse::Lines::of(src),
         pos: 0,
         pushback: Vec::new(),
         prev: K::Eof,
@@ -370,6 +371,7 @@ pub fn compile(
 
 struct Compiler<'s, 'e> {
     src: &'s str,
+    lines: super::parse::Lines,
     pos: usize,
     pushback: Vec<Tok>,
     /// The last token returned (`plpgsql_yytoken`).
@@ -405,7 +407,7 @@ impl Compiler<'_, '_> {
     // ── scanning ──
 
     fn lineno(&mut self, loc: usize) {
-        self.line = self.src[..loc.min(self.src.len())].matches('\n').count() as u32 + 1;
+        self.line = self.lines.at(loc);
     }
 
     fn text(&self, t: &Tok) -> &str {

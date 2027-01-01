@@ -2621,6 +2621,8 @@ pub(crate) async fn carry(req: tokio_tungstenite::tungstenite::handshake::client
                     from_service = false;
                 }
                 Some(Ok(Message::Binary(b))) => wr.write_all(&b).await?,
+                // It says why where there's something to say.
+                Some(Ok(Message::Close(Some(end)))) if !end.reason.is_empty() => bail!("{}", end.reason),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
@@ -3184,6 +3186,8 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
         bail!("{}: {}", res.status(), res.text().await.unwrap_or_default());
     }
     let mut buf = Vec::new();
+    // Roll's own last word that `grep` leaves out: why it ended, when it does with it.
+    let mut left_out = None;
     while let Some(chunk) = res.chunk().await? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|b| *b == b'\n') {
@@ -3191,14 +3195,21 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
             let line = String::from_utf8_lossy(&line);
             if let Some(data) = line.trim_end().strip_prefix("data:")
                 && let Ok(v) = serde_json::from_str::<Value>(data.trim())
-                && grep.as_ref().is_none_or(|g| s(&v["text"]).to_lowercase().contains(g))
             {
+                left_out = None;
+                if grep.as_ref().is_some_and(|g| !s(&v["text"]).to_lowercase().contains(g)) {
+                    left_out = (v["stream"] == "system").then(|| s(&v["text"]));
+                    continue;
+                }
                 match service {
                     Some(name) => print_line_of(&v, name),
                     None => print_line(&v),
                 }
             }
         }
+    }
+    if let Some(why) = left_out {
+        eprintln!("{why}");
     }
     Ok(())
 }

@@ -658,16 +658,31 @@ impl Deparser<'_, '_> {
             K::Exists if label.init => self.buf.push_str(&reference),
             K::Exists => self.buf.push_str(&format!("EXISTS({})", label.name)),
             K::Any | K::All => {
-                self.buf.push_str(if sq.kind == K::Any {
-                    "(ANY ("
-                } else {
-                    "(ALL ("
-                });
+                // (`true = x` is `x` in a plan, `false = x` its NOT: eval_const_expressions.)
+                let folded = |i: usize| match &sq.left[i] {
+                    Expr::Const(Value::Bool(b), _) if sq.ops[i].name == "=" && !label.init && !label.hashed => {
+                        let col = format!("({}).col{}", label.name, i + 1);
+                        Some(if *b { col } else { format!("(NOT {col})") })
+                    }
+                    _ => None,
+                };
+                let kind = if sq.kind == K::Any { "ANY" } else { "ALL" };
+                if sq.left.len() == 1
+                    && let Some(col) = folded(0)
+                {
+                    self.buf.push_str(&format!("({kind} {col})"));
+                    return Some(());
+                }
+                self.buf.push_str(&format!("({kind} ("));
                 // (Several columns: each comparison parenthesized, ANDed.)
                 let many = sq.left.len() > 1;
                 for (i, (l, op)) in sq.left.iter().zip(&sq.ops).enumerate() {
                     if i > 0 {
                         self.buf.push_str(" AND ");
+                    }
+                    if let Some(col) = folded(i) {
+                        self.buf.push_str(&col);
+                        continue;
                     }
                     let r = if label.init || label.hashed {
                         reference.replace(").col1", &format!(").col{}", i + 1))
@@ -1114,9 +1129,9 @@ impl Deparser<'_, '_> {
                 if self.subplans.is_some()
                     && let Expr::Const(v, t) = &**inner
                     && !v.is_null()
-                    && matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
+                    && matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Name)
                     && crate::sql::costs::io_cast(from, to)
-                    && !crate::sql::expr::cast_immutable(from, to)
+                    && !crate::sql::expr::cast_folds(from, to)
                 {
                     self.open();
                     self.constant(v, &DataType::Cstring, 0);

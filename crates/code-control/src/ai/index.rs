@@ -56,7 +56,7 @@ impl StoreSource {
             return Ok(self.store.read_blob(&self.repo, oid, *size).await?.to_vec());
         }
         let head = self.head.as_ref().ok_or_else(|| anyhow::anyhow!("no index to read a file of"))?;
-        Ok(self.store.read_file(&self.repo, head, path).await?.map_or_else(Vec::new, |f| f.data.to_vec()))
+        Ok(self.store.read_file_within(&self.repo, head, path, code_index::MAX_FILE_BYTES as u64).await?.file().map_or_else(Vec::new, |f| f.data.to_vec()))
     }
 }
 
@@ -272,7 +272,8 @@ impl Code {
                 for d in diffs {
                     let content = match d.status {
                         FileStatus::Deleted => None,
-                        _ => self.store.read_file(&r.id, &head, d.path.as_str()).await?.map(|f| f.data.to_vec()),
+                        // (A longer one isn't in a first index either.)
+                        _ => self.store.read_file_within(&r.id, &head, d.path.as_str(), code_index::MAX_FILE_BYTES as u64).await?.file().map(|f| f.data.to_vec()),
                     };
                     out.add(d.path.to_string(), content).await?;
                 }

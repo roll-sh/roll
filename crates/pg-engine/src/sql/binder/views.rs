@@ -156,13 +156,83 @@ impl ViewBase {
             .collect();
         let mut rel = derived_rel(alias, &cols, 0);
         for (i, (sc, vc)) in rel.cols.iter_mut().zip(&self.cols).enumerate() {
-            sc.expr = vc.expr.clone();
+            sc.expr = self.outside(i, vc.expr.clone());
             sc.attnum = i as i16 + 1;
             sc.src = Some(-1);
+        }
+        // (What a computed column reads may not be a column of the view: it goes by the table column's collation all the same. Of no
+        // relation, so that nothing else is known of it.)
+        for (i, c) in self.base.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+            if let Some(coll) = &c.collation {
+                rel.cols.push(super::ScopeCol {
+                    name: String::new(),
+                    expr: Expr::Col(i, c.ty.clone()),
+                    hidden: true,
+                    merged: false,
+                    table: 0,
+                    attnum: 0,
+                    collation: Some(super::Coll::Implicit(coll.clone())),
+                    src: None,
+                    rowtype_col: None,
+                    domain: None,
+                    opaque_record: false,
+                    renamed: false,
+                });
+            }
         }
         // Its whole row (RETURNING `v`, `old`, `new`) has the view's row type.
         rel.rel = Some(self.view.oid);
         rel
+    }
+
+    /// `e`, what column `i` of the view is, as it stands in a statement that writes through the view: a COLLATE written in it is the
+    /// view's, and the column's collation an implicit one there (a Var's varcollid).
+    fn outside(&self, i: usize, e: Expr) -> Expr {
+        let mut written = false;
+        e.walk(&mut |x| written |= matches!(x, Expr::Collate(_, _, l) if *l > super::IMPLICIT_COLLATE));
+        let ty = e.ty();
+        if !written || !ty.collatable() {
+            return e;
+        }
+        let coll = match (self.view.collations.get(i), &e) {
+            (Some(Some(c)), _) => c.clone(),
+            (Some(None), _) => ty.default_collation().unwrap_or_default().to_string(),
+            (None, Expr::Collate(_, c, _)) => c.clone(),
+            _ => return e,
+        };
+        // (At the top, casts aside, it is all that is asked: that one is implicit, whatever is under it.)
+        fn top(e: Expr, coll: &str) -> std::result::Result<Expr, Expr> {
+            Ok(match e {
+                Expr::Collate(x, c, _) if c == coll => Expr::Collate(x, c, super::IMPLICIT_COLLATE),
+                Expr::Cast(x, from, to, k) if from.collatable() => match top(*x, coll) {
+                    Ok(x) => Expr::Cast(Box::new(x), from, to, k),
+                    Err(x) => return Err(Expr::Cast(Box::new(x), from, to, k)),
+                },
+                Expr::Relabel(x, t) if x.ty().collatable() => match top(*x, coll) {
+                    Ok(x) => Expr::Relabel(Box::new(x), t),
+                    Err(x) => return Err(Expr::Relabel(Box::new(x), t)),
+                },
+                e => return Err(e),
+            })
+        }
+        let e = match top(e, &coll) {
+            Ok(e) => return e,
+            Err(e) => e,
+        };
+        // (Written as the column's own and beside no other, it derives that as an implicit one too: the expression stays what an index is on.)
+        let mut one = true;
+        e.walk(&mut |x| match x {
+            Expr::Collate(_, c, _) => one &= *c == coll,
+            Expr::Col(i, _) => one &= self.base.columns.get(*i).is_none_or(|c| c.collation.as_ref().is_none_or(|c| *c == coll)),
+            _ => {}
+        });
+        if !one || coll == "default" && !matches!(e, Expr::Collate(..)) {
+            return Expr::Collate(Box::new(e), coll, super::IMPLICIT_COLLATE);
+        }
+        e.rewrite(&mut |x| match x {
+            Expr::Collate(x, c, l) if l > super::IMPLICIT_COLLATE => Expr::Collate(x, c, super::IMPLICIT_COLLATE),
+            x => x,
+        })
     }
 
     /// This one with the base table's system columns at `sys` in the row its columns and conditions are read from.

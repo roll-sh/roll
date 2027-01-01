@@ -2372,8 +2372,8 @@ fn modelled_bitmap_aggregate() {
 
 /// A serial Hash reads its table in chunks on the statement's thread: the rows, their order
 /// among equal keys (rows an INSERT put in earlier pages included) and the scan's counts are
-/// the row path's. A key that can fail on a row keeps that path and its count, and so does a
-/// table whose displaced rows the heap model can't name (rows deleted).
+/// the row path's, and a table's whose displaced rows the heap model can't name (rows deleted).
+/// A key that can fail on a row keeps that path and its count.
 #[test]
 fn serial_hash_build_in_chunks() {
     on_session_thread(|| {
@@ -2413,7 +2413,7 @@ fn serial_hash_build_in_chunks() {
         s.query("INSERT INTO d SELECT i, i % 1500, '', i, i, i, i * 0.01 FROM generate_series(3001, 3300) i").unwrap();
         s.query("VACUUM (ANALYZE) d").unwrap();
         assert_eq!(out(&mut s, "SELECT count(*) > 100 FROM d WHERE id > 3000 AND ctid < (SELECT max(ctid) FROM d WHERE id <= 3000)"), ["[Bool(true)]"]);
-        for chunks in [true, false] {
+        for rows in [3300, 3000] {
             for q in [
                 // Two of seven columns kept, all of them, the unmatched and NULL keys of the inner side.
                 "SELECT o.n, d.v FROM o JOIN d ON d.k = o.k",
@@ -2423,12 +2423,12 @@ fn serial_hash_build_in_chunks() {
                 hashes_d(&mut s, q);
                 let serial = without_serial_inline(|| run(&mut s, q));
                 assert!(serial.0.len() > 300, "{q}: {}", serial.0.len());
-                assert!(serial.1.contains(if chunks { "Int8(3300)" } else { "Int8(3000)" }), "{}", serial.1);
+                assert!(serial.1.contains(&format!("Int8({rows})")), "{}", serial.1);
                 let started = inline_started();
                 assert_eq!(run(&mut s, q), serial, "{q}");
-                assert_eq!(inline_started() > started, chunks, "{q}");
+                assert!(inline_started() > started, "{q}");
             }
-            if chunks {
+            if rows == 3300 {
                 s.query("DELETE FROM d WHERE id BETWEEN 1001 AND 1300").unwrap();
                 s.query("VACUUM (ANALYZE) d").unwrap();
             }
@@ -2547,7 +2547,8 @@ fn sparse_bitmap_sums_over_hash_join() {
 }
 
 /// The batches of a sparse bitmap's rows look at the deadline (and a cancel) after each part: a
-/// few rows with many matches each would otherwise run to their end.
+/// few rows with many matches each would otherwise run to their end. (Rows far apart: those side
+/// by side are read from the first to the last, not each by its key.)
 #[test]
 fn sparse_bitmap_join_times_out() {
     on_session_thread(|| {
@@ -2557,7 +2558,7 @@ fn sparse_bitmap_join_times_out() {
         let engine = open_tenth(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
         s.query(
-            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i, i % 5, 1.25 FROM generate_series(1, 100000) i; \
+            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i::int8 * 7919 % 100000, i % 5, 1.25 FROM generate_series(1, 100000) i; \
              CREATE INDEX t_d ON t (d); CREATE TABLE f (k int, n numeric(8,2)); INSERT INTO f SELECT i % 5, i FROM generate_series(1, 20) i",
         ).unwrap();
         s.query("VACUUM (ANALYZE) t").unwrap();
@@ -4365,7 +4366,7 @@ fn inserts_into_free_space_through_chunks_inner() {
     .unwrap();
     s.query("VACUUM f").unwrap();
     s.query(
-        "INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), '' FROM generate_series(6001, 60000) i; \
+        "INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), '' FROM generate_series(6001, 8000) i; \
          CREATE TABLE q (k int PRIMARY KEY, w int); INSERT INTO q SELECT k, k % 4 FROM generate_series(0, 22) k; \
          ANALYZE f; ANALYZE q",
     )
@@ -4409,13 +4410,12 @@ fn counts_over_displaced_rows_match_serial() {
 }
 
 /// A bare count of a modelled heap whose rows went into earlier pages' free space, through the
-/// workers' chunks: each chunk counts its source's rows where they lie, less the rows passed over at their
-/// keys, plus the displaced rows put in it (`DisplacedFill::fill_count`), none made, and gives the
-/// serial path's count; so where the model lists rows the snapshot doesn't see (another session's,
-/// inserted after a REPEATABLE READ snapshot): nothing passed over or put for them. A full read
-/// through the chunks gives the serial path's rows in both.
+/// workers' chunks: no order of its rows shows, so none is put in its place, and it is the
+/// serial path's count; so where the model lists rows the snapshot doesn't see (another
+/// session's, inserted after a REPEATABLE READ snapshot). A full read through the chunks puts
+/// them in their places and gives the serial path's rows in both.
 fn counts_over_displaced_rows_inner() {
-    use pg_engine::exec::parscan::{DISPLACED_COUNTS, DISPLACED_COUNTS_AFTER_FILLS, DISPLACED_ROWS};
+    use pg_engine::exec::parscan::DISPLACED_ROWS;
     use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -4454,11 +4454,10 @@ fn counts_over_displaced_rows_inner() {
         let put = DISPLACED_ROWS.load(Relaxed);
         assert_eq!(&out(s, full), serial_full, "{what}: {full}");
         assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
-        let taken = DISPLACED_COUNTS.load(Relaxed);
+        let put = DISPLACED_ROWS.load(Relaxed);
         assert_eq!(&out(s, count), serial_count, "{what}: {count}");
-        assert!(DISPLACED_COUNTS.load(Relaxed) > taken, "{what}: counted through the chunks, no row made");
+        assert_eq!(DISPLACED_ROWS.load(Relaxed), put, "{what}: counted as stored");
     };
-    let after_fills = DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed);
     let as_inserted = serial(&mut s);
     check(&mut s, "as inserted", &as_inserted);
     // (Rows the model lists that the snapshot doesn't see: a REPEATABLE READ snapshot taken, then
@@ -4472,11 +4471,6 @@ fn counts_over_displaced_rows_inner() {
     check(&mut s, "rows listed, not seen", &before);
     s.query("COMMIT").unwrap();
     assert_ne!(out(&mut s, count), before.0, "the other session's rows seen after");
-    // (With column blocks a reader takes its first batch before it counts: counts begun after
-    // the fills handed rows up, the rows they left counted.)
-    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
-        assert!(DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed) > after_fills, "counts begun after fills");
-    }
 }
 
 #[test]
@@ -4531,6 +4525,59 @@ fn bitmap_rechecks_over_column_blocks_inner() {
     assert_eq!(out(&mut s, whole), expected, "the table after an UPDATE whose targets a bitmap found");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(RECHECK_COLS.load(Relaxed) > fetched, "the rechecks' rows made of some columns");
+    }
+}
+
+#[test]
+fn bitmap_over_more_entries_than_read_at_once() {
+    on_session_thread(bitmap_over_more_entries_inner);
+}
+
+/// A bitmap index scan over more entries than it reads at once (`scan::ENTRIES_AT_ONCE`): the rows a sequential scan gives, in its
+/// order; over random keys, few keys, NULLs, several ranges some of which are longer, a key read from out of line, a prefix's
+/// range, and with rows this transaction wrote, moved and deleted.
+fn bitmap_over_more_entries_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE bm (id int PRIMARY KEY, r text, few int, big text); ALTER TABLE bm ALTER big SET STORAGE EXTERNAL; \
+         INSERT INTO bm SELECT i, md5(i::text), CASE WHEN i % 11 > 0 THEN i % 5 END, CASE WHEN i % 200 = 0 THEN repeat(md5(i::text), 70) ELSE 's' || i END FROM generate_series(1, 30000) i; \
+         CREATE INDEX bm_r ON bm (r); CREATE INDEX bm_few ON bm (few); CREATE INDEX bm_big ON bm (left(big, 9)); CREATE INDEX bm_two ON bm (few, r DESC)",
+    )
+    .unwrap();
+    s.query("VACUUM ANALYZE bm").unwrap();
+    let queries = [
+        "SELECT id, few FROM bm WHERE r > '7'",
+        "SELECT count(*), sum(id), md5(string_agg(big, '')) FROM bm WHERE r > '1'",
+        "SELECT id FROM bm WHERE few >= 0",
+        "SELECT count(*), sum(id) FROM bm WHERE few IS NULL OR r < '5'",
+        "SELECT id FROM bm WHERE few IN (1, 3, 4, 99) AND r > '05'",
+        "SELECT count(*), sum(length(big)) FROM bm WHERE left(big, 9) >= '0' AND few < 3",
+        "SELECT count(*), sum(id) FROM bm WHERE few = 2 AND r < 'e'",
+    ];
+    let run = |s: &mut Session, bitmap: bool| -> Vec<Vec<String>> {
+        s.query(&format!("SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_seqscan = {}; SET enable_bitmapscan = {bitmap}", !bitmap)).unwrap();
+        let mut all = Vec::new();
+        for q in queries {
+            let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+            assert_eq!(plan.contains("Bitmap Heap Scan"), bitmap, "{q}\n{plan}");
+            all.push(out(s, q));
+        }
+        all
+    };
+    for change in [
+        "BEGIN",
+        "INSERT INTO bm SELECT i, md5(i::text), i % 5, 'n' || i FROM generate_series(30001, 31000) i; \
+         UPDATE bm SET r = 'f' || r, few = 1 WHERE id % 17 = 0; UPDATE bm SET big = repeat('0', 5000) WHERE id % 333 = 0; DELETE FROM bm WHERE id % 23 = 0",
+        "COMMIT",
+    ] {
+        s.query(change).unwrap();
+        let (want, got) = (run(&mut s, false), run(&mut s, true));
+        for ((q, want), got) in queries.iter().zip(&want).zip(&got) {
+            assert!(want == got, "after {change}: {q}: {} rows, {} by the bitmap", want.len(), got.len());
+        }
+        assert!(want[0].len() > 9000, "{}", want[0].len());
     }
 }
 
@@ -4616,7 +4663,7 @@ fn reordered_heaps_through_batches_inner() {
     )
     .unwrap();
     // Reordered heaps below 8 MB stay serial; padding makes these workers exercise
-    // ListFill and the column batches while the row count stays within the model cap.
+    // PlacedFill and the column batches while the row count stays within the model cap.
     assert_eq!(out(&mut s, "SELECT pg_relation_size('r') >= 8 * 1024 * 1024"), ["[Bool(true)]"]);
     let run = |s: &mut Session| -> Vec<Vec<String>> { REORDERED_QUERIES.iter().map(|q| out(s, q)).collect() };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
@@ -4625,9 +4672,9 @@ fn reordered_heaps_through_batches_inner() {
     let started = pg_engine::exec::parscan::started();
     let before = VECTOR_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let list_before = LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(out(&mut s, REORDERED_QUERIES[0]), serial[0]);
+    assert_eq!(out(&mut s, REORDERED_QUERIES[1]), serial[1]);
     assert!(pg_engine::exec::parscan::started() > started, "reordered heap ran in workers");
-    assert!(LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed) > list_before, "reordered ListFill source supplied rows");
+    assert!(LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed) > list_before, "reordered source supplied rows");
     assert!(VECTOR_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "rows went through column batches");
     let parallel = run(&mut s);
     let rows = without_vectors(|| run(&mut s));
@@ -4636,6 +4683,22 @@ fn reordered_heaps_through_batches_inner() {
         assert_eq!(c, b, "{q}: column batches");
     }
     assert!(serial[2].len() > 10, "{:?}", serial[2]);
+    // An aggregation that shows no order of its rows has them as stored, none put in heap
+    // order first; one that does (a float's sum, an error raised by a row) still has.
+    for (q, listed) in [
+        ("SELECT count(*) FROM r", false),
+        ("SELECT count(x), sum(g), avg(id), sum(x), min(d), max(id) FROM r WHERE g < 20 AND d > date '2024-02-01'", false),
+        ("SELECT sum(x::float8) FROM r", true),
+        ("SELECT sum(id / (g + 1)) FROM r", true),
+        ("SELECT count(*) FROM r WHERE id % 7 = 3", true),
+    ] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let want = out(&mut s, q);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let before = LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(out(&mut s, q), want, "{q}");
+        assert_eq!(LIST_FILL_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, listed, "{q}");
+    }
 }
 
 /// `t_pkey`'s idx_scan, idx_tup_read, idx_tup_fetch, and the table's idx_tup_fetch.

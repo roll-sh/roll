@@ -1488,6 +1488,12 @@ staging" has to finish without anyone there. Six things make that work.
   session: `PATCH {confirm: true}`, or their yes on the card a bot's turn opens for them
   (`routine.confirm`). Otherwise the words it read would run every night once the mark's hour
   was over. Run now on it is 409 `schedule_off`.
+  A bot's turn keeps what it read for as long as its conversation goes on (`bot_turns.read_outside`:
+  what), by a tool or by route: a record by someone who can't push, an event stream, a public repo of
+  people the bot doesn't work for, and what git serves of a repo that has work from outside which
+  hasn't landed. What it makes, and what it asks another bot for, has it too, and a routine keeps it
+  for its runs. So a chat that read such a text asks its person about every routine, and says why,
+  until they start fresh.
 - **A yes to a routine's card is for what the card showed.** `routine.standing` and
   `routine.confirm` say the routine's words, when it runs, its repo, its check and what it may do
   without asking, and keep a digest of the first four (`data.body.shown`). A change of any of them
@@ -1982,7 +1988,8 @@ didn't name it:
 Endpoints are as they are today: sealed to the daemon, opened only there, and given to the
 provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
 
-**On the model gateway** (`code-control/src/bots/gateway.rs`). The owner's gateway is the bot's
+**On the model gateway** (`code-control/src/bots/gateway.rs`; the owner's own, or the one a person
+who runs the org uses in it, gateway.md "In an organization"). The owner's gateway is the bot's
 owner's: a person's bot runs on that person's, an org's on the org's. Once the home is known,
 `bot.prepare` reads the gateway now (`gateway::dispatch`):
 - **An account for the bot's provider.** The host's last `hello` must show an account of it
@@ -2065,7 +2072,8 @@ turn N (a different asker, or a fallback):
 The owner has decided that an org can gather its members' subscriptions and run its bots on
 them. The design makes that easy. It adds no gates, and it keeps three things absolute:
 - the control plane never holds a provider credential,
-- nothing is shared across owners,
+- nothing is shared across owners (but a person's own model gateway with the orgs they run: keys,
+  never a sign-in; gateway.md, "In an organization"),
 - a key is sealed end to end.
 
 **What it is.** One CLIProxyAPI instance per org (MIT; Appendix B), running on the org's own
@@ -2657,10 +2665,15 @@ rollback or a restart that loses the setting leaves no running full-access turn 
 node that starts with it off sends `bot.lower` to every such turn once (`Code::start_bot_guards`;
 one whose daemon doesn't answer stays guarded, its outside text waiting for its lowering). A node
 that starts with it off keeps when it first did (`code_migrations`: `bots_full_access_seen_off`);
-on again, every turn that started since holds outside text for good (what it read while off
-wasn't all kept), and a chat going on from one says once that a fresh one runs in full access
-(`bots::lower::switch_seen`). With it off and no such turn, every path is as it was before
-any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
+on again, every turn that ran since holds outside text for good, whenever it started (what it read
+while off wasn't all kept), what it remembered since is untrusted unless an admin confirmed it, and
+a chat going on from one says once that a fresh one runs in full access
+(`bots::lower::switch_seen`). **Switching it on a fleet** takes two rules: give every node the new
+setting before you call it switched, and let the last node that opens be one that has it on. While
+some node is known to have it off, no turn starts in full access anywhere (a warning in the log
+says so), and that ends only when a node opens with it on: a node that opened last with it off and
+then went away for good keeps full access off until any other is restarted with it on. With it off
+and no such turn, every path is as it was before any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
 threads and forks, the home's move, the registry's refusal, roll's words for a turn's failures)
 runs (`bots::lower::active`, roll-access's `GrantEvents::lowering`). The daemon doesn't know the switch: what it does new (a lower mode reaching a
 running session and its agents, a steering restart on a mode change, a fork's cap, an answer's

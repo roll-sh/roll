@@ -345,7 +345,7 @@ fn session_id(who: &Who) -> String {
 /// When this process (the "postmaster") started.
 fn process_start() -> i64 {
     static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *START.get_or_init(|| crate::types::datetime::Clock::system().now)
+    *START.get_or_init(|| crate::types::datetime::Clock::system().now())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -592,7 +592,7 @@ pub fn write(f: &Format, who: &Who, m: &Message) {
     if !wanted(f, m.severity()) {
         return;
     }
-    let now = crate::types::datetime::Clock::system().now;
+    let now = crate::types::datetime::Clock::system().now();
     let collecting = collector::running();
     if f.dest.stderr || (!collecting && (f.dest.csv || f.dest.json)) {
         emit(Kind::Stderr, text(f, who, now, m));

@@ -7,18 +7,20 @@ import { InstallCommand } from "@/components/marketing/install";
 import { WIDE, WRAP } from "@/components/marketing/layout";
 import type { DesktopOs } from "@/lib/desktop-os";
 import { desktopChip, desktopDownloads, linuxKind, pickDownload, type DesktopChip, type LinuxKind } from "@/lib/desktop-release";
-import { pageHead } from "@/lib/head";
 
 export const Route = createFileRoute("/download")({
-  loader: async () => (await import("@/lib/desktop-release-server")).loadDesktopRelease(),
-  head: () => pageHead({ title: "Download", description: "roll for macOS, Windows and Linux: your projects and your coding agents in an app of their own." }),
+  loader: async () => {
+    const [{ loadDesktopRelease }, { siteHead }] = await Promise.all([import("@/lib/desktop-release-server"), import("@/lib/site-pages")]);
+    return { release: await loadDesktopRelease(), head: siteHead("/download") };
+  },
+  head: ({ loaderData }) => loaderData?.head ?? {},
   component: Download,
 });
 
 const TITLE: Record<DesktopOs, string> = { mac: "Pull roll onto your Mac.", win: "Pull roll onto your PC.", linux: "Pull roll onto your Linux box." };
 
 function Download() {
-  const release = Route.useLoaderData();
+  const { release } = Route.useLoaderData();
   const downloads = release ? desktopDownloads(release) : [];
   // The page is the same for everyone until the browser says what it runs on. Null after that is a phone.
   const [os, setOs] = useState<DesktopOs | null>(null);

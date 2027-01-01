@@ -59,6 +59,10 @@ pub struct Feed {
     pub delta: i64,
     /// The logical database a followed Redis primary's stream is in ([`Database::publish_bytes`]).
     followed_db: u16,
+    /// The stream is a primary's, byte for byte: nothing of this server's own goes in, or its positions
+    /// and data would no longer be that one's. Only [`Database::publish_bytes`] and
+    /// [`Database::copied`] move it on.
+    primarys: bool,
     sinks: Vec<(u64, Arc<dyn FeedSink>)>,
     next_sink: u64,
 }
@@ -107,6 +111,11 @@ pub struct Database {
     pub replid2: Mutex<Option<(String, u64)>>,
     /// The primary this database follows, when it is a replica.
     pub upstream: Mutex<Option<Upstream>>,
+    /// Held while whom it follows changes, and is stored ([`crate::repl::psync::switch`]): when that was
+    /// last asked for.
+    pub following: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The node's room for copies of primaries, if they take turns there.
+    pub copies: std::sync::OnceLock<Arc<crate::copies::Copies>>,
     /// A FAILOVER under way (`server.failover_state`).
     pub failover: Mutex<Option<Failover>>,
     /// Signalled when the replication history changes (REPLICAOF): Redis replicas reconnect.
@@ -239,6 +248,7 @@ impl redis_engine::commands::info::Host for DbHost {
                 down_since: if up { 0 } else { changed },
                 up_since: if up { changed } else { 0 },
                 refused: f.refused.lock().clone(),
+                waits: f.waits.load(Ordering::Relaxed),
             });
         }
         r
@@ -366,6 +376,8 @@ impl Database {
             replid: Mutex::new(replid),
             replid2: Mutex::new(None),
             upstream: Mutex::new(None),
+            following: Default::default(),
+            copies: Default::default(),
             failover: Mutex::new(None),
             replicas_reset: tokio::sync::Notify::new(),
             shutdown: Mutex::new(None),
@@ -534,7 +546,7 @@ impl Database {
         self.io.redis_replicas.load(Ordering::Relaxed) == 0
             && self.idle_ms() >= quiet_ms
             && (!clients || since_connect >= quiet_ms)
-            && self.upstream.lock().is_none()
+            && self.upstream.lock().as_ref().is_none_or(|u| !u.user)
             && self.failover.lock().is_none()
             && self.backlog.lock().is_none()
             && self.shards.iter().all(|s| s.engine.try_lock().is_some_and(|e| if clients { !e.cron_needed_with_clients() } else { !e.cron_busy() }))
@@ -670,6 +682,45 @@ impl Database {
         f.offset
     }
 
+    /// It holds what somebody else's database holds from now on: read-only, and nothing goes or comes but
+    /// with that one's stream.
+    pub(crate) fn as_replica(&self) {
+        for s in &self.shards {
+            s.engine.lock().replica = true;
+        }
+        self.follow_only(true);
+    }
+
+    /// It's its own again, and takes writes.
+    pub(crate) fn as_primary(&self) {
+        // (Before the first write is let in.)
+        self.follow_only(false);
+        for s in &self.shards {
+            s.engine.lock().replica = false;
+        }
+    }
+
+    /// From now on the stream is a primary's, or this server's own again.
+    fn follow_only(&self, primarys: bool) {
+        self.feed.lock().primarys = primarys;
+    }
+
+    /// Where it is in the stream of the primary that it has the data of.
+    pub(crate) fn position(&self) -> Option<crate::follows::Position> {
+        let history = self.replid.lock().clone();
+        let f = self.feed.lock();
+        f.attached.then_some(crate::follows::Position { history, distance: f.delta })
+    }
+
+    /// Loaded, the database is at `at` in its primary's stream, which is in logical database `selected`
+    /// there. Before a backlog is attached, which goes on from that.
+    pub(crate) fn go_on_from(&self, at: &crate::follows::Position, selected: u16) {
+        *self.replid.lock() = at.history.clone();
+        let mut f = self.feed.lock();
+        f.repl = f.offset.saturating_add_signed(-at.distance);
+        f.followed_db = selected;
+    }
+
     /// The logical database the stream is in, if it's a followed primary's: that one doesn't name it
     /// again for a snapshot taken here.
     pub fn followed_db(&self) -> u16 {
@@ -680,6 +731,9 @@ impl Database {
     /// replication cron does: replicas count it in their offset.
     pub fn publish_raw(&self, args: &[&[u8]]) {
         let mut f = self.feed.lock();
+        if f.primarys {
+            return;
+        }
         let mut out = BytesMut::new();
         redis_proto::encode_command(args, &mut out);
         f.offset += out.len() as u64;
@@ -714,6 +768,13 @@ impl Database {
 
     fn publish(&self, effects: &[Effect]) {
         let mut f = self.feed.lock();
+        if f.primarys {
+            // (A message published here is for the clients here. Anything else changed the data.)
+            if let Some(e) = effects.iter().find(|e| !e.args[0].eq_ignore_ascii_case(b"publish") && !e.args[0].eq_ignore_ascii_case(b"spublish")) {
+                tracing::error!(db = self.id, command = %String::from_utf8_lossy(&e.args[0]), "a replica changed its own data");
+            }
+            return;
+        }
         // The stream's length first: without subscribers that is all that's needed, else it
         // sizes the chunk.
         let mut len = 0;

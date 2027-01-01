@@ -192,6 +192,13 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   are only as current as the node's lease: the product answers, reads and commits alike, only while
   it still holds it** (`tenant-control/src/cluster.rs`). `Log::fence` takes a tenant from whoever has
   it without a lease to go by.
+- **A database that closes asks the catalog nothing**: its clients wait meanwhile. It weighs what it stores by the history it is to
+  keep (`Tenant::keeps`), which it's told when it opens, by every look at the catalog's row, and at once by whoever changes it on
+  its node. A change on another node it hears within a minute; one that closes before that is weighed again at its next close.
+- **Databases that are opened at the same time share their questions to the catalog** (`tenant-control/src/together.rs`), as all do that a
+  node takes over: one for their rows, and one for what their accounts may do, while storage is read. Who pays was asked for by the
+  client's login or waking. An opening waits two seconds at most for what its account may do (`Control::room_soon`): then it goes by what
+  was said last of it, and the answer holds as soon as it's there.
 - **A node that takes a database over claims it** (`Log::open_claiming`): one write of the manifest, after
   which it's the node before that is refused, not this one. It does so unless nobody had the database, so an
   ordinary wake still writes nothing.
@@ -468,6 +475,9 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
   up to 50 is ordinary, as only then a node writes out more than it has to. (What is kept only to spare, tables' definitions and compiled
   triggers that nobody uses, isn't in the first: it goes before anybody is refused.)
 - **`MysqlOpen`**: databases that are loaded. Without use it's 0.
+- **`MysqlHeld`** and **`MysqlReady`**, in ms, each the worst of the minute: how long a command had a thread of rolld's without a break,
+  and how long one that could have gone on had none. Over some 100 the first says that roll mysql keeps others waiting, and the second
+  that something does, whichever product it is: a request of roll's that holds a thread says so itself (`held_ms`, docs/cloud/README.md).
 
 All of these come from each node and have no dimension that says which: look at the `Maximum` of a wait or a percentage, as an average
 hides one full node. The line in the log has the `node`.
@@ -475,6 +485,18 @@ hides one full node. The line in the log has the `node`.
 **Pauses** of roll mysql are lines of the log, with `db` and `ms`: `mysql: a move held a database's clients up`, for a move to another
 node that nobody could begin anything in for over 100 ms (the next node's part isn't in it), and `mysql: database loaded`, for what
 the first to come to a sleeping database waited.
+
+**Slow commands** are lines too: `mysql: a command was slow`, for one that took over a second or had its thread for over 100 ms without
+a break, with `db`, the connection's `id`, `what` it was (`query`, `execute`, `sleep` for a session that was put to sleep, …) and where
+its time went: `place_ms` it waited for its account's turn on the node's cores, `computed_ms`, `commit_ms` until its commit was stored (and there was room
+for it among what isn't in tables yet), `memory_ms` until there was memory for it,
+`ready_ms` it was woken and no thread came to it, and `other_ms` for the rest (a lock, the disk, a client that reads slowly, or that it
+went on after a rest). `held_ms` is its longest step, without what it did aside. Never what it asked. A node writes 30 a minute of those that
+held a thread and 30 of the others, and then how many it left out (`left_out`). What the line doesn't say:
+
+- **The time begins when the command is first looked at.** If it lay on the socket because something held the thread, that is in none of
+  the numbers, and the client measured more. Then somebody else's `held_ms` is from that moment.
+- **A command has its line when it's over.** One that still runs, or hangs, is in neither the lines nor the metrics.
 
 And in the log, **"what is stored of it is damaged"**, an error line of a database that can't be opened (`tenant_log::is_damage`: an
 object that is missing, a manifest that can't be read, a gap in the log). Its clients hear 503, "try again", as in an outage, and
@@ -540,6 +562,12 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   and at READ UNCOMMITTED, which reads what nobody has committed.
 - **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
   range is forgotten when no table, claimed ones included, may still have its rows.
+- **A deletion is an entry of its own**, newer than the row. It may only go in a merge that has nothing older below it, and that is
+  asked for everything the merge reads (`Job::has_below`): the tables of the level it goes into reach further than those that come
+  down, and have deletions there, too. Were one dropped too early, the row would be back. `kv-store/tests/levels.rs` builds that case,
+  and the random model (`tests/model.rs`) has databases in three levels for it, in one of three seeds or in all with `KV_DEEP=1`.
+  Afterwards it can't be seen in the tables. `CHECK TABLE` finds what disagrees between a table and its indexes, and so a row or an
+  entry that is back alone, but not a row that is back with all of its entries, nor one of a table without other indexes.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
   128 KiB. A small database is one object. Indexes that aren't there are fetched while the tenant is
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
@@ -767,7 +795,15 @@ Its plan's, for each product by itself: a full roll mysql is in nobody's way in 
 **Decided** by the user on 2026-12-27, for both. roll mysql has fewer databases, as nobody makes one there for each of
 their agents or users, and the same storage, as it costs the same.
 
-roll's own accounts have no limit, and neither has a rolld without billing.
+**Without billing** every account has the limits of the plan that `ROLL_DATABASES_PLAN` names (`--databases-plan`), in both products; without
+that setting nothing is limited, as on a rolld of one's own. The fleet sets `free` until billing is on, and then each account's own plan
+decides. Nothing else of a plan holds then: there are no prices and no cap, and nobody is told to change a plan they don't have
+(`usage` has `plan: null`). An account has that plan's part of a node, as with billing, and roll's own the whole of one account's share
+once the node has heard that they are. On roll.sh whoever needs more than that writes to team@roll.sh. (The refusals
+don't say so: a rolld of one's own gives the same ones.)
+
+roll's own accounts have no limit, with billing and without: an admin's, the org that has roll's own names, an org that the operator made
+(`Orgs::internal` in `crates/rolld/src/billing.rs`), and the operator's projects. A person can't make a database without a project.
 
 - **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
   three times as many (proposed).
@@ -829,6 +865,9 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   it up until they are told again, so several together can go past it, each by as much as was left. A large statement
   that was refused counts until its transaction is over, or idle for ten minutes: until then others may be refused too early. (Not
   bound by this, but by what an account may have with its history: a branch that writes over what it shares with its parent. Its size stays.)
+- An account's limits hold for a database from its first statement. If its project went to another account while a MySQL database slept,
+  and nobody has heard of that when it's opened, the old account's hold for up to about a minute and a half more, never none
+  (`Stored::room` in `mysql-control/src/engine.rs`).
 
 ## Bills and the spend cap
 

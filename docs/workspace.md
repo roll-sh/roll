@@ -208,7 +208,7 @@ off the rest.
   repository on GitHub that run on roll, docs/code/ci-actions.md: a way to them that owns nothing, so taking it off
   changes no workflow), `sqlite` or `mysql`.
 - **Ref**: the product's own id, 1–200 characters. It is a Postgres project id, a Redis database
-  id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name, a
+  id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name (its id finds the same card), a
   Tasks server's id (`tsk_…`, or its name when it was made at `/_roll/tenants`), `owner/name` for a repo (for `ci`, its name on GitHub), a service id (`svc_…`), or an upstream MCP server's id
   (`mcpu_…`, never its name), or a SQLite (`sq-…`) or MySQL (`my-…`) database's id. In a path it is
   one percent-encoded segment (`acme%2Fsite`).

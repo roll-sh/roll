@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod conn;
+pub mod copies;
 pub mod cores;
 pub mod database;
 pub mod directory;
@@ -11,6 +12,7 @@ pub mod net;
 pub mod node;
 pub mod persist;
 pub mod preauth;
+pub mod follows;
 pub mod repl;
 pub mod snapshot;
 

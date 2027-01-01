@@ -46,6 +46,7 @@ on_every_backend!(
     requests_through_any_node_reach_the_owner,
     a_killed_owners_databases_move_with_every_acknowledged_write,
     a_drain_hands_a_busy_database_over_losing_nothing,
+    a_restore_says_that_its_done_while_a_replica_moves,
 );
 
 struct Env {
@@ -54,6 +55,8 @@ struct Env {
     objects: Objects,
     memory: MemoryStore,
     dynamodb: Option<DynamoDbConfig>,
+    /// How long a move may take, if not as long as in other tests.
+    handoff: Option<Duration>,
 }
 
 impl Env {
@@ -77,7 +80,7 @@ impl Env {
         };
         let dir = tempfile::tempdir().unwrap();
         let catalog = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("redis.db")), &format!("redis_{name}")).unwrap();
-        Some(Env { _dir: dir, catalog, objects: redis_server::persist::test_objects(name), memory: MemoryStore::new(), dynamodb })
+        Some(Env { _dir: dir, catalog, objects: redis_server::persist::test_objects(name), memory: MemoryStore::new(), dynamodb, handoff: None })
     }
 
     fn backend(&self) -> Box<dyn Backend> {
@@ -95,6 +98,7 @@ impl Env {
                 *d *= 2;
             }
         }
+        c.handoff_timeout = self.handoff.unwrap_or(c.handoff_timeout);
         c
     }
 
@@ -107,6 +111,7 @@ impl Env {
         rcfg.node_name = id.into();
         rcfg.flush_interval = Duration::from_millis(50);
         rcfg.gc_interval = None;
+        rcfg.keys = Some(roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(SECRET.repeat(4)), None, None).unwrap());
         rcfg.handoff_spread = Duration::from_millis(300);
         let control = Control::with_store(rcfg, self.objects.clone(), Store::open(self.catalog.clone()).unwrap()).await.unwrap();
         control.join(cluster.clone());
@@ -423,4 +428,206 @@ async fn of_two_nodes_serving_a_database_only_the_last_to_load_it_can_write() {
         .unwrap();
     let mut cc = client(serve(&c).await, &token).await;
     assert_eq!(cc.cmd(["GET", "k"]).await.unwrap(), bulk("b"));
+}
+
+/// A call about a database that comes while the database changes nodes waits for the next owner,
+/// through whichever node: the control API and the REST data plane, as connections do. It's done once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_wait_while_their_database_moves() {
+    let mut env = Env::new(Kind::Memory, "waits").unwrap();
+    env.handoff = Some(Duration::from_secs(20));
+    let nodes = [env.node("a").await, env.node("b").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
+    let (id, token) = create(&nodes[0], "moves", "sync");
+    let mut c = client(nodes[0].resp, &token).await;
+    assert_eq!(c.cmd(["SET", "n", "1"]).await.unwrap(), Reply::Ok);
+    let owner = nodes.iter().find(|n| n.loaded(&id)).unwrap();
+    let key = redis_control::cluster::db_key(&id, None);
+    let Ok(roll_cluster::Route::Local(running)) = owner.cluster.route_async(&key).await else { panic!("not where it's loaded") };
+    let stops = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(owner.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })) {
+        assert!(Instant::now() < deadline, "it never left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let http = reqwest::Client::new();
+    let calls: Vec<_> = nodes
+        .iter()
+        .flat_map(|n| [http.get(format!("{}/v1/redis/databases/{id}", n.url)), http.post(format!("http://{}/", n.rest)).bearer_auth(&token).body(r#"["INCR","n"]"#)])
+        .map(|r| tokio::spawn(async move { r.send().await.unwrap().status().as_u16() }))
+        .collect();
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = calls.iter().filter(|c| c.is_finished()).count();
+    drop(running);
+    let mut statuses = vec![];
+    for c in calls {
+        statuses.push(tokio::time::timeout(Duration::from_secs(20), c).await.expect("the call ends").unwrap());
+    }
+    assert_eq!((statuses, early), (vec![200; 4], 0));
+    stops.await.unwrap();
+    let mut c = reconnect(nodes.iter().find(|n| n.id != owner.id).unwrap().resp, &token).await;
+    assert_eq!(c.cmd(["GET", "n"]).await.unwrap(), bulk("3"));
+}
+
+/// A restore is done when its database has its earlier state. It says so also while one of the
+/// database's replicas is on its way to another node, and the replica has that state then too.
+async fn a_restore_says_that_its_done_while_a_replica_moves(kind: Kind) {
+    let Some(mut env) = Env::new(kind, "restore") else { return };
+    env.handoff = Some(Duration::from_secs(20));
+    let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
+    let (id, token) = create(&nodes[0], "undone", "sync");
+    let mut c = client(nodes[0].resp, &token).await;
+    assert_eq!(c.cmd(["SET", "v", "before"]).await.unwrap(), Reply::Ok);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let at = redis_control::control::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(c.cmd(["SET", "v", "after"]).await.unwrap(), Reply::Ok);
+    let owner = nodes.iter().find(|n| n.loaded(&id)).unwrap();
+    let replica = owner.control.create_replica(&id).unwrap();
+    let of_replica = format!("{}_{}", replica.id, replica.password);
+    let mut c = client(owner.resp, &of_replica).await;
+    assert_eq!(c.cmd(["GET", "v"]).await.unwrap(), bulk("after"));
+    let holder = nodes.iter().find(|n| n.loaded(&replica.id)).unwrap();
+    assert_ne!(holder.id, owner.id);
+    // Something still runs on the replica while its node stops.
+    let key = redis_control::cluster::db_key(&replica.id, Some(&id));
+    let Ok(roll_cluster::Route::Local(running)) = holder.cluster.route_async(&key).await else { panic!("the replica isn't where it's loaded") };
+    let stops = tokio::spawn({
+        let c = holder.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(holder.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })) {
+        assert!(Instant::now() < deadline, "the replica never left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let http = reqwest::Client::new();
+    let r = http.post(format!("{}/v1/redis/databases/{id}/restore", owner.url)).json(&serde_json::json!({ "at": at })).send().await.unwrap();
+    let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+    let mut c = reconnect(owner.resp, &token).await;
+    let now = c.cmd(["GET", "v"]).await.unwrap();
+    assert_eq!((status, &now), (200, &bulk("before")), "{body}");
+    drop(running);
+    stops.await.unwrap();
+    let mut c = reconnect(owner.resp, &of_replica).await;
+    assert_eq!(c.cmd(["GET", "v"]).await.unwrap(), bulk("before"));
+}
+
+/// A database that copied an outside primary's data has it on the next node, whether it's moved there
+/// (its node is replaced) or its node dies, as soon as the link was up, and after REPLICAOF NO ONE with
+/// what it acknowledged since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_an_outside_primary_moves_with_its_database() {
+    for (dies, own) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("dies: {dies}, a primary of its own: {own}");
+        let env = Env::new(Kind::Memory, "copy").unwrap();
+        let nodes = [env.node("a").await, env.node("b").await];
+        assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
+        let outside = redis_server::Database::new("outside", Default::default(), 1);
+        let at = redis_server::start_single(outside.clone(), None).await.unwrap();
+        let mut o = RespClient::connect(at).await.unwrap();
+        for i in 0..2000 {
+            assert_eq!(o.cmd(["SET", &format!("k{i}"), "from outside"]).await.unwrap(), Reply::Ok);
+        }
+        let (id, token) = create(&nodes[0], "copy", "sync");
+        let mut c = client(nodes[0].resp, &token).await;
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !format!("{:?}", c.cmd(["ROLE"]).await.unwrap()).contains("\"connected\"") {
+            assert!(Instant::now() < deadline, "{case}: the link never came up");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if own {
+            assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+            assert_eq!(c.cmd(["SET", "mine", "x"]).await.unwrap(), Reply::Ok);
+        }
+        let owner = nodes.iter().find(|n| n.loaded(&id)).unwrap();
+        let next = nodes.iter().find(|n| n.id != owner.id).unwrap();
+        match dies {
+            true => owner.kill(),
+            false => owner.cluster.drain(Duration::from_secs(20)).await,
+        }
+        let mut c = reconnect(next.resp, &token).await;
+        assert_eq!(c.cmd(["DBSIZE"]).await.unwrap(), Reply::Int(2000 + i64::from(own)), "{case}");
+        assert_eq!(c.cmd(["GET", "k1999"]).await.unwrap(), bulk("from outside"), "{case}");
+    }
+}
+
+/// A database that follows a server outside goes on with it on the next node, with nobody connected: after
+/// its node was replaced, and after it died. One that's loaded for that again and again, and nobody hears
+/// how it ended, isn't any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_goes_on_following_with_nobody_connected() {
+    let env = Env::new(Kind::Memory, "following").unwrap();
+    let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
+    let out = redis_server::Database::new("outside", Default::default(), 1);
+    let at = redis_server::start_single(out.clone(), None).await.unwrap();
+    let mut o = RespClient::connect(at).await.unwrap();
+    let (id, token) = create(&nodes[0], "moving-in", "sync");
+    {
+        let mut c = client(nodes[0].resp, &token).await;
+        assert_eq!(c.cmd(["REPLICAOF", "127.0.0.1", &at.port().to_string()]).await.unwrap(), Reply::Ok);
+    }
+    let on = |not: &[String]| nodes.iter().filter(|n| !not.contains(&n.id)).find(|n| n.loaded(&id));
+    let mut gone = Vec::new();
+    for how in ["told to", "replaced", "dead"] {
+        if how != "told to" {
+            let owner = on(&gone).unwrap();
+            gone.push(owner.id.clone());
+            match how {
+                "dead" => owner.kill(),
+                _ => _ = owner.cluster.drain(Duration::from_secs(20)).await,
+            }
+        }
+        assert_eq!(o.cmd(["SET", how, "v"]).await.unwrap(), Reply::Ok);
+        // (It was loaded for that just now, and isn't again for two minutes.)
+        env.catalog.execute("UPDATE redis_following SET next = 0", ()).unwrap();
+        let began = Instant::now();
+        loop {
+            for n in nodes.iter().filter(|n| !gone.contains(&n.id)) {
+                n.control.look_after_followers().await.unwrap();
+            }
+            if let Some(db) = on(&gone).and_then(|n| n.control.node.get_loaded(&id))
+                && db.total_keys() == out.total_keys()
+            {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(30), "{how}: nobody goes on with it");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let last = on(&gone).unwrap();
+    let listed = || last.control.store.sql().query("SELECT db_id, tries FROM redis_following", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap();
+    // Its link is up: that went well, and nothing counts from before.
+    assert!(wait_for(Duration::from_secs(10), || redis_server::repl::psync::went_well(&last.control.node.get_loaded(&id).unwrap())).await);
+    last.control.look_after_followers().await.unwrap();
+    assert_eq!(listed(), [(id.clone(), 0)]);
+    // Something in the way of loading it.
+    last.control.node.evict(&id).await.unwrap();
+    let manifest = redis_server::persist::manifest_key(&id);
+    let whole = env.objects.get(&manifest).await.unwrap().unwrap();
+    env.objects.put(&manifest, bytes::Bytes::from_static(b"{")).await.unwrap();
+    for _ in 0..20 {
+        // (The time of the next try has come.)
+        last.control.store.sql().execute("UPDATE redis_following SET next = 0", ()).unwrap();
+        last.control.look_after_followers().await.unwrap();
+    }
+    // (Each said why not: nothing went down with it.)
+    assert_eq!(listed(), [(id.clone(), 0)]);
+    // Three that nobody heard the end of are enough.
+    env.objects.put(&manifest, whole.clone()).await.unwrap();
+    last.control.store.sql().execute("UPDATE redis_following SET next = 0, tries = 3", ()).unwrap();
+    last.control.look_after_followers().await.unwrap();
+    assert!(!last.loaded(&id));
+    // A client loads it all the same. NO ONE takes it off.
+    let mut c = client(last.resp, &token).await;
+    assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+    last.control.look_after_followers().await.unwrap();
+    assert!(listed().is_empty());
 }

@@ -152,6 +152,13 @@ const CHECK_EVERY: u64 = 8 << 20;
 /// …and the log's age at most this often.
 const AGE_SCAN_MS: u64 = 1000;
 
+/// A shard nobody wrote for this long lets go of its WAL range ([`ClusterData::let_go_quiet`]). Each
+/// time costs two commit points, this one and the next write's, so it's long: an index written once an
+/// hour never does.
+pub const QUIET: Duration = Duration::from_secs(6 * 3600);
+/// …and only once its node has logged this many files since.
+pub const QUIET_FILES: u64 = 600;
+
 /// `index.translog.flush_threshold_size` default (Elasticsearch 9).
 pub const DEFAULT_FLUSH_THRESHOLD: u64 = 10 << 30;
 /// `index.translog.flush_threshold_age` default.
@@ -397,7 +404,7 @@ impl SegmentGate for FetchGate {
         }
         let wait = || self.rt.block_on(self.fetch.wait_ready(ranges));
         let r = match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(wait),
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(wait),
             // Inside a current-thread runtime blocking would stall the download itself.
             Ok(_) => return Err(std::io::Error::other("a segment still downloading can't be read on a current-thread runtime")),
             Err(_) => wait(),
@@ -543,6 +550,9 @@ pub struct ClusterData {
     /// The cluster this stores, once it is loaded ([`ClusterData::bind`]): requests hand their
     /// follower work to a task of its own, which needs the cluster for as long as it runs.
     bound: std::sync::OnceLock<Weak<Cluster>>,
+    /// The runtime it was bound on, for tasks that a write starts: an operation is logged on whatever
+    /// thread the engine runs it.
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The cluster's follower indices between looks at their leaders ([`follow`]), by uuid.
     follows: Mutex<HashMap<String, Arc<follow::FollowIndex>>>,
     follow_cfg: Mutex<FollowConfig>,
@@ -678,6 +688,7 @@ impl ClusterData {
             epoch: Instant::now(),
             tasks,
             bound: std::sync::OnceLock::new(),
+            rt: std::sync::OnceLock::new(),
             follows: Mutex::new(HashMap::new()),
             follow_cfg: Mutex::new(FollowConfig::default()),
             follow_task: AtomicBool::new(false),
@@ -1134,7 +1145,7 @@ impl ClusterData {
             }
         }
         self.ensure_follow_task(cluster);
-        self.notify_followers(cluster);
+        self.refresh_followed(cluster);
         if !closed.is_empty() {
             // Elasticsearch flushes an index as it closes: its commit holds every document.
             self.commit_indices(cluster, &closed).await.map_err(|e| self.classify(e))?;
@@ -1371,6 +1382,7 @@ impl ClusterData {
             Ok(lsn) => {
                 st.lsn.fetch_max(lsn, Ordering::SeqCst);
                 self.last_lsn.fetch_max(lsn, Ordering::SeqCst);
+                self.note_followed_write(&st.id.index_uuid, lsn);
                 Ok(())
             }
             Err(e) => {
@@ -1530,6 +1542,64 @@ impl ClusterData {
         for (ie, n, s) in todo {
             self.spawn_full_commit(cluster, ie, n, s);
         }
+    }
+
+    /// Lets go of the WAL ranges of shards whose last commit point is `quiet` and `files` WAL files old,
+    /// with nothing written since: an open range keeps every file the node writes, whoever's. The next
+    /// write attaches the shard again. Returns how many let go.
+    pub async fn let_go_quiet(&self, quiet: Duration, files: u64) -> usize {
+        let mut n = 0;
+        for st in self.all_shards() {
+            // (One that's being committed isn't quiet.)
+            let Ok(mut c) = st.commit.try_lock() else { continue };
+            if self.closed.load(Ordering::SeqCst) || c.deleted || c.detached || st.needs_replay.load(Ordering::SeqCst) {
+                continue;
+            }
+            if Self::is_following(&st) || st.follow_stopping.load(Ordering::SeqCst) {
+                continue;
+            }
+            if c.recovery.is_some() {
+                // Not attached. One that couldn't let go last time does now.
+                match self.let_go_rest(&mut c, &st).await {
+                    Ok(done) => n += usize::from(done),
+                    Err(e) => tracing::warn!(cluster = self.cluster, shard = %st.id, error = %format!("{e:#}"), "letting go of a quiet shard's write-ahead log failed again"),
+                }
+                continue;
+            }
+            let Some(m) = c.manifest.clone() else { continue };
+            let behind = self.store.wal().current_file().saturating_sub(m.wal_head.as_ref().map_or(0, |h| h.file));
+            if behind < files || unix_ms().saturating_sub(m.written_ms) < quiet.as_millis() as u64 {
+                continue;
+            }
+            let wal = {
+                // No write is logged while this is held; one after it waits for the next attach.
+                let mut w = st.wal.write();
+                match w.as_ref() {
+                    Some(h) if h.stats().uncommitted_ops == 0 && st.pending.lock().is_empty() => w.take(),
+                    _ => None,
+                }
+            };
+            let Some(wal) = wal else { continue };
+            let (rec, r) = self.store.let_go(wal, m).await;
+            c.manifest = rec.manifest.clone();
+            c.recovery = Some(rec);
+            match r {
+                Ok(done) => n += usize::from(done),
+                Err(e) => tracing::warn!(cluster = self.cluster, shard = %st.id, error = %format!("{e:#}"), "letting go of a quiet shard's write-ahead log failed"),
+            }
+        }
+        n
+    }
+
+    /// The commit point of a shard that isn't attached goes on naming no range of this node that it needs
+    /// nothing of ([`search_store::Store::let_go_rest`]). Writes that wait for the next attach keep it.
+    async fn let_go_rest(&self, c: &mut Commit, st: &ShardState) -> anyhow::Result<bool> {
+        let Some(rec) = c.recovery.as_mut().filter(|_| st.pending.lock().is_empty()) else { return Ok(false) };
+        let done = self.store.let_go_rest(rec).await?;
+        if done {
+            c.manifest = rec.manifest.clone();
+        }
+        Ok(done)
     }
 
     // ---------------------------------------------------------------- full commits
@@ -1934,8 +2004,9 @@ impl ClusterData {
         }
         c.detached = true;
         let w = st.wal.write().take();
-        if let Some(w) = w {
-            self.store.detach_shard(w).await?;
+        match w {
+            Some(w) => self.store.detach_shard(w).await?,
+            None => drop(self.let_go_rest(&mut c, st).await?),
         }
         Ok(())
     }
@@ -2292,10 +2363,14 @@ mod tests {
     /// A durable node with cluster `c1` and its one-shard index `i`, whose shard isn't attached
     /// yet (nothing written to it).
     async fn new_index(name: &str) -> (Arc<crate::Node>, Arc<ClusterData>, Arc<Cluster>) {
+        new_index_in(search_store::test_objects(name), name).await
+    }
+
+    async fn new_index_in(objects: search_store::Objects, name: &str) -> (Arc<crate::Node>, Arc<ClusterData>, Arc<Cluster>) {
         use base64::Engine;
         let cache = search_store::test_dir().join(format!("persist-{name}-{}", std::process::id()));
         let cfg = search_store::StoreConfig { node: "n1".into(), verify: Some(segment_verifier()), ..Default::default() };
-        let store = Store::open(search_store::test_objects(name), &cache, cfg).await.unwrap();
+        let store = Store::open(objects, &cache, cfg).await.unwrap();
         let catalog = Arc::new(crate::StaticCatalog::new());
         catalog.insert(crate::ClusterSpec::new("c1").with_password("pw"));
         let n = crate::Node::new(catalog, Arc::new(crate::ObjectStores::new(store)), crate::NodeConfig::default());
@@ -2314,6 +2389,74 @@ mod tests {
         w.verified = Some(search_es::rest::Verified::ClusterUser("elastic".into()));
         let r = search_es::rest::handle(cluster, w).await;
         assert!(r.status < 300, "{}", String::from_utf8_lossy(&r.body));
+    }
+
+    /// The open ranges the commit point of `i`'s shard in storage names, and how many were written.
+    async fn ranges(data: &ClusterData) -> (usize, u64) {
+        let st = data.all_shards().remove(0);
+        let m = data.store.read_manifest("c1", &st.id).await.unwrap().unwrap();
+        (m.wal.iter().filter(|s| s.to.is_none()).count(), data.store.stats().manifests_written)
+    }
+
+    /// A shard nobody writes lets go of its WAL range once, and its next write takes one again. One that's
+    /// written every hour has its commit points and no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quiet_shard_lets_go_of_the_log_once() {
+        let (_node, data, cluster) = new_index("persist-quiet").await;
+        write(&cluster, "1").await;
+        data.after_request(&cluster).await.unwrap();
+        assert_eq!(data.let_go_quiet(Duration::ZERO, 0).await, 0, "a write that's in no commit point");
+        data.flush_all(&cluster, false).await.unwrap();
+        let (open, written) = ranges(&data).await;
+        assert_eq!(open, 1);
+        // Within the quiet time, however often it's looked at.
+        for hour in 2..8 {
+            assert_eq!(data.let_go_quiet(QUIET, 0).await, 0);
+            write(&cluster, &hour.to_string()).await;
+            data.after_request(&cluster).await.unwrap();
+            data.flush_all(&cluster, false).await.unwrap();
+        }
+        assert_eq!(ranges(&data).await, (1, written + 6), "one for each of its writes");
+        assert_eq!(data.let_go_quiet(Duration::ZERO, 600).await, 0, "the node logged little since");
+        for n in [1, 0, 0] {
+            assert_eq!(data.let_go_quiet(Duration::ZERO, 0).await, n);
+        }
+        assert_eq!(ranges(&data).await, (0, written + 7));
+        write(&cluster, "8").await;
+        data.after_request(&cluster).await.unwrap();
+        assert_eq!(ranges(&data).await, (1, written + 8));
+        let st = data.all_shards().remove(0);
+        let rec = data.store.read_manifest("c1", &st.id).await.unwrap().unwrap();
+        assert_eq!((rec.local_checkpoint, st.wal.read().as_ref().unwrap().stats().uncommitted_ops), (6, 1), "the write is in the range it took");
+    }
+
+    /// A quiet shard whose commit point couldn't be written lets go the next time it's looked at, or when
+    /// its cluster unloads. Its next write isn't held up by that either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quiet_shard_that_couldnt_let_go_does_later() {
+        for then in ["looked at", "unloaded", "written"] {
+            let (objects, refuses) = search_store::pages::refusing();
+            let (node, data, cluster) = new_index_in(objects, &format!("persist-quiet-{}", then.replace(' ', "-"))).await;
+            write(&cluster, "1").await;
+            data.after_request(&cluster).await.unwrap();
+            data.flush_all(&cluster, false).await.unwrap();
+            refuses.store(true, Ordering::SeqCst);
+            assert_eq!(data.let_go_quiet(Duration::ZERO, 0).await, 0);
+            refuses.store(false, Ordering::SeqCst);
+            assert_eq!(ranges(&data).await.0, 1, "{then}: it's still named");
+            let st = data.all_shards().remove(0).id.clone();
+            match then {
+                "looked at" => assert_eq!(data.let_go_quiet(QUIET, QUIET_FILES).await, 1),
+                "unloaded" => assert!(node.unload("c1").await),
+                _ => {
+                    write(&cluster, "2").await;
+                    data.after_request(&cluster).await.unwrap();
+                    assert_eq!(data.let_go_quiet(Duration::ZERO, 0).await, 0, "a write that's in no commit point");
+                }
+            }
+            let m = data.store.read_manifest("c1", &st).await.unwrap().unwrap();
+            assert_eq!(m.wal.iter().filter(|s| s.to.is_none()).count(), usize::from(then == "written"), "{then}: {:?}", m.wal);
+        }
     }
 
     /// Two first writes to a new index (its shard has no WAL until a drain attaches it): one

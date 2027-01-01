@@ -5,7 +5,7 @@
 
 import { useSyncExternalStore } from "react";
 
-export type GatewayTab = "overview" | "usage" | "accounts" | "machines" | "connect" | "log" | "settings";
+export type GatewayTab = "overview" | "usage" | "accounts" | "machines" | "orgs" | "connect" | "log" | "settings";
 
 let state: { open: boolean; tab: GatewayTab } = { open: false, tab: "overview" };
 const listeners = new Set<() => void>();

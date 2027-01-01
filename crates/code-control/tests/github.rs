@@ -2378,6 +2378,71 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
     let run = check(merged.clone()).await.unwrap();
     assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
 
+    // A branch whose work came to the default branch squashed keeps its own commits: what those have as the default branch has it
+    // isn't this push's. And one file may hold more than roll secrets is asked about at a time.
+    let old_push = |before: &str, after: &str| {
+        let mut p = push(before, after);
+        p["ref"] = json!("refs/heads/old");
+        p
+    };
+    git(home, &w, &["checkout", "-qb", "old", &main_before]);
+    write(&w, "vendor.js", &format!("// work in progress\nconst stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "vendor, first"]);
+    write(&w, "vendor.js", &format!("const stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["commit", "-qam", "vendor, as it was squashed"]);
+    git(home, &w, &["merge", "-q", "--no-edit", "main"]);
+    git(home, &w, &["push", "-q", "origin", "old"]);
+    let old = rev(home, &w, "old");
+    assert_eq!(hook(&a, "push", "s-old", &old_push(ZERO, &old), SECRET).await, StatusCode::OK);
+    until("the squashed branch's check run", || async { check(old.clone()).await.is_some() }).await;
+    let run = check(old.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("3 new commits"), "{run}");
+    let many: String = (1..=25_000u128).map(|n| format!("{:032x}\n", n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))).collect();
+    write(&w, "many.txt", &format!("{many}{PUSHED}\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "many"]);
+    git(home, &w, &["push", "-q", "origin", "old"]);
+    let filled = rev(home, &w, "old");
+    assert_eq!(hook(&a, "push", "s-many", &old_push(&old, &filled), SECRET).await, StatusCode::OK);
+    until("the long file's check run", || async { check(filled.clone()).await.is_some() }).await;
+    let run = check(filled.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("failure"), Some("Adds the value of STRIPE_KEY")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("- `many.txt:25001` STRIPE_KEY (production)"), "{run}");
+    // Past what a push's check reads, its title says that it isn't whole.
+    let more: String = (1..=120_000u128).map(|n| format!("{:032x}\n", n.wrapping_mul(0xd1b5_4a32_d192_ed03_9e37_79b9_7f4a_7c15))).collect();
+    write(&w, "many.txt", &more);
+    git(home, &w, &["commit", "-qam", "more"]);
+    git(home, &w, &["push", "-q", "origin", "old"]);
+    let more = rev(home, &w, "old");
+    assert_eq!(hook(&a, "push", "s-more", &old_push(&filled, &more), SECRET).await, StatusCode::OK);
+    until("the longest file's check run", || async { check(more.clone()).await.is_some() }).await;
+    let run = check(more.clone()).await.unwrap();
+    assert!(run["conclusion"] == "failure" && run["output"]["title"].as_str().unwrap().starts_with("Incomplete: "), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("past 100000 candidates"), "{run}");
+
+    // One of more commits than a delivery reads by itself is read apart, all of it, and its check comes when that's over: the
+    // value is in the oldest of them only.
+    let mut stream = String::new();
+    for n in 0..1100 {
+        let text = if n == 0 { format!("const stripe = \"{PUSHED}\";\n") } else { format!("// {n}\n") };
+        let from = if n == 0 { format!("from {main_after}\n") } else { String::new() };
+        stream.push_str(&format!("commit refs/heads/long\ncommitter ada <ada@example.com> {} +0000\ndata 1\nx\n{from}M 100644 inline long.js\ndata {}\n{text}\n", 1_790_000_000 + n, text.len()));
+    }
+    let mut import = std::process::Command::new("git").current_dir(&w).args(["fast-import", "--quiet"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(import.stdin.as_mut().unwrap(), stream.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+    git(home, &w, &["push", "-q", "origin", "long"]);
+    let long = rev(home, &w, "long");
+    let mut long_push = push(ZERO, &long);
+    long_push["ref"] = json!("refs/heads/long");
+    assert_eq!(hook(&a, "push", "s-long", &long_push, SECRET).await, StatusCode::OK);
+    until("the large push's check run", || async { check(long.clone()).await.is_some() }).await;
+    let run = check(long.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("failure"), Some("Adds the value of STRIPE_KEY")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("- `long.js:1` STRIPE_KEY (production) in "), "{run}");
+
     // An orphan branch shares no history with the default branch: there's no "since", so all its
     // tree holds is its own. A clean one passes, saying so; once it holds a value, a later clean
     // push still fails.

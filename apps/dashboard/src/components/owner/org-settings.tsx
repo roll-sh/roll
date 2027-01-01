@@ -32,6 +32,7 @@ import { NameHint, useOwnerName } from "../code/names";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
 import { useSiteHost } from "@/lib/site";
 import { workspaceApi, type Group } from "@/lib/workspace-api";
+import { AffiliatedOrgs } from "./affiliated";
 import { OrgTokens } from "./org-tokens";
 import type { Goes } from "./out-of-org";
 
@@ -94,6 +95,7 @@ export function OrgSettings({ org, onChanged, place }: { org: Org; onChanged: ()
           <GroupLinks org={org} reloadMembers={reload} />
         </>
       )}
+      {place === "affiliated" && <AffiliatedOrgs org={org} />}
       {place === "agents" && managesOrg(org.role) && <OrgTokens org={org} />}
       {place === "more" && (
         <>
@@ -137,8 +139,10 @@ export function Members({ org, members, reload, brief }: { org: Org; members: Or
           {shown.map((m) => {
             const mine = m.user === me;
             const may = !mine && coversOrgRole(org.role, m.role);
-            // Kept in by a linked group: their identity provider takes them out (the API's 403 `managed`).
+            // Kept in by a linked group or the org this one is affiliated with: they leave there (the API's 403 `managed`).
             const kept = (m.via ?? []).length > 0;
+            // What they're given here can only be more than they have there.
+            const roles = grantable.filter((r) => (m.via ?? []).every((v) => coversOrgRole(r, v.role) || r === v.role));
             return (
               <li key={m.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                 <Portrait name={m.handle} size={30} />
@@ -155,13 +159,13 @@ export function Members({ org, members, reload, brief }: { org: Org; members: Or
                     </span>
                   )}
                 </span>
-                {may ? (
+                {may && roles.length > 1 ? (
                   <Select
                     label={`${m.handle}'s role`}
                     value={m.role}
                     disabled={busy !== null}
                     onChange={(r) => r !== m.role && void run(`role:${m.user}`, () => orgsApi.setRole(org.id, m.user, r))}
-                    options={roleOptions(grantable)}
+                    options={roleOptions(roles)}
                     className={ROLE_SELECT}
                   />
                 ) : (

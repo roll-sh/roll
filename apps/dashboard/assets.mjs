@@ -43,6 +43,24 @@ export function serveAssets(dir, fallback) {
   return (request) => found(request, () => missing(request));
 }
 
+/** Types of files in public/ that srvx's table doesn't know (`curl roll.sh/install.sh | sh`). */
+const FILE_TYPES = { ".sh": "application/x-sh", ".md": "text/markdown; charset=utf-8" };
+
+/**
+ * srvx middleware for the files of public/. A missing type is set on the answer itself: a new
+ * Response around its body can close the file's stream twice, which Node (24.24) throws for outside
+ * any request, and the whole server goes down with it.
+ */
+export function serveFiles(dir) {
+  const found = staticMiddleware({ dir });
+  return async (request, next) => {
+    const res = await found(request, next);
+    const type = FILE_TYPES[extname(new URL(request.url).pathname)];
+    if (type && res.headers.get("content-type") === "application/octet-stream") res.headers.set("content-type", type);
+    return res;
+  };
+}
+
 /** What Vite writes under `/assets/`: one flat directory of hashed names. Anything else is a miss. */
 const ASSET = /^\/assets\/([A-Za-z0-9][A-Za-z0-9._-]{0,199})$/;
 /** Types by extension, as srvx gives the local copies: a module script or a stylesheet is refused under any other. */

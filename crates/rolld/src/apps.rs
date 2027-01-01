@@ -419,9 +419,9 @@ impl Sources for CodeSources {
             Ok((r, cs))
         })
         .await?;
-        let f = self.0.store.read_file(&r.id, &cs, path).await?;
         // A symlink or a submodule isn't a file here, and a big one isn't config.
-        Ok(f.filter(|f| f.mode.is_file() && f.data.len() <= 64 << 10).map(|f| f.data.to_vec()))
+        let f = self.0.store.read_file_within(&r.id, &cs, path, 64 << 10).await?.file();
+        Ok(f.filter(|f| f.mode.is_file()).map(|f| f.data.to_vec()))
     }
 
     fn any_path_matches(&self, patterns: &[String], paths: &[String]) -> bool {
@@ -1738,10 +1738,10 @@ pub async fn start(
         code_sql::Target::Sqlite(p) => code_sql::Db::open_sqlite(p, code_sql::SqliteOptions { readers: 4, cache_kib: 4 << 10 })?,
         code_sql::Target::Postgres { url, schema } => {
             let pg = code_sql::PgOptions { max_connections: args.db_budget()?.apps, ca: args.code.code_db_ca.clone(), ..Default::default() };
-            tokio::task::block_in_place(|| code_sql::Db::connect(url, schema, pg))?
+            steps::aside(|| code_sql::Db::connect(url, schema, pg))?
         }
     };
-    let store = tokio::task::block_in_place(|| Store::new(db, sealer(home, args.deployment_key())?).map_err(|e| anyhow::anyhow!("{e}")))?;
+    let store = steps::aside(|| Store::new(db, sealer(home, args.deployment_key())?).map_err(|e| anyhow::anyhow!("{e}")))?;
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     // What uploads have in memory on their way to storage: an eighth of it for all at once, half of that for one project's.

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "roll",
+      "type": "skill-md",
+      "description": "Sign someone up to roll, connect to it and use it. Sandboxes to run commands in, app hosting, CI, Redis, search and secrets, from the command line. Use it when someone asks you to set them up on roll or connect to it, or to run, deploy or store something on it.",
+      "url": "/SKILL.md",
+      "digest": "sha256:35bb04b3689f7332883da0c5567d74e58708adc3af747e6b97d48878c6f4075b"
+    }
+  ]
+}

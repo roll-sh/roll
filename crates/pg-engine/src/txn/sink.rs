@@ -258,7 +258,11 @@ impl Sink {
             let index = prefix[4..] != [0; 4];
             if !seg.kept {
                 let mut items = idx.iter().map(|&i| item(i));
-                runs.write_fresh(&mut items, cid, ts, index)?;
+                if index {
+                    runs.write_fresh(&mut items, cid, ts, true)?;
+                } else {
+                    runs.write_rows(&mut items.map(|(k, [v, _])| (k, v)), cid, ts)?;
+                }
                 *written += 1;
                 seg.last.clear();
                 seg.last.extend_from_slice(key(*idx.last().expect("an entry")));

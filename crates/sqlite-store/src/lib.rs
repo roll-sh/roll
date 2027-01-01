@@ -137,7 +137,7 @@ pub struct StoreConfig {
     /// A transaction writes its pages to object storage once it holds this much in memory.
     pub spill_bytes: usize,
     /// Commits are gathered into a layer once the log holds this much of a database, or
-    /// `flush_commits` of them: what a node that takes over must replay.
+    /// `flush_commits` of them: what a node that takes over must replay. (Or up to a quarter less: each has its own bounds.)
     pub flush_bytes: usize,
     pub flush_commits: u64,
     /// Merges at a time, for all databases of the node together.

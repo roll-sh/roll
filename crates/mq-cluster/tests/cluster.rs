@@ -16,7 +16,7 @@ use mq_core::log::{Log, LogStore};
 use mq_core::meta::{MemMeta, MetaStore};
 use mq_core::queue::{ConsumerSink, ConsumerSpec};
 use mq_core::{Broker, BrokerConfig};
-use roll_cluster::backend::{Confirmed, Holder, Member, Registration, Timing};
+use roll_cluster::backend::{Confirmed, Holder, LeaseState, Member, Registration, Timing};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
@@ -133,6 +133,9 @@ impl Backend for FarStore {
     }
     fn holder(&self, key: &str) -> roll_cluster::Result<Option<(String, i64)>> {
         self.0.holder(key)
+    }
+    fn state(&self, key: &str) -> roll_cluster::Result<Option<LeaseState>> {
+        self.0.state(key)
     }
 }
 

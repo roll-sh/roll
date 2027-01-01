@@ -2580,6 +2580,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    // Affiliated orgs (docs/orgs.md, "Affiliated organisations"): a member reads which; linking,
+    // changing and ending are the org's `admin` here, and the workspace asks an owner's rules, on
+    // the other org too wherever it does something at once rather than asking its owners.
+    row("GET", "/v1/orgs/{org}/affiliated", "workspace", R, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/affiliated", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/affiliated/{other}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/affiliated/{other}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/affiliated/asks/{ask}", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/affiliated/asks/{ask}/accept", "workspace", ADMIN, one(&["org"], "org")),
     // An org's billing (docs/billing.md): its members read where it stands this month and
     // what it used a day (totals alone); its owners and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
@@ -2778,7 +2787,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/overview", "queues", R, Tgt::Product),
     row("GET", "/v1/queues/rates", "queues", R, Tgt::Product),
     row("GET", "/v1/queues/usage", "queues", R, Tgt::Product),
-    row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
+    row("GET", "/v1/queues/vhosts", "queues", R, list_of("vhost", "name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
     // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A

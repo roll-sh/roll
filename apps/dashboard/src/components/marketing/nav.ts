@@ -6,7 +6,7 @@
 import { Bot, Plug, Terminal, type LucideIcon } from "lucide-react";
 import type { MouseEvent } from "react";
 import { LEGAL, legalHref } from "@/lib/company";
-import { AGENT_PROMPT, INSTALL, productBySlug } from "@/lib/marketing";
+import { AGENT_PROMPT, INSTALL, MCP_URL, productBySlug } from "@/lib/marketing";
 import { GITHUB_REPO, ROLL_REPO } from "@/lib/own-stars";
 
 /** The router skips scrolling when the visitor follows the same section link again. */
@@ -33,12 +33,13 @@ export type SetupLine = { id: "agent" | "cli" | "mcp"; title: string; body: stri
 export const SETUP: SetupLine[] = [
   { id: "agent", title: "Set up with your agent", body: "Paste this into Claude Code, Codex or Cursor. It signs you up and sets up roll.", text: AGENT_PROMPT, done: "Copied. Paste it into your agent.", icon: Bot },
   { id: "cli", title: "Install the command line", body: "Then run roll login.", text: INSTALL, win: "irm https://roll.sh/install.ps1 | iex", done: "Copied. Paste it into your terminal.", icon: Terminal },
-  { id: "mcp", title: "Connect over MCP", body: "Add this address to any agent, then press Allow in the browser.", text: "https://api.roll.sh/v1/mcp?tools=search", done: "Copied. Add it to your agent.", icon: Plug },
+  { id: "mcp", title: "Connect over MCP", body: "Add this address to any agent, then press Allow in the browser.", text: MCP_URL, done: "Copied. Add it to your agent.", icon: Plug },
 ];
 
 /** The footer's last column: what isn't a product. */
 export const FOOTER: { title: string; href: string; external?: boolean }[] = [
   { title: "All products", href: "/products" },
+  { title: "Docs", href: "/docs" },
   { title: "Sandbox pricing", href: "/#pricing" },
   { title: "Desktop app", href: "/download" },
   { title: "Brand", href: "/brand" },

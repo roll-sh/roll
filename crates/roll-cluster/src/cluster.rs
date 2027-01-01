@@ -1,7 +1,7 @@
 //! The lease state machine: membership, leases with self-fencing, placement, routing, guards,
 //! handoff, rebalancing, draining and the background threads that drive them.
 
-use crate::backend::{Backend, Holder, Registration, Timing};
+use crate::backend::{Backend, Holder, LeaseState, Registration, Timing};
 use crate::{Error, Result, clock, placement, sign};
 use parking_lot::Mutex;
 use std::collections::hash_map::RandomState;
@@ -1288,6 +1288,12 @@ impl Cluster {
     /// tests; a record doesn't mean the lease is held). Blocks on the backend.
     pub fn lease_record(&self, key: &str) -> Result<Option<(String, i64)>> {
         self.inner.backend()?.holder(key)
+    }
+
+    /// The backend's record of `key`'s lease, and whether it holds: to tell whether anything
+    /// about it changed since it was last asked. Blocks on the backend.
+    pub fn lease_state(&self, key: &str) -> Result<Option<LeaseState>> {
+        self.inner.backend()?.state(key)
     }
 
     /// Who holds `key` by the backend's rule: [`Holder::Free`] for no lease, a released or an

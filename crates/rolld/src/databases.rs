@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tenant_control::{Catalog, Control, Usage};
 use tenant_log::{Log, LogConfig};
 use tokio::net::TcpListener;
@@ -32,6 +32,7 @@ pub struct Databases {
     pub mysql_front: Option<Arc<Front>>,
     /// rolld's own port of MySQL's protocol, bound at start, until it's served.
     pub mysql_listener: Option<TcpListener>,
+    own: Arc<Own>,
 }
 
 /// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
@@ -93,6 +94,12 @@ fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A plan whose limits both products have (`ROLL_DATABASES_PLAN`): one that has none isn't one. (Empty is as if it weren't set.)
+pub fn a_plan(s: &str) -> Result<String, String> {
+    let has = |product| tenant_control::Limits::of(product, s).is_some();
+    if s.is_empty() || has(sqlite_control::PRODUCT) && has(mysql_control::PRODUCT) { Ok(s.into()) } else { Err("free, pro, team or scale; leave it out for no limits".into()) }
+}
+
 /// What a worker of a small database holds that no other shares.
 const WORKER_MB: usize = 8;
 
@@ -117,6 +124,14 @@ fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
         Namespace::Operator => None,
         Namespace::Person(a) | Namespace::Org(a) => Some(a),
     })
+}
+
+/// Whose a database of `kind` is: the account of the project it's at home in.
+pub fn accounts(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str) -> Option<String> + Send + Sync {
+    move |id| {
+        let project = ws.home_of(kind, id).ok().flatten()?;
+        account_of(&ws, &project).ok().flatten()
+    }
 }
 
 /// Who hears of what an account's databases do: the person, or the org's owners and admins who can sign in.
@@ -204,8 +219,9 @@ impl Databases {
                 Some(d) => mysql_control::Address::Domain(d),
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
-            // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { lookups: args.db_budget()?.databases.saturating_sub(1), domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
+            // Behind the edge passwords and data only go over TLS. (How many look up users at once isn't set here: they share questions,
+            // mysql-server's `together.rs`, so they take few of the catalog's connections however many they are.)
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
@@ -213,14 +229,13 @@ impl Databases {
             let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
-            let control = Arc::downgrade(&mysql.control);
+            engine.limited_by(&mysql.control);
             mysql_engine = Some(engine.clone());
-            engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
             Some(mysql)
         } else {
             None
         };
-        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener };
+        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener, own: Arc::default() };
         if clustered {
             me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
         }
@@ -257,14 +272,18 @@ impl Databases {
     }
 
     /// The account that pays for a database is its project's: a person, or an org. Its plan says how much
-    /// of a node it may take. Without billing every account has the whole of one account's share.
-    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+    /// of a node it may take. Without billing that's `plan`'s (`ROLL_DATABASES_PLAN`), and the whole of one account's share for roll's own
+    /// once this node has heard that they are ([`Own`]), and for everybody where there's no plan.
+    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>, plan: Option<&str>) {
         for (kind, control) in self.controls() {
-            let (ws, plans) = (workspace.clone(), billing.clone());
+            let (ws, plans, own, for_all) = (workspace.clone(), billing.clone(), self.own.clone(), plan.map(str::to_string));
             control.paid_by(Box::new(move |id| {
                 let Some(project) = ws.home_of(kind, id).map_err(|e| e.to_string())? else { return Ok(None) };
                 let Some(account) = account_of(&ws, &project)? else { return Ok(None) };
-                let plan = plans.as_ref().map(|b| b.terms_of(&account).map(|t| t.plan.id)).transpose().map_err(|e| e.to_string())?;
+                let plan = match &plans {
+                    Some(b) => Some(b.terms_of(&account).map_err(|e| e.to_string())?.plan.id),
+                    None => for_all.clone().filter(|_| !own.has(&account)),
+                };
                 Ok(Some(tenant_control::Payer { account, percent: percent_of(plan.as_deref()) }))
             }));
             let ws = workspace.clone();
@@ -297,13 +316,38 @@ impl Databases {
         }
     }
 
-    /// What an account may have is its plan's, of each product by itself. Without billing nothing is limited, nor are
-    /// roll's own accounts.
-    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+    /// What an account may have is its plan's, of each product by itself. Without billing it's what `plan` has, for every account
+    /// (`ROLL_DATABASES_PLAN`), or nothing is limited. roll's own accounts never are: `orgs` knows them with billing and without.
+    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>, orgs: &Arc<crate::billing::Orgs>, plan: Option<&str>) {
+        use roll_billing::Directory;
         use tenant_control::{Allowance, For, Limits, PRICES};
-        let Some(billing) = billing else { return };
+        /// An account's plan, what it may have, and whether it's at its spend cap.
+        type Terms = Arc<dyn Fn(tenant_control::Product, &str) -> Result<(String, Option<Limits>, bool), String> + Send + Sync>;
+        let terms: Terms = match (billing, plan) {
+            (Some(billing), _) => Arc::new(move |product, account| {
+                let terms = billing.terms_of(account).map_err(|e| e.to_string())?;
+                let limits = if billing.is_unlimited(account, &terms) { None } else { Limits::of(product, &terms.plan.id) };
+                // (What isn't charged for is under no cap.)
+                let capped = PRICES.is_some() && match billing.check_spend(account) {
+                    Ok(()) => false,
+                    Err(roll_billing::Error::SpendCap(_)) => true,
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok((terms.plan.id, limits, capped))
+            }),
+            (None, Some(plan)) => {
+                let (orgs, plan, known) = (orgs.clone(), plan.to_string(), self.own.clone());
+                Arc::new(move |product, account| {
+                    // (Neither a person nor an org: a database that nobody pays for, which only the operator makes.)
+                    let own = roll_billing::kind_of(account) == "other" || orgs.internal(account)?.is_some();
+                    known.heard(account, own);
+                    Ok((plan.clone(), if own { None } else { Limits::of(product, &plan).map(Limits::for_all) }, false))
+                })
+            }
+            (None, None) => return,
+        };
         for (kind, control) in self.controls() {
-            let (ws, billing) = (workspace.clone(), billing.clone());
+            let (ws, terms) = (workspace.clone(), terms.clone());
             let product = control.product();
             control.allowances(Box::new(move |of| {
                 let project = match of {
@@ -319,14 +363,7 @@ impl Databases {
                         Some(a) => a,
                     },
                 };
-                let plan = billing.terms_of(&account).map_err(|e| e.to_string())?.plan.id;
-                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(product, &plan) };
-                // (What isn't charged for is under no cap.)
-                let capped = PRICES.is_some() && match billing.check_spend(&account) {
-                    Ok(()) => false,
-                    Err(roll_billing::Error::SpendCap(_)) => true,
-                    Err(e) => return Err(e.to_string()),
-                };
+                let (plan, limits, capped) = terms(product, &account)?;
                 Ok(Some(Allowance { account, plan, limits, capped }))
             }));
         }
@@ -444,7 +481,7 @@ impl Databases {
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
         let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
-            mysql: mysql.as_ref().map(|m| m.signals()),
+            mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }
@@ -465,6 +502,32 @@ impl Databases {
         }
         self.log.flush().await?;
         Ok(())
+    }
+}
+
+/// Which accounts are roll's own, where there's no billing to say so. Who pays for a database is asked at every login: this answers
+/// without asking anybody. Whoever asks what an account may do ([`Databases::limited_by`]), as each database that is opened does and
+/// about every minute after it, remembers here what they heard.
+#[derive(Default)]
+struct Own(Mutex<HashMap<String, Instant>>);
+
+impl Own {
+    /// How long it's remembered.
+    const KNOWN: Duration = Duration::from_secs(3600);
+
+    fn heard(&self, account: &str, own: bool) {
+        let now = Instant::now();
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|_, until| *until > now);
+        if own {
+            known.insert(account.to_string(), now + Self::KNOWN);
+        } else {
+            known.remove(account);
+        }
+    }
+
+    fn has(&self, account: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(account).is_some_and(|until| *until > Instant::now())
     }
 }
 
@@ -577,11 +640,7 @@ pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> 
                 other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
             }
         };
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
-            _ => home(),
-        }
-        .map_err(|e| e.to_string())
+        steps::aside(home).map_err(|e| e.to_string())
     }
 }
 

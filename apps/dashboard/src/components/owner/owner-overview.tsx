@@ -1,4 +1,4 @@
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, EyeOff } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { HoverCard, Tips } from "@/components/hover";
 import { Link } from "@/components/link";
@@ -10,7 +10,7 @@ import { KnownRepos } from "@/components/owner/profile-activity";
 import { Portrait } from "@/components/repo/avatar";
 import { Languages } from "@/components/repo/meta";
 import { PAGE } from "@/components/repo/public-header";
-import type { Owner, OwnerProfile, Repo } from "@/lib/code-api";
+import type { AffiliatedOrg, Owner, OwnerProfile, Repo } from "@/lib/code-api";
 import { firstLine } from "@/lib/code-names";
 import { filterRepos, mergesDaily, topRepos } from "@/lib/owner-page";
 import { formatCount } from "@/lib/format-count";
@@ -130,6 +130,48 @@ function People({ owner, people, member }: { owner: string; people: NonNullable<
   );
 }
 
+/** Only their own people see that two orgs are affiliated, until an owner says it publicly. */
+const Hidden = () => (
+  <span title="Only your people see this: it isn't shown publicly" className="inline-flex shrink-0 text-subtle">
+    <EyeOff aria-hidden className="size-3.5" strokeWidth={1.5} />
+    <span className="sr-only">Not shown publicly</span>
+  </span>
+);
+
+/** The organisations affiliated with this one (docs/orgs.md), each with a page of its own. */
+function AffiliatedOrgs({ owner, orgs, manager }: { owner: string; orgs: AffiliatedOrg[]; manager: boolean }) {
+  return (
+    <section id="affiliated" className="scroll-mt-[calc(var(--public-top)+1.5rem)]">
+      <div className="mb-3.5 flex items-baseline justify-between gap-4">
+        <h2 className={H2}>
+          Affiliated organisations <span className="ml-1 rounded-full bg-panel-2 px-1.5 py-px font-mono text-[11px] font-normal text-muted tabular-nums">{orgs.length}</span>
+        </h2>
+        {manager && (
+          <Link href={`/${owner}?tab=settings#affiliated`} className="inline-flex min-h-6 items-center text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:underline">
+            Manage
+          </Link>
+        )}
+      </div>
+      <ul className="space-y-1">
+        {orgs.map((o) => (
+          <li key={o.name}>
+            <Link href={`/${o.name}`} className="-mx-2 flex items-center gap-3 rounded-lg px-2 py-1.5 outline-none transition-colors duration-150 hover:bg-panel focus-visible:ring-2 focus-visible:ring-accent/70">
+              <Portrait name={o.name} size={36} org />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <span className="truncate text-[13.5px] font-medium">{o.display_name || o.name}</span>
+                  {!o.public && <Hidden />}
+                </span>
+                <span className={`block truncate text-subtle ${o.bio ? "text-[12.5px]" : "font-mono text-[11.5px]"}`}>{o.bio || o.name}</span>
+              </span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 const PAGE_OF_REPOS = 6;
 
 /**
@@ -206,6 +248,7 @@ export function OrgOverview({
   const today = sum(o.repos, (r) => r.stats.merges_today);
   const languages = allLanguages(o.repos);
   const people = profile?.people;
+  const { parent = null, orgs: affiliated = [] } = profile?.affiliated ?? {};
   const numbers = [
     [o.repos.length, o.repos.length === 1 ? "repository" : "repositories"],
     [sum(o.repos, (r) => r.stats.changesets), "changesets"],
@@ -244,6 +287,16 @@ export function OrgOverview({
             <ul className="flex min-w-0 flex-wrap items-center gap-x-9 gap-y-2">
               <li className="font-mono text-[12.5px] text-subtle">@{o.name}</li>
               <li>Organisation</li>
+              {parent && (
+                <li className="flex min-w-0 items-center gap-1.5">
+                  Affiliated with
+                  <Link href={`/${parent.name}`} className="inline-flex min-w-0 items-center gap-1.5 font-medium text-fg outline-none hover:underline focus-visible:underline">
+                    <Portrait name={parent.name} size={16} org />
+                    <span className="truncate">{parent.display_name || parent.name}</span>
+                  </Link>
+                  {!parent.public && <Hidden />}
+                </li>
+              )}
               {o.url && (
                 <li className="flex min-w-0">
                   <Outside href={o.url}>{host(o.url)}</Outside>
@@ -278,6 +331,7 @@ export function OrgOverview({
             </div>
             <aside className="min-w-0 space-y-10">
               {people && people.count > 0 && <People owner={o.name} people={people} member={member} />}
+              {affiliated.length > 0 && <AffiliatedOrgs owner={o.name} orgs={affiliated} manager={manager} />}
               {Object.keys(languages).length > 0 && (
                 <section>
                   <h2 className={`${H2} mb-3.5`}>Languages</h2>

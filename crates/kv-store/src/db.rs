@@ -19,11 +19,11 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
-use tenant_log::{Log, Opened, State, Tenant};
+use tenant_log::{Log, Opened, State, Tenant, apart};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
-/// Pieces of the log a wake-up would have to fetch, after which a database is written out.
+/// Pieces of the log a wake-up would have to fetch, after which a database is written out ([`tenant_log::apart`]: or a few less).
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
@@ -469,6 +469,15 @@ impl Db {
         if let Some(t) = self.0.tenant.lock().as_ref() {
             t.keeps(history);
         }
+    }
+
+    /// How many tables are in each level, level 0 first: for tests that need a certain shape. None while tables are merged, which begins
+    /// before a flush that gives cause for it returns.
+    #[doc(hidden)]
+    pub fn shape(&self) -> Option<Vec<usize>> {
+        let merging = self.0.merging.lock();
+        let l = &self.0.tree().levels;
+        (!merging.running).then(|| std::iter::once(l.level0.iter().map(|r| r.len()).sum()).chain(l.deep.iter().map(|r| r.len())).collect())
     }
 
     /// Transactions open now: with none, the database may be closed.
@@ -1082,8 +1091,9 @@ impl DbInner {
     /// Flush in the background if it's time to.
     fn want_flush(self: &Arc<Self>) {
         let o = &self.store.options;
-        let full = |db: &Self| db.tree.read().mem.bytes() >= o.memtable_bytes;
-        let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= BACKLOG_PIECES);
+        let own = |most: usize| apart(&self.id, most as u64) as usize;
+        let full = |db: &Self| db.tree.read().mem.bytes() >= own(o.memtable_bytes);
+        let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= own(BACKLOG_PIECES));
         if full(self) || long_log(self) {
             self.flush_in_background();
         } else {
@@ -1191,8 +1201,7 @@ impl DbInner {
             job.above[0].to_vec()
         } else {
             // Flushes only add on top, and there is one merge at a time: this stays true.
-            let below = tree.levels.deep.iter().skip(job.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(&job.from, &job.to));
-            let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !below };
+            let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !job.has_below(&tree.levels) };
             let window = self.store.work.window(job.runs());
             let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(|r| Head::whole_run(r, window)).collect();
             let tenant = self.tenant()?;

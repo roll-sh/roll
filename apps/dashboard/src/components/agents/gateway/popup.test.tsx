@@ -17,8 +17,11 @@ import { AccessNode, AccessProvider, useAccess } from "../access";
 import { useAgents, useAgentsSnapshot } from "../use-agents";
 import { GatewayMeHost } from "./me-host";
 import { closeGatewayPopup, GatewayPopupHost } from "./popup";
-import { closeGatewayMe } from "./popup-state";
+import { closeGatewayMe, openGatewayPopup } from "./popup-state";
+import type { GatewayShares, GatewaySharesApi, SharedGateway } from "@/lib/agents-gateway-api";
 import { GatewayClaimPage } from "./claim-page";
+
+vi.mock("@/lib/accounts-session", async (real) => ({ ...(await real<typeof import("@/lib/accounts-session")>()), signedInHandle: async () => "ana" }));
 
 const KEY = `rgk_${"a7".repeat(29)}`;
 const TOKEN = `rgl_${"t5".repeat(20)}`;
@@ -100,6 +103,57 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   history.replaceState(null, "", "/");
+});
+
+const shares = (over: Partial<GatewaySharesApi>): GatewaySharesApi => ({ list: vi.fn(async () => ({ shares: [], orgs: [] })), put: vi.fn(), remove: vi.fn(), shared: vi.fn(async () => null), leave: vi.fn(), machines: vi.fn(async () => []), move: vi.fn(), ...over });
+
+describe("one person's gateway in their organizations", () => {
+  it("is a switch per organization, off again only after asking; one with its own can't be turned on", async () => {
+    const off: GatewayShares = { shares: [], orgs: [{ id: "own_1", name: "roll", uses: null }, { id: "own_2", name: "warm", uses: { id: "own_2", name: "warm" } }] };
+    const on: GatewayShares = { shares: [{ org: { id: "own_1", name: "roll" }, sandboxes: true, since: 1, active: true, machines: [{ id: "mch_b", name: "box", joined: true, error: null }], bots: 3 }], orgs: [off.orgs[1]] };
+    let now = off;
+    const api = shares({ list: vi.fn(async () => now), put: vi.fn(async () => (now = on)), remove: vi.fn(async () => void (now = off)) });
+    setup({ shares: api });
+    const dialog = await open();
+    await userEvent.click(await within(dialog).findByRole("tab", { name: /^Organizations/ }));
+    expect(within(dialog).getByRole("switch", { name: "Use it in warm" })).toHaveAttribute("data-disabled");
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Use it in roll" }));
+    expect(api.put).toHaveBeenCalledWith("acme", "roll");
+    expect(await within(dialog).findByText("Used by 3 bots and 1 sandbox")).toBeInTheDocument();
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Use it in roll" }));
+    expect(api.remove).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Use it in roll" }));
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(api.remove).toHaveBeenCalledWith("acme", "roll");
+    await waitFor(() => expect(within(dialog).getByRole("switch", { name: "Use it in roll" })).not.toBeChecked());
+  });
+
+  it("is offered in an organization without one, which then says whose it runs on and can stop", async () => {
+    let on: SharedGateway | null = null;
+    const api = shares({
+      list: vi.fn(async () => ({ shares: [], orgs: [{ id: "own_1", name: "acme", uses: null }] })),
+      shared: vi.fn(async () => on),
+      put: vi.fn(async () => ((on = { from: { id: "own_a", name: "ana" }, sandboxes: true, since: 1, machines: [], bots: 0, providers: [{ provider: "claude", ready: true }, { provider: "codex", ready: false }] }), { shares: [], orgs: [] })),
+      leave: vi.fn(async () => void (on = null)),
+    });
+    setup({ get: vi.fn(async (o: string) => (o === "ana" ? PLAN : null)), shares: api });
+    openGatewayPopup();
+    const dialog = await screen.findByRole("dialog", { name: "Model gateway" });
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Use it here" }));
+    expect(api.put).toHaveBeenCalledWith("ana", "acme");
+    expect(await within(dialog).findByText("Runs on your model access")).toBeInTheDocument();
+    const panel = within(dialog).getByRole("region", { name: "Model access" });
+    expect(panel).toHaveTextContent("Claude");
+    expect(panel).not.toHaveTextContent("ChatGPT");
+    expect(within(dialog).queryByRole("button", { name: "Set up model access" })).toBeNull();
+
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await userEvent.click(within(panel).getByRole("button", { name: "Stop using it" }));
+    expect(api.leave).toHaveBeenCalledWith("acme");
+    expect(await within(dialog).findByRole("button", { name: "Use it here" })).toBeInTheDocument();
+  });
 });
 
 describe("the gateway's popup", () => {

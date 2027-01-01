@@ -2668,6 +2668,19 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!(s, 409, "free has no cap, but she reached it: {v}");
     // Outside the org there's no org.
     assert_eq!(does(cy, get.clone(), "/v1/orgs/acme/billing", None).await.0, 404);
+    // An org affiliated with it (docs/orgs.md, "Affiliated organisations"): its people are in it,
+    // it's on acme's bill, and its public page says so only to them until it's shown. Free has two.
+    let (s, v) = does(ada, post.clone(), "/v1/orgs/acme/affiliated", Some(serde_json::json!({ "name": "rocket" }))).await;
+    assert_eq!(s, 201, "{v}");
+    let (s, v) = does(bob, get.clone(), "/v1/orgs/rocket/billing", None).await;
+    assert_eq!((s, v["paid_by"]["name"].as_str()), (200, Some("acme")), "{v}");
+    let (_, v) = does(bob, get.clone(), "/v1/code/owners/rocket/profile", None).await;
+    assert_eq!((v["affiliated"]["parent"]["name"].as_str(), v["affiliated"]["parent"]["public"].as_bool()), (Some("acme"), Some(false)), "{v}");
+    let (_, v) = does(cy, get.clone(), "/v1/code/owners/rocket/profile", None).await;
+    assert!(v["affiliated"].is_object() && v["affiliated"]["parent"].is_null(), "{v}");
+    assert_eq!(does(ada, post.clone(), "/v1/orgs/acme/affiliated", Some(serde_json::json!({ "name": "moon" }))).await.0, 201);
+    let (s, v) = does(ada, post.clone(), "/v1/orgs/acme/affiliated", Some(serde_json::json!({ "name": "mars" }))).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("plan_limit")), "{v}");
     // A person's own account is theirs; every account is the operator's.
     let (s, v) = does(cy, get.clone(), "/v1/billing/me", None).await;
     assert_eq!((s, v["kind"].as_str()), (200, Some("person")), "{v}");
@@ -3000,6 +3013,124 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     // Again: nothing more, still 200.
     let (s, again) = cut().await;
     assert_eq!((s, &again["ended"]["code_tokens"], &again["ended"]["machine_links"]), (200, &serde_json::json!(0), &serde_json::json!(0)), "{again}");
+}
+
+/// What's open in roll apps ends with its reader's access too (docs/permissions.md, "What's open asks
+/// again"): a followed log says why as its last line and that it's over, so nobody takes it for a
+/// drop. An archive of theirs that's still on its way deploys nothing once it's there ("An upload
+/// asks again"). Somebody else's go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_log_and_an_upload_end_when_their_person_is_cut_off() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = async |who: usize, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let (cookie, csrf) = &people[who];
+        let r = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body).send().await.unwrap();
+        let (status, said) = (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default());
+        assert!(status.is_success(), "{path}: {status} {said}");
+        said
+    };
+    use reqwest::Method as M;
+    let (ada, bob) = (0, 1);
+    let project = does(ada, M::POST, "/v1/workspace/projects".into(), serde_json::json!({ "name": "shop" })).await["id"].as_str().unwrap().to_string();
+    let invite = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), serde_json::json!({ "email": "bob@example.com", "role": "developer" })).await;
+    let invite = invite["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    does(bob, M::POST, format!("/v1/workspace/invites/{invite}/accept"), serde_json::json!({})).await;
+    let service = does(ada, M::POST, format!("/v1/apps/projects/{project}/services"), serde_json::json!({ "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    does(ada, M::PUT, format!("/v1/apps/services/{service}/environments/staging"), serde_json::json!({})).await;
+    // Each sends an archive too, of which half is there.
+    std::fs::write(home.path().join("index.html"), "hello").unwrap();
+    let packed = std::process::Command::new("tar").args(["czf", "-", "-C"]).arg(home.path()).arg("index.html").output().unwrap().stdout;
+    let (first, rest) = packed.split_at(packed.len() / 2);
+    let deploys = format!("{api}/v1/apps/services/{service}/environments/staging/deploys");
+    let mut uploads = Vec::new();
+    for (cookie, csrf) in &people {
+        let (more, mut comes) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        more.send(first.to_vec()).await.unwrap();
+        let body = futures_util::stream::poll_fn(move |cx| comes.poll_recv(cx).map(|b| b.map(Ok::<_, std::io::Error>)));
+        let sent = http.post(&deploys).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).header("content-type", "application/gzip");
+        uploads.push((more, tokio::spawn(sent.body(reqwest::Body::wrap_stream(body)).send())));
+    }
+    let mut logs = Vec::new();
+    for (cookie, _) in &people {
+        let r = http.get(format!("{api}/v1/apps/services/{service}/environments/staging/logs?follow=1")).header("cookie", cookie).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        logs.push(r);
+    }
+    let users: serde_json::Value = http.get(format!("{api}/v1/accounts/users")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    let bobs = users.as_array().unwrap().iter().find(|u| u["handle"] == "bob").unwrap()["id"].as_str().unwrap();
+    let cut = http.post(format!("{api}/v1/access/people/{bobs}/revoke")).bearer_auth(TOKEN).json(&serde_json::json!({ "why": "laptop stolen" })).send().await.unwrap();
+    assert_eq!(cut.status(), 200);
+    let said = async |log: &mut reqwest::Response, within: u64| {
+        let mut said = String::new();
+        let over = tokio::time::timeout(Duration::from_secs(within), async {
+            while let Some(more) = log.chunk().await.unwrap() {
+                said.push_str(&String::from_utf8_lossy(&more));
+            }
+        });
+        let over = over.await.is_ok();
+        (over, said)
+    };
+    let (over, last) = said(&mut logs[bob], 20).await;
+    assert!(over && last.contains("You can't do this here any more.") && last.ends_with("event: end\ndata: end\n\n"), "{over} {last}");
+    assert!(!said(&mut logs[ada], 3).await.0, "Ada's goes on");
+    let mut answers = Vec::new();
+    for (more, answer) in uploads {
+        assert!(!answer.is_finished(), "it's answered before all of it was there");
+        more.send(rest.to_vec()).await.unwrap();
+        drop(more);
+        answers.push(answer.await.unwrap().unwrap().status().as_u16());
+    }
+    assert_eq!(answers, [202, 401]);
+    let made = does(ada, M::GET, format!("/v1/apps/services/{service}/environments/staging/deploys"), serde_json::Value::Null).await;
+    assert_eq!(made.as_array().map(Vec::len), Some(1), "Ada's alone: {made}");
+}
+
+/// Every handler that takes a body which may take a while hands on its request's extensions to be
+/// asked about: a new one that forgets would do what its sender may not do any more.
+#[test]
+fn every_handler_of_an_upload_asks_again() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(crates).unwrap().flatten().map(|e| e.path().join("src")).collect();
+    let mut handlers = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(&path).unwrap().flatten().map(|e| e.path()));
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs") || path.starts_with(crates.join("roll-uploads")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for handler in text.split("\nasync fn ").skip(1).filter(|f| f.split("\n}\n").next().unwrap().contains("Sent::new(") || f.starts_with("sandbox_put_file(")) {
+            handlers += 1;
+            let body = handler.split("\n}\n").next().unwrap();
+            assert!(body.contains("still(&mut ext)") || body.contains("&mut parts.extensions"), "{}: {}", path.display(), body.lines().next().unwrap());
+        }
+    }
+    assert_eq!(handlers, 4, "roll apps' deploys, files and a sandbox's (small, but nothing says how fast it comes), previews' files");
 }
 
 /// roll code's search across repos (`GET /v1/code/search`, roll MCP's `search`) with a person's own

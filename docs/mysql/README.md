@@ -59,6 +59,8 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
+  - The old node asks nothing for them then: whether the user is still there, and who pays, is the new owner's to look up. One that
+    waits for such an answer when the database leaves goes after it at once.
   - A move takes milliseconds when nobody is in the middle of something. Otherwise it waits up to 10 seconds for
     statements and transactions, then ends them.
     - **The database's other clients don't wait for all of that.** New commands wait for the first second. If something is
@@ -70,19 +72,32 @@ What `mysql-control` decides:
     - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
     - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
       (`idle_grace`).
+    - **Error 1053 then means: look before you send it again.** "The database moved to another server. A change that wasn't
+      acknowledged may be stored or not": the statement was ended while its change was on its way to storage, so it may be there.
+      It happens when a move doesn't get through at first, because somebody is in the middle of something, and a statement still
+      runs when the 10 seconds are over. New commands begin until 8 of them have passed, so one that begins late and takes more
+      than 2 seconds can be hit; small ones take milliseconds. The connection ends with this error, and a new one gets to the
+      database at its new place.
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
+  - That meets clients that came by a node that stays, too. After a move a connection follows its database only at its next command,
+    and by way of the old node. So when the old node stops, such a connection ends with it: an idle one between two commands, within
+    2 seconds of the last database's leaving, and one that is in use like those that pass through. Nothing that was stored is left
+    without its answer by that. The client connects again and is served by the next owner. (Drivers' pools do that by themselves,
+    if they look at a connection before they use it, or try once more.)
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
-    client has been silent for 3 seconds, or after half of the 10 seconds at the next pause between two commands (of 50 ms at first,
-    of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error.
+    client has been silent for 3 seconds, or after three tenths of the 10 seconds at the next pause between two commands (of 50 ms
+    at first, then of 10). After half of them nothing new is passed on: a client that never pauses loses its connection with a
+    command that wasn't run, and one that was passed on before has the other 5 seconds for its answer. A transaction that is still
+    open then is undone, and its client's next command gets an error.
     Behind the edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is
     left (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long.
-    So three kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
-    one that takes longer than the half that is left then, one of a client that never pauses, such as an import, and one with a long
-    answer that pauses for more than 50 ms on its way, such as a large `SELECT`.
+    So two kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
+    one that takes longer than the half that is left then, and one with a long answer that pauses for more than 50 ms on its way,
+    such as a large `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
@@ -109,7 +124,7 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. So a statement right before that may find itself not run at all, if it had to wait for its database. The end of one
   that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
   is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
@@ -461,7 +476,7 @@ one budget holds everything that clients make the node keep in memory:
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | A query over HTTP (`mysql-control/src/held.rs`) | its body as it arrives, and three times its length while it's read, five with escapes in it: refused at once (503 `busy`) where there's no room. Then its statements and the values of one of them, as each statement's are made when its turn comes; its rows as they come, by what they take here and not in JSON (1041, and a statement that did something answers without the rest); its answer until the client has it |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
-| What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| What it sorts, groups, joins and keeps | in steps of 256 KB; with a sixth of the database's part, 32 MB at most, or when a quarter of the database's part is left, it goes to disk |
 | A large value (from 256 KB) that is read | before it is read, until its row is counted |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
@@ -473,7 +488,7 @@ one budget holds everything that clients make the node keep in memory:
 | Compiling one | as a part of the statement that needs it. One statement compiles it, and the others that need it wait as long as that computes |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
-| `information_schema`'s rows | as other rows: with 32 MB they go to disk |
+| `information_schema`'s rows | as other rows |
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
 block of its own, which is 8 MB. A value's bytes know what they are a part of (`mysql_types::Text`), and whoever keeps a
@@ -511,7 +526,7 @@ counts for both, down to 32 MB, which any database has.
 | What it says | up to 80 KB, as clients may send 64 KB of attributes. What is over 4 KB counts for all logins together: 16 MB, and who finds no room is refused (1040) |
 | What is kept of that | names up to 300 bytes (longer ones are cut, and are nobody's), 512 bytes of attributes and 128 of them |
 | Once it's refused | a second to read why. It has its place until it's gone; who found none is told if it takes that at once |
-| A look at the users | one at a time for all strangers together, and in that line each network has one place. Sessions that wake, and logged in clients that change their user, have a line of their own, with one place for each database, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
+| A look at the users | one at a time for all strangers together, and whoever waits is in the next one with the others: up to 256 of them, 16 of one network and 16 of one database. So a pool behind one address that connects again all at once is in after a few looks. Sessions that wake, and logged in clients that change their user, have looks of their own, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
 | A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
 
 **What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked
@@ -566,6 +581,18 @@ up, so it ends without a word, whoever it is. And a customer in the same network
     answered whose trigger has a list of 60,000 numbers, and 23 of 40.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
+- **What a query keeps in memory and can't put on disk**, a difference from MySQL. Where there is no room for it the answer is 1041:
+  - the rows of a frame whose start moves, for MIN, MAX, a sum of DOUBLEs and the like: with `ROWS 6 PRECEDING` seven, from the current row to the partition's
+    end all of them. They are gone through anew for each row, so a long frame takes long; `max_execution_time` and KILL end it. COUNT, SUM and AVG of exact numbers take
+    off what leaves the frame, and keep no rows.
+  - for each group or frame, the rows of a `GROUP_CONCAT(… ORDER BY …)` that its text may need, up to `group_concat_max_len`, that text, and the elements of a JSON array
+    or object
+  - the groups of a GROUP BY … WITH ROLLUP, and what `MATCH` finds
+
+  All else of a window goes to disk when memory is short, and so do other groups and the values of a DISTINCT in an aggregate. A window's partition is
+  there three times then, sorted, while it is gone through and with its answers: one that takes more than a third of the disk that a statement may have is
+  refused with 1114. Ranks, `ROW_NUMBER`, `LAG` by a constant up to 1,000, `FIRST_VALUE` and aggregates from the partition's start to the current row don't need the second,
+  but for rows that are equal in the order and so share an aggregate's value.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
   numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
@@ -583,6 +610,11 @@ up, so it ends without a word, whoever it is. And a customer in the same network
   | 96 MB, with the database's own user, who may have 8 MB more | 160,000 | 65,000 | 80,000 | 65,000 | not measured |
 
   With 32 MB, 60,000 prepared numbers, 50,000 strings as text, 40,000 prepared ones and 5,000 rows were refused with 1041.
+- **What a free account can do with its 32 MB** (31 December 2026, one client, 500 MB in one table with rows of about 160 bytes, 4 processors): it was filled
+  with INSERTs of 1 MB, and an index on 80 characters and one on a number were built on it, without a refusal. One INSERT may have 15 MB; **one
+  of 30 MB was refused and ended its connection**, and with the whole of an account's share one of 60 MB. A sort of all its rows by columns
+  without an index, and a join of the table with itself on such a column, were refused with 1114: they need more than the 1 GB of disk
+  that one statement has (a quarter of `ROLL_MYSQL_SCRATCH_MB`), whatever the plan. An UPDATE of all rows in one statement wasn't done after 150 s.
 - What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
   goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
   37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
@@ -943,6 +975,12 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   `ROUND(a / b, 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns, `NOT EXISTS (SELECT 1 FROM r WHERE a * d = b * c)`. (NOT EXISTS also takes
   the rows in which `a` or `b` is NULL.)
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
+- A frame that ends before it begins, `ROWS BETWEEN 5 FOLLOWING AND 1 PRECEDING`, is refused there (3586). Here it's empty.
+- BIT_AND, BIT_OR and BIT_XOR of a DECIMAL beyond BIGINT take the nearest end of BIGINT there, 9223372036854775807 for 1e61, and that of BIGINT UNSIGNED here.
+- The ORDER BY within GROUP_CONCAT takes a NULL for 0 there. Here NULLs come first, as in any other ORDER BY.
+- AVG over a window of a DECIMAL with 30 digits after the point has its last digit rounded there, and cut here.
+- `RANGE INTERVAL … PRECEDING` over a TIMESTAMP goes by local times. In the hour that comes twice when clocks go back other rows can be in the frame than there, where
+  a row's own can be missing in it.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
   both false there, and so over `SELECT DISTINCT MAX(a / b) OVER ()`. Of `DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT a / b FROM r)` and the
@@ -989,6 +1027,10 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
 characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
 column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
+
+One that lies in the middle of its two shortest texts has the one with the even last digit, as there: 4208670871.23828125 is
+4208670871.2382812 (`types/doubles_between_two_texts.sql`). **A number in a JSON text** is the nearest DOUBLE here. MySQL can take the one beside it where a number has
+17 digits or more: `CAST('[4208670871.23828125]' AS JSON)` is [4208670871.2382817] there.
 
 How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
 

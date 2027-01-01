@@ -119,6 +119,7 @@ pub mod checks;
 pub mod forms;
 pub mod track;
 mod uploads;
+pub mod open;
 pub mod traffic;
 pub mod flows;
 

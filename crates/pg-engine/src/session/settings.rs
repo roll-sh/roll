@@ -560,6 +560,8 @@ struct Derived {
     planner: std::sync::OnceLock<(crate::sql::paths::Gucs, crate::sql::paths::parallel::ParCfg)>,
     /// The joins' settings (`joins::JoinGucs::read`), read on first use as `planner` is.
     joins: std::sync::OnceLock<crate::sql::joins::JoinGucs>,
+    /// What every call of a function reads, read on first use as `planner` is.
+    calls: std::sync::OnceLock<Calls>,
     /// parallel_leader_participation off: a Gather's part runs in the workers alone, whose
     /// locks end with them (`exec::parallel_part`).
     workers_alone: bool,
@@ -567,6 +569,48 @@ struct Derived {
     forced_parallel: bool,
     /// What every message or statement reads (`Settings::hot`).
     hot: Hot,
+}
+
+/// The settings a function's call reads, by value: worked out once per change of the settings, not looked up by name for each call.
+#[derive(Clone, Copy)]
+pub(crate) struct Calls {
+    /// track_functions: whether calls of functions in a procedural language are counted, and of those in SQL and C.
+    pub track_pl: bool,
+    pub track_all: bool,
+    pub extra: ExtraChecks,
+    /// plpgsql.check_asserts.
+    pub asserts: bool,
+}
+
+/// `plpgsql.extra_errors` / `plpgsql.extra_warnings`: for each check, `Some(true)` when it's an error, `Some(false)` when a warning.
+#[derive(Clone, Copy)]
+pub(crate) struct ExtraChecks {
+    pub shadowed_variables: Option<bool>,
+    pub too_many_rows: Option<bool>,
+    pub strict_multi_assignment: Option<bool>,
+}
+
+impl ExtraChecks {
+    fn read(s: &Settings) -> ExtraChecks {
+        let has = |name: &str, check: &str| {
+            let v = s.get_str(name).unwrap_or_default();
+            v.eq_ignore_ascii_case("all") || v.split(',').any(|t| t.trim().trim_matches('"').eq_ignore_ascii_case(check))
+        };
+        let level = |check: &str| {
+            if has("plpgsql.extra_errors", check) {
+                Some(true)
+            } else if has("plpgsql.extra_warnings", check) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        ExtraChecks {
+            shadowed_variables: level("shadowed_variables"),
+            too_many_rows: level("too_many_rows"),
+            strict_multi_assignment: level("strict_multi_assignment"),
+        }
+    }
 }
 
 /// The settings every protocol message or statement reads, by value: worked out once per
@@ -1514,6 +1558,19 @@ impl Settings {
         *self.derived().joins.get_or_init(|| read(self))
     }
 
+    /// What a function's call reads.
+    pub(crate) fn calls(&self) -> Calls {
+        *self.derived().calls.get_or_init(|| {
+            let track = self.get_str("track_functions");
+            Calls {
+                track_pl: matches!(track, Some("all" | "pl")),
+                track_all: track == Some("all"),
+                extra: ExtraChecks::read(self),
+                asserts: !matches!(self.get_str("plpgsql.check_asserts"), Some("off" | "false")),
+            }
+        })
+    }
+
     fn derived(&self) -> &Derived {
         self.derived.0.get_or_init(|| {
             static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1552,6 +1609,7 @@ impl Settings {
                 path_memo: PathMemo::default(),
                 planner: std::sync::OnceLock::new(),
                 joins: std::sync::OnceLock::new(),
+                calls: std::sync::OnceLock::new(),
                 default_txn: (
                     self.get_str("default_transaction_isolation")
                         .and_then(crate::txn::Isolation::parse)
@@ -2174,20 +2232,30 @@ impl Settings {
         self.get_str(name).map(str::to_string)
     }
 
+    /// A session's own value of a parameter, or its role's or database's.
+    fn own(&self, canon: &str) -> Option<&str> {
+        self.values.get(canon).or_else(|| self.defaults.get(canon)).map(String::as_str)
+    }
+
+    /// The raw value somebody gave built-in parameter `d`, whoever it was: None where its own default holds.
+    fn given_def(&self, d: &Def) -> Option<&str> {
+        self.txn_value(d.name)
+            .or_else(|| self.own(d.name))
+            .or_else(|| self.config.get(d.name).map(String::as_str))
+            .or_else(|| self.file.differing(d.name))
+    }
+
+    /// `given_def` of the built-in parameter `name`.
+    pub fn given(&self, name: &str) -> Option<&str> {
+        self.given_def(self.def(name)?)
+    }
+
     /// `get_raw`, borrowed (no allocation for a built-in parameter or a lower-case name).
     pub fn get_str(&self, name: &str) -> Option<&str> {
-        let get = |canon: &str| {
-            self.values
-                .get(canon)
-                .or_else(|| self.defaults.get(canon))
-                .map(String::as_str)
-        };
+        let get = |canon: &str| self.own(canon);
         match self.def(name) {
             Some(d) => Some(
-                self.txn_value(d.name)
-                    .or_else(|| get(d.name))
-                    .or_else(|| self.config.get(d.name).map(String::as_str))
-                    .or_else(|| self.file.differing(d.name))
+                self.given_def(d)
                     .map(|v| if guarded(d.name) { Kept::read(v).name } else { v })
                     .unwrap_or(d.default),
             ),
@@ -2284,6 +2352,51 @@ impl Settings {
         granted: bool,
         startup: bool,
     ) -> Result<()> {
+        let (canon, new) = self.checked(name, value, granted, startup)?;
+        let made = self.def(name).is_none();
+        if in_txn {
+            self.push_old(
+                &canon,
+                if local {
+                    StackState::Local
+                } else {
+                    StackState::Set
+                },
+            );
+        }
+        if made {
+            // (Only when no older value may come back.)
+            if value.is_some() && !granted {
+                self.doubtful.insert(canon.clone());
+            } else if !self.stack.contains_key(&canon) {
+                self.doubtful.remove(&canon);
+            }
+        }
+        self.touched(&canon);
+        match new {
+            Some(v) => {
+                self.note_set(&canon);
+                self.values.insert(canon.clone(), v);
+            }
+            None => {
+                // RESET / SET TO DEFAULT
+                if !made || self.defaults.contains_key(&canon) || self.file.custom(&canon).is_some() {
+                    self.values.remove(&canon);
+                    self.order.retain(|n| *n != canon);
+                } else {
+                    self.bare(canon.clone());
+                }
+            }
+        }
+        self.assigned(&canon, true);
+        if REPORTED.contains(&canon.as_str()) {
+            self.changed.push(canon);
+        }
+        Ok(())
+    }
+
+    /// `name` as it is kept, and `value` as it would be set, if it may be: an error like SET's if not.
+    fn checked(&self, name: &str, value: Option<&str>, granted: bool, startup: bool) -> Result<(String, Option<String>)> {
         // (`role`, `session_authorization`: `act_as`. is_superuser: nobody's to set.)
         if let Some(i) = Identity::named(name) {
             return Err(internal(format!("parameter \"{}\" set without a check", i.name())));
@@ -2333,45 +2446,7 @@ impl Settings {
                 value.map(str::to_string)
             }
         };
-        if in_txn {
-            self.push_old(
-                &canon,
-                if local {
-                    StackState::Local
-                } else {
-                    StackState::Set
-                },
-            );
-        }
-        if def.is_none() {
-            // (Only when no older value may come back.)
-            if value.is_some() && !granted {
-                self.doubtful.insert(canon.clone());
-            } else if !self.stack.contains_key(&canon) {
-                self.doubtful.remove(&canon);
-            }
-        }
-        self.touched(&canon);
-        match new {
-            Some(v) => {
-                self.note_set(&canon);
-                self.values.insert(canon.clone(), v);
-            }
-            None => {
-                // RESET / SET TO DEFAULT
-                if def.is_some() || self.defaults.contains_key(&canon) || self.file.custom(&canon).is_some() {
-                    self.values.remove(&canon);
-                    self.order.retain(|n| *n != canon);
-                } else {
-                    self.bare(canon.clone());
-                }
-            }
-        }
-        self.assigned(&canon, true);
-        if REPORTED.contains(&canon.as_str()) {
-            self.changed.push(canon);
-        }
-        Ok(())
+        Ok((canon, new))
     }
 
     /// A transaction starts as `isolation` (`Isolation::name`) and `read_only`: SET LOCAL
@@ -2542,11 +2617,20 @@ impl Settings {
             }
             self.assigned(&name, running);
             if reported && before.as_ref() != self.values.get(&name) {
-                self.changed.push(name);
+                self.note_changed(name);
             }
         }
         if identity {
             self.follow_identity();
+        }
+    }
+
+    /// `name`'s value changed. (The report takes each name at its first change: a function called for every row of a statement
+    /// notes its own once.)
+    fn note_changed(&mut self, name: String) {
+        // (session_authorization each time: what follows it goes before its last, `act_as`.)
+        if name == "session_authorization" || !self.changed.contains(&name) {
+            self.changed.push(name);
         }
     }
 
@@ -2559,12 +2643,13 @@ impl Settings {
     /// A function's SET clause (GUC_ACTION_SAVE at the level `push_nest` gave).
     /// `may`: see `set_granted`.
     pub fn set_saved(&mut self, name: &str, value: &str, may: bool) -> Result<()> {
-        let canon = canonical_name(name);
-        let mut probe = self.clone();
-        probe.stack.clear();
-        probe.set_granted(name, Some(value), false, false, may)?;
-        let v = probe.values.remove(&canon);
-        self.doubtful = probe.doubtful;
+        let (canon, v) = self.checked(name, Some(value), may, false)?;
+        if self.def(name).is_none() {
+            match may {
+                true => self.doubtful.remove(&canon),
+                false => self.doubtful.insert(canon.clone()),
+            };
+        }
         self.push_old(&canon, StackState::Save);
         self.touched(&canon);
         match v {
@@ -2577,7 +2662,7 @@ impl Settings {
         }
         self.assigned(&canon, true);
         if REPORTED.contains(&canon.as_str()) {
-            self.changed.push(canon);
+            self.note_changed(canon);
         }
         Ok(())
     }
@@ -2823,9 +2908,10 @@ impl Settings {
         self.derived().fmt.tz.clone()
     }
 
-    /// How values are rendered as text under these settings (no clock or names).
-    pub fn format_ctx(&self) -> FormatCtx {
-        self.derived().fmt.clone()
+    /// How values are rendered as text under these settings (no names), and read: `clock` is the transaction's that reads any, or
+    /// `Clock::NONE` where they are only written.
+    pub fn format_ctx(&self, clock: crate::types::datetime::Clock) -> FormatCtx {
+        FormatCtx { clock, ..self.derived().fmt.clone() }
     }
 
     /// (client_encoding, server_encoding) as encoding ids, as `format_ctx` has them.
@@ -3092,5 +3178,25 @@ mod tests {
         s.set("application_name", Some("c"), false, true).unwrap();
         s.end_transaction(false);
         assert_eq!(s.show("application_name").unwrap(), "a");
+    }
+
+    /// A function's SET clause, called for each row of a statement: the values come back, a refused one leaves nothing, and
+    /// what there is to report doesn't grow with the calls.
+    #[test]
+    fn saved_for_a_function() {
+        let mut s = Settings::new();
+        s.set("search_path", Some("a"), false, false).unwrap();
+        s.changed.clear();
+        for _ in 0..1000 {
+            let level = s.push_nest();
+            s.set_saved("Search_Path", "pg_catalog", true).unwrap();
+            s.set_saved("my.custom", "x", true).unwrap();
+            assert_eq!((s.show("search_path").unwrap(), s.show("my.custom").unwrap()), ("pg_catalog".into(), "x".into()));
+            assert!(s.set_saved("work_mem", "nothing", true).is_err());
+            s.pop_nest(level);
+            assert_eq!(s.show("search_path").unwrap(), "a");
+        }
+        assert_eq!(s.changed, ["search_path"]);
+        assert!(s.stack.is_empty());
     }
 }

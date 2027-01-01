@@ -1,0 +1,260 @@
+> CREATE SCHEMA a365_pt
+-- CREATE SCHEMA
+
+> SET search_path = a365_pt
+-- SET
+
+> CREATE TABLE t(a int, b text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, 'x' || g FROM generate_series(1, 5) g
+-- INSERT 0 5
+
+> CREATE TYPE c2 AS (x int, y text)
+-- CREATE TYPE
+
+> CREATE FUNCTION o1(refcursor) RETURNS refcursor LANGUAGE plpgsql AS $$BEGIN OPEN $1 FOR SELECT * FROM t ORDER BY a; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT o1('c1')
+o1:refcursor
+c1
+-- SELECT 1
+
+> FETCH ALL FROM c1
+a:int4 | b:text
+1 | x1
+2 | x2
+3 | x3
+4 | x4
+5 | x5
+-- FETCH 5
+
+> COMMIT
+-- COMMIT
+
+> CREATE FUNCTION o2(refcursor, int) RETURNS refcursor LANGUAGE plpgsql AS $$BEGIN OPEN $1 FOR EXECUTE 'SELECT * FROM t WHERE a > $1 ORDER BY a' USING $2; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT o2('c2', 3)
+o2:refcursor
+c2
+-- SELECT 1
+
+> FETCH ALL FROM c2
+a:int4 | b:text
+4 | x4
+5 | x5
+-- FETCH 2
+
+> COMMIT
+-- COMMIT
+
+> CREATE FUNCTION o3(refcursor) RETURNS text LANGUAGE plpgsql AS $$DECLARE r record; s text := ''; BEGIN OPEN $1 SCROLL FOR SELECT * FROM t ORDER BY a; FETCH $1 INTO r; s := s || r.a; MOVE NEXT FROM $1; FETCH FROM $1 INTO r; s := s || r.a; FETCH LAST FROM $1 INTO r; s := s || r.a; MOVE BACKWARD 2 FROM $1; FETCH RELATIVE 0 FROM $1 INTO r; s := s || r.a; CLOSE $1; RETURN s; END$$
+-- CREATE FUNCTION
+
+> SELECT o3('c3'), o3(NULL)
+o3:text | o3:text
+1353 | 1353
+-- SELECT 1
+
+> CREATE FUNCTION o4(cur refcursor, n int) RETURNS refcursor LANGUAGE plpgsql AS $$BEGIN OPEN $1 NO SCROLL FOR SELECT $2 + 1; RETURN cur; END$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT o4('c4', 5)
+o4:refcursor
+c4
+-- SELECT 1
+
+> FETCH ALL FROM c4
+?column?:int4
+6
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> CREATE FUNCTION o5(cur refcursor) RETURNS void LANGUAGE plpgsql AS $$BEGIN CLOSE $1; END$$
+-- CREATE FUNCTION
+
+> SELECT o5(NULL)
+ERROR 22004: cursor variable "cur" is null
+CONTEXT: PL/pgSQL function o5(refcursor) line 1 at CLOSE
+
+> SELECT o5('none')
+ERROR 34000: cursor "none" does not exist
+CONTEXT: PL/pgSQL function o5(refcursor) line 1 at CLOSE
+
+> CREATE FUNCTION o6(refcursor) RETURNS void LANGUAGE plpgsql AS $$DECLARE r record; BEGIN FETCH $1 INTO r; END$$
+-- CREATE FUNCTION
+
+> SELECT o6(NULL)
+ERROR 22004: cursor variable "$1" is null
+CONTEXT: PL/pgSQL function o6(refcursor) line 1 at FETCH
+
+> CREATE FUNCTION o7(refcursor) RETURNS void LANGUAGE plpgsql AS $$BEGIN OPEN $1(3); END$$
+ERROR 42601: syntax error, expected "FOR" at or near "(" (at 79)
+
+> CREATE FUNCTION o7(int) RETURNS void LANGUAGE plpgsql AS $$BEGIN OPEN $1 FOR SELECT 1; END$$
+ERROR 42804: variable "$1" must be of type cursor or refcursor (at 71)
+
+> CREATE FUNCTION o7(refcursor) RETURNS void LANGUAGE plpgsql AS $$BEGIN CLOSE $2; END$$
+ERROR 42601: "$2" is not a known variable (at 78)
+
+> CREATE FUNCTION o7(refcursor) RETURNS void LANGUAGE plpgsql AS $$BEGIN FOR r IN $1 LOOP END LOOP; END$$
+ERROR 42601: cursor FOR loop must use a bound cursor variable (at 81)
+
+> CREATE FUNCTION o7(refcursor) RETURNS void LANGUAGE plpgsql AS $$BEGIN UPDATE t SET b = b WHERE CURRENT OF $1; END$$
+ERROR 42601: syntax error at or near "$1" (at 108)
+
+> CREATE FUNCTION a1(c2, int[]) RETURNS text LANGUAGE plpgsql AS $$BEGIN $1.x := 7; $1.y = 'z'; $2[2] := 9; RETURN $1::text || $2::text; END$$
+-- CREATE FUNCTION
+
+> SELECT a1('(1,a)', '{1,2,3}')
+a1:text
+(7,z){1,9,3}
+-- SELECT 1
+
+> CREATE FUNCTION a2(p c2) RETURNS text LANGUAGE plpgsql AS $$BEGIN $1.x := p.x + 1; p.y := $1.y || $1.x; a2.p.x := 9; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> SELECT a2('(1,a)')
+a2:text
+(9,a2)
+-- SELECT 1
+
+> CREATE FUNCTION a4(int, text, c2) RETURNS text LANGUAGE plpgsql AS $$DECLARE s text; BEGIN SELECT a, b INTO $1, $2 FROM t WHERE a = 4; s := $1 || $2; EXECUTE 'SELECT a, b FROM t WHERE a = $1' INTO $1, $2 USING 2; s := s || $1 || $2; SELECT a, b INTO STRICT $3 FROM t WHERE a = 3; s := s || $3::text; SELECT a INTO $3.x FROM t WHERE a = 5; s := s || $3::text; INSERT INTO t VALUES (10, 'n') RETURNING a INTO $1; DELETE FROM t WHERE a = $1; GET DIAGNOSTICS $1 = ROW_COUNT; RETURN s || $1; END$$
+-- CREATE FUNCTION
+
+> SELECT a4(0, '', NULL)
+a4:text
+4x42x2(3,x3)(5,x3)1
+-- SELECT 1
+
+> CREATE FUNCTION l1(int, int[]) RETURNS text LANGUAGE plpgsql AS $$DECLARE s text := ''; BEGIN FOR $1 IN 1..3 LOOP s := s || $1; $1 := $1 * 10; s := s || $1 || ' '; END LOOP; s := s || $1 || ' '; FOR $1 IN SELECT a FROM t ORDER BY a LOOP s := s || $1; END LOOP; s := s || ' ' || $1; FOREACH $1 IN ARRAY $2 LOOP s := s || ' ' || $1; END LOOP; RETURN s || ' ' || $1; END$$
+-- CREATE FUNCTION
+
+> SELECT l1(8, '{4,5}')
+l1:text
+110 220 330 8 12345 5 4 5 5
+-- SELECT 1
+
+> CREATE FUNCTION l2(n int) RETURNS text LANGUAGE plpgsql AS $$DECLARE s text := ''; BEGIN FOR $1 IN REVERSE 2..1 LOOP s := s || n || $1; FOR $1 IN 5..5 LOOP s := s || $1; END LOOP; s := s || $1; END LOOP; RETURN s || $1; END$$
+-- CREATE FUNCTION
+
+> SELECT l2(7)
+l2:text
+725271517
+-- SELECT 1
+
+> CREATE FUNCTION p1(OUT a int, b int) LANGUAGE plpgsql AS $$BEGIN $1 := $2 + 1; END$$
+-- CREATE FUNCTION
+
+> SELECT p1(5)
+p1:int4
+6
+-- SELECT 1
+
+> CREATE FUNCTION p2(INOUT int) LANGUAGE plpgsql AS $$BEGIN $1 := $1 + 1; END$$
+-- CREATE FUNCTION
+
+> SELECT p2(5)
+p2:int4
+6
+-- SELECT 1
+
+> CREATE FUNCTION p3(INOUT int, OUT int, int, INOUT text) LANGUAGE plpgsql AS $$BEGIN $2 := $1 + $3; $1 := $3; $4 := $4 || $2; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM p3(1, 2, 'q')
+column1:int4 | column2:int4 | column3:text
+2 | 3 | q3
+-- SELECT 1
+
+> CREATE FUNCTION p4(OUT x int, INOUT y int, z int) LANGUAGE plpgsql AS $$DECLARE w int := 100; BEGIN x := $3 + $2; $2 := $1 * 2; w := $2; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM p4(3, 4)
+x:int4 | y:int4
+7 | 14
+-- SELECT 1
+
+> CREATE FUNCTION p5(int) RETURNS int LANGUAGE plpgsql AS $$DECLARE v int := 42; BEGIN RETURN $2; END$$
+-- CREATE FUNCTION
+
+> SELECT p5(1)
+ERROR 42P02: there is no parameter $2
+QUERY: $2 (at 1)
+CONTEXT: PL/pgSQL function p5(integer) line 1 at RETURN
+
+> DO $$DECLARE v int := 42; BEGIN RAISE NOTICE '%', $1; END$$
+ERROR 42P02: there is no parameter $1
+QUERY: $1 (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+
+> CREATE FUNCTION p6(int) RETURNS TABLE(r int) LANGUAGE plpgsql AS $$BEGIN $2 := $1; RETURN NEXT; r := $2 + 1; RETURN NEXT; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM p6(3)
+r:int4
+3
+4
+-- SELECT 2
+
+> CREATE FUNCTION p7(VARIADIC int[]) RETURNS int LANGUAGE plpgsql AS $$BEGIN $1[1] := $1[1] + 1; RETURN $1[1]; END$$
+-- CREATE FUNCTION
+
+> SELECT p7(1, 2)
+p7:int4
+2
+-- SELECT 1
+
+> CREATE PROCEDURE r1(INOUT int) LANGUAGE plpgsql AS $$BEGIN $1 := $1 + 1; END$$
+-- CREATE PROCEDURE
+
+> CALL r1(4)
+column1:int4
+5
+-- CALL
+
+> CREATE PROCEDURE r2(int, INOUT a int, OUT int) LANGUAGE plpgsql AS $$BEGIN a := a + $1; $3 := $2 * 2; END$$
+-- CREATE PROCEDURE
+
+> CALL r2(1, 2, NULL)
+a:int4 | column2:int4
+3 | 6
+-- CALL
+
+> CREATE FUNCTION r3(int, x int) RETURNS text LANGUAGE plpgsql AS $$DECLARE o int; BEGIN CALL r1($1); CALL r1($2); CALL r2($1, $2, o); RETURN $1 || ' ' || $2 || ' ' || o; END$$
+-- CREATE FUNCTION
+
+> SELECT r3(6, 1)
+r3:text
+7 9 18
+-- SELECT 1
+
+> CREATE FUNCTION r4(int) RETURNS void LANGUAGE plpgsql AS $$BEGIN CALL r1($1 + 1); END$$
+-- CREATE FUNCTION
+
+> SELECT r4(1)
+ERROR 42601: procedure parameter 1 is an output parameter but corresponding argument is not writable
+CONTEXT: PL/pgSQL function r4(integer) line 1 at CALL
+
+> DO $$BEGIN $1 := 3; END$$
+ERROR 42601: "$1" is not a known variable (at 12)
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_pt CASCADE
+-- DROP SCHEMA
+

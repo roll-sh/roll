@@ -67,11 +67,32 @@ enum Loaded {
 /// Listings of nodes' WAL objects, shared by the freezes and replays of one operation (a
 /// branch freezes every shard's ranges against the same listing).
 #[derive(Default)]
-pub(crate) struct Listings(parking_lot::Mutex<HashMap<String, Arc<NodeListing>>>);
+pub(crate) struct Listings {
+    /// Each from a file on: what's below it isn't listed.
+    nodes: parking_lot::Mutex<HashMap<String, (u64, Arc<NodeListing>)>>,
+    /// The first file of a node that anybody asks for (a node that isn't here: all of them).
+    from: HashMap<String, u64>,
+}
+
+impl Listings {
+    /// For these ranges alone.
+    fn of(sources: &[WalSource]) -> Self {
+        let mut from = HashMap::new();
+        for s in sources {
+            let f = from.entry(s.node.clone()).or_insert(s.from);
+            *f = s.from.min(*f);
+        }
+        Self { nodes: Default::default(), from }
+    }
+
+    fn first(&self, node: &str) -> u64 {
+        self.from.get(node).copied().unwrap_or(0)
+    }
+}
 
 impl std::fmt::Debug for Listings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Listings({} nodes)", self.0.lock().len())
+        write!(f, "Listings({} nodes)", self.nodes.lock().len())
     }
 }
 
@@ -270,13 +291,21 @@ impl Wal {
         self.is_live(src) && src.cluster == cluster
     }
 
-    /// `node`'s WAL objects and run markers (listed once per [`Listings`]).
-    async fn listed(&self, node: &str, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
-        if let Some(v) = cache.0.lock().get(node) {
+    /// `node`'s WAL objects and run markers from file `from` on (listed once per [`Listings`], and
+    /// again for an earlier file).
+    async fn listed(&self, node: &str, from: u64, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
+        if let Some((first, v)) = cache.nodes.lock().get(node)
+            && *first <= from
+        {
             return Ok(v.clone());
         }
         let mut v = NodeListing::default();
-        for (k, _) in self.sh.objects.list(&keys::wal_prefix(node)).await? {
+        let prefix = keys::wal_prefix(node);
+        let listed = match from.checked_sub(1) {
+            Some(before) => self.sh.objects.list_after(&prefix, &keys::wal_key(node, before)).await?,
+            None => self.sh.objects.list(&prefix).await?,
+        };
+        for (k, _) in listed {
             if let Some((n, seq)) = keys::parse_wal_key(&k) {
                 if n == node {
                     v.files.push(seq);
@@ -290,14 +319,20 @@ impl Wal {
         v.files.sort_unstable();
         v.runs.sort_unstable();
         let v = Arc::new(v);
-        // A concurrent lister may have won: keep the first, so every user of the cache sees one
-        // snapshot per node.
-        Ok(cache.0.lock().entry(node.to_string()).or_insert(v).clone())
+        // A concurrent lister may have won: keep the first that goes back far enough, so every user
+        // of the cache sees one snapshot per node.
+        let mut nodes = cache.nodes.lock();
+        let kept = nodes.entry(node.to_string()).or_insert_with(|| (from, v.clone()));
+        if from < kept.0 {
+            *kept = (from, v);
+        }
+        Ok(kept.1.clone())
     }
 
-    /// One node's WAL objects and run markers, for a reader that picks its own files.
-    pub(crate) async fn node_listing(&self, node: &str, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
-        self.listed(node, cache).await
+    /// One node's WAL objects and run markers from file `from` on, for a reader that picks its own
+    /// files.
+    pub(crate) async fn node_listing(&self, node: &str, from: u64, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
+        self.listed(node, from, cache).await
     }
 
     /// An open range of a writer that is gone for good, closed as a new owner's freeze closes
@@ -306,7 +341,7 @@ impl Wal {
     /// follower finishing a lost leader's range (`Store::drain_ranges`); ship this node's WAL
     /// first when the range is its own.
     pub(crate) async fn freeze_at_listing(&self, src: &WalSource, listings: &Listings) -> anyhow::Result<WalSource> {
-        let listed = self.listed(&src.node, listings).await?;
+        let listed = self.listed(&src.node, listings.first(&src.node), listings).await?;
         let newest = listed.files.last().copied().unwrap_or(0);
         let to = newest.min(listed.run_end(src.from).unwrap_or(u64::MAX)).max(src.from.saturating_sub(1));
         let mut out = WalSource { to: Some(to), exact: true, ..src.clone() };
@@ -341,7 +376,7 @@ impl Wal {
             if self.is_live(src) {
                 continue;
             }
-            let listed = self.listed(&src.node, listings).await?;
+            let listed = self.listed(&src.node, listings.first(&src.node), listings).await?;
             let run_end = listed.run_end(src.from);
             if src.node == self.sh.node {
                 // An earlier run of this node: everything it wrote is below our first file (and
@@ -389,7 +424,7 @@ impl Wal {
         // node's takeover) then share the cache, rather than one finishing and emptying it
         // while the others still list.
         let _active = self.sh.replay_cache.begin();
-        let cache = Listings::default();
+        let cache = Listings::of(sources);
         self.freeze(sources, &cache).await?;
         let mut stats = ReplayStats { max_seq_no: after_seq_no, ..Default::default() };
         for (src, local) in sources.iter_mut().zip(locals) {
@@ -398,7 +433,7 @@ impl Wal {
                 src.max_seq_no = Some(src.max_seq_no.unwrap_or(after_seq_no).max(after_seq_no));
                 continue;
             }
-            let mut seqs: BTreeSet<u64> = self.listed(&src.node, &cache).await?.files.iter().copied().filter(|s| (src.from..=to).contains(s)).collect();
+            let mut seqs: BTreeSet<u64> = self.listed(&src.node, cache.first(&src.node), &cache).await?.files.iter().copied().filter(|s| (src.from..=to).contains(s)).collect();
             let local: HashMap<u64, u64> = local.into_iter().filter(|(s, _)| *s <= to).collect();
             seqs.extend(local.keys().copied());
             seqs.retain(|s| !src.skips(*s));

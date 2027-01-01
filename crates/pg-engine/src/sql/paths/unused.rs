@@ -21,7 +21,7 @@ pub(super) fn volatile(e: &Expr) -> bool {
 }
 
 pub(super) fn plan_volatile(p: &Plan) -> bool {
-    if p.writes() {
+    if p.writes() || p.stands_in() {
         return true;
     }
     let mut es = Vec::new();

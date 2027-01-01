@@ -1548,8 +1548,7 @@ async fn chunks_replaced_at_the_last_moment_are_found() {
             Some(c)
         };
         let gone = &was[..if merged.is_some() { 2 } else { 1 }];
-        let firsts: Vec<i64> = gone.iter().map(|c| c.first).collect();
-        b.store.replace_chunks(&id, b.store.tenure(&id), &t.id, 0, &firsts, merged.as_slice(), 1).unwrap();
+        b.store.replace_chunks(&id, b.store.tenure(&id), &t.id, 0, gone, merged.as_slice(), 1).unwrap().expect("the chunks there are");
         for c in gone {
             b.objects.delete(&c.key).await.unwrap();
         }
@@ -1622,6 +1621,47 @@ async fn a_slow_handoff_answers_every_produce() {
     assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
 }
 
+/// An HTTP request that comes while its stream changes nodes waits for the next owner, through
+/// whichever node, as a connection does. A record is written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn requests_wait_while_their_stream_moves() {
+    let mut f = Fleet::new(Kind::Memory, "waits").unwrap();
+    f.handoff_timeout = Some(Duration::from_secs(20));
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, other) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    create_topic(owner, "steady", serde_json::json!({})).await;
+    let key = fleet::key(&id);
+    let Ok(roll_cluster::Route::Local(running)) = owner.cluster.route_async(&key).await else { panic!("the owner doesn't have it") };
+    let drained = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let deadline = Instant::now() + T;
+    while !matches!(owner.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })) {
+        assert!(Instant::now() < deadline, "the stream never left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cluster_id = owner.broker.find_stream("test").unwrap().cluster_id.clone();
+    let mut asked = vec![];
+    for n in &nodes {
+        let (base, topics) = (n.http.clone(), format!("{}/kafka/v3/clusters/{cluster_id}/topics", n.http));
+        asked.push(tokio::spawn(async move { http_produce(&base, "steady", "x").await.status().as_u16() }));
+        asked.push(tokio::spawn(async move { reqwest::get(topics).await.unwrap().status().as_u16() }));
+    }
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = asked.iter().filter(|a| a.is_finished()).count();
+    drop(running);
+    let mut statuses = vec![];
+    for a in asked {
+        statuses.push(tokio::time::timeout(T, a).await.expect("the request ends").unwrap());
+    }
+    assert!(statuses.iter().all(|s| (200..300).contains(s)) && early == 0, "{statuses:?}, {early} of them early");
+    drained.await.unwrap();
+    assert_eq!(http_read(&other.http, "steady").await.len(), 2);
+}
+
 /// The stream moves while a client that reads slowly has a large answer to take, and a produce's behind it: it has both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_slow_client_has_its_answers_when_the_stream_moves() {
@@ -1657,7 +1697,8 @@ async fn a_slow_client_has_its_answers_when_the_stream_moves() {
     });
     let mut slow = Conn::over(Box::new(near));
     let last = ask(&mut slow, 32 << 20).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let end = || a.broker.find_stream("test")?.topic("large")?.partition(0)?.loaded().map(|log| log.log_end());
+    eventually("its record", T, || end() == Some(25)).await;
     let hears = async {
         let (mut heard, mut bytes) = (0, 0);
         while let Some(frame) = slow.recv_frame().await {
@@ -1668,6 +1709,54 @@ async fn a_slow_client_has_its_answers_when_the_stream_moves() {
     let ((heard, bytes), ()) = tokio::join!(hears, next_tenure(&a, &id));
     assert_eq!(heard, last, "its record is there, and it isn't told");
     assert!(bytes > 20 << 20, "{bytes}");
+}
+
+/// A client that takes nothing of its answers when its stream moves doesn't hold the stream up: neither with more answers than fit between
+/// the two, nor with more requests than may wait for theirs at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_move_doesnt_wait_for_a_client_that_takes_nothing() {
+    let mut f = Fleet::new(Kind::Memory, "deaf-client").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "large", serde_json::json!({})).await;
+    let one = |bytes: usize| batch::build(&[NewRecord { value: Some(vec![b'x'; bytes].into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    let name = || TopicName(StrBytes::from_static_str("large"));
+    let mut c = Conn::connect(&a.kafka).await;
+    for _ in 0..4 {
+        assert_eq!(produce(&mut c, "large", one(900 << 10), T).await, Some(0));
+    }
+    let mut deaf = Conn::connect(&a.kafka).await;
+    for _ in 0..50 {
+        let next = fetch_request::FetchPartition::default().with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let next = fetch_request::FetchTopic::default().with_topic(name()).with_partitions(vec![next]);
+        deaf.send(12, &FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(100).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![next])).await;
+        let t = TopicProduceData::default().with_name(name()).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one(1)))]);
+        deaf.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    next_tenure(&a, &id).await;
+    assert!(began.elapsed() < Duration::from_secs(8), "the move took {:?}", began.elapsed());
+}
+
+/// A client sent half a request when its stream moves: the stream doesn't wait for the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_move_doesnt_wait_for_the_rest_of_a_request() {
+    let mut f = Fleet::new(Kind::Memory, "half-request").unwrap();
+    f.handoff_timeout = Some(T);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "steady", serde_json::json!({})).await;
+    let mut c = Conn::connect(&a.kafka).await;
+    let one = batch::build(&[NewRecord { value: Some(Bytes::from_static(b"x")), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    assert_eq!(produce(&mut c, "steady", one, T).await, Some(0));
+    c.send_raw(&[0, 0, 1, 0, 0, 0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = Instant::now();
+    next_tenure(&a, &id).await;
+    assert!(began.elapsed() < Duration::from_secs(8), "the move took {:?}", began.elapsed());
+    assert!(c.closed_within(Duration::from_secs(3)).await);
 }
 
 /// Who shows no good key has no stream opened: nobody takes it over for them.

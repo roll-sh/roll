@@ -164,6 +164,8 @@ struct PlanUses {
     fixed_result: Option<ResultRow>,
     /// A query made by a Parse message: the types it gave (`litplan::ParamPlans`' key).
     parse_oids: Option<Box<[u32]>>,
+    /// The clock and the settings its literals were read with as it was analyzed, if some are read by those (`Binder::read_literals_as`).
+    literals: Option<Arc<crate::types::text::FormatCtx>>,
     /// Its binding, as the Parse found it (sizes read then), is its custom plan
     /// (`litplan::ParamPlans`): for the Bind that follows.
     fresh_generic: bool,
@@ -967,7 +969,7 @@ impl Session {
     }
 
     pub(crate) fn now() -> i64 {
-        Clock::system().now
+        Clock::system().now()
     }
 
     /// A client message starts (Query, Parse, Bind, Execute, a fastpath call): the clock
@@ -1650,9 +1652,16 @@ impl Session {
         }
     }
 
-    /// How values are rendered as text for this session (settings plus catalog names).
+    /// The values a message brings are read next: in its transaction, which begins with it if none is open ('now' is its start).
+    fn begin_input(&mut self) {
+        if self.status == TxnStatus::Idle {
+            self.ensure_txn();
+        }
+    }
+
+    /// How values are rendered as text for this session (settings plus catalog names), and read in its transaction.
     pub fn format_ctx(&self) -> crate::types::text::FormatCtx {
-        let mut f = self.state.settings.borrow().format_ctx();
+        let mut f = self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time));
         let cat = self.visible_catalog();
         let path = self.state.lookup_path(&cat);
         f.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(cat, path)));
@@ -2252,10 +2261,17 @@ impl Session {
         });
         let keep_unplanned = self.infer_params && !cursor;
         let defer_procs = self.defer_procs;
+        // (Analyzed anew, as RevalidateCachedQuery does when something it reads or the path has changed: its literals too.)
+        if p.bound.lock().as_ref().is_some_and(|(v, sp, ..)| *v != version || *sp != path) {
+            p.plans.lock().literals = None;
+        }
+        let literals = p.plans.lock().literals.clone();
+        let by_session = crate::types::datetime::read_by_session();
         let (bound, named) = crate::catalog::planepoch::naming(|| self.with_ctx_path(params, Some(path.clone()), |ctx| {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
+            b.read_literals_as(literals.as_deref());
             if names_known {
                 b.names_known();
             }
@@ -2271,6 +2287,7 @@ impl Session {
             // (Only prepared: a STABLE function the planner would run for an estimate
             // waits for the planning of an execution, as the PL/pgSQL calls it folds do.)
             ctx.defer_estimates(defer_procs);
+            let _own = ctx.own_planning();
             let bound = if keep_unplanned {
                 b.keep_site = true;
                 litplan::analyzed_bound(b.analyze_statement(stmt)?, ctx)
@@ -2285,6 +2302,7 @@ impl Session {
             })
         }));
         let (b, unplanned) = bound?;
+        self.keep_literals(p, by_session);
         // (An analysis only, its calls left for planning: the values still valid go with it
         // to the planning that follows.)
         let mut b = b;
@@ -2328,6 +2346,19 @@ impl Session {
         Ok(b)
     }
 
+    /// Literals of `p`, just bound for the first time, were read by the clock or a setting, if `read_by_session` has gone up from `was`: its
+    /// later bindings read them so.
+    fn keep_literals(&self, p: &Prepared, was: u64) {
+        if crate::types::datetime::read_by_session() == was {
+            return;
+        }
+        let mut plans = p.plans.lock();
+        if plans.literals.is_none() {
+            let fmt = self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time));
+            plans.literals = Some(Arc::new(fmt));
+        }
+    }
+
     /// The binding of `p`, if what others changed in the catalog since is none of what it reads
     /// (`plandeps::Reads`): it is the catalog's of `version` then.
     #[inline(never)]
@@ -2361,12 +2392,14 @@ impl Session {
         let (types, path) = (p.param_types.clone(), self.state.shared_search_path());
         let (no_params, domains) = (!self.infer_params && params.is_empty() && types.is_empty(), p.plans.lock().param_oids.clone());
         let version = self.txn.as_ref().unwrap().borrow().catalog_version();
+        let literals = p.plans.lock().literals.clone();
         let notices = self.notices.len();
         let own = crate::exec::collected_notices(|| {
             crate::sql::literals::uncounted(|| {
                 self.with_ctx_path(params, Some(path), |ctx| {
                     let mut b = Binder::new(ctx, types);
                     (b.no_params, b.param_domains) = (no_params, domains);
+                    b.read_literals_as(literals.as_deref());
                     b.bind_statement(stmt)
                 })
             })
@@ -2443,9 +2476,14 @@ impl Session {
     /// A custom plan bound afresh: the statement with the parameters' values as constants.
     pub(super) fn bound_custom_afresh(&mut self, p: &Prepared, stmt: &Node, params: &[Value]) -> Result<BoundQuery> {
         let types = p.param_types.clone();
-        let domains = p.plans.lock().param_oids.clone();
-        self.with_ctx(params, |ctx| {
+        let (domains, literals) = {
+            let plans = p.plans.lock();
+            (plans.param_oids.clone(), plans.literals.clone())
+        };
+        let by_session = crate::types::datetime::read_by_session();
+        let bound = self.with_ctx(params, |ctx| {
             let mut b = Binder::new(ctx, types);
+            b.read_literals_as(literals.as_deref());
             b.param_consts = true;
             b.param_domains = domains;
             let bq = b.bind_statement(stmt)?;
@@ -2453,7 +2491,9 @@ impl Session {
                 crate::sql::binder::custom::estimate_casts(&bq.plan, ctx)?;
             }
             Ok(bq)
-        })
+        })?;
+        self.keep_literals(p, by_session);
+        Ok(bound)
     }
 
     /// Whether running `p` with `params` takes a custom plan (choose_custom_plan): with
@@ -3209,6 +3249,7 @@ impl Session {
             plans.fixed_result = parsed.fixed_result;
             plans.parse_oids = Some(param_oids.into());
             plans.fresh_generic = custom;
+            plans.literals = parsed.literals;
             drop(plans);
             *p.bound.lock() = Some((version, path, who, parsed.bq));
         } else if p.is_query() {
@@ -3289,6 +3330,7 @@ impl Session {
                     param_types: p.param_types.clone(),
                     param_oids: plans.param_oids.clone(),
                     fixed_result: plans.fixed_result.clone(),
+                    literals: plans.literals.clone(),
                     bq,
                 };
                 drop(plans);
@@ -3481,7 +3523,8 @@ impl Session {
                     Ok((!f.out_cols.is_empty()).then(|| {
                         f.out_cols
                             .iter()
-                            .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
+                            .enumerate()
+                            .map(|(i, (n, t))| OutCol::new(crate::sql::binder::out_col_name(n, i), t.clone()))
                             .collect()
                     }))
                 }
@@ -3632,10 +3675,12 @@ impl Session {
                 _ => false,
             }
         }
-        let fmt = if p.param_types.iter().any(needs_names) {
-            self.format_ctx()
-        } else {
-            self.state.settings.borrow().format_ctx()
+        if !params.is_empty() {
+            self.begin_input();
+        }
+        let fmt = match p.param_types.iter().any(needs_names) {
+            true => self.format_ctx(),
+            false => self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time)),
         };
         let mut values = Vec::with_capacity(params.len());
         // Parameters of a domain type: their input is domain_in / domain_recv, which checks

@@ -333,13 +333,38 @@ const RETRY_FAILED: Duration = Duration::from_secs(300);
 /// child, or one handing over) before the child serving, which is at [`OOM_SERVING`] like the
 /// supervisor (whose resident set is small, so it's never the pick: if it were, the node's
 /// listeners would go with it). Raised and lowered back as children move, which needs no
-/// privilege down to 0 (the kernel's `oom_score_adj_min`). Linux only.
-const OOM_SERVING: i32 = 0;
-const OOM_STAGED: i32 = 500;
-const OOM_RETIRING: i32 = 1000;
+/// privilege down to 0 (the kernel's `oom_score_adj_min`). What a child starts meanwhile has its
+/// score from then on, unless it sets its own. Linux only.
+pub const OOM_SERVING: i32 = 0;
+pub const OOM_STAGED: i32 = 500;
+pub const OOM_RETIRING: i32 = 1000;
 
-fn set_oom_score(child: &Child, score: i32) {
-    let Some(pid) = child.proc.id() else { return };
+/// This process's own score, as rolld moves from staged to serving to leaving. Its file is opened
+/// the first time and kept: once Postgres runs on roll's engine, rolld's files in /proc are root's
+/// (`PR_SET_DUMPABLE`), and neither it nor its supervisor can open them. One that leaves stays so: a
+/// build given up as too slow may come to serving while it drains.
+pub fn own_oom_score(score: i32) {
+    static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LEAVING.fetch_or(score == OOM_RETIRING, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    static OWN: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    let own = OWN.get_or_init(|| match std::fs::OpenOptions::new().write(true).open("/proc/self/oom_score_adj") {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warn!(error = %e, "this process's OOM score can't be set");
+            None
+        }
+    });
+    if let Some(Err(e)) = own.as_ref().map(|mut f| std::io::Write::write_all(&mut f, score.to_string().as_bytes())) {
+        warn!(score, error = %e, "couldn't set this process's OOM score");
+    }
+}
+
+/// The dashboard's: rolld sets its own ([`own_oom_score`]).
+fn set_oom_score(c: Component, child: &Child, score: i32) {
+    let Some(pid) = child.proc.id().filter(|_| c == Component::Dashboard) else { return };
     let path = format!("/proc/{pid}/oom_score_adj");
     if !Path::new("/proc/self/oom_score_adj").exists() {
         return;
@@ -656,7 +681,7 @@ impl Supervisor {
             }
         }
         let current = spawn(&ctx, &mut slots, &release, 0, false).await?;
-        set_oom_score(&current, OOM_SERVING);
+        set_oom_score(component, &current, OOM_SERVING);
         let mut sup = Supervisor {
             ctx,
             slots,
@@ -887,7 +912,7 @@ impl Supervisor {
     /// Stop `child` with `sig` (SIGUSR2: hand over; SIGTERM: stop), and free its slot once it's
     /// gone (rolld: its home, a cache, goes with it).
     fn retire(&mut self, mut child: Child, sig: libc::c_int) {
-        set_oom_score(&child, OOM_RETIRING);
+        set_oom_score(self.component(), &child, OOM_RETIRING);
         child.signal(sig);
         self.retiring += 1;
         let home = (self.component() == Component::Rolld).then(|| self.home_of(child.slot));
@@ -924,7 +949,7 @@ impl Supervisor {
         let release = prepare(self.ctx.clone(), self.current.tag.clone()).await?;
         let slot = self.free_slot().expect("room");
         let new = spawn(&self.ctx, &mut self.slots, &release, slot, false).await?;
-        set_oom_score(&new, OOM_SERVING);
+        set_oom_score(self.component(), &new, OOM_SERVING);
         let dead = std::mem::replace(&mut self.current, new);
         warn!(tag = %dead.tag, served_s = served.as_secs(), "supervise: started it again here");
         for f in [&dead.ready_file, &dead.serving_file] {
@@ -1040,7 +1065,7 @@ impl Supervisor {
             if serving {
                 self.promoting = None;
                 let new = self.staged.take().expect("promoting a staged child");
-                set_oom_score(&new, OOM_SERVING);
+                set_oom_score(self.component(), &new, OOM_SERVING);
                 let old = std::mem::replace(&mut self.current, new);
                 info!(from = %old.tag, to = %self.current.tag, ms = at.elapsed().as_millis() as u64, "supervise: handing over");
                 self.previous = Some(old.tag.clone());
@@ -1150,7 +1175,7 @@ impl Supervisor {
         }
         match spawn(&self.ctx, &mut self.slots, &release, slot, true).await {
             Ok(child) => {
-                set_oom_score(&child, OOM_STAGED);
+                set_oom_score(self.component(), &child, OOM_STAGED);
                 self.staged = Some(child);
             }
             Err(e) => {

@@ -5830,8 +5830,10 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     6 : 2 : 1 since round 24's agent 145: `lru::set_plan_cache_bytes`; the templates were a
     fixed 16 MB outside it; `memory_load`'s `statement_templates_hold_what_they_count`
     checks their accounting with the parse trees),
-    `--memory-budget-mb` (both, 3 : 1). Not under a byte bound yet: size models (per table, up
-    to 400,000 rows: agent 113), generated catalog rows (32 per database: agent 115), hot
+    `--memory-budget-mb` (both, 3 : 1; and the size models laid out as a database opens, up to
+    the whole of it: `kept::build_in_background`). Not under a byte bound yet: size models once
+    used (per table, up to 400,000 rows: agent 113; about 50 MB for 300,000 rows with three
+    indexes, never let go), generated catalog rows (32 per database: agent 115), hot
     ranges (64 x 1 MB per database), memtables (8 MB per database), a transaction's buffered
     writes (64 MB, then spilled).
   - Numbers (BENCH.md "Memory under load", cold engine per size): 100 sessions peak 3,172 MB
@@ -51657,3 +51659,115 @@ Golden a365_partitionwise_semi.
 
 A row compared with a sub-select that reads nothing of the query, `(1, n) < (SELECT 1, c FROM b ..)`, reads the sub-select's columns as fields of a record: each has its column's collation (`sub_field_colls`). They had the database's, on main too: other rows, and an answer where 18.6 finds no common collation (42P22). With a column of the query in it the
 sub-select went by `sublink_comparisons`, which had it right (rv-a371-5). Test locale a371_row_and_sub_select.
+
+### A recheck's sub-plans run anew (a373-32c, 2026-12-30; wrong rows)
+
+`DELETE FROM t WHERE (SELECT count(*) FROM f() v WHERE v = t.id) = 1`, f volatile, waited for a row and then went by the rows f had given before the wait: a row 18.6 keeps was deleted. EvalPlanQualStart makes the sub-plans of a recheck anew, in one state for all
+rechecks of the statement: `ExecCtx::in_recheck`, `Run` in `ExecCtx::rechecks` (a data-modifying WITH has its own, `in_with`). What stays the statement's: an InitPlan's value, made before the first recheck (`epq::begin`), and a WITH's rows. What the reviewers' and
+our own generators taught, each in `exec/epq.rs`:
+- **What 18.6 joins is no sub-plan** (`made_join`). For an EXISTS that is decided from its own WHERE as written, before folding (`Written::where_reads`, `where_volatile`; `Joined::Apart`), never from the bound plan. In a MERGE's ON with an outer join, only what reads the nullable side
+  alone is joined (`in_recheck_apart`).
+- **The order counts**, as one run serves all rechecks: a table's own conditions, its joined sub-selects, then the other joins (`in_turn`). A MERGE's own copy of ON is asked as written, beside the source row it had.
+- A joined sub-select's volatile conditions are asked again of the row it had found (`asked_again`); its functions' rows are kept (`partner_stands`); a UNION ALL in it is read again whole.
+- **A WITH that reads the row** is computed for the row as it is now, from the rows that functions in it gave the statement (they can't depend on the row), on purpose not as 18.6, which goes by the rows it was last read with: for which row that was depends on the order its plan asks the conditions in, and taking ours for it lost rows of plain statements (an IN beside the WITH).
+- New values are computed before the lock (`dml::check_ahead`, below).
+- **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
+A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
+
+**The partner found before the wait (a373-34).** What 18.6 joins is checked beside the row it had found, not beside any that fits now. DELETE and UPDATE did so, these didn't:
+- SELECT .. FOR UPDATE where our plan has the sub-select as a scan's condition (a function's rows, something volatile): `epq::partners_stand` reads the changed row's two versions and asks as `Recheck::newer` does. Not of a sub-plan, a test other than `=`, a UNION ALL (read
+  again whole), nor where row security has conditions.
+- An EXISTS over a FROM sub-select that isn't pulled up (`row_kept`: a `Plan::Barrier` over something volatile) compared by `=` alone.
+- A WITH that doesn't read the row and that nothing had asked for before the wait is read once then, and those rows stand for later rechecks.
+- **MERGE with WHEN NOT MATCHED BY SOURCE has a copy of ON of its own** (`MergeNode::own_cond`, ri_MergeJoinCondition), with sub-plans of its own: asked when a joined row comes, before any wait, and after one with the rows it has. The join's InitPlans have their values from the first recheck on.
+
+**An EXISTS that is run once and hashed (a373-33).** convert_EXISTS_to_ANY gives a correlated EXISTS that is no join a second plan, `outer = ANY (inner values)`; fix_alternative_subplan takes the cheaper one. Ours ran it by row unless nothing volatile was in it and its FROM was one table, so a
+volatile function in its FROM or JOIN ON ran for each row, and after a wait saw what the statement's had not. The binder binds the second form (`Binder::hashed_exists`, `HashKey::of`: the conditions `outer = inner` of a WHERE clause without anything volatile) of those alone whose runs can be seen; every other
+EXISTS is planned as before. `explain::decide_exists` chooses once the level is planned, by the code that chooses for EXPLAIN (`AltSubPlan::pick`), and `HashedExists::chosen` is shared by all copies of the condition, a recheck's too. MERGE's own copy of ON is by row unless there is a RETURNING: a
+ModifyTable without one gives no rows, so its conditions count as asked no times.
+
+**Rows read only as far as they are needed (a373-35).**
+- An IN / ANY / ALL sub-select of no row outside that PostgreSQL makes no hash table of (a test other than `=`, or `x = true`, which eval_const_expressions makes `x`) is read a row at a time as far as the test needs (`ExecCtx::rows_in_turn`; not one of equalities that is made a join, which reads it whole), where that shows: the rest is read by a later row, after a wait too. Its
+  left side is evaluated for each row anew where it is volatile. A recheck keeps none of its rows, not even for the next one (EvalPlanQualStart asks for no rewind). An IN in the ON of a full join is never made a join, one in an outer join's only where it reads the nullable side alone (`Binder::in_on`). EXPLAIN shows it without `hashed`, and `x` for `true = x`.
+- A recursion that a recheck starts is computed whole, on purpose not as 18.6: EvalPlanQualBegin copies the statement's parameters over the recheck's own, a recursion's working table among them, and one that nothing had read before then gives the rows of its first term alone, so a changed row can be left out that matches. Imitated for one form (an ANY), it lost rows that 18.6 has where another sub-select read the same recursion.
+
+**What is asked before a row is locked (a373-29).** ExecUpdate computes and checks a row's new version, and knows by the columns that change how strong a lock it needs, before heap_update takes any. Ours locked first and made the lock stronger later: held in the wait for the stronger one, it was a deadlock with
+who changed the row meanwhile (40P01 where 18.6 waits). `dml::check_ahead` does all of it before the lock (not with a BEFORE ROW trigger, which 18.6 locks the row for first), and the result stands if the row is the same after the wait; else the row is checked again and all is computed anew. So do MERGE and a foreign
+key's action, which takes its lock by the columns it sets, or the one for a DELETE where the row leaves its partition.
+A MERGE whose recheck finds a DELETE where it had found an UPDATE locks the row once more, FOR UPDATE, as heap_delete does: else a child comes in beside it and stays without its parent. With a BEFORE UPDATE row trigger, even a disabled one, all generated columns count as updated (`dml::updated_cols`).
+OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in.
+
+**Partners in FOR UPDATE, and where an EXISTS is hashed (a373-36, -37).**
+- SELECT ... FOR UPDATE over a semi join beside anything volatile: the inner side that calls something volatile is read as a WITH query is, once (`rowmarks::stored`; again for the next outer row of a level that runs again, but where the join keeps that side: `kept::read_again`), and the row it joined is looked up in that without asking the volatile conditions again (`rowmarks::looked_up`, `epq::relocked`). A UNION ALL made unique for the join is read again whole, as one that isn't.
+- An EXISTS whose WHERE calls something volatile, in a sub-select of its own too, is never made a join (`Joined::Apart` in `sublink::exists_join`).
+- An EXISTS with two plans in the statement's own node is asked as often as setrefs.c counts: SET by the rows of the node below, RETURNING too, a MERGE's actions and ON CONFLICT DO UPDATE by the statement's own rows, which are none without RETURNING (`explain::own_rows`).
+
+**Known to differ from 18.6 after a wait.** A statement that waits for another session's change and then checks its condition again uses, in some cases, what a VOLATILE function of your own returned before the wait. PostgreSQL calls it again. The cause:
+- Our joins read some rows earlier than 18.6's (a nested loop over a Materialize reads it to its end at once), so a function behind an OR has been called before the wait. Cure: joins that read no further than 18.6's where such a function is in a condition.
+
+A WITH RECURSIVE that only the check after a wait reads is computed whole. PostgreSQL 18.6 can stop it after its first rows there and then leave out a row that matches.
+
+After a wait, an IN over a function in FROM that takes the row's own column, `v IN (SELECT a FROM f(t.k) a)`, is worked out for the row as it is now. PostgreSQL 18.6 goes by the function's earlier rows, and so changes a row that no longer meets the condition; written as an EXISTS, over VALUES or a table, or as a plain comparison, it leaves the row as we do. With the function in the select list (`IN (SELECT f(t.k))`) ours still goes by the earlier rows.
+
+`ddl_scenarios/<file>.known` has the scenarios that ours answers otherwise than 18.6, with our answer: a scenario there fails when it gives a third answer, and when it gives 18.6's without being taken out.
+
+**A string for a column of any plain type is a parameter of a kept plan** (`litplan::string_literals`, a364, 2027-01-01; text columns only before). It is read as the column's type, with its length, before the plan is used (`LitStmt::param_value`: the
+binder's own steps, `parse_value_ex` then `cast_value`), under the statement's settings and clock. One that can't be read has no kept plan: the usual way says what is wrong, where and in which order. `same_plan` still compares with the statement's own
+plan before one is kept. Not for arrays, enums, ranges, composites, reg* types and domains (but over text). Test: `kept_plans_serve_strings_of_other_types`.
+
+**A literal whose input reads the clock is in no plan kept by its text** (a364, 2027-01-01; found by rv-a368-4). 'now', 'today' and a time that takes today's date were bound into the plan kept for a simple query's template or a Parse's text, so the
+next statements of a session stored the first one's time. `datetime::read_by_clock` says whether an input read it (not which word was written), and `literals::recording` counts that as rows read: nothing of it is kept. Test:
+`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a literal in a PL/pgSQL or SQL function is read again when the function plans again (a change of the catalog, a custom plan), where 18.6 reads it once, until it analyzes again.
+
+**A text becomes a date by its transaction's clock, and a clock is always given** (a364, 2027-01-01; found by rv-a368-4). A bound parameter, a fast path call's argument and what COPY FROM reads had a `FormatCtx` whose clock was 0: 'now', 'today' and the
+like were 2000-01-01, and `WHERE d > $1` with 'yesterday' took every row. `datetime::Clock` has no public field now: it is made `at` a transaction's start, or `NONE` for what only writes values (reading by that fails in builds with assertions, and
+takes the time it is in others). `Settings::format_ctx` asks for one. A Bind with parameters opens the transaction before it reads them (`Session::begin_input`). Tests: golden a364_clock_words, `a_clock_word_in_a_parameter_is_of_its_transaction`.
+
+## One place says how much memory the server may use (agent 375, 2027-01-01)
+
+`configuration::server_memory`, and nothing else, is asked: a GIN index's size model takes at most an eighth of it (`ginsim::model_bytes`), the caches' defaults their shares (`Profile`). It is the least of what is known:
+
+- what the starter gives the process. roll's servers run each compute as a process of a node's one container, without a cgroup of its own, and end it once its own pages (statm, resident less shared) are over its size
+  (`crates/pg-control/src/engine.rs`, `supervise`). So the cgroup and the machine are the whole node's there. They say the size in `ROLL_ENGINE_MEMORY_MB`; those that don't yet set `ROLL_ENGINE_REMOTE` and give an eighth of it as
+  `--memory-budget-mb`. For anybody else the budget is the caches' alone, and says nothing about the server.
+- the tightest cgroup limit, read again after a second, as a container's may change while it runs,
+- the machine's memory.
+
+It is set before anything asks (`set_given_memory`, first in `roll-engine`'s `profile`). The memtable alone still goes by the node (`node_memory`): by a compute's own size it would be 8 MB in place of 32 and write more; not measured yet.
+
+**A constant's cast is folded only if it is immutable** (`fold_cast`, `expr::cast_folds`, a364, 2027-01-01; found by a372). It was worked out at bind, so a PL/pgSQL function, a column's default, a view or a prepared statement kept what the clock, TimeZone,
+DateStyle, IntervalStyle, lc_monetary or the search path had made of it. Now it is left to run, as eval_const_expressions leaves a stable call (`volcast.py` compared 6,480 pairs of types). A literal of unknown type is still read as it is parsed. Estimates work such a cast out
+(`costs::Est::constant`, `custom::estimate_casts`). Test: golden a364_stable_casts.
+
+**A prepared statement's literals are its preparation's** (`PlanUses::literals`, a364, 2027-01-01). If a literal is read by the clock or a setting (`datetime::read_by_session`), the statement keeps the `FormatCtx` of its first analysis, and its custom plans read
+their literals with that; not those of a function's body merged into it, a view's or a rule's (`with_mode` takes it away: each planning parses those). It goes where 18.6 analyzes again: the catalog's version it was bound at no longer holds, another path, DISCARD PLANS and ALL (`Session::reset_plans`, which also forgets the session's PL/pgSQL plans). Test: golden a364_prepared_literals.
+
+**A DO block reads its literals for itself** (`Interp::of_this_run`, a364, 2027-01-01; found by rv-a368-4). Its plans were kept by its text (`PLANS`), so a block sent again after a SET of DateStyle or TimeZone stored the dates the first one had read. A plan whose binding
+read a literal by the clock or a setting (`datetime::read_by_session`) is its run's now, where it is found again whatever the block sets, as 18.6 reads a literal once. Other plans are shared between blocks of the same text as before. Test: golden a364_do_literals.
+
+**An ALTER TABLE that rewrites goes row by row past maintenance_work_mem** (`Ddl::rewrite_streamed`, a364, 2026-12-31). It held the table twice, decoded, with every index entry: 4 to 5 million rows of about 70 bytes
+took an engine with 2 GB down. Up to maintenance_work_mem of rows, and where the heap is modelled (400,000 row versions), nothing has changed. Past it the scan that began before the old heap went is read on while the new
+rows are written, each as it comes; a heap too big to model lies in key order, so nothing is sorted. Where only a column no index has changes, the rows keep their ids and the indexes stay (`begin_heap_replacement`), as before; else
+the indexes are built from the new heap, what they fail with after what a row fails with, as reindex_relation does. The builds' measures, of an index ALTER COLUMN TYPE makes again too, are the end of the ALTER's (`RewrittenRows::measure`); where the indexes stayed, it reads the table once more. Test: `tests/rewrite_rows.rs`, 14 ALTERs
+held and streamed. **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their rows.
+**A command that writes a whole table holds its rows up to a limit in bytes really held** (`workmem::rewrite_memory`, a364, 2026-12-31): 256 MB, or an eighth of the server's memory if that is less, or maintenance_work_mem if somebody set that higher (its default doesn't count: `Settings::given`). All sessions together hold no more than an eighth of the server's memory (`Held`, one counter for every holder of rows): past that, one that holds more than an eighth of its limit goes over to the file.
+Counted from above, decoded and with what the allocator adds (`row_memory`), never by the number of rows: 300,000 rows of 6 KB took an engine with 2 GB down, as 5 million short ones did. Up to it nothing has changed. Past it:
+- **An ALTER TABLE that rewrites** (`Ddl::rewrite_streamed`) lets go of what it has read and scans again, from before the old heap goes, while the new rows are written. The order of a modelled heap isn't always its keys': the keys alone tell it (`in_order`),
+  and if need be the rows are sorted by it in a file (`exec::bytesort`). New rows can be bigger than the old: they are counted as they are made, and the rewrite goes over in the middle (`RowsLeft::Held`, its count going down with each row written: nothing may hold rows that `Held` doesn't count, a slow USING keeps them for hours). The indexes are built from the
+  new heap, what they fail with after what a row fails with, as reindex_relation does; where only a column no index has changes, a heap too big to model keeps its row ids and the indexes stay (`begin_heap_replacement`). The builds'
+  measures, of an index ALTER COLUMN TYPE makes again too, are the end of the ALTER's (`RewrittenRows::measure`); where the indexes stayed, it reads the table once more.
+- **CREATE TABLE AS, CREATE MATERIALIZED VIEW, REFRESH** write each row where the load places it (`stream_rows`), which is where the model puts it; a heap to be modelled is, at the end, from the rows' lengths. REFRESH's query may read the
+  view's old rows, and new ones have the same storage: they wait for its end, past the limit in a file (`exec::heldrows`, `exec::blockfile`, LZ4). These files are none of PostgreSQL's: temp_file_limit and the statistics don't know them,
+  and they have no name, so a kill leaves none.
+- **CLUSTER** by a plain btree's order puts its rows into sorted runs in a file (`exec::bytesort`) and writes them out of their merge (`Ddl::write_cluster_sorted`); a heap to be modelled is from the rows' lengths, and `sizing::rewritten` looks
+  at it as before. Test: `tests/cluster_rows.rs`. **Open:** by an index on an expression or with a predicate, with enable_indexscan off, and with rows only the snapshot sees, it holds them.
+
+Tests: `tests/rewrite_rows.rs`, `tests/matview_rows.rs` (held, streamed, gone over in the middle; heaps modelled and not). **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their
+rows; REFRESH .. CONCURRENTLY compares in memory; a CREATE TABLE AS whose inserts a change stream logs collects its rows.
+**A transaction's write buffer is a 64th of the server's memory, 64 MB at most** (`storage::default_spill_bytes`, a364, 2027-01-01): so 64 MB from 4 GB on, as before, 16 MB on a server with 1 GB, 8 MB at least. (That least for a compute on roll's servers, whose `server_memory` is its own size: 128 MB would give 2 MB, and what a load costs then, in files and bytes written, isn't measured yet.) Each big transaction has one, and up to as much again
+while it goes to a run: four REFRESHes of a table with 20,000 rows of 16 kB took a server with 1 GB down by it.
+
+**A rewrite removes the old rows once all new ones are made** (a364, 2027-01-01; found by rv-a364-corr). A function called by an ALTER's USING or DEFAULT, or for a stored generated column, saw the table it rewrites empty, or a partition of it, and
+what it gave was stored without an error; an index on an expression that reads the table was built from that. 18.6's sees the old heap to the end. Rows held: the deletion comes after `rewrite_rows`. Streamed: if an expression may read a table
+(`reads_tables`: any function somebody made, a domain's checks), the new rows go into a file first (`RowsLeft::New`); else each is written as it is made, as before. CREATE TABLE AS, REFRESH and CLUSTER never had this. What the function writes
+there goes with the old rows, as in 18.6. Tests: golden a364_rewrite_reads, `tests/rewrite_rows.rs` (`sees`, `puts`).

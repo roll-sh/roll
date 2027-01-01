@@ -70,6 +70,8 @@ pub(crate) struct Conn {
     pub caller: std::sync::Arc<crate::Result<Caller>>,
     /// The id (`tok_…`) of the owner token the caller is, read by the same lookup.
     pub token_id: Option<String>,
+    /// Who sent it, for what the calls it makes take under an address.
+    pub from: Option<String>,
 }
 
 impl Conn {
@@ -85,7 +87,7 @@ impl Conn {
             Err(e) => (Err(e), None),
         };
         let held = !matches!(caller, Ok(Caller::Admin));
-        Ok(Conn { lockdown: lockdown || (held && p.lockdown()), read_only: held && p.read_only(), agents_ask: held, caller: std::sync::Arc::new(caller), token_id })
+        Ok(Conn { lockdown: lockdown || (held && p.lockdown()), read_only: held && p.read_only(), agents_ask: held, caller: std::sync::Arc::new(caller), token_id, from: None })
     }
 
     /// The token didn't resolve: revoked, expired or never valid.

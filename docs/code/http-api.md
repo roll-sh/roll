@@ -135,7 +135,11 @@ GET /v1/code/owners/{owner}/profile?year=YYYY&day=N → {
   people?: {count: number, items: Owner[]},
                                     // an org only (absent for a person): how many members it has, and the
                                     // members named to this caller, owners first, then by name, 100 at most
+  affiliated?: {parent: AffiliatedOrg | null, orgs: AffiliatedOrg[]},
+                                    // an org only (docs/orgs.md, "Affiliated organisations"): what's public,
+                                    // and for its own people also what isn't
 }
+AffiliatedOrg = {name: string, display_name: string, bio: string | null, repos_count: number, members_count: number, public: boolean}
 RepoCount = {repo: string | null, count: number}   // most first, then by name; repo is "owner/name"
 PUT    /v1/code/owners/{owner}/follow → 204       the caller follows the owner; again is the same
 DELETE /v1/code/owners/{owner}/follow → 204       and stops; not following is the same
@@ -354,6 +358,12 @@ GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the fil
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
      Range: bytes=… → 206 with that part (Content-Range; 416 past the end; If-Range with another ETag: the whole file); Accept-Ranges: bytes on every answer
+     A file over 64 KiB, and the list of a folder of more than some 1,500 entries, take room on the node until they're sent
+     (docs/cloud/README.md, "What requests take of a node"): 503 with Retry-After when there's none for 5 s; 413 `file_too_long` (over
+     128 MiB; without a sign-in over 100) and `folder_too_long` (some 200,000 entries): clone it. One account has 256 MiB at a time, a
+     file counting twice while it's read: two of more than 86 MiB each at once don't fit, and the second is a 503 (an org's token is
+     one account: jobs that run side by side share it). While others wait, a client that takes nothing for two minutes, or less than
+     8 KiB/s (64 KiB/s of a file over 4 MiB), is cut off: the body ends before its Content-Length.
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
@@ -408,7 +418,8 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 `x-roll-outside: true` header. A team's own branches and changes don't.
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
-                    author: Author, message, files_changed}
+                    author: Author, message, files_changed,
+                    message_cut?: true /* in a list (the log, a compare): the message is longer than 64 KiB; the changeset has all of it */}
 Author = {name, email, time, handle? /* the roll person whose address it is, where they have a hand in the repo: they can work in it, or
           landed, opened or reviewed something there. Their account's address, their linked GitHub or Google account's, GitHub's private
           one, or roll's `<handle>@users.roll.sh`. A commit says any address it likes: it's who it says it's by, never proof. In a log,
@@ -2670,7 +2681,7 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
-POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to, org?} → GatewayMoved {plan, left?: [{what, why}], wiped}
        Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
        seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
        settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
@@ -2685,6 +2696,10 @@ POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {pla
        too old to export (it answers `gateway.export` with `UNKNOWN_COMMAND`) still moves: `to` gets
        `gateway.configure` with the settings and nothing sealed, and `left` names each sealed key
        (`why`: `MOVE_OLD_KEY`), each account (`MOVE_OLD_SIGNIN`) and the public address's keys.
+       With `org`, a person's gateway becomes that organization's (docs/code/gateway.md, "To an
+       organization") and `plan` is the organization's: `to` is one of its machines. 400 `{owner}`
+       is an organization; 403 the person doesn't run `org`; 404 `to` isn't `org`'s; 409 `org` has
+       a gateway of its own.
 PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
        The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
        plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,
@@ -2738,6 +2753,24 @@ members, signed in; 401 anonymous, 403 agent tokens, bots, review apps and anyon
 accounts and keys are the ones they added or made (`added_by`, `created_by`, set by the relay to the
 person asking); whoever manages the gateway acts on anyone's. 404 no plan; 409 the host is gone; a
 daemon's failure as for members.
+
+A person's gateway in the organizations they run (docs/code/gateway.md, "In an organization"). Whoever
+manages `{owner}`: signed in, never an agent token.
+
+GET /v1/code/agents/{owner}/gateway/shares → {shares: [{org: {id, name}, sandboxes, since, active,
+       machines: [{id, name, joined, error}], bots}], orgs: [{id, name, uses: {id, name} | null}]}
+       The organizations on it, and the others the person runs: `uses` is whose gateway one is on
+       already (its own id: its own). `active: false` while it can't stand. `since` in milliseconds.
+PUT /v1/code/agents/{owner}/gateway/shares/{org} {sandboxes?: bool = true} → as GET
+       That organization's bots, and its sandboxes, run on it. 400 `{owner}` is an organization;
+       403 the person doesn't run `{org}`; 404 no plan; 409 it has a gateway of its own or another
+       person's, or this roll serves no public addresses.
+DELETE /v1/code/agents/{owner}/gateway/shares/{org} → 204
+       Its keys are refused at once. 204 too when there was nothing.
+GET /v1/code/agents/{owner}/gateway/shared → null | {from: {id, name}, sandboxes, since, machines,
+       bots, providers: [{provider, ready}]}
+       The organization's side: whose it runs on, and never an account.
+DELETE /v1/code/agents/{owner}/gateway/shared → 204
 
 GET /v1/code/agents/{owner}/gateway/me → GatewayMe {owner, person, name, role: owner|admin|member,
        manages, host, seal_key?, signins, live, url?, accounts, others: [{provider, state}], keys,

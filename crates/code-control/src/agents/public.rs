@@ -210,6 +210,8 @@ fn key_of(headers: &HeaderMap) -> Option<String> {
 struct Known {
     owner_id: String,
     name: String,
+    /// Made for an org the gateway is shared with (`gateway_share.rs`).
+    shared: bool,
 }
 
 /// Check the maker's current role on every request. Look up guest status with the key, in
@@ -223,14 +225,20 @@ fn known(code: &Code, key: &str) -> crate::Result<Option<Known>> {
         .db
         .sql()
         .query_row(
-            "SELECT k.owner_id, k.name, k.created_by, l.id FROM agent_gateway_keys k
+            "SELECT k.owner_id, k.name, k.created_by, l.id, k.org_id FROM agent_gateway_keys k
              LEFT JOIN agent_gateway_links l ON l.owner_id = k.owner_id AND l.client_id = k.client_id
              WHERE k.key_hash = ? AND k.public = 1 AND k.revoked_at IS NULL",
             [&hash],
-            |r| Ok((Known { owner_id: r.get(0)?, name: r.get(1)? }, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?.is_some())),
+            |r| {
+                let org: Option<String> = r.get(4)?;
+                Ok((Known { owner_id: r.get(0)?, name: r.get(1)?, shared: org.is_some() }, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?.is_some(), org))
+            },
         )
         .optional()?;
-    let Some((known, maker, guest)) = found else { return Ok(None) };
+    let Some((known, maker, guest, org)) = found else { return Ok(None) };
+    if let Some(org) = org {
+        return Ok(super::gateway_share::stands(code, &org, &known.owner_id)?.then_some(known));
+    }
     Ok(super::gateway_people::maker_in(code, &known.owner_id, maker.as_deref(), guest)?.then_some(known))
 }
 
@@ -309,17 +317,20 @@ async fn gateway(code: Arc<Code>, slug: String, ip: Option<IpAddr>, req: Request
         log(pattern, r.status(), started);
         return r;
     };
-    if !p.public.as_ref().is_some_and(|x| x.on && x.slug == slug) {
+    // The key first: a live one is served whatever else its source sent.
+    let key = key_of(req.headers());
+    let live = match key.as_deref().map(|k| known(&code, k)).transpose() {
+        Ok(k) => k.flatten().filter(|k| k.owner_id == owner_id),
+        Err(e) => return unread(pattern, &e, started),
+    };
+    // Off is for its owner's own keys: an org it's shared with has no other way to it.
+    let on = p.public.as_ref().is_some_and(|x| x.slug == slug && (x.on || live.as_ref().is_some_and(|k| k.shared)));
+    if !on {
         let r = error(StatusCode::FORBIDDEN, "permission_error", "this gateway's public address is turned off");
         log(pattern, r.status(), started);
         return r;
     }
-    // The key first: a live one is served whatever else its source sent.
-    let key = key_of(req.headers());
-    let opens = match key.as_deref().map(|k| known(&code, k)).transpose() {
-        Ok(k) => k.flatten().is_some_and(|k| k.owner_id == owner_id),
-        Err(e) => return unread(pattern, &e, started),
-    };
+    let opens = live.is_some();
     let Some(key) = key.filter(|_| opens) else {
         let r = code.agents.public_failures.refuse(ip);
         log(pattern, r.status(), started);

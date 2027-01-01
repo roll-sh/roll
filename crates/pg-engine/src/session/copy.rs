@@ -9,7 +9,7 @@ use crate::exec::ExecCtx;
 use crate::sql::binder::ast::{const_str, inner, names, with_pos};
 use crate::sql::binder::{Binder, table_rules};
 use crate::sql::expr::Expr;
-use crate::sql::plan::{CopyRaw, CopyRow, InsertPlan, Plan};
+use crate::sql::plan::{CopyRaw, CopyRow, InsertPlan, Plan, StoredLines};
 use crate::types::{DataType, Value};
 use crate::types::text::{format_value, parse_value};
 use pg_query::NodeEnum;
@@ -457,8 +457,11 @@ pub struct CopyInParsed {
     stored: bool,
     /// With a DEFAULT marker, which columns have a column or type default.
     has_default: Vec<bool>,
-    /// Each row's line number and text.
+    /// Each row's line number and text (that of rows as stored: the first one's number).
     lines: Vec<(usize, CopyRaw)>,
+    /// The rows in `rows`' `CopyRow::Stored`, and their lines' bytes.
+    stored_rows: usize,
+    stored_bytes: usize,
     /// Rows ON_ERROR ignore skipped.
     skipped: usize,
     /// Records (lines; binary tuples) read.
@@ -1207,7 +1210,7 @@ impl Session {
         let f = &c.format;
         let enc = self.copy_encoding(f);
         let processed = self.with_ctx(&[], |ctx| {
-            let mut fmt = ctx.sess.settings.borrow().format_ctx();
+            let mut fmt = ctx.sess.settings.borrow().format_ctx(ctx.fmt().clock);
             // (regclass, regtype, ... input looks names up: the transaction's catalog, the
             // path.)
             fmt.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(
@@ -1452,8 +1455,8 @@ impl CopyReader<'_> {
     }
 
     fn batch_full(&self) -> bool {
-        self.st.rows.len() >= crate::exec::sizing::COPY_TUPLES
-            || self.batch_bytes >= crate::exec::sizing::COPY_BYTES
+        self.st.rows.len() + self.st.stored_rows >= crate::exec::sizing::COPY_TUPLES
+            || self.batch_bytes + self.st.stored_bytes >= crate::exec::sizing::COPY_BYTES
     }
 
     /// Read and parse the next batch of rows into the feed (marking it done at the end of
@@ -1543,6 +1546,7 @@ impl CopyReader<'_> {
         let rows = std::mem::take(&mut self.st.rows);
         let lines = std::mem::take(&mut self.st.lines);
         self.batch_bytes = 0;
+        (self.st.stored_rows, self.st.stored_bytes) = (0, 0);
         // (A plain COPY's rows need none of `prepare`'s work.)
         let (mut rows, lines) = if self.st.plain {
             (rows, lines)
@@ -1573,7 +1577,7 @@ impl CopyReader<'_> {
             p.tuples_skipped = self.st.skipped as i64;
         }
         let mut feed = copy.feed.lock().unwrap();
-        feed.fed += rows.iter().filter(|r| !matches!(r, CopyRow::Skipped(..))).count();
+        feed.fed += rows.iter().filter(|r| !matches!(r, CopyRow::Skipped(..))).map(CopyRow::count).sum::<usize>();
         feed.rows
             .extend(rows.into_iter().zip(lines).map(|(r, (line, raw))| (r, line, raw)));
         // (Not done with a record's error still to raise: the next batch raises it.)
@@ -1811,31 +1815,56 @@ pub(crate) fn parse_copy_data(
         return Ok(0);
     }
     let data = &data[..take];
-    st.bytes += take;
-    // Data in another encoding is converted line by line, errors naming the line.
+    // Data in another encoding is converted line by line.
     let converted;
     let server = fmt.server_encoding;
-    let data = if (enc, server) != (crate::types::mbconv::UTF8, crate::types::mbconv::UTF8) {
-        let mut out = Vec::with_capacity(data.len());
-        for (i, line) in data.split_inclusive(|b| *b == b'\n').enumerate() {
-            let u = crate::types::mbconv::server::from_client(line, enc, server).map_err(|e| {
-                e.context(format!("COPY {}, line {}", c.table.name, st.phys_lines + i + 1))
-            })?;
-            out.extend_from_slice(u.as_bytes());
+    let (text, bad) = if (enc, server) != (crate::types::mbconv::UTF8, crate::types::mbconv::UTF8) {
+        let mut out = String::with_capacity(data.len());
+        let (mut at, mut bad) = (0, None);
+        for line in data.split_inclusive(|b| *b == b'\n') {
+            match crate::types::mbconv::server::from_client(line, enc, server) {
+                Ok(u) => out.push_str(&u),
+                Err(e) => {
+                    // (SQL_ASCII has one byte it refuses.)
+                    let nul = memchr::memchr(0, line).filter(|_| enc == crate::types::mbconv::SQL_ASCII);
+                    bad = Some((at, nul.map_or(e, |p| crate::types::mbconv::invalid_encoding(enc, &line[p..]))));
+                    break;
+                }
+            }
+            at += line.len();
         }
         converted = out;
-        &converted[..]
+        (&converted[..], bad)
     } else {
-        data
+        // (A NUL byte is valid UTF-8 to Rust, not to PostgreSQL: pg_utf8_verifystr.)
+        let (text, bad) = match std::str::from_utf8(data) {
+            Ok(t) => (t, None),
+            Err(e) => ("", Some(e.valid_up_to())),
+        };
+        let bad = memchr::memchr(0, &data[..bad.unwrap_or(data.len())]).or(bad);
+        (text, bad.map(|p| (p, crate::types::mbconv::invalid_encoding(enc, &data[p..]))))
     };
+    // CopyConvertBuf: what is good before a byte that isn't is read first. The error comes on the line that needs more.
+    if let Some((p, e)) = bad {
+        let whole = record_boundary(&data[..p], f);
+        parse_copy_data(c, st, &data[..whole], false, fmt, enc, notice)?;
+        if st.ended {
+            st.bytes += take - whole;
+            return Ok(take);
+        }
+        let embedded = if f.csv {
+            let nl = if st.eol == Some(Eol::Lf) { b'\n' } else { b'\r' };
+            memchr::memchr_iter(nl, &data[whole..p]).count()
+        } else {
+            0
+        };
+        let line = st.records + 1 + st.csv_quoted_lines + embedded;
+        return Err(e.context(format!("COPY {}, line {line}", c.table.name)));
+    }
+    st.bytes += take;
+    let data = text.as_bytes();
     let newlines = memchr::memchr_iter(b'\n', data).count();
     st.phys_lines += newlines;
-    let text = std::str::from_utf8(data).map_err(|_| {
-        Error::new(
-            code::CHARACTER_NOT_IN_REPERTOIRE,
-            "invalid byte sequence for encoding \"UTF8\"",
-        )
-    })?;
     let t = c.table.clone();
     // Without CR, text escapes or CSV quotes, every LF ends a record and
     // every delimiter ends a field. Borrow the lines directly from the chunk.
@@ -1866,6 +1895,8 @@ pub(crate) fn parse_copy_data(
         skipped,
         plain,
         stored,
+        stored_rows,
+        stored_bytes,
         eol,
         csv_quoted_lines,
         ..
@@ -1890,6 +1921,7 @@ pub(crate) fn parse_copy_data(
     let mut records = records.into_iter();
     let mut ends = memchr::memchr_iter(b'\n', data);
     let mut start = 0;
+    let all = text;
     'records: for lineno in first..st.records {
         let (raw, rec) = if simple {
             let end = ends.next().unwrap_or(text.len());
@@ -1914,13 +1946,38 @@ pub(crate) fn parse_copy_data(
                 .map_err(|e| e.context(ctx_line(line, &raw)))?,
             Rec::Plain(text) => {
                 if direct && !(lineno == 0 && f.header) {
-                    let row = if stored {
-                        stored_values(text, c, &kinds, fmt).map(CopyRow::Stored)
-                    } else {
-                        plain_values(text, c, &kinds, fmt).map(CopyRow::Values)
-                    };
-                    if let Some(row) = row {
-                        rows.push(row);
+                    if stored && let Cow::Borrowed(part) = raw {
+                        let from = part.as_ptr().addr() - all.as_ptr().addr();
+                        // (After the line before it, if that is a stored row of this chunk.)
+                        let follows = match rows.last() {
+                            Some(CopyRow::Stored(r)) => {
+                                chunk.get().is_some_and(|c| Arc::ptr_eq(c, &r.chunk)) && lines.last().is_some_and(|l| l.0 + r.rows.len() == line)
+                            }
+                            _ => false,
+                        };
+                        let mut new = None;
+                        let r = match rows.last_mut() {
+                            Some(CopyRow::Stored(r)) if follows => r,
+                            _ => new.insert(StoredLines {
+                                data: Vec::with_capacity(all.len() - from + 4 * (st.records - lineno)),
+                                rows: Vec::with_capacity(st.records - lineno),
+                                chunk: chunk.get_or_init(|| Arc::from(all)).clone(),
+                            }),
+                        };
+                        let at = r.data.len();
+                        if stored_values(text, c, &kinds, fmt, &mut r.data) {
+                            r.rows.push((r.data.len(), from, from + part.len()));
+                            *stored_rows += 1;
+                            *stored_bytes += part.len();
+                            if let Some(r) = new {
+                                rows.push(CopyRow::Stored(r));
+                                lines.push((line, CopyRaw::default()));
+                            }
+                            continue;
+                        }
+                        r.data.truncate(at);
+                    } else if let Some(row) = plain_values(text, c, &kinds, fmt) {
+                        rows.push(CopyRow::Values(row));
                         lines.push((line, raw_of(&raw)));
                         continue;
                     }
@@ -2352,27 +2409,29 @@ impl PlainKind<'_> {
 }
 
 /// `plain_values`' values, encoded as a stored row holds them after its header (the column
-/// count, then each value), into a row of one allocation (`CopyRow::Stored`).
-fn stored_values(line: &str, c: &CopyIn, kinds: &[PlainKind<'_>], fmt: &crate::types::text::FormatCtx) -> Option<Vec<u8>> {
+/// count, then each value), at the end of `out` (`CopyRow::Stored`): false, some of them there
+/// or none, when the line isn't one of those.
+fn stored_values(line: &str, c: &CopyIn, kinds: &[PlainKind<'_>], fmt: &crate::types::text::FormatCtx, out: &mut Vec<u8>) -> bool {
+    stored_fields(line, c, kinds, fmt, out).is_some()
+}
+
+fn stored_fields(line: &str, c: &CopyIn, kinds: &[PlainKind<'_>], fmt: &crate::types::text::FormatCtx, out: &mut Vec<u8>) -> Option<()> {
     let d = u8::try_from(c.format.delimiter).ok().filter(u8::is_ascii)?;
-    // (Each value's encoding is about its text's length, plus a tag and a length or a
-    // fixed width.)
-    let mut out = Vec::with_capacity(line.len() + 8 * c.ncols + 2);
-    crate::storage::sst::put_varint(&mut out, c.ncols as u64);
+    crate::storage::sst::put_varint(out, c.ncols as u64);
     let mut ends = memchr::memchr_iter(d, line.as_bytes()).chain(std::iter::once(line.len()));
     let mut start = 0;
     for (&col, kind) in c.target.iter().zip(kinds) {
         let end = ends.next()?;
-        kind.encode(&line[start..end], &c.table.columns[col].ty, fmt, &mut out)?;
+        kind.encode(&line[start..end], &c.table.columns[col].ty, fmt, out)?;
         start = end + 1;
     }
-    ends.next().is_none().then_some(out)
+    ends.next().is_none().then_some(())
 }
 
 /// Whether a plain multi-insert COPY into `t` (its `rules`, the columns it gives `target`)
 /// copies stored rows: those `dml::StoredInsert::of_copy` takes (every column given, in
-/// order; no index, CHECK, domain, generated, dropped or virtual column, temporary table,
-/// change stream or serializable tracking), into a table the insert takes rows into plainly
+/// order; no index, domain, generated, dropped or virtual column, temporary table, change
+/// stream or serializable tracking; CHECKs the row alone decides), into a table the insert takes rows into plainly
 /// (no triggers, RLS, view checks, partitions or foreign storage).
 fn stored_copy(t: &Table, rules: &crate::sql::plan::TableRules, target: &[usize], ctx: &ExecCtx) -> bool {
     !rules.view

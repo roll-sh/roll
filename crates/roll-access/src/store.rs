@@ -1002,6 +1002,11 @@ pub fn use_key(id: &str, ip: Option<&str>) -> String {
 
 /// Audit rows deleted per transaction when pruning.
 const PRUNE_BATCH: i64 = 5_000;
+/// Rows [`Store::used`] begins with at a time, and how long such a piece should take.
+const USED_PIECE: i64 = 500;
+const USED_TAKES: std::time::Duration = std::time::Duration::from_millis(100);
+/// Kinds of use it keeps while it reads; with more, the rarest half goes.
+const MOST_KINDS: usize = 100_000;
 
 /// Audit rows queued at most, and written per statement at most. A node holds at most both in
 /// memory (4,608 rows): a queue that's full (the database refused the writer's batch for long
@@ -3113,14 +3118,45 @@ impl Store {
     /// What a grant's requests that ran since `since` were about, by product, action and resource
     /// (most used first; at most 5,000 kinds): allowed ones, and ones that ran on an approval (a
     /// pending one is the gate's 403).
+    /// Read a piece at a time, each a question of its own, with the connection free in between.
     pub fn used(&self, grant: &str, since: i64) -> Result<Vec<crate::tighten::Used>> {
-        let rows = self.db.read(|c| {
-            c.query(
-                "SELECT product, action, resource, COUNT(*), MAX(at) FROM audit WHERE grant_id = ? AND at >= ? AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)', 'ask (unusual)') AND approval IS NOT NULL AND status <> 403)) AND product IS NOT NULL AND action IS NOT NULL GROUP BY product, action, resource ORDER BY COUNT(*) DESC LIMIT 5000",
-                params![grant, since],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
-            )
-        })?;
+        type Kind = (String, String, Option<String>);
+        let Some(last) = self.db.read(|c| c.query_row("SELECT MAX(at) FROM audit WHERE grant_id = ?", [grant], |r| r.get::<_, Option<i64>>(0)))? else { return Ok(Vec::new()) };
+        let mut kinds: std::collections::HashMap<Kind, (i64, i64)> = Default::default();
+        let (mut from, mut piece) = (since, USED_PIECE);
+        while from <= last {
+            let (rows, end, took) = self.db.read(|c| {
+                let began = std::time::Instant::now();
+                // (All of one millisecond goes together.)
+                let end = c.query_row("SELECT at FROM audit WHERE grant_id = ? AND at >= ? ORDER BY at LIMIT 1 OFFSET ?", params![grant, from, piece], |r| r.get::<_, i64>(0)).optional()?;
+                let end = end.map_or(last + 1, |at| at.max(from + 1));
+                let rows: Vec<(Kind, i64, i64)> = c.query(
+                    "SELECT product, action, resource, COUNT(*), MAX(at) FROM audit WHERE grant_id = ? AND at >= ? AND at < ? AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)', 'ask (unusual)') AND approval IS NOT NULL AND status <> 403)) AND product IS NOT NULL AND action IS NOT NULL GROUP BY product, action, resource",
+                    params![grant, from, end],
+                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?)),
+                )?;
+                Ok::<_, Error>((rows, end, began.elapsed()))
+            })?;
+            for (kind, count, at) in rows {
+                let its = kinds.entry(kind).or_insert((0, at));
+                *its = (its.0 + count, its.1.max(at));
+            }
+            if kinds.len() > MOST_KINDS {
+                let mut all: Vec<_> = std::mem::take(&mut kinds).into_iter().collect();
+                all.sort_unstable_by_key(|(_, its)| std::cmp::Reverse(*its));
+                all.truncate(MOST_KINDS / 2);
+                kinds = all.into_iter().collect();
+            }
+            from = end;
+            if from <= last {
+                // About a tenth of a second each, whatever the database is like; and whoever waited gets the connection first.
+                piece = if took < USED_TAKES / 2 { (piece * 2).min(USED_PIECE * 20) } else if took > USED_TAKES * 2 { (piece / 2).max(USED_PIECE / 5) } else { piece };
+                std::thread::sleep((took / 4).clamp(std::time::Duration::from_millis(1), USED_TAKES));
+            }
+        }
+        let mut rows: Vec<_> = kinds.into_iter().map(|((product, action, resource), (count, at))| (product, action, resource, count, at)).collect();
+        rows.sort_unstable_by(|a, b| (b.3, b.4).cmp(&(a.3, a.4)).then_with(|| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2))));
+        rows.truncate(5000);
         Ok(rows
             .into_iter()
             .filter_map(|(product, action, resource, count, last_at)| {

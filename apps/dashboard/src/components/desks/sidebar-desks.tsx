@@ -366,7 +366,7 @@ export function DeskMarks({ top = false }: { top?: boolean }) {
   if (!here) return null;
   if (alone)
     return orgs.status === "ready" ? (
-      <button type="button" onClick={openNewOrg} className={`flex h-8 shrink-0 items-center gap-2.5 rounded-lg px-2 text-[12.5px] text-muted outline-none transition-colors duration-150 hover:bg-fg/[0.035] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset ${top ? "mb-3" : "my-1"}`}>
+      <button type="button" onClick={openNewOrg} className={`sheet-row flex h-8 shrink-0 items-center gap-2.5 rounded-lg px-2 text-[12.5px] text-muted outline-none transition-colors duration-150 hover:bg-fg/[0.035] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset ${top ? "mb-3" : "my-1"}`}>
         <Plus className="mx-[5px] size-4" />
         New organisation
       </button>

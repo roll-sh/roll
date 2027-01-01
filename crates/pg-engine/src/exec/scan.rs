@@ -173,17 +173,23 @@ pub fn encode_table_row_at(row: &[Value], xid: u64, tid: Option<(u32, u16)>) -> 
 
 /// A stored row's bytes with its heap TID replaced (a table rewrite moved it).
 pub fn with_tid(bytes: &[u8], tid: (u32, u16)) -> Result<Vec<u8>> {
-    let (xid, _, rest) = split_header_tid(bytes)?;
-    let ext = crate::storage::toast::has_external(bytes);
     // (Its size at once: the tag, three varints of at most 10 bytes, the rest. Grown push by
     // push it was reallocated twice a row, a COPY's modelled rows stamped with their TIDs.)
-    let mut out = Vec::with_capacity(31 + rest.len());
-    out.push(if ext { ROW_HEADER_TID_EXT } else { ROW_HEADER_TID });
-    crate::storage::sst::put_varint(&mut out, xid);
-    crate::storage::sst::put_varint(&mut out, tid.0 as u64);
-    crate::storage::sst::put_varint(&mut out, tid.1 as u64);
+    let mut out = Vec::with_capacity(31 + bytes.len());
+    let (_, rest) = tid_header(bytes, tid, &mut out)?;
     out.extend_from_slice(rest);
     Ok(out)
+}
+
+/// `with_tid` in two parts: the header with the TID, in `head`, and the encoded values; with the row's xmin.
+pub(crate) fn tid_header<'a>(bytes: &'a [u8], tid: (u32, u16), head: &mut Vec<u8>) -> Result<(u64, &'a [u8])> {
+    let (xid, _, rest) = split_header_tid(bytes)?;
+    head.clear();
+    head.push(if crate::storage::toast::has_external(bytes) { ROW_HEADER_TID_EXT } else { ROW_HEADER_TID });
+    crate::storage::sst::put_varint(head, xid);
+    crate::storage::sst::put_varint(head, tid.0 as u64);
+    crate::storage::sst::put_varint(head, tid.1 as u64);
+    Ok((xid, rest))
 }
 
 /// Number of system columns appended to scans that ask for them.
@@ -2384,6 +2390,161 @@ fn counted_at_init(ix: &Index, quals: &[crate::sql::plan::IndexQual]) -> bool {
         })
 }
 
+/// How many index entries `bitmap_keys` reads at once, with the rows to check them on.
+const ENTRIES_AT_ONCE: usize = 8192;
+
+/// The rows with data keys `keys` as snapshot `sn` sees them, read together to check an index's conditions on (`bitmap_keys`): of
+/// column blocks the columns read alone where they may be; `whole`: with their out-of-line values.
+fn rows_to_check(keys: &[Vec<u8>], sn: &crate::txn::Snap, cols: Option<&[bool]>, need: Option<&[bool]>, whole: bool, ctx: &ExecCtx) -> Result<Vec<Option<bytes::Bytes>>> {
+    match recheck_cols(cols, need, whole, keys) {
+        Some(m) => {
+            RECHECK_COLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.txn.borrow().get_sorted_snap_cols(keys, sn, &m)
+        }
+        None => get_sorted(&ctx.txn.borrow(), keys, sn, whole),
+    }
+}
+
+/// How many leading columns of `cols` (an index's, `entry_columns`) two entries must share for all
+/// those between them to pass `quals` when they both do: each condition a built-in `<`, `<=`, `=`,
+/// `>=` or `>` of one of them with a value of a type in the same order (not a timestamp with a
+/// timestamptz: a clock put back makes theirs another one), which holds for the values between two
+/// it holds for. None when one isn't.
+fn between_pass(cols: &[(usize, crate::types::DataType, bool)], quals: &[crate::sql::plan::IndexQual]) -> Option<usize> {
+    use crate::types::DataType as T;
+    // (The types that compare as one kind of number, or as moments of one kind.)
+    let kind = |t: &T| match t {
+        T::Int2 | T::Int4 | T::Int8 | T::Numeric(_) => 1,
+        T::Date | T::Timestamp(_) => 2,
+        T::Timestamptz(_) => 3,
+        T::Oid => 4,
+        T::Uuid => 5,
+        // (Under one order, by bytes: `entry_columns` takes no other's keys, `cmp_op` knows no other's operator.)
+        T::Text | T::Varchar(_) => 6,
+        _ => 0,
+    };
+    let mut lead = 0;
+    for q in quals {
+        let Expr::Call(def, args, T::Bool) = &q.orig else { return None };
+        let test = crate::sql::func::ops::cmp_op(def.imp)?;
+        let [a, b] = &args[..] else { return None };
+        let (col, with) = match (a, b) {
+            (Expr::Col(i, _), x) | (x, Expr::Col(i, _)) => (*i, x),
+            _ => return None,
+        };
+        let mut fixed = true;
+        with.walk(&mut |e| fixed &= !matches!(e, Expr::Col(..)));
+        if !fixed {
+            return None;
+        }
+        // (Not `<>`.)
+        if kind(&a.ty()) == 0 || kind(&a.ty()) != kind(&b.ty()) || !test(std::cmp::Ordering::Equal) && test(std::cmp::Ordering::Less) && test(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        lead = lead.max(cols.iter().position(|c| c.0 == col)?);
+    }
+    Some(lead)
+}
+
+/// Whether every entry of `batch` passes: its first and last do (`passes`) and share the `lead`
+/// leading columns, so those between them do (`between_pass`).
+fn all_between(
+    batch: &crate::storage::batch::RowBatch,
+    lead: usize,
+    cols: &[(usize, crate::types::DataType, bool)],
+    row: &mut [Value],
+    mut passes: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<bool> {
+    let n = batch.len();
+    if n < 3 {
+        return Ok(false);
+    }
+    let (a, b) = (batch.get(0).0, batch.get(n - 1).0);
+    let Some(to) = entry_into(row, &cols[..lead], a) else { return Ok(false) };
+    Ok(b.get(..to) == Some(&a[..to]) && passes(a)? && passes(b)?)
+}
+
+/// The data keys of the rows whose entries in `ranges` pass `quals`, checked on the entries' own
+/// values `cols` (`entry_columns`), into `out`; into `left` those of entries that don't give theirs.
+fn entry_keys(
+    t: &Table,
+    cols: &[(usize, crate::types::DataType, bool)],
+    quals: &[crate::sql::plan::IndexQual],
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    out: &mut Vec<Vec<u8>>,
+    left: &mut Vec<Vec<u8>>,
+    ctx: &ExecCtx,
+) -> Result<()> {
+    // (One row the entries' values are put in, checked by a kernel; what it leaves to `eval` is
+    // evaluated.)
+    let kernel = super::kernel::compile_bound(&Expr::And(quals.iter().map(|q| q.orig.clone()).collect()), ctx);
+    let lead = between_pass(cols, quals);
+    let mut row = vec![Value::Null; t.columns.len()];
+    let mut batch = crate::storage::batch::RowBatch::default();
+    // (The last decoded entry's values as stored, and whether they pass: the same for the next
+    // entries of them.)
+    let mut last: Option<(Vec<u8>, bool)> = None;
+    // Whether entry `k` passes; None when it doesn't decode.
+    let mut passes = |k: &[u8]| -> Result<Option<bool>> {
+        if let Some((vals, pass)) = &last
+            && k.get(8..8 + vals.len()) == Some(vals.as_slice())
+        {
+            return Ok(Some(*pass));
+        }
+        let Some(to) = entry_into(&mut row, cols, k) else { return Ok(None) };
+        let pass = match kernel.as_ref().and_then(|f| f.passes(&row[..])) {
+            Some(pass) => pass,
+            None => {
+                let mut ok = true;
+                for c in quals {
+                    if !eval_bool(&c.orig, &row, ctx)? {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+        };
+        last = Some((k[8..to].to_vec(), pass));
+        Ok(Some(pass))
+    };
+    let mut ends = vec![Value::Null; t.columns.len()];
+    for (start, end) in ranges {
+        let mut it = {
+            let txn = ctx.txn.borrow();
+            match ctx.snapshot().as_deref() {
+                Some(sn) => txn.scan_snap(start, end, sn),
+                None => txn.scan(start, end),
+            }
+            .raw()
+        };
+        loop {
+            ctx.check()?;
+            batch.clear();
+            it.fill_batch(&mut batch, 1024)?;
+            let n = batch.len();
+            if n == 0 {
+                break;
+            }
+            if let Some(lead) = lead
+                && all_between(&batch, lead, cols, &mut ends, |k| Ok(passes(k)? == Some(true)))?
+            {
+                out.extend((0..n).map(|i| batch.get(i).1.to_vec()));
+                continue;
+            }
+            for i in 0..n {
+                let (k, v) = batch.get(i);
+                match passes(k)? {
+                    Some(true) => out.push(v.to_vec()),
+                    Some(false) => {}
+                    None => left.push(v.to_vec()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The data keys of the rows a bitmap selects, each leaf's index conditions checked on
 /// the row; counted per bitmap node for EXPLAIN ANALYZE.
 fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut Option<KeptRows>, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
@@ -2449,8 +2610,9 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             let tuples = ctx.catalog().relstats.get(&t.oid).map_or(-1.0, |r| r.tuples);
             let dense = secondary && tuples > 0.0 && super::sizing::is_estimated(t.oid, &ctx.sess.db);
             // (Quals reading only index columns whose entries give their values back are
-            // checked on the entries: the rows aren't read here and again by the heap scan.)
-            let ecols = super::sizing::is_estimated(t.oid, &ctx.sess.db).then(|| entry_columns(t, index, bounds, quals, ctx)).flatten();
+            // checked on the entries: the rows aren't read here and again by the heap scan. An
+            // entry the snapshot, or the transaction's own command, sees names a row it sees.)
+            let ecols = entry_columns(t, index, bounds, quals, ctx);
             let mut sorted_keys: Vec<Vec<u8>> = Vec::new();
             // An index not read by its entries (GIN, GiST, SP-GiST, BRIN): the rows its
             // search structure places near the conditions, else every row.
@@ -2489,12 +2651,33 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 Some(super::search::Found::Ranges(rs, own)) => Batches::ranges(rs.clone(), own),
                 None => Batches::ranges(ranges.clone(), &[]),
             });
-            let turns = match (exact, secondary) {
+            // (Read by batches: a skip scan's entries are found one by one, below.)
+            let by_entries = ecols.as_ref().filter(|_| bounds.skip.is_none());
+            if let Some(cols) = by_entries {
+                entry_keys(t, cols, quals, &ranges, &mut out, &mut sorted_keys, ctx)?;
+            }
+            let turns = match (exact || by_entries.is_some(), secondary) {
                 (true, _) => 0,
                 (_, true) => ranges.len(),
                 (_, false) => usize::MAX,
             };
-            for (start, end) in ranges.iter().cycle().take(turns) {
+            // (A modelled table's entries a part at a time: they, their keys and the rows read to check them took ten times what
+            // stays of them. A range of more than one part gives its rows' keys alone (`many`), the rows read after the last range
+            // in their own order, each block once. The rows of a table past the model may be read in another way, which goes by a
+            // range's entries together: `dense`.)
+            let parts = secondary && bounds.skip.is_none() && ctx.snapshot().is_some() && !super::sizing::is_estimated(t.oid, &ctx.sess.db);
+            let mut turn = ranges.iter().cycle().take(turns);
+            let mut rest: Option<(Vec<u8>, &Vec<u8>)> = None;
+            let mut many: Vec<Vec<u8>> = Vec::new();
+            loop {
+                let (start, end, further) = match rest.take() {
+                    Some((a, b)) => (std::borrow::Cow::Owned(a), b, true),
+                    None => match turn.next() {
+                        Some((a, b)) => (std::borrow::Cow::Borrowed(a), b, false),
+                        None => break,
+                    },
+                };
+                let start: &Vec<u8> = &start;
                 let entries: Vec<(Vec<u8>, bytes::Bytes)> = match &mut batches {
                     Some(b) => match b.read(ctx)? {
                         Some(rows) => rows,
@@ -2509,7 +2692,19 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                             Some(sn) => txn.scan_snap(start, end, sn),
                             None => txn.scan(start, end),
                         };
-                        it.collect::<Result<_>>()?
+                        let part = it.take(if parts { ENTRIES_AT_ONCE } else { usize::MAX }).collect::<Result<Vec<_>>>()?;
+                        if parts && part.len() == ENTRIES_AT_ONCE {
+                            let mut next = part[part.len() - 1].0.clone();
+                            next.push(0);
+                            rest = Some((next, end));
+                        }
+                        if further || rest.is_some() {
+                            drop(txn);
+                            ctx.check()?;
+                            many.extend(part.into_iter().map(|(_, v)| v.to_vec()));
+                            continue;
+                        }
+                        part
                     }
                 };
                 if let Some(cols) = &ecols {
@@ -2520,7 +2715,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                     let mut row = vec![Value::Null; t.columns.len()];
                     for (k, v) in entries {
                         ctx.check()?;
-                        if !entry_into(&mut row, cols, &k) {
+                        if entry_into(&mut row, cols, &k).is_none() {
                             left.push((k, v));
                             continue;
                         }
@@ -2557,13 +2752,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 let mut fetched = match ctx.snapshot().as_deref() {
                     Some(sn) if secondary && entries.len() > 1 => {
                         let dkeys: Vec<Vec<u8>> = entries.iter().map(|(_, v)| v.to_vec()).collect();
-                        let rows = match recheck_cols(cols, qneed.as_deref(), values.is_none(), &dkeys) {
-                            Some(m) => {
-                                RECHECK_COLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                ctx.txn.borrow().get_sorted_snap_cols(&dkeys, sn, &m)?
-                            }
-                            None => get_sorted(&ctx.txn.borrow(), &dkeys, sn, values.is_none())?,
-                        };
+                        let rows = rows_to_check(&dkeys, sn, cols, qneed.as_deref(), values.is_none(), ctx)?;
                         Some(dkeys.into_iter().zip(rows))
                     }
                     _ => None,
@@ -2611,6 +2800,37 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                             kr.keep(&dkey, bytes);
                         }
                         out.push(dkey);
+                    }
+                }
+            }
+            if !many.is_empty() {
+                many.sort_unstable();
+                many.dedup();
+                let sn = ctx.snapshot().expect("read in parts under a snapshot");
+                for part in many.chunks_mut(ENTRIES_AT_ONCE) {
+                    let rows = rows_to_check(part, &sn, cols, qneed.as_deref(), values.is_none(), ctx)?;
+                    for (dkey, bytes) in part.iter_mut().zip(rows) {
+                        ctx.check()?;
+                        let (dkey, Some(bytes)) = (std::mem::take(dkey), bytes) else { continue };
+                        let row = qual_row(t, &dkey, &bytes, qneed.as_deref(), &mut values)?;
+                        let mut ok = true;
+                        for c in quals {
+                            if !eval_bool(&c.orig, &row, ctx)? {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Some(kr) = kept.as_mut()
+                                && kr.entries
+                                && !kr.over
+                                && values.is_none()
+                            {
+                                // (A copy: a few rows of each block would keep all of them.)
+                                kr.keep(&dkey, bytes::Bytes::copy_from_slice(&bytes));
+                            }
+                            out.push(dkey);
+                        }
                     }
                 }
             }
@@ -2935,6 +3155,8 @@ fn dense_bitmap_scan(
                 }
                 let kernel = ecols.as_ref().and_then(|_| super::kernel::compile(&Expr::And(quals.iter().map(|q| q.orig.clone()).collect())));
                 let mut row = vec![Value::Null; t.columns.len()];
+                let lead = between_pass(ecols.as_deref().unwrap_or_default(), quals);
+                let mut ends = row.clone();
                 // (The entries' keys a batch at a time. An entry's values are fixed-width
                 // keys: one whose encoded values are the last decoded one's has its verdict,
                 // so the check runs once per distinct value, not per entry.)
@@ -2961,6 +3183,17 @@ fn dense_bitmap_scan(
                             }
                             continue;
                         };
+                        if let (Some(lead), Some(f)) = (lead, &kernel)
+                            && all_between(&batch, lead, cols, &mut ends, |k| {
+                                Ok(entry_into(&mut row, cols, k).is_some() && f.passes(&row[..]) == Some(true))
+                            })?
+                        {
+                            n += batch.len() as i64;
+                            for i in 0..batch.len() {
+                                keep_key(keys, batch.get(i).1);
+                            }
+                            continue;
+                        }
                         for i in 0..batch.len() {
                             let k = batch.get(i).0;
                             if let Some((vals, pass)) = &last
@@ -2972,22 +3205,14 @@ fn dense_bitmap_scan(
                                 }
                                 continue;
                             }
-                            let mut pos = 8;
-                            let decoded = cols.iter().all(|(col, ty, desc)| {
-                                match crate::storage::keys::decode_index_value(k, &mut pos, ty, *desc) {
-                                    Some(v) => {
-                                        row[*col] = v;
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            });
+                            let to = entry_into(&mut row, cols, k);
+                            let decoded = to.is_some();
                             let pass = match kernel.as_ref().filter(|_| decoded).and_then(|f| f.passes(&row[..])) {
                                 Some(pass) => pass,
                                 None if exact => return Ok(None),
                                 None => !decoded || quals.iter().all(|c| eval_bool(&c.orig, &row, ctx).unwrap_or(true)),
                             };
-                            last = decoded.then(|| (k[8..pos].to_vec(), pass));
+                            last = to.map(|to| (k[8..to].to_vec(), pass));
                             n += i64::from(pass);
                             if pass {
                                 keep_key(keys, batch.get(i).1);
@@ -3359,18 +3584,16 @@ fn bitmap_order(s: &ScanPlan, mut keys: Vec<Vec<u8>>, ctx: &ExecCtx) -> Vec<Vec<
     // looking each one's TID up is for EXPLAIN ANALYZE's pages.)
     let in_order = !ctx.instrumented() && super::sizing::heap_in_key_order(&s.table, ctx);
     if !in_order && let Some(locs) = super::sizing::row_roots(&s.table, &keys, ctx) {
-        let mut pairs: Vec<(Option<(u32, u16)>, Vec<u8>)> = locs.into_iter().zip(keys).collect();
-        pairs.sort_by(|a, b| match (a.0, b.0) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.1.cmp(&b.1),
-        });
-        let mut pages: Vec<u32> = pairs.iter().filter_map(|p| p.0.map(|t| t.0)).collect();
-        pages.dedup();
-        let n = pages.len() as u64;
-        ctx.count(s as *const ScanPlan as usize, |st| st.pages += n);
-        keys = pairs.into_iter().map(|p| p.1).collect();
+        // (By their TIDs, the keys the model doesn't place last, by themselves.)
+        let mut order = super::placed::by_tid(&locs);
+        let placed = order.partition_point(|&i| locs[i as usize].is_some());
+        order[placed..].sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));
+        if ctx.instrumented() {
+            let page = |&i: &u32| locs[i as usize].map(|t| t.0);
+            let n = order[..placed].chunk_by(|a, b| page(a) == page(b)).count() as u64;
+            ctx.count(s as *const ScanPlan as usize, |st| st.pages += n);
+        }
+        keys = order.iter().map(|&i| std::mem::take(&mut keys[i as usize])).collect();
     }
     keys
 }
@@ -3472,6 +3695,8 @@ enum Probe {
 enum StoreIter {
     Fwd(Box<TxnScan>),
     Rev(Box<crate::txn::TxnRevScan>),
+    /// A range's rows, read, in heap order (`ScanNode::place_rows`).
+    Placed(super::placed::PlacedFill),
 }
 
 impl Iterator for StoreIter {
@@ -3481,9 +3706,21 @@ impl Iterator for StoreIter {
         match self {
             StoreIter::Fwd(i) => i.next(),
             StoreIter::Rev(i) => i.next(),
+            StoreIter::Placed(i) => i.next().map(Ok),
         }
     }
 }
+
+/// Rows out of heap order a page, on average, that a parallel scan's chunks read by key at most
+/// (`parscan::DisplacedFill`): one costs about as much as thirty rows put in order (`placed`).
+const DISPLACED_A_PAGE: usize = 2;
+
+/// The pages of a table whose rows a scan on its own thread holds to put them in heap order, at
+/// most (16 MB): of a bigger one only the rows out of place are held (`next_heap_ordered`).
+const PLACED_PAGES: u32 = 2048;
+
+/// Scans whose rows `ScanNode::place_rows` put in heap order (tests).
+pub static HEAP_ORDER_PLACED: crate::counter::Counter = crate::counter::Counter::new();
 
 /// What a scan's rows count in the cumulative statistics (`pgstat`).
 enum StatTarget {
@@ -3943,7 +4180,8 @@ pub static HEAP_ORDER_KEPT: crate::counter::Counter = crate::counter::Counter::n
 
 /// The index columns (table column, type, direction) a bitmap's quals can be checked on
 /// from the index entries alone: a btree's plain columns of the types `index_only_columns`
-/// reads back, under its conditions, with quals reading nothing else.
+/// reads back, under its conditions, with quals reading nothing else. A numeric's key gives
+/// its value back without its display scale: only for quals that compare it (`compares`).
 fn entry_columns(
     t: &Table,
     ix: &crate::catalog::Index,
@@ -3956,7 +4194,7 @@ fn entry_columns(
     if !reads_entries(ix)
         || ix.method != "btree"
         || !ix.include.is_empty()
-        || b.colls.iter().any(Option::is_some)
+        || b.colls.iter().flatten().any(|k| !k.trims_only())
         || super::sizing::tracked(t.oid)
         || predicate_locked(t, ctx)
     {
@@ -3965,19 +4203,24 @@ fn entry_columns(
     let cols: Vec<_> = ix
         .columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(j, c)| {
             let IndexKey::Column(i) = c.key else { return None };
             let ty = t.columns.get(i)?.ty.clone();
+            if matches!(ty, T::Bpchar(m) if m < 5) && b.colls.get(j).is_some_and(Option::is_some) {
+                return None;
+            }
             matches!(
                 ty,
                 T::Bool | T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Date | T::Timestamp(_) | T::Timestamptz(_) | T::Uuid
+                    | T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name | T::Numeric(_)
             )
             .then_some((i, ty, c.desc))
         })
         .collect::<Option<_>>()?;
     let mut read = Vec::new();
     for q in quals {
-        if !super::need::mark(&q.orig, &mut read) {
+        if !super::need::mark(&q.orig, &mut read) || !compares(t, &q.orig) {
             return None;
         }
     }
@@ -3985,19 +4228,38 @@ fn entry_columns(
     ok.then_some(cols)
 }
 
+/// Whether condition `e` of a bitmap reads `t`'s numeric columns only to compare them, which
+/// their display scale has no say in.
+fn compares(t: &Table, e: &Expr) -> bool {
+    let numeric = |e: &Expr| matches!(e, Expr::Col(i, _) if matches!(t.columns.get(*i).map(|c| &c.ty), Some(crate::types::DataType::Numeric(_))));
+    let free = |e: &Expr| {
+        let mut free = true;
+        e.walk(&mut |x| free &= !numeric(x));
+        free
+    };
+    let side = |e: &Expr| numeric(e) || free(e);
+    match e {
+        Expr::Call(def, args, _) if crate::sql::func::ops::cmp_op(def.imp).is_some() => args.iter().all(side),
+        Expr::ArrayOp { left, right, op, .. } if crate::sql::func::ops::cmp_op(op.imp).is_some() => side(left) && side(right),
+        Expr::InList(x, list, _) => side(x) && list.iter().all(|(item, eq)| side(item) && crate::sql::func::ops::cmp_op(eq.imp).is_some()),
+        Expr::IsNull(x, _) => side(x),
+        e => free(e),
+    }
+}
+
 /// The values of index entry `entry` (`entry_columns`) put in their columns of `row` (a
 /// row of the table's width; its other columns left as they are, NULL where nothing else
-/// is put); false when one doesn't decode.
-fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)], entry: &[u8]) -> bool {
+/// is put); where they end in it, None when one doesn't decode.
+fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)], entry: &[u8]) -> Option<usize> {
     // (Past the table and index ids.)
     let mut pos = 8;
     for (col, ty, desc) in cols {
-        match crate::storage::keys::decode_index_value(entry, &mut pos, ty, *desc) {
-            Some(v) => row[*col] = v,
-            None => return false,
-        }
+        row[*col] = match ty {
+            crate::types::DataType::Numeric(_) => crate::storage::keys::decode_numeric_key(entry, &mut pos, *desc)?,
+            ty => crate::storage::keys::decode_index_value(entry, &mut pos, ty, *desc)?,
+        };
     }
-    true
+    Some(pos)
 }
 
 /// An index-only scan whose rows can come from the index entries alone: a btree's over
@@ -5957,6 +6219,13 @@ impl ScanNode {
                     }
                     self.rb_max = (self.rb_max * 2).min(RB_MAX as u32);
                 }
+                Some(StoreIter::Placed(p)) => {
+                    crate::storage::batch::FillRows::fill(p, &mut self.rb, RB_MAX)?;
+                    if self.rb.is_empty() {
+                        self.iter = None;
+                        continue;
+                    }
+                }
                 _ => {
                     if let Some(r) = self.iter_next(ctx) {
                         let (k, v) = r?;
@@ -6098,6 +6367,32 @@ impl ScanNode {
         self.rb_max = RB_MIN as u32;
     }
 
+    /// The scan's rows read from its start, then to come in heap order from where they were
+    /// read (`placed`), as those of a table stored in it do. False: one has no TID.
+    fn place_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        // (Its ranges as stored, one after another.)
+        let rows = super::placed::Rows::read(|b, max| {
+            ctx.check()?;
+            let had = b.len();
+            while b.len() == had && (self.iter.is_some() || self.open_range(ctx)?) {
+                if let Some(StoreIter::Fwd(it)) = &mut self.iter {
+                    it.fill_batch(b, max)?;
+                }
+                if b.len() == had {
+                    self.spare = self.iter.take();
+                }
+            }
+            Ok(())
+        })?;
+        let tids: Vec<_> = rows.iter().map(|(_, v)| stored_tid(v)).collect();
+        if tids.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+        HEAP_ORDER_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.iter = super::placed::PlacedFill::split(rows, super::placed::by_tid(&tids), 1).pop().map(StoreIter::Placed);
+        Ok(true)
+    }
+
     /// `next_raw_ref` for a sequential scan of a modelled heap whose rows aren't stored in
     /// heap order: rows streamed in heap order (`heaporder`), none of them held but the
     /// displaced ones. None when the scan can't (no statement snapshot to read the range
@@ -6192,6 +6487,17 @@ impl ScanNode {
                                     self.spare = None;
                                     self.hstream = Some(Box::new(Stream::Tids(Vec::new())));
                                     continue 'stream;
+                                } else if est.is_none() && self.nblocks.is_some_and(|n| n <= PLACED_PAGES) {
+                                    // (More rows than are held so, of a table not big: all of
+                                    // them held as the store gave them.)
+                                    self.hstream = None;
+                                    self.restart();
+                                    if !self.place_rows(ctx)? {
+                                        self.restart();
+                                        return Ok(None);
+                                    }
+                                    self.in_order = Some(true);
+                                    return self.next_raw_inner(ctx).map(Some);
                                 } else {
                                     hold = false;
                                     held = Vec::new();
@@ -7641,8 +7947,16 @@ impl ScanNode {
             }
             // (Rows nothing reads in order come as stored: no page is pruned as the scan
             // reaches it.)
-            reordered = !computed.any_order && !super::sizing::heap_scan_splits(&p.table, p.sys, ctx);
-            self.in_order = Some(!reordered);
+            // (Nor for an aggregation that shows no order of its rows: exact aggregates of plain
+            // columns, under comparisons that can't raise: which row's error comes first would
+            // show it. `in_order` says how they are: the serial path goes by it when this one
+            // declines below.)
+            let splits = super::sizing::heap_scan_splits(&p.table, p.sys, ctx);
+            let shows_none = stages.is_empty()
+                && spec.as_ref().is_some_and(|s| s.shows_no_order())
+                && p.filter.as_ref().is_none_or(|_| filter.as_ref().is_some_and(super::kernel::StoredCmps::exact_covers));
+            reordered = !splits && !computed.any_order && !shows_none;
+            self.in_order = Some(splits);
         } else {
             // A table too big to model whose rows went in out of key order, every one placed
             // (`EstOrder::Placed`): a scan whose rows' order is seen reads them in heap order,
@@ -7699,12 +8013,14 @@ impl ScanNode {
         // A modelled heap stored in heap order under 8 MB of pages (min_parallel_table_
         // scan_size's default, as for PostgreSQL's parallel scans) runs the workers' way of
         // reading rows on this thread (`ParScan::start_inline`): cheaper per row than the
-        // serial path's, and threads wouldn't pay; a reordered one too when its displaced rows
-        // are known (else it stays serial). So does any aggregating scan with workers off
+        // serial path's, and threads wouldn't pay; a reordered one too. So does any aggregating
+        // scan with workers off
         // (`serial`), modelled or not.
-        // (A sparse bitmap's few rows by key: threads wouldn't pay.)
+        // (A sparse bitmap's few rows by key: threads wouldn't pay. Nor for the pages from a denser
+        // one's first row to its last, the only ones read, where they are few.)
         let picked = if computed.any_order { self.sparse_keys(ctx) } else { None };
-        let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES) || picked.as_ref().is_some_and(|k| k.len() < SPARSE_WORKERS_KEYS);
+        let reach = if reordered || est_ordered { 1.0 } else { self.bitmap_reach(ctx).map_or(1.0, |r| r.1) };
+        let inline = serial || rows_only || self.nblocks.is_some_and(|n| f64::from(n) * reach < f64::from(INLINE_MAX_PAGES)) || picked.as_ref().is_some_and(|k| k.len() < SPARSE_WORKERS_KEYS);
         // (Decided over the range's size before the scan begins: one that declines here may
         // never be read.)
         let table_rows = index_prefix(self.plan.table.oid, 0);
@@ -7717,8 +8033,8 @@ impl ScanNode {
         // (A heap whose rows only inserts put out of key order, as a COPY puts some in an
         // earlier page's free space: the model names them, and the chunks read keys with those
         // rows moved to their places in heap order (`DisplacedFill`). Else the rows are read
-        // here and sorted by TID: only for the work above it (joins' probes and lookups,
-        // aggregation), and not inline.)
+        // here and put in order by TID (`placed`): so too where the rows out of place are many,
+        // each being read by its key. Not under a bitmap's keys.)
         // With only a filter above, the chunks cost less than the serial path, which reads the
         // rows twice (their TIDs, then in heap order) and makes each the filter can't decide
         // over its stored values: not where it decides every row so (`StoredCmps`), its
@@ -7730,7 +8046,8 @@ impl ScanNode {
             return Ok(None);
         }
         let displaced = if reordered {
-            super::sizing::displaced_inserts(&p.table, ctx)
+            let many = self.nblocks.map_or(0, |n| n as usize * DISPLACED_A_PAGE);
+            super::sizing::displaced_inserts(&p.table, if self.keyset.is_some() { usize::MAX } else { many }, ctx)
         } else if est_ordered {
             // (The estimate's places: the rows outside their longest rising run listed as a
             // modelled heap's displaced inserts are, the chunks below reading the rest as
@@ -7758,7 +8075,9 @@ impl ScanNode {
             None
         };
         let listed = reordered && displaced.is_none();
-        if listed && (inline || filtering || self.keyset.is_some()) {
+        // (Nor every row of a big table held for a filter's or this thread's own reading: the
+        // serial path streams it.)
+        if listed && (self.keyset.is_some() || (filtering || inline) && self.nblocks.is_none_or(|n| n > PLACED_PAGES)) {
             return Ok(None);
         }
         let txn = ctx.txn.borrow();
@@ -7777,24 +8096,28 @@ impl ScanNode {
                 .map(|i| super::parscan::fill_source(super::parscan::IndexChunk::keyed(keys.clone(), i..(i + per).min(keys.len()), fetch.clone()), false))
                 .collect()
         } else if listed {
-            let mut rows = Vec::new();
-            for r in txn.scan_snap(&start, &end, &snap) {
-                rows.push(r?);
-            }
+            let mut scan = txn.scan_snap(&start, &end, &snap);
             drop(txn);
-            heap_order(&p.table, &mut rows, false, ctx);
-            let per = rows.len().div_ceil(ParScan::chunks(workers)).max(1);
-            let mut it = rows.into_iter();
-            let mut out = Vec::new();
-            loop {
-                let c: Vec<_> = it.by_ref().take(per).collect();
-                if c.is_empty() {
-                    break;
-                }
-                out.push(super::parscan::Source::Fill(Box::new(super::parscan::ListFill(c.into_iter()))));
-            }
-            out
+            let rows = super::placed::Rows::read(|b, max| {
+                ctx.check()?;
+                scan.fill_batch(b, max)
+            })?;
+            // (The heap's model gone meanwhile: as stored, as `heap_order` leaves them.)
+            let order = match super::sizing::row_tids_of(&p.table, rows.iter(), ctx) {
+                Some(tids) => super::placed::by_tid(&tids),
+                None => (0..rows.len() as u32).collect(),
+            };
+            super::placed::PlacedFill::split(rows, order, if inline { INLINE_CHUNKS } else { ParScan::chunks(workers) })
+                .into_iter()
+                .map(|f| super::parscan::Source::Fill(Box::new(f)))
+                .collect()
         } else {
+            // (A bitmap's rows as stored: from its first key to its last. An UPDATE's rows moved to
+            // their places in heap order need the rows they come before.)
+            let (start, end) = match self.keyset.as_deref().filter(|_| displaced.is_none()).and_then(super::parscan::KeySet::reach) {
+                Some((first, last)) => (start.max(first), end.min(last)),
+                None => (start, end),
+            };
             let lo = txn.scan_snap(&start, &end, &snap).raw().next().transpose()?.map(|(k, _)| k);
             let hi = txn.scan_rev(&start, &end, Some(&*snap)).next().transpose()?.map(|(k, _)| k);
             let (Some(lo), Some(hi)) = (lo, hi) else {
@@ -7845,9 +8168,7 @@ impl ScanNode {
                         })
                         .collect();
                     let (lo, hi) = (bounds[0].clone(), bounds[bounds.len() - 1].clone());
-                    // (A row the snapshot doesn't see isn't listed at all: the source doesn't
-                    // read it either, so every key passed over is a row the chunk's source
-                    // counts, `DisplacedFill::fill_count`.)
+                    // (A row the snapshot doesn't see isn't listed at all: the source doesn't read it either.)
                     for (key, at, anchor) in d.iter().filter(|(k, ..)| *k >= lo && *k < hi).cloned() {
                         let s = txn.scan_snap(&key, &prefix_end(&key), &snap);
                         let row = if toast.is_some() { s.raw() } else { s }.next().transpose()?;
@@ -8180,12 +8501,21 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
-    /// The keys of an exact bitmap under 1/32 of its table's rows (`dense_bitmap_scan`):
-    /// fetched by key, where a denser one's rows are picked out of a scan of the table.
+    /// The keys of an exact bitmap under 1/32 of the rows from its first to its last
+    /// (`bitmap_reach`; `dense_bitmap_scan`): fetched by key, where a denser one's rows are
+    /// picked out of a scan of those.
     fn sparse_keys(&self, ctx: &ExecCtx) -> Option<Arc<[Vec<u8>]>> {
         let k = self.keyset.as_ref()?;
+        ((k.len() as f64) * 32.0 < self.bitmap_reach(ctx)?.0).then(|| k.data_keys().into())
+    }
+
+    /// The rows from a bitmap's first key to its last, all of the table's where that isn't known, and
+    /// the part of the table they are.
+    fn bitmap_reach(&self, ctx: &ExecCtx) -> Option<(f64, f64)> {
+        let k = self.keyset.as_ref()?;
         let tuples = ctx.catalog().relstats.get(&self.plan.table.oid).map_or(-1.0, |r| r.tuples);
-        ((k.len() as f64) * 32.0 < tuples).then(|| k.data_keys().into())
+        let rows = k.span().map_or(tuples, |n| tuples.min(n as f64));
+        (tuples > 0.0).then_some((rows, rows / tuples))
     }
 
     /// Both a whole prefix join and an exact aggregate can consume
@@ -8247,12 +8577,15 @@ impl ScanNode {
             return Ok(None);
         }
         // Plain arguments or a single arithmetic operation on two bounded
-        // numerics. Leave checked integer sums and fallible expressions serial.
+        // numerics. Leave integer sums that might leave an int8 and fallible expressions
+        // serial: no sum of int2s or int4s does over the rows of a modelled heap.
+        let small = |i: &usize| matches!(s.table.columns.get(*i).map(|c| &c.ty), Some(crate::types::DataType::Int2 | crate::types::DataType::Int4));
         let bounded = |k: &K| matches!(k, K::Col(i) if matches!(s.table.columns.get(*i).map(|c| &c.ty),
             Some(crate::types::DataType::Numeric(m)) if *m >= 0));
         if aggregate && !groups && let Some(spec) = spec
             && !spec.aggs.iter().all(|(arg, _, state)| match arg {
-                None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
+                None => !matches!(state, Partial::SumInt(_)),
+                Some(K::Col(i)) => !matches!(state, Partial::SumInt(_)) || small(i),
                 Some(K::Num { args, .. }) => args.iter().all(bounded),
                 _ => false,
             }) {
