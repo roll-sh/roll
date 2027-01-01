@@ -79,7 +79,7 @@ impl Engine for Told {
                 let rows = self.rows.iter().find(|(part, _)| s.sql.contains(part)).ok_or_else(|| refused(format!("nothing told for {}", s.sql), 1146, "42S02", n))?;
                 results.push(Rows { rows: rows.1.clone(), ..Default::default() });
             }
-            Ok((Answer { results, ms: 0.0 }, room))
+            Ok((Answer { results, ms: 0.0, changed_nothing: false }, room))
         })
     }
     fn users_changed<'a>(&'a self, _: &'a str) -> Fut<'a, ()> {
