@@ -191,6 +191,86 @@ t2 | 2026-01-02
 > DROP FUNCTION a364_fire()
 -- DROP FUNCTION
 
+> SET DateStyle = 'ISO, MDY'
+-- SET
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> PREPARE a364_path(int) AS SELECT '2/1/2026'::date - date '2026-01-01' + $1
+-- PREPARE
+
+> EXECUTE a364_path(0)
+?column?:int4
+31
+-- SELECT 1
+
+> SET DateStyle = 'ISO, DMY'
+-- SET
+
+> SET search_path = public
+-- SET
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> EXECUTE a364_path(0)
+?column?:int4
+31
+-- SELECT 1
+
+> SET search_path = public, public, a364_nosuch
+-- SET
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> EXECUTE a364_path(0)
+?column?:int4
+31
+-- SELECT 1
+
+> SET search_path = pg_catalog, public
+-- SET
+
+> SELECT public.a364_say()
+a364_say:text
+1
+-- SELECT 1
+
+> EXECUTE a364_path(0)
+?column?:int4
+1
+-- SELECT 1
+
+> SET DateStyle = 'ISO, MDY'
+-- SET
+
+> SET search_path = a364_a, public
+-- SET
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> EXECUTE a364_path(0)
+?column?:int4
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> DEALLOCATE a364_path
+-- DEALLOCATE
+
 > SET DateStyle = 'ISO, DMY'
 -- SET
 

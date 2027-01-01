@@ -38,8 +38,8 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static PLANS: RefCell<HashMap<String, Rc<Compiled>>> = RefCell::new(HashMap::new());
     /// `Interp::compile_generic`'s plans of functions' expressions: by (database instance,
-    /// function, expression), with their `plan_fingerprint`.
-    static FN_PLANS: RefCell<HashMap<(u64, u32, usize), (u64, Rc<Compiled>)>> = RefCell::new(HashMap::new());
+    /// function, a trigger's table, expression), with their `plan_fingerprint`.
+    static FN_PLANS: RefCell<HashMap<(u64, u32, u32, usize), (u64, Rc<Compiled>)>> = RefCell::new(HashMap::new());
 }
 
 /// DISCARD PLANS and ALL: this session's functions plan what they run again, their literals read by the settings of then.
@@ -3117,7 +3117,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let fp = self.plan_fingerprint(e.id, stmt, targets);
         // (A function's expressions by its oid across calls: its body and options are the
         // catalog version's, which the fingerprint has. A DO block's for its run.)
-        let shared = (self.fn_oid != 0).then(|| (self.cx().sess.db.instance, self.fn_oid, e.id));
+        let shared = (self.fn_oid != 0).then(|| (self.cx().sess.db.instance, self.fn_oid, self.fired_on, e.id));
         // (Nor while the statement's snapshot doesn't read every index: a plan kept from one
         // that does would read nothing through an index this one can't, and one made now
         // would leave an index out where later snapshots can use it. Plans here are the
@@ -3319,7 +3319,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             cx.catalog().version.hash(&mut h);
-            cx.search_path.hash(&mut h);
+            // (The schemas: `"$user", public` is `public` to whoever has none.)
+            cx.catalog().path_identity(&cx.search_path).hash(&mut h);
             h.finish()
         };
         let literals = self.with_plans(id, |p| p.literals.clone()).filter(|(a, _)| *a == analyzed).map(|(_, f)| f);
