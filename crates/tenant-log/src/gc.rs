@@ -159,6 +159,7 @@ impl Book {
     }
 
     /// When a pass has something to do that it hasn't now.
+    /// (Not for what is `doomed`: what storage refuses to delete waits for a pass that has another reason, and isn't one every time.)
     fn next(&self, now: i64, quarantine: i64) -> Option<i64> {
         let look = self.look.values().map(|l| l.0);
         let dropped = self.dropped.values().flat_map(|k| k.values()).map(|at| at + quarantine);
