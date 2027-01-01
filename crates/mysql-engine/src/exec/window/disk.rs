@@ -1,13 +1,13 @@
 //! A partition that is on disk. It is gone through from its first row to its last, and what a function looks at beside the row it is
 //! at is read by one that goes ahead or stays behind ([`Walk`]). So nothing of it is in memory but what an aggregate has made of its frame
-//! so far, and the rows of a frame whose start moves: such an aggregate begins again with each.
+//! so far, and the rows of a frame whose start moves, where a row that leaves can't be taken off again: such an aggregate begins again with each.
 
 use super::super::aggregate::Collected;
 use super::super::sort::compare;
 use super::super::spill::{CHUNK, Kept, List, Reader, failed};
 use super::super::work::{Charge, row_size};
 use super::super::{Cx, stored};
-use super::{default, from_row, is_reached, known, number, source};
+use super::{default, from_row, goes_on_from, is_reached, known, number, source};
 use crate::plan::{Aggregate, By, Edge, Frame, Order, Window, WindowFunction, WindowKind};
 use mysql_types::agg::Window as Ranking;
 use mysql_types::{Env, Result, Row, Value};
@@ -75,12 +75,53 @@ impl Seeks {
     }
 }
 
-/// An aggregate, and what it has made of a frame.
+/// Aggregates that go on from frame to frame, all over the same: a row that comes is read once for them, and once more when it leaves.
+struct Sums<'a> {
+    of: Range<usize>,
+    /// Each with where its arguments are.
+    each: Vec<(&'a Aggregate, Range<usize>, Collected, Charge)>,
+    comes: Walk,
+    leaves: Walk,
+}
+
+impl Sums<'_> {
+    async fn goes_to(&mut self, frame: &Range<usize>, cx: &mut Cx<'_>) -> Result<()> {
+        if self.each.is_empty() {
+            return Ok(());
+        }
+        cx.turn().await?;
+        let mut goes_on = self.each.iter().all(|(a, ..)| goes_on_from(&self.of, frame, &a.func.as_ref().expect("a function").0));
+        while goes_on && self.of.start < frame.start {
+            let gone = self.leaves.to(self.of.start, cx).await?;
+            for (a, args, made, _) in &mut self.each {
+                goes_on = goes_on && made.take_off(a, &gone[args.clone()], cx.env)?;
+            }
+            self.of.start += 1;
+        }
+        if !goes_on {
+            for (a, _, made, charge) in &mut self.each {
+                *made = Collected::new(a);
+                charge.clear();
+            }
+            self.of = frame.start..frame.start;
+        }
+        for at in self.of.end..frame.end {
+            let row = self.comes.to(at, cx).await?;
+            for (a, args, made, charge) in &mut self.each {
+                made.feed(a, &row[args.clone()], cx.env, charge)?;
+            }
+        }
+        self.of = frame.clone();
+        Ok(())
+    }
+}
+
+/// An aggregate that begins again with each frame, and what it has made of one.
 struct Running {
     made: Collected,
     of: Range<usize>,
     charge: Charge,
-    /// The arguments of the rows from `first` on, for one whose frames begin elsewhere each time.
+    /// The arguments of the rows from `first` on.
     rows: VecDeque<Row>,
     first: usize,
     held: Charge,
@@ -93,6 +134,7 @@ struct Framed<'a> {
     slot: usize,
     edges: [Seeks; 2],
     of: Range<usize>,
+    sums: Sums<'a>,
 }
 
 struct Function<'a> {
@@ -103,6 +145,8 @@ struct Function<'a> {
     frame: Option<usize>,
     /// Reads the rows of its frame, or the one its value is from.
     reads: Walk,
+    /// Where what it makes of its frame is: that frame, and which of its sums.
+    sum: Option<(usize, usize)>,
     running: Option<Running>,
 }
 
@@ -132,12 +176,16 @@ impl Framed<'_> {
             };
         }
         self.of = found[0].min(found[1])..found[1];
-        Ok(())
+        self.sums.goes_to(&self.of, cx).await
     }
 }
 
 impl Function<'_> {
     async fn value(&mut self, now: &Now<'_>, frames: &[Framed<'_>], cx: &mut Cx<'_>) -> Result<Value> {
+        if let Some((frame, sum)) = self.sum {
+            let (a, _, made, _) = &frames[frame].sums.each[sum];
+            return made.so_far(a, cx.env);
+        }
         let (f, args, len) = (self.f, &now.row[self.args.clone()], self.reads.all.len());
         let frame = self.frame.map_or(0..len, |n| frames[n].of.clone());
         let (w, exprs, ty) = match &f.kind {
@@ -165,32 +213,25 @@ impl Function<'_> {
             r.charge.clear();
         }
         cx.turn().await?;
-        if matches!(self.f.frame.start, Edge::Unbounded) {
-            for at in r.of.end..frame.end {
-                let row = self.reads.to(at, cx).await?;
-                r.made.feed(a, &row[self.args.clone()], cx.env, &mut r.charge)?;
-            }
-        } else {
-            if frame.start < r.first {
-                r.rows.clear();
-                r.held.clear();
-                r.first = frame.start;
-            }
-            while r.first < frame.start && let Some(gone) = r.rows.pop_front() {
-                r.held.give(row_size(&gone));
-                r.first += 1;
-            }
-            if r.rows.is_empty() {
-                r.first = frame.start;
-            }
-            while r.first + r.rows.len() < frame.end {
-                let mut row = self.reads.to(r.first + r.rows.len(), cx).await?[self.args.clone()].to_vec();
-                r.held.keep(&mut row)?;
-                r.rows.push_back(row);
-            }
-            for row in r.rows.range(r.of.end - r.first..frame.end - r.first) {
-                r.made.feed(a, row, cx.env, &mut r.charge)?;
-            }
+        if frame.start < r.first {
+            r.rows.clear();
+            r.held.clear();
+            r.first = frame.start;
+        }
+        while r.first < frame.start && let Some(gone) = r.rows.pop_front() {
+            r.held.give(row_size(&gone));
+            r.first += 1;
+        }
+        if r.rows.is_empty() {
+            r.first = frame.start;
+        }
+        while r.first + r.rows.len() < frame.end {
+            let mut row = self.reads.to(r.first + r.rows.len(), cx).await?[self.args.clone()].to_vec();
+            r.held.keep(&mut row)?;
+            r.rows.push_back(row);
+        }
+        for row in r.rows.range(r.of.end - r.first..frame.end - r.first) {
+            r.made.feed(a, row, cx.env, &mut r.charge)?;
         }
         r.of = frame;
         r.made.so_far(a, cx.env)
@@ -220,10 +261,19 @@ pub async fn give(all: Arc<Kept>, w: &Window, width: usize, out: &mut List, cx: 
         };
         let frame = asks.then(|| frames.iter().position(|known| *known.f == f.frame).unwrap_or_else(|| {
             let seeks = || Seeks { walk: Walk::new(&all), at: 0, before: Value::Null };
-            frames.push(Framed { f: &f.frame, slot: args.end, edges: [seeks(), seeks()], of: 0..0 });
+            let sums = Sums { of: 0..0, each: vec![], comes: Walk::new(&all), leaves: Walk::new(&all) };
+            frames.push(Framed { f: &f.frame, slot: args.end, edges: [seeks(), seeks()], of: 0..0, sums });
             frames.len() - 1
         }));
-        Function { f, args, frame, reads: Walk::new(&all), running: None }
+        let mut sum = None;
+        if let (WindowKind::Aggregate(a), Some(n)) = (&f.kind, frame)
+            && (matches!(f.frame.start, Edge::Unbounded) || a.func.as_ref().is_some_and(|f| f.0.gives_back()))
+        {
+            let each = &mut frames[n].sums.each;
+            each.push((a, args.clone(), Collected::new(a), cx.charge()));
+            sum = Some((n, each.len() - 1));
+        }
+        Function { f, args, frame, sum, reads: Walk::new(&all), running: None }
     }).collect();
     let (mut rows, mut ahead, len) = (Reader::new(all.clone()), Walk::new(&all), all.len());
     let ask = w.functions.iter().any(asks_for_peers);

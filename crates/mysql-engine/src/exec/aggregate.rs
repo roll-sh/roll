@@ -308,7 +308,7 @@ fn place(v: &Value) -> usize {
 }
 
 /// What a row takes here, in steps of some nanoseconds.
-const ROW: usize = 64;
+pub const ROW: usize = 64;
 
 /// The next row of a group. `counted`: for its text's buffer, which grows with that.
 fn add(state: &mut State, counted: &mut usize, f: &mysql_types::agg::Aggregate, args: &[Value], env: &mut Env, charge: &mut Charge) -> Result<()> {
@@ -408,6 +408,13 @@ impl Collected {
             (Some(state), Some(f)) => state.finish(&f.0, env),
             _ => Ok(self.first.clone().unwrap_or(Value::Null)),
         }
+    }
+
+    /// [`State::take_off`] of a row that was fed.
+    pub fn take_off(&mut self, a: &Aggregate, args: &[Value], env: &mut Env) -> Result<bool> {
+        env.work.step(ROW)?;
+        let (Some(state), Some(f)) = (&mut self.state, &a.func) else { return Ok(false) };
+        state.take_off(&f.0, args, env)
     }
 
     pub fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, charge: &mut Charge) -> Result<()> {
