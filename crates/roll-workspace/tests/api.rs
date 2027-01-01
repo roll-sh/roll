@@ -1879,9 +1879,11 @@ async fn a_well_known_name_takes_a_record_at_its_domain() {
     assert_eq!(make(ann).await.0, StatusCode::CREATED);
 }
 
+type Told = Vec<(String, roll_workspace::unused::NameNews)>;
+
 /// What a test says is in an org, and what its owners were told.
 #[derive(Default)]
-struct Uses(std::sync::Mutex<(std::collections::HashSet<String>, Vec<(String, roll_workspace::unused::NameNews)>)>);
+struct Uses(std::sync::Mutex<(std::collections::HashSet<String>, Told)>);
 
 impl roll_workspace::unused::OrgUse for Uses {
     fn in_use(&self, id: &str, _: Option<&str>) -> Result<bool, String> {
