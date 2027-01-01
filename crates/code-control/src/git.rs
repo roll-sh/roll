@@ -108,14 +108,20 @@ pub struct GitAdapter {
     packs: code_sql::Turns,
 }
 
+/// Told of new changesets before they're stored.
+pub(crate) type Before = Box<dyn Fn(&[ChangesetId]) -> anyhow::Result<()> + Send + Sync>;
+
 /// [`code_store::Store::import_git`] on a thread of its own, with what the objects are counted in.
 pub(crate) async fn import(
-    store: &Arc<code_store::Store>, repo: &str, objects: Vec<(Kind, Bytes)>, counted: code_git::Counted,
+    store: &Arc<code_store::Store>, repo: &str, objects: Vec<(Kind, Bytes)>, counted: code_git::Counted, before: Option<Before>,
 ) -> anyhow::Result<code_store::ImportReport> {
     let (store, repo) = (store.clone(), repo.to_string());
     let imported = code_git::server::aside(async move {
         let _counted = counted;
-        store.import_git(&repo, objects).await
+        match &before {
+            Some(before) => store.import_git_telling(&repo, objects, before).await,
+            None => store.import_git(&repo, objects).await,
+        }
     });
     imported.await.map_err(|_| anyhow::anyhow!("the import ended before its time"))?
 }
@@ -421,7 +427,18 @@ impl GitBackend for GitAdapter {
         }
         if !req.objects.is_empty() {
             let objects = req.objects.into_iter().map(|o| (kind_to_store(o.kind), o.data)).collect();
-            if let Err(e) = import(&self.code.store, &r.id, objects, req.counted).await {
+            // All that a bot is the first to bring is known as a bot's before it's stored, whichever refs it's for and whether they're
+            // taken. What was here already is whose it was.
+            let noted = bot_id.clone().map(|b| {
+                let (code, repo) = (self.code.clone(), r.id.clone());
+                Box::new(move |new: &[ChangesetId]| {
+                    code.note_bot_writes(&repo, &new.iter().map(cs_id).collect::<Vec<_>>(), &b).map_err(|e| {
+                        tracing::warn!(repo, error = %e, "noting what a bot pushed");
+                        anyhow::anyhow!("roll couldn't note who wrote this just now: push it again in a moment")
+                    })
+                }) as Before
+            });
+            if let Err(e) = import(&self.code.store, &r.id, objects, req.counted, noted).await {
                 let reason = format!("unpack failed: {e}");
                 out.refs = req.updates.iter().map(|u| rejected(&u.name, reason.clone())).collect();
                 return Ok(out);
@@ -439,22 +456,7 @@ impl GitBackend for GitAdapter {
         }
         let credit = self.credit(req.credentials.as_ref());
         for u in &req.updates {
-            // What a bot pushed is known as a bot's before it's anywhere it can land from.
-            let written = match bot_id.as_deref().filter(|_| !u.is_delete()) {
-                Some(b) => match self.changeset_of(&r, &u.new) {
-                    Ok(Some(cs)) => self.code.note_bot_write(&r.id, &crate::cs_id(&cs), b).map(|()| Some(crate::cs_id(&cs))),
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(Error::Unavailable(e.to_string())),
-                },
-                None => Ok(None),
-            };
-            let result = match &written {
-                Ok(_) => self.apply(&r, u, req.pusher.as_deref(), credit.as_ref(), &mut out.messages).await,
-                Err(e) => {
-                    tracing::warn!(repo = %r.id, error = %e, "noting what a bot pushed");
-                    Err("roll couldn't note who wrote this just now: push it again in a moment".into())
-                }
-            };
+            let result = self.apply(&r, u, req.pusher.as_deref(), credit.as_ref(), bot_id.as_deref(), &mut out.messages).await;
             self.code.emit(
                 &r.id,
                 "push",
@@ -467,8 +469,11 @@ impl GitBackend for GitAdapter {
                     "reason": result.as_ref().err(),
                 }),
             );
-            if let (Some(b), Ok(Some(cs)), Ok(())) = (bot_id.as_deref(), &written, &result) {
-                self.code.audit_bot_write(&r.id, cs, b);
+            if let (Some(b), Ok(())) = (bot_id.as_deref(), &result)
+                && !u.is_delete()
+                && let Ok(Some(cs)) = self.changeset_of(&r, &u.new)
+            {
+                self.code.audit_bot_write(&r.id, &cs_id(&cs), b);
             }
             let status = match result {
                 Ok(()) => ok(&u.name),
@@ -560,7 +565,7 @@ impl GitAdapter {
         }
     }
 
-    async fn apply(&self, r: &RepoRow, u: &RefUpdate, pusher: Option<&str>, credit: Option<&Credit>, messages: &mut Vec<String>) -> Result<(), String> {
+    async fn apply(&self, r: &RepoRow, u: &RefUpdate, pusher: Option<&str>, credit: Option<&Credit>, bot: Option<&str>, messages: &mut Vec<String>) -> Result<(), String> {
         self.precheck(r, u)?;
         let default = code_store::full_ref(&r.default_branch);
         let store = &self.code.store;
@@ -647,11 +652,12 @@ impl GitAdapter {
         let existing = self.code.db.change_by_branch(&r.id, &branch).map_err(|e| e.to_string())?;
         let change = match existing {
             Some(c) if c.head == head => c,
-            Some(c) => self
-                .code
-                .revise_change_by(r, &Caller::Admin, &c, &json!({ "changeset": head }), credit)
-                .await
-                .map_err(|e| e.to_string())?,
+            Some(c) => {
+                if let Some(b) = bot {
+                    self.code.note_bot_move(&c.id, Some(&head), b).map_err(|e| e.to_string())?;
+                }
+                self.code.revise_change_by(r, &Caller::Admin, &c, &json!({ "changeset": head }), credit).await.map_err(|e| e.to_string())?
+            }
             None => {
                 let info = store.info(&r.id, &cs).map_err(|e| e.to_string())?.ok_or("missing objects")?;
                 let input = json!({
@@ -659,7 +665,8 @@ impl GitAdapter {
                     "body": info.message.split_once('\n').map(|(_, b)| b.trim()).unwrap_or(""),
                     "changeset": head,
                 });
-                let c = self.code.create_change(r, &Caller::Admin, &input, Some(&branch)).await.map_err(|e| e.to_string())?;
+                let made = crate::service::Made { bot, ..Default::default() };
+                let c = self.code.create_change_with(r, &Caller::Admin, &input, Some(&branch), made).await.map_err(|e| e.to_string())?;
                 // A pushed branch opens its change as the pusher, who hears how it ends.
                 if let Some(credit) = credit
                     && !credit.agent
