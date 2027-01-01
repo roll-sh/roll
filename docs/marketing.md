@@ -17,7 +17,8 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   the mono label over it. Don't set a width or a gutter of your own.
 - The home page (`components/marketing/home/`) follows one lamp shop: a bot builds it, another changes it, it
   breaks at night and is fixed, and a month of it is paid for. The products, the price of CI and a place to
-  ask for something of your own are its other sections.
+  ask for something of your own are its other sections. Before the last one it says in plain words what roll
+  is and answers what people ask (`home/questions.tsx`).
 - `/products`: every product as a thing on a shelf, then finding one by what you need (see "The All
   products page").
 - Every product has a page made for it (see "The product pages").
@@ -97,6 +98,24 @@ Around the words float the logos of subscriptions people can bring (`PLANS`), in
 The hills come with the page as a still (`.stage-land`, 6 KB, preloaded) until their canvas has drawn
 its first frame. After changing `DitherScape`'s valley, make it again with
 `apps/dashboard/scripts/marketing-shots/land.mjs`.
+
+## Links, search and assistants
+
+What a public page says about itself to a search engine, an AI assistant or whoever is sent a link to it is
+`lib/site-pages.ts`: its title, its description, its picture, its one address (`canonical`) and the facts as
+data (schema.org). A route takes it with `siteRoute` (`lib/site-route.ts`), so none of it is in the entry.
+
+- A title says what the page is for somebody who has never heard of roll, in under 60 characters with
+  " · roll"; a description is one or two plain sentences. What customers can't have yet says "Not open yet."
+  by itself (`status` in `lib/marketing.ts`).
+- The pictures are `public/opengraph-image/`, made from the pages' own drawings by
+  `scripts/marketing-shots/link-cards.mjs`. Few words and one drawing: a chat shows them 400 px wide.
+- `lib/questions.ts` is what roll is and what people ask, in answers that make sense on their own, because
+  assistants quote them. The home page shows them (`#questions`). Every number in them comes from the same
+  constant as on the rest of the site.
+- `public/sitemap.xml` and `public/llms.txt` are written from both by `site-pages.test.ts` (`-u`); the test
+  fails when they fall behind. `public/robots.txt` is by hand, and lets everyone read what's public.
+- `favicon.ico` and `apple-touch-icon.png` come from `pnpm --filter @roll/brand export`.
 
 ## The sign-in page
 

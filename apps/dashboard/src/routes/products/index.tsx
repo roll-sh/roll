@@ -1,14 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { AllProductsPage } from "@/components/marketing/all-products/page";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
-import { pageHead } from "@/lib/head";
+import { siteRoute } from "@/lib/site-route";
 
 export const Route = createFileRoute("/products/")({
-  head: () =>
-    pageHead({
-      title: "Products",
-      description: "Everything roll has: hosting, databases, files, search, git, coding agents, secrets and more. See what each one is for, or say what you need and find it.",
-    }),
+  ...siteRoute("/products"),
   component: () => (
     <>
       <MarketingHeader />

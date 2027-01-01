@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { StorageDesk } from "@/components/marketing/storage-page/page";
-import { productRoute } from "@/lib/product-route";
+import { productRoute } from "@/lib/site-route";
 import { productBySlug } from "@/lib/marketing";
 
 /** The storage page has a page of its own; the products without one are `$product.tsx`. */

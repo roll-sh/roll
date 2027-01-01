@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { NosqlPage } from "@/components/marketing/plain/nosql/page";
-import { productRoute } from "@/lib/product-route";
+import { productRoute } from "@/lib/site-route";
 
 /** Built from the plain pages' kit (`marketing/plain/kit.tsx`), with scenes of its own. */
 export const Route = createFileRoute("/products/nosql")({

@@ -4,10 +4,10 @@ import { Download } from "lucide-react";
 import { Hero } from "@/components/hero";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { WRAP } from "@/components/marketing/layout";
-import { pageHead } from "@/lib/head";
+import { siteRoute } from "@/lib/site-route";
 
 export const Route = createFileRoute("/brand")({
-  head: () => pageHead({ title: "Brand", description: "The roll mark: Horizon, the dot globe, their six states and the static assets." }),
+  ...siteRoute("/brand"),
   component: Brand,
 });
 

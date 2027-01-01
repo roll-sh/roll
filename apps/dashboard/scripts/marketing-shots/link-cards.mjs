@@ -1,0 +1,131 @@
+// The pictures a link to a marketing page is shown with in a chat or a post (`og:image`, lib/site-pages.ts):
+// the home page's crew at work, the All products page's shelves, and every product's own drawing from
+// its card on the home page with what the card says. Run it again after changing one of those, and look at each
+// at 400 px wide, which is how Discord shows it:
+//
+//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products redis …]
+//
+// Chats keep a picture by its address: to replace one that was shared already, give it another name there.
+
+import { mkdirSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const { chromium } = createRequire(process.env.NODE_PATH ? `${process.env.NODE_PATH}/` : import.meta.url)("playwright-core");
+const BASE = process.env.DASH_URL ?? "http://localhost:3000";
+const OUT = fileURLToPath(new URL("../../public/opengraph-image/", import.meta.url));
+const SIZE = { width: 1200, height: 630 };
+
+/** Each product's drawing: how large it is (`--u`, cards.css), its words' size, and where they break. */
+const PRODUCTS = {
+  apps: { name: "Apps", words: "Puts your\nwebsite online." },
+  postgres: { name: "Postgres", u: 1.42, size: 76, words: "The database\nbehind your app." },
+  agents: { name: "Agents", words: "Bots that write\nyour code." },
+  code: { name: "Code", u: 1.5, words: "The home of\nyour code." },
+  redis: { name: "Redis", size: 80, words: "Remembers\nthings, very fast." },
+  storage: { name: "Storage", words: "Keeps your\nphotos and files." },
+  previews: { name: "Previews", words: "Shows a change\nbefore it’s live." },
+  search: { name: "Search", u: 1.55, words: "Finds it,\ntypos and all." },
+  gateway: { name: "Gateway", u: 1.45, words: "One AI plan is empty?\nOn to the next." },
+  tasks: { name: "Tasks", words: "Does the job\nevery morning." },
+  secrets: { name: "Secrets", words: "Keeps passwords\nand keys safe." },
+  queues: { name: "Queues", words: "Lines up\nthe work." },
+  streams: { name: "Streams", words: "Tells everyone\nwhat happened." },
+  nosql: { name: "NoSQL", words: "Holds millions\nof rows." },
+  access: { name: "Access & MCP", words: "You say what\nagents may do." },
+};
+
+const CSS = `
+  body > :not(.og):not(:has(.hc-wrap)):not(:has(.al-stage)) { visibility: hidden }
+  header { display: none !important }
+  .og { position: fixed; inset: 0; z-index: 100000; overflow: hidden; color: #ededed; pointer-events: none }
+  .og-logo { position: absolute; left: 56px; top: 44px; display: flex; align-items: center; gap: 14px; font-size: 40px; font-weight: 600; line-height: 1.5; letter-spacing: -0.05em }
+  .og-logo svg { width: 44px; height: 44px }
+  .og-logo i { margin-left: -2px; color: #a1a1a1; font-style: normal; font-weight: 500 }
+  .og p { position: absolute; left: 52px; top: 116px; margin: 0; font-weight: 600; letter-spacing: -0.05em; line-height: 0.98; white-space: pre }`;
+
+/** The logo, and the words under it, over whatever is drawn. */
+const words = (page, { name, text, size, ground }) =>
+  page.evaluate(({ name, text, size, ground }) => {
+    document.querySelector(".og")?.remove();
+    const over = document.body.appendChild(Object.assign(document.createElement("div"), { className: "og" }));
+    if (ground) over.style.background = ground;
+    const logo = over.appendChild(Object.assign(document.createElement("div"), { className: "og-logo" }));
+    const mark = window.ogMark.cloneNode(true);
+    logo.append(mark, "roll");
+    if (name) logo.appendChild(Object.assign(document.createElement("i"), { textContent: name }));
+    const p = over.appendChild(Object.assign(document.createElement("p"), { textContent: text }));
+    p.style.fontSize = `${size}px`;
+  }, { name, text, size, ground });
+
+const browser = await chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME } : {});
+const open = async (path) => {
+  const context = await browser.newContext({ viewport: SIZE, colorScheme: "dark", reducedMotion: "reduce", bypassCSP: true });
+  const page = await context.newPage();
+  await page.goto(`${BASE}${path}`, { waitUntil: "load" });
+  await page.addStyleTag({ content: CSS });
+  // Horizon as `public/brand` has it (packages/brand), in the page's own foreground.
+  await page.evaluate(async () => {
+    const svg = new DOMParser().parseFromString(await (await fetch("/brand/horizon-light.svg")).text(), "image/svg+xml").documentElement;
+    svg.setAttribute("fill", "#ededed");
+    window.ogMark = document.importNode(svg, true);
+  });
+  await page.waitForTimeout(2000);
+  return page;
+};
+mkdirSync(OUT, { recursive: true });
+const save = async (page, name) => {
+  const path = `${OUT}${name}.png`;
+  await page.screenshot({ path });
+  // A phone's chat app skips a picture over about 300 KB.
+  console.log(`${name}.png ${(statSync(path).size / 1024).toFixed(0)} KB`);
+};
+
+const asked = process.argv.slice(2);
+const wanted = (name) => !asked.length || asked.includes(name);
+
+if (wanted("home")) {
+  const page = await open("/");
+  await words(page, { text: "The cloud your\nagents ship to.", size: 134, ground: "#000" });
+  await page.evaluate(() => {
+    document.querySelector(".og p").style.cssText += "left:50px;top:112px;line-height:.94";
+    document.querySelectorAll(".hn-seat > div:first-child").forEach((seat, i) => {
+      const bot = document.querySelector(".og").appendChild(seat.cloneNode(true));
+      bot.style.cssText = `position:absolute;margin:0;width:264px;bottom:-1px;left:${[56, 468, 880][i]}px`;
+    });
+  });
+  await save(page, "home");
+}
+if (wanted("products")) {
+  const page = await open("/products");
+  // What it says is on the picture already, and nothing on a shelf has to be explained there.
+  await page.addStyleTag({ content: `.al-words { visibility: hidden !important } .al-ball, .al-for, .al-dot, .al-many, .al-few, .al-name small { display: none !important }
+    .al-stage { position: fixed !important; z-index: 99999; top: 0; left: 0; width: 1440px !important; transform-origin: 0 0; background: #000 }` });
+  await words(page, { text: "The full\nserverless stack.", size: 62 });
+  await page.evaluate(() => {
+    const stage = document.querySelector(".al-stage");
+    const scale = 1200 / 1440;
+    stage.style.transform = `translateY(${630 + 25 - stage.offsetHeight * scale}px) scale(${scale})`;
+  });
+  await save(page, "products");
+}
+const slugs = Object.keys(PRODUCTS).filter(wanted);
+if (slugs.length) {
+  const page = await open("/");
+  await page.evaluate(() => document.querySelector("#products").scrollIntoView());
+  await page.waitForTimeout(3000);
+  for (const slug of slugs) {
+    const { name, u = 1.8, size = 82, words: text } = PRODUCTS[slug];
+    const tag = await page.addStyleTag({ content: `
+      .hc-light { display: none } .hc-wrap { width: 1200px !important; position: fixed !important; inset: 0 auto auto 0; z-index: 99999 }
+      .hc-grid { display: block !important } .hc-grid > li { display: none !important }
+      .hc-grid > li[data-slug="${slug}"][data-slug] { --u: ${u}px !important; display: block !important; width: 1200px !important }
+      .hc-grid > li .hc-card { height: 630px !important; border: 0 !important; border-radius: 0 !important }
+      .hc-card > :is(h3, p) { visibility: hidden } .hc-sheet { left: auto !important; right: 0 !important; translate: none !important }` });
+    await words(page, { name, text, size });
+    await page.waitForTimeout(700);
+    await save(page, slug);
+    await tag.evaluate((e) => e.remove());
+  }
+}
+await browser.close();
