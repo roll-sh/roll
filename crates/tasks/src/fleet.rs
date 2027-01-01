@@ -96,7 +96,7 @@ impl NodeConfig {
             tasks,
             servers,
             follow_every: Duration::from_millis(500),
-            follow_most: Duration::from_secs(15),
+            follow_most: Duration::from_secs(5),
             check_every: Duration::from_secs(30),
             open_wait: Duration::from_secs(10),
             ride: Duration::from_secs(25),
