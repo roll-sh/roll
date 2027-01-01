@@ -65,8 +65,18 @@ pub trait Database: Send + Sync + 'static {
     /// The session [`Session::sleep`] made `state` of, on this node or another.
     fn wake(&self, start: Start<'_>, state: &[u8]) -> impl Future<Output = Result<Self::Session, SqlError>> + Send;
 
+    /// How many bytes [`Database::close`] would have to write out, about.
+    fn unwritten(&self) -> usize {
+        0
+    }
+
     /// Write what isn't written yet and give the database up. Every session is gone by now.
     fn close(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// It does something for its clients that it can't do while it's closed: if nobody uses it any more it isn't closed just yet.
+    fn is_at_work(&self) -> bool {
+        false
+    }
 
     /// Resolves when storage says another node has taken the database over: nothing more can be
     /// committed here.

@@ -1197,7 +1197,7 @@ impl Session {
             Meant::Insert(i) => &i.table.name,
             Meant::Target(t) => t.tables.first().map_or("", |t| &t.table.name),
             _ => "",
-        }));
+        })).map_err(|e| self.engine.still_full(e));
         if let Ok(c) = &out {
             self.transaction.stored |= !temporary && c.affected > 0;
             // Over a join it isn't said whose rows they were: of each as many at most.

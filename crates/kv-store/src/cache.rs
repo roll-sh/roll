@@ -121,12 +121,29 @@ pub struct Cache {
     pub spilled: AtomicU64,
     /// Where they are.
     spill_dir: Option<PathBuf>,
+    /// How many deletions are in tables that were written or read here, by their objects, which never change.
+    deletions: Mutex<HashMap<Box<str>, u64>>,
 }
+
+/// Of so many tables it's known: a few megabytes.
+const COUNTED: usize = 16 << 10;
 
 /// What the objects are called that are files of a transaction under way. (A key in object storage begins with `dblog/`.)
 const LOCAL: &str = "local:";
 
 impl Cache {
+    pub fn deletions_of(&self, object: &str) -> Option<u64> {
+        self.deletions.lock().get(object).copied()
+    }
+
+    pub fn has_deletions(&self, object: &str, n: u64) {
+        let mut all = self.deletions.lock();
+        if all.len() >= COUNTED {
+            all.clear();
+        }
+        all.insert(object.into(), n);
+    }
+
     pub fn new(objects: Objects, bytes: usize, disk: Option<(PathBuf, u64)>, spill_dir: Option<PathBuf>) -> Result<Arc<Self>> {
         let disk = match disk {
             Some((dir, budget)) => {
@@ -149,6 +166,7 @@ impl Cache {
             disk_reads: AtomicU64::new(0),
             spilled: AtomicU64::new(0),
             spill_dir,
+            deletions: Mutex::default(),
         }))
     }
 

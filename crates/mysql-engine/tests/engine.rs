@@ -1736,7 +1736,9 @@ async fn a_full_database_reads_and_makes_room() {
     for (sql, table) in [
         ("CREATE TABLE w SELECT * FROM t", "w"), ("ALTER TABLE t ADD KEY (v)", "t"), ("CREATE INDEX v ON t (v)", "t"), ("ALTER TABLE t MODIFY v BIGINT", "t"), ("ALTER TABLE r COALESCE PARTITION 1", "r"),
     ] {
-        assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+        // (And why what was deleted makes no room yet.)
+        let said = c.run(sql).await;
+        assert!(said.starts_with(&format!("1114 The table '{table}' is full")), "{sql}: {said}");
     }
     for sql in ["CREATE TABLE fresh (id INT)", "ALTER TABLE t ADD n INT", "ALTER TABLE t DROP n", "ALTER TABLE t RENAME TO t9", "TRUNCATE t9", "ALTER TABLE r TRUNCATE PARTITION p0", "DROP TABLE t9, u", "CREATE USER x", "SELECT COUNT(*) FROM r"] {
         let said = c.run(sql).await;

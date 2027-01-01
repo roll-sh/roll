@@ -925,6 +925,8 @@ impl Tx {
             0 => (256, 8),
             n => (n.min(256), n.div_ceil(256).min(8)),
         };
+        // (Rarely any: a dropped table isn't read.)
+        let drops: Vec<_> = tree.drops.iter().filter(|d| d.from < range.to && range.from < d.to).cloned().collect();
         let mut heads = Vec::new();
         if range.from < range.to {
             heads = tree.heads(&range.from, &range.to, backward, rows, window);
@@ -939,7 +941,7 @@ impl Tx {
             tx.own_heads(&range.from, &range.to, backward, rows, window, &mut heads);
         }
         let own = (heads.len() > committed).then_some(Own { first: committed, moves, range, backward });
-        Ok(Cursor { tx: tx.clone(), _snapshot: snapshot, at, drops: tree.drops.clone(), merge: Merge::new(heads, backward), own, keys_only: options.keys_only, next: options.limit_hint })
+        Ok(Cursor { tx: tx.clone(), _snapshot: snapshot, at, drops, merge: Merge::new(heads, backward), own, keys_only: options.keys_only, next: options.limit_hint })
     }
 
     /// A locking read. Nothing is locked until the cursor is moved.
@@ -1217,7 +1219,7 @@ pub struct Cursor {
     tx: Arc<TxInner>,
     _snapshot: Option<Arc<Snapshot>>,
     at: u64,
-    drops: Arc<Vec<crate::merge::Dropped>>,
+    drops: Vec<crate::merge::Dropped>,
     merge: Merge,
     own: Option<Own>,
     keys_only: bool,

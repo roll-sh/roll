@@ -69,6 +69,11 @@ pub fn parse_key(key: &str) -> Option<(&str, &str, &str)> {
     Some((id, dir, rest))
 }
 
+/// Whether tenant `id` made the object itself: what it has of a parent's isn't its own ([`Manifest::weight`]).
+pub fn is_own(key: &str, id: &str) -> bool {
+    parse_key(key).is_some_and(|k| k.0 == id)
+}
+
 /// One owner's frames in a log, not all known to the manifest: those of its epoch after `after`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {

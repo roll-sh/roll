@@ -285,13 +285,21 @@ impl Engine {
             store.keeps(d.keeps());
             store.counts_for(who(id, &payer));
             let was = size_of(&store).unwrap_or_default();
-            let db = self.over(id, &payer, store, now.room.after(was - d.size_bytes))?;
+            let (room, control) = (now.room.after(was - d.size_bytes), self.control.get().cloned());
+            let db = self.over(id, &payer, store, room)?;
+            if let Some(c) = control.as_ref().and_then(Weak::upgrade) {
+                c.told(id, room);
+            }
             if let Some(later) = now.later {
                 // (Once its process has gone and come back it has asked again.)
-                let (db, counted) = (Arc::downgrade(&db), d.size_bytes);
+                let (db, counted, id) = (Arc::downgrade(&db), d.size_bytes, id.to_string());
                 tokio::spawn(async move {
                     if let Ok(room) = later.await && let Some(db) = db.upgrade() {
-                        tell(&db, room.after(size_of(db.store()).unwrap_or(counted) - counted));
+                        let room = room.after(size_of(db.store()).unwrap_or(counted) - counted);
+                        tell(&db, room);
+                        if let Some(c) = control.and_then(|c| c.upgrade()) {
+                            c.told(&id, room);
+                        }
                     }
                 });
             }
@@ -402,6 +410,9 @@ impl Engine {
         }
         let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
         self.usage.add(id, Used { closed: vec![Closed { tenant: o.tenant, size_bytes, stored_bytes }], ..Default::default() });
+        if let Some(c) = self.control.get().and_then(Weak::upgrade) {
+            c.closed(id);
+        }
     }
 }
 
