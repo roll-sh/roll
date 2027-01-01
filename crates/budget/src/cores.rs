@@ -1768,7 +1768,8 @@ mod tests {
         command.await.unwrap();
         holds.join().unwrap();
         let t = runs.took();
-        let least = [(t.place, 30), (t.computed, 26), (t.longest, 20), (t.commit, 39), (t.memory, 24), (t.ready, 29), (t.other(), 49)];
+        // (The last sleep begins a moment before the thread is given back, and only from there on it's waiting.)
+        let least = [(t.place, 30), (t.computed, 26), (t.longest, 20), (t.commit, 39), (t.memory, 24), (t.ready, 29), (t.other(), 40)];
         assert!(least.iter().all(|(had, least)| *had >= MS * *least), "{t:?}");
         assert!(t.place + t.computed + t.commit + t.memory + t.ready <= t.all, "{t:?}");
         // The next one begins anew.
