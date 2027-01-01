@@ -736,40 +736,52 @@ impl Ctx {
     }
 }
 
+/// So long a fetch gives way. On a full node it may have a few percent of a processor, and a thread can't have back the priority it gave up.
+const GIVES_WAY_FOR: Duration = Duration::from_secs(60);
+
 /// [`prepare`] on a thread of its own that gives way to others, and rests ([`rests`]): fetching, checking and unpacking hundreds of megabytes took
 /// half a processor for ten seconds and more on each node before a swap, all nodes at once. What it starts has its priority too (the runtime's
-/// threads for files, `tar`). It ends when nobody waits for it any more.
-fn prepare_aside(ctx: Arc<Ctx>, tag: String) -> tokio::task::JoinHandle<anyhow::Result<Release>> {
-    let (mut tx, rx) = tokio::sync::oneshot::channel();
-    let thread = std::thread::Builder::new().name("fetch".into()).spawn(move || {
-        gives_way();
-        let done = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(async {
-                let mut work = std::pin::pin!(prepare(ctx, tag));
-                let work = std::future::poll_fn(|cx| {
-                    let r = work.as_mut().poll(cx);
-                    rests();
-                    r
-                });
-                tokio::select! {
-                    r = work => Some(r),
-                    () = tx.closed() => None,
-                }
-            }),
-            Err(e) => Some(Err(e.into())),
-        };
-        if let Some(r) = done {
-            let _ = tx.send(r);
+/// threads for files, `tar`). If it isn't over after [`GIVES_WAY_FOR`] it begins again like everything else: a release waits for every node.
+async fn prepare_aside(ctx: Arc<Ctx>, tag: String) -> anyhow::Result<Release> {
+    let aside = prepare(ctx.clone(), tag.clone());
+    match gives_way_for(GIVES_WAY_FOR, aside).await? {
+        Some(r) => r,
+        None => {
+            info!(%tag, after_s = GIVES_WAY_FOR.as_secs(), "supervise: the fetch gives way no longer, as it wasn't over");
+            prepare(ctx, tag).await
         }
-    });
-    tokio::spawn(async move {
-        thread?;
-        rx.await.context("the fetch stopped")?
-    })
+    }
+}
+
+/// `work` on a thread that gives way, if it's over within `most`. Otherwise it has ended when this says so, and nothing of it goes on but what reads a
+/// file to its end. It ends too when nobody waits for it any more.
+async fn gives_way_for<T: Send + 'static>(most: Duration, work: impl Future<Output = T> + Send + 'static) -> anyhow::Result<Option<T>> {
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("fetch".into()).spawn(move || {
+        gives_way();
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => return drop(tx.send(Err(e))),
+        };
+        let done = rt.block_on(async {
+            let mut work = std::pin::pin!(work);
+            let work = std::future::poll_fn(|cx| {
+                let r = work.as_mut().poll(cx);
+                rests();
+                r
+            });
+            tokio::select! {
+                r = tokio::time::timeout(most, work) => r.ok(),
+                () = tx.closed() => None,
+            }
+        });
+        let _ = tx.send(Ok(done));
+    })?;
+    Ok(rx.await.context("the fetch stopped")??)
 }
 
 /// The priority of what gives way (`nice`): beside one other thread that wants the same processor it has a tenth of it. Not the lowest, which has
-/// one part in seventy: on a full node a fetch wouldn't be over in the time it has.
+/// one part in seventy: then hardly any fetch on a busy node would be over before it gives way no longer.
 #[cfg(target_os = "linux")]
 const GIVES_WAY: i32 = 10;
 
@@ -1225,7 +1237,7 @@ impl Supervisor {
         }
         info!(%tag, urgent, "supervise: getting a new build ready");
         // (A rollback is in a hurry.)
-        let handle = if urgent { tokio::spawn(prepare(self.ctx.clone(), tag.clone())) } else { prepare_aside(self.ctx.clone(), tag.clone()) };
+        let handle = if urgent { tokio::spawn(prepare(self.ctx.clone(), tag.clone())) } else { tokio::spawn(prepare_aside(self.ctx.clone(), tag.clone())) };
         self.fetching = Some(Fetching { tag, urgent, handle });
     }
 
@@ -1391,6 +1403,21 @@ mod tests {
             .unwrap();
             assert!(passed + Duration::from_millis(40) >= computed * 4, "{computed:?} of {passed:?}");
         }
+    }
+
+    /// What gives way and isn't over in its time has ended then, and can be begun again.
+    #[tokio::test]
+    async fn who_gives_way_does_so_for_a_while() {
+        let ms = Duration::from_millis;
+        assert_eq!(gives_way_for(ms(20_000), async { 7 }).await.unwrap(), Some(7));
+        let here = Arc::new(());
+        let its = here.clone();
+        let never = async move {
+            let _its = its;
+            std::future::pending::<()>().await
+        };
+        assert_eq!(gives_way_for(ms(50), never).await.unwrap(), None);
+        assert_eq!(Arc::strong_count(&here), 1, "nothing of it is left");
     }
 
     fn d(serve: &str, next: Option<&str>) -> Desired {
