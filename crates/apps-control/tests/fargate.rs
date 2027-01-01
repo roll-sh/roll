@@ -894,17 +894,20 @@ async fn a_task_kept_again_at_once_is_followed_on() {
     fargate.start(&spec.name, log()).await.unwrap();
     fargate.release(&spec.name).await;
     assert_eq!(fargate.list(Some("svc_back")).await, std::slice::from_ref(&spec.name));
-    // Nobody can look at it now: it's kept as it was listed.
-    w.fake.aws.lock().mute = true;
     assert!(fargate.adopt(&spec, log()).await.is_some(), "it runs: kept");
-    w.fake.aws.lock().mute = false;
-    assert!(w.fake.calls("StopTask").is_empty());
     // Who follows it since then goes on, after several looks too.
     let read = || w.fake.calls("GetLogEvents").iter().filter(|r| r["startTime"].is_i64()).count();
     tokio::time::sleep(w.cfg.poll * 3).await;
     let before = read();
     tokio::time::sleep(w.cfg.poll * 3).await;
     assert!(before > 0 && read() > before, "{before} reads, then none");
+    // Again, while nobody can look at it: it's kept as it was listed.
+    fargate.release(&spec.name).await;
+    assert_eq!(fargate.list(Some("svc_back")).await, std::slice::from_ref(&spec.name));
+    w.fake.aws.lock().mute = true;
+    assert!(fargate.adopt(&spec, log()).await.is_some(), "it was listed as one that runs: kept");
+    w.fake.aws.lock().mute = false;
+    assert!(w.fake.calls("StopTask").is_empty());
 }
 
 /// A value over several lines (a PEM key) reaches the task through its deployment's secret (an
