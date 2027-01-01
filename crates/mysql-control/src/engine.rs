@@ -61,6 +61,17 @@ pub struct Signals {
     pub guessed_from: usize,
 }
 
+/// What this node's databases hold of its memory, in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Holds {
+    /// For their clients: statements, answers, sessions.
+    pub clients: usize,
+    /// Blocks of tables that are kept to be read again.
+    pub blocks: usize,
+    /// Commits that aren't in tables yet.
+    pub unflushed: usize,
+}
+
 /// Whose leases say which databases are this node's. Without one all are.
 type Leases = Arc<OnceLock<Arc<Cluster>>>;
 
@@ -123,6 +134,11 @@ impl Engine {
             b.held().saturating_sub(idle) * 100 / b.share().node.max(1)
         };
         Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed), guessed_from: self.node.guessed_from() }
+    }
+
+    pub fn holds(&self) -> Holds {
+        let store = self.store.stats();
+        Holds { clients: self.node.cfg.memory.held(), blocks: store.cache.memory_bytes, unflushed: store.unflushed_bytes }
     }
 
     /// Databases are served here only while this node holds their leases. Once, before any is opened.

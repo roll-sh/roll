@@ -527,6 +527,16 @@ impl Databases {
         }
     }
 
+    /// What both hold of this node's memory, by part. (Sessions that sleep are in roll mysql's own budget for them.)
+    pub fn holds(&self) -> Vec<crate::logs::Holds> {
+        let Some(m) = self.mysql_engine.as_ref().map(Arc::downgrade) else { return Vec::new() };
+        let of = |name, held: fn(&mysql_control::engine::Engine) -> usize| -> crate::logs::Holds {
+            let m = m.clone();
+            (name, Box::new(move || Some(held(&*m.upgrade()?) as u64)))
+        };
+        vec![of("mysql_clients", |m| m.holds().clients), of("mysql_blocks", |m| m.holds().blocks), of("mysql_unflushed", |m| m.holds().unflushed)]
+    }
+
     /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
     pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
         // Connections end and databases are let go, which their counts are of. A statement that still

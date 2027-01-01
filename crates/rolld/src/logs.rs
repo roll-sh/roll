@@ -1027,6 +1027,37 @@ fn room_fields(product: &str, now: budget::room::Crowded, was: budget::room::Cro
     f
 }
 
+/// A product or a part of one, and how many bytes of this node's memory it holds by its own count; `None` once it's gone.
+pub type Holds = (&'static str, Box<dyn Fn() -> Option<u64> + Send>);
+
+/// Every minute (JSON logs only): what this process holds of the node's memory, and which products hold how much of it. What none of them counts is
+/// `rest_mb`: a node that is short of memory says by this whom to ask.
+pub fn watch_memory(node: String, holds: Vec<Holds>) {
+    if !json_on() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        loop {
+            tick.tick().await;
+            let Some(own) = crate::supervise::own_memory(std::process::id()) else { return };
+            let parts: Vec<(&str, u64)> = holds.iter().filter_map(|(name, held)| Some((*name, held()?))).collect();
+            write_line(line("INFO", "metrics", "memory", memory_fields(&node, own, crate::supervise::available_memory(), &parts)));
+        }
+    });
+}
+
+fn memory_fields(node: &str, own: u64, available: Option<u64>, parts: &[(&str, u64)]) -> Map<String, Value> {
+    let counted: u64 = parts.iter().map(|(_, n)| n).sum();
+    let mut f = Map::new();
+    f.insert("node".into(), node.into());
+    f.insert("own_mb".into(), (own >> 20).into());
+    f.insert("available_mb".into(), available.map(|n| n >> 20).into());
+    f.insert("rest_mb".into(), (own.saturating_sub(counted) >> 20).into());
+    f.insert("held_kb".into(), parts.iter().map(|(name, n)| (name.to_string(), Value::from(n >> 10))).collect::<Map<_, _>>().into());
+    f
+}
+
 fn gate_fields(too_large: u64, busy: u64) -> Map<String, Value> {
     let mut f = Map::new();
     f.insert("service".into(), SERVICE.into());
@@ -1065,6 +1096,16 @@ mod tests {
             a.fields(0)["method"].as_str().unwrap().to_string()
         };
         assert_eq!([&b"PATCH"[..], b"LIST", b"get", b"UNUSUAL"].map(named), ["PATCH", "LIST", "other", "other"]);
+    }
+
+    #[test]
+    fn the_memorys_line_says_what_nobody_counts() {
+        let mb = |n: u64| n << 20;
+        let f = memory_fields("n1", mb(900), Some(mb(1_500)), &[("redis", mb(100)), ("search", mb(250) + 4096)]);
+        assert_eq!((&f["own_mb"], &f["available_mb"], &f["rest_mb"]), (&json!(900), &json!(1_500), &json!(549)));
+        assert_eq!(f["held_kb"], json!({ "redis": 102_400, "search": 256_004 }));
+        // (What is counted twice, or isn't in memory, isn't less than nothing.)
+        assert_eq!(memory_fields("n1", mb(9), None, &[("redis", mb(10))])["rest_mb"], 0);
     }
 
     #[test]

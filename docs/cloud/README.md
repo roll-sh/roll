@@ -894,6 +894,10 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 
+What a node's memory is held by is in a line of its own every minute, without a metric (`memory` under `metrics`): `own_mb` is what rolld holds without
+its program's file, `available_mb` what the whole machine still has for anybody (`MemAvailable`), `held_kb` what each product counts of it (roll mysql's clients, blocks and commits that aren't in tables yet; requests' bodies;
+redis, streams, nosql, search, and storage's cache), and `rest_mb` what none of them does: the products' own structures, connections, and what the allocator keeps.
+
 Forwarded requests carry no metrics but `Held`: the node that received them counted them. The lease
 counters come from `roll_cluster::Cluster::stats` (roll-cluster has no AWS code).
 
