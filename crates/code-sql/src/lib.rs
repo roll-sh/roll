@@ -869,7 +869,8 @@ mod read_only_tests {
             Ok(())
         })), "a migration the home hasn't run");
         assert!(!ran.get(), "no write closure ran");
-        assert!(started.elapsed() < std::time::Duration::from_secs(1), "nothing waited for the writer");
+        // (Postgres has no such lock, and a login to it may take as long.)
+        assert!(lock.is_none() || started.elapsed() < std::time::Duration::from_secs(1), "nothing waited for the writer");
         drop(lock);
         // What the home already did passes; schema changes are the home's, so nothing is made.
         replica.migrate("first", |_| {
