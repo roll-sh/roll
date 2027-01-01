@@ -129,6 +129,9 @@ it does). `mem()` must be O(1).
 - Valkey's modules (JSON, Bloom filters, search) aren't part of this engine.
 - A number a script stores with `SET` is `embstr` in Valkey, `int` here (`OBJECT ENCODING`).
 - `MEMORY USAGE` and `MEMORY STATS` report roll's own memory.
+- A text pattern in a script has at most 2,000 items that repeat, may be left out or are captures
+  (`pattern too complex`). Valkey's Lua has no such limit. How deep `cjson` and `cmsgpack` go, if a
+  script raises their own limits, depends on the thread's stack.
 - A bare byte 0xff in an inline command, or in the first line of a script or function, is kept, as
   Valkey on arm64 does. Valkey on x86-64 drops it (`sdsparsearg` reads it as "no character").
 - On a cluster or behind the edge, `MIGRATE`, `REPLICAOF` and `FAILOVER` connect to public addresses

@@ -530,6 +530,9 @@ static int lua_array_length(lua_State *l, json_config_t *cfg, strbuf_t *json)
     return max;
 }
 
+/* roll: whether the thread's stack has room for a level more (glue.c) */
+extern int roll_room(void);
+
 static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
                                     int current_depth, strbuf_t *json)
 {
@@ -543,7 +546,7 @@ static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
      *
      * While this won't cause a crash due to the EXTRA_STACK reserve
      * slots, it would still be an improper use of the API. */
-    if (current_depth <= cfg->encode_max_depth && lua_checkstack(l, 3))
+    if (current_depth <= cfg->encode_max_depth && lua_checkstack(l, 3) && roll_room())
         return;
 
     if (!cfg->encode_keep_buffer)
@@ -1120,7 +1123,7 @@ static void json_decode_descend(lua_State *l, json_parse_t *json, int slots)
     json->current_depth++;
 
     if (json->current_depth <= json->cfg->decode_max_depth &&
-        lua_checkstack(l, slots)) {
+        lua_checkstack(l, slots) && roll_room()) {
         return;
     }
 

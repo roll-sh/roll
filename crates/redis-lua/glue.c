@@ -8,7 +8,9 @@
  * hook, math.random's argument checks) lives here too.
  */
 
+#define _GNU_SOURCE /* pthread_getattr_np */
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -295,6 +297,46 @@ static void count_hook(lua_State *L, lua_Debug *ar) {
     if (hook_check == NULL || !hook_check(L)) return;
     lua_sethook(L, count_hook, LUA_MASKLINE, 0);
     lua_error(L); /* hook_check pushed the error object */
+}
+
+/* ---- the thread's stack ---- */
+
+/* What stays free of it for a command's own work, its reply, and an error's way out: a quarter, 1 MB at most. */
+static size_t reserve(size_t size) { return size / 4 < 1024 * 1024 ? size / 4 : 1024 * 1024; }
+
+/* Where that begins. Asked once for each thread, as they differ. */
+static char *stack_end(void) {
+    static __thread char *end;
+    if (end == NULL) {
+        end = (char *)1; /* (Where the system doesn't say: no end.) */
+#ifdef __APPLE__
+        pthread_t me = pthread_self();
+        size_t size = pthread_get_stacksize_np(me);
+        end = (char *)pthread_get_stackaddr_np(me) - size + reserve(size);
+#else
+        pthread_attr_t a;
+        void *from;
+        size_t size, guard = 0;
+        if (pthread_getattr_np(pthread_self(), &a) == 0) {
+            pthread_attr_getguardsize(&a, &guard);
+            if (pthread_attr_getstack(&a, &from, &size) == 0) end = (char *)from + guard + reserve(size);
+            pthread_attr_destroy(&a);
+        }
+#endif
+    }
+    return end;
+}
+
+/* Whether C code may go deeper: a call, a level of a pattern or of a value. */
+int roll_room(void) {
+    char here;
+    return &here > stack_end();
+}
+
+/* The hook, for work that is counted in C (lstrlib.c). */
+void roll_worked(lua_State *L, size_t *work) {
+    *work = 0;
+    if (lua_gethook(L) == count_hook && lua_checkstack(L, LUA_MINSTACK)) count_hook(L, NULL);
 }
 
 void roll_sethook(lua_State *L, roll_fn check) {

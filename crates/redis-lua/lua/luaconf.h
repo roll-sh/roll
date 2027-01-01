@@ -485,7 +485,8 @@
 /*
 @@ LUAL_BUFFERSIZE is the buffer size used by the lauxlib buffer system.
 */
-#define LUAL_BUFFERSIZE		BUFSIZ
+/* roll: as with musl, whatever the C library */
+#define LUAL_BUFFERSIZE		1024
 
 /* }================================================================== */
 
