@@ -440,6 +440,16 @@ impl Session {
         self.lit_plans.made
     }
 
+    /// How many statements took their table's rules as they were kept (`binder::kept_rules`).
+    pub fn kept_rule_uses(&self) -> u64 {
+        self.state.kept_rules.borrow().uses
+    }
+
+    /// Why the last rules that couldn't be kept couldn't.
+    pub fn rules_not_kept(&self) -> String {
+        self.state.kept_rules.borrow().why.clone()
+    }
+
     fn lit_plan(&mut self, p: &Prepared) -> Option<(Arc<BoundQuery>, Vec<Value>)> {
         let l = p.lit.as_deref()?;
         if self.lit_plans.map.get(&l.scan.shape)?.plans.is_empty() {
@@ -1463,7 +1473,7 @@ fn string_end(b: &[u8], i: usize) -> usize {
 /// A plan's Debug text with the numbers each binding gives its sub-selects and CTEs
 /// (`Binder::fresh_id`) in the order they appear: the same query bound twice reads the same, and
 /// what refers to one still has to refer to the same one.
-fn renumbered(text: &str) -> String {
+pub(crate) fn renumbered(text: &str) -> String {
     const MARKS: [&str; 3] = ["SUBQUERY#", "CteScan { id: ", "ctes: [("];
     let mut ids: Vec<&str> = Vec::new();
     let mut out = String::with_capacity(text.len());

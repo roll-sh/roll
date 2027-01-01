@@ -51803,3 +51803,11 @@ shape of its own; a session keeps 256 shapes, and large plans (over 32 parameter
 is planned each time, as before, and one not used for 2,048 queries makes room. Sessions share only plans with 64 or fewer. A statement with ten parameters or more never kept a plan before, a wide row neither: `same_plan`
 found `$1` in `$10` (`with_values`). **Still bound and planned each time:** a statement whose structure is new (its alias, its columns), a number for a domain over another number type, ARRAY[..] of literals, a cast
 with a length or to another type than the column's, a partitioned table, row security.
+
+**What a table prescribes for its rows is kept bound for a session** (`sql/binder/kept_rules.rs`; a373, 2027-01-01). A statement that runs no kept plan bound its table's defaults, CHECKs, domains, generated columns, index
+expressions and triggers anew each time (`Binder::table_rules`): for an INSERT of a new structure into a table with three CHECKs over functions that was 7 parts in 10 of its instructions (1,008 k, now 294 k; 18.6: 192 k). From a
+session's second such statement on, `statement_rules` takes them as they were kept, under the same catalog version, settings, search_path, role and row_security; never in a transaction with DDL of its own. They are bound for
+that by a binder of their own, which runs no function, and kept only if it is as new afterwards: `left` takes `Binder` apart without `..`, so **a field added to `Binder`, `Level`, `SelectState` or `TableRules` has to be decided about
+there.** What a binding may leave (the functions of generated columns, names a plan depends on, three flags) is kept with them and added to each statement. A call that runs a function (`PlCall`) has an id by which its result
+is cached: each statement's copy has new ones; anything else with an id isn't kept. No answer about rights is in them, nor row security. Builds with assertions bind them the usual way at every use and compare. DISCARD PLANS empties
+it. `RUST_LOG=pg_engine::kept_rules=debug` says why a table's aren't kept: 2 of 745 tables of the goldens. Not in it: COPY, DDL, the partitions rows are routed to.
