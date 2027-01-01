@@ -11,13 +11,13 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, GatewayInfo, GatewayMoved, GatewayPlan } from "@/lib/agents-api";
-import type { GatewayApi } from "@/lib/agents-gateway-api";
+import type { GatewayApi, GatewayShares, GatewaySharesApi } from "@/lib/agents-gateway-api";
 import { MOVE_OLD_KEY } from "@/lib/gateway-move";
 import { MODEL_PROVIDERS } from "@/lib/model-access";
 import type { Sandbox } from "@/lib/sandboxes-api";
 import { machine, machineConfig, mirrored, provider, SEAL_KEY, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, SIZE } from "@/test/agents-render";
-import { GatewayMenu, ManageLine, resetGatewayManage, UpdateGatewayLine } from "./manage";
+import { GatewayMenu, ManageLine, MoveToOrg, resetGatewayManage, UpdateGatewayLine } from "./manage";
 
 const running: GatewayInfo = { settings: { enabled: true, port: 8790 }, keys: [], clients: [], run: { state: "running", addresses: ["127.0.0.1:8790"], since: 1 } };
 const info = (name: string, gateway?: GatewayInfo) => ({ hostname: name, os: "linux" as const, arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider()], settings: machineConfig({}, gateway ? { gateway } : {}), seal_key: SEAL_KEY });
@@ -150,6 +150,44 @@ describe("the gateway card's menu", () => {
     expect(screen.getByText("2 API keys need adding again: Anthropic and OpenAI.")).toBeInTheDocument();
     await waitFor(() => expect(remove).toHaveBeenCalledWith("acme", "sbx_1"));
     expect(asked[1]).toMatch(/^Delete the sandbox model-access too\? .*its 1 thread goes with it/);
+  });
+
+  it("moves it to an organization after asking, on a sandbox rented there, and offers the old one", async () => {
+    const asked: string[] = [];
+    vi.spyOn(window, "confirm").mockImplementationOnce((q) => (asked.push(String(q)), false)).mockImplementation((q) => (asked.push(String(q)), true));
+    const fresh = machine({ id: "mch_org", name: "model-access", sandbox: { size: "small", tier: "shared", status: "running" }, info: info("model-access") });
+    const create = vi.fn(async () => ({ sandbox: { id: "sbx_2", name: "model-access" }, machine: { id: fresh.id } }) as never);
+    const list = vi.fn(async () => ({ sandboxes: [{ id: "sbx_1", machine: HOST.id }], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true }));
+    const remove = vi.fn(async () => null);
+    const shares = { machines: vi.fn(async () => [fresh]), move: vi.fn(async (): Promise<GatewayMoved> => ({ plan: { ...PLAN, host: fresh.id, members: [] }, wiped: true })) } as unknown as GatewaySharesApi;
+    const all: GatewayShares = {
+      shares: [{ org: { id: "own_1", name: "warm" }, sandboxes: true, since: 1, active: true, machines: [], bots: 0 }],
+      orgs: [{ id: "own_2", name: "crew", uses: null }, { id: "own_3", name: "own", uses: { id: "own_3", name: "own" } }],
+    };
+    const h = agentsHarness({ machines: [HOST, LAPTOP], ctx: { services: fakeServices({ gateway: { get: vi.fn(async () => PLAN), shares } as unknown as GatewayApi, sandboxes: { list: list as never, create, remove } }) } });
+    renderAgents(
+      <>
+        <MoveToOrg all={all} />
+        <ManageLine />
+      </>,
+      h,
+    );
+    const choose = async () => {
+      await userEvent.click(screen.getByRole("button", { name: "Move it to an organization" }));
+      const menu = await screen.findByRole("menu", { name: "Move it to an organization" });
+      expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["crew", "warm"]);
+      await userEvent.click(within(menu).getByRole("menuitem", { name: "crew" }));
+    };
+    await choose();
+    await waitFor(() => expect(asked).toHaveLength(1));
+    expect(asked[0]).toMatch(/^Move your model access to crew\? .*billed to crew.*Your own space stops using it, and so does warm\./);
+    expect(create).not.toHaveBeenCalled();
+
+    await choose();
+    expect(await screen.findByText("crew has its own model access now: yours moved there.")).toBeInTheDocument();
+    expect(create).toHaveBeenCalledWith("crew", { name: "model-access", size: SIZE.name });
+    expect(shares.move).toHaveBeenCalledWith("acme", "crew", fresh.id);
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("acme", "sbx_1"));
   });
 
   it("says a newer gateway is out, and updates it in place when asked", async () => {

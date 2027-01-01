@@ -2681,7 +2681,7 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
-POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to, org?} → GatewayMoved {plan, left?: [{what, why}], wiped}
        Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
        seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
        settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
@@ -2696,6 +2696,10 @@ POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {pla
        too old to export (it answers `gateway.export` with `UNKNOWN_COMMAND`) still moves: `to` gets
        `gateway.configure` with the settings and nothing sealed, and `left` names each sealed key
        (`why`: `MOVE_OLD_KEY`), each account (`MOVE_OLD_SIGNIN`) and the public address's keys.
+       With `org`, a person's gateway becomes that organization's (docs/code/gateway.md, "To an
+       organization") and `plan` is the organization's: `to` is one of its machines. 400 `{owner}`
+       is an organization; 403 the person doesn't run `org`; 404 `to` isn't `org`'s; 409 `org` has
+       a gateway of its own.
 PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
        The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
        plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,

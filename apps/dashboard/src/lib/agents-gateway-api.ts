@@ -12,6 +12,7 @@ import {
   gatewayPlanD,
   gatewaySigninD,
   gatewaySigninStatusD,
+  machineD,
   type GatewayAccount,
   type GatewayJoin,
   type GatewayKeyMade,
@@ -22,6 +23,7 @@ import {
   type GatewaySignin,
   type GatewaySigninStatus,
   type KeyLimits,
+  type Machine,
   type MachineId,
   type SealedSecret,
   type SigninFlow,
@@ -108,6 +110,10 @@ export interface GatewaySharesApi {
   /** `null`: nobody's. */
   shared(org: string): Promise<SharedGateway | null>;
   leave(org: string): Promise<void>;
+  /** The org's machines, for one to move it to. */
+  machines(org: string): Promise<Machine[]>;
+  /** It becomes the org's own, on `to`, one of the org's machines (docs/code/gateway.md, "To an organization"). */
+  move(person: string, org: string, to: MachineId): Promise<GatewayMoved>;
 }
 
 /** The owner's gateway plan (owner only: agent tokens get a 403). `get` answers `null` before one is set. */
@@ -170,6 +176,8 @@ export function createGatewayApi(call: Call): GatewayApi {
         await call("DELETE", `${base(person)}/shares/${enc(org)}`);
       },
       shared: async (org) => decode(nullable(sharedD), await call("GET", `${base(org)}/shared`)),
+      machines: async (org) => decode(array(machineD), await call("GET", `/v1/code/agents/${enc(org)}/machines`)),
+      move: async (person, org, to) => decode(gatewayMovedD, await call("POST", `${base(person)}/move`, { to, org })),
       leave: async (org) => {
         await call("DELETE", `${base(org)}/shared`);
       },
