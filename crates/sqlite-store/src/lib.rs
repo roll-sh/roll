@@ -47,11 +47,13 @@ mod formats;
 mod frame;
 mod layer;
 mod merge;
+mod room;
 mod stack;
 
 pub use db::{Commit, Db, Snapshot, Writer};
 pub use tenant_log::At;
 
+pub use budget::Who;
 use bytes::Bytes;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -140,13 +142,16 @@ pub struct StoreConfig {
     /// `flush_commits` of them: what a node that takes over must replay. (Or up to a quarter less: each has its own bounds.)
     pub flush_bytes: usize,
     pub flush_commits: u64,
+    /// What all databases of the node together may hold of commits that aren't in layers yet: one owner half of it, one database
+    /// 16 times `flush_bytes` or that (`room.rs`).
+    pub unflushed_bytes: usize,
     /// Merges at a time, for all databases of the node together.
     pub merges: usize,
 }
 
 impl Default for StoreConfig {
     fn default() -> Self {
-        Self { memory_bytes: 256 << 20, disk: None, spill_bytes: 4 << 20, flush_bytes: 4 << 20, flush_commits: 1024, merges: 2 }
+        Self { memory_bytes: 256 << 20, disk: None, spill_bytes: 4 << 20, flush_bytes: 4 << 20, flush_commits: 1024, unflushed_bytes: 256 << 20, merges: 2 }
     }
 }
 
@@ -162,6 +167,10 @@ pub struct Store {
     ahead_pages: usize,
     /// The next open database's number in the caches.
     next: AtomicU64,
+    unflushed: Arc<budget::Budget>,
+    /// The open databases, by that number: those that are written out when others need room.
+    open: parking_lot::Mutex<std::collections::HashMap<u64, std::sync::Weak<db::Core>>>,
+    short: parking_lot::Mutex<room::Short>,
 }
 
 impl Store {
@@ -179,6 +188,9 @@ impl Store {
             ahead: Arc::new(Semaphore::new(ahead_pages)),
             ahead_pages,
             next: AtomicU64::new(1),
+            unflushed: room::budget(&cfg),
+            open: Default::default(),
+            short: Default::default(),
             log,
             cfg,
         }))
@@ -209,6 +221,11 @@ impl Store {
 
     pub async fn delete(&self, id: &str) -> Result<()> {
         Ok(self.log.delete(id).await?)
+    }
+
+    /// What commits take that aren't in layers yet, and the most they may.
+    pub fn unflushed(&self) -> (usize, usize) {
+        (self.unflushed.held(), self.unflushed.share().node)
     }
 
     pub fn log(&self) -> &Arc<Log> {
