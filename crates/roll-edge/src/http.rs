@@ -68,6 +68,26 @@ pub trait Observe: Send + Sync + 'static {
     fn name(&self, host: &Host) -> &'static str;
 
     fn observe(&self, host: &Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body>;
+
+    /// The client of a request left before its answer began: there is no response to see. `route`: its pattern, where it's known.
+    fn left(&self, host: &Host, method: &Method, started: Instant, route: Option<&str>);
+}
+
+/// A request until its answer begins: dropped before, its client left.
+struct Waiting<'a> {
+    observe: Option<&'a dyn Observe>,
+    host: &'a Host,
+    method: &'a Method,
+    started: Instant,
+    route: Option<Route>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(o) = self.observe {
+            o.left(self.host, self.method, self.started, self.route.as_ref().and_then(Route::pattern));
+        }
+    }
 }
 
 pub struct HttpsConfig {
@@ -291,10 +311,12 @@ async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, 
     if let (Some(o), Some(r)) = (&cfg.observe, req.extensions().get::<Route>()) {
         r.on(o.name(&host));
     }
+    let mut waiting = Waiting { observe: cfg.observe.as_deref(), host: &host, method: &method, started, route: req.extensions().get::<Route>().cloned() };
     let resp = match host_name {
         Some(name) => route(req, accepted, cfg, routes, &host, &name).await,
         None => text(StatusCode::BAD_REQUEST, "no Host header\n"),
     };
+    waiting.observe = None;
     match &cfg.observe {
         Some(o) => o.observe(&host, &method, started, resp),
         None => resp,

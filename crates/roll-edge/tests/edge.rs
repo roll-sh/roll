@@ -362,18 +362,65 @@ const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: api.roll.test\r\n\r\n";
 
 /// The HTTPS listener in front of `api`: its address, a client for it, and its drain.
 async fn serving(api: axum::Router) -> (SocketAddr, TlsConnector, Drain) {
+    serving_seen(api, None).await
+}
+
+async fn serving_seen(api: axum::Router, observe: Option<Arc<dyn roll_edge::http::Observe>>) -> (SocketAddr, TlsConnector, Drain) {
     let hosts = hosts();
     let cert = roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
     let routes = move |_: &Host, _: &Uri, _: &HeaderMap| Target::Router(api.clone());
-    let cfg = HttpsConfig { hosts, cloudflare: TrustedProxies::parse("").unwrap(), listen: ListenOptions { proxy_protocol: true, ..Default::default() }, origin_pull: None, observe: None };
+    let cfg = HttpsConfig { hosts, cloudflare: TrustedProxies::parse("").unwrap(), listen: ListenOptions { proxy_protocol: true, ..Default::default() }, origin_pull: None, observe };
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let drain = Drain::new();
     drain.set_serving(true);
     tokio::spawn(roll_edge::http::serve(l, roll_edge::tls::server_config(store, roll_edge::http::ALPN), Arc::new(cfg), Arc::new(routes), drain.clone()));
     (addr, connector(&[leaf(&cert)], None), drain)
+}
+
+/// A client that leaves before its answer begins is told of, with the route it waited at; one that got its answer isn't.
+#[tokio::test]
+async fn a_client_that_leaves_before_its_answer_is_told_of() {
+    #[derive(Default)]
+    struct Left(std::sync::Mutex<Vec<(String, Option<String>, Duration)>>);
+    impl roll_edge::http::Observe for Left {
+        fn name(&self, _: &Host) -> &'static str {
+            "api"
+        }
+        fn observe(&self, _: &Host, _: &axum::http::Method, _: std::time::Instant, resp: axum::response::Response) -> axum::response::Response {
+            resp
+        }
+        fn left(&self, _: &Host, method: &axum::http::Method, started: std::time::Instant, route: Option<&str>) {
+            self.0.lock().unwrap().push((method.to_string(), route.map(str::to_string), started.elapsed()));
+        }
+    }
+    // (As rolld's access layer does.)
+    let says = axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+        if let (Some(r), Some(m)) = (req.extensions().get::<roll_edge::drain::Route>(), req.extensions().get::<axum::extract::MatchedPath>()) {
+            r.is(m.as_str());
+        }
+        next.run(req).await
+    });
+    let api = axum::Router::new().route("/", get(|| async { "answer" })).route("/slow/{id}", get(|| async { std::future::pending::<&str>().await })).layer(says);
+    let left = Arc::new(Left::default());
+    let (addr, c, _drain) = serving_seen(api, Some(left.clone())).await;
+    let mut io = kept_open(addr, &c).await;
+    io.write_all(b"GET /slow/hidden?also=hidden HTTP/1.1\r\nHost: api.roll.test\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(left.0.lock().unwrap().is_empty(), "it still waits");
+    drop(io);
+    for _ in 0..200 {
+        if !left.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left = left.0.lock().unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!((left[0].0.as_str(), left[0].1.as_deref()), ("GET", Some("/slow/{id}")));
+    assert!(left[0].2 >= Duration::from_millis(100), "{left:?}");
 }
 
 /// A connection that had an answer (to [`ASK`]) and stays open.
