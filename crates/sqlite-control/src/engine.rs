@@ -69,6 +69,19 @@ impl Open {
     }
 }
 
+/// What this node's databases hold of its memory, in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Holds {
+    /// What clients sent and are told.
+    pub clients: usize,
+    /// Pages that are kept to be read again.
+    pub pages: usize,
+    /// Commits that aren't in layers yet.
+    pub unflushed: usize,
+    /// Its workers, which are processes of their own.
+    pub workers: usize,
+}
+
 pub struct Engine {
     me: Weak<Engine>,
     store: Arc<Store>,
@@ -90,6 +103,10 @@ impl Engine {
         // (What a node of this size has room for.)
         cfg.answer_bytes = cfg.answer_bytes.min(pool.limits().answer_bytes as usize);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool, usage, tokens, open: Mutex::default(), idle, cfg, control: OnceLock::new() }))
+    }
+
+    pub fn holds(&self) -> Holds {
+        Holds { clients: self.pool.memory().held(), pages: self.store.cached(), unflushed: self.store.unflushed().0, workers: self.pool.held() }
     }
 
     pub(crate) fn counts_for(&self, control: &Arc<Control>) {

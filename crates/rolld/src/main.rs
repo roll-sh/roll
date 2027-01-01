@@ -749,7 +749,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
 
     // Which product holds how much of the node's memory, by what each counts itself.
-    let mut holds: Vec<logs::Holds> = databases.as_ref().map(|d| d.holds()).unwrap_or_default();
+    let mut memory = databases.as_ref().map(|d| d.holds()).unwrap_or_default();
+    let holds = &mut memory.held;
     let weak = std::sync::Arc::downgrade(&room);
     holds.push(("requests", Box::new(move || Some(weak.upgrade()?.held() as u64))));
     if let Some(r) = &redis {
@@ -772,7 +773,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let weak = std::sync::Arc::downgrade(&s.control);
         holds.push(("search", Box::new(move || Some(weak.upgrade()?.node.held_bytes()))));
     }
-    logs::watch_memory(cluster.node_id().to_string(), holds);
+    logs::watch_memory(cluster.node_id().to_string(), memory);
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;

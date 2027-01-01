@@ -537,14 +537,23 @@ impl Databases {
         }
     }
 
-    /// What both hold of this node's memory, by part. (Sessions that sleep are in roll mysql's own budget for them.)
-    pub fn holds(&self) -> Vec<crate::logs::Holds> {
-        let Some(m) = self.mysql_engine.as_ref().map(Arc::downgrade) else { return Vec::new() };
-        let of = |name, held: fn(&mysql_control::engine::Engine) -> usize| -> crate::logs::Holds {
-            let m = m.clone();
-            (name, Box::new(move || Some(held(&*m.upgrade()?) as u64)))
-        };
-        vec![of("mysql_clients", |m| m.holds().clients), of("mysql_blocks", |m| m.holds().blocks), of("mysql_unflushed", |m| m.holds().unflushed)]
+    /// What both hold of this node's memory, by part, and what they may still be given of it ([`free`]). (Sessions of roll mysql's that sleep are in a
+    /// budget of their own, and not in this.)
+    pub fn holds(&self) -> crate::logs::Memory {
+        fn of<T: Send + Sync + 'static>(t: &Arc<T>, name: &'static str, held: fn(&T) -> usize) -> crate::logs::Holds {
+            let t = Arc::downgrade(t);
+            (name, Box::new(move || Some(held(&*t.upgrade()?) as u64)))
+        }
+        let mut all = crate::logs::Memory::default();
+        if let Some(m) = &self.mysql_engine {
+            all.held.extend([of(m, "mysql_clients", |m| m.holds().clients), of(m, "mysql_blocks", |m| m.holds().blocks), of(m, "mysql_unflushed", |m| m.holds().unflushed)]);
+        }
+        if let Some(s) = self.sqlite.as_ref().map(|s| &s.engine) {
+            all.held.extend([of(s, "sqlite_clients", |s| s.holds().clients), of(s, "sqlite_pages", |s| s.holds().pages), of(s, "sqlite_unflushed", |s| s.holds().unflushed)]);
+            all.beside.push(of(s, "sqlite_workers", |s| s.holds().workers));
+        }
+        all.more = Some(of(&self.free, "databases", |f| f.more()));
+        all
     }
 
     /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
