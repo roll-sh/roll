@@ -530,6 +530,11 @@ pub(crate) fn set_compiled_bytes(bytes: usize) {
     drop(TEXTS.set_capacity(bytes / 4 * 3));
 }
 
+/// Empty it: memory is short (`lru::let_all_go`).
+pub(crate) fn let_compiled_go() {
+    drop((COMPILED_CLEAN.clear(), TEXTS.clear()));
+}
+
 /// `compile_spec`, and whether compiling warned (whether or not the warning was shown).
 fn compile_spec_warned(ctx: &ExecCtx, f: &Function, pseudo_array: bool) -> Result<bool> {
     let mut spec = function_spec(f, false, None);

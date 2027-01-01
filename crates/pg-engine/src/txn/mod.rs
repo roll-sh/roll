@@ -807,6 +807,7 @@ impl Database {
             journal_base: 0,
             runs: None,
             buf_bytes: 0,
+            compact_rows: 0,
             rollbacks: 0,
             cid: 0,
             write_cid: 0,
@@ -1462,6 +1463,8 @@ pub struct TxnState {
     runs: Option<Box<Runs>>,
     /// About how many bytes `writes` and `journal` hold.
     buf_bytes: usize,
+    /// Rows locked one by one into the compact set so far.
+    compact_rows: usize,
     /// ROLLBACK TO SAVEPOINTs so far: the journal was cut back (`Snap`).
     rollbacks: u64,
     /// The command counter (CommandCounterIncrement): the last command id handed out.
@@ -1984,6 +1987,7 @@ impl TxnState {
     /// Start a statement: READ COMMITTED takes a fresh snapshot.
     pub fn begin_statement(&mut self, needs_snapshot: bool) -> Result<()> {
         Ends::with(self);
+        crate::lastnet::begins();
         // (What an earlier statement deferred is the next one's to see.)
         self.flush_entry_deletes()?;
         self.close_sink()?;
@@ -5039,7 +5043,15 @@ impl TxnState {
             self.table_used = true;
             // (The transaction's own lock is in the main table once it has its id: `cur_xid`.)
             let xact_held = holder == self.id && self.xid != 0 && self.xact_locks.contains(&self.id);
-            match self.db.locks.hold_compact_unique_key(key, self.id, proc, holder, xid, row_key, xact_held) {
+            let hold = |may_grow| self.db.locks.hold_compact_unique_key(key, self.id, proc, holder, xid, row_key, xact_held, may_grow);
+            let took = match hold(false) {
+                Ok(t) => t,
+                Err(n) => {
+                    crate::lastnet::ask(n)?;
+                    hold(true).unwrap_or(None)
+                }
+            };
+            match took {
                 Some(true) => {
                     // (As `lock` and `hold_unique_key` do: the transaction's own lock, which
                     // waiting for it waits on, and its subtransaction's.)
@@ -5267,6 +5279,14 @@ impl TxnState {
         self.db.locks.mark_rows_modified_compact(keys, self.id, holder);
     }
 
+    /// A bulk statement is about to lock `rows` more: room for what its compact set would take at once (`lastnet::ask`).
+    pub(crate) fn room_for_row_locks(&self, rows: usize) -> Result<()> {
+        match self.row_locks.len() < bulklocks::compact_after() {
+            true => Ok(()),
+            false => crate::lastnet::ask(self.db.locks.compact_rows_grow_by(self.id, rows)),
+        }
+    }
+
     /// `lock_row` of a bulk statement's next rows `keys` of a table, in their order, in one
     /// trip to the lock manager where nothing can conflict: past the transaction's first row
     /// locks, those its compact set takes at once (`LockManager::lock_rows_compact`). Returns
@@ -5397,6 +5417,13 @@ impl TxnState {
             }
             if !compacted {
                 self.row_locks.push((key.to_vec(), self.savepoints.len()));
+            } else {
+                // (From time to time: one at a time each would ask.)
+                const ROWS: usize = 4096;
+                self.compact_rows += 1;
+                if self.compact_rows.is_multiple_of(ROWS) {
+                    self.room_for_row_locks(ROWS + 1)?;
+                }
             }
         }
         // (A row lock may have waited for a transaction that committed DDL: a catalog row's

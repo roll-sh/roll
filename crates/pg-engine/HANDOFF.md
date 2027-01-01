@@ -51864,3 +51864,19 @@ Tests: `packed.rs` (`what_goes_first`, `packed_models_answer_as_models_do`, `lea
 every table after each statement and `ROLL_PACK_MODELS=leaves` puts every leaf out: golden, wire, twophase and models_kept pass with them.
 - A materialized view's rows are a table outside `Catalog::tables` (`ViewDef::storage`): what keeps models and lets them go looks tables up by `Catalog::index_table`. Until then a view lost its empty last pages and its visibility map over a
   clean restart (128 pages became 85); no row moved. Test `a_materialized_views_pages_are_kept`.
+
+## The last net: a statement fails before the database is ended for its memory (agent 375, 2027-01-01)
+
+`lastnet.rs`. roll's servers end a compute whose own pages are over its size, looked at once a second. A statement may hold what has no bound (an array of millions of elements; until the next step a lock for each row it adds): one INSERT .. SELECT of 10 million rows
+into a table with a primary key, or of 3 million with two more unique indexes, got a database of 256 MB ended.
+
+- **Who watches:** a thread (`watch`, a server's only), by `configuration::memory_and_used`, the number the servers go by: 4 times a second at rest, every 2 ms from 88 % on.
+- **First** the caches, plans and freed memory go (`give_back`, every two seconds at most). Then the next statement that holds something large fails with 53200, where it might have been cancelled (`ExecCtx::check`); one, and the next after 20 ms at the earliest.
+- **Something large:** the allocator says when a block grows past a megabyte (`grew`, a thread's mark, gone with the next statement). Ordinary statements have none and never fail. COMMIT, ROLLBACK, recovery and the server's own sessions don't ask.
+- **A jump** is asked for first (`ask`): the slots of a compact lock set double at once (`KeySet::grows_by`).
+- **The allocator** (`Memory` in roll-engine): blocks of 8 MB and more are the C library's, each a mapping of its own. They grow in place; mimalloc takes the new one whole beside the old (226 MB at a size of 192). By the layout's size alone, which whoever frees a
+  block gives again. What that compares is won back by `mi_malloc` in place of `mi_malloc_aligned`: single-row statements take 1.4 to 1.9 % fewer instructions than before.
+- **Kept free:** 3 % of the memory, 14 MB at least, a tenth at most.
+- At 256 MB: INSERT .. SELECT, COPY, UPDATE of the key with 3 and 10 million rows finish or fail, peak 255 MB; sixteen sessions that load and update 80,000 rows each: some fail, the others go on, peak 251 MB (`~/.cache/a375/uq/uq.py`, `wr/writers.py`). Test
+  `compute_memory::a_statement_too_large_fails_alone` (not on gVisor, which counts a file's pages as the process's own).
+- Not covered: many small blocks (a hash table of small entries grows by its slots, which count; a tree of nodes doesn't), helpers of a parallel scan (their statement's own thread is asked), and memory that isn't any statement's.

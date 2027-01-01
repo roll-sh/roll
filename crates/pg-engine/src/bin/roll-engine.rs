@@ -15,7 +15,90 @@ use std::time::Duration;
 // own global allocator.
 #[cfg(not(feature = "heapprof"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: Memory = Memory;
+
+/// mimalloc; but the largest blocks are the C library's, each a mapping of its own: one grows in place, where mimalloc takes the new
+/// one whole beside it, and is the system's again at once. And it says when a large block grows (`pg_engine::lastnet`).
+#[cfg(not(feature = "heapprof"))]
+struct Memory;
+
+/// Blocks of so many bytes are the C library's (by their layout, which whoever frees or grows one gives again).
+#[cfg(not(feature = "heapprof"))]
+const MAPPED: usize = 8 << 20;
+
+// SAFETY: each block comes from, grows in and goes back to one of two allocators, by its layout's size alone.
+#[cfg(not(feature = "heapprof"))]
+unsafe impl std::alloc::GlobalAlloc for Memory {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        // (Any block of mimalloc's is aligned to 8 bytes: nearly all of ours need no more, and its way for others is longer.)
+        if l.size() < MAPPED && l.align() <= 8 { unsafe { mapped::mi_malloc(l.size()).cast() } } else { unsafe { mapped::alloc(l) } }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if l.size() < MAPPED && l.align() <= 8 { unsafe { mapped::mi_zalloc(l.size()).cast() } } else { unsafe { mapped::alloc_zeroed(l) } }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if l.size() >= MAPPED { unsafe { mapped::dealloc(p, l) } } else { unsafe { mimalloc::MiMalloc.dealloc(p, l) } }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        if n < pg_engine::lastnet::LARGE && l.size() < MAPPED { unsafe { mimalloc::MiMalloc.realloc(p, l, n) } } else { unsafe { mapped::realloc(p, l, n) } }
+    }
+}
+
+#[cfg(not(feature = "heapprof"))]
+mod mapped {
+    use super::{MAPPED, Memory};
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    unsafe extern "C" {
+        pub fn mi_malloc(size: usize) -> *mut std::ffi::c_void;
+        pub fn mi_zalloc(size: usize) -> *mut std::ffi::c_void;
+    }
+
+    #[cold]
+    pub unsafe fn alloc(l: Layout) -> *mut u8 {
+        if l.size() >= MAPPED { unsafe { System.alloc(l) } } else { unsafe { mimalloc::MiMalloc.alloc(l) } }
+    }
+
+    #[cold]
+    pub unsafe fn alloc_zeroed(l: Layout) -> *mut u8 {
+        if l.size() >= MAPPED { unsafe { System.alloc_zeroed(l) } } else { unsafe { mimalloc::MiMalloc.alloc_zeroed(l) } }
+    }
+
+    #[cold]
+    pub unsafe fn dealloc(p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+
+    /// A large block grows or shrinks: in its allocator, or from one to the other.
+    #[cold]
+    pub unsafe fn realloc(p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if n > l.size() {
+            pg_engine::lastnet::grew(n);
+        }
+        match (l.size() >= MAPPED, n >= MAPPED) {
+            (true, true) => unsafe { System.realloc(p, l, n) },
+            (false, false) => unsafe { mimalloc::MiMalloc.realloc(p, l, n) },
+            _ => {
+                // SAFETY: the caller's: `n` isn't 0, nor too large for the alignment.
+                let new = unsafe { Memory.alloc(Layout::from_size_align_unchecked(n, l.align())) };
+                if !new.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(p, new, l.size().min(n));
+                        Memory.dealloc(p, l);
+                    }
+                }
+                new
+            }
+        }
+    }
+}
 
 // A sampling heap profile of where memory goes (`ROLL_HEAPPROF`, see the module).
 #[cfg(feature = "heapprof")]
@@ -307,6 +390,7 @@ fn main() -> anyhow::Result<()> {
     pg_engine::lru::set_plan_cache_bytes(profile.plan_cache_bytes);
     pg_engine::lru::set_models_ahead_bytes(profile.models_bytes);
     pg_engine::lru::bound_models_by_memory();
+    pg_engine::lastnet::watch(idle::trim);
     let defaults = pg_engine::storage::Reclaim::default();
     pg_engine::storage::set_reclaim(
         a.reclaim_dead_percent.unwrap_or(defaults.dead_percent),
@@ -506,6 +590,13 @@ mod idle {
     /// First thing in `main`: pages faulted before the prctl keep their huge pages
     /// (after the arguments were parsed, 100 idle sessions took 32-34 MB; first thing, 31).
     pub fn setup() {
+        // (The largest blocks, `Memory`, stay mappings of their own: by itself the C library keeps them in its heap once one was freed,
+        // where they grow by being copied.)
+        #[cfg(target_env = "gnu")]
+        // SAFETY: sets a number of the C library's allocator.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20)
+        };
         // SAFETY: prctl with PR_SET_THP_DISABLE only sets a flag of this process.
         unsafe { prctl(PR_SET_THP_DISABLE, 1 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) };
         // Memory freed by busy threads, or by threads that ended, goes back to the system
@@ -523,6 +614,12 @@ mod idle {
                 }
             });
         pg_engine::server::set_idle_hook(release_stack);
+    }
+
+    /// The allocator's free memory goes back to the system.
+    pub fn trim() {
+        // SAFETY: mi_collect only returns free memory of the global allocator.
+        unsafe { mi_collect(true) };
     }
 
     /// A connection's thread idle for a while (`server::set_idle_hook`): the stack its

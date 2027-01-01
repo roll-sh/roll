@@ -8767,6 +8767,7 @@ impl DeleteNode {
         let mut newer: Vec<(usize, Row)> = Vec::new();
         let mut placed = Vec::with_capacity(n);
         let mut i = 0;
+        ctx.txn.borrow().room_for_row_locks(n)?;
         while i < n {
             placed.clear();
             let fast = ctx.txn.borrow_mut().lock_rows_compact(keys[i..].iter().copied(), mode, &mut placed);

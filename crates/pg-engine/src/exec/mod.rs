@@ -674,6 +674,11 @@ pub fn set_client_end(f: Option<Box<dyn Fn() -> Option<ClientEnd>>>) {
     CLIENT_END.with(|c| *c.borrow_mut() = f);
 }
 
+/// Whether this thread serves a connection.
+pub(crate) fn serves_client() -> bool {
+    CLIENT_END.with(|c| c.borrow().is_some())
+}
+
 /// Whether this thread's session is over (None: it isn't, or the thread serves no connection).
 pub fn client_end() -> Option<ClientEnd> {
     CLIENT_END.with(|c| c.borrow().as_ref().and_then(|f| f()))
@@ -2330,6 +2335,7 @@ impl<'a> ExecCtx<'a> {
     #[inline(never)]
     pub(crate) fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
+        crate::lastnet::check()?;
         timed_out(self.deadline)
     }
 
