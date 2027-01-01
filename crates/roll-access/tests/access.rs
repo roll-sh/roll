@@ -6076,6 +6076,88 @@ async fn a_members_role_decides_what_they_do() {
     }
 }
 
+/// docs/workspace.md, "Sharing one thing": a cluster of ada's project shared with dee's is what it's
+/// shared for to the people there, by their role there, and never more; the project it belongs to
+/// stays a stranger's, and it's over the moment it's stopped.
+#[tokio::test]
+async fn a_shared_cluster_is_its_people_s_as_far_as_it_s_shared_and_nothing_else_of_its_project() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_ada", "ada"), ("usr_bob", "bob"), ("usr_cy", "cy"), ("usr_dee", "dee"), ("usr_eve", "eve")] {
+        d.people.add(u, h);
+    }
+    let made = async |who: &str, name: &str| d.as_user(who, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await.1["id"].as_str().unwrap().to_string();
+    let invite = async |by: &str, to: &str, who: &str, role: &str| {
+        let (s, inv) = d.as_user(by, Method::POST, &format!("/v1/workspace/projects/{to}/invites"), Some(json!({ "email": format!("{who}@acme.test"), "role": role }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(d.as_user(&format!("usr_{who}"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    };
+    let (from, to) = (made("usr_ada", "web").await, made("usr_dee", "team").await);
+    for (who, role) in [("ada", "admin"), ("bob", "viewer"), ("cy", "developer")] {
+        invite("usr_dee", &to, who, role).await;
+    }
+    let search = roll_workspace::Kind::Search;
+    for r in ["cl_home", "cl_other"] {
+        d.workspace.place(roll_workspace::Scope::All, &from, search, r, 0.0, 0.0).unwrap();
+        d.workspace.set_home(&roll_workspace::Actor::operator(), &from, search, r, false).unwrap();
+    }
+    let share = format!("/v1/workspace/projects/{from}/resources/search/cl_home/shares/{to}");
+    let (ok, no, gone) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+    // (reads, branches, a read key, a data key, a new admin password, deletes)
+    let matrix = async |who: &str, cluster: &str| {
+        let c = format!("/v1/search/clusters/{cluster}");
+        let of = async |m: Method, rest: &str, body: Option<Value>| d.as_user(who, m, &format!("{c}{rest}"), body).await.0;
+        [
+            of(Method::GET, "", None).await,
+            of(Method::POST, "/branches", Some(json!({ "name": "b" }))).await,
+            of(Method::POST, "/keys", Some(json!({ "name": "k", "access": "read" }))).await,
+            of(Method::POST, "/keys", Some(json!({ "name": "k", "access": "data" }))).await,
+            of(Method::POST, "/password", None).await,
+            of(Method::DELETE, "", None).await,
+        ]
+    };
+    assert_eq!(d.as_user("usr_dee", Method::PUT, &share, Some(json!({ "access": "use" }))).await.0, gone, "not dee's to share");
+    assert_eq!(matrix("usr_dee", "cl_home").await, [gone; 6]);
+
+    // To view: everyone there reads it, its owner's people as before.
+    let (s, to_it) = d.as_user("usr_ada", Method::PUT, &share, Some(json!({ "access": "view" }))).await;
+    assert_eq!((s, to_it["name"].as_str()), (ok, Some("team")), "{to_it}");
+    for who in ["usr_bob", "usr_cy", "usr_dee"] {
+        assert_eq!(matrix(who, "cl_home").await, [ok, no, no, no, no, no], "{who}");
+    }
+    assert_eq!(matrix("usr_ada", "cl_home").await, [ok; 6]);
+    // To use: by their role there, and never what changes or deletes it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &share, Some(json!({ "access": "use" }))).await.0, ok);
+    for (who, want) in [("usr_bob", [ok, no, no, no, no, no]), ("usr_cy", [ok, ok, ok, no, no, no]), ("usr_dee", [ok, ok, ok, no, no, no]), ("usr_eve", [gone; 6])] {
+        assert_eq!(matrix(who, "cl_home").await, want, "{who}");
+    }
+    // Nothing else of the project it belongs to, which is a stranger's still.
+    assert_eq!(matrix("usr_dee", "cl_other").await, [gone; 6]);
+    assert_eq!(d.as_user("usr_dee", Method::GET, &format!("/v1/workspace/projects/{from}"), None).await.0, gone);
+    let (_, list) = d.as_user("usr_cy", Method::GET, "/v1/search/clusters", None).await;
+    assert_eq!(ids(&list), ["cl_home"]);
+
+    // What the page reads goes by the same rules, for whoever shared it too.
+    let can = async |who: &str, project: &str| d.as_user(who, Method::GET, &format!("/v1/workspace/projects/{project}/can"), None).await.1["resources"]["search:cl_home"]["can"].clone();
+    assert_eq!(can("usr_bob", &to).await, json!(["read"]));
+    assert_eq!(can("usr_dee", &to).await, json!(["read", "write", "reveal"]));
+
+    // A token of theirs reaches it as they do; one confined to the project it's shared with doesn't.
+    let c = "/v1/search/clusters/cl_home";
+    assert_eq!(d.call(&d.everything("usr_cy").await, Method::GET, c, None).await.0, ok);
+    let (s, t) = d.as_user("usr_dee", Method::POST, "/v1/access/tokens", Some(json!({ "name": "team", "rules": [{ "product": "search", "resources": [{ "project": to }], "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!(d.call(t["token"].as_str().unwrap(), Method::GET, c, None).await.0, no);
+
+    // Stopped: over on the next request, by a token of theirs too.
+    let cys = d.everything("usr_cy").await;
+    assert_eq!(d.as_user("usr_ada", Method::DELETE, &share, None).await.0, StatusCode::NO_CONTENT);
+    for who in ["usr_bob", "usr_cy", "usr_dee"] {
+        assert_eq!(matrix(who, "cl_home").await, [gone; 6], "{who}");
+    }
+    assert_eq!(d.call(&cys, Method::GET, c, None).await.0, gone);
+}
+
 /// What the gate tells a product a caller may do beside the route's own action (`Capable`: SQL runs
 /// as more than a writer, and drops things) is its person's role's too, whatever their token's
 /// rules say.

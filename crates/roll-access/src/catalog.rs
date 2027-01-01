@@ -2511,6 +2511,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")).takes_out(TakesOut::Project),
     row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
     row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
+    // One thing shared with another project: its own project's admins decide; the workspace asks
+    // what the other project takes.
+    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
     // Only where cards already here stand: a developer's too, by their rule for this one part.
     row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
     // What the caller may do on each card, for a page to know which buttons to show

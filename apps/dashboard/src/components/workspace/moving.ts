@@ -1,7 +1,7 @@
 import type { Service } from "@/lib/apps-api";
 import { toDo } from "@/lib/reauth";
 import { ApiError, callQuiet } from "@/lib/roll-api";
-import { canDo, workspaceApi, type MoveAsks, type PlacedResource, type ProjectCan, type ResourceKind, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
+import { canDo, workspaceApi, type MoveAsks, type PlacedResource, type ProjectCan, type ResourceKind, type RoleRules, type SharedFrom, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
 import { freeSpot, KIND_PRODUCT, resourceKey, spotWithin, type ResourceView } from "@/lib/workspace-resources";
 import { workspace, workspaceState } from "@/lib/workspace-store";
@@ -46,10 +46,18 @@ export const homesFor = (project: WorkspaceProject, r: PlacedResource, seen: rea
 export const letsIn = (project: WorkspaceProject, r: PlacedResource, { said, admin, products }: Asker & { products?: readonly string[] }) =>
   admin && hasHome(r.kind, r.home) && !!products?.includes(KIND_PRODUCT[r.kind]) && r.ref !== "default" && r.home === "nowhere" && !said?.resources[resourceKey(r)]?.members && !r.provisioning && manages(project.role) && outright(said, resourceKey(r));
 
+/** Whose it is, on the card of what another project shares. */
+export const sharedSaid = ({ org, by }: SharedFrom) => (org || by ? `Shared by ${org ? org.display_name || org.name : by}` : "Shared with this project");
+/** What can be shared on its own (docs/workspace.md, "Sharing one thing"). */
+const SHARED: ReadonlySet<ResourceKind> = new Set(["postgres", "redis", "sqlite", "mysql", "search", "mcp_upstream", "service"]);
+/** It's this project's own, and the person manages that. */
+export const sharesOut = (project: WorkspaceProject, r: PlacedResource, { said }: Pick<Asker, "said">) =>
+  SHARED.has(r.kind) && !r.shared_from && (r.home === "here" || r.kind === "service") && !r.provisioning && manages(project.role) && outright(said, resourceKey(r));
+
 /** Where a card and what it stands for can go: the same owner's other projects. An app's admin may move it, by its own way (its settings). */
 export function goesTo(project: WorkspaceProject, r: PlacedResource, projects: readonly WorkspaceProject[], { said, admin }: Asker): WorkspaceProject[] {
   // Not known yet where it's at home: its home would move along unasked.
-  if ((!admin && r.kind !== "service") || r.provisioning || (HOMED.has(r.kind) && r.home === undefined) || !manages(project.role) || !outright(said, resourceKey(r))) return [];
+  if ((!admin && r.kind !== "service") || r.shared_from || r.provisioning || (HOMED.has(r.kind) && r.home === undefined) || !manages(project.role) || !outright(said, resourceKey(r))) return [];
   return projects.filter((p) => p.id !== project.id && (p.owner ?? "") === (project.owner ?? "") && manages(p.role));
 }
 

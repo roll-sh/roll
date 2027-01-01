@@ -341,6 +341,9 @@ apps, buckets and secrets, as far as the role goes.
 - Everybody in the project sees that it's shared with the org (`GET …/groups`, `source` `org:<id>`), and the org's
   people see it among its projects, with who shared it (`Project.shared_with`).
 
+One thing of a project (a database, without the rest) is shared with another project instead, an org's too:
+docs/workspace.md, "Sharing one thing".
+
 Underneath it's a group's role (docs/workspace.md, "Sharing with an org"), so there's no second way to get into a
 project.
 

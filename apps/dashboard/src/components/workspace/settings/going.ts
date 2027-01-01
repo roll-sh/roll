@@ -49,6 +49,7 @@ function whose(r: PlacedResource, others: readonly WorkspaceProject[], told: boo
   // The code is its owner's, whichever project deploys it.
   if (r.kind === "repo") return { stays: `Stays with ${r.ref.split("/")[0]}` };
   if (r.kind === "ci") return { stays: "Its jobs go on running on roll" };
+  if (r.shared_from) return { stays: "Stays, it's only shared with this project" };
   const seen = inToo(r, others).map((p) => p.name);
   const too = seen.length ? `in ${few(seen)} too` : r.shared ? "on another project's canvas too" : undefined;
   if (r.home === "elsewhere") return { stays: seen.length ? `Stays, it's in ${few(seen)}` : `Stays, it's ${too ?? "another project's"}` };
@@ -87,7 +88,7 @@ export function turnedUp(homes: readonly Home[] | null | undefined, things: read
   const more = unnamed(homes, things);
   return more.length ? `${few(more.map((h) => h.name))} ${more.length === 1 ? "isn't" : "aren't"} in the list above and ${more.length === 1 ? "belongs" : "belong"} to it too` : undefined;
 }
-const inToo = (r: PlacedResource, others: readonly WorkspaceProject[]) => others.filter((p) => p.resources.some((o) => resourceKey(o) === resourceKey(r)));
+const inToo = (r: PlacedResource, others: readonly WorkspaceProject[]) => others.filter((p) => p.resources.some((o) => resourceKey(o) === resourceKey(r) && !o.shared_from));
 const NAMED: ReadonlySet<ResourceKind> = new Set(["bucket", "queue"]);
 
 type Known = Pick<ReturnType<typeof workspaceState>, "projects" | "inventory"> & {

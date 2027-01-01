@@ -265,6 +265,59 @@ pub fn session_scope(memberships: &[Membership]) -> Scope {
     Scope(memberships.iter().flat_map(rules).collect())
 }
 
+/// What a project's people may do with one thing another project shared with it (docs/workspace.md,
+/// "Sharing one thing"), never more than their role lets them do with the project's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// See it: what a viewer does.
+    View,
+    /// Work with it: read, write and see its credentials. Never delete it, deploy it or manage it.
+    Use,
+}
+
+impl Access {
+    pub const ALL: [Access; 2] = [Access::View, Access::Use];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::View => "view",
+            Access::Use => "use",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Access> {
+        Access::ALL.into_iter().find(|a| a.as_str() == s)
+    }
+}
+
+/// One thing shared with a project, as the rules of a person in that project see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedThing {
+    /// Their role in the project it's shared with.
+    pub through: Membership,
+    pub product: String,
+    pub id: String,
+    pub access: Access,
+}
+
+/// The rules of one shared thing: what the person's role would give on it in their own project, cut
+/// to what it's shared for, and naming it alone. So it says nothing of the project it belongs to.
+pub fn shared_rules(t: &SharedThing) -> Vec<Rule> {
+    let role = if t.access == Access::View { Role::Viewer } else { t.through.role };
+    // What an upstream's recorded calls held is the business of the project that recorded them.
+    let gives: &[Action] = if t.product == "mcp" { &[Action::Read, Action::Write] } else { &[Action::Read, Action::Write, Action::Reveal] };
+    rules(&Membership { role, ..t.through.clone() })
+        .into_iter()
+        .filter(|r| r.product == t.product)
+        .map(|mut r| {
+            r.resources = Resources::Some(vec![Selector::Id { id: t.id.clone(), index: None }]);
+            r.actions.retain(|a, _| gives.contains(a));
+            r
+        })
+        .collect()
+}
+
 /// What an elevation to `role` on `project` gives (docs/members-v1-1.md, "What an elevation
 /// gives"): the role's product rules in every environment, or in `environment` alone, protected or
 /// not. Never a workspace rule, so an elevation never manages the project; and nothing of the MCP
@@ -410,6 +463,27 @@ mod tests {
             assert_eq!(default_dev.outcome(&svc("production"), Action::Write), Outcome::Deny);
             assert_eq!(default_dev.outcome(&svc("production"), Action::Deploy), Outcome::Deny);
             assert_eq!(admin.outcome(&svc("production"), Action::Deploy), Outcome::Allow);
+        }
+        {
+            // One thing shared with their project: their role there, cut to what it's shared for, on it alone.
+            let shared = |role, access| {
+                let through = Membership { project: "prj_a".into(), role, environments: None };
+                Scope(shared_rules(&SharedThing { through, product: "redis".into(), id: "rdb_1".into(), access }))
+            };
+            let db = |id: &str| Target::One(Resource { project: Some("prj_b".into()), protected: Some(true), ..Resource::new("redis", id) });
+            let (view, uses) = (shared(Role::Owner, Access::View), shared(Role::Owner, Access::Use));
+            assert_eq!(view.outcome(&db("rdb_1"), Action::Read), Outcome::Allow);
+            assert_eq!(view.outcome(&db("rdb_1"), Action::Reveal), Outcome::Deny);
+            for a in [Action::Read, Action::Write, Action::Reveal] {
+                assert_eq!(uses.outcome(&db("rdb_1"), a), Outcome::Allow, "{a}");
+            }
+            for a in [Action::Delete, Action::Deploy, Action::Admin] {
+                assert_eq!(uses.outcome(&db("rdb_1"), a), Outcome::Deny, "{a} stays with the project it belongs to");
+            }
+            assert_eq!(uses.outcome(&db("rdb_2"), Action::Read), Outcome::Deny, "nothing else in that project");
+            assert!(!names_project(&uses, "prj_b"));
+            assert_eq!(shared(Role::Viewer, Access::Use).outcome(&db("rdb_1"), Action::Write), Outcome::Deny, "a viewer there stays one");
+            assert_eq!(shared(Role::Developer, Access::Use).outcome(&db("rdb_1"), Action::Write), Outcome::Deny, "protected, as their own would be");
         }
         {
             // An elevation (docs/members-v1-1.md): the role's product rules, in one environment or

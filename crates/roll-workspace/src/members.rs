@@ -949,6 +949,7 @@ impl Workspace {
                     c.execute("INSERT INTO homes (kind, ref, project_id, set_by, set_at) VALUES (?, ?, ?, ?, ?)", params![kind.as_str(), r#ref, project, actor.id, now])?;
                 }
             }
+            crate::thing_shares::moved(c, now, actor, kind, r#ref, project)?;
             record(c, now, "home.set", project, actor, None, json!({ "kind": kind.as_str(), "ref": r#ref }))?;
             Ok(true)
         })?;
@@ -1034,6 +1035,7 @@ impl Workspace {
             c.execute("UPDATE homes SET ref = ?3 WHERE kind = ?1 AND ref = ?2", params![k, from, to])?;
             c.execute("DELETE FROM deleted_homes WHERE kind = ?1 AND ref = ?2 AND project_id IN (SELECT project_id FROM deleted_homes WHERE kind = ?1 AND ref = ?3)", params![k, from, to])?;
             c.execute("UPDATE deleted_homes SET ref = ?3 WHERE kind = ?1 AND ref = ?2", params![k, from, to])?;
+            crate::thing_shares::rekeyed(c, k, from, to)?;
             Ok::<_, Error>(())
         })
     }
@@ -1220,6 +1222,7 @@ impl Workspace {
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             c.execute("DELETE FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?;
+            crate::thing_shares::deleted(c, now, kind, r#ref)?;
             // Each canvas it was on hears it went (the live feed, docs/workspace.md).
             let projects: Vec<String> = c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [kind.as_str(), r#ref], |r| r.get(0))?;
             c.execute("DELETE FROM resources WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?;

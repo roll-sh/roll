@@ -13,7 +13,7 @@ import { EVERY_MS, ofEach, SPAN, sum } from "./home-numbers";
 import { useKnown, type Heard } from "./known";
 import type { Scope } from "./org-scope";
 import { DAYS, monthIn } from "./spend-days";
-import type { ResourceKind, SpendDays, WorkspaceProject } from "./workspace-api";
+import type { PlacedResource, ResourceKind, SpendDays, WorkspaceProject } from "./workspace-api";
 import { placedIn } from "./resource-key";
 import { askedAlone, KIND_LABEL, KIND_PRODUCT, metered, monthEnds, monthOf, resourceKey } from "./workspace-resources";
 import { loadSpend, loadWorkspace, type WorkspaceState } from "./workspace-store";
@@ -112,9 +112,9 @@ function whoPays(accounts: ReadonlyMap<string, number>, payers: Payer[] | null, 
 type Months = Pick<WorkspaceState, "spend" | "forecast" | "inventory" | "off" | "refused">;
 /** Whether anything in them has a bill of its own. */
 export const billable = (projects: readonly WorkspaceProject[]) => projects.some((p) => p.resources.some((r) => metered(r.kind)));
-type Placed = { kind: ResourceKind; ref: string };
+type Placed = Pick<PlacedResource, "kind" | "ref" | "shared_from">;
 /** Whether what it costs is asked for here. */
-const costs = (ws: Months, r: Placed) => metered(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind);
+const costs = (ws: Months, r: Placed) => !r.shared_from && metered(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind);
 /** Whether its month is on its way still. */
 const coming = (ws: Months, r: Placed) => costs(ws, r) && !ws.spend.has(resourceKey(r));
 const plus = (a: number | null, b: number | null) => (a === null || b === null ? null : a + b);
@@ -128,7 +128,8 @@ function ownMonths(ws: Months, projects: readonly WorkspaceProject[], of: (kind:
   let ends: number | null = 0;
   for (const p of projects)
     for (const r of p.resources) {
-      if (!of(r.kind)) continue;
+      // What another project shares is on its owner's bill.
+      if (!of(r.kind) || r.shared_from) continue;
       const usd = ws.spend.get(resourceKey(r));
       // Nothing is missing of what has no bill, or whose product is off here.
       if (ws.off?.has(r.kind) || (usd === undefined && !metered(r.kind))) continue;

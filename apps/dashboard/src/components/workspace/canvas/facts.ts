@@ -170,7 +170,7 @@ export function saysOf(card: Card, secrets: SecretsSummary | null): Says | null 
     name: v.name,
     // A card whose resource is gone, and whose name nobody remembers, is called by its kind.
     what: v.name === KIND_LABEL[v.kind] ? undefined : KIND_LABEL[v.kind],
-    sub: v.moved ? v.sub : v.state === "missing" ? (v.over ? "Not found any more" : "") : v.kind === "tasks" && v.state !== "off" && v.state !== "closed" && v.state !== "idle" ? ran(v, unasked) : short(v),
+    sub: card.from && v.state !== "missing" ? card.from : v.moved ? v.sub : v.state === "missing" ? (v.over ? "Not found any more" : "") : v.kind === "tasks" && v.state !== "off" && v.state !== "closed" && v.state !== "idle" ? ran(v, unasked) : short(v),
     at: address(v.sub),
     ...said,
     // What's in flight, or what went wrong, says more than its numbers do.
