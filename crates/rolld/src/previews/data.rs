@@ -1466,7 +1466,7 @@ fn mapping_lines(v: &Value, skip: &std::collections::BTreeSet<String>) -> Vec<St
     out
 }
 
-/// A search cluster's indices, unread ones too (a data stream's backing indices, `.ds-…`, which
+/// A search cluster's indices, hidden ones too (a data stream's backing indices, `.ds-…`, which
 /// masks can name).
 const CAT_INDICES: &str = "/_cat/indices?h=index&format=json&expand_wildcards=all";
 
@@ -2415,7 +2415,7 @@ mod tests {
     }
 
     /// Where a preview's rule shows more of a column than the database's own mask, what that hides
-    /// is unread too, and the rest of what the database hides by now is unread in the branch too.
+    /// is hidden too, and the rest of what the database hides by now is hidden in the branch too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_nosql_branch_shows_no_more_than_its_database() {
         use roll_previews::ports::Brancher as _;
@@ -2441,8 +2441,8 @@ mod tests {
         assert_eq!(kept, ["app.users.city", "app.users.email", "app.users.phone"], "one end shown by each, more shown, and named by no rule");
         nosql.mask(&parent, &branch, None, &columns, &[], &roll_previews::mask::Salt::new("salt")).await.unwrap();
         let masked = api.get(&format!("/v1/nosql/databases/{branch}")).await.unwrap()["masking"].clone();
-        let unread = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_null()", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(0, 0)", "app.users.note": "mask_default()" });
-        assert_eq!(masked, unread, "the stricter rule stays");
+        let hidden = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_null()", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(0, 0)", "app.users.note": "mask_default()" });
+        assert_eq!(masked, hidden, "the stricter rule stays");
         assert!(nosql.hide_as_parent("nosql_gone", &mut columns).await.is_err(), "a database that can't be read isn't one that hides nothing");
     }
 
@@ -3228,11 +3228,11 @@ mod tests {
              CREATE FUNCTION s.trapped() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('cascade ' || OLD.e); RETURN NULL; END $f$;
              CREATE TRIGGER trapped AFTER UPDATE ON s.trap FOR EACH ROW EXECUTE FUNCTION s.trapped();
              CREATE RULE stay AS ON UPDATE TO s.trap WHERE s.pwn2('rule ' || OLD.e) DO ALSO INSERT INTO s.log2 VALUES ('rule ' || OLD.e);
-             CREATE TABLE s.unread (id int PRIMARY KEY, email text NOT NULL);
-             INSERT INTO s.unread VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
-             ALTER TABLE s.unread ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE s.unread FORCE ROW LEVEL SECURITY;
-             CREATE POLICY one ON s.unread USING (id = 1);
+             CREATE TABLE s.hidden (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.hidden VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
+             ALTER TABLE s.hidden ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE s.hidden FORCE ROW LEVEL SECURITY;
+             CREATE POLICY one ON s.hidden USING (id = 1);
              TRUNCATE s.log2;",
         )
         .await
@@ -3258,17 +3258,17 @@ mod tests {
         // A role set for every session: refused, naming it, with nothing rewritten (the VACUUM
         // FULL after the rewrite would run as that role). Reset, every row is masked: the rewrite
         // and its count run as the superuser, whom no policy hides a row from.
-        let all_unread = "SET ROLE NONE; SELECT email FROM s.unread ORDER BY id";
+        let all_hidden = "SET ROLE NONE; SELECT email FROM s.hidden ORDER BY id";
         server.connect_as("pv_planted", "br_planted", "app").await.batch_execute("ALTER DATABASE pv_planted SET role = br_planted").await.unwrap();
-        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.unread.email"]), &[], &salt).await.expect_err("a role set for every session is refused"));
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &[], &salt).await.expect_err("a role set for every session is refused"));
         assert!(refused.contains("masking refuses database pv_planted: it sets role=br_planted for every session"), "{refused}");
         // Previews' superuser reads go back to the superuser too, and still answer.
-        assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.unread.email"));
+        assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.hidden.email"));
         pg.locks("proj", "br_planted").await.unwrap();
-        assert_eq!(shown(all_unread).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
+        assert_eq!(shown(all_hidden).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
         su.batch_execute("ALTER DATABASE pv_planted RESET role").await.unwrap();
-        pg.mask("proj", "br_planted", None, &rules(&["s.unread.email"]), &[], &salt).await.unwrap();
-        for email in shown(all_unread).await {
+        pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &[], &salt).await.unwrap();
+        for email in shown(all_hidden).await {
             assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a row the policy hides kept its real value: {email:?}");
         }
         assert!(!is_super().await && log2().await.is_empty(), "{:?}", log2().await);
