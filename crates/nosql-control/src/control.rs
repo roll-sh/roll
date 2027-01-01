@@ -45,7 +45,7 @@ fn kept_tables(p: &NosqlDb, d: &NosqlDb) -> Result<Option<BTreeSet<TableId>>> {
 /// A storage error about the requested point in time is the caller's (400).
 fn history_err(e: anyhow::Error) -> ControlError {
     let m = format!("{e:#}");
-    if m.contains("older than the retained history") { ControlError::Invalid(m) } else { ControlError::Internal(e) }
+    if m.contains("older than the retained history") || m.contains("state that is whole") { ControlError::Invalid(m) } else { ControlError::Internal(e) }
 }
 
 fn engine_err(e: eng::Error) -> ControlError {

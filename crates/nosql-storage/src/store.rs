@@ -9,13 +9,14 @@
 //! to it. Follows `redis_server::node` / `persist` of the Redis product.
 
 use crate::cache::{BlockCache, CacheConfig};
-use crate::db::{Database, DbConfig};
+use crate::db::{Database, DbConfig, PREFETCH};
 use crate::gc::{self, GcStats, LogKept};
-use crate::log::{LogConfig, Shipper};
+use crate::log::{LogConfig, Shipper, decode_segment};
 use crate::memory::{MemoryStats, MemtableBudget};
-use crate::manifest::{self, BaseLog, Login, Manifest, Origin, SegRef, TableEntry, TableId};
+use crate::manifest::{self, BaseLog, Gap, Login, Manifest, Origin, SegRef, TableEntry, TableId};
 use crate::table::{Clock, Env, system_clock};
 use anyhow::{Result, bail};
+use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use pg_storage::{ObjectVersion, Objects};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -343,6 +344,7 @@ impl Store {
         let mut m = Manifest::new(id);
         m.version = 1;
         m.written_ms = self.now_ms();
+        m.logged_ms = m.written_ms;
         match manifest::swap_manifest(self.objects(), id, &m, true, None).await {
             Ok(_) => Ok(true),
             Err(e) if manifest::is_fenced(&e) => Ok(false),
@@ -432,6 +434,7 @@ impl Store {
         m.origin = Some(Origin { parent: parent.to_string(), at_ms: at_ms.unwrap_or_else(|| self.now_ms()), restore: false });
         m.version = 1;
         m.written_ms = self.now_ms();
+        m.logged_ms = m.written_ms;
         if keep.is_some() {
             m.structure = Some(m.written_ms);
         }
@@ -456,14 +459,16 @@ impl Store {
         let _t = self.turn(id).await;
         self.unload_locked(id).await?;
         let objects = self.objects();
-        let Some(source) = Source::read(objects, id).await? else { bail!("database {id} does not exist") };
+        let Some(mut source) = Source::read(objects, id).await? else { bail!("database {id} does not exist") };
         let now = self.now_ms();
+        source.list_later(objects, id, now).await?;
         let archive = format!("{id}.{now}");
+        let mut m = based_on(objects, id, &source, Some(at_ms), id).await?;
         let archived = Manifest { node: None, opening: None, ..source.m.clone() };
         manifest::swap_manifest(objects, &archive, &archived, true, None).await?;
-        let mut m = based_on(objects, id, &source, Some(at_ms), id).await?;
         goes_on(&mut m, &source.m);
         m.written_ms = now;
+        m.logged_ms = now;
         m.origin = Some(Origin { parent: archive.clone(), at_ms, restore: true });
         m.login = opens_with(login, m.login);
         manifest::swap_manifest(objects, id, &m, true, Some(&source.read)).await?;
@@ -581,6 +586,7 @@ fn goes_on(m: &mut Manifest, current: &Manifest) {
         e.flushed_lsn = current.next_lsn.saturating_sub(1);
     }
     m.segments = current.segments.clone();
+    m.gaps = current.gaps.clone();
     m.history_floor = current.history_floor;
     m.version = current.version + 1;
     // A claim like an open's: a node that had the database open can't write over this.
@@ -647,6 +653,140 @@ impl Source {
             return Ok(Some(Self { m, read, later, until_lsn }));
         }
     }
+
+    /// Puts what the manifest didn't list yet into it, for states that go on without its node: an
+    /// archive has it then, and so has the history that's carried on. Nobody looks for it later. What
+    /// can't be read is no reason to fail: the states before it are there ([`manifest::Gap`]).
+    async fn list_later(&mut self, objects: &Objects, id: &str, now: i64) -> Result<()> {
+        // (An owner that kept writing: what counts of its log ends where the manifest does.)
+        if self.until_lsn < u64::MAX {
+            return Ok(());
+        }
+        let Logged { found, damaged, before_ms } = logged(objects, &self.m.stream, std::mem::take(&mut self.later)).await?;
+        let mut gaps = Vec::new();
+        if !damaged.is_empty() {
+            let versions = manifest::list_versions(objects, id).await?;
+            let mut read = futures::stream::iter(versions.into_iter().map(|(_, key)| async move { manifest::read_json(objects, &key).await })).buffered(PREFETCH);
+            let mut marks = vec![Mark::of(&self.m)];
+            while let Some(m) = read.try_next().await? {
+                marks.extend(m.as_ref().map(Mark::of));
+            }
+            gaps = self::gaps(&self.m, &found, &damaged, before_ms, &marks, now);
+        }
+        // (A position for what's missing, so that what's written from here on isn't taken for the next.)
+        let next = gaps.iter().map(|g| g.after_lsn + 2).max().unwrap_or(0);
+        self.m.next_lsn = self.m.next_lsn.max(next);
+        self.m.gaps.extend(gaps);
+        self.m.segments.extend(found);
+        // Past every one that's listed: the owner may have stored the last while it wrote the manifest.
+        let last = self.m.segments.iter().map(|s| s.last_lsn).max().unwrap_or(0);
+        self.m.next_lsn = self.m.next_lsn.max(last.saturating_add(1));
+        Ok(())
+    }
+}
+
+/// What a look into segments found.
+#[derive(Default)]
+struct Logged {
+    /// Those with frames of the database, in order, and which.
+    found: Vec<SegRef>,
+    /// Those that can't be read.
+    damaged: Vec<SegRef>,
+    /// The newest frame before the first of those, whoever's: what's in them was written later. (Not if
+    /// two processes logged under one name just then, and one was held up.)
+    before_ms: i64,
+}
+
+async fn logged(objects: &Objects, stream: &str, later: Vec<SegRef>) -> Result<Logged> {
+    let mut out = Logged::default();
+    let mut read = futures::stream::iter(later.into_iter().map(|s| async move {
+        let key = manifest::segment_key(&s.node, s.seq);
+        let Some(data) = objects.get(&key).await? else { return anyhow::Ok(None) };
+        Ok(Some((s, decode_segment(&key, data).await?)))
+    }))
+    .buffered(PREFETCH);
+    while let Some(next) = read.try_next().await? {
+        match next {
+            Some((s, Ok(frames))) => {
+                if out.damaged.is_empty() {
+                    out.before_ms = frames.iter().map(|f| f.at_ms).fold(out.before_ms, i64::max);
+                }
+                let own = || frames.iter().filter(|f| f.db == stream);
+                if let (Some(first_lsn), Some(last_lsn), Some(last_ms)) = (own().map(|f| f.lsn).min(), own().map(|f| f.lsn).max(), own().map(|f| f.at_ms).max()) {
+                    out.found.push(SegRef { first_lsn, last_lsn, last_ms, ..s });
+                }
+            }
+            Some((s, Err(e))) => {
+                tracing::error!(error = %format!("{e:#}"), "a nosql log segment is damaged");
+                out.damaged.push(SegRef { first_lsn: 0, last_lsn: 0, last_ms: 0, ..s });
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// What a manifest tells of a database's positions: those from `next_lsn` on were given after `ms`, and
+/// those up to `flushed` are in its SSTables.
+struct Mark {
+    next_lsn: u64,
+    ms: i64,
+    flushed: u64,
+}
+
+impl Mark {
+    fn of(m: &Manifest) -> Self {
+        Self { next_lsn: m.next_lsn, ms: m.logged_ms, flushed: m.min_flushed() }
+    }
+}
+
+/// What `damaged` may have had of the database whose manifest is `m`, which also logged `found` after
+/// it: positions are given in order, so what's missing between those that are there was in them. (After
+/// a crash there are some that nobody has: those are taken for missing, too. Nobody would notice a
+/// write in the very millisecond that the last whole state is from, or what clocks get wrong: one that
+/// was set back, or the next server's that's behind.) `marks`: of every manifest there
+/// is. What's missing is cut where one's SSTables end, since a state needs only what comes after its own.
+fn gaps(m: &Manifest, found: &[SegRef], damaged: &[SegRef], before_ms: i64, marks: &[Mark], found_ms: i64) -> Vec<Gap> {
+    let Some(last_damaged) = damaged.iter().map(|s| s.seq).max() else { return Vec::new() };
+    // The last position before it that's there, of this timeline, and its moment.
+    let (mut last, mut last_ms) = match m.segments.iter().filter(|s| s.last_lsn >= m.replay_from).max_by_key(|s| s.last_lsn) {
+        Some(s) => (s.last_lsn, s.last_ms),
+        // (Those that are no longer listed are in every version's SSTables.)
+        None => (m.min_flushed().min(m.history_floor).max(m.replay_from.saturating_sub(1)), 0),
+    };
+    let mut out = Vec::new();
+    let mut gap = |after: u64, until: u64, last_ms: i64| {
+        let mut cuts: Vec<u64> = marks.iter().map(|k| k.flushed).filter(|f| *f > after && f.saturating_add(1) < until).collect();
+        cuts.push(after);
+        cuts.sort_unstable();
+        cuts.dedup();
+        for (i, &after_lsn) in cuts.iter().enumerate() {
+            // The next one was given after every manifest that didn't know it.
+            let given = marks.iter().filter(|k| k.next_lsn <= after_lsn + 1).map(|k| k.ms).max().unwrap_or(0);
+            let whole_ms = if after_lsn == after { last_ms } else { 0 }.max(before_ms).max(given);
+            out.push(Gap { segments: damaged.to_vec(), after_lsn, until_lsn: cuts.get(i + 1).map_or(until, |c| c + 1), whole_ms, found_ms });
+        }
+    };
+    for s in found {
+        if s.first_lsn > last + 1 {
+            gap(last, s.first_lsn, last_ms);
+        }
+        if s.last_lsn > last {
+            (last, last_ms) = (s.last_lsn, s.last_ms);
+        }
+    }
+    // After the last one that's there, nothing tells.
+    if found.iter().all(|s| s.seq < last_damaged) {
+        gap(last, u64::MAX, last_ms);
+    }
+    out
+}
+
+/// What the state at `at_ms` that begins with `v` lacks for good. (It needs nothing of a gap that `v`'s
+/// SSTables cover, or that its timeline began after.)
+fn lacks<'a>(current: &'a Manifest, v: &Manifest, at_ms: Option<i64>) -> Option<&'a Gap> {
+    let of = |g: &&Gap| at_ms.is_none_or(|t| t > g.whole_ms) && v.replay_from <= g.after_lsn + 1 && v.min_flushed().saturating_add(1) < g.until_lsn;
+    current.gaps.iter().filter(of).min_by_key(|g| g.whole_ms)
 }
 
 /// The manifest of a new state equal to `source`'s at `at_ms`: `source`'s SSTables of the
@@ -660,6 +800,17 @@ async fn based_on(objects: &Objects, id: &str, source: &Source, at_ms: Option<i6
             None => bail!("{id}: the requested point is older than the retained history"),
         },
     };
+    if let Some(g) = lacks(current, &v, at_ms) {
+        // The moment it names is one that isn't refused again: a state from before may lack more.
+        let mut t = g.whole_ms.div_euclid(1000) * 1000;
+        loop {
+            let older = if t > 0 { manifest::manifest_at(objects, id, current, t).await? } else { None };
+            let Some(older) = older else { bail!("{id}: part of its log is damaged, and nothing tells the last state that is whole") };
+            let Some(g) = lacks(current, &older, Some(t)) else { break };
+            t = g.whole_ms.div_euclid(1000) * 1000;
+        }
+        bail!("{id}: part of its log is damaged, and the last state that is whole is from {} (Unix time)", t / 1000);
+    }
     // Segments the base needs: the current manifest's (complete within retention), plus any
     // the owning node shipped after it.
     let listed = current.segments.iter().filter(|s| s.last_lsn >= v.replay_from && s.first_lsn <= source.until_lsn);

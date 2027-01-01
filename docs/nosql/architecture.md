@@ -312,7 +312,9 @@ logged at each pass.
 **Point-in-time restore.** Older manifest versions and segments are kept for
 `history_retention` (default 7 days). Every frame carries its wall-clock time. To restore to T,
 take the last manifest version flushed before T and replay frames up to T. Restore runs in
-place, archiving the replaced state, or into a new database.
+place, archiving the replaced state, or into a new database. If a piece of the log that the last
+manifest didn't list yet is damaged and may have had writes of the database, a restore goes only to
+moments before it, and says which is the last; the archive keeps the piece.
 
 The roles go back too, so a password that was changed since would be valid again. The manifest of a
 state made from an earlier one therefore carries the initial superuser's login of now (its hash,
