@@ -39,7 +39,7 @@ fn pieces() -> Vec<Piece> {
 
 /// One that has everything there is.
 fn manifest() -> Manifest {
-    let base = |covered, state| Base { covered, ms: 1_797_000_000_000, state, number: 3, only: Weight(1000, 1200) };
+    let base = |covered, state| Base { covered, ms: 1_797_000_000_000, state, number: 3, only: Weight(1000, 1200), named: None };
     Manifest {
         v: None,
         made: 1 << 63,

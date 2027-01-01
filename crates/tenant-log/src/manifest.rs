@@ -20,6 +20,8 @@ use std::time::Duration;
 pub const PAST: usize = 8;
 /// Requests at once when frames are read.
 pub const READ_AHEAD: usize = 16;
+/// And so many bytes of frames, where somebody else says how fast they are taken ([`replay`]).
+const AHEAD_BYTES: u32 = 16 << 20;
 
 pub fn now_ms() -> i64 {
     (tuning().clock)()
@@ -282,6 +284,34 @@ pub struct Base {
     /// The object that holds it, and those it needs that no later state does.
     #[serde(default)]
     pub only: Weight,
+    /// What [`Base::named`] found.
+    #[serde(skip)]
+    pub named: Option<u64>,
+}
+
+impl Base {
+    /// What it is, and the object that holds it, if one does. `None`: that is gone or damaged. Then there is no going back to its moments, and
+    /// writing goes on.
+    async fn known(&self, objects: &Objects, id: &str) -> anyhow::Result<Option<(Known, Option<(String, u64)>)>> {
+        let key = match &self.state {
+            Stored::Inline(s) => return Ok(Some((s.clone(), None))),
+            Stored::Key(k) => k,
+        };
+        let raw = objects.get(key).await?;
+        match raw.as_ref().context("it's gone").and_then(|raw| unpack_json::<Known>(raw)) {
+            Ok(s) => Ok(Some((s, Some((key.clone(), raw.map_or(0, |r| r.len() as u64)))))),
+            Err(e) => {
+                tracing::error!(tenant = id, key, error = format!("{e:#}"), "a state in a database's history can't be read, and what it was then can't be restored");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Bytes of the objects it was given for frames after it ([`Manifest::promise`]): written like the log, which only names them. They
+    /// are those that only came with a later state.
+    fn named_in(&self, id: &str, s: &Known) -> u64 {
+        s.state.refs.iter().zip(&s.sizes).filter(|(_, size)| size.1 > self.number).map(|(k, size)| Weight::of(id, k, size.0).0).sum()
+    }
 }
 
 /// A state, with the size of each object in `refs` and the number of the first state that had it. (A
@@ -341,8 +371,8 @@ pub struct Manifest {
     pub number: u64,
     /// No frame in `state` is newer.
     pub state_ms: i64,
-    /// `state` becomes history whatever lies between it and the one before
-    /// ([`crate::Tenant::advance_kept`]).
+    /// `state` becomes history whatever lies between it and the one before. Releases before [`Manifest::promise`] say so of one that names
+    /// objects for frames after it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
     /// Every frame after the oldest base (or the state), in order; those in segments come last.
@@ -436,6 +466,19 @@ pub async fn read_any(objects: &Objects, id: &str) -> Result<Option<(Manifest, O
     Ok(Some((m, version)))
 }
 
+/// Where a state goes that becomes history, or changes there, and what that takes beside the manifest.
+async fn keep(objects: &Objects, id: &str, state: Known, stored: &Mutex<Unnamed>) -> anyhow::Result<(Stored, Weight)> {
+    let packed = pack_json(&state)?;
+    if packed.len() <= tuning().inline_state {
+        return Ok((Stored::Inline(state), Weight::default()));
+    }
+    let (key, bytes) = (own_key(id, "base"), packed.len() as u64);
+    stored.lock().insert(key.clone(), Moment::now());
+    objects.put(&key, packed).await?;
+    let weight = Weight::of(id, &key, bytes);
+    Ok((Stored::Key(key), weight))
+}
+
 impl Manifest {
     pub fn new(Known { state, sizes }: Known, state_ms: i64, retention_ms: i64) -> Self {
         let now = now_ms();
@@ -519,7 +562,8 @@ impl Manifest {
     }
 
     /// The product has a new state: the one before becomes history, or goes.
-    pub async fn advance(&mut self, objects: &Objects, id: &str, state: State) -> anyhow::Result<()> {
+    /// `ahead`: those of its `refs` that frames after it name ([`crate::Tenant::advance_ahead`]). `replay`: [`crate::Tenant::replays_at_most`].
+    pub async fn advance(&mut self, objects: &Objects, id: &str, state: State, ahead: &[String], replay: u64) -> anyhow::Result<()> {
         ensure!(state.covered >= self.state.covered, "{id}: a state up to {} after one up to {}", state.covered, self.state.covered);
         ensure!(state.covered <= self.end(), "{id}: a state up to {}, but the log ends at {}", state.covered, self.end());
         let state_ms = self.pieces.iter().find(|p| p.first <= state.covered && state.covered <= p.last && state.covered > self.state.covered).map_or(self.state_ms, |p| p.ms);
@@ -534,29 +578,18 @@ impl Manifest {
         let gone: Vec<(Weight, u64)> = had.iter().map(|(k, (bytes, since))| (Weight::of(id, k, *bytes), *since)).collect();
         let old_sizes = std::mem::replace(&mut self.sizes, sizes);
         let old_ms = std::mem::replace(&mut self.state_ms, state_ms);
-        let keep = self.keep;
+        let kept = self.keep;
         // Another state at the same position is as needed as the one before.
         self.keep &= old.covered == self.state.covered;
-        let between = |pieces: &[Piece], a: Lsn, b: Lsn| pieces.iter().filter(|p| p.last > a && p.first <= b).map(|p| p.bytes).sum::<u64>();
-        let far = match self.bases.last() {
-            Some(b) => between(&self.pieces, b.covered, old.covered) >= tuning().base_gap.max(between(&self.pieces, 0, old.covered) / 64),
-            None => true,
-        };
-        if self.retention_ms > 0 && old.covered < self.state.covered && (far || keep) {
+        let holds: u64 = old.refs.iter().zip(&old_sizes).map(|(k, s)| Weight::of(id, k, s.0).0).sum();
+        let named = self.named(objects, id).await?;
+        let far = self.bases.last().is_none_or(|b| self.is_far(id, b, named, old.covered, holds, replay));
+        if self.retention_ms > 0 && old.covered < self.state.covered && (far || kept) {
             let covered = old.covered;
             let mut only: Weight = gone.into_iter().map(|g| g.0).sum();
-            let old = Known { state: old, sizes: old_sizes };
-            let state = match pack_json(&old)? {
-                z if z.len() > tuning().inline_state => {
-                    let key = own_key(id, "base");
-                    only += Weight::of(id, &key, z.len() as u64);
-                    self.stored.lock().insert(key.clone(), Moment::now());
-                    objects.put(&key, z).await?;
-                    Stored::Key(key)
-                }
-                _ => Stored::Inline(old),
-            };
-            self.bases.push(Base { covered, ms: old_ms, state, number: self.number - 1, only });
+            let (state, itself) = keep(objects, id, Known { state: old, sizes: old_sizes }, &self.stored).await?;
+            only += itself;
+            self.bases.push(Base { covered, ms: old_ms, state, number: self.number - 1, only, named: Some(0) });
         } else {
             // What the last state in the history needs too stays for that.
             if let Some(b) = self.bases.last_mut() {
@@ -565,8 +598,85 @@ impl Manifest {
             let still: HashSet<&String> = self.state.refs.iter().collect();
             self.dropped.extend(old.refs.into_iter().filter(|k| !still.contains(k)));
         }
+        self.promise(objects, id, ahead).await?;
         self.trim(now_ms());
         Ok(())
+    }
+
+    /// Whether the state up to `to`, whose own objects are `holds` bytes, is to stay in the history after `b`, its last.
+    ///
+    /// Alone it may hold all of that for as long as it's there, however little was written: a product may have made all its objects anew. So
+    /// the log since `b` has to be worth it, half as much, and then all states but the oldest hold at most twice what was written. But a
+    /// restore replays no more than `replay`, about. And `b` only goes once a later state is as old as the
+    /// history goes back, so there is one by then.
+    fn is_far(&self, id: &str, b: &Base, named: u64, to: Lsn, holds: u64, replay: u64) -> bool {
+        let (raw, stored) = self.log_between(id, b.covered, to);
+        let (raw, stored) = (raw + named, stored + named);
+        let worth = raw >= tuning().base_gap.max(self.log_between(id, 0, to).0 / 64) && (stored >= holds / 2 || raw >= replay);
+        worth || b.ms < now_ms() - self.retention_ms
+    }
+
+    /// The frames after `a` up to `b`: their bytes as they are replayed, and about as they are stored of the tenant's own. (Of a piece that
+    /// lies in there with only a part of its frames, such a part.)
+    fn log_between(&self, id: &str, a: Lsn, b: Lsn) -> (u64, u64) {
+        self.pieces.iter().filter(|p| p.last > a && p.first <= b).fold((0, 0), |(raw, stored), p| {
+            let part = |n: u64| (u128::from(n) * u128::from((p.last.min(b) + 1).saturating_sub(p.first.max(a + 1))) / u128::from(p.last - p.first + 1)) as u64;
+            let own = match &p.place {
+                Place::Inline { data, .. } => data.len() as u64,
+                _ => p.weight(id).0,
+            };
+            (raw + part(p.bytes), stored + part(own))
+        })
+    }
+
+    /// `ahead` stay as long as the last state in the history does, from which the frames are replayed that name them. In the manifest
+    /// that brings them: nobody has to remember that they are to. (Without a state in the history the next that is replaced becomes one.)
+    async fn promise(&mut self, objects: &Objects, id: &str, ahead: &[String]) -> anyhow::Result<()> {
+        let Some(b) = self.bases.last() else { return Ok(()) };
+        if ahead.is_empty() {
+            return Ok(());
+        }
+        let number = b.number;
+        let Some((mut base, was)) = b.known(objects, id).await? else {
+            // This state has them as well.
+            self.keep = true;
+            return Ok(());
+        };
+        base.sizes.resize(base.state.refs.len(), (0, 0));
+        let (had, mut has) = (base.state.refs.len(), base.state.refs.iter().cloned().collect::<HashSet<String>>());
+        for k in ahead {
+            if !has.insert(k.clone()) {
+                continue;
+            }
+            let i = self.state.refs.iter().position(|r| r == k).with_context(|| format!("{id}: a state names {k} for later, but doesn't refer to it"))?;
+            base.state.refs.push(k.clone());
+            base.sizes.push((self.sizes[i].0, self.number));
+            // It counts for that state once it leaves this one.
+            self.sizes[i].1 = self.sizes[i].1.min(number);
+        }
+        if base.state.refs.len() == had {
+            return Ok(());
+        }
+        let named = b.named_in(id, &base);
+        let (state, new) = keep(objects, id, base, &self.stored).await?;
+        let b = self.bases.last_mut().expect("it was there");
+        (b.state, b.named) = (state, Some(named));
+        b.only += new;
+        if let Some((key, bytes)) = was {
+            let had = Weight::of(id, &key, bytes);
+            b.only = Weight(b.only.0.saturating_sub(had.0), b.only.1.saturating_sub(had.1));
+            self.dropped.push(key);
+        }
+        Ok(())
+    }
+
+    /// What [`Base::named_in`] says of the last state in the history. Read once after an open.
+    async fn named(&mut self, objects: &Objects, id: &str) -> anyhow::Result<u64> {
+        let Some(b) = self.bases.last_mut() else { return Ok(0) };
+        if b.named.is_none() {
+            b.named = Some(b.known(objects, id).await?.map_or(0, |(s, _)| b.named_in(id, &s)));
+        }
+        Ok(b.named.unwrap_or(0))
     }
 
     /// Let go of the history no moment of the retention needs. Whether there was any.
@@ -770,11 +880,24 @@ pub fn replay(objects: Objects, pieces: Vec<Piece>, after: Lsn) -> futures::stre
     let mut next = after + 1;
     futures::stream::once(async move {
         let pieces = expand(&objects, pieces, after).await?;
-        let read = futures::stream::iter(pieces).map(move |p| {
-            let objects = objects.clone();
-            async move { p.frames(&objects).await }
-        });
-        anyhow::Ok(read.buffered(READ_AHEAD).map_ok(move |f| futures::stream::iter(f.into_iter().filter(move |f| f.lsn > after).map(anyhow::Ok))).try_flatten())
+        // Whoever replays may be slower than this reads: so many pieces at a time, and so many bytes of them, or one.
+        let room = Arc::new(tokio::sync::Semaphore::new(AHEAD_BYTES as usize));
+        let read = futures::stream::iter(pieces)
+            .then(move |p| {
+                let room = room.clone();
+                async move { (room.acquire_many_owned(p.bytes.min(AHEAD_BYTES.into()) as u32).await.expect("nobody closes it"), p) }
+            })
+            .map(move |(held, p)| {
+                let objects = objects.clone();
+                async move { anyhow::Ok((held, p.frames(&objects).await?)) }
+            });
+        let frames = move |(held, frames): (tokio::sync::OwnedSemaphorePermit, Vec<crate::Frame>)| {
+            futures::stream::iter(frames.into_iter().filter(move |f| {
+                let _until_they_are_all_taken = &held;
+                f.lsn > after
+            }).map(anyhow::Ok))
+        };
+        anyhow::Ok(read.buffered(READ_AHEAD).map_ok(frames).try_flatten())
     })
     .try_flatten()
     .map(move |f| {
