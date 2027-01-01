@@ -403,7 +403,8 @@ in `tests/compat/pending.txt`.
     and where a `:=` stands behind a value that may be NULL, as in `n * (@a := x)` or `a AND (@b := y)`: MySQL doesn't always get there. (In `IF`, `CASE`, `IFNULL`,
     `CONCAT`, a comparison, and first in a calculation, `LPAD` or `ROUND` it's taken. In `LEAST` and `GREATEST` it isn't.) What a function that is
     called, a trigger of the table, or a trigger behind that one gives a variable counts as the statement's. So a function that counts, `rownum()`, is taken in the statement's own
-    select list, in `SET` and in `VALUES`, but not in a view, a derived table or a common table, and a table whose trigger counts isn't filled from itself. To write it instead, number the rows first, in a derived
+    select list, in `SET` and in `VALUES`, but not in a view, a derived table or a common table, and a table whose trigger counts isn't filled from itself. Nor may a statement compare a variable, `IF(@p = g, …)`, that only a function or a
+    trigger gives a value: if it's NULL before the first row, it is for all rows in MySQL. To write it instead, number the rows first, in a derived
     table with an `ORDER BY` of its own, and join that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`,
     in `UPDATE … JOIN` too. Put groups in a query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t
     GROUP BY g) v ORDER BY s`. Or write a window function. A variable that is only read (`WHERE id = @id`) or only given a value is taken

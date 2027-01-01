@@ -204,6 +204,8 @@ async fn what_programs_do_with_a_variable_counts_too() {
         // A view or a derived table may be taken into the query around it, and the function is called then for the rows that stay.
         "INSERT INTO w SELECT id, r, 0 FROM numbered WHERE x > 5", "INSERT INTO w SELECT id, r, 0 FROM (SELECT up(1) r, id, x FROM t ORDER BY x DESC) q WHERE x > 5", "INSERT INTO w WITH q AS (SELECT up(1) r, id FROM t) SELECT id, r, r FROM q",
         "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, r FROM numbered) q WHERE r > 1)",
+        // What only a program gives is compared once for all rows, if it's NULL before the first.
+        "INSERT INTO w SELECT id, up(1), IF(@n = id, 1, 0) FROM t ORDER BY id", "INSERT INTO tr SELECT id, @n > 2 FROM t ORDER BY id",
         // A trigger that sets off another one, also through a view; and a table that is filled from itself.
         "INSERT INTO td SELECT id, a FROM (SELECT id, @n a FROM t ORDER BY id) q", "INSERT INTO tv SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO ta SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO tr SELECT id + 9, @n := @n + 1 FROM tr ORDER BY id",
     ] {
@@ -2237,7 +2239,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("u", "SELECT id, c() FROM t ORDER BY n", "5/0/1 4/1/11 3/2/21 2/3/31 1/4/41|51"),
         ("u", "SELECT id, @a := id FROM t ORDER BY id", "1/1/1 2/2/2 3/3/3 4/4/4 5/5/5|15"),
         ("u", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2/2 4/13/13 3/24/24 2/35/35 1/46/46|56"),
-        ("u", "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id", "1/0/1 2/0/11 3/1/21 4/1/31 5/1/41|51"),
         ("u", "SELECT id, CONCAT(@a, '') FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT SQL_BUFFER_RESULT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("plain", "SELECT id, @a FROM t", "1/1 2/1 3/1 4/1 5/1|1"),
@@ -2268,6 +2269,7 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
     assert!(wrong.is_empty(), "{wrong}");
     // What the trigger changes is read in a condition, an order, beside groups or over a join, or the table is filled from itself: that hangs on the plan, and isn't stored.
     for q in [
+        "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id",
         "SELECT k + 5, @a FROM u ORDER BY k",
         "SELECT k, @a FROM u ORDER BY a",
         "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3",

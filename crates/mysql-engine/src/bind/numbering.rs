@@ -244,7 +244,7 @@ impl Binder<'_> {
         // (What is made anew for each row gives a variable its value as often as the plan asks for it.)
         let called = |name: &ObjectName| behind.functions.get(&self.name(name).ok().map(|n| crate::catalog::ProgramKind::Function.name(&n.schema, &n.name))?);
         let set_off = targets.iter().filter_map(|t| behind.triggers.get(t));
-        unsure(writes, Look { is_table: &is_table, called: &called, common: vec![], seen: vec![], shapes: 0, own: true, met: vec![], calls: vec![] }, behind.functions.values(), set_off, targets, self.lateral, alone)
+        unsure(writes, Look { is_table: &is_table, called: &called, common: vec![], seen: vec![], shapes: 0, own: true, met: vec![], calls: vec![], assigned: BTreeSet::new(), compared: BTreeSet::new() }, behind.functions.values(), set_off, targets, self.lateral, alone)
     }
 }
 
@@ -287,6 +287,10 @@ struct Look<'a> {
     met: Vec<u32>,
     /// What the functions do that are called in the text: a view may call others.
     calls: Vec<&'a Mentioned>,
+    /// The variables with a `:=` in the text.
+    assigned: BTreeSet<String>,
+    /// Those that are read there for a comparison, or for what may be one.
+    compared: BTreeSet<String>,
 }
 
 /// A variable that the statement gives a value and reads, not all in one of the shapes.
@@ -332,17 +336,20 @@ fn unsure<'a>(writes: Writes<'a>, mut l: Look<'a>, functions: impl Iterator<Item
     // (Of a table that is filled from itself all rows are read before the first is written.)
     let from_itself = inserts && l.met.iter().any(|t| *t == u32::MAX || targets.contains(t));
     let mut all: BTreeMap<String, ([bool; 2], BTreeSet<Place>)> = BTreeMap::new();
-    for (name, given, place) in l.seen {
+    for (name, given, place) in std::mem::take(&mut l.seen) {
         let (how, places) = all.entry(name).or_default();
         how[given as usize] = true;
         places.insert(place);
     }
     let mut set_off = Mentioned::default();
     triggers.for_each(|m| set_off.add(m));
+    let Look { assigned, compared, .. } = l;
     all.into_iter().find(|(name, ([read, given], places))| {
         let (gives, reads) = (set_off.given.contains(name), set_off.read.contains(name));
         let apart = lateral || places.len() > 1 || !matches!(places.first(), Some(Place::Shape(_))) || (gives || reads) && (from_itself || places.first() != Some(&written));
-        (*given || gives) && (*read || reads) && apart
+        // (Without a `:=` for it in the text MySQL takes one that is NULL for a constant, and what compares it for NULL in every row.)
+        let taken = compared.contains(name) && !assigned.contains(name);
+        (*given || gives) && (*read || reads) && (apart || taken)
     }).map(|(name, _)| name)
 }
 
@@ -361,27 +368,36 @@ impl<'a> Look<'a> {
     }
 
     fn expr(&mut self, e: &'a ast::Expr, place: Place) {
-        self.within(e, place, true);
+        self.within(e, place, true, true);
     }
 
-    /// `always`: whatever the values beside it are, it is worked out for each row.
-    fn within(&mut self, e: &'a ast::Expr, place: Place, always: bool) {
+    /// `always`: whatever the values beside it are, it is worked out for each row. `plain`: nothing is compared with it.
+    fn within(&mut self, e: &'a ast::Expr, place: Place, always: bool, plain: bool) {
         let given = if always { place } else { place.max(Place::List) };
         match &e.kind {
-            A::UserVar(v) => self.seen.push((v.name.to_lowercase(), false, place)),
+            A::UserVar(v) => {
+                let name = v.name.to_lowercase();
+                if !plain {
+                    self.compared.insert(name.clone());
+                }
+                self.seen.push((name, false, place));
+            }
             A::Func { name, .. } => {
                 if let Some(m) = (self.called)(name) {
                     self.calls.push(m);
                     self.mentioned(m, if m.given.is_empty() || self.own { given } else { given.max(Place::List) });
                 }
             }
-            A::AssignUserVar { name, .. } => self.seen.push((name.name.to_lowercase(), true, given)),
+            A::AssignUserVar { name, .. } => {
+                self.assigned.insert(name.name.to_lowercase());
+                self.seen.push((name.name.to_lowercase(), true, given));
+            }
             // (How often one runs, and when, is the plan's.)
             A::Subquery(q) | A::Exists(q) | A::InQuery { query: q, .. } | A::Quantified { query: q, .. } => _ = self.query(q, false, place.max(Place::List)),
             _ => {}
         }
         let first = always_asked(e);
-        walk::deeper(|| walk::children(e).into_iter().enumerate().for_each(|(n, c)| self.within(c, place, always && n < first)));
+        walk::deeper(|| walk::children(e).into_iter().enumerate().for_each(|(n, c)| self.within(c, place, always && n < first, plain && hands_on(e, n))));
     }
 
     fn with(&mut self, with: Option<&'a ast::With>) {
@@ -549,6 +565,21 @@ fn always_asked(e: &ast::Expr) -> usize {
             _ => 0,
         },
         _ => 0,
+    }
+}
+
+/// It shows what this part of it is, or calculates with it, and doesn't ask how it compares.
+fn hands_on(e: &ast::Expr, part: usize) -> bool {
+    use ast::BinaryOp as B;
+    match &e.kind {
+        A::AssignUserVar { .. } | A::IsNull { .. } | A::Cast { .. } => true,
+        A::Binary { op, .. } => matches!(op, B::Add | B::Sub | B::Mul | B::Div),
+        A::Func { name, .. } if name.schema.is_none() => match &*name.name.name.to_ascii_lowercase() {
+            "ifnull" | "coalesce" | "concat" | "round" => true,
+            "if" => part > 0,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
