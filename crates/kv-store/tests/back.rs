@@ -10,20 +10,21 @@ use std::time::Duration;
 use tenant_log::At;
 
 const MEMTABLE: usize = 64 << 10;
+const ROUNDS: u32 = 100;
 
 fn options(dir: &std::path::Path) -> StoreOptions {
     StoreOptions { memtable_bytes: MEMTABLE, table_bytes: 64 << 10, block_bytes: 4 << 10, inline_bytes: 1 << 10, tx_memory: 32 << 10, spill_dir: Some(dir.into()), ..Default::default() }
 }
 
 /// What `mysql/a` has been through: rows, changes of them, deletions, and a transaction too large for memory in the middle. And a branch `mysql/b` of
-/// it as it was before the last of that, with the rows there were.
-async fn branched(bucket: &Arc<Bucket>, dir: &std::path::Path) -> Vec<(Bytes, Bytes)> {
+/// it as it was before the last of that, with the rows there were. Large ones come before round `large_until`.
+async fn branched(bucket: &Arc<Bucket>, dir: &std::path::Path, large_until: u32) -> Vec<(Bytes, Bytes)> {
     let (log, store) = node(bucket, options(dir)).await;
     store.create("mysql/a", DAY).await.unwrap();
     let db = store.open("mysql/a").await.unwrap();
     let value = |n: u32, round: u32| Bytes::from(format!("{round}-{n}-").repeat(40));
     let begin = || db.begin(TxOptions::default()).unwrap();
-    for round in 0..100u32 {
+    for round in 0..ROUNDS {
         let tx = begin();
         for n in round * 50..(round + 1) * 50 {
             insert(&tx, n, value(n, round)).await.unwrap();
@@ -36,8 +37,7 @@ async fn branched(bucket: &Arc<Bucket>, dir: &std::path::Path) -> Vec<(Bytes, By
         // Too large for memory, and then small ones on the same rows, and all rows of an index gone at once in between.
         let tx = begin();
         match round % 8 {
-            // (A state is kept before each: the last is followed by enough to replay.)
-            3 if round < 30 => {
+            3 if round < large_until => {
                 for n in 10_000..10_400 {
                     tx.load(key(n), Some(value(n, round))).await.unwrap();
                 }
@@ -72,7 +72,7 @@ async fn branched(bucket: &Arc<Bucket>, dir: &std::path::Path) -> Vec<(Bytes, By
 async fn an_open_writes_out_what_it_replays_as_it_goes() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Bucket::new(1, Faults::default());
-    let then = branched(&bucket, dir.path()).await;
+    let then = branched(&bucket, dir.path(), ROUNDS).await;
     let first = bucket.another();
     let (_, store) = node(&first, options(dir.path())).await;
     let db = store.open("mysql/b").await.unwrap();
@@ -91,12 +91,13 @@ async fn an_open_writes_out_what_it_replays_as_it_goes() {
     assert!(all(&db.begin(TxOptions::default()).unwrap()).await == then);
 }
 
-/// Who goes back to look at something only reads. What the open wrote is merged all the same.
+/// Who goes back to look at something only reads. What the open wrote is merged all the same. (A branch leaves tables of its parent's, which
+/// large commits brought, until it has written as much: so none come late here.)
 #[tokio::test]
 async fn what_an_open_wrote_is_merged_though_nobody_writes() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Bucket::new(4, Faults::default());
-    let then = branched(&bucket, dir.path()).await;
+    let then = branched(&bucket, dir.path(), 30).await;
     let (_, store) = node(&bucket.another(), options(dir.path())).await;
     let db = store.open("mysql/b").await.unwrap();
     assert_eq!(db.shape(), None, "nothing is being merged");
@@ -109,7 +110,7 @@ async fn what_an_open_wrote_is_merged_though_nobody_writes() {
 async fn an_open_that_ends_halfway_lost_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Bucket::new(2, Faults::default());
-    let then = branched(&bucket, dir.path()).await;
+    let then = branched(&bucket, dir.path(), ROUNDS).await;
     for written in 0..4 {
         let dying = bucket.another();
         let (_, store) = node(&dying, options(dir.path())).await;

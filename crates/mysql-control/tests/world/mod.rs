@@ -194,3 +194,27 @@ pub async fn pair_in(w: Arc<World>) -> (Arc<World>, Vec<Machine>, String, String
 pub async fn rows(c: &mut Conn) -> Vec<i64> {
     c.query("SELECT a FROM t ORDER BY a").await.unwrap()
 }
+
+/// What the nodes of this process log from [`listen`] on.
+static SAID: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+struct Hears;
+
+impl std::io::Write for Hears {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        SAID.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn listen() {
+    let _ = tracing_subscriber::fmt().with_max_level(tracing_subscriber::filter::LevelFilter::INFO).with_ansi(false).with_writer(|| Hears).try_init();
+}
+
+pub fn said_of(id: &str) -> String {
+    String::from_utf8_lossy(&SAID.lock().unwrap()).lines().filter(|l| l.contains(id)).collect::<Vec<_>>().join("\n")
+}

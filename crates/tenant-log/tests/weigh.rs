@@ -11,7 +11,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 
 #[tokio::test(start_paused = true)]
 async fn what_weigh_says_is_what_is_stored_then() {
-    Tuning { clock: virtual_ms, base_gap: 1, ..Tuning::DEFAULT }.set();
+    Tuning { clock: virtual_ms, base_gap: 1, replay: 1, ..Tuning::DEFAULT }.set();
     let b = Bucket::new(1, Faults::default());
     let log = Log::start("n1", b.objects(), LogConfig { quarantine: HOUR, ..quick() }).await.unwrap();
     let keeps: Vec<Duration> = [0, 1, 3, 7, 12, 100].map(|h| HOUR * h).to_vec();

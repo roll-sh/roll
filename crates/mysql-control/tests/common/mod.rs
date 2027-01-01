@@ -39,6 +39,7 @@ pub struct Shared {
 pub struct Node {
     pub mysql: Arc<Mysql>,
     pub engine: Arc<Engine>,
+    pub store: Arc<Store>,
     pub front: Arc<Front>,
     pub port: u16,
 }
@@ -78,7 +79,7 @@ impl Shared {
         let soon = Duration::from_millis(300);
         let cfg = Config { sleep_after: soon, unload_after: self.unload_after, look_again: 3 * self.unload_after, grace, scratch: self.dir.path().into(), ..Default::default() };
         let users = Users::open(catalog.clone(), address.clone()).unwrap();
-        let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
+        let engine = Engine::start(log.clone(), store.clone(), Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
         engine.limited_by(&mysql.control);
@@ -86,7 +87,7 @@ impl Shared {
             mysql.control.join(c);
         }
         tokio::spawn(front.clone().listen(listener));
-        Node { mysql, engine, front, port }
+        Node { mysql, engine, store, front, port }
     }
 }
 

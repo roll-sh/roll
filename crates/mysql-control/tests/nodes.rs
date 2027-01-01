@@ -51,8 +51,23 @@ fn code(e: &Error) -> Option<u16> {
 
 // -- one thing at a time
 
+/// The rows of `t` that a new client of node `n` gets. It was red once at this place, on 1 January 2027, with nothing but a lost connection: so it
+/// says what the client was told and what the nodes said of database `id`.
+async fn rows_from(all: &[Machine], n: usize, url: &str, id: &str) -> Vec<i64> {
+    let began = Instant::now();
+    let asked = async { all[n].node.connect(url).await?.query("SELECT a FROM t ORDER BY a").await };
+    match asked.await {
+        Ok(rows) => rows,
+        Err(e) => {
+            let has: Vec<bool> = all.iter().map(|m| m.has(id)).collect();
+            panic!("a client of node {n} was told after {:?}: {e:?}. Who has the database by now: {has:?}. What the nodes said of it:\n{}", began.elapsed(), said_of(id));
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transaction_that_is_open_when_its_database_moves() {
+    listen();
     let (_w, all, id, url) = patient_pair("mysql_open_tx").await;
     // One that ends in time is stored, and found at the next owner.
     let at = owner(&all, &id).await;
@@ -61,8 +76,8 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
     c.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
     assert!(all[at].cluster.handoff(&lease(&id)));
     c.query_drop("COMMIT").await.unwrap();
-    for m in &all {
-        assert_eq!(rows(&mut m.node.connect(&url).await.unwrap()).await, [1]);
+    for n in 0..all.len() {
+        assert_eq!(rows_from(&all, n, &url, &id).await, [1]);
     }
     // One that doesn't is undone, its client told, and who waits for its locks gets them.
     let at = owner(&all, &id).await;
@@ -177,6 +192,24 @@ async fn a_node_without_the_lease_answers_nothing() {
     assert!(!cfg!(debug_assertions) || all[at].node.engine.in_use(&id), "something told the node, and this shows nothing");
     let told = timeout(MS * 5000, old.query::<i64, _>("SELECT COUNT(*) FROM t")).await.unwrap();
     assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
+}
+
+/// Before all of storage is held back on `m`, so that a commit still gets in and is seen:
+/// - Every commit until here is stored, as a transaction hears how it ends only once what it saw is. The engine makes one by itself, with
+///   the statistics of a table that has none yet: so it has them.
+/// - `c` keeps the database in use. The closing of one that nobody uses would be held back too, and with it everybody.
+/// - What was written is in tables. A commit waits for storage while much of it isn't.
+async fn settled(m: &Machine, c: &mut Conn, t: &str) {
+    c.query_drop(format!("ANALYZE TABLE {t}")).await.unwrap();
+    for sql in ["BEGIN", &format!("SELECT a FROM {t} WHERE a = 99 FOR UPDATE"), "ROLLBACK", "BEGIN", &format!("SELECT a FROM {t} WHERE a = 99")] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let out = async {
+        while m.node.store.stats().unflushed_bytes > 16 << 10 {
+            sleep(MS * 5).await;
+        }
+    };
+    timeout(MS * 15_000, out).await.expect("what was written gets into tables");
 }
 
 /// Begin a transaction on `c` that has a lock, and sees `n` rows in table `t`: a commit that storage doesn't have yet has
@@ -333,6 +366,7 @@ async fn a_long_locking_read_waits_for_what_it_read() {
     let connect = async || node.node.connect(&url).await.unwrap();
     let (mut writes, mut locks, mut plain) = (connect().await, connect().await, connect().await);
     let reads = [connect().await, connect().await, connect().await, connect().await];
+    settled(node, &mut locks, "l").await;
     node.bucket.hold(Some("dblog/"));
     let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO l VALUES (1, REPEAT('y', 10000))").await });
     begin_with_a_lock(&mut locks, "l", 151).await;

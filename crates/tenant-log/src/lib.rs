@@ -498,7 +498,7 @@ impl Log {
         let (handle, status) = self.opened(&id, &m);
         let held = tokio::sync::Mutex::new(Held { m, version, claimed, swaps: 0, tried: Vec::new() });
         let spare = Spare::new(self, &id);
-        let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare, keeps: AtomicI64::new(i64::MAX) });
+        let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare, keeps: AtomicI64::new(i64::MAX), replays: AtomicU64::new(tuning().replay) });
         self.known_as(&shared);
         Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: (tuning().random)() as u32 }, state, replay })
     }
@@ -751,6 +751,12 @@ impl Tenant {
         self.shared.keeps.store(retention.as_millis() as i64, Relaxed);
     }
 
+    /// From now on a state is kept in the history once so many bytes of frames lie after the last one, if not sooner: about the most that
+    /// going back to a moment replays. Less than 512 MB for a product that is slow at it. (Each open says it again.)
+    pub fn replays_at_most(&self, bytes: u64) {
+        self.shared.replays.store(bytes, Relaxed);
+    }
+
     /// What `m` needs once what is too old is gone.
     fn needs(&self, mut m: Manifest, retention_ms: i64) -> Result<(u64, u64)> {
         m.retention_ms = m.retention_ms.min(retention_ms);
@@ -811,21 +817,16 @@ impl Tenant {
     /// The product stored its frames up to `state.covered` in objects of its own: from now on they
     /// are replayed from there. The objects must be in object storage already.
     pub async fn advance(&self, state: State) -> Result<()> {
-        self.advance_to(state, false).await
+        self.advance_ahead(state, Vec::new()).await
     }
 
-    /// Like [`Tenant::advance`], for a state with `refs` that frames after it name. As long as such a
-    /// frame can be replayed, so can this state, and what it refers to stays: the history always
-    /// keeps it, where it otherwise leaves out states that are close together.
+    /// Like [`Tenant::advance`], for a state that refers to objects which only frames after it name: `ahead`, of its `refs`. As long as
+    /// such a frame can be replayed they stay, from whichever state in the history that begins.
     /// A state that replaces it at the same position has to refer to the same objects.
-    pub async fn advance_kept(&self, state: State) -> Result<()> {
-        self.advance_to(state, true).await
-    }
-
-    async fn advance_to(&self, state: State, keep: bool) -> Result<()> {
+    pub async fn advance_ahead(&self, state: State, ahead: Vec<String>) -> Result<()> {
         self.durable(state.covered).await?;
         let mut held = self.shared.held.lock().await;
-        self.shared.write(&mut held, &Step::Advance(Some((state, keep)))).await
+        self.shared.write(&mut held, &Step::Advance(Some((state, ahead)))).await
     }
 
     /// The log after `covered`, as far as it's stored: how much a wake-up would replay, in bytes and

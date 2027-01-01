@@ -166,17 +166,17 @@ async fn a_change_of_retention_from_another_node_does_not_fence_the_owner() {
 
 /// Frames may name objects, when the state before them does.
 #[tokio::test]
-async fn a_kept_state_is_there_for_the_frames_after_it() {
+async fn what_frames_name_ahead_is_there_as_long_as_they_are() {
     let b = Bucket::new(8, Faults::default());
     let one = Log::start("n1", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
     one.create(T, state(0, &[]), HOUR).await.unwrap();
     let t = one.open(T).await.unwrap().tenant;
     say(&t, "1").await;
-    // The first state of a history always stays, the next ones only if much lies between.
+    // The first state of a history always stays, the next ones only if enough lies between.
     t.advance(state(1, &[])).await.unwrap();
     let key = t.new_key("layer");
     one.objects().put(&key, bytes("x")).await.unwrap();
-    t.advance_kept(state(1, &[&key])).await.unwrap();
+    t.advance_ahead(state(1, &[&key]), vec![key.clone()]).await.unwrap();
     // Merged, say, before anything came after it.
     t.advance(state(1, &[&key])).await.unwrap();
     say(&t, &format!("in {key}")).await;
@@ -192,8 +192,9 @@ async fn a_kept_state_is_there_for_the_frames_after_it() {
     assert!(one.objects().exists(&key).await.unwrap(), "a restore to 2 may need it");
     one.branch(T, "sqlite/b", At::Lsn(2), HOUR).await.unwrap();
     let mut o = one.open("sqlite/b").await.unwrap();
-    assert_eq!(o.state, state(1, &[&key]));
-    assert_eq!(texts(&mut o).await, [format!("in {key}")]);
+    // From the last state that was kept.
+    assert_eq!(o.state, State { refs: vec![key.clone()], ..state(0, &[]) });
+    assert_eq!(texts(&mut o).await, ["1".to_string(), format!("in {key}")]);
     assert_eq!(one.open(T).await.unwrap().state.covered, 3);
 }
 
@@ -821,20 +822,18 @@ async fn an_open_that_hangs_does_not_take_a_collected_log_for_an_empty_one() {
 async fn a_branch_of_an_old_big_state_has_what_that_refers_to() {
     let b = Bucket::new(31, Faults::default());
     let log = node("n1", &b).await;
-    log.create(T, state(0, &[]), HOUR).await.unwrap();
-    let t = log.open(T).await.unwrap().tenant;
-    say(&t, "a").await;
-    let old = t.new_key("layer");
+    let old = format!("dblog/t/{T}/o/layer-1-00000000-0");
     b.objects().put(&old, bytes("old")).await.unwrap();
     let mut n = 1u64;
     let big: String = (0..20_000).map(|_| { n = n.wrapping_mul(6364136223846793005).wrapping_add(1); (b'a' + (n >> 33) as u8 % 26) as char }).collect();
-    let first = State { state: serde_json::json!({ "big": big }), covered: 1, refs: vec![old.clone()] };
-    t.advance_kept(first.clone()).await.unwrap();
-    say(&t, "b").await;
-    t.advance(state(2, &[])).await.unwrap();
+    let first = State { state: serde_json::json!({ "big": big }), covered: 0, refs: vec![old.clone()] };
+    log.create(T, first.clone(), HOUR).await.unwrap();
+    let t = log.open(T).await.unwrap().tenant;
+    say(&t, "a").await;
+    t.advance(state(1, &[])).await.unwrap();
     let manifest = String::from_utf8(b.objects().get(&format!("dblog/t/{T}/manifest.json")).await.unwrap().unwrap().to_vec()).unwrap();
     assert!(manifest.contains(".base") && !manifest.contains(&old), "only the object names it");
-    log.branch(T, "sqlite/then", At::Lsn(1), HOUR).await.unwrap();
+    log.branch(T, "sqlite/then", At::Lsn(0), HOUR).await.unwrap();
     assert_eq!(log.open("sqlite/then").await.unwrap().state, first);
 }
 
