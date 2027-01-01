@@ -753,6 +753,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let holds = &mut memory.held;
     let weak = std::sync::Arc::downgrade(&room);
     holds.push(("requests", Box::new(move || Some(weak.upgrade()?.held() as u64))));
+    if let Some(r) = &redis {
+        let weak = std::sync::Arc::downgrade(&r.control);
+        holds.push(("redis", Box::new(move || Some(weak.upgrade()?.node.loaded().iter().map(|d| d.used_memory() as u64).sum()))));
+    }
     if let Some(s) = &streams {
         let weak = std::sync::Arc::downgrade(&s.broker);
         holds.push(("streams", Box::new(move || Some(weak.upgrade()?.tail_budget.used() as u64))));
