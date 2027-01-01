@@ -116,7 +116,8 @@ impl PatienceArgs {
 ///
 /// From the handover on ([`hands_over`]) the retiring child keeps only what it needs to finish, held
 /// as "retiring", and gives back the large share: the one that serves has all the rest. Only if
-/// that one holds "knows": a build from before this would take the large share for everything.
+/// that one holds "knows": a build from before this would take the large share for everything. (As
+/// it would if it's started after that one died and while the retiring child is still there.)
 struct SwapBudget {
     small: std::fs::File,
     large: std::fs::File,
