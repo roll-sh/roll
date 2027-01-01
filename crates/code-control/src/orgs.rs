@@ -79,8 +79,9 @@ pub trait OrgReach: Send + Sync {
 
     /// [`OrgReach::orgs_of_owner`] for a bot's person cap only (docs/code/bots.md §4.1): roll's
     /// admin there also owns roll's own orgs, which their session reaches only as the operator.
-    /// Beside it, only naming commits' authors reads it (`authors.rs`): every other later act of a
-    /// person's keeps their memberships alone.
+    /// Beside it, only naming commits' authors (`authors.rs`) and keeping a repo shared with an org
+    /// while its owner is in it (`collaborators.rs`) read it: every other later act of a person's
+    /// keeps their memberships alone.
     fn bot_orgs_of_owner(&self, code_owner: &str) -> std::result::Result<Orgs, String> {
         self.orgs_of_owner(code_owner)
     }
