@@ -78,7 +78,13 @@ W(sqlite3_int64, sqlite3_soft_heap_limit64, (sqlite3_int64 n), (n))
 W(void*, sqlite3_malloc64, (sqlite3_uint64 n), (n))
 
 int roll_sqlite3_db_config(sqlite3 *db, int op, int on){ return sqlite3_db_config(db, op, on, (int*)0); }
-int roll_sqlite3_vec(sqlite3 *db){ return sqlite3_vec_init(db, 0, &sqlite3Apis); }
+/* (It says what went wrong there, whether anybody wants to know or not.) */
+int roll_sqlite3_vec(sqlite3 *db){
+  char *why = 0;
+  int rc = sqlite3_vec_init(db, &why, &sqlite3Apis);
+  sqlite3_free(why);
+  return rc;
+}
 
 /* The most pages the database may have. What it has already stays, also if that's more. */
 void roll_sqlite3_max_pages(sqlite3 *db, unsigned int most){
@@ -94,10 +100,48 @@ void roll_sqlite3_set_counts(sqlite3 *db, sqlite3_int64 rowid, sqlite3_int64 cha
   db->nTotalChange = total;
 }
 
+/* What SQLite allocates is counted with all else that the worker holds (`worker/memory.rs`), which may refuse it. */
+extern int roll_sqlite_memory_take(sqlite3_uint64 n);
+extern void roll_sqlite_memory_give(sqlite3_uint64 n);
+static sqlite3_mem_methods uncounted;
+static void *countedMalloc(int n){
+  void *p;
+  if( !roll_sqlite_memory_take(n) ) return 0;
+  p = uncounted.xMalloc(n);
+  roll_sqlite_memory_give(p ? n - uncounted.xSize(p) : n);
+  return p;
+}
+static void countedFree(void *p){
+  int n = uncounted.xSize(p);
+  uncounted.xFree(p);
+  roll_sqlite_memory_give(n);
+}
+static void *countedRealloc(void *p, int n){
+  int had = uncounted.xSize(p);
+  void *q;
+  if( n>had && !roll_sqlite_memory_take(n-had) ) return 0;
+  q = uncounted.xRealloc(p, n);
+  if( q ) had += (n>had ? n-had : 0) - uncounted.xSize(q);
+  else had = n>had ? n-had : 0;
+  roll_sqlite_memory_give(had);
+  return q;
+}
+static int counted(void){
+  sqlite3_mem_methods m;
+  int rc = sqlite3_config(SQLITE_CONFIG_GETMALLOC, &uncounted);
+  if( rc!=SQLITE_OK ) return rc;
+  m = uncounted;
+  m.xMalloc = countedMalloc;
+  m.xFree = countedFree;
+  m.xRealloc = countedRealloc;
+  return sqlite3_config(SQLITE_CONFIG_MALLOC, &m);
+}
+
 /* The one file system there is from now on: SQLite's own are gone, by name too. */
 int roll_sqlite3_only_vfs(sqlite3_vfs *vfs){
   sqlite3_vfs *old;
-  int rc = sqlite3_initialize();
+  int rc = counted();
+  if( rc==SQLITE_OK ) rc = sqlite3_initialize();
   if( rc!=SQLITE_OK ) return rc;
   while( (old = sqlite3_vfs_find(0))!=0 ) sqlite3_vfs_unregister(old);
   return sqlite3_vfs_register(vfs, 1);

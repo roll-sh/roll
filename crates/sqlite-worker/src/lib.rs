@@ -34,7 +34,7 @@ pub use db::{Answer, Awake, Conn, Db, Error, Event, Rewrite, Told, Used};
 pub use process::{Config, Pool, Program};
 pub use wire::{Bounds, Column, Counts, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
 #[cfg(unix)]
-pub use worker::{Probe, is_worker, worker_main, worker_main_with};
+pub use worker::{Probe, allocations_left, is_worker, pages_left, worker_main, worker_main_with};
 
 /// The version of the SQLite that tenants have.
 pub fn sqlite_version() -> &'static str {
@@ -46,6 +46,9 @@ pub const EXTENSIONS: &[&str] = &["fts3", "fts5", "geopoly", "json", "math", "rt
 
 /// The variable that makes a process a worker. Its value is the worker's [`Limits`].
 const MARK: &str = "ROLL_SQLITE_WORKER";
+
+/// What a worker holds without asking, and is counted as from its start: what one of a small database takes.
+pub const FIRST: usize = 8 << 20;
 
 /// What one database's worker may use, all its connections together unless said otherwise.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +63,9 @@ pub struct Limits {
     pub connection_cache_bytes: u64,
     /// A transaction hands its pages over once it holds this much.
     pub stage_bytes: u64,
+    /// All of it together, with what large requests bring and large rows take. A worker asks rolld for what it takes of it beyond
+    /// [`FIRST`], and may be told that there isn't so much now. ([`Pool::new`] makes it less on a small node.)
+    pub memory_bytes: u64,
     /// The most a transaction may change.
     pub transaction_bytes: u64,
     /// The longest text or BLOB.
@@ -83,6 +89,7 @@ impl Default for Limits {
             cache_bytes: 32 << 20,
             connection_cache_bytes: 2 << 20,
             stage_bytes: 8 << 20,
+            memory_bytes: 264 << 20,
             transaction_bytes: 4 << 30,
             value_bytes: 16 << 20,
             answer_bytes: wire::MAX_ROW as u64,
@@ -106,13 +113,13 @@ impl Limits {
 
     fn format(&self) -> String {
         let l = self;
-        [l.connections as u64, l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.transaction_bytes, l.value_bytes, l.answer_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
+        [l.connections as u64, l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.memory_bytes, l.transaction_bytes, l.value_bytes, l.answer_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
     }
 
     fn parse(s: &str) -> Option<Self> {
         let n: Vec<u64> = s.split(',').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-        let [connections, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, answer_bytes, sql_bytes, max_pages, lock_wait_ms] = n[..] else { return None };
-        Some(Limits { connections: connections.try_into().ok()?, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, answer_bytes, sql_bytes, max_pages: max_pages.try_into().ok()?, lock_wait_ms })
+        let [connections, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, memory_bytes, transaction_bytes, value_bytes, answer_bytes, sql_bytes, max_pages, lock_wait_ms] = n[..] else { return None };
+        Some(Limits { connections: connections.try_into().ok()?, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, memory_bytes, transaction_bytes, value_bytes, answer_bytes, sql_bytes, max_pages: max_pages.try_into().ok()?, lock_wait_ms })
     }
 }
 

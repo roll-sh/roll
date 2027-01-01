@@ -16,11 +16,9 @@ already end uploads and write under the whole bucket.
 
 ## To decide first
 
-1. **Larger instances, about twice the price.** A worker of roll sqlite can take more than what is counted for it, which a node of 4 GB has no
-   room for (README.md, "What a node gives away"), and the template's nodes have 4 (t4g.medium). Three t4g.large are $147.17 a month instead of $73.58 (Amazon's list on 2026-12-28, the instances only).
-2. **When it opens to everybody.** Steps 1 to 4 are a trial with our own databases. Step 5 opens it, once the trial's numbers are
+1. **When it opens to everybody.** Steps 1 to 4 are a trial with our own databases. Step 5 opens it, once the trial's numbers are
    good: a decision of its own.
-3. **Connections to the system database.** A node has 7 for all products (`SystemDbConnections`), 3 or 4 for each process during a
+2. **Connections to the system database.** A node has 7 for all products (`SystemDbConnections`), 3 or 4 for each process during a
    swap. roll sqlite looks each request's token up there. How much that takes from the others is measured in step 4. A larger
    `max_connections` at the provider is wanted for other reasons too (deploy/cloud/README.md, "Deploy status").
 
@@ -54,6 +52,9 @@ that doesn't know it. A node that is missing hasn't said anything: ask again unt
 Then pause deploys, and let one that runs finish: `gh workflow disable deploy.yml`.
 
 ## 1. The bucket's rule, and larger nodes
+
+Larger nodes are a choice: roll sqlite runs on those of today, with 4 GB, where fewer databases are in use at a time (README.md, "What a node gives away").
+To keep them, leave `$LARGE` out below: then this is the bucket's rule alone, and no node is replaced.
 
 One stack update. `NodeMemory` makes the nodes move: a task that asks for 6 GB fits no instance of today, so for each
 one the capacity provider starts a larger instance, and the old one goes once it's empty.

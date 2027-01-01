@@ -31,15 +31,21 @@ pub fn begin(limits: &Limits) -> Result<(), String> {
         }
         #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        // SQLite's memory. Large blocks are mapped each, and go back when they're freed. (Left alone it stops that after the first large
+        // ones, and keeps up to 64 MB at the end of each arena, which nobody counts. With 1 MB instead of these 128 KB, values just below that left
+        // up to 106 MB of holes.)
         #[cfg(target_env = "gnu")]
-        libc::mallopt(libc::M_ARENA_MAX, 4);
+        for (what, n) in [(libc::M_ARENA_MAX, 4), (libc::M_MMAP_THRESHOLD, 128 << 10), (libc::M_TRIM_THRESHOLD, 4 << 20)] {
+            libc::mallopt(what, n);
+        }
         // rolld's own work comes first.
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 5);
-        // SQLite keeps to `heap_bytes` by itself. This holds if it doesn't.
+        // rolld looks at what a worker really holds while it works, and ends one that takes too much ([`crate::process`]). This holds until it
+        // has looked. It counts addresses that may be written to, not memory in use: rolld's allocator takes 32 MB of them for each thread.
         // (Linux counts the threads' stacks as data, used or not, and whatever the program around this has reserved before it got
         // here: an allocator's first arena can be a gigabyte. gVisor doesn't know the limit: only a test on Linux sees it wrong.)
         let stacks = limits.servers() as u64 * super::STACK as u64;
-        let more = 2 * (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) + (256 << 20) + stacks;
+        let more = 2 * limits.memory_bytes + (256 << 20) + limits.servers() as u64 * (32 << 20) + stacks;
         let memory = counted("VmData").unwrap_or(0) + more;
         // (Addresses are also taken by what is only reserved: the stacks, the allocators' arenas.)
         let space = counted("VmSize").unwrap_or(4 << 30) + more + (3 << 30);
@@ -102,10 +108,10 @@ pub fn lock() -> bool {
     let denied = ret(ERRNO | libc::EPERM as u32);
 
     let mut f = vec![load(4), jump(BPF_JEQ, ARCH, 1, 0), ret(KILL), load(0)];
-    // Memory, but never to run code in.
-    for call in [libc::SYS_mmap, libc::SYS_mprotect] {
-        f.extend([jump(BPF_JEQ, call as u32, 0, 4), argument(2), jump(BPF_JSET, libc::PROT_EXEC as u32, 0, 1), denied, ret(ALLOW)]);
-    }
+    // Memory, but never to run code in, and none that is called shared: no limit counts that, nor does who looks at what this process holds.
+    let (code, shared) = (libc::PROT_EXEC as u32, libc::MAP_SHARED as u32);
+    f.extend([jump(BPF_JEQ, libc::SYS_mmap as u32, 0, 6), argument(2), jump(BPF_JSET, code, 2, 0), argument(3), jump(BPF_JSET, shared, 0, 1), denied, ret(ALLOW)]);
+    f.extend([jump(BPF_JEQ, libc::SYS_mprotect as u32, 0, 4), argument(2), jump(BPF_JSET, code, 0, 1), denied, ret(ALLOW)]);
     for call in ALLOWED {
         f.extend([jump(BPF_JEQ, call as u32, 0, 1), ret(ALLOW)]);
     }
