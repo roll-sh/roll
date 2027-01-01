@@ -459,7 +459,12 @@ pub fn xml_recv(b: &[u8], option: XmlOption) -> Result<String> {
     };
     // UTF-8 goes to libxml unchecked; other encodings are converted first.
     if enc == 6 {
-        xml_parse_bytes(b, option, true, false)?;
+        // (To libxml a NUL byte ends it. pg_any_to_server refuses that afterwards.)
+        let end = b.iter().position(|c| *c == 0);
+        xml_parse_bytes(&b[..end.unwrap_or(b.len())], option, true, false)?;
+        if let Some(p) = end {
+            return Err(crate::types::mbconv::invalid_encoding(crate::types::mbconv::UTF8, &b[p..]));
+        }
         return Ok(String::from_utf8_lossy(b).into_owned());
     }
     let s = crate::types::encnames::to_utf8(b, enc)?;

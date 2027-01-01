@@ -5697,6 +5697,9 @@ impl Builder<'_, '_> {
             } else if let Some(alt) = self.alts.get_mut(&s.id) {
                 // (Another place reading it: its own choice.)
                 let i = alt.pick(self.num_exec.unwrap_or(0.0));
+                if let Some(h) = s.hashed.as_ref().filter(|_| DECIDES.get() && self.num_exec.is_some()) {
+                    h.chosen.store(i == 1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let (label, node) = alt.get(i).clone();
                 if !alt.shown[i] && !self.detach {
                     alt.shown[i] = true;
@@ -5928,8 +5931,9 @@ impl Builder<'_, '_> {
                 // equality doesn't, bug #17363.)
                 None => {
                     let cat = self.ctx.catalog();
+                    // (`x = true` is `x` by then: eval_const_expressions.)
                     s.ops.iter().all(|o| o.name == "=")
-                        && s.left.iter().all(|l| cat.type_hashable(&l.ty()))
+                        && s.left.iter().all(|l| cat.type_hashable(&l.ty()) && !matches!(l, Expr::Const(Value::Bool(_), _)))
                 }
             };
         if !correlated
@@ -5964,15 +5968,23 @@ impl Builder<'_, '_> {
         let exists_any = None;
         if s.kind == SubqueryKind::Exists
             && correlated
-            && let Some((mut hplan, keys)) = exists_hashed_from(&s.plan, true)
+            && let Some((mut hplan, keys)) = match &s.hashed {
+                Some(h) => Some(((*h.any.plan).clone(), h.outer.iter().cloned().zip(h.any.ops.iter().cloned()).collect())),
+                None => exists_hashed_from(&s.plan, true),
+            }
         {
             // (Planned for itself: its scan reads the whole table.)
-            crate::sql::paths::plan_query(self.ctx, &mut hplan);
+            if s.hashed.is_none() {
+                crate::sql::paths::plan_query(self.ctx, &mut hplan);
+            }
             // (Where how often it runs isn't known, the plain one.)
             let n_exec = self.num_exec.unwrap_or(0.0);
             let per_plain = (node.total_cost - node.startup_cost) / costs::clamp_rows(node.rows)
                 + node.startup_cost;
             let hplan = Arc::new(hplan);
+            if s.hashed.is_some() {
+                self.name_as(&s.plan, &hplan);
+            }
             // Its scan is the plain plan's under the same name, unless both are shown: its
             // relation is a range table entry of its own then, named after the plain one's
             // (`fresh_hashed`, from a build before).
@@ -6060,6 +6072,9 @@ impl Builder<'_, '_> {
                 shown: [false; 2],
             };
             let i = alt.pick(n_exec);
+            if let Some(h) = s.hashed.as_ref().filter(|_| DECIDES.get() && self.num_exec.is_some()) {
+                h.chosen.store(i == 1, std::sync::atomic::Ordering::Relaxed);
+            }
             alt.shown[i] = true;
             let (l, n) = alt.get(i).clone();
             self.alts.insert(s.id, alt);
@@ -6085,6 +6100,16 @@ impl Builder<'_, '_> {
             self.inits.last_mut().expect("query level").push(node);
         } else {
             self.pending.push(node);
+        }
+    }
+
+    /// The relations of `other`, `plan`'s query planned another way, under the names those of `plan` have.
+    fn name_as(&mut self, plan: &Plan, other: &Plan) {
+        let own = assign_refnames(plan).0;
+        let named: HashMap<String, String> = own.into_iter().filter_map(|(at, own)| Some((own, self.refnames.get(&at)?.clone()))).collect();
+        for (at, own) in assign_refnames(other).0 {
+            let name = named.get(&own).cloned().unwrap_or(own);
+            self.refnames.insert(at, name);
         }
     }
 
@@ -10938,6 +10963,7 @@ impl Builder<'_, '_> {
                     c.node.total_cost += c.node.rows * per;
                 }
                 let mut n = self.modify("Insert", t, &refname, &c.node);
+                let saved = self.num_exec.replace(c.node.rows);
                 if t.foreign.is_some() {
                     self.foreign_insert_returning(&mut n, ip);
                 }
@@ -10963,6 +10989,7 @@ impl Builder<'_, '_> {
                         n.output = out;
                     }
                 }
+                self.num_exec = Some(own_rows(&returning, &c.node) * 2.0);
                 if let Some(oc) = &ip.on_conflict {
                     let names = self.table_names(t, &refname);
                     match &oc.action {
@@ -10983,17 +11010,22 @@ impl Builder<'_, '_> {
                         n.details
                             .push(Detail::List("Conflict Arbiter Indexes", ixs));
                     }
-                    if let ConflictAction::Update {
-                        filter: Some(f), ..
-                    } = &oc.action
-                    {
+                    if let ConflictAction::Update { sets, filter, .. } = &oc.action {
                         let mut both = names.clone();
                         both.extend(t.columns.iter().map(|c| Name::col("excluded", &c.name)));
                         both.extend(sys);
-                        let text = self.show(f, &both, Cx::Upper);
-                        n.details.push(Detail::Text("Conflict Filter", text));
+                        let mut sets: Vec<&(usize, Expr)> = sets.iter().filter(|(_, e)| has_subselect(e)).collect();
+                        sets.sort_by_key(|x| x.0);
+                        for (_, e) in sets {
+                            let _ = self.show(e, &both, Cx::Upper);
+                        }
+                        if let Some(f) = filter {
+                            let text = self.show(f, &both, Cx::Upper);
+                            n.details.push(Detail::Text("Conflict Filter", text));
+                        }
                     }
                 }
+                self.num_exec = saved;
                 self.returning(&mut n, &returning, t, &c.node);
                 n.children.push(c.node.child("Outer"));
                 Built::passthrough(n, Vec::new())
@@ -11007,6 +11039,8 @@ impl Builder<'_, '_> {
                 self.dml_copy_marks(&up.source);
                 let mut c = self.node(&up.source);
                 UNDER_LOCK_ROWS.with(|u| u.set(u.get() - joined as usize));
+                // (The new values are of that node's list, and RETURNING's counted by its rows: setrefs.c.)
+                let saved = self.num_exec.replace(c.node.rows);
                 let t = &up.rules.table;
                 // (No row of it read: the name the statement gives it.)
                 let refname = target_scan(&up.source, t.oid)
@@ -11234,6 +11268,7 @@ impl Builder<'_, '_> {
                 } else {
                     n.children.push(c.node.child("Outer"));
                 }
+                self.num_exec = saved;
                 Built::passthrough(n, Vec::new())
             }
             Plan::Delete(dp) => {
@@ -11243,6 +11278,7 @@ impl Builder<'_, '_> {
                 self.dml_copy_marks(&dp.source);
                 let mut c = self.node(&dp.source);
                 UNDER_LOCK_ROWS.with(|u| u.set(u.get() - joined as usize));
+                let saved = self.num_exec.replace(c.node.rows);
                 let t = &dp.table;
                 let refname = target_scan(&dp.source, t.oid)
                     .map(|s| self.refname(s))
@@ -11346,6 +11382,7 @@ impl Builder<'_, '_> {
                 if t.foreign.is_some() {
                     self.foreign_delete_child(&mut n, dp, &refname);
                 }
+                self.num_exec = saved;
                 Built::passthrough(n, Vec::new())
             }
             Plan::Merge(mp) => {
@@ -11520,6 +11557,18 @@ impl Builder<'_, '_> {
                     n.details.push(Detail::Targets(targets));
                     n
                 };
+                // RETURNING's, over the joined row and merge_action().
+                let returning = &mp.returning[..];
+                let saved = self.num_exec.replace(c.node.rows);
+                if returning.iter().any(has_subselect) {
+                    let mut names = c.exported.clone();
+                    names.push(Name::same("MERGE_ACTION()"));
+                    let names = old_new_names(names, mp.old_new.as_ref(), t);
+                    for e in returning.iter().filter(|e| has_subselect(e)) {
+                        let _ = self.show(&old_new_rows(e, mp.old_new.as_ref()), &names, Cx::Upper);
+                    }
+                    n.subplans.append(&mut self.pending);
+                }
                 // The sub-selects the actions run are the ModifyTable's SubPlans: numbered as
                 // the planner preprocesses each action (its target list, then its qual), shown
                 // the quals' first.
@@ -11531,7 +11580,9 @@ impl Builder<'_, '_> {
                         subqueries_in(e, &mut sq);
                         !sq.is_empty()
                     };
+                    let rows = own_rows(returning, &c.node);
                     for a in &mp.actions {
+                        self.num_exec = Some(rows);
                         let start = self.pending.len();
                         let exprs: Vec<&Expr> = match &a.cmd {
                             MergeCmd::Update { sets, .. } => sets.iter().map(|(_, e)| e).collect(),
@@ -11543,6 +11594,7 @@ impl Builder<'_, '_> {
                         }
                         tlists.extend(self.pending.drain(start..));
                         if let Some(q) = a.cond.as_ref().filter(|q| sub(q)) {
+                            self.num_exec = Some(rows * 2.0);
                             let start = self.pending.len();
                             let _ = self.show(q, &c.exported, Cx::Upper);
                             quals.extend(self.pending.drain(start..));
@@ -11551,6 +11603,7 @@ impl Builder<'_, '_> {
                     n.subplans.extend(quals);
                     n.subplans.extend(tlists);
                 }
+                self.num_exec = saved;
                 n.details.push(Detail::MergeTuples(addr(&mp.source)));
                 n.children.push(c.node.child("Outer"));
                 Built::passthrough(n, Vec::new())
@@ -11567,6 +11620,7 @@ impl Builder<'_, '_> {
         refname: &str,
     ) {
         let names = self.table_names(t, refname);
+        let saved = self.num_exec.replace(1.0);
         for (_, e) in checks {
             let mut sq = Vec::new();
             subqueries_in(e, &mut sq);
@@ -11574,6 +11628,7 @@ impl Builder<'_, '_> {
                 let _ = self.show(e, &names, Cx::Upper);
             }
         }
+        self.num_exec = saved;
         n.subplans.append(&mut self.pending);
     }
 
@@ -11884,6 +11939,7 @@ impl Builder<'_, '_> {
         UNDER_LOCK_ROWS.with(|u| u.set(u.get() + joined as usize));
         self.dml_copy_marks(source);
         let mut app = self.node(source);
+        let saved = self.num_exec.replace(app.node.rows);
         UNDER_LOCK_ROWS.with(|u| u.set(u.get() - joined as usize));
         // VERBOSE, one member read over a join: the join computes the new values, then the
         // other relations' row marks, then the member's row identity (tableoid, ctid), which
@@ -12078,6 +12134,7 @@ impl Builder<'_, '_> {
             self.member_wholerows(&mut child, op, &rels, &refname);
         }
         n.children.push(child.child("Outer"));
+        self.num_exec = saved;
         Built::passthrough(n, Vec::new())
     }
 
@@ -22349,6 +22406,7 @@ pub fn plan_observable(p: &Plan) -> bool {
             _ if es.iter().any(|e| expr(e)) => true,
             Plan::FunctionScan { calls, .. } | Plan::ProjectSet { srfs: calls, .. } if user(calls) => true,
             Plan::PlCall { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
+            p if p.stands_in() => true,
             // (A volatile SQL function: its body sees what the statement around it has changed since.)
             Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v') => true,
             _ => plan_inputs(p).iter().any(|c| plan(c)),
@@ -22376,6 +22434,7 @@ fn plan_volatile_by(p: &Plan, vol: &dyn Fn(&Expr) -> bool) -> bool {
         }
         Plan::PlCall { func, .. } if func.volatility == 'v' => return true,
         Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => return true,
+        p if p.stands_in() => return true,
         _ => {}
     }
     plan_inputs(p).iter().any(|c| plan_volatile_by(c, vol))
@@ -23115,6 +23174,40 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         dummy_target: None,
     };
     b.level(plan)
+}
+
+thread_local! {
+    /// An EXISTS with a second plan was bound on this thread (`HashedExists`): else no plan is looked through for one.
+    pub(crate) static HASHED_EXISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DECIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// fix_alternative_subplan for a query level just planned: which plan each EXISTS that has two (`HashedExists`) runs, by how often
+/// it is asked there.
+pub(crate) fn decide_exists(plan: &mut Plan, ctx: &ExecCtx) {
+    if !HASHED_EXISTS.get() || !has_hashed_exists(plan) {
+        return;
+    }
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            DECIDES.set(self.0);
+        }
+    }
+    let _back = Back(DECIDES.replace(true));
+    let whole = Arc::new(std::mem::replace(plan, Plan::One));
+    estimate(&whole, ctx);
+    *plan = Arc::try_unwrap(whole).unwrap_or_else(|a| (*a).clone());
+}
+
+fn has_hashed_exists(p: &Plan) -> bool {
+    let mut es = Vec::new();
+    node_exprs(p, &mut es);
+    let mut found = false;
+    for e in es {
+        e.walk(&mut |x| found |= matches!(x, Expr::Subquery(s) if s.hashed.is_some()));
+    }
+    found || plan_inputs(p).iter().any(|c| has_hashed_exists(c))
 }
 
 pub fn estimate(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
@@ -24948,6 +25041,11 @@ pub fn cursor_plan(plan: &Arc<Plan>, hidden_rtes: usize, ctx: &ExecCtx, params: 
         backward: backward_ok(&root, &scans),
         scans: reached,
     }
+}
+
+/// The rows a ModifyTable over `child` gives: none without RETURNING.
+fn own_rows(returning: &[Expr], child: &ExNode) -> f64 {
+    if returning.is_empty() { 0.0 } else { child.rows }
 }
 
 /// RETURNING's row with OLD and NEW (`exec::dml::with_old_new`): `base` padded to its

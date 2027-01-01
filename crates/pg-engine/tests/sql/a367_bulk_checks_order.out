@@ -1,0 +1,449 @@
+> create function zero(int) returns int language plpgsql immutable as 'begin return 0; end'
+-- CREATE FUNCTION
+
+> create function told(int) returns int language plpgsql immutable as 'begin raise notice ''told''; return 0; end'
+-- CREATE FUNCTION
+
+> create table ref(i int primary key)
+-- CREATE TABLE
+
+> insert into ref select g from generate_series(1, 13000) g
+-- INSERT 0 13000
+
+> create function tryit(what text, q text) returns text language plpgsql as $$
+> declare s text; c text; d text; begin execute q; get diagnostics s = row_count; return what || ': ' || s || ' rows'; exception when others then get stacked diagnostics c = constraint_name, d = pg_exception_detail; return what || ': ' || sqlstate || ' ' || sqlerrm || ' | ' || c || ' | ' || d; end $$
+-- CREATE FUNCTION
+
+> create function shapes(chk text) returns setof text language plpgsql as $$
+> declare t text; n int; bad int; begin
+>   foreach n in array array[20, 700, 12500] loop
+>     bad := n - 5;
+>     foreach t in array array['i int not null, j int', 'i int primary key, j int', 'i int unique, j int not null', 'i int references ref, j int', 'i int, j int, g int generated always as (i / (j - 3)) stored', 'i int, j int not null, g int generated always as (j * 2) stored check (g > 0)'] loop
+>       execute 'create table t(' || t || ', constraint c check (i > ' || chk || '))';
+>       return next n || ' ' || t || ' -- ' || tryit('null and check', format('insert into t select case when g = %s then null else g end, case when g = %s then null else 1 end from generate_series(1, %s) g', bad, bad, n));
+>       return next tryit('check fails', format('insert into t select case when g = %s then -1 else g end, 1 from generate_series(1, %s) g', bad, n));
+>       return next tryit('check fails and j is null', format('insert into t select case when g = %s then -1 else g end, case when g = %s then null else 1 end from generate_series(1, %s) g', bad, bad, n));
+>       return next tryit('a null, then a check', format('insert into t select case when g = %s then -1 else g end, case when g = %s then null else 1 end from generate_series(1, %s) g', bad, bad - 2, n));
+>       return next tryit('a duplicate, then a check', format('insert into t select case g when %s then -1 when %s then 3 else g end, 1 from generate_series(1, %s) g', bad, bad - 2, n));
+>       return next tryit('a check, then a duplicate', format('insert into t select case g when %s then -1 when %s then 3 else g end, 1 from generate_series(1, %s) g', bad - 2, bad, n));
+>       return next tryit('not in ref, then a check', format('insert into t select case g when %s then -1 when %s then 99999 else g end, 1 from generate_series(1, %s) g', bad, bad - 2, n));
+>       return next tryit('the value fails', format('insert into t select 10 + 1 / (g - %s), 1 from generate_series(1, %s) g', bad, n));
+>       return next tryit('the generated column fails', format('insert into t select g, case when g = %s then 3 else 1 end from generate_series(1, %s) g', bad, n));
+>       return next (select 'left: ' || count(*) from t);
+>       return next tryit('good', format('insert into t select g, 1 from generate_series(1, %s) g', n));
+>       set local enable_seqscan = off;
+>       return next (select 'in it: ' || count(*) || ' ' || coalesce(sum(i), 0) || ' by index ' || (select count(*) from t where i = 7) from t);
+>       set local enable_seqscan = on;
+>       drop table t;
+>     end loop;
+>   end loop; end $$
+-- CREATE FUNCTION
+
+> select * from shapes('0') s where s not like '%: 0 rows'
+s:text
+12500 i int not null, j int -- null and check: 23502 null value in column "i" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+12500 i int primary key, j int -- null and check: 23502 null value in column "i" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+12500 i int references ref, j int -- null and check: 12500 rows
+12500 i int unique, j int not null -- null and check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+12500 i int, j int not null, g int generated always as (j * 2) stored check (g > 0) -- null and check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (null, null, null).
+12500 i int, j int, g int generated always as (i / (j - 3)) stored -- null and check: 12500 rows
+20 i int not null, j int -- null and check: 23502 null value in column "i" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+20 i int primary key, j int -- null and check: 23502 null value in column "i" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+20 i int references ref, j int -- null and check: 20 rows
+20 i int unique, j int not null -- null and check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+20 i int, j int not null, g int generated always as (j * 2) stored check (g > 0) -- null and check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (null, null, null).
+20 i int, j int, g int generated always as (i / (j - 3)) stored -- null and check: 20 rows
+700 i int not null, j int -- null and check: 23502 null value in column "i" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+700 i int primary key, j int -- null and check: 23502 null value in column "i" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+700 i int references ref, j int -- null and check: 700 rows
+700 i int unique, j int not null -- null and check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (null, null).
+700 i int, j int not null, g int generated always as (j * 2) stored check (g > 0) -- null and check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (null, null, null).
+700 i int, j int, g int generated always as (i / (j - 3)) stored -- null and check: 700 rows
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+a check, then a duplicate: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+a duplicate, then a check: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(3) already exists.
+a duplicate, then a check: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(3) already exists.
+a duplicate, then a check: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(3) already exists.
+a duplicate, then a check: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(3) already exists.
+a duplicate, then a check: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(3) already exists.
+a duplicate, then a check: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(3) already exists.
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+a duplicate, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+a null, then a check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (12493, null).
+a null, then a check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (12493, null, null).
+a null, then a check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (13, null).
+a null, then a check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (13, null, null).
+a null, then a check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (693, null).
+a null, then a check: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (693, null, null).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+a null, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+check fails and j is null: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (-1, null).
+check fails and j is null: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (-1, null).
+check fails and j is null: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (-1, null).
+check fails and j is null: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (-1, null, null).
+check fails and j is null: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (-1, null, null).
+check fails and j is null: 23502 null value in column "j" of relation "t" violates not-null constraint |  | Failing row contains (-1, null, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null, null).
+check fails and j is null: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, null, null).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+check fails: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+good: 12500 rows
+good: 12500 rows
+good: 12500 rows
+good: 12500 rows
+good: 20 rows
+good: 20 rows
+good: 20 rows
+good: 20 rows
+good: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(1) already exists.
+good: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(1) already exists.
+good: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(1) already exists.
+good: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(1) already exists.
+good: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(1) already exists.
+good: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(1) already exists.
+good: 700 rows
+good: 700 rows
+good: 700 rows
+good: 700 rows
+in it: 12500 78131250 by index 1
+in it: 12500 78131250 by index 1
+in it: 1400 490005 by index 2
+in it: 1400 490700 by index 2
+in it: 1400 490700 by index 2
+in it: 20 210 by index 1
+in it: 20 210 by index 1
+in it: 2100 735355 by index 3
+in it: 25000 156250005 by index 2
+in it: 25000 156262500 by index 2
+in it: 25000 156262500 by index 2
+in it: 37500 234381255 by index 3
+in it: 40 405 by index 2
+in it: 40 420 by index 2
+in it: 40 420 by index 2
+in it: 60 615 by index 3
+in it: 700 245350 by index 1
+in it: 700 245350 by index 1
+left: 12500
+left: 12500
+left: 12500
+left: 12500
+left: 12500
+left: 1400
+left: 20
+left: 20
+left: 20
+left: 20
+left: 20
+left: 25000
+left: 40
+left: 700
+left: 700
+left: 700
+left: 700
+left: 700
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 0).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+not in ref, then a check: 23514 new row for relation "t" violates check constraint "c" | c | Failing row contains (-1, 1, 2).
+the generated column fails: 12500 rows
+the generated column fails: 12500 rows
+the generated column fails: 12500 rows
+the generated column fails: 12500 rows
+the generated column fails: 12500 rows
+the generated column fails: 20 rows
+the generated column fails: 20 rows
+the generated column fails: 20 rows
+the generated column fails: 20 rows
+the generated column fails: 20 rows
+the generated column fails: 22012 division by zero |  | 
+the generated column fails: 22012 division by zero |  | 
+the generated column fails: 22012 division by zero |  | 
+the generated column fails: 700 rows
+the generated column fails: 700 rows
+the generated column fails: 700 rows
+the generated column fails: 700 rows
+the generated column fails: 700 rows
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 22012 division by zero |  | 
+the value fails: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(10) already exists.
+the value fails: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(10) already exists.
+the value fails: 23505 duplicate key value violates unique constraint "t_i_key" | t_i_key | Key (i)=(10) already exists.
+the value fails: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(10) already exists.
+the value fails: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(10) already exists.
+the value fails: 23505 duplicate key value violates unique constraint "t_pkey" | t_pkey | Key (i)=(10) already exists.
+-- SELECT 216
+
+> select count(*) from (select * from shapes('0') with ordinality) a join (select * from shapes('zero(1)') with ordinality) b using (ordinality) where a.shapes is distinct from b.shapes
+count:int8
+0
+-- SELECT 1
+
+> create table log(what text)
+-- CREATE TABLE
+
+> create function bt() returns trigger language plpgsql as 'begin if new.i = 5 then new.i := -5; elsif new.i = 6 then return null; elsif new.i = -7 then new.i := 7; end if; return new; end'
+-- CREATE FUNCTION
+
+> create function att() returns trigger language plpgsql as 'begin insert into log values (tg_op || '' '' || new.i); return null; end'
+-- CREATE FUNCTION
+
+> create table tr(i int check (i > 0))
+-- CREATE TABLE
+
+> create trigger b before insert on tr for each row execute function bt()
+-- CREATE TRIGGER
+
+> insert into tr select g from generate_series(1, 9) g
+ERROR 23514: new row for relation "tr" violates check constraint "tr_i_check"
+DETAIL: Failing row contains (-5).
+OBJECTS: schema=public table=tr constraint=tr_i_check
+
+> insert into tr select g from generate_series(6, 9) g
+-- INSERT 0 3
+
+> insert into tr select -7 from generate_series(1, 2) g
+-- INSERT 0 2
+
+> select i from tr order by i
+i:int4
+7
+7
+7
+8
+9
+-- SELECT 5
+
+> create table ta(i int check (i > told(1)))
+-- CREATE TABLE
+
+> create trigger a after insert on ta for each row execute function att()
+-- CREATE TRIGGER
+
+> insert into ta select 3 - g from generate_series(1, 9) g
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+ERROR 23514: new row for relation "ta" violates check constraint "ta_i_check"
+DETAIL: Failing row contains (0).
+OBJECTS: schema=public table=ta constraint=ta_i_check
+
+> select count(*) from log
+count:int8
+0
+-- SELECT 1
+
+> insert into ta select g from generate_series(1, 3) g
+NOTICE 00000: told
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 3
+
+> select what from log order by what
+what:text
+INSERT 1
+INSERT 2
+INSERT 3
+-- SELECT 3
+
+> create table pt(i int, k int, check (i > 0)) partition by list (k)
+-- CREATE TABLE
+
+> create table pt1 partition of pt for values in (1)
+-- CREATE TABLE
+
+> create table pt2 partition of pt (check (i < 500)) for values in (2)
+-- CREATE TABLE
+
+> insert into pt select g, 1 + g % 2 from generate_series(1, 700) g
+ERROR 23514: new row for relation "pt2" violates check constraint "pt2_i_check"
+DETAIL: Failing row contains (501, 2).
+OBJECTS: schema=public table=pt2 constraint=pt2_i_check
+
+> insert into pt select 3 - g, 1 from generate_series(1, 700) g
+ERROR 23514: new row for relation "pt1" violates check constraint "pt_i_check"
+DETAIL: Failing row contains (0, 1).
+OBJECTS: schema=public table=pt1 constraint=pt_i_check
+
+> insert into pt select g, g from generate_series(1, 700) g
+ERROR 23514: no partition of relation "pt" found for row
+DETAIL: Partition key of the failing row contains (k) = (3).
+OBJECTS: schema=public table=pt
+
+> insert into pt1 select g, 1 + g / 600 from generate_series(1, 700) g
+ERROR 23514: new row for relation "pt1" violates partition constraint
+DETAIL: Failing row contains (600, 2).
+OBJECTS: schema=public table=pt1
+
+> insert into pt1 select 300 - g, 1 from generate_series(1, 700) g
+ERROR 23514: new row for relation "pt1" violates check constraint "pt_i_check"
+DETAIL: Failing row contains (0, 1).
+OBJECTS: schema=public table=pt1 constraint=pt_i_check
+
+> select count(*) from pt
+count:int8
+0
+-- SELECT 1
+
+> create table se(i int check (i < 40))
+-- CREATE TABLE
+
+> insert into se values (1), (2)
+-- INSERT 0 2
+
+> insert into se select i + 10 from se
+-- INSERT 0 2
+
+> insert into se select i + 10 from se
+-- INSERT 0 4
+
+> insert into se select i + 20 from se
+ERROR 23514: new row for relation "se" violates check constraint "se_i_check"
+DETAIL: Failing row contains (41).
+OBJECTS: schema=public table=se constraint=se_i_check
+
+> select count(*), max(i) from se
+count:int8 | max:int4
+8 | 22
+-- SELECT 1
+
+> create view vi as select * from se where i < 30 with check option
+-- CREATE VIEW
+
+> insert into vi select g from generate_series(25, 45) g
+ERROR 44000: new row violates check option for view "vi"
+DETAIL: Failing row contains (30).
+
+> insert into vi select g from generate_series(35, 45) g order by g desc
+ERROR 23514: new row for relation "se" violates check constraint "se_i_check"
+DETAIL: Failing row contains (45).
+OBJECTS: schema=public table=se constraint=se_i_check
+
+> select count(*) from se
+count:int8
+8
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> insert into se select 5 from generate_series(1, 300)
+-- INSERT 0 300
+
+> savepoint a
+-- SAVEPOINT
+
+> insert into se select g from generate_series(1, 300) g
+ERROR 23514: new row for relation "se" violates check constraint "se_i_check"
+DETAIL: Failing row contains (40).
+OBJECTS: schema=public table=se constraint=se_i_check
+
+> rollback to a
+-- ROLLBACK
+
+> select count(*) from se
+count:int8
+308
+-- SELECT 1
+
+> do $$ begin insert into se select g from generate_series(1, 30) g; begin insert into se select g from generate_series(1, 300) g; exception when check_violation then raise notice 'caught'; end; end $$
+NOTICE 00000: caught
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select count(*) from se
+count:int8
+338
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> select count(*) from se
+count:int8
+338
+-- SELECT 1
+

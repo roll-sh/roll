@@ -6,15 +6,37 @@ use super::dml::{
     Inserted, Owner, delete_row, insert_new, insert_routed, key_of, move_row, new_row,
     partition_ok, update_row_rls,
 };
-use super::scan::{Locked, NUM_SYS_COLS, Xltw, data_key, decode_table_row, lock_row, sys_values};
+use super::scan::{Locked, NUM_SYS_COLS, Xltw, data_key, decode_table_row, sys_values};
 use super::trigger::{self, AfterRow};
 use super::{BoxNode, ExecCtx, Node, Row, eval_all};
 use crate::catalog::trigger_type as tt;
 use crate::error::{Error, Result, code};
-use crate::sql::expr::{eval, eval_bool};
+use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, RowMark, Wait};
+use crate::txn::locks::RowLockMode;
 use crate::types::Value;
 use std::collections::HashSet;
+
+/// Whether column `at` of `p`'s rows is of the outer side of the full join below it (None: there is none).
+fn full_join_over(p: &crate::sql::plan::Plan, at: usize) -> Option<bool> {
+    use crate::sql::{expr::Expr, plan::{JoinKind, Plan}};
+    match p {
+        Plan::Join { kind: JoinKind::Full, nleft, .. } => Some(at < *nleft),
+        Plan::Project { input, exprs } => match exprs.get(at)? {
+            Expr::Col(c, _) => full_join_over(input, *c),
+            _ => None,
+        },
+        Plan::Filter { input, .. } | Plan::Context { input, .. } => full_join_over(input, at),
+        _ => None,
+    }
+}
+
+/// Whether asking `c` again for the same row can be seen, or say something else: a sub-select in it, or a volatile function.
+fn asks_anew(c: &crate::sql::expr::Expr) -> bool {
+    let mut any = c.is_volatile();
+    c.walk(&mut |x| any = any || matches!(x, crate::sql::expr::Expr::Subquery(_)));
+    any
+}
 
 pub struct MergeNode {
     plan: Box<MergePlan>,
@@ -39,6 +61,26 @@ pub struct MergeNode {
     /// A joined row whose target a concurrent update made no longer match, waiting for its
     /// WHEN NOT MATCHED [BY TARGET] action after the target's NOT MATCHED BY SOURCE one.
     pending: Option<Row>,
+    /// With WHEN NOT MATCHED BY SOURCE its own copy of the join's condition, where its asking can be seen (ri_MergeJoinCondition): asked when a joined
+    /// row comes, before any wait, and again after one, with the rows its sub-plans have.
+    own_cond: Option<Expr>,
+}
+
+/// `e` with sub-plans of its own: what they keep is kept apart from what the join's condition, which it is a copy of, does. An EXISTS runs by row there
+/// but with a RETURNING: a ModifyTable without one gives no rows, so fix_alternative_subplan takes it to be asked no times.
+fn own_copy(e: &Expr, returning: bool) -> Result<Expr> {
+    e.clone().transform(&mut |x| {
+        Ok(match x {
+            Expr::Subquery(mut s) => {
+                crate::sql::paths::make_subquery_copy(&mut s);
+                s.hashed = s.hashed.filter(|_| returning);
+                // (Nothing of it is made a join.)
+                s.joined = crate::sql::expr::Joined::No;
+                Expr::Subquery(s)
+            }
+            x => x,
+        })
+    })
 }
 
 impl MergeNode {
@@ -107,6 +149,7 @@ impl MergeNode {
             update_cols,
             assigned,
             done: false,
+            own_cond: None,
             pending: None,
         })
     }
@@ -122,6 +165,18 @@ impl MergeNode {
         let kpos = off + n;
         let mut has_source = p.source_flag.is_none_or(|f| row[f] == Value::Bool(true));
         let mut has_target = !row[kpos].is_null();
+        // (ExecMergeMatched: with WHEN NOT MATCHED BY SOURCE a joined row is matched if the ON condition, asked once more, says so. It has
+        // sub-plans of its own, run now, before any wait: a recheck asks them with the rows they have.)
+        if has_source
+            && has_target
+            && p.actions.iter().any(|a| a.when == MergeWhen::NotMatchedBySource && !matches!(a.cmd, MergeCmd::Nothing))
+            && let Some(c) = p.join_cond.as_ref().filter(|c| asks_anew(c))
+        {
+            if self.own_cond.is_none() {
+                self.own_cond = Some(own_copy(c, !p.returning.is_empty())?);
+            }
+            has_source = self.own_cond.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx))?;
+        }
         let mut locked = false;
         // A row of an inheritance child: (member, its full row).
         let member = match row.get(kpos + 1 + crate::exec::scan::NUM_SYS_COLS - 1) {
@@ -131,6 +186,16 @@ impl MergeNode {
             _ => None,
         };
         let mut child_old: Option<Row> = None;
+        // (What was asked before a wait for the row: its policies, `asked`; its new version, and whether that was checked. All of it
+        // stands if the row is still the same after the wait.)
+        let (mut asked, mut ahead) = (false, None::<(Row, Option<RowLockMode>)>);
+        // (Its system columns too, after its own, where a policy reads them.)
+        let with_sys = |r: &Row, row: &Row| -> Row {
+            match p.sys {
+                true => r.iter().chain(&row[kpos + 1..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
+                false => r.clone(),
+            }
+        };
         loop {
             let when = match (has_target, has_source) {
                 (true, true) => MergeWhen::Matched,
@@ -258,25 +323,35 @@ impl MergeNode {
             self_modified_check(&dkey, ctx)?;
             if !locked {
                 locked = true;
-                match lock_row(
-                    &t,
-                    &dkey,
-                    if update {
-                        RowMark::NoKeyUpdate
-                    } else {
-                        RowMark::Update
-                    },
-                    Wait::Block,
-                    if update { Xltw::Update } else { Xltw::Delete },
-                    ctx,
+                let oper = if update { Xltw::Update } else { Xltw::Delete };
+                let read: Row = match member {
+                    Some(_) => {
+                        let bytes = ctx.txn.borrow().get(&dkey)?;
+                        decode_table_row(&t, &bytes.ok_or_else(|| crate::error::internal("member row not found"))?)?
+                    }
+                    None => row[off..off + n].to_vec(),
+                };
+                let mut mode = RowLockMode::Update;
+                match cmd {
+                    MergeCmd::Update { sets, rls_existing, rls_new } => {
+                        check_target_rls(rls_existing, with_sys(&read, &row), ctx)?;
+                        let mut new = read.clone();
+                        super::dml::assign(&mut new, sets, &row, ctx)?;
+                        let cols = super::dml::updated_cols(rules, sets);
+                        let (checked, by) = super::dml::check_ahead(rules, rls_new, p.route.is_some() && member.is_some(), &cols, &read, &mut new, ctx)?;
+                        mode = by;
+                        ahead = Some((new, checked.then_some(by)));
+                    }
+                    MergeCmd::Delete { rls_existing } => check_target_rls(rls_existing, with_sys(&read, &row), ctx)?,
+                    _ => {}
+                }
+                asked = true;
+                match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, oper, true, ctx
                 // (A row moved to another partition fails as table_tuple_lock reports it,
                 // "tuple to be locked was already moved ...", before ExecMergeMatched could.)
                 )? {
                     Locked::Same => {
-                        if member.is_some() {
-                            let bytes = ctx.txn.borrow().get_latest(&dkey)?.and_then(|(_, b)| b);
-                            child_old = bytes.map(|b| decode_table_row(&t, &b)).transpose()?;
-                        }
+                        child_old = member.map(|_| read);
                     }
                     // (`self_modified_check` has looked just now.)
                     Locked::Later => return Err(super::dml::triggered_change("updated or deleted")),
@@ -289,6 +364,7 @@ impl MergeNode {
                         continue;
                     }
                     Locked::Newer(bytes) => {
+                        (asked, ahead) = (false, None);
                         // Updated concurrently: re-check the join and the WHEN clauses
                         // against the new version.
                         // (pull_up_sublinks: of an outer join's condition only what reads nothing but its nullable
@@ -300,23 +376,58 @@ impl MergeNode {
                         if let Some(c) = &p.join_cond {
                             crate::sql::binder::optimize::conjuncts(c.clone(), &mut others);
                         }
-                        let (found, others): (Vec<_>, Vec<_>) = others
+                        let (pulled, apart): (Vec<_>, Vec<_>) = others
                             .into_iter()
-                            .partition(|c| !by_source && super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
-                        let read = (!found.is_empty()).then(|| row.clone());
+                            .partition(|c| !by_source && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                        let (found, pulled): (Vec<_>, Vec<_>) = pulled.into_iter().partition(|c| super::epq::finds(c) && !super::epq::asked_in_turn(c) && !super::epq::read_whole(c));
+                        let own = [apart, pulled].concat();
+                        let apart = |c: &crate::sql::expr::Expr| by_source || by_target && !c.columns().iter().all(|&i| i >= off);
+                        let in_turn = super::epq::in_turn(&p.source, &own, true, &apart);
+                        // (A row that wasn't matched has no recheck of the join.)
+                        match has_source {
+                            true => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, ctx)?,
+                            false => ctx.begin_recheck(),
+                        }
+                        let read = (!found.is_empty() || own.iter().any(super::epq::asked_in_turn)).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);
                         let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
                         child_old = member.map(|_| fresh);
                         let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
                         // (As 18.6, a row that had no source row isn't checked again.)
-                        let seen = !has_source || holds(&p.visible)?;
+                        let seen = !has_source || ctx.in_recheck(|| holds(&p.visible))?;
                         if !seen && by_source && !by_target {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
+                        let mut again = true;
+                        if seen && has_source {
+                            for c in in_turn {
+                                let ask = || eval_bool(c, &row, ctx);
+                                let held = match &read {
+                                    _ if apart(c) => ctx.in_recheck_apart(ask)?,
+                                    Some(read) if super::epq::asked_in_turn(c) => super::epq::asked_again(c, read, &row, ctx)?,
+                                    _ => ctx.in_recheck(ask)?,
+                                };
+                                if !held {
+                                    again = false;
+                                    break;
+                                }
+                            }
+                        }
+                        // (With WHEN NOT MATCHED BY SOURCE the MERGE asks the condition itself too, a copy with sub-plans of its own, the statement's
+                        // (ri_MergeJoinCondition), beside the source row it had. Of the rows of the join run again EvalPlanQual takes the first: the
+                        // target row whatever the condition says, unless the source is the outer side of a full join.)
+                        let returned = by_source && !(by_target && full_join_over(&p.source, kpos) == Some(false));
                         let mut joined = seen
-                            && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
-                            && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
+                            && (again || returned)
+                            && (!by_source
+                                || match &self.own_cond {
+                                    Some(c) => eval_bool(c, &row, ctx)?,
+                                    None => own.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?,
+                                });
+                        if joined {
+                            joined = ctx.in_recheck(|| found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?)))?;
+                        }
                         if let (Some(read), true) = (&read, joined) {
                             joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
                         }
@@ -368,20 +479,24 @@ impl MergeNode {
                 Some(m) => project(&p.members[m].map, r),
                 None => r.clone(),
             };
-            // (Its system columns too, after its own, where a policy reads them.)
-            let existing = |r: &Row| match p.sys {
-                true => r.iter().chain(&row[kpos + 1..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
-                false => r.clone(),
-            };
             match cmd {
                 MergeCmd::Update {
                     sets,
                     rls_existing,
                     rls_new,
                 } => {
-                    check_target_rls(rls_existing, existing(&old), ctx)?;
-                    let mut new = old.clone();
-                    super::dml::assign(&mut new, sets, &row, ctx)?;
+                    if !asked {
+                        check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
+                    }
+                    let checked = ahead.as_ref().and_then(|(_, checked)| *checked);
+                    let mut new = match ahead.take() {
+                        Some((new, _)) => new,
+                        None => {
+                            let mut new = old.clone();
+                            super::dml::assign(&mut new, sets, &row, ctx)?;
+                            new
+                        }
+                    };
                     if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                         let cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
                         match trigger::before_row(
@@ -400,7 +515,7 @@ impl MergeNode {
                     // Changed while the new values were computed, or by a BEFORE trigger.
                     self_modified_check(&dkey, ctx)?;
                     // A row leaving its partition moves through the partitioned target.
-                    if let (Some(routing), Some(m)) = (&p.route, member) {
+                    if let (Some(routing), Some(m), None) = (&p.route, member, checked) {
                         for (i, g) in rules.generated.iter().enumerate() {
                             if let Some(e) = g {
                                 new[i] = eval(e, &new, ctx)?;
@@ -434,7 +549,10 @@ impl MergeNode {
                             return self.returning(row, stored, &key, table, "UPDATE", ctx);
                         }
                     }
-                    let stored = update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?;
+                    let stored = match checked {
+                        Some(_) => super::dml::update_checked(rules, &dkey, &old, new, checked, ctx)?,
+                        None => update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?,
+                    };
                     self.touched.insert(dkey.clone());
                     if self.trans {
                         self.captured.push(AfterRow {
@@ -468,7 +586,12 @@ impl MergeNode {
                     return self.returning(row, stored, &key, t.oid, "UPDATE", ctx);
                 }
                 MergeCmd::Delete { rls_existing } => {
-                    check_target_rls(rls_existing, existing(&old), ctx)?;
+                    if !asked {
+                        check_target_rls(rls_existing, with_sys(&old, &row), ctx)?;
+                        // (The row was locked for the action that its version before had, perhaps an UPDATE: a DELETE waits for who has a key share. Nobody can
+                        // have changed it since that lock: the version is the one just checked.)
+                        super::scan::lock_row(&t, &dkey, RowMark::Update, Wait::Block, Xltw::Delete, ctx).map(|_| ())?;
+                    }
                     if trigger::any(&rules.triggers, true, true, tt::DELETE, ctx)
                         && !trigger::before_delete(&rules.triggers, &t, &old, ctx)?
                     {

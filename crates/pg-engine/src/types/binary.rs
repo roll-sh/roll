@@ -906,7 +906,12 @@ pub fn decode(b: &[u8], ty: &DataType, ctx: &FormatCtx) -> Result<Value> {
             }
             parse_value(&get_text(&b[1..], ctx)?, ty, ctx)?
         }
-        T::Char => Value::Char(b.first().copied().unwrap_or(0)),
+        // (charrecv: one byte.)
+        T::Char => match b {
+            [c] => Value::Char(*c),
+            [] => bail!(PROTOCOL_VIOLATION, "no data left in message"),
+            _ => bail!(INVALID_BINARY_REPRESENTATION, "incorrect binary data format"),
+        },
         T::Bytea => Value::bytea(b.to_vec()),
         T::PgNdistinct | T::PgDependencies | T::PgMcvList => bail!(
             FEATURE_NOT_SUPPORTED,

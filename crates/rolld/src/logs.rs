@@ -413,7 +413,7 @@ pub fn watch_system_database(node: String) {
         loop {
             tick.tick().await;
             let (now, opened) = (code_sql::away_so_far(), code_sql::opened_so_far());
-            write_line(line("INFO", "metrics", "system database", system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened)));
+            write_line(line("INFO", "metrics", "system database", system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened, &code_sql::longest_waits())));
             (before, had) = (now, opened);
         }
     });
@@ -421,16 +421,18 @@ pub fn watch_system_database(node: String) {
 
 type Opened = std::collections::BTreeMap<Arc<str>, code_sql::Opened>;
 
-/// `away`: for how many ms, and how many calls ended for it. `had`: what was `opened` when the last line was written.
-fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &Opened) -> Map<String, Value> {
+/// `away`: for how many ms, and how many calls ended for it. `had`: what was `opened` when the last line was written. `longest`: that
+/// somebody waited for a connection of each pool since then.
+fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &Opened, longest: &std::collections::BTreeMap<Arc<str>, Duration>) -> Map<String, Value> {
     let (mut all, mut pools) = (code_sql::Opened::default(), Map::new());
     for (pool, now) in opened {
         let was = had.get(pool).copied().unwrap_or_default();
-        let new = code_sql::Opened { connections: now.connections - was.connections, in_place: now.in_place - was.in_place, took: now.took - was.took };
-        if new.connections > 0 {
-            pools.insert(pool.to_string(), json!({ "opened": new.connections, "in_place": new.in_place, "ms": new.took.as_millis() as u64 }));
+        let new = now.since(was);
+        if new.connections + new.handed + new.waits > 0 {
+            let longest = longest.get(pool).copied().unwrap_or_default();
+            pools.insert(pool.to_string(), json!({ "opened": new.connections, "in_place": new.in_place, "handed": new.handed, "ms": new.took.as_millis() as u64, "waits": new.waits, "waited_ms": new.waited.as_millis() as u64, "longest_wait_ms": longest.as_millis() as u64 }));
         }
-        all = code_sql::Opened { connections: all.connections + new.connections, in_place: all.in_place + new.in_place, took: all.took + new.took };
+        all += new;
     }
     let mut f = Map::new();
     f.insert("node".into(), node.into());
@@ -443,6 +445,10 @@ fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &O
     ];
     metrics.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
     f.insert("opened_in_place".into(), all.in_place.into());
+    f.insert("handed_over".into(), all.handed.into());
+    f.insert("waits".into(), all.waits.into());
+    f.insert("waited_ms".into(), (all.waited.as_millis() as u64).into());
+    f.insert("longest_wait_ms".into(), (longest.values().max().copied().unwrap_or_default().as_millis() as u64).into());
     f.insert("opened_by".into(), pools.into());
     f.insert("_aws".into(), emf(&metrics.map(|(name, unit, _)| (name, unit)), &[&["service"]]));
     f
@@ -958,16 +964,20 @@ mod tests {
 
     #[test]
     fn the_system_databases_line_has_what_was_opened_since_the_last() {
-        let of = |connections, in_place, ms: u64| code_sql::Opened { connections, in_place, took: Duration::from_micros(ms * 1000 + 600) };
+        let of = |connections, in_place, ms: u64| code_sql::Opened { connections, in_place, handed: in_place * 10, took: Duration::from_micros(ms * 1000 + 600), waits: connections * 2, waited: Duration::from_millis(ms * 3) };
         let had = Opened::from([("apps".into(), of(3, 1, 90)), ("code".into(), of(2, 0, 40))]);
         let now = Opened::from([("apps".into(), of(5, 2, 140)), ("code".into(), of(2, 0, 40)), ("tasks".into(), of(1, 1, 20))]);
-        let f = system_database_fields("n1", (7, 2), &had, &now);
+        let longest = std::collections::BTreeMap::from([("tasks".into(), Duration::from_millis(30)), ("apps".into(), Duration::from_millis(90))]);
+        let f = system_database_fields("n1", (7, 2), &had, &now, &longest);
         check_emf(&f);
-        let numbers = ["SystemDatabaseAway", "SystemDatabaseRefused", "SystemDatabaseOpened", "SystemDatabaseOpening", "opened_in_place"].map(|k| f[k].as_u64().unwrap());
-        assert_eq!(numbers, [7, 2, 3, 70, 2]);
-        assert_eq!(f["opened_by"], json!({ "apps": { "opened": 2, "in_place": 1, "ms": 50 }, "tasks": { "opened": 1, "in_place": 1, "ms": 20 } }));
+        let numbers = ["SystemDatabaseAway", "SystemDatabaseRefused", "SystemDatabaseOpened", "SystemDatabaseOpening", "opened_in_place", "handed_over", "waits", "waited_ms", "longest_wait_ms"].map(|k| f[k].as_u64().unwrap());
+        assert_eq!(numbers, [7, 2, 3, 70, 2, 20, 6, 210, 90]);
+        assert_eq!(f["opened_by"], json!({
+            "apps": { "opened": 2, "in_place": 1, "handed": 10, "ms": 50, "waits": 4, "waited_ms": 150, "longest_wait_ms": 90 },
+            "tasks": { "opened": 1, "in_place": 1, "handed": 10, "ms": 20, "waits": 2, "waited_ms": 60, "longest_wait_ms": 30 },
+        }));
         // The first line has everything since the process began.
-        assert_eq!(system_database_fields("n1", (0, 0), &Opened::new(), &had)["SystemDatabaseOpened"], 5);
+        assert_eq!(system_database_fields("n1", (0, 0), &Opened::new(), &had, &longest)["SystemDatabaseOpened"], 5);
     }
 
     #[test]
