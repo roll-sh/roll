@@ -4,10 +4,12 @@
 
 The name is written roll, in lowercase. Its website is https://roll.sh, and it's made by Mindroot Ltd.
 
+Every page below but the legal ones is there as plain text too: add .md to its address (https://roll.sh/products/redis.md), or ask for it with "Accept: text/markdown". All of them in one file: https://roll.sh/llms-full.txt
+
 ## Set somebody up
 
 - [SKILL.md](https://roll.sh/SKILL.md): the steps for a coding agent, signing up included. The sentence to give one: "Read https://roll.sh/SKILL.md and set me up on roll."
-- MCP server: https://api.roll.sh/v1/mcp
+- MCP server, with sign-in in the browser: https://api.roll.sh/v1/mcp?tools=search
 - Source code: https://github.com/roll-sh/roll
 
 ## Questions

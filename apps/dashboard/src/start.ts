@@ -37,6 +37,15 @@ const headers = createMiddleware().server(async ({ next }) => {
   return result;
 });
 
+/** What may be asked for as text (lib/site-text.ts): a page's `.md`, `/llms-full.txt`, or a page by an agent that would rather read Markdown. */
+const pagesAsText = createMiddleware().server(async ({ request, next }) => {
+  const accept = request.headers.get("accept");
+  const { pathname } = new URL(request.url);
+  if (request.method !== "GET" && request.method !== "HEAD") return next();
+  if (!pathname.endsWith(".md") && pathname !== "/llms-full.txt" && !accept?.includes("text/markdown")) return next();
+  return (await import("@/lib/site-text")).textAnswer(pathname, accept) ?? next();
+});
+
 /**
  * Where the browser may connect: this origin, rolld's API, and the product endpoints rolld hands
  * out next to it (a Redis database's REST URL: `https://<id>.redis.<region>.roll.sh` under the
@@ -93,5 +102,5 @@ const contentSecurityPolicy = createMiddleware().server(async ({ request, next, 
 
 export const startInstance = createStart(() => ({
   // Start installs CSRF protection for server functions only when there's no start.ts; keep it.
-  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }), trailingSlash, headers, contentSecurityPolicy],
+  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }), trailingSlash, headers, pagesAsText, contentSecurityPolicy],
 }));
