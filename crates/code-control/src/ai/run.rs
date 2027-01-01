@@ -99,9 +99,12 @@ impl Code {
                                 match &guard {
                                     // Stopped (and left `running`, for the repo's next owner to
                                     // run again) if the repo moves away mid-review.
-                                    Some(g) => {
-                                        me.while_owner_guarded(&repo, g, run).await;
-                                    }
+                                    Some(g) => match me.cluster() {
+                                        Some(c) => {
+                                            c.while_guarded_briefly(g, run).await;
+                                        }
+                                        None => run.await,
+                                    },
                                     None => run.await,
                                 }
                                 drop(guard);
