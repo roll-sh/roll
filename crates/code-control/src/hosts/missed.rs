@@ -3,14 +3,17 @@
 
 use crate::github::{mark, set_mark};
 use crate::{Code, Result, cs_id};
-use code_store::ChangesetId;
+use code_store::{Ahead, ChangesetId};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// So long after the first time comes the second.
 const AGAIN: i64 = 24 * 3600;
 /// After so many commits it looks whether the repo is still this node's.
 const LOOK_UP: usize = 256;
+/// A search that took longer is logged also when it marked nothing.
+const SLOW_MS: u128 = 1000;
 /// One repo at a time: a node that starts takes many at once.
 static TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -37,11 +40,13 @@ pub(crate) fn start(code: &Arc<Code>, repo_id: &str) {
         let _ = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let Some(code) = me.upgrade() else { return };
+            let began = Instant::now();
             match find(&code, &id) {
                 Ok(None) => {}
-                Ok(Some(found)) => {
-                    if found > 0 {
-                        tracing::info!(repo = %id, found, "marked commits as code from outside");
+                Ok(Some(Found { marked: found, looked_at })) => {
+                    let ms = began.elapsed().as_millis();
+                    if found > 0 || ms > SLOW_MS {
+                        tracing::info!(repo = %id, found, looked_at, ms = ms as u64, "looked for commits from outside");
                     }
                     if let Err(e) = set_mark(&code, &key(&id), &value) {
                         tracing::warn!(repo = %id, error = %e, "noting that commits from outside were looked for");
@@ -55,9 +60,15 @@ pub(crate) fn start(code: &Arc<Code>, repo_id: &str) {
     code.track(repo_id, task.abort_handle());
 }
 
-/// Mark what forks' merge requests brought and isn't marked; how many there were. `None` if the repo went to another node meanwhile,
+struct Found {
+    marked: usize,
+    /// How many commits the walk went over.
+    looked_at: usize,
+}
+
+/// Mark what forks' merge requests brought and isn't marked. `None` if the repo went to another node meanwhile,
 /// which does it.
-fn find(code: &Code, repo_id: &str) -> Result<Option<usize>> {
+fn find(code: &Code, repo_id: &str) -> Result<Option<Found>> {
     let r = code.repo_by_id(repo_id)?;
     let heads: Vec<String> = code.db.sql().query(
         "SELECT DISTINCT v.head FROM change_revisions v JOIN changes c ON c.id = v.change_id WHERE c.repo_id = ? AND c.trusted = 0",
@@ -69,7 +80,7 @@ fn find(code: &Code, repo_id: &str) -> Result<Option<usize>> {
         forks.extend(code.store.resolve(repo_id, h)?);
     }
     if forks.is_empty() {
-        return Ok(Some(0));
+        return Ok(Some(Found { marked: 0, looked_at: 0 }));
     }
     // A fork can grow from a branch of the team's that hasn't landed: from that branch's tip on it's the team's. Not from what lies
     // under a tip: somebody may have brought a fork's work up to date and pushed it as a branch of the team's. A tip that is known as
@@ -77,21 +88,22 @@ fn find(code: &Code, repo_id: &str) -> Result<Option<usize>> {
     let tips: Vec<ChangesetId> = code.store.refs(repo_id)?.iter().map(|i| i.changeset).collect();
     let taken_over = code.db.outside_of(repo_id, &tips.iter().map(cs_id).collect::<Vec<_>>())?;
     let team: HashSet<ChangesetId> = tips.into_iter().filter(|t| !taken_over.contains(&cs_id(t)) && !forks.contains(t)).collect();
-    let Some(theirs) = alone(code, repo_id, &forks, &team, code.head(&r)?)? else { return Ok(None) };
-    let mut found = 0;
+    let Some((theirs, looked_at)) = alone(code, repo_id, &forks, &team, code.head(&r)?)? else { return Ok(None) };
+    let mut marked = 0;
     for some in theirs.chunks(500) {
         let some: Vec<String> = some.iter().map(cs_id).collect();
         let known = code.db.outside_of(repo_id, &some)?;
         let missed: Vec<String> = some.into_iter().filter(|cs| !known.contains(cs)).collect();
         code.db.mark_outside(repo_id, &missed)?;
-        found += missed.len();
+        marked += missed.len();
     }
-    Ok(Some(found))
+    Ok(Some(Found { marked, looked_at }))
 }
 
 /// What's in `forks` and before them, up to what has landed (`main` and everything before it) and to the tips of `team`. One walk from
 /// the newest to the oldest for all of them: a commit's turn comes after all that grew from it, so by then it's decided whose it is.
-fn alone(code: &Code, repo_id: &str, forks: &HashSet<ChangesetId>, team: &HashSet<ChangesetId>, main: Option<ChangesetId>) -> Result<Option<Vec<ChangesetId>>> {
+/// With how many it went over.
+fn alone(code: &Code, repo_id: &str, forks: &HashSet<ChangesetId>, team: &HashSet<ChangesetId>, main: Option<ChangesetId>) -> Result<Option<(Vec<ChangesetId>, usize)>> {
     #[derive(Default)]
     struct Walk {
         /// By generation: a commit's is above all its parents'.
@@ -127,7 +139,7 @@ fn alone(code: &Code, repo_id: &str, forks: &HashSet<ChangesetId>, team: &HashSe
     for cs in forks {
         walk.add(code, repo_id, *cs, false)?;
     }
-    let (mut theirs, mut steps) = (Vec::new(), 0);
+    let (mut theirs, mut steps, mut ahead) = (Vec::new(), 0, Ahead::default());
     while walk.open > 0
         && let Some((_, cs)) = walk.next.pop()
     {
@@ -143,10 +155,9 @@ fn alone(code: &Code, repo_id: &str, forks: &HashSet<ChangesetId>, team: &HashSe
             }
             theirs.push(cs);
         }
-        let meta = code.store.meta(repo_id, &cs)?.ok_or_else(|| anyhow::anyhow!("a commit's record is missing from the history"))?;
-        for p in &meta.cs.parents {
-            walk.add(code, repo_id, *p, landed)?;
+        for p in code.store.parents_ahead(repo_id, &cs, &mut ahead)? {
+            walk.add(code, repo_id, p, landed)?;
         }
     }
-    Ok(Some(theirs))
+    Ok(Some((theirs, steps)))
 }
