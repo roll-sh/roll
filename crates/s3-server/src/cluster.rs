@@ -149,8 +149,11 @@ impl Surface {
 pub struct NodeConfig {
     /// The store's settings; `dir` is where this node keeps its copies of the metadata.
     pub store: StoreConfig,
-    /// How often a standby reads the log's next entry while nothing is new.
+    /// How often a standby looks for the log's next entry while there are some.
     pub follow_every: Duration,
+    /// And while there are none: twice as long after each look that found nothing, up to this. What it
+    /// lacks then is read if it takes over.
+    pub follow_most: Duration,
     /// How often it also checks the log's pruned mark, gaps and snapshots.
     pub check_every: Duration,
     /// How long a request that reached the owner waits for its store to open.
@@ -165,7 +168,30 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     pub fn new(store: StoreConfig) -> Self {
-        Self { store, follow_every: Duration::from_millis(500), check_every: Duration::from_secs(60), open_wait: Duration::from_secs(10), keep: 256 << 20, single: false }
+        Self { store, follow_every: Duration::from_millis(500), follow_most: Duration::from_secs(5), check_every: Duration::from_secs(60), open_wait: Duration::from_secs(10), keep: 256 << 20, single: false }
+    }
+}
+
+/// When a standby looks for the log's next entry.
+struct Beat {
+    every: Duration,
+    most: Duration,
+    wait: Duration,
+    next: Instant,
+}
+
+impl Beat {
+    fn new(cfg: &NodeConfig) -> Self {
+        Beat { every: cfg.follow_every, most: cfg.follow_most.max(cfg.follow_every), wait: cfg.follow_every, next: Instant::now() }
+    }
+
+    fn is_due(&self) -> bool {
+        Instant::now() >= self.next
+    }
+
+    fn looked(&mut self, found: bool) {
+        self.wait = if found { self.every } else { (self.wait * 2).min(self.most) };
+        self.next = Instant::now() + self.wait;
     }
 }
 
@@ -509,6 +535,7 @@ impl StorageNode {
         let mut events = self.cluster.subscribe_ownership();
         let mut follower: Option<(Follower, PathBuf)> = None;
         let mut last_check = Instant::now();
+        let mut beat = Beat::new(&self.cfg);
         let mut retry_at = Instant::now();
         while !self.stopped.load(Ordering::SeqCst) {
             let owner = self.live.borrow().is_some();
@@ -530,7 +557,7 @@ impl StorageNode {
             }
             if self.live.borrow().is_none() {
                 if self.should_follow() {
-                    self.follow(&mut follower, &mut last_check).await;
+                    self.follow(&mut follower, &mut last_check, &mut beat).await;
                 } else if follower.take().is_some() {
                     info!("storage: no longer a standby of the metadata");
                     self.status.lock().unwrap().following = None;
@@ -574,7 +601,7 @@ impl StorageNode {
         StoreConfig { dir, ..self.cfg.store.clone() }
     }
 
-    async fn follow(&self, follower: &mut Option<(Follower, PathBuf)>, last_check: &mut Instant) {
+    async fn follow(&self, follower: &mut Option<(Follower, PathBuf)>, last_check: &mut Instant, beat: &mut Beat) {
         match follower {
             None => {
                 let dir = self.new_dir();
@@ -583,18 +610,23 @@ impl StorageNode {
                         info!(seq = f.seq(), "storage: standby of the metadata");
                         self.status.lock().unwrap().following = Some(f.seq());
                         *last_check = Instant::now();
+                        *beat = Beat::new(&self.cfg);
                         *follower = Some((f, dir));
                     }
                     Err(e) => warn!(error = %e, "storage: copying the metadata for a standby failed"),
                 }
             }
+            Some(_) if !beat.is_due() => {}
             Some((f, _)) => {
                 let check = last_check.elapsed() >= self.cfg.check_every;
                 if check {
                     *last_check = Instant::now();
                 }
                 match f.poll(check).await {
-                    Ok(_) => self.status.lock().unwrap().following = Some(f.seq()),
+                    Ok(new) => {
+                        beat.looked(new > 0);
+                        self.status.lock().unwrap().following = Some(f.seq());
+                    }
                     Err(e) => {
                         warn!(error = %e, "storage: the standby's copy of the metadata can't follow the log; copying it again");
                         *follower = None;

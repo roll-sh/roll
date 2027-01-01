@@ -103,7 +103,7 @@ impl Md5 {
 
 /// SHA-1, incrementally.
 #[derive(Clone, Default)]
-pub struct Sha1(sha1::Sha1);
+pub struct Sha1(sha1_11::Sha1);
 
 impl Sha1 {
     pub fn new(_why: Use) -> Sha1 {
@@ -111,11 +111,11 @@ impl Sha1 {
     }
 
     pub fn update(&mut self, data: impl AsRef<[u8]>) {
-        sha1::Digest::update(&mut self.0, data.as_ref());
+        sha1_11::Digest::update(&mut self.0, data.as_ref());
     }
 
     pub fn finalize(self) -> [u8; 20] {
-        sha1::Digest::finalize(self.0).into()
+        sha1_11::Digest::finalize(self.0).into()
     }
 }
 
@@ -151,7 +151,7 @@ pub fn md5_protecting(why: Protects, data: &[u8]) -> Result<[u8; 16], Refused> {
 /// SHA-1 where it protects something: refused in a FIPS build.
 pub fn sha1_protecting(why: Protects, data: &[u8]) -> Result<[u8; 20], Refused> {
     allowed(why)?;
-    Ok(sha1::Digest::finalize(<sha1::Sha1 as sha1::Digest>::new_with_prefix(data)).into())
+    Ok(sha1_11::Digest::finalize(<sha1_11::Sha1 as sha1_11::Digest>::new_with_prefix(data)).into())
 }
 
 /// HMAC-SHA1: refused in a FIPS build.

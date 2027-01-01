@@ -1,13 +1,12 @@
 import { Layers, Plus } from "lucide-react";
 import { newWith } from "@/lib/desk-switch";
-import { isOn, putOn, useDesks } from "@/lib/desks";
-import type { Scope } from "@/lib/org-scope";
+import { isOn, putOn, useDesks, type Scopes } from "@/lib/desks";
 import { MenuCheckboxItem, MenuItem, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger } from "../agents/ui/menu";
 import { useCalled } from "./called";
 import { DeskIcon } from "./desk-icon";
 
 /** In a project's or a bot's own menu: the spaces it's on, each a press away. */
-export function OnDesks({ kind, id, scope }: { kind: "projects" | "bots"; id: string; scope: Scope }) {
+export function OnDesks({ kind, id, scope }: { kind: "projects" | "bots"; id: string; scope: Scopes }) {
   const { desks } = useDesks();
   const called = useCalled();
   return (

@@ -84,6 +84,11 @@ impl Route {
         let _ = self.0.1.set(host);
     }
 
+    /// The pattern, once something matched it.
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        self.0.0.get().map(String::as_str)
+    }
+
     fn name(&self) -> &str {
         self.0.0.get().map_or_else(|| self.0.1.get().copied().unwrap_or("unmatched"), String::as_str)
     }
@@ -148,7 +153,7 @@ impl Asked {
     pub fn longest(&self) -> String {
         let mut each: Vec<Began> = self.0.each.lock().unwrap().values().cloned().collect();
         each.sort_by_key(|b| b.at);
-        let said: Vec<String> = each.iter().take(5).map(|b| format!("{} {} {:.1}s", crate::http::method_name(&b.method), b.route.name(), b.at.elapsed().as_secs_f64())).collect();
+        let said: Vec<String> = each.iter().take(5).map(|b| format!("{} {} {:.1}s", roll_net::said::method_name(b.method.as_str()), b.route.name(), b.at.elapsed().as_secs_f64())).collect();
         said.join(", ")
     }
 

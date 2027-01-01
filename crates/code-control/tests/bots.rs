@@ -8497,6 +8497,53 @@ async fn a_collaborator_reaches_a_repo_once_they_accept() {
     assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("recently_declined")), "{v}");
 }
 
+/// A repo shared with an org (docs/code/collaborators.md, "With an organisation"): everybody in it
+/// reaches the repo at once, as far as it says, only while they're in it; whoever runs the org takes
+/// it out again, and its owner takes it along when they leave.
+#[tokio::test]
+async fn a_repo_shared_with_an_org_opens_to_everybody_in_it() {
+    let w = world().await;
+    let repo = "/v1/code/repos/ana/notes";
+    let at = format!("{repo}/collaborators/acme");
+    let share = |p: &str| Some(json!({ "permission": p }));
+    // Only an org its admin is in.
+    w.a.code.create_org_owner("other", "Other", false).unwrap();
+    assert_eq!(w.as_person("ana", "PUT", &format!("{repo}/collaborators/other"), share("read")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.as_person("bo", "PUT", &at, share("read")).await.0, StatusCode::NOT_FOUND);
+    // At once, with nothing to accept; to read only.
+    let (s, v) = w.as_person("ana", "PUT", &at, share("read")).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("accepted")), "{v}");
+    let list = w.as_person("ana", "GET", &format!("{repo}/collaborators"), None).await.1;
+    assert_eq!((list[0]["name"].as_str(), list[0]["kind"].as_str(), list[0]["permission"].as_str()), (Some("acme"), Some("org"), Some("read")), "{list}");
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::OK);
+    let change = || Some(json!({ "title": "a note", "message": "m", "files": { "n.txt": { "content": "n\n" } } }));
+    assert_eq!(w.as_person("bo", "POST", &format!("{repo}/changes"), change()).await.0, StatusCode::FORBIDDEN);
+    // To write too: never its settings.
+    assert_eq!(w.as_person("ana", "PUT", &at, share("write")).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("bo", "POST", &format!("{repo}/changes"), change()).await.0, StatusCode::CREATED);
+    assert_eq!(w.as_person("bo", "PATCH", repo, Some(json!({ "description": "ours now" }))).await.0, StatusCode::FORBIDDEN);
+    // Somebody in the org doesn't take it out of it; whoever isn't in it any more is out.
+    assert_eq!(w.as_person("bo", "DELETE", &at, None).await.0, StatusCode::FORBIDDEN);
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::NOT_FOUND);
+    // Whoever runs the org does.
+    w.set_running("bo", true);
+    assert_eq!(w.as_person("bo", "DELETE", &at, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::NOT_FOUND);
+    // Its owner leaves the org: not while they're still in it.
+    assert_eq!(w.as_person("ana", "PUT", &at, share("read")).await.0, StatusCode::OK);
+    w.a.code.repo_shares_follow(&w.ids["ana"]).unwrap();
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::OK);
+    w.reach.by_user.lock().unwrap().remove("usr_ana");
+    w.a.code.repo_shares_follow(&w.ids["ana"]).unwrap();
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::NOT_FOUND);
+    // roll's admin shares as the person they are, never with a token.
+    let (s, v) = w.as_admin("ana", "PUT", &at, share("read")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::OK);
+    assert_eq!(w.a.req("PUT", &at, share("read"), A).await.0, StatusCode::FORBIDDEN);
+}
+
 /// A collaborator writes the repo, but isn't one of its owner's team to the owner's bots
 /// (docs/code/collaborators.md): their words are an outsider's, and they don't ask the bots.
 #[tokio::test]

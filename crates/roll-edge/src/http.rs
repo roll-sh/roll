@@ -57,12 +57,6 @@ impl<F: Fn(&Host, &Uri, &HeaderMap) -> Target + Send + Sync + 'static> Routes fo
     }
 }
 
-/// A method as a log names it: an unusual one is `other`.
-pub fn method_name(method: &Method) -> &'static str {
-    const USUAL: [&str; 10] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "LIST"];
-    USUAL.into_iter().find(|m| *m == method.as_str()).unwrap_or("other")
-}
-
 /// Marks a request that came in through the HTTPS listener (a request extension), so a router's
 /// own access logging can leave the request to [`Observe`].
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +68,31 @@ pub trait Observe: Send + Sync + 'static {
     fn name(&self, host: &Host) -> &'static str;
 
     fn observe(&self, host: &Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body>;
+
+    /// The client of a request left before its answer began: there is no response to see. `route`: its pattern, where it's known.
+    /// `stopping`: this node was, which may have ended it.
+    fn left(&self, host: &Host, method: &Method, started: Instant, route: Option<&str>, stopping: bool);
+}
+
+/// A request until its answer begins: dropped before, its client left.
+struct Waiting<'a> {
+    observe: Option<&'a dyn Observe>,
+    host: &'a Host,
+    method: &'a Method,
+    started: Instant,
+    route: Option<Route>,
+    drain: &'a Drain,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // (A handler's panic drops it as well, and speaks for itself.)
+        if let Some(o) = self.observe
+            && !std::thread::panicking()
+        {
+            o.left(self.host, self.method, self.started, self.route.as_ref().and_then(Route::pattern), self.drain.is_draining());
+        }
+    }
 }
 
 pub struct HttpsConfig {
@@ -133,7 +152,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
                 async move {
                     let asked = stopping.asked().request(req.method());
                     req.extensions_mut().insert(asked.route());
-                    let mut resp = handle(req, &accepted, &cfg, routes.as_ref()).await;
+                    let mut resp = handle(req, &accepted, &cfg, routes.as_ref(), &stopping).await;
                     close_with_answer(&stopping, &mut resp);
                     let asked = stopping.asked().answer(asked, resp.status(), resp.headers());
                     Ok::<_, Infallible>(until_sent(resp, (held, asked)))
@@ -289,7 +308,7 @@ fn text(status: StatusCode, msg: &'static str) -> Response<Body> {
 
 const FORWARDING_HEADERS: &[&str] = &["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded"];
 
-async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, routes: &dyn Routes) -> Response<Body> {
+async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, routes: &dyn Routes, drain: &Drain) -> Response<Body> {
     let started = Instant::now();
     let method = req.method().clone();
     let host_name = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string()));
@@ -297,10 +316,12 @@ async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, 
     if let (Some(o), Some(r)) = (&cfg.observe, req.extensions().get::<Route>()) {
         r.on(o.name(&host));
     }
+    let mut waiting = Waiting { observe: cfg.observe.as_deref(), host: &host, method: &method, started, route: req.extensions().get::<Route>().cloned(), drain };
     let resp = match host_name {
         Some(name) => route(req, accepted, cfg, routes, &host, &name).await,
         None => text(StatusCode::BAD_REQUEST, "no Host header\n"),
     };
+    waiting.observe = None;
     match &cfg.observe {
         Some(o) => o.observe(&host, &method, started, resp),
         None => resp,

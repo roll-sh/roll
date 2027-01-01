@@ -340,7 +340,7 @@ impl Connections {
         let place = self.budgets.connections.take(&self.who.lock(), 1).map_err(|_| too_many())?;
         map.insert(id, handle.clone());
         drop(map);
-        Ok(Entry { handle, of: self.clone(), _place: place })
+        Ok(Entry { handle, of: self.clone(), place })
     }
 }
 
@@ -381,10 +381,15 @@ impl Asleep {
 pub(crate) struct Entry {
     pub handle: Arc<Handle>,
     pub of: Arc<Connections>,
-    _place: Hold,
+    place: Hold,
 }
 
 impl Entry {
+    /// Its place among the node's connections, which whoever carries it on from here keeps.
+    pub fn take_place(&mut self) -> Hold {
+        self.place.split(1)
+    }
+
     /// The connection is somebody else's from here on, if that account may have one more.
     pub fn becomes(&self, user: &str, account: u64, most: usize) -> Result<(), SqlError> {
         let all = self.of.by_id.lock();

@@ -381,6 +381,9 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
     a token, ask for less, or clone the repository.
   - A request has at most 16 MiB (413 past that): push longer files with `git push`, or send them to the
     [API](http-api.md) itself, which takes 64 MiB a request. Without a valid token it's 64 KiB (401 past that).
+    Callers without a valid token share a small part of the server's memory, each address and all of them together. When there's no
+    room for a call, a request waits five seconds in all, and not at all for what the answers it has already take; then the call
+    answers `{"code": "busy", "ran": false}`: send it again in a moment, by itself, or with a token.
     While a node is reading as much as it has room for, a request waits for a moment, then it's a 503 with
     `Retry-After` (docs/cloud/README.md, "What requests take of a node").
   - Responses are plain JSON by default. A request whose `Accept` is `text/event-stream` (without

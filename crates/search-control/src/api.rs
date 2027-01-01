@@ -976,7 +976,7 @@ async fn request(State(c): State<AppState>, Path(id): Path<String>, method: Meth
     // What the request was, for the audit log: its method and path, as the cluster's own
     // entries name a request (never its query string or body), then how the cluster answered.
     let named: String = p.trim().split('?').next().unwrap_or_default().chars().take(512).collect();
-    crate::audit::note(CONSOLE, Some(json!({ "method": m.trim().to_ascii_uppercase(), "path": named })));
+    crate::audit::note(CONSOLE, Some(json!({ "method": roll_net::said::method_name(&m.trim().to_ascii_uppercase()), "path": named })));
     match c.request(&cluster.id, &m, &p, h, send).await? {
         ConsoleAnswer::Whole(out) => {
             crate::audit::note(CONSOLE, Some(json!({ "answered": out.status })));

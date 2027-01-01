@@ -376,6 +376,7 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
         (None, _) => return,
     };
     let address = via.address.map(|a| a.to_string());
+    let method = roll_net::said::method_name(f.method);
     let (c, under) = match &kept {
         Kept::Live(c) => (*c, Some(c.name.as_str())),
         Kept::Deleted(c, stored_as) => (*c, Some(*stored_as)),
@@ -404,7 +405,7 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
             actor_name: via.actor_name.as_deref(),
             token: via.token.as_deref(),
             address: address.as_deref(),
-            method: f.method,
+            method,
             route: f.route,
             outcome,
             status: f.status,
@@ -412,7 +413,7 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
         };
         // The operator's log: what outlives the cluster's data. Never the detail (a tenant's
         // index names and paths).
-        tracing::info!(target: "roll::search::audit", cluster = %c.id, name = %c.name, action, actor = %via.actor, address = address.as_deref().unwrap_or("-"), method = f.method, route = f.route, outcome = outcome.as_str(), status = f.status, "search audit");
+        tracing::info!(target: "roll::search::audit", cluster = %c.id, name = %c.name, action, actor = %via.actor, address = address.as_deref().unwrap_or("-"), method, route = f.route, outcome = outcome.as_str(), status = f.status, "search audit");
         if let Some(under) = under {
             control.node.audit_control(under, &c.name, dialect, Some(&c.id), &ev);
         }

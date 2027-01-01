@@ -54,7 +54,7 @@ export function About({ project, may, kept, address, apps, runs }: Of & { addres
       <Owner project={project} may={may} />
       <Setting
         name="People"
-        hint={may ? "Who's in, what they may do, and invites." : "Who's in, and what they may do."}
+        hint={may ? "Who's in, what they may do, invites, and sharing it with an organisation." : "Who's in, and what they may do."}
         control={
           <button type="button" className="ls-button" onClick={(e) => openTeam({ what: "people" }, e.currentTarget)}>
             Show

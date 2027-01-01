@@ -351,6 +351,7 @@ POST /v1/orgs/{org}/invites/{invite}/resend                                    a
 GET /v1/orgs/{org}/groups                                                      a person's call: the groups an org's owners linked, beside its invites (docs/orgs.md)
 PUT /v1/orgs/{org}/groups/{group}                                              a person's call: linking a group makes everyone in it a member of the org (docs/orgs.md)
 DELETE /v1/orgs/{org}/groups/{group}                                           a person's call: unlinking a group takes its people out of the org (docs/orgs.md)
+DELETE /v1/orgs/{org}/shared/{project}                                         a person's call: it takes a project out of reach of everyone in the org (docs/orgs.md)
 POST /v1/orgs/{org}/affiliated                                                 a person's call: a new org takes a name in roll's one namespace, and the org it's affiliated with may pay for it (docs/orgs.md)
 PUT /v1/orgs/{org}/affiliated/{other}                                          a person's call: it decides who pays for an org and who is in it, or asks another org's owners (docs/orgs.md)
 DELETE /v1/orgs/{org}/affiliated/{other}                                       a person's call: ending it moves who pays for an org and who is in it (docs/orgs.md)

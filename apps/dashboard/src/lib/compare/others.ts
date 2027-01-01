@@ -59,7 +59,7 @@ export const OTHERS: Record<string, Alternatives> = {
       railway,
       fly,
       digitalocean,
-      { ...ROLL_APPS, compared: "heroku", suits: "Side projects and things your agents make, many of them, mostly idle. Your own domain isn’t ready yet." },
+      { ...ROLL_APPS, compared: "heroku", suits: "Side projects and things your agents make, many of them, mostly idle." },
     ],
     stay: "Your app runs well there. Heroku said in December 2026 that it keeps the platform running and takes new customers.",
     questions: [
@@ -82,7 +82,7 @@ export const OTHERS: Record<string, Alternatives> = {
       { name: "Cloudflare Workers", mark: "cloudflare", suits: "Small functions and static files with a great many requests.", price: "100,000 requests a day free, then from $5 a month", has: ["free", "static"], source: "https://developers.cloudflare.com/workers/platform/pricing/" },
       { ...render, has: ["free", "static", "server", "postgres"], suits: "A server and its database. Static sites are free." },
       { ...railway, has: ["free", "server", "postgres"] },
-      { ...ROLL_APPS, compared: "vercel", suits: "Containers, workers and sites with few visitors, made by your agents. Your own domain isn’t ready yet.", has: ["free", "server", "open"] },
+      { ...ROLL_APPS, compared: "vercel", suits: "Containers, workers and sites with few visitors, made by your agents.", has: ["free", "server", "open"] },
     ],
     stay: "Your site is made with Next.js and people all over the world visit it.",
     questions: [
@@ -104,7 +104,7 @@ export const OTHERS: Record<string, Alternatives> = {
       fly,
       heroku,
       digitalocean,
-      { ...ROLL_APPS, compared: "railway", suits: "Apps that stand alone and mostly sit idle, and computers for your agents. Your own domain isn’t ready yet." },
+      { ...ROLL_APPS, compared: "railway", suits: "Apps that stand alone and mostly sit idle, and computers for your agents." },
     ],
     stay: "Your project has a database, a disk and services that talk in private. Moving all of that for a few dollars rarely pays.",
     questions: [

@@ -160,6 +160,163 @@ async fn a_bot_pushes_only_its_own_branches() {
     assert!(main.starts_with(git(home, &w, &["rev-parse", "HEAD~1"]).trim()), "main didn't move: {main}");
 }
 
+/// docs/code/bots.md §4.3: every commit a bot brought, and every change it had a part in, waits for a person. What a person made doesn't,
+/// whoever else names it or has it on a branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_that_a_bot_brings_waits_for_a_person() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.code.create_user_owner("ana", "Ana").unwrap().unwrap();
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ana", "name": "web" })), root).await;
+    a.req("POST", "/v1/code/repos/ana/web/land", Some(json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } })), root).await;
+    a.bot("ana", "rev", &["ana/web"], root).await;
+    let token = |name: &'static str| {
+        let a = &a;
+        async move { a.req("POST", "/v1/code/owners/ana/tokens", Some(json!({ "name": name })), root).await.1["token"].as_str().unwrap().to_string() }
+    };
+    let (ana, bot) = (token("laptop").await, token("agent:rev").await);
+    let base = a.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let clone = |token: &str, dir: &str| {
+        git(home, home, &["clone", "-q", &format!("{}/git/ana/web.git", base.replace("http://", &format!("http://x:{token}@"))), dir]);
+        home.join(dir)
+    };
+    let (hers, its) = (clone(&ana, "hers"), clone(&bot, "its"));
+    let commit = |dir: &std::path::Path, file: &str| {
+        write(dir, file, "x\n");
+        git(home, dir, &["add", "-A"]);
+        git(home, dir, &["commit", "-qm", file]);
+        git(home, dir, &["rev-parse", "HEAD"]).trim().to_string()
+    };
+    let open = |of: String, by: String| {
+        let a = &a;
+        async move {
+            let (s, c) = a.req("POST", "/v1/code/repos/ana/web/changes", Some(json!({ "title": "a change", "changeset": of })), Some(&by)).await;
+            assert_eq!(s, 201, "{c}");
+            c["id"].as_str().unwrap().to_string()
+        }
+    };
+    let on = |branch: &'static str| {
+        let a = &a;
+        async move {
+            let r = a.code.find_repo("ana", "web").unwrap();
+            a.code.db.change_by_branch(&r.id, branch).unwrap().unwrap().id
+        }
+    };
+    let waits = |id: String| {
+        let (a, ana) = (&a, &ana);
+        async move {
+            let one = a.req("GET", &format!("/v1/code/changes/{id}"), None, Some(ana)).await.1;
+            let all = a.req("GET", "/v1/code/repos/ana/web/changes?limit=100", None, Some(ana)).await.1;
+            let listed = all.as_array().unwrap_or_else(|| panic!("{all}")).iter().find(|c| c["id"] == one["id"]).cloned().unwrap_or_else(|| panic!("not listed: {all}"));
+            let held = |c: &serde_json::Value| c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "bot_authored");
+            assert_eq!(held(&one), held(&listed), "{one} {listed}");
+            held(&one)
+        }
+    };
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, is: bool, should: bool| {
+        if is != should {
+            wrong.push(format!("{what}: {}", if is { "waits" } else { "doesn't wait" }));
+        }
+    };
+
+    // Not only the newest commit of its push.
+    let (lower, _) = (commit(&its, "one"), commit(&its, "two"));
+    git(home, &its, &["push", "-q", "origin", "HEAD:bot/rev/two"]);
+    check("a change of hers from a commit below its newest", waits(open(lower, ana.clone()).await).await, true);
+    // Nor only what's on a branch: one ref of its push is refused, and its commits are there.
+    git(home, &its, &["checkout", "-q", "-b", "side", "origin/main"]);
+    let side = commit(&its, "side");
+    assert!(!git_raw(home, &its, &["push", "origin", "HEAD~1:refs/heads/bot/rev/old", "side:side"]).status.success());
+    check("a change of hers from a commit whose ref was refused", waits(open(side, ana.clone()).await).await, true);
+
+    // Merged into a branch of hers, by whichever parent.
+    git(home, &hers, &["fetch", "-q", "origin"]);
+    git(home, &hers, &["checkout", "-q", "-b", "with-its"]);
+    commit(&hers, "mine");
+    git(home, &hers, &["merge", "-q", "--no-ff", "-m", "with its", "origin/bot/rev/two"]);
+    git(home, &hers, &["push", "-q", "origin", "with-its"]);
+    check("a branch of hers with its merged in", waits(on("with-its").await).await, true);
+
+    // On top of its own, in a history that has nothing in common with main's.
+    git(home, &its, &["checkout", "-q", "--orphan", "apart"]);
+    commit(&its, "apart");
+    git(home, &its, &["push", "-q", "origin", "HEAD:bot/rev/apart"]);
+    git(home, &hers, &["fetch", "-q", "origin"]);
+    git(home, &hers, &["checkout", "-q", "-b", "on-apart", "origin/bot/rev/apart"]);
+    commit(&hers, "first");
+    commit(&hers, "second");
+    git(home, &hers, &["push", "-q", "origin", "HEAD:on-apart"]);
+    check("a branch of hers on its own history", waits(on("on-apart").await).await, true);
+
+    // What she made is hers, also where the bot has it on a branch of its own or names it: then that change is the bot's.
+    git(home, &hers, &["checkout", "-q", "-b", "own", "origin/main"]);
+    let own = commit(&hers, "own");
+    git(home, &hers, &["push", "-q", "origin", "own"]);
+    git(home, &its, &["fetch", "-q", "origin"]);
+    git(home, &its, &["push", "-q", "origin", "origin/own:refs/heads/bot/rev/copy"]);
+    check("a change of hers whose commit the bot pushed again", waits(on("own").await).await, false);
+    check("the bot's branch at her commit", waits(on("bot/rev/copy").await).await, true);
+    check("a change the bot made from her commit", waits(open(own.clone(), bot.clone()).await).await, true);
+    check("another of hers from it", waits(open(own, ana.clone()).await).await, false);
+    // Nor do those of hers that come with a push of its, sent again because her branch went on.
+    git(home, &hers, &["checkout", "-q", "-b", "goes-on", "origin/main"]);
+    commit(&hers, "own 1");
+    commit(&hers, "own 2");
+    git(home, &hers, &["push", "-q", "origin", "goes-on"]);
+    git(home, &its, &["fetch", "-q", "origin"]);
+    git(home, &its, &["checkout", "-q", "-b", "from-hers", "origin/goes-on"]);
+    commit(&hers, "own 3");
+    git(home, &hers, &["push", "-q", "origin", "goes-on"]);
+    commit(&its, "on hers");
+    git(home, &its, &["push", "-q", "origin", "HEAD:bot/rev/from-hers"]);
+    check("hers, sent again under a commit of its", waits(on("goes-on").await).await, false);
+    check("its commit on hers", waits(on("bot/rev/from-hers").await).await, true);
+
+    // Updated to a newer main, it's still the bot's; approved and landed, its commits hold nobody's later work.
+    a.req("POST", "/v1/code/repos/ana/web/land", Some(json!({ "message": "more", "files": { "b.txt": { "content": "b\n" } } })), root).await;
+    let two = on("bot/rev/two").await;
+    let path = format!("/v1/code/changes/{two}");
+    let reviews = format!("{path}/reviews");
+    let approve = || a.req("POST", &reviews, Some(json!({ "verdict": "approve" })), Some(&ana));
+    let (s, v) = approve().await;
+    assert_eq!(s, 201, "{v}");
+    check("approved", waits(two.clone()).await, false);
+    let (s, v) = a.req("POST", &format!("{path}/update"), None, Some(&ana)).await;
+    assert_eq!(s, 200, "{v}");
+    check("its change, updated by her", waits(two.clone()).await, true);
+    let mine = on("own").await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{mine}/update"), None, Some(&ana)).await;
+    assert_eq!(s, 200, "{v}");
+    check("her own, updated", waits(mine).await, false);
+    approve().await;
+    let (s, v) = a.req("POST", &format!("{path}/land"), Some(json!({})), Some(&ana)).await;
+    assert_eq!(s, 200, "{v}");
+    git(home, &hers, &["fetch", "-q", "origin"]);
+    git(home, &hers, &["checkout", "-q", "-b", "after", "origin/main"]);
+    commit(&hers, "after");
+    git(home, &hers, &["push", "-q", "origin", "after"]);
+    check("hers after its landed", waits(on("after").await).await, false);
+    // Nor do those main has by a merge alone.
+    git(home, &its, &["fetch", "-q", "origin"]);
+    git(home, &its, &["checkout", "-q", "-b", "last", "origin/main"]);
+    commit(&its, "last");
+    commit(&its, "very last");
+    git(home, &its, &["push", "-q", "origin", "HEAD:bot/rev/last"]);
+    git(home, &hers, &["fetch", "-q", "origin"]);
+    git(home, &hers, &["checkout", "-q", "-b", "on-last", "origin/bot/rev/last"]);
+    commit(&hers, "on last");
+    git(home, &hers, &["push", "-q", "origin", "HEAD:on-last"]);
+    check("hers on its last", waits(on("on-last").await).await, true);
+    git(home, &hers, &["checkout", "-q", "--detach", "origin/main"]);
+    git(home, &hers, &["merge", "-q", "--no-ff", "-m", "last", "origin/bot/rev/last"]);
+    git(home, &hers, &["push", "-q", "origin", "HEAD:main"]);
+    check("hers on its last, once main has it", waits(on("on-last").await).await, false);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 async fn wait_for_pack(a: &common::App, seconds: u64) -> std::path::PathBuf {
     use tokio::time::{Duration, sleep, timeout};
     let repo = a.code.find_repo("acme", "web").unwrap();

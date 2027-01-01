@@ -10,7 +10,7 @@ description: roll reads another platform's file or your running app there and wr
 
 - **Postgres stays where it is.** roll's Postgres isn't open yet. Give the app on roll the address of the database you have.
 - **Lasting disks don't exist here yet.** An app that keeps files on a volume needs object storage first.
-- **Your own domain stays too.** HTTPS on your own domain [isn't ready](/docs/apps/domains), so an app that has to answer on your domain can't move completely yet.
+- **Move your own domain last.** While it moves, it doesn't open for a minute or two. [Your own domain](/docs/apps/domains) has the steps.
 - Your app has to listen on `0.0.0.0` at the port in `PORT`, and its image has to run on ARM64.
 
 Your token for the other platform is only used on your computer. The command line talks to that platform itself, and roll never gets the token.

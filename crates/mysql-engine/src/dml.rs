@@ -223,6 +223,10 @@ pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
 /// '0000-00-00', which a strict mode refuses, and its rows can be changed all the same.
 struct Defaults {
     values: Vec<Result<Value>>,
+    /// It takes NULL and has no default, not that one either: `ALTER COLUMN a DROP DEFAULT`.
+    lacks: Vec<bool>,
+    /// An ENUM's first member, which isn't there yet for a BEFORE trigger.
+    firsts: Vec<bool>,
 }
 
 impl Defaults {
@@ -236,17 +240,21 @@ impl Defaults {
                 // The row's rules give these, from the row.
                 Some(DefaultValue::Expr(_)) => Ok(Value::Null),
                 _ if c.generated.is_some() => Ok(Value::Null),
-                None if c.nullable => Ok(Value::Null),
+                // (An ENUM without one isn't refused: it has its first member, or NULL.)
+                None if ty.kind == Kind::Enum => Ok(if c.nullable { Value::Null } else { zero(ty) }),
                 None => Err(Error::new(1364, format!("Field '{}' doesn't have a default value", c.name))),
             })
         }).collect::<Result<_>>()?;
-        Ok(Defaults { values })
+        let lacks = t.columns.iter().map(|c| c.nullable && c.default.is_none() && c.generated.is_none()).collect();
+        let firsts = t.columns.iter().zip(types).map(|(c, ty)| ty.kind == Kind::Enum && !c.nullable && c.default.is_none() && c.generated.is_none()).collect();
+        Ok(Defaults { values, lacks, firsts })
     }
 
     /// The default, or NULL where there is none: what a BEFORE trigger sees, and may still change.
     fn or_null(&self, at: usize) -> Result<Value> {
         match &self.values[at] {
             Err(e) if e.code != 1364 => Err(Error::new(e.code, e.message.clone())),
+            _ if self.firsts[at] => Ok(Value::Null),
             v => Ok(v.as_ref().map_or(Value::Null, Value::clone)),
         }
     }
@@ -260,6 +268,11 @@ impl Defaults {
                 Ok(zero(ty))
             }
         }
+    }
+
+    /// That of a new row: NULL where the column takes it.
+    fn of_new(&self, at: usize, ty: &Type, env: &mut Env) -> Result<Value> {
+        self.of(at, ty, env).map(|v| if self.lacks[at] { Value::Null } else { v })
     }
 }
 
@@ -296,8 +309,17 @@ pub fn zero(ty: &Type) -> Value {
         Kind::Time => Value::Time(Time(0)),
         Kind::Enum => Value::UInt(1),
         _ if ty.is_integer() || ty.kind == Kind::Set => if ty.unsigned || ty.kind == Kind::Set { Value::UInt(0) } else { Value::Int(0) },
+        // (The document `null`. No bytes at all are none, and nobody could read the row.)
+        Kind::Json => Value::Json(Default::default()),
+        // BINARY(n) is filled up, as any value of it is.
+        Kind::Char if ty.is_binary() => Value::bytes(vec![0; ty.length as usize]),
         _ => Value::bytes(Vec::new()),
     }
+}
+
+/// What a lax mode makes of a NULL there: the zero, but of an ENUM none of its members.
+fn for_null(ty: &Type) -> Value {
+    if ty.kind == Kind::Enum { Value::UInt(0) } else { zero(ty) }
 }
 
 /// A value for a column that takes no NULL. One row fails; among several a lax mode takes the zero.
@@ -310,7 +332,7 @@ fn not_null(v: Value, c: &crate::catalog::Column, ty: &Type, single: bool, env: 
         return Err(e);
     }
     env.warn(e.code, e.message);
-    Ok(zero(ty))
+    Ok(for_null(ty))
 }
 
 /// After a BEFORE trigger: the columns that take no NULL have none now.
@@ -438,9 +460,9 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 continue;
             }
             if !given[at] {
-                row[at] = if fires { defaults.or_null(at)? } else { defaults.of(at, &types[at], cx.env)? };
+                row[at] = if fires { defaults.or_null(at)? } else { defaults.of_new(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
-                row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
+                row[at] = if nulls.contains(&at) { for_null(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
                 if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
                     nulls.push(at);
                 }
@@ -461,7 +483,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             cx.fire(me, true, RowEvent::Insert, None, Some(&mut row)).await?;
             for at in 0..row.len() {
                 if !given[at] && Some(at) != auto && row[at].is_null() && table.columns[at].generated.is_none() {
-                    row[at] = defaults.of(at, &types[at], cx.env)?;
+                    row[at] = defaults.of_new(at, &types[at], cx.env)?;
                 }
             }
             required(&table, types, &mut row, single, cx.env)?;
@@ -656,9 +678,9 @@ pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources:
     Ok(())
 }
 
-/// A copied row's AUTO_INCREMENT value: its own, or the next.
-pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
-    let n = number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true, rows_before: 0 }, &mut Default::default(), &mut Changed::default())?;
+/// A copied row's AUTO_INCREMENT value: its own, or the next. `zero_is_value`: 0 is one of its own.
+pub fn next_number(v: &Value, ty: &Type, counter: &Counter, zero_is_value: bool) -> Result<Value> {
+    let n = number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value, rows_before: 0 }, &mut Default::default(), &mut Changed::default())?;
     after(&n, counter);
     Ok(n)
 }

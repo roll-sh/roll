@@ -18,7 +18,7 @@ export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove?
   const session = useSession();
   const shortcuts = useShortcuts();
   // Something on an org's canvas can be pinned to the person's own view (docs/workspace.md, "Shortcuts").
-  const inOrg = ws.projects.some((p) => p.owner?.startsWith("org_") && p.resources.some((r) => r.kind === view.kind && r.ref === view.ref));
+  const inOrg = ws.projects.some((p) => p.owner?.startsWith("org_") && p.resources.some((r) => r.kind === view.kind && r.ref === view.ref && !r.shared_from));
   const pinnable = inOrg && session.status === "signed_in" && shortcuts.status !== "none";
   const pinned = isPinned(shortcuts, view.kind, view.ref);
   // Somebody who may only look, in a project of their own view: nothing to choose, so no button.

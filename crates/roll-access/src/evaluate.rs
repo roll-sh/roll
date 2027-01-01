@@ -583,7 +583,7 @@ impl Ctx {
             grant_name: Some(self.grant.name.clone()),
             source: if self.mcp.is_some() { "mcp" } else { "api" }.into(),
             tool: self.mcp.as_ref().map(|m| m.tool.to_string()),
-            method: self.method.clone(),
+            method: roll_net::said::method_name(&self.method).into(),
             route: self.route.clone(),
             product: self.about.or(row.map(|r| r.product)).map(str::to_string),
             action: action.map(|a| a.as_str().to_string()),
@@ -994,6 +994,15 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
         Target::Create { project, .. } => project.clone(),
         _ => None,
     };
+    // Shared with a project of theirs on its own: they see it, so a no says what it is.
+    if let (Some(p), Target::One(r)) = (&project, target)
+        && r.id.as_ref() != Some(p)
+        && !roll_auth::roles::names_project(scope, p)
+        && scope.outcome(target, Action::Read) == Outcome::Allow
+    {
+        let why = format!("it's shared with a project of yours, where your role and what it's shared for don't let you {action} it: the admins of the project it belongs to decide");
+        return deny(StatusCode::FORBIDDEN, "forbidden", why, json!({ "needs": { "product": about, "action": action } }));
+    }
     match (project, target) {
         (Some(p), Target::One(r)) if !roll_auth::roles::names_project(scope, &p) => match named {
             // A project's own routes (secrets', the workspace's) name the project itself.
@@ -1424,7 +1433,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         // Taking a resource off a person's own canvas is theirs to do (the project's write): only
         // putting one on, or making a project its home, needs it to be theirs.
         let taking_off = as_user && ctx.method == "DELETE";
-        let ok = taking_off || (!as_user && moved.is_some_and(|m| scope.outcome(&Target::One(m), Action::Admin) == Outcome::Allow));
+        let administers = moved.is_some_and(|m| scope.outcome(&Target::One(m), Action::Admin) == Outcome::Allow);
+        // What's at home in a project they run moves to another one they run: whose it is the workspace
+        // says (`Workspace::hands_over`), and a token of theirs has to administer it as well.
+        let hands_over = as_user && administers && row.route == catalog::HOME_ROUTE;
+        let ok = taking_off || (!as_user && administers);
         let user = person.as_ref().filter(|_| as_user && !ok).map(|p| p.user.clone());
         let kind = params.iter().find(|(k, _)| k == "kind").and_then(|(_, v)| roll_workspace::Kind::parse(v).ok());
         let project = params.iter().find(|(k, _)| k == "id").map(|(_, v)| v.clone());
@@ -1433,7 +1446,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let a = access.clone();
                 tokio::task::spawn_blocking(move || {
                     a.workspace.get().is_some_and(|ws| {
-                        ws.owned_by(&u, k, &r#ref)
+                        (hands_over && ws.hands_over(&u, k, &r#ref))
+                            || ws.owned_by(&u, k, &r#ref)
                             || (roll_workspace::members::HOME_KINDS.contains(&k) && ws.home_of(k, &r#ref).ok().flatten().as_deref() == Some(p.as_str()))
                             // An org's owners and admins put the org's own repos on its projects.
                             || ws.places_for_org(&u, &p, k, &r#ref)

@@ -27,6 +27,44 @@ fn an_argon2_hash_verifies_and_a_fips_build_rehashes_it_to_pbkdf2() {
     assert_eq!(c.rehash, FIPS, "fewer iterations than today's");
 }
 
+/// However long the text, and in however many pieces it comes, a hash is the one that another implementation makes, and so is what is
+/// sealed: on each processor that has instructions of its own for them, those are what is tested here.
+#[test]
+fn hashes_and_seals_are_the_same_as_others_make_them() {
+    use ::ring::digest;
+    let text: Vec<u8> = (0..9_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    let key = aead::Aes256Gcm::new(&[7; 32]);
+    let other = <aes_gcm::Aes256Gcm as aes_gcm::KeyInit>::new(&[7; 32].into());
+    for n in (0..300).chain([511, 512, 513, 4_095, 4_096, 4_097, 9_000]) {
+        let t = &text[..n];
+        let is = |alg, hash: &[u8]| assert_eq!(digest::digest(alg, t).as_ref(), hash, "{alg:?} of {n} bytes");
+        is(&digest::SHA256, &sha2::Sha256::digest(t));
+        is(&digest::SHA384, &sha2::Sha384::digest(t));
+        is(&digest::SHA512, &sha2::Sha512::digest(t));
+        is(&digest::SHA1_FOR_LEGACY_USE_ONLY, &legacy::sha1(legacy::Use::Git, t));
+        let (mut a, mut b, mut c) = (sha2::Sha256::new(), sha2::Sha512::new(), legacy::Sha1::new(legacy::Use::Git));
+        for piece in t.chunks(1 + n % 97) {
+            a.update(piece);
+            b.update(piece);
+            c.update(piece);
+        }
+        is(&digest::SHA256, &a.finalize());
+        is(&digest::SHA512, &b.finalize());
+        is(&digest::SHA1_FOR_LEGACY_USE_ONLY, &c.finalize());
+        use aes_gcm::aead::{Aead as _, Payload};
+        let (nonce, aad) = ([n as u8; aead::NONCE], &text[..n % 40]);
+        let sealed = key.seal_with_nonce(&nonce, aad, t);
+        assert_eq!(sealed, other.encrypt(&nonce.into(), Payload { msg: t, aad }).unwrap());
+        assert_eq!(key.open_with_nonce(&nonce, aad, &sealed).unwrap().as_slice(), t);
+        for at in [0, n, n + aead::TAG - 1] {
+            let mut bad = sealed.clone();
+            bad[at] ^= 1;
+            assert!(key.open_with_nonce(&nonce, aad, &bad).is_none());
+        }
+        assert!(key.open_with_nonce(&nonce, aad, &sealed[..n.min(aead::TAG - 1)]).is_none());
+    }
+}
+
 /// What a FIPS build moved runs on the module: the module is in FIPS mode, the types are the
 /// module's, and every primitive gives the standards' known answers (so the ordinary build's
 /// bytes too).
@@ -88,7 +126,7 @@ fn the_moved_primitives_are_the_modules_and_give_the_known_answers() {
 fn md5_and_sha1_only_through_legacy() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     // The last: MD5's and SHA-1's first state word, which an implementation of either of them has.
-    const NAMES: &[&str] = &["md5::", "md_5::", "sha1::", "SHA1_FOR_LEGACY", "HMAC_SHA1", "Hmac<Sha1>", "Hmac::<Sha1>", "0x67452301"];
+    const NAMES: &[&str] = &["md5::", "md_5::", "sha1::", "sha1_11::", "SHA1_FOR_LEGACY", "HMAC_SHA1", "Hmac<Sha1>", "Hmac::<Sha1>", "0x67452301"];
     let mut found = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap().flatten() {
         let dir = entry.path();
@@ -101,7 +139,7 @@ fn md5_and_sha1_only_through_legacy() {
         }
         let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         for dep in dependencies(&manifest) {
-            if dep == "md-5" || dep == "sha1" {
+            if ["md-5", "sha1", "sha1_11"].contains(&dep.as_str()) {
                 found.push(format!("{name}/Cargo.toml: {dep}"));
             }
         }

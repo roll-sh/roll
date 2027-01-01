@@ -1,14 +1,15 @@
 //! Places for what a node does at once, and the line for them.
 //!
 //! - [`Places`]: so many in all, so many for one caller, and the last ones only for callers who have none. Whoever finds none waits in
-//!   line; it goes on in the order they came, past those whose caller has as many as it may.
+//!   line; it goes on in the order they came, past those whose caller has as many as it may. Of those to plan in, one is never for what's
+//!   known to take long.
 //! - [`Work`]: a place to compute, on every processor but one. It's held only while there's something to compute: never while waiting for the
 //!   client, the database or memory.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -34,6 +35,10 @@ const PASSES: (usize, usize, usize) = (64, 32, 16);
 /// Packs planned at once, of them one caller's, and those whose caller isn't known. Planning mostly waits for the database, so it's no
 /// [`Work`].
 const PLANS: (usize, usize, usize) = (4, 2, 3);
+/// Of them those of all who came without a token, together.
+const PLANS_UNSIGNED: usize = 3;
+/// Of all of them, and of those of all without a token: never for plans that are known to take long.
+const PLANS_SHORT: usize = 1;
 /// Waiting for one kind of place, and of them one caller's. (Each has a thread.)
 const LINE: (usize, usize) = (64, 16);
 /// A pull stands in line as if it had come this much earlier: past the clones that came just before it, but not past them for good.
@@ -63,13 +68,14 @@ impl Gate {
             lookups: Places::new(LOOKUPS.0, LOOKUPS.2),
             sends: Places(Arc::new(Inner { unsigned: SENDS_UNSIGNED, ..Inner::new(SENDS, SENDS_FIRST) })),
             passes: Places::new(PASSES.0, PASSES.2),
-            plans: Places::new(PLANS.0, 0),
+            plans: Places(Arc::new(Inner { unsigned: PLANS_UNSIGNED, short: PLANS_SHORT, ..Inner::new(PLANS.0, 0) })),
             closed: AtomicBool::new(false),
             work: Desks::new(processors),
         }
     }
 
-    /// Nobody begins to wait in line any more, and whoever does is refused now: this node stops.
+    /// Nobody begins to wait in line any more, and whoever does is refused now: this node stops. (But for plans: as a rule their answer has
+    /// begun, and no other node could go on with it.)
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         [&self.asks, &self.lookups, &self.sends, &self.passes].into_iter().for_each(Places::close);
@@ -140,6 +146,8 @@ struct Inner {
     first: usize,
     /// Of them those of all who came without a token.
     unsigned: usize,
+    /// Of both, those that aren't for what takes long.
+    short: usize,
     state: Mutex<State>,
 }
 
@@ -148,31 +156,64 @@ struct State {
     taken: usize,
     unsigned: usize,
     by: HashMap<Who, usize>,
+    /// Those that are taken, in the order they were.
+    places: Vec<Taken>,
     line: VecDeque<Next>,
     came: u64,
     closed: bool,
 }
 
+struct Taken {
+    id: u64,
+    who: Who,
+    /// What's done in it takes long ([`Place::is_long`]): the later that was known, the higher.
+    long: Option<u64>,
+    /// It was had for so long that others may want it back too ([`Place::was_long_enough`]).
+    enough: bool,
+    /// Whom in line it's given up for ([`Place::gives_way`]).
+    goes_to: Option<u64>,
+}
+
 struct Next {
     id: u64,
+    asked: Instant,
     /// When it came, or as if it had come then.
     since: Instant,
     who: Who,
     most: usize,
+    /// It's known to take long.
+    long: bool,
     tell: oneshot::Sender<Place>,
 }
 
 /// One place, given to the next in line when dropped.
 pub struct Place {
     of: Arc<Inner>,
-    who: Who,
+    id: u64,
 }
 
+/// Which place it is, for whoever may take it over.
+pub(crate) struct Which(Weak<Inner>, u64);
+
 impl State {
-    fn take(&mut self, who: &Who) {
+    fn take(&mut self, who: &Who, long: bool) -> u64 {
         self.taken += 1;
         self.unsigned += who.is_unsigned() as usize;
         *self.by.entry(who.clone()).or_default() += 1;
+        self.came += 1;
+        self.places.push(Taken { id: self.came, who: who.clone(), long: long.then_some(self.came), enough: false, goes_to: None });
+        self.came
+    }
+
+    fn leave(&mut self, who: &Who) {
+        self.taken -= 1;
+        self.unsigned -= who.is_unsigned() as usize;
+        if let Some(n) = self.by.get_mut(who) {
+            *n -= 1;
+            if *n == 0 {
+                self.by.remove(who);
+            }
+        }
     }
 }
 
@@ -184,12 +225,19 @@ impl Who {
 
 impl Inner {
     fn new(total: usize, first: usize) -> Inner {
-        Inner { total, first, unsigned: total, state: Mutex::default() }
+        Inner { total, first, unsigned: total, short: 0, state: Mutex::default() }
     }
 
-    /// Whether `who` can go on, if `whose` gave one place back before.
-    fn has_room(&self, st: &State, who: &Who, most: usize, whose: Option<&Who>) -> bool {
+    /// Whether `who` can go on with what takes `long` or doesn't, if `given` were given back before.
+    fn has_room(&self, st: &State, who: &Who, most: usize, long: bool, given: Option<&Taken>) -> bool {
+        let whose = given.map(|p| &p.who);
         let taken = st.taken - whose.is_some() as usize;
+        if long && self.short > 0 {
+            let longs = |unsigned: bool| st.places.iter().filter(|p| p.long.is_some() && Some(p.id) != given.map(|g| g.id) && (p.who.is_unsigned() || !unsigned)).count();
+            if longs(false) + self.short >= self.total || who.is_unsigned() && longs(true) + self.short >= self.unsigned {
+                return false;
+            }
+        }
         if who.is_unsigned() && st.unsigned - whose.is_some_and(Who::is_unsigned) as usize >= self.unsigned {
             return false;
         }
@@ -203,18 +251,20 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whoever can go on now does.
-    fn next(self: &Arc<Self>) {
+    /// Whoever can go on now does, `first` before the others.
+    fn next(self: &Arc<Self>, mut first: Option<u64>) {
         loop {
-            let next = {
+            let (next, id) = {
                 let mut st = self.lock();
-                let Some(i) = st.line.iter().position(|n| self.has_room(&st, &n.who, n.most, None)) else { return };
+                let can = |n: &Next| self.has_room(&st, &n.who, n.most, n.long, None);
+                let first = first.take().and_then(|id| st.line.iter().position(|n| n.id == id && can(n)));
+                let Some(i) = first.or_else(|| st.line.iter().position(can)) else { return };
                 let next = st.line.remove(i).expect("in line");
-                st.take(&next.who);
-                next
+                let id = st.take(&next.who, next.long);
+                (next, id)
             };
             // (If it left meanwhile, its place comes back here and is given on.)
-            let _ = next.tell.send(Place { of: self.clone(), who: next.who });
+            let _ = next.tell.send(Place { of: self.clone(), id });
         }
     }
 }
@@ -227,17 +277,26 @@ impl Places {
 
     /// A place for `who`, who may have `most`, waiting for it until `until`. `None`: there was none, or too many wait already.
     pub async fn enter(&self, who: &Who, most: usize, until: Instant) -> Option<Place> {
-        self.enter_ahead(who, most, until, Duration::ZERO).await
+        self.stand(who, most, until, Duration::ZERO, false).await
+    }
+
+    /// The same, for what's known to take `long` or isn't.
+    pub(crate) async fn enter_for(&self, who: &Who, most: usize, until: Instant, long: bool) -> Option<Place> {
+        self.stand(who, most, until, Duration::ZERO, long).await
     }
 
     /// The same, in line as if it had come `ahead` earlier.
     pub async fn enter_ahead(&self, who: &Who, most: usize, until: Instant, ahead: Duration) -> Option<Place> {
+        self.stand(who, most, until, ahead, false).await
+    }
+
+    async fn stand(&self, who: &Who, most: usize, until: Instant, ahead: Duration, long: bool) -> Option<Place> {
         let (id, told) = {
             let mut st = self.0.lock();
             // (Nobody who could go on is in line: a place that comes free is given on at once.)
-            if self.0.has_room(&st, who, most, None) {
-                st.take(who);
-                return Some(Place { of: self.0.clone(), who: who.clone() });
+            if self.0.has_room(&st, who, most, long, None) {
+                let id = st.take(who, long);
+                return Some(Place { of: self.0.clone(), id });
             }
             if st.closed || st.line.len() >= LINE.0 || st.line.iter().filter(|n| n.who == *who).count() >= LINE.1 {
                 return None;
@@ -247,7 +306,7 @@ impl Places {
             let now = Instant::now();
             let since = now.checked_sub(ahead).unwrap_or(now);
             let at = st.line.partition_point(|n| n.since <= since);
-            st.line.insert(at, Next { id, since, who: who.clone(), most, tell });
+            st.line.insert(at, Next { id, asked: now, since, who: who.clone(), most, long, tell });
             (id, told)
         };
         let _leaves = Leaves(&self.0, id);
@@ -283,7 +342,84 @@ impl Place {
     /// Whether somebody in line could go on if this one were given back.
     pub fn is_wanted(&self) -> bool {
         let st = self.of.lock();
-        st.line.iter().any(|n| self.of.has_room(&st, &n.who, n.most, Some(&self.who)))
+        let Some(mine) = st.places.iter().find(|p| p.id == self.id) else { return false };
+        st.line.iter().any(|n| self.of.has_room(&st, &n.who, n.most, n.long, Some(mine)))
+    }
+
+    /// What's done in it takes long: it may have to be given back for others.
+    pub(crate) fn is_long(&self) {
+        let mut st = self.of.lock();
+        let last = st.came + 1;
+        if let Some(p) = st.places.iter_mut().find(|p| p.id == self.id && p.long.is_none()) {
+            p.long = Some(last);
+            st.came = last;
+        }
+    }
+
+    /// It was had for long enough: from now on it may go to any caller who comes first.
+    pub(crate) fn was_long_enough(&self) {
+        self.is_long();
+        if let Some(p) = self.of.lock().places.iter_mut().find(|p| p.id == self.id) {
+            p.enough = true;
+        }
+    }
+
+    /// Whether this is the one to give back for somebody who has stood in line for `patience`: they get it then. One is given back at a
+    /// time.
+    ///
+    /// - For what isn't known to take long, if it could go on in more places than one and what's done in all of those does: the one of
+    ///   which that was known last, of a caller without a token if there is one. So what has gone on longest is done in the end, whoever
+    ///   comes.
+    /// - For a caller who has no place, the first that was taken of those that were had for long enough: of a caller with a token one they have besides
+    ///   another, for anybody, and of one without theirs, for those who have a token.
+    pub(crate) fn gives_way(&self, patience: Duration) -> bool {
+        let mut st = self.of.lock();
+        if st.places.iter().any(|p| p.goes_to.is_some()) {
+            return false;
+        }
+        let could = |n: &Next, p: &Taken| self.of.has_room(&st, &n.who, n.most, n.long, Some(p));
+        let waits = || st.line.iter().filter(|n| n.asked.elapsed() >= patience);
+        let last = |n: &Next| {
+            let places: Vec<&Taken> = st.places.iter().filter(|p| could(n, p)).collect();
+            let last = places.iter().max_by_key(|p| (p.who.is_unsigned(), p.long))?;
+            (places.len() > 1 && places.iter().all(|p| p.long.is_some())).then_some((last.id, n.id))
+        };
+        let first = |p: &Taken| {
+            let more = !p.who.is_unsigned() && st.by.get(&p.who).is_some_and(|n| *n > 1);
+            let may = |n: &&Next| (more || p.who.is_unsigned() && !n.who.is_unsigned()) && !st.by.contains_key(&n.who) && could(n, p);
+            waits().find(may).map(|n| (p.id, n.id))
+        };
+        let given = waits().filter(|n| !n.long).find_map(last).or_else(|| st.places.iter().filter(|p| p.enough).find_map(first));
+        let Some((_, to)) = given.filter(|(id, _)| *id == self.id) else { return false };
+        if let Some(p) = st.places.iter_mut().find(|p| p.id == self.id) {
+            p.goes_to = Some(to);
+        }
+        true
+    }
+
+    pub(crate) fn which(&self) -> Which {
+        Which(Arc::downgrade(&self.of), self.id)
+    }
+}
+
+impl Which {
+    /// What's done in this place is for `who` too. If only strangers had it so far, it's `who`'s from here on: it counts as theirs, also
+    /// beside one they have already, and stays so when they leave.
+    pub(crate) fn is_for(&self, who: &Who) {
+        let Some(of) = self.0.upgrade() else { return };
+        {
+            let mut st = of.lock();
+            let Some(i) = st.places.iter().position(|p| p.id == self.1) else { return };
+            if who.is_unsigned() || !st.places[i].who.is_unsigned() {
+                return;
+            }
+            let before = std::mem::replace(&mut st.places[i].who, who.clone());
+            st.leave(&before);
+            st.taken += 1;
+            *st.by.entry(who.clone()).or_default() += 1;
+        }
+        // (A stranger may have room now.)
+        of.next(None);
     }
 }
 
@@ -302,18 +438,15 @@ impl Drop for Leaves<'_> {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        {
+        let goes_to = {
             let mut st = self.of.lock();
-            st.taken -= 1;
-            st.unsigned -= self.who.is_unsigned() as usize;
-            if let Some(n) = st.by.get_mut(&self.who) {
-                *n -= 1;
-                if *n == 0 {
-                    st.by.remove(&self.who);
-                }
-            }
-        }
-        self.of.next();
+            st.places.iter().position(|p| p.id == self.id).and_then(|i| {
+                let mine = st.places.remove(i);
+                st.leave(&mine.who);
+                mine.goes_to
+            })
+        };
+        self.of.next(goes_to);
     }
 }
 
@@ -556,6 +689,134 @@ mod tests {
         assert!(p.enter(&who("a"), 3, now()).await.is_some());
         drop(has);
         assert!(p.enter(&address(3), 3, now()).await.is_some());
+    }
+
+    /// Waits in line, and is there when this returns.
+    async fn in_line(p: &Places, who: Who) -> tokio::task::JoinHandle<Option<Place>> {
+        in_line_for(p, who, false).await
+    }
+
+    async fn in_line_for(p: &Places, who: Who, long: bool) -> tokio::task::JoinHandle<Option<Place>> {
+        let before = p.count().1;
+        let next = tokio::spawn({
+            let p = p.clone();
+            async move { p.enter_for(&who, 2, soon(), long).await }
+        });
+        while p.count().1 == before {
+            tokio::task::yield_now().await;
+        }
+        next
+    }
+
+    /// For whoever has waited a while, the first of those that were had for long is given back: a stranger's for somebody with a token, a
+    /// second one of somebody's for anybody, and never the only one that a token has.
+    #[tokio::test]
+    async fn one_gives_way() {
+        let p = Places::new(4, 0);
+        let gives = |has: &[Place]| has.iter().map(|h| h.gives_way(Duration::ZERO)).collect::<Vec<_>>();
+        let address = |n: usize| Who::Address(n.to_string().into());
+        let mut has = Vec::new();
+        for who in [who("a"), address(1), address(2), address(2)] {
+            has.push(p.enter(&who, 2, soon()).await.unwrap());
+        }
+        has.iter().for_each(Place::was_long_enough);
+        let stranger = in_line_for(&p, address(3), true).await;
+        assert_eq!(gives(&has), [false; 4], "strangers wait for each other");
+        let b = in_line_for(&p, who("b"), true).await;
+        assert!(!has[1].gives_way(Duration::from_secs(5)), "only just come");
+        assert_eq!(gives(&has), [false, true, false, false]);
+        // It's for b, though the stranger came first.
+        has.remove(1);
+        let _b = b.await.unwrap().unwrap();
+        assert_eq!(p.count(), (4, 1));
+        let second = in_line_for(&p, who("a"), true).await;
+        assert_eq!(gives(&has), [false; 3], "a has one already");
+        second.abort();
+        let _ = second.await;
+        has.remove(1);
+        let _stranger = stranger.await.unwrap().unwrap();
+        // Two of one with a token: one of them is anybody's.
+        has.remove(1);
+        has.push(p.enter(&who("a"), 2, soon()).await.unwrap());
+        let next = in_line_for(&p, address(4), true).await;
+        assert_eq!(gives(&has), [true, false]);
+        has.remove(0);
+        assert!(next.await.unwrap().is_some());
+    }
+
+    /// What's known to take long leaves a place to others, with and without a token. If it was known too late, the last of them gives its
+    /// place back once somebody has waited, one at a time, and the first keeps its own.
+    #[tokio::test]
+    async fn a_place_is_never_for_what_takes_long() {
+        let plans = || Places(Arc::new(Inner { unsigned: 3, short: 1, ..Inner::new(4, 0) }));
+        let address = |n: usize| Who::Address(n.to_string().into());
+        let p = plans();
+        let long = async |who: Who| p.enter_for(&who, 2, Instant::now(), true).await;
+        let mut has = vec![long(address(1)).await.unwrap(), long(address(2)).await.unwrap()];
+        assert!(long(address(3)).await.is_none(), "a stranger's");
+        has.push(long(who("a")).await.unwrap());
+        assert!(long(who("b")).await.is_none(), "anybody's");
+        drop(p.enter(&address(3), 2, Instant::now()).await.expect("for a stranger"));
+        drop(p.enter(&who("b"), 2, Instant::now()).await.expect("for one with a token"));
+
+        // (A stranger's goes first, whichever was known last.)
+        for (longs, short) in [([who("a"), address(1), who("b"), who("c")], who("d")), ([address(1), address(2), who("a"), who("b")], address(4))] {
+            let p = plans();
+            let mut has = Vec::new();
+            for who in &longs {
+                has.push(p.enter(who, 2, Instant::now()).await.unwrap());
+            }
+            has.iter().for_each(Place::is_long);
+            let _next = in_line(&p, short).await;
+            assert_eq!(has.iter().map(|h| h.gives_way(Duration::ZERO)).collect::<Vec<_>>(), [false, true, false, false]);
+        }
+
+        for (longs, short) in [([who("a"), who("b"), who("c"), address(1)], who("d")), ([who("a"), address(1), address(2), address(3)], address(4)), ([who("b"), who("a"), who("c"), who("a")], who("a"))] {
+            let p = plans();
+            let mut has = Vec::new();
+            for who in &longs {
+                has.push(p.enter(who, 2, Instant::now()).await.unwrap());
+            }
+            has.iter().take(3).for_each(Place::is_long);
+            let first = in_line(&p, short.clone()).await;
+            let gives = |has: &[Place]| has.iter().map(|h| h.gives_way(Duration::ZERO)).collect::<Vec<_>>();
+            if short != who("a") {
+                assert_eq!(gives(&has), [false; 4], "the last will be done soon");
+            }
+            has[3].is_long();
+            assert!(!has[3].gives_way(Duration::from_secs(5)), "only just come");
+            let second = in_line(&p, short.clone()).await;
+            assert_eq!(gives(&has), [false, false, false, true]);
+            assert_eq!(gives(&has), [false; 4], "one at a time");
+            has.pop();
+            let _first = first.await.unwrap().unwrap();
+            assert_eq!(gives(&has), [false; 3], "a place is had by what doesn't take long");
+            second.abort();
+        }
+    }
+
+    /// Who joins with a token takes a stranger's place over, and it stays theirs: it's no stranger's any more, and it's the one they keep.
+    #[tokio::test]
+    async fn a_place_goes_over_to_a_token() {
+        let p = Places(Arc::new(Inner { unsigned: 1, ..Inner::new(2, 0) }));
+        let stranger = |n: usize| Who::Address(n.to_string().into());
+        let has = p.enter(&stranger(1), 2, soon()).await.unwrap();
+        has.was_long_enough();
+        let next = in_line(&p, stranger(2)).await;
+        has.which().is_for(&stranger(3));
+        assert_eq!(p.callers(), [(stranger(1), 1)]);
+        has.which().is_for(&who("a"));
+        let next = next.await.unwrap().expect("a stranger's again");
+        has.which().is_for(&who("b"));
+        let b = in_line(&p, who("b")).await;
+        assert!(!has.gives_way(Duration::ZERO));
+        drop(next);
+        let b = b.await.unwrap().unwrap();
+        let mut callers = p.callers();
+        callers.sort_by_key(|(who, _)| format!("{who:?}"));
+        assert_eq!(callers, [(who("a"), 1), (who("b"), 1)]);
+        drop((has, b));
+        assert_eq!((p.count(), p.callers().len()), ((0, 0), 0));
     }
 
     /// The wait ends in time, and at once when the line is closed.

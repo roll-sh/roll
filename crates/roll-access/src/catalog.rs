@@ -1318,10 +1318,13 @@ pub fn find(method: &str, route: &str, path: &str) -> Option<Found> {
     by_path(method, path)
 }
 
+/// Makes a project the home of a resource.
+pub const HOME_ROUTE: &str = "/v1/workspace/projects/{id}/homes/{kind}/{ref}";
+
 /// A workspace membership change (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`): the
 /// product and id of the resource being moved, which the evaluator also checks.
 pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str, String)> {
-    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | "/v1/workspace/projects/{id}/homes/{kind}/{ref}") {
+    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | HOME_ROUTE) {
         return None;
     }
     let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -2511,6 +2514,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")).takes_out(TakesOut::Project),
     row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
     row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
+    // One thing shared with another project: its own project's admins decide; the workspace asks
+    // what the other project takes.
+    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
     // Only where cards already here stand: a developer's too, by their rule for this one part.
     row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
     // What the caller may do on each card, for a page to know which buttons to show
@@ -2548,6 +2555,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/workspace/projects/{id}/groups", "workspace", R, one(&["id"], "project")),
     row("PUT", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
+    // Sharing a project with an org (docs/orgs.md, "Sharing a project"): a group's role, for the
+    // org's people; the workspace also asks that the caller is in the org.
+    row("PUT", "/v1/workspace/projects/{id}/orgs/{org}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/orgs/{org}", "workspace", ADMIN, one(&["id"], "project")),
     // The built-in roles and their rules: any grant.
     row("GET", "/v1/workspace/roles", "workspace", R, Tgt::AnyGrant),
     // Moving a project into an org (docs/orgs.md, "Transfer"): admin on the project; the workspace
@@ -2580,6 +2591,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    // A project shared with the org goes out of it: who manages its people decides what reaches them.
+    row("DELETE", "/v1/orgs/{org}/shared/{project}", "workspace", ADMIN, one(&["org"], "org")),
     // Affiliated orgs (docs/orgs.md, "Affiliated organisations"): a member reads which; linking,
     // changing and ending are the org's `admin` here, and the workspace asks an owner's rules, on
     // the other org too wherever it does something at once rather than asking its owners.

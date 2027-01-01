@@ -224,7 +224,7 @@ impl Access {
     fn fields(&self, bytes: u64) -> Map<String, Value> {
         let mut f = Map::new();
         f.insert("listener".into(), self.listener.into());
-        f.insert("method".into(), roll_edge::http::method_name(&self.method).into());
+        f.insert("method".into(), roll_net::said::method_name(self.method.as_str()).into());
         f.insert("route".into(), self.route.clone().into());
         f.insert("product".into(), self.product.into());
         f.insert("status".into(), self.status.into());
@@ -264,7 +264,7 @@ impl Access {
         if json_on() {
             write_line(line("INFO", "access", "request", self.fields(bytes)));
         } else {
-            let (method, route) = (roll_edge::http::method_name(&self.method), self.route.as_str());
+            let (method, route) = (roll_net::said::method_name(self.method.as_str()), self.route.as_str());
             tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, indexing = self.indexing, held_ms = self.held().map(ms), "request");
         }
     }
@@ -398,8 +398,26 @@ fn by_host(host: &roll_edge::Host) -> Option<&'static str> {
     }
 }
 
+/// What a log calls a request at the edge: its route's pattern, or what its host is for, and the product.
+fn route_at(host: &roll_edge::Host, routed: Option<String>) -> (String, &'static str) {
+    match (routed, by_host(host)) {
+        (Some(r), Some(p)) => (r, p),
+        (Some(r), None) => {
+            let p = route_product(&r);
+            (r, p)
+        }
+        (None, Some(p)) => (p.to_string(), p),
+        (None, None) if matches!(host, roll_edge::Host::Dashboard) => ("dashboard".to_string(), "dashboard"),
+        // Answered by the edge itself (an unknown host, a missing origin-pull certificate).
+        (None, None) => ("edge".to_string(), "edge"),
+    }
+}
+
 /// The edge HTTPS listener's access lines.
 pub struct EdgeAccess;
+
+/// A client that left sooner isn't worth a line: browsers give requests up all the time.
+const LEFT: Duration = Duration::from_secs(1);
 
 impl roll_edge::http::Observe for EdgeAccess {
     fn name(&self, host: &roll_edge::Host) -> &'static str {
@@ -407,23 +425,21 @@ impl roll_edge::http::Observe for EdgeAccess {
     }
 
     fn observe(&self, host: &roll_edge::Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body> {
-        use roll_edge::Host;
         let (routed, step) = resp.extensions().get::<Routed>().map(|r| (r.0.clone(), r.1)).unzip();
-        let by_host = by_host(host);
-        let (route, product) = match (routed, by_host) {
-            (Some(r), Some(p)) => (r, p),
-            (Some(r), None) => {
-                let p = route_product(&r);
-                (r, p)
-            }
-            (None, Some(p)) => (p.to_string(), p),
-            (None, None) if matches!(host, Host::Dashboard) => ("dashboard".to_string(), "dashboard"),
-            // Answered by the edge itself (an unknown host, a missing origin-pull certificate).
-            (None, None) => ("edge".to_string(), "edge"),
-        };
+        let (route, product) = route_at(host, routed);
         let status = resp.status().as_u16();
         let indexing = indexing(&resp);
         Access { listener: "https", method: method.clone(), route, product, forwarded: false, indexing, status, started, ttfb: started.elapsed(), step: step.unwrap_or_default() }.wrap(resp)
+    }
+
+    fn left(&self, host: &roll_edge::Host, method: &Method, started: Instant, route: Option<&str>, stopping: bool) {
+        let waited = started.elapsed();
+        if waited < LEFT {
+            return;
+        }
+        let (route, product) = route_at(host, route.map(str::to_string));
+        let method = roll_net::said::method_name(method.as_str());
+        tracing::info!(method, route, product, waited_ms = waited.as_millis() as u64, stopping, "edge: a client left before its answer began");
     }
 }
 
@@ -514,6 +530,8 @@ fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &O
 pub struct DatabaseSignals {
     /// How long the oldest write has been waiting for object storage.
     pub store_wait: Duration,
+    /// For how long of the time since the last line somebody found no memory because the node was full, and not for their own plan's sake.
+    pub node_full: Duration,
     /// Since when some garbage isn't collected (Unix ms).
     pub garbage_stopped_ms: Option<i64>,
     /// Where roll mysql is on, with the worst of its commands since the last line.
@@ -528,6 +546,7 @@ impl DatabaseSignals {
         f.insert("service".into(), SERVICE.into());
         let mut all: Vec<(&str, &str, u64)> = vec![
             ("StoreWait", "Milliseconds", self.store_wait.as_millis() as u64),
+            ("DatabasesNodeFull", "Milliseconds", self.node_full.as_millis() as u64),
             ("GarbageStoppedHours", "Count", self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) as u64 / 3_600_000)),
         ];
         if let Some((m, worst)) = &self.mysql {
@@ -1147,7 +1166,7 @@ mod tests {
     fn a_node_that_cant_store_and_garbage_that_stays_are_metrics() {
         let hour = 3_600_000;
         let l = |s: DatabaseSignals| line("INFO", "metrics", "databases", s.fields("n", 100 * hour, mysql_server::Told { no_memory: 5, ..Default::default() }));
-        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), mysql: None });
+        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), ..Default::default() });
         check_emf(&bad);
         assert_eq!((bad["StoreWait"].as_u64(), bad["GarbageStoppedHours"].as_i64()), (Some(12_000), Some(26)));
         let well = l(DatabaseSignals::default());

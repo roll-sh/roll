@@ -1907,7 +1907,7 @@ async fn an_unused_orgs_name_comes_free_after_its_owners_are_told() {
     api.ws.set_org_use(uses.clone());
     let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
     let mut ids = std::collections::HashMap::new();
-    for name in ["empty", "coded", "late", "canvas"] {
+    for name in ["empty", "coded", "late", "canvas", "team"] {
         let (s, o) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": name }))).await;
         assert_eq!(s, StatusCode::CREATED);
         ids.insert(name, o["id"].as_str().unwrap().to_string());
@@ -1916,6 +1916,15 @@ async fn an_unused_orgs_name_comes_free_after_its_owners_are_told() {
     let (_, p) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": ids["canvas"] }))).await;
     let (s, _) = api.call(Method::PUT, &format!("/v1/workspace/projects/{}/resources/redis/rdb_1", p["id"].as_str().unwrap()), Some(json!({ "x": 0, "y": 0 }))).await;
     assert!(s.is_success(), "{s}");
+    // One shared with a team of two is theirs to work on; with an org of one, it keeps nothing.
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/team/invites", Some(json!({ "handle": "bob", "role": "member" }))).await;
+    api.call_as(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    let (_, own) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "app" }))).await;
+    let own = format!("/v1/workspace/projects/{}", own["id"].as_str().unwrap());
+    api.call(Method::PUT, &format!("{own}/resources/redis/rdb_2"), Some(json!({ "x": 0, "y": 0 }))).await;
+    for org in ["team", "empty"] {
+        assert_eq!(api.call_as(ann, Method::PUT, &format!("{own}/orgs/{org}"), Some(json!({ "role": "viewer" }))).await.0, StatusCode::OK);
+    }
     let start = api.call_as(ann, Method::GET, "/v1/orgs/empty", None).await.1["created_at"].as_i64().unwrap() + 60_000;
     let at = |days: i64| start + days * DAY;
     let told = || std::mem::take(&mut uses.0.lock().unwrap().1);
@@ -1936,7 +1945,7 @@ async fn an_unused_orgs_name_comes_free_after_its_owners_are_told() {
     assert_eq!(told(), [("empty".to_string(), NameNews::Free)]);
     let (_, org) = api.call_as(ann, Method::GET, &format!("/v1/orgs/{}", ids["empty"]), None).await;
     assert!(org["name"].as_str().unwrap().starts_with("org-") && org["name_free_at"].is_null(), "{org}");
-    for name in ["coded", "late", "canvas"] {
+    for name in ["coded", "late", "canvas", "team"] {
         assert_eq!(api.call_as(ann, Method::GET, &format!("/v1/orgs/{name}"), None).await.0, StatusCode::OK, "{name}");
     }
     assert_eq!(api.call_as(bob, Method::POST, "/v1/orgs", Some(json!({ "name": "empty" }))).await.0, StatusCode::CREATED);
@@ -2314,6 +2323,217 @@ async fn a_guest_in_an_orgs_project_sees_which_org_its_in() {
     assert_eq!((of("web")["name"].as_str(), of("web")["display_name"].as_str(), of("notes")), (Some("acme"), Some("Acme"), Value::Null));
     let (_, one) = api.call_as(bob, Method::GET, &format!("/v1/workspace/projects/{web}"), None).await;
     assert_eq!(one["org"], of("web"));
+}
+
+/// A project shared with an org (docs/orgs.md, "Sharing a project"): its people are in while they're
+/// in the org and it's shared, whoever joins later too, and it stays its owner's.
+#[tokio::test]
+async fn a_project_shared_with_an_org_is_open_to_its_people_while_it_is() {
+    let api = Api::new();
+    let (ann, bob, cat, dan) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"), Some("usr_dan"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme", "display_name": "Acme" }))).await;
+    let join = async |who: &str, role: &str| {
+        let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": who, "role": role }))).await;
+        let (s, m) = api.call_as(Some(&format!("usr_{who}")), Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+        assert_eq!(s, StatusCode::OK, "{m}");
+    };
+    join("bob", "member").await;
+    join("dan", "admin").await;
+    let (_, p) = api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let (at, share) = (format!("/v1/workspace/projects/{id}"), format!("/v1/workspace/projects/{id}/orgs/acme"));
+    let sees = async |who: Option<&str>| api.call_as(who, Method::GET, &at, None).await;
+
+    // Only its admin shares it, in an org they're in, and never as its owner.
+    assert_eq!(api.call_as(ann, Method::PUT, &share, Some(json!({ "role": "viewer" }))).await.0, StatusCode::NOT_FOUND);
+    let (_, notes) = api.call_as(cat, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "notes" }))).await;
+    let (s, _) = api.call_as(cat, Method::PUT, &format!("/v1/workspace/projects/{}/orgs/acme", notes["id"].as_str().unwrap()), Some(json!({ "role": "viewer" }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "cat isn't in acme, and isn't told it exists");
+    assert_eq!(api.call_as(bob, Method::PUT, &share, Some(json!({ "role": "owner" }))).await.0, StatusCode::BAD_REQUEST);
+    // ann's tab is open before the org is shared with for the first time.
+    api.ws.sequence().unwrap();
+    let mut live = api.live(ann, None).await;
+    let told = tokio::spawn(async move {
+        let (_, came) = live.until("group.role_set").await;
+        let (_, went) = live.until("group.role_removed").await;
+        (came, went)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (s, r) = api.call_as(bob, Method::PUT, &share, Some(json!({ "role": "viewer" }))).await;
+    assert_eq!((s, r["name"].as_str(), r["role"].as_str(), r["members"].as_i64()), (StatusCode::OK, Some("Acme"), Some("viewer"), Some(3)), "{r}");
+
+    // ann is in with that role, and sees whose sharing it is; it's bob's still.
+    let (s, seen) = sees(ann).await;
+    assert_eq!((s, seen["owner"].as_str(), seen["role"].as_str()), (StatusCode::OK, Some("usr_bob"), Some("viewer")), "{seen}");
+    let (_, list) = api.call_as(ann, Method::GET, "/v1/workspace/projects", None).await;
+    for p in [&seen, &list[0]] {
+        assert_eq!((p["shared_with"][0]["name"].as_str(), p["shared_with"][0]["role"].as_str(), p["shared_with"][0]["by"].as_str()), (Some("acme"), Some("viewer"), Some("bob")), "{p}");
+    }
+    let (_, groups) = api.call_as(ann, Method::GET, "/v1/workspace/groups", None).await;
+    assert_eq!(groups, json!([]), "the org's people aren't a group to pick or change");
+    let group = r["group"].as_str().unwrap();
+    let (s, e) = api.call(Method::PUT, &format!("/v1/workspace/groups/{group}/members/usr_cat"), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("managed")), "nobody is in it but through the org");
+
+    // Whoever joins the org is in, whoever leaves it is out, and what they hold themselves stays.
+    assert_eq!(sees(cat).await.0, StatusCode::NOT_FOUND);
+    join("cat", "member").await;
+    assert_eq!(sees(cat).await.0, StatusCode::OK);
+    api.call_as(ann, Method::DELETE, "/v1/orgs/acme/members/usr_cat", None).await;
+    assert_eq!(sees(cat).await.0, StatusCode::NOT_FOUND);
+
+    // Another role, in the same place; and the org's side takes it out, which a member can't.
+    join("cat", "member").await;
+    let (s, r) = api.call_as(bob, Method::PUT, &share, Some(json!({ "role": "developer", "environments": ["dev"] }))).await;
+    assert_eq!((s, r["role"].as_str(), r["environments"][0].as_str()), (StatusCode::OK, Some("developer"), Some("dev")), "{r}");
+    let out = format!("/v1/orgs/acme/shared/{id}");
+    assert_eq!(api.call_as(cat, Method::DELETE, &out, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.call_as(dan, Method::DELETE, &out, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!((sees(cat).await.0, sees(bob).await.0), (StatusCode::NOT_FOUND, StatusCode::OK));
+    assert_eq!(api.call_as(dan, Method::DELETE, &out, None).await.0, StatusCode::NOT_FOUND);
+
+    let (came, went) = told.await.unwrap();
+    assert_eq!((came["project"].as_str(), went["project"].as_str(), went["data"]["reason"].as_str()), (Some(id.as_str()), Some(id.as_str()), Some("org_removed")), "{came} {went}");
+
+    // Shared again, and bob leaves the org: his project goes with him.
+    assert_eq!(api.call_as(bob, Method::PUT, &share, Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
+    assert_eq!(sees(ann).await.1["role"], "admin");
+    api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/me", None).await;
+    assert_eq!((sees(ann).await.0, sees(bob).await.0), (StatusCode::NOT_FOUND, StatusCode::OK));
+
+    // An org's own project is its people's already: moved in, the sharing is over; then it's shared
+    // with another org, until that one is deleted.
+    let (_, own) = api.call_as(dan, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site" }))).await;
+    let own = format!("/v1/workspace/projects/{}", own["id"].as_str().unwrap());
+    let to_acme = format!("{own}/orgs/acme");
+    assert_eq!(api.call_as(dan, Method::PUT, &to_acme, Some(json!({ "role": "viewer" }))).await.0, StatusCode::OK);
+    let (s, _) = api.call_as(dan, Method::POST, &format!("{own}/transfer"), Some(json!({ "org": "acme" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, left) = api.call_as(dan, Method::GET, &format!("{own}/groups"), None).await;
+    assert_eq!(left, json!([]));
+    assert_eq!(api.call_as(dan, Method::PUT, &to_acme, Some(json!({ "role": "viewer" }))).await.0, StatusCode::CONFLICT);
+    api.call_as(dan, Method::POST, "/v1/orgs", Some(json!({ "name": "rocket" }))).await;
+    assert_eq!(api.call_as(dan, Method::PUT, &format!("{own}/orgs/rocket"), Some(json!({ "role": "viewer" }))).await.0, StatusCode::OK);
+    assert_eq!(api.call_as(dan, Method::DELETE, "/v1/orgs/rocket", None).await.0, StatusCode::NO_CONTENT);
+    let (_, left) = api.call_as(dan, Method::GET, &format!("{own}/groups"), None).await;
+    assert_eq!(left, json!([]));
+}
+
+/// roll apps, which says itself which project an app is in (here `prj_…` is the app's id after `svc_`).
+struct Kept;
+
+impl roll_workspace::Owners for Kept {
+    fn trusts(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn kept_in(&self, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<Option<String>> {
+        Ok((kind == roll_workspace::Kind::Service).then(|| r#ref.trim_start_matches("svc_").to_string()))
+    }
+}
+
+/// docs/workspace.md, "Sharing one thing": one database of ann's project stands on bob's team's
+/// canvas while it's shared, whoever's change ends it.
+#[tokio::test]
+async fn one_thing_is_on_another_projects_canvas_while_its_shared() {
+    let api = Api::new();
+    api.ws.set_owners(Arc::new(Kept));
+    let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
+    let made = async |who, name: &str| api.call_as(who, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await.1["id"].as_str().unwrap().to_string();
+    let invite = async |by, to: &str, who: &str, role: &str| {
+        let (_, inv) = api.call_as(by, Method::POST, &format!("/v1/workspace/projects/{to}/invites"), Some(json!({ "email": format!("{who}@example.com"), "role": role }))).await;
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(api.call_as(Some(&format!("usr_{who}")), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    };
+    let (shop, team, other) = (made(ann, "shop").await, made(bob, "team").await, made(ann, "other").await);
+    let at = |project: &str, card: &str| format!("/v1/workspace/projects/{project}/resources/{card}");
+    let home = async |project: &str, card: &str| {
+        assert_eq!(api.call(Method::PUT, &at(project, card), Some(json!({ "x": 10, "y": 20 }))).await.0, StatusCode::OK);
+        assert_eq!(api.call(Method::PUT, &format!("/v1/workspace/projects/{project}/homes/{card}"), None).await.0, StatusCode::OK);
+    };
+    home(&shop, "postgres/orders").await;
+    home(&shop, "redis/cache").await;
+    let to = |card: &str, with: &str| format!("{}/shares/{with}", at(&shop, card));
+    let share = async |who, card: &str, with: &str, access: &str| api.call_as(who, Method::PUT, &to(card, with), Some(json!({ "access": access }))).await;
+    let card = async |who, project: &str, kind: &str| {
+        let (_, p) = api.call_as(who, Method::GET, &format!("/v1/workspace/projects/{project}"), None).await;
+        p["resources"].as_array().into_iter().flatten().find(|c| c["kind"] == kind).cloned().unwrap_or(Value::Null)
+    };
+
+    // ann isn't in the team, then only its developer: nobody puts a card on a canvas that isn't theirs.
+    assert_eq!(share(ann, "postgres/orders", &team, "use").await.0, StatusCode::NOT_FOUND);
+    invite(bob, &team, "ann", "developer").await;
+    assert_eq!(share(ann, "postgres/orders", &team, "use").await.0, StatusCode::FORBIDDEN);
+    let (_, ms) = api.call_as(bob, Method::PATCH, &format!("/v1/workspace/projects/{team}/members/usr_ann"), Some(json!({ "role": "admin" }))).await;
+    assert_eq!(ms["role"], "admin");
+    // A developer of the project it belongs to doesn't share it.
+    invite(ann, &shop, "cat", "developer").await;
+    invite(bob, &team, "cat", "admin").await;
+    assert_eq!(share(cat, "postgres/orders", &team, "view").await.0, StatusCode::FORBIDDEN);
+    for (c, access) in [("postgres/orders", "own"), ("bucket/assets", "view"), (format!("service/svc_{shop}").as_str(), "use")] {
+        let (s, e) = share(ann, c, &team, access).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{c} {access}: {e}");
+    }
+    assert_eq!(share(ann, "redis/nobodys", &team, "view").await.0, StatusCode::NOT_FOUND);
+
+    let before = api.head(bob).await;
+    let (s, r) = share(ann, "postgres/orders", &team, "use").await;
+    assert_eq!((s, r["project"].as_str(), r["name"].as_str(), r["access"].as_str(), r["by"].as_str()), (StatusCode::OK, Some(team.as_str()), Some("team"), Some("use"), Some("ann")), "{r}");
+    let here = card(bob, &team, "postgres").await;
+    assert_eq!((here["ref"].as_str(), &here["shared_from"]), (Some("orders"), &json!({ "access": "use", "by": "ann" })), "{here}");
+    assert!(!here.to_string().contains(&shop) && here.get("home").is_none(), "never which project it's in: {here}");
+    assert_eq!(card(ann, &shop, "postgres").await["shared_to"][0]["name"], "team");
+    assert!(card(cat, &shop, "postgres").await.get("shared_to").is_none(), "for whoever manages it");
+    let (_, told) = api.feed(bob, &before).await;
+    assert_eq!((kinds(&told), &told["events"][0]["data"]["shared"]), (vec!["resource.placed orders".to_string()], &json!(true)), "{told}");
+    // It's moved on the team's canvas, where it stands on ann's as before; and is nobody's there to pass on or home.
+    let (_, moved) = api.call_as(bob, Method::PATCH, &format!("/v1/workspace/projects/{team}/canvas"), Some(json!({ "positions": { "postgres:orders": { "x": 500, "y": 60 } } }))).await;
+    assert_eq!(moved["moved"], json!(["postgres:orders"]));
+    assert_eq!((&card(bob, &team, "postgres").await["x"], &card(ann, &shop, "postgres").await["x"]), (&json!(500.0), &json!(10.0)));
+    let bobs = made(bob, "bobs").await;
+    let (s, _) = api.call_as(bob, Method::PUT, &format!("{}/shares/{bobs}", at(&team, "postgres/orders")), Some(json!({ "access": "view" }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(!api.ws.trusts(&api.ws.get(roll_workspace::Scope::All, &team).unwrap(), roll_workspace::Kind::Postgres, "orders"));
+    let rules = |who: &str| api.ws.shared_with_person(who, &api.ws.memberships_of(who).unwrap()).unwrap();
+    assert_eq!(rules("usr_bob").iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["orders"]);
+
+    // The team's side takes it off, without touching it; shared again, its own side stops.
+    assert_eq!(api.call_as(cat, Method::DELETE, &at(&team, "postgres/orders"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!((card(bob, &team, "postgres").await, card(ann, &shop, "postgres").await["ref"].as_str()), (Value::Null, Some("orders")));
+    assert!(rules("usr_bob").is_empty());
+    share(ann, "postgres/orders", &team, "view").await;
+    let before = api.head(bob).await;
+    assert_eq!(api.call_as(bob, Method::DELETE, &to("postgres/orders", &team), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.call_as(ann, Method::DELETE, &to("postgres/orders", &team), None).await.0, StatusCode::NO_CONTENT);
+    let (_, told) = api.feed(bob, &before).await;
+    assert_eq!((kinds(&told), &told["events"][0]["data"]["reason"]), (vec!["resource.removed orders".to_string()], &json!("unshared")));
+    assert_eq!(api.call_as(ann, Method::DELETE, &to("postgres/orders", &team), None).await.0, StatusCode::NOT_FOUND);
+
+    // It ends when the thing moves, and when it's deleted.
+    share(ann, "postgres/orders", &team, "use").await;
+    share(ann, "redis/cache", &team, "use").await;
+    assert_eq!(rules("usr_bob").len(), 2);
+    home(&other, "postgres/orders").await;
+    assert_eq!(card(bob, &team, "postgres").await, Value::Null);
+    api.ws.forget_resource(roll_workspace::Kind::Redis, "cache").unwrap();
+    assert!(card(bob, &team, "redis").await.is_null() && rules("usr_bob").is_empty());
+
+    // An app is shared to view. ann out of the team: what's hers is off its canvas, and back with her.
+    let app = format!("service/svc_{shop}");
+    assert_eq!(api.call(Method::PUT, &at(&shop, &app), Some(json!({ "x": 0, "y": 0 }))).await.0, StatusCode::OK);
+    assert_eq!(share(ann, &app, &team, "view").await.0, StatusCode::OK);
+    assert!(!card(bob, &team, "service").await.is_null());
+    api.call_as(bob, Method::DELETE, &format!("/v1/workspace/projects/{team}/members/usr_ann"), None).await;
+    assert!(card(bob, &team, "service").await.is_null() && rules("usr_bob").is_empty());
+    invite(bob, &team, "ann", "viewer").await;
+    assert!(!card(bob, &team, "service").await.is_null());
+
+    // The team becomes an org's: what was shared with bob's own isn't shared with the org's people.
+    api.call_as(bob, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    assert_eq!(api.call_as(bob, Method::POST, &format!("/v1/workspace/projects/{team}/transfer"), Some(json!({ "org": "acme" }))).await.0, StatusCode::OK);
+    assert!(card(bob, &team, "service").await.is_null());
 }
 
 /// Two nodes changing roles in one project while a follower on each reads after its cursor: rows

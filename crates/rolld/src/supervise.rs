@@ -114,8 +114,8 @@ pub struct SuperviseArgs {
     #[arg(long, env = "ROLL_SWAP_READY_TIMEOUT", default_value_t = 180)]
     ready_timeout_s: u64,
     /// No second child unless this much memory is free (MiB), and at least what the serving one
-    /// holds: the container's (cgroup) or the instance's, whichever is less. 0: no check. A
-    /// rollback's start isn't checked.
+    /// holds of its own and a little more ([`second_needs`]): the container's (cgroup) or the
+    /// instance's, whichever is less. 0: no check. A rollback's start isn't checked.
     #[arg(long, env = "ROLL_SWAP_MIN_MEMORY_MB", default_value_t = 0)]
     min_memory_mb: u64,
     /// A child that dies after serving this long (seconds) is started again in place. Sooner, the
@@ -489,35 +489,101 @@ fn field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(key)?.trim_start_matches(':').split_whitespace().next()?.parse().ok())
 }
 
+/// The sum of these of a file's [`field`]s.
+fn fields(text: &str, keys: &[&str]) -> u64 {
+    keys.iter().filter_map(|k| field(text, k)).sum()
+}
+
 /// The file cache in a container's `memory.stat`, all of which the kernel takes back for a process
 /// that needs memory: active or not, it isn't in the way of a second build. (tmpfs isn't in these.)
 fn cached(stat: &str, prefix: &str) -> u64 {
     ["inactive_file", "active_file"].iter().filter_map(|k| field(stat, &format!("{prefix}{k}"))).sum()
 }
 
-/// MiB of memory free for another process: the instance's (`MemAvailable`) or, when the container
+/// Bytes of memory free for another process: the instance's (`MemAvailable`) or, when the container
 /// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
-/// less. None where the kernel doesn't say (not Linux).
-fn free_memory_mb() -> Option<u64> {
-    let host = field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable").map(|kb| kb / 1024);
+/// less. None where the kernel doesn't say (not Linux). And the same without what of the files' part isn't on disk yet, which
+/// is free only once it is.
+fn memory() -> Option<(u64, u64)> {
+    let both = |free: u64, unwritten: u64| (free, free.saturating_sub(unwritten));
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let host = field(&info, "MemAvailable").map(|kb| both(kb << 10, fields(&info, &["Dirty", "Writeback"]) << 10));
     // cgroup v2, then v1 (whose "no limit" is a page-rounded i64::MAX).
     let cgroup = match std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
         Ok(max) => max.trim().parse::<u64>().ok().and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory.current")?;
-            let cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok().map_or(0, |s| cached(&s, ""));
-            Some(max.saturating_sub(used.saturating_sub(cache)))
+            let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").unwrap_or_default();
+            Some(both(max.saturating_sub(used.saturating_sub(cached(&stat, ""))), fields(&stat, &["file_dirty", "file_writeback"])))
         }),
         Err(_) => read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes").filter(|max| *max < 1 << 60).and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes")?;
             let cache = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok().map_or(0, |s| cached(&s, "total_"));
-            Some(max.saturating_sub(used.saturating_sub(cache)))
+            Some(both(max.saturating_sub(used.saturating_sub(cache)), 0))
         }),
-    }
-    .map(|b| b / (1024 * 1024));
+    };
     match (host, cgroup) {
-        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), Some(c)) => Some((h.0.min(c.0), h.1.min(c.1))),
         (h, c) => h.or(c),
     }
+}
+
+/// Bytes that are free, and that are free without waiting for the disk.
+pub fn free_memory() -> Option<(usize, usize)> {
+    memory().map(|(free, now)| (free as usize, now as usize))
+}
+
+/// Bytes of its own process `pid` holds: what the kernel can't take back. The pages of its program are files', which count as free
+/// ([`memory`]), and the next build has its own. Where the kernel doesn't tell them apart: all it holds.
+pub fn own_memory(pid: u32) -> Option<u64> {
+    own_in(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+}
+
+fn own_in(status: &str) -> Option<u64> {
+    let kb = field(status, "RssAnon").map(|anon| anon + field(status, "RssShmem").unwrap_or(0)).or_else(|| field(status, "VmRSS"))?;
+    Some(kb << 10)
+}
+
+/// Beside what the serving process holds of its own, for what differs in the next one.
+const BESIDE: u64 = 64 << 20;
+
+/// Bytes a second process needs free beside one that holds `own`: `least`, or as much as that one. It's for what the second takes until the
+/// first has gone: measured on nodes of 4 GB under load that was 89 MB while it waited, and while it took over at most two thirds
+/// of what the first had held, 200 MB of files for its program, and 50 MB more for both together than for the first alone.
+pub fn second_needs(least: u64, own: u64) -> u64 {
+    least.max(own + BESIDE)
+}
+
+/// Another rolld of the supervisor's that runs beside this one.
+#[derive(Clone, Copy, Debug)]
+pub enum Another {
+    /// The next: how many bytes it holds of its own by now.
+    Next(u64),
+    /// The one before: once this one serves, that only gives memory back.
+    Before,
+}
+
+/// When a process started, by its `/proc/<pid>/stat`, in ticks since the machine did. (Its name comes before that, and may have anything in it.)
+fn started(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(unix)]
+pub fn another() -> Option<Another> {
+    let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
+    let name = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+    let own = name(me);
+    // (A child is its thread's that started it.)
+    let threads = std::fs::read_dir(format!("/proc/{parent}/task")).into_iter().flatten().flatten();
+    let children = threads.filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok());
+    let other = children.flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()).find(|pid| *pid != me && own.is_some() && name(*pid) == own)?;
+    let since = |pid: u32| started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?);
+    // (One that can't be told is the next: then more stays free.)
+    Some(if since(other).zip(since(me)).is_some_and(|(other, me)| other < me) { Another::Before } else { Another::Next(own_memory(other).unwrap_or(0)) })
+}
+
+#[cfg(not(unix))]
+pub fn another() -> Option<Another> {
+    None
 }
 
 /// MiB of memory this process may use at most: the instance's, or the container's hard limit when that
@@ -526,11 +592,6 @@ pub fn total_memory_mb() -> Option<u64> {
     let host = field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal").map(|kb| kb / 1024)?;
     let limits = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
     Some(limits.into_iter().filter_map(read_u64).map(|b| b >> 20).fold(host, u64::min))
-}
-
-/// MiB process `pid` holds (its resident set).
-fn rss_mb(pid: u32) -> Option<u64> {
-    field(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?, "VmRSS").map(|kb| kb / 1024)
 }
 
 /// `http://10.0.0.5:7070` with the port `port`.
@@ -552,7 +613,7 @@ fn sha256_sync(path: &Path) -> std::io::Result<String> {
     use roll_crypto::ring::digest;
     use std::io::Read as _;
     let mut f = std::fs::File::open(path)?;
-    // (Hundreds of megabytes: ring has the processor's own instructions for it on arm64 too, where `sha2` computes it without.)
+    // (Hundreds of megabytes: ring hashes them with the processor's own instructions wherever it has them.)
     let mut h = digest::Context::new(&digest::SHA256);
     let mut buf = vec![0; 256 << 10];
     loop {
@@ -1275,13 +1336,20 @@ impl Supervisor {
             return;
         }
         let slot = self.free_slot().expect("room");
-        if !f.urgent && self.ctx.args.min_memory_mb > 0 {
-            let need = self.current.proc.id().and_then(rss_mb).unwrap_or(0).max(self.ctx.args.min_memory_mb);
-            if let Some(mb) = free_memory_mb().filter(|mb| *mb < need) {
-                let error = format!("{mb} MiB of memory available, {need} needed for a second process");
-                warn!(tag = %f.tag, %error, "supervise: not starting a new build");
+        if !f.urgent
+            && self.ctx.args.min_memory_mb > 0
+            && let Some((free, _)) = memory()
+        {
+            // (If it can't be told, all that isn't free may be its.)
+            let own = self.current.proc.id().and_then(own_memory).unwrap_or_else(|| (total_memory_mb().unwrap_or(0) << 20).saturating_sub(free));
+            let needed = second_needs(self.ctx.args.min_memory_mb << 20, own);
+            let (free_mb, needed_mb, own_mb) = (free >> 20, needed >> 20, own >> 20);
+            if free < needed {
+                let error = format!("{free_mb} MiB of memory available, {needed_mb} needed for a second process beside one that holds {own_mb}");
+                warn!(tag = %f.tag, free_mb, needed_mb, own_mb, %error, "supervise: not starting a new build");
                 return self.fail(f.tag, error);
             }
+            info!(tag = %f.tag, free_mb, needed_mb, own_mb, "supervise: there is memory for a second process");
         }
         match spawn(&self.ctx, &mut self.slots, &release, slot, true).await {
             Ok(child) => {
@@ -1452,6 +1520,42 @@ mod tests {
         };
         assert_eq!(gives_way_for(ms(50), never).await.unwrap(), None);
         assert_eq!(Arc::strong_count(&here), 1, "nothing of it is left");
+    }
+
+    /// What the program's file has of the serving process' memory isn't asked for again: it counts as free, and the second has its own.
+    #[test]
+    fn a_second_process_needs_what_the_first_holds_of_its_own() {
+        const MB: u64 = 1 << 20;
+        let status = "Name:\trolld\nVmRSS:\t 1169408 kB\nRssAnon:\t  921600 kB\nRssFile:\t  245760 kB\nRssShmem:\t    2048 kB\n";
+        assert_eq!(own_in(status), Some(902 * MB));
+        assert_eq!(own_in("Name:\trolld\nVmRSS:\t 1169408 kB\n"), Some(1_142 * MB), "all of it, where the kernel says no more");
+        assert_eq!(own_in("Name:\trolld\n"), None);
+        assert_eq!(second_needs(1_024 * MB, 902 * MB), 1_024 * MB);
+        assert_eq!(second_needs(1_024 * MB, 1_350 * MB), 1_414 * MB);
+        #[cfg(target_os = "linux")]
+        {
+            let held = vec![1u8; 32 << 20];
+            assert!(own_memory(std::process::id()).unwrap() >= held.len() as u64);
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            // (A sandbox's kernel, as gVisor, may not tell them apart.)
+            let (own, all) = (own_in(&status).unwrap(), field(&status, "VmRSS").unwrap() << 10);
+            assert!(if field(&status, "RssAnon").is_some() { own < all } else { own == all }, "without this program's file: {status}");
+        }
+    }
+
+    #[test]
+    fn a_process_began_when_its_stat_says() {
+        assert_eq!(started("7 (a (b) c d) S 1 7 7 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 9 0 88123 1000 50 18446744073709551615"), Some(88_123));
+        #[cfg(target_os = "linux")]
+        {
+            let of = |pid: u32| started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let mut later = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            let (me, it) = (of(std::process::id()), of(later.id()));
+            later.kill().unwrap();
+            later.wait().unwrap();
+            assert!(me < it, "{me} and {it}");
+        }
     }
 
     fn d(serve: &str, next: Option<&str>) -> Desired {

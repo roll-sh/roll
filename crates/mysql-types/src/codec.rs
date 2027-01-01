@@ -167,6 +167,8 @@ pub fn decode_with(row: &Bytes, types: &[Type], wanted: &[usize], out: &mut Vec<
             continue;
         }
         let v = match read_value(row, &mut b, t, want).ok_or_else(corrupt)? {
+            // (A row that was written without a value has no bytes here. It is the document `null`, which such a row gets today.)
+            Value::Bytes(x) if t.kind == Kind::Json && x.is_empty() => Value::Json(Default::default()),
             Value::Bytes(x) if t.kind == Kind::Json => Value::Json(Arc::new(Json::decode_in(&x, work)?.ok_or_else(corrupt)?)),
             v => v,
         };
@@ -475,6 +477,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Rows were written like that once, for a column without a value. They have to be read, or nobody gets at the table.
+    #[test]
+    fn a_document_without_bytes_is_null() {
+        let types = [Type::new(Kind::Json), Type::int(Kind::Int, false)];
+        let mut row = Vec::new();
+        encode(&[Value::bytes(Vec::new()), Value::Int(7)], &types, &mut row);
+        let mut out = Vec::new();
+        decode(&Bytes::from(row), &types, &[0, 1], &mut out).unwrap();
+        assert_eq!(out, [Some(Value::Json(Default::default())), Some(Value::Int(7))]);
     }
 
     #[test]

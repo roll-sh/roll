@@ -148,6 +148,9 @@ const WARM_DEFAULT: Duration = Duration::from_millis(2);
 /// A first answer slower than this came from a compute that was started for it: not a sample.
 const WARM_MAX: Duration = Duration::from_millis(250);
 
+/// So long a client has for its session's last words when its compute ended that.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
 /// What the proxy saw of an endpoint's real logins: a decoy's refusal copies them.
 #[derive(Default)]
 struct Seen {
@@ -424,10 +427,14 @@ impl<R: Router> Proxy<R> {
         };
 
         // Whichever side finishes first ends the session.
-        tokio::select! {
-            _ = client_to_backend => {}
-            _ = backend_to_client => {}
-            _ = touching => {}
+        let by_compute = tokio::select! {
+            _ = client_to_backend => false,
+            _ = backend_to_client => true,
+            _ = touching => false,
+        };
+        if by_compute {
+            // Its last words, why it ends the session among them, reach a client that is still sending.
+            roll_net::ends::in_order(async { client_w.shutdown().await.is_ok() }, client_r, LAST_WORDS).await;
         }
         Ok(())
     }

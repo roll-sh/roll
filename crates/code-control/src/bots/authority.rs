@@ -48,7 +48,7 @@ struct Walk<'a> {
     /// Those `onto` has by a merge: not the change's, nor is anything below them.
     theirs: HashSet<ChangesetId>,
     walked: Vec<ChangesetId>,
-    ahead: usize,
+    ahead: code_store::Ahead,
 }
 
 impl Walk<'_> {
@@ -344,7 +344,7 @@ impl Code {
     fn got(&self, repo: &str, cs: &ChangesetId, was: ChangesetId, now: ChangesetId) -> Result<bool> {
         let least = self.store.meta(repo, cs)?.map_or(0, |m| m.generation);
         steps::aside(|| {
-            let (mut next, mut seen, mut ahead) = (vec![now], HashSet::from([now]), 8);
+            let (mut next, mut seen, mut ahead) = (vec![now], HashSet::from([now]), code_store::Ahead::default());
             while let Some(id) = next.pop() {
                 if id == *cs {
                     return Ok(true);
@@ -362,7 +362,7 @@ impl Code {
     /// such. Where the change left that branch as its record says (`Change::base`) doesn't count: far from it, or with no history in
     /// common, that's only its head's parent.
     fn bot_among(&self, repo: &str, head: ChangesetId, onto: Option<ChangesetId>, clean: &mut HashSet<ChangesetId>) -> Result<Found> {
-        let mut walk = Walk { code: self, repo, onto, clean, queue: BinaryHeap::new(), seen: HashSet::from([head]), theirs: HashSet::new(), walked: Vec::new(), ahead: 8 };
+        let mut walk = Walk { code: self, repo, onto, clean, queue: BinaryHeap::new(), seen: HashSet::from([head]), theirs: HashSet::new(), walked: Vec::new(), ahead: code_store::Ahead::default() };
         walk.queue.push((walk.generation(&head)?, head));
         // Nearly every change is through with its first part. A long one goes on aside: it computes for longer than a runtime thread may.
         if let Some(found) = walk.part(50)? {

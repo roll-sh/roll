@@ -167,6 +167,7 @@ group_members(group_id, user_id, added_by, added_at, PRIMARY KEY (group_id, user
 group_roles(project_id, group_id, role, environments, added_by, added_at, PRIMARY KEY (group_id, project_id))
 deleted_group_roles(...the same columns..., PRIMARY KEY (project_id, group_id))
 group_fanout(event_id, user_id, PRIMARY KEY (event_id, user_id))  -- who a group event may have cut off
+thing_shares(project_id, kind, ref, source, access, x, y, shared_by, shared_at, PRIMARY KEY (project_id, kind, ref))  -- source: the project it belongs to
 shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: org, project or a resource kind
 project_event_heads(project_id PRIMARY KEY, seq)  -- each project's head; '*' the live feed's, '*floor' what's pruned
 project_events(project_id, seq, at, kind, subject, data, gseq, PRIMARY KEY (project_id, seq))  -- gseq: the sequencer's, NULL until stamped
@@ -251,6 +252,10 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
 | `PUT /v1/workspace/projects/{id}/groups/{group}` | `{role, environments?}` | `GroupRole` |
 | `DELETE /v1/workspace/projects/{id}/groups/{group}` | | 204 |
+| `PUT /v1/workspace/projects/{id}/orgs/{org}` | `{role, environments?}` | `GroupRole`: the project is shared with the org ([Sharing with an org](#sharing-with-an-org)) |
+| `DELETE /v1/workspace/projects/{id}/orgs/{org}` | | 204: it isn't any more |
+| `PUT /v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}` | `{access, at?: {x, y}}` | `SharedTo`: one thing of this project is shared with project `with`, `access` `view` or `use` ([Sharing one thing](#sharing-one-thing)) |
+| `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}` | | 204: it isn't any more; 404 if it wasn't |
 | `GET /v1/workspace/groups` | | `Group[]` the caller sees, by name |
 | `POST /v1/workspace/groups` | `{name, description?}` | 201 `Group` |
 | `GET /v1/workspace/groups/{group}` | | `Group` |
@@ -419,8 +424,11 @@ docs/members.md is the design; these are its v1 routes.
   own. Accepting takes their session (never a token) and their account's address must be the
   invite's; every failure is the same 404.
 - `PUT …/homes/{kind}/{ref}` needs `admin` outright on the resource where it is now, as placing
-  one does, and from a person (their session or their token) that `Owners` says it's theirs;
-  moving a home away from another project takes being that project's admin too, and, for a
+  one does, and from a person (their session or their token) that `Owners` says it's theirs, or that
+  it's at home in a project they're an admin of (`Workspace::hands_over`; never an app, which roll
+  apps moves). So whoever runs both projects moves it, also to another owner's: that owner pays for
+  it from then on, and its card goes along in the same write (`resource.removed`, reason `moved`, and
+  `resource.placed`). Moving a home away from another project takes being that project's admin, and, for a
   resource that's still a person's own (`Owners::has_person_owner`: a home being settled), being
   that person (403 otherwise; the operator may). A kind outside `HOME_KINDS` is a 400.
 - A product's hook runs after a home is set (`on_homed`), in another database: a crash between
@@ -440,7 +448,8 @@ its phase 2 policy (below).
   is `grp_` and 12 random characters of lowercase base32; `source` is `roll`, or
   `scim:<SSO connection>` for a group an identity provider keeps over SCIM (docs/accounts.md);
   `members` is how many people are in it; `yours` (a person's list only) says the caller is in it.
-- `GroupRole`: `{project, group, name, source, role, environments, members, added_by, added_at}`.
+- `GroupRole`: `{project, group, name, source, role, environments, members, added_by, added_at}`. An org
+  the project is shared with is one too, with `source` `org:<org id>` and the org's name.
   `role` is `viewer`, `developer` or `admin`: a group never holds `owner` (D10, a 400).
 - `GroupMember`: `{user, handle, email?, added_at}`; `email` only for the operator.
 - A person's rules on a project are the union of their own membership's and each of their groups'
@@ -481,6 +490,51 @@ its phase 2 policy (below).
   `Workspace::restore`, except those of groups deleted since (dropped, each a `group.role_remove`
   in the audit log).
 
+### Sharing with an org
+
+docs/orgs.md, "Sharing a project", has the rules. An org's people are a group roll keeps (`source`
+`org:<org id>`, `crates/roll-workspace/src/org_shares.rs`), made at the org's first share and changed in the same
+write as the org's members; a share is its role on the project, so all of the above holds for it. Such a group
+is in no list of groups, counts towards no limit on them, and can't be renamed, filled or deleted (403 `managed`).
+
+`Project.shared_with` is `{id, name, display_name, role, by?}[]`, left out when empty: the orgs it's shared with, a
+person seeing those they're in; `by` is the handle of who shared it.
+
+### Sharing one thing
+
+One thing of a project (a database, say) can be shared with another project, without the rest of the project it
+belongs to: `crates/roll-workspace/src/thing_shares.rs`. It stands on the other project's canvas too, and that
+project's people work with it. It's the thing itself and never a copy; it stays where it is, and its owner goes on
+paying for it.
+
+- **What**: `postgres`, `redis`, `sqlite`, `mysql`, `search`, `mcp_upstream` and `service`. Anything else is a 400
+  that says to share its project, or to invite people to it.
+- **Who**: an admin of the project it belongs to, who is an admin or owner of the other project too. So nobody puts
+  something on a stranger's canvas, and what was shared with a project isn't passed on from there.
+- **For what** (`roll_auth::roles::shared_rules`): `view` is a viewer's rules on that one thing. `use` is the
+  person's own role in the project it's shared with, only its `read`, `write` and `reveal`: never `delete`, `deploy`
+  or `admin`. Who is a viewer there only reads it, and a developer's role keeps its environments. An upstream MCP
+  server's credential is never revealed. An app is shared to `view` only (400): it runs with its project's secrets, so
+  whoever changes it reads them.
+- **It's no home.** `resources`, `homes` and `Workspace::trusts` know nothing of a share, so the other project's
+  secrets, links and tokens confined to it get nothing by it: a token made for that project doesn't reach the thing.
+  A person's session gets the rules, read with their memberships on every request.
+- **It ends at once** when an admin of its project stops it, or the other project's takes the card off
+  (`DELETE …/resources/{kind}/{ref}`, as any card); when the thing is deleted or moves to another project; and when the
+  other project gets another owner. A person's own project shares only while that person is in the other project. A
+  deleted project's shares count for nothing, and are back with it on a restore.
+- **A password stays known.** Who read the thing's password while it was shared can go on connecting with it. Ending
+  the share doesn't change it: the dashboard and `roll projects unshare` say so.
+- **Answers.** The other project's answer has the card with `shared_from: {org?, access, by?}` (whose it is, never
+  which project it's in). The thing's own card has `shared_to: {project, name, org?, access, by?, at}[]`, for
+  whoever manages its project. Its `shared` field ([below](#where-a-cards-resource-belongs)) is about places and says
+  nothing of this.
+- **Events.** The other project hears `resource.placed` with `shared: true`, and `resource.removed` with the reason
+  `unshared`; the thing's own hears `resource.changed` with `part: "shared"`. Both are in roll's audit log as
+  `resource.share` and `resource.unshare`. What the thing itself says (`resource.state`, `resource.changed`) goes to
+  both.
+- At most 100 things are shared with a project, and one thing with 100 projects.
+
 ### Events
 
 `GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in a project (who holds a
@@ -515,8 +569,8 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `member.removed` | someone was removed (`reason: "removed"`), left (`left`), their account was deleted (`offboarded`: one in each project they were a member of), or the project moved out of their org and they hold no role of their own on it (`org_transfer`; `role` null) | `user`, `handle`, `role`, `environments`, `reason` |
 | `member.role_changed` | a member's role or environments changed (a change to the same role is none) | `user`, `handle`, `from` and `to` (`{role, environments}`) |
 | `member.deactivated` | a person's account can't sign in any more (an admin or SCIM disabled it; roll accounts' offboarding outbox): one in each project they reach, directly or through a group. They stay members (counting for nothing) until it's enabled again; a deleted account is `member.removed` | `user`, `handle` (their id: the account can't be looked up), `role` (their highest there) |
-| `group.role_set` | a group was given a role on the project (`from: null`), or its role changed | `group`, `name`, `from`, `to` |
-| `group.role_removed` | a group's role was taken away (`reason: "removed"`), or the group was deleted (`group_deleted`, also when it was deleted while the project was and the project came back) | `group`, `name`, `role`, `environments`, `reason` |
+| `group.role_set` | a group was given a role on the project (`from: null`), or its role changed; an org it's shared with too | `group`, `name`, `from`, `to`, `org` (its id, for an org) |
+| `group.role_removed` | a group's role was taken away (`reason: "removed"`), or the group was deleted (`group_deleted`, also when it was deleted while the project was and the project came back). An org's share also ends by `org_removed` (from the org's side), `owner_left` (its owner left the org) and `moved_in` (the project is the org's own now) | `group`, `name`, `role`, `environments`, `reason`, `org` (a share's) |
 | `invite.sent` | an invite was made | `invite`, `email` (admins only), `role`, `environments`, `expires_at` |
 | `invite.accepted` | an invite was accepted | `invite`, `user`, `handle`, `role`, `environments` |
 | `invite.revoked` | an invite stopped working unused: `reason` is `revoked`, `replaced` (a new invite to the same address), `declined` (with `user`, `handle`), `inviter_role` (its inviter's role no longer gives it), `inviter_offboarded` or `leaked` | `invite`, `role`, `environments`, `reason` |
@@ -524,8 +578,8 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `project.updated` | its name, description or icon changed, its Secrets card was moved, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); the Secrets card moved: `secrets_at` (`{x, y}`) alone; a move: `owner` |
 | `project.deleted` | it was deleted (kept to be restored) | `name` |
 | `project.restored` | it came back | `name` |
-| `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `moved` (from another project, never which), `provisioning` ([Provisioning](#provisioning), or `null`) |
-| `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (to another project, never which), or `deleted` (its product deleted it, `Workspace::forget_resource`) | `kind`, `ref`, `reason` |
+| `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `moved` (from another project, never which), `provisioning` ([Provisioning](#provisioning), or `null`), `shared` (`true` when [it's shared with the project](#sharing-one-thing)) |
+| `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (to another project, never which), `deleted` (its product deleted it, `Workspace::forget_resource`), or `unshared` ([it isn't shared with the project any more](#sharing-one-thing)) | `kind`, `ref`, `reason` |
 | `resource.state` | a resource's provisioning flipped ([Provisioning](#provisioning)) | `kind`, `ref`, `state` (`creating`, `ready`, `failed`), `error` |
 | `resource.changed` | a part of a resource changed state in its product ([Parts of a resource](#parts-of-a-resource)); wired when roll search's connectors land (#2970) | `kind`, `ref`, `part`, `id`, `state`, and the part's own fields (`count`, `reason`) |
 
@@ -661,7 +715,10 @@ type Icon = { color?: Color } & (
   | { kind: "image"; url: string } // data:image/png|jpeg|webp;base64,…, at most 200 KiB; never SVG
 );
 type Color = "slate" | "violet" | "purple" | "pink" | "rose" | "teal" | "cyan" | "green";
-type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number; provisioning?: { state: "creating" | "failed"; error?: string; at: number } };
+type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number; provisioning?: { state: "creating" | "failed"; error?: string; at: number }; shared_from?: SharedFrom; shared_to?: SharedTo[] };
+type SharedFrom = { org?: Org; access: "view" | "use"; by?: string };
+type SharedTo = { project: string; name: string; org?: Org; access: "view" | "use"; by?: string; at: number };
+type Org = { id: string; name: string; display_name: string };
 type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 

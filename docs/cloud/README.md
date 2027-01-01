@@ -732,7 +732,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_ADVERTISE_URL` | `http://<private ip>:7070` (a supervised rolld: its slot's port, 7071 to 7073) | where other nodes reach this one |
 | `ROLL_SWAP_SOURCE` (both containers) | `s3://roll-cloud-data-<account>` | runs the container under `rolld supervise`, which swaps builds without replacing the task (deploy/cloud/README.md, "Swaps"): `fleet/release.json` and `releases/<sha>/` there |
 | `ROLL_SWAP_SHARE` | rolld: `ROLL_API=0.0.0.0:7070` and the nine edge listeners; the dashboard: `127.0.0.1:3000` | the listeners the supervisor holds and every build it runs shares (`ROLL_LISTEN_FDS` to the child) |
-| `ROLL_SWAP_MIN_MEMORY_MB` | rolld `1024`, the dashboard `256` | the memory a second process needs free (and at least what the serving one holds), under the container's limit or on the instance; less, and the deploy replaces tasks. A rollback isn't held to it |
+| `ROLL_SWAP_MIN_MEMORY_MB` | rolld `1024`, the dashboard `256` | the memory a second process needs free (and at least what the serving one holds without its program's file, and 64 MB more), under the container's limit or on the instance; less, and the deploy replaces tasks. A rollback isn't held to it |
 | `ROLL_REQUEST_ROOM_MB` | a quarter of the memory | the room that requests' bodies take from ("What requests take of a node"); at least 512 |
 | `ROLL_SWAP_RESTART_AFTER` | `600` | a process that dies after serving this many seconds is started again by its supervisor; sooner, its task stops and ECS replaces it. Longer than `WATCH_SECONDS`, so a deploy of a build that crashes is rolled back |
 | `ROLL_CLUSTER_LISTEN` | set by the supervisor | a supervised rolld's own API port, what its `ROLL_ADVERTISE_URL` names |
@@ -921,7 +921,7 @@ is in the table below. It is a quarter of what the process has: the container's 
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
 | what git hosts deliver to roll code | 256 MiB for one address |
 | roll code's long files and folder lists (`product` = `code-files`), until they're sent | 256 MiB, a file counting twice while it's read; without a sign-in 200 MiB for one address and seven sixteenths of the room for all of them together, of which long ones have half |
-| `/v1/code/mcp`'s messages | 128 MiB; without a valid token as in the next row, counted apart |
+| `/v1/code/mcp`'s messages, and the answers to them | 128 MiB; without a valid token as in the next row, counted apart (`product` = `code-mcp-unknown`) |
 | whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet

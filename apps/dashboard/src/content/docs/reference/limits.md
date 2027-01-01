@@ -9,7 +9,7 @@ These are the limits on roll.sh today. Where a command can change one, it's name
 
 | What | Limit | Change it |
 | --- | --- | --- |
-| Use at no charge | {{apps.free}} a month for an account. Then its apps pause until the month ends | |
+| Use on Free | {{apps.free}} a month for you and the organisations you made. Then those apps pause until the month ends | A paid plan |
 | Processor | 4 vCPU for all copies of one app together | |
 | Size to begin with | 0.5 vCPU, 512 MB | `roll apps set --cpu 1 --memory 1024` |
 | Copies | 0 to 3 to begin with | `roll apps set --min 1 --max 5` |
@@ -30,7 +30,9 @@ Apps run on ARM64 processors. They have no lasting disk.
 
 | What | Limit | Change it |
 | --- | --- | --- |
-| Sandboxes at once | 5 for a person or an organisation | |
+| Sandboxes awake at once | Free 1, Pro 25, Team 150, Scale 750 | A larger [plan](/docs/start/beta-and-plans) |
+| Sandboxes in all | Free 2, Pro 100, Team 1,000, Scale 10,000 | A larger plan |
+| Awake on Free | 20 hours a month of 2 vCPU and 4 GB | A paid plan |
 | Largest size | 4 vCPU, 16 GB memory, 32 GB disk | |
 | Sleep | After 30 idle minutes | `--sleep-after`, up to a day |
 | Deleted | After 3 days without use | `--delete-after`, or `--keep` |

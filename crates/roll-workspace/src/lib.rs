@@ -28,8 +28,10 @@ pub mod groups;
 mod leaving;
 pub mod members;
 pub mod names;
+pub mod org_shares;
 pub mod orgs;
 pub mod shortcuts;
+pub mod thing_shares;
 pub mod unused;
 
 pub use events::{EventPage, EventsQuery, FeedEvent, Provisioning, ProvisioningState};
@@ -39,6 +41,8 @@ pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, MyInvite, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
 pub use affiliations::{AffiliateAccess, AffiliateChange, AffiliateRules, AffiliateSide, AffiliateTerms, Affiliated, Affiliation, AffiliationAsk, AffiliationChanged, ShownAffiliation};
+pub use org_shares::SharedWith;
+pub use thing_shares::{SharedFrom, SharedTo};
 pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 
 use code_sql::{Db, OptionalExtension, Target, params};
@@ -226,6 +230,9 @@ pub struct Project {
     /// The org it's in, by name: someone in one of its projects without being in the org sees whose it is too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub org: Option<ShortcutOrg>,
+    /// The orgs it's shared with, those the caller is in (docs/orgs.md, "Sharing a project").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<SharedWith>,
     pub name: String,
     pub description: String,
     /// How the project shows itself (docs/workspace.md, "Shapes"); `null` for the default.
@@ -377,6 +384,12 @@ pub trait Owners: Send + Sync {
         let _ = (kind, r#ref);
         false
     }
+    /// The project a product itself keeps `kind ref` in (a roll apps service). `None`: the
+    /// product keeps none, and its home says it. Default: that.
+    fn kept_in(&self, kind: Kind, r#ref: &str) -> Result<Option<String>> {
+        let _ = (kind, r#ref);
+        Ok(None)
+    }
     /// [`Owners::has_person_owner`], the same.
     fn has_person_owner_read(&self, kind: Kind, r#ref: &str) -> Result<bool> {
         Ok(self.has_person_owner(kind, r#ref))
@@ -446,6 +459,7 @@ impl Workspace {
         db.ensure_schema(names::SCHEMA)?;
         db.ensure_schema(unused::SCHEMA)?;
         db.ensure_schema(shortcuts::SCHEMA)?;
+        db.ensure_schema(thing_shares::SCHEMA)?;
         // The live feed's sequence and resources' provisioning (docs/workspace.md, "The live feed").
         feed::migrate(&db)?;
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
@@ -486,7 +500,7 @@ impl Workspace {
 
     /// Every project `scope` sees, with its resources, oldest first.
     pub fn list(&self, scope: Scope<'_>) -> Result<Vec<Project>> {
-        self.db.read(|c| {
+        let projects: Vec<Project> = self.db.read(|c| {
             let projects = c.query(&format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY created_at, id"), (), project_row)?;
             let projects: Vec<Project> = match scope {
                 Scope::All => projects,
@@ -527,30 +541,35 @@ impl Workspace {
                 .into_iter()
                 .map(|o| (o.id.clone(), o))
                 .collect();
+            let mut shares = org_shares::shares(c, scope, None)?;
             let mut by_project: HashMap<String, Vec<Resource>> = HashMap::new();
             for (project, resource) in resources {
                 by_project.entry(project).or_default().extend(resource);
             }
-            Ok(projects
+            Ok::<_, Error>(projects
                 .into_iter()
                 .map(|mut p| {
                     p.resources = by_project.remove(&p.id).unwrap_or_default();
                     p.org = orgs.get(&p.owner).cloned();
+                    p.shared_with = shares.remove(&p.id).unwrap_or_default();
                     self.seen(scope, p)
                 })
-                .collect())
-        })
+                .collect::<Vec<_>>())
+        })?;
+        Ok(projects.into_iter().map(|p| self.sharers(p)).collect())
     }
 
     pub fn get(&self, scope: Scope<'_>, id: &str) -> Result<Project> {
-        self.db.read(|c| {
+        let p = self.db.read(|c| {
             owner_of(c, scope, id)?;
             let mut p = load(c, id)?;
+            p.shared_with = org_shares::shares(c, scope, Some(id))?.remove(id).unwrap_or_default();
             if let Scope::Member(user) = scope {
                 p.role = groups::effective_role(c, id, user)?;
             }
-            Ok(self.seen(scope, p))
-        })
+            Ok::<_, Error>(self.seen(scope, p))
+        })?;
+        Ok(self.sharers(p))
     }
 
     /// A new project of `owner` (a user's id, an org's, or empty for the operator's). A person's
@@ -697,6 +716,7 @@ impl Workspace {
             c.execute("INSERT INTO deleted_resources (project_id, owner, kind, ref, x, y, added_at) SELECT project_id, owner, kind, ref, x, y, added_at FROM resources WHERE project_id = ?", [id])?;
             c.execute("DELETE FROM resources WHERE project_id = ?", [id])?;
             events::emit(c, id, now, events::Kind::ProjectDeleted, id, events::actor_of(scope), serde_json::json!({ "name": project.name }))?;
+            thing_shares::source_gone(c, now, events::actor_of(scope), id)?;
             members::put_aside(c, id)?;
             c.execute("DELETE FROM projects WHERE id = ?", [id])?;
             Ok::<_, Error>(())
@@ -1027,6 +1047,9 @@ impl Workspace {
             for r in &refs {
                 n += c.execute("DELETE FROM resources WHERE project_id = ? AND kind = ? AND ref = ?", [id, kind.as_str(), r.as_str()])?;
             }
+            if thing_shares::taken_off(c, now, scope, id, kind, r#ref)? && n == 0 {
+                return Ok(());
+            }
             if n == 0 {
                 return Err(Error::NotFound(format!("{} {ref:?} isn't in project {id}", kind.as_str())));
             }
@@ -1054,6 +1077,7 @@ impl Workspace {
             let by = events::actor_of(scope);
             let project = load(c, id)?;
             let here: HashMap<String, &Resource> = project.resources.iter().map(|r| (format!("{}:{}", r.kind.as_str(), r.r#ref), r)).collect();
+            let shared = thing_shares::spots(c, id)?;
             let mut done = Arranged { moved: Vec::new(), missing: Vec::new() };
             for (key, spot) in to {
                 let Spot { x, y } = *spot;
@@ -1066,6 +1090,13 @@ impl Workspace {
                     if (r.x, r.y) != (x, y) {
                         c.execute("UPDATE resources SET x = ?, y = ? WHERE project_id = ? AND kind = ? AND ref = ?", params![x, y, id, r.kind.as_str(), r.r#ref])?;
                         let data = serde_json::json!({ "kind": r.kind, "ref": r.r#ref, "x": x, "y": y, "added_at": r.added_at, "moved": false, "provisioning": r.provisioning });
+                        events::emit(c, id, now, events::Kind::ResourcePlaced, key, by, data)?;
+                    }
+                } else if let Some((kind, r#ref, at, added_at)) = shared.get(key) {
+                    if at != spot {
+                        c.execute("UPDATE thing_shares SET x = ?, y = ? WHERE project_id = ? AND kind = ? AND ref = ?", params![x, y, id, kind.as_str(), r#ref.as_str()])?;
+                        let provisioning = events::provisioning_of(c, kind.as_str(), r#ref)?;
+                        let data = serde_json::json!({ "kind": kind, "ref": r#ref, "x": x, "y": y, "added_at": added_at, "moved": false, "provisioning": provisioning, "shared": true });
                         events::emit(c, id, now, events::Kind::ResourcePlaced, key, by, data)?;
                     }
                 } else {
@@ -1094,7 +1125,7 @@ fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<Project> {
     // Only checked icons are stored; one that doesn't parse shows as the default.
     let icon = icon.and_then(|s| serde_json::from_str(&s).ok());
     let secrets_at = r.get::<_, Option<f64>>(6)?.zip(r.get::<_, Option<f64>>(7)?).map(|(x, y)| Spot { x, y });
-    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, secrets_at, resources: Vec::new() })
+    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, shared_with: Vec::new(), name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, secrets_at, resources: Vec::new() })
 }
 
 /// What is on a project's canvas, by `table`: `resources` or `deleted_resources`.
@@ -1242,6 +1273,10 @@ fn new_id() -> String {
 fn forget_deleted_rows(c: &code_sql::Conn<'_>, id: &str) -> Result<()> {
     c.execute("DELETE FROM deleted_resources WHERE project_id = ?", [id])?;
     members::forget_aside(c, id)?;
+    // (Not a project that came back: this runs after its restore too.)
+    if c.query_row("SELECT 1 FROM projects WHERE id = ?", [id], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+        thing_shares::forget_aside(c, id)?;
+    }
     c.execute("DELETE FROM deleted_projects WHERE id = ?", [id])?;
     Ok(())
 }
